@@ -6,7 +6,7 @@
 import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
-import { hosts, sandboxes, templates, volumes, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
+import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, volLimits, volPrewarmEnabled } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
@@ -709,12 +709,24 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
   };
 }
 
-/** Each volume's sync mode and format, for the payloads of these mount rows. */
-async function syncModesOf(rows: MountRow[], ex: Tx): Promise<Map<string, { syncMode: string; volFormat: number | null }>> {
-  const ids = [...new Set(rows.map((r) => r.volumeId))];
-  if (!ids.length) return new Map();
-  const vs = await ex.select({ id: volumes.id, syncMode: volumes.syncMode, volFormat: volumes.volFormat }).from(volumes).where(inArray(volumes.id, ids));
-  return new Map(vs.map((v: { id: string; syncMode: string; volFormat: number | null }) => [v.id, { syncMode: v.syncMode, volFormat: v.volFormat }]));
+/** A mounted volume's sync mode and format (for the payload) and its head (for a re-point). */
+type MountVolume = { syncMode: string; volFormat: number | null; headCommitId: string | null; head: CommitRecord | null };
+
+/**
+ * The volumes a sandbox's live mounts name, each with its head commit, in one
+ * read that does not wait for the mount rows. Every statement on the start path
+ * is a database round trip: in production (2026-10-27, both regions) the seven
+ * this function sent one after another made a start with a volume +130 ms
+ * slower to queue than one without.
+ */
+async function volumesOfSandbox(sandboxId: string, ex: Tx): Promise<Map<string, MountVolume>> {
+  const vs = await ex.select({
+    id: volumes.id, syncMode: volumes.syncMode, volFormat: volumes.volFormat, headCommitId: volumes.headCommitId, head: volumeCommits,
+  }).from(volumes)
+    .leftJoin(volumeCommits, eq(volumeCommits.id, volumes.headCommitId))
+    .where(inArray(volumes.id, ex.select({ id: volumeMounts.volumeId }).from(volumeMounts)
+      .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)))));
+  return new Map(vs.map((v: MountVolume & { id: string }) => [v.id, { syncMode: v.syncMode, volFormat: v.volFormat, headCommitId: v.headCommitId, head: v.head }]));
 }
 
 
@@ -730,27 +742,33 @@ export const VOL_V_RESTORE_MOUNTS = 4;
  * passed through untouched.
  */
 export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
-  // One narrow read first: the overwhelming majority of sandboxes have no
-  // mounts, and for them this is the only query (an index probe).
-  const probe = await ex.execute(sql`
-    SELECT id AS mount_id, read_only FROM volume_mounts WHERE sandbox_id = ${sandboxId} AND unmounted_at IS NULL
-  `) as Array<{ mount_id?: string; read_only?: boolean }>;
-  const live = probe.filter((r) => typeof r?.mount_id === 'string');
-  if (!live.length) return { volMounts: null, hasRw: false };
-  const hasRw = live.some((r) => r.read_only !== true);
-  if (!boot) return { volMounts: null, hasRw };
-  const volV = await hostVolV(hostId, ex);
+  if (!boot) {
+    // One narrow read: the overwhelming majority of sandboxes have no
+    // mounts, and for them this is the only query (an index probe).
+    const probe = await ex.execute(sql`
+      SELECT id AS mount_id, read_only FROM volume_mounts WHERE sandbox_id = ${sandboxId} AND unmounted_at IS NULL
+    `) as Array<{ mount_id?: string; read_only?: boolean }>;
+    const live = probe.filter((r) => typeof r?.mount_id === 'string');
+    return { volMounts: null, hasRw: live.some((r) => r.read_only !== true) };
+  }
+  // A boot op is asked for only when the sandbox has live mounts
+  // (enqueueHostCommand's replay read), so its three reads go out together:
+  // one round trip instead of four in a row.
+  const [rows, volV, modes]: [MountRow[], number, Map<string, MountVolume>] = await Promise.all([
+    ex.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt))),
+    hostVolV(hostId, ex),
+    volumesOfSandbox(sandboxId, ex),
+  ]);
+  if (!rows.length) return { volMounts: null, hasRw: false };
+  const hasRw = rows.some((r) => r.readOnly !== true);
   // A host from before VOL_V_RESTORE_MOUNTS ignores a restore's mounts:
   // re-pointed here, the rows would wait for a boot that never opens them.
   if (op === 'sandbox.restore' && volV < VOL_V_RESTORE_MOUNTS) return { volMounts: null, hasRw };
-  const rows: MountRow[] = await ex.select().from(volumeMounts)
-    .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)));
   if (volV < VOL_V_INLINE_META) {
     // A host from before inline metadata reads commit metadata from S3 only.
     const { flushVolumeMeta } = await import('./meta');
     for (const v of new Set(rows.map((r) => r.volumeId))) await flushVolumeMeta(v);
   }
-  const modes = await syncModesOf(rows, ex);
   const out: Array<VolMount | VolShareMount> = [];
   // The root disk, then unflushed generations (their writes exist only on
   // this host's overlay), then private rows, then node rows: a node row that
@@ -818,7 +836,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       if (ref) { out.push(volMountPayload(row, ref, volV, mode, format)); privateDisks++; }
       continue;
     }
-    const at = await headRefFor(row, ex);
+    const at = await headRefFor(row, ex, vinfo);
     if (!at) continue;
     const [updated] = await ex.update(volumeMounts).set({
       ...keepGivenOnRepoint(), state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
@@ -855,12 +873,17 @@ export function keepGivenOnRepoint() {
   };
 }
 
-/** What a new generation of this mount opens at: the head (its derived image for a sub_path mount), and the base it diffs against. */
-async function headRefFor(row: MountRow, ex: Tx): Promise<{ ref: CommitRef; base: string } | null> {
-  const [vol] = await ex.select().from(volumes).where(eq(volumes.id, row.volumeId)).limit(1);
+/**
+ * What a new generation of this mount opens at: the head (its derived image for
+ * a sub_path mount), and the base it diffs against. `known` is the volume and
+ * its head as volumesOfSandbox read them; without it both are read here.
+ */
+async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume): Promise<{ ref: CommitRef; base: string } | null> {
   if (row.pinnedCommitId) return pinnedRefFor(row, ex);
-  if (!vol?.headCommitId) return null;
-  const head = await commitById(vol.headCommitId, ex);
+  const headCommitId = known ? known.headCommitId
+    : (await ex.select({ headCommitId: volumes.headCommitId }).from(volumes).where(eq(volumes.id, row.volumeId)).limit(1))[0]?.headCommitId;
+  if (!headCommitId) return null;
+  const head = known ? known.head : await commitById(headCommitId, ex);
   if (!head) return null;
   if (!row.subPath) return { ref: refOf(head), base: head.id };
   const derived = await subimageOf(row.volumeId, head.id, row.subPath, ex);
@@ -1185,8 +1208,10 @@ export async function reportMount(hostId: string, mountId: string, r: {
   generation?: number; mountedCommitId?: string; baseCommitId?: string; deviceId?: string; serial?: string;
   code?: string; guestCaps?: string[];
 }): Promise<boolean> {
-  const [row] = await db.select({ m: volumeMounts, sbxDeleted: sql<boolean>`(${sandboxes.id} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL)` })
+  const [row] = await db.select({ m: volumeMounts, sbxDeleted: sql<boolean>`(${sandboxes.id} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL)`,
+    temporary: sql<boolean>`coalesce(${volumes.temporary}, false)` })
     .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+    .leftJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
     .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1);
   if (!row) return false;
   // An unmounted or unflushed report from an older device generation (the
@@ -1232,7 +1257,9 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // build is evidence about the template (capsEvidenceTemplate).
   await db.update(volumeMounts).set(set).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
   // A live mount report keeps a temporary volume alive, like a heartbeat.
-  await db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, row.m.volumeId), eq(volumes.temporary, true)));
+  // Only a temporary one: the write was a round trip on every boot and
+  // resume of a sandbox with a volume, for a row it never changed.
+  if (row.temporary) await db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, row.m.volumeId), eq(volumes.temporary, true)));
   notifyVol(mountKey(mountId));
   if (r.mountedCommitId) notifyVol(appliedKey(row.m.volumeId));
   if (state !== 'mounted') notifyVol(headKey(row.m.volumeId));
