@@ -2,6 +2,7 @@
 // Reference: BUILD.md §8.2.
 
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
+import { watchPollScript } from './filesWatch';
 import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot } from './guestFileErrors';
 import { restoreFieldsFromRecord, LAST_START_KEY } from '../startRestore';
 import { sedSubstExpr } from './sedExpr';
@@ -6209,17 +6210,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let aborted = false;
       stream.onAbort(() => { aborted = true; });
       while (!aborted && Date.now() < deadline) {
-        // `-printf` is GNU-only; busybox `find` (Alpine) drops the line so we
-        // get nothing. Emit one path per line and use `stat -c` for type/mtime
-        // separately — works on busybox AND coreutils.
-        // Pipe-delimit so we don't have to count the variable-word %F output
-        // ('regular file', 'directory', 'symbolic link', 'regular empty file').
-        // `! -path` (instead of `-not -path`) for older busybox compatibility.
+        // One poll (filesWatch.ts): the next watermark is taken before the
+        // scan, so a write that lands while find runs is never lost.
         // CAUTION: do NOT add an idempotency retry around this exec — each
-        // attempt also touches ref to roll the watermark forward; a retry
-        // would skip change events that landed between attempts. Single try.
-        const r = await execInvm(sbx.id,
-          ['sh', '-c', `find ${shellq(path)} -newer ${shellq(ref)} ! -path ${shellq(ref)} 2>/dev/null | head -500 | while IFS= read -r p; do stat -c '%Y|%F|%n' "$p" 2>/dev/null; done; touch ${shellq(ref)}`],
+        // attempt also rolls the watermark forward; a retry would skip change
+        // events that landed between attempts. Single try.
+        const r = await execInvm(sbx.id, ['sh', '-c', watchPollScript(path, ref, `${ref}.next`)],
           Math.max(intervalMs, 5000)).catch(() => null);
         if (r?.stdout) {
           for (const line of r.stdout.split('\n')) {
@@ -6238,7 +6234,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         await new Promise(res => setTimeout(res, intervalMs));
       }
       // Clean up the marker
-      execInvm(sbx.id, ['rm', '-f', ref], 2000).catch(() => {});
+      execInvm(sbx.id, ['rm', '-f', ref, `${ref}.next`], 2000).catch(() => {});
     });
   })
 
