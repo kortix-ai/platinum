@@ -301,6 +301,15 @@ const HeartbeatBody = z.object({
   // OR is state=deleted/failed-start older than 30 min. Without this, stale
   // jaildirs accumulated forever (3915 dirs / ~500 GiB on h2 at writing).
   diskJailDirs: z.array(z.string()).optional(),
+  // Scratch disks this host holds (<data root>/scratch/<sandbox id>.img),
+  // running or not, with st_blocks*512 (what the sparse file really holds):
+  // billed by that, and reconciled against sandbox_scratch_disks (scratchDisk.ts).
+  // Absent from an agent older than scratch disks; [] is a positive "none here".
+  scratchDisks: z.array(z.object({
+    sandboxId:      z.string().max(128),
+    allocatedBytes: z.number().int().nonnegative(),
+    sizeBytes:      z.number().int().nonnegative(),
+  })).max(5000).optional(),
   // Actual host CPU% over the last heartbeat interval (host-agent reads
   // /proc/stat deltas). This is the only signal that distinguishes "sold
   // a lot of tickets" (cpu_allocated) from "passengers actually flying".
@@ -2396,6 +2405,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         reapSnapshots = reapDisk.filter(d => !hasSnapshotRows.has(d));
       }
     }
+    // Scratch disks (scratchDisk.ts): record what this host holds and offer it
+    // the files that are no longer any sandbox's here. Only when the agent
+    // reported (an older agent sends nothing and is offered nothing).
+    let scratchDrop: string[] | undefined;
+    if (body.scratchDisks) {
+      try {
+        const { reconcileScratchReport } = await import('../scratchDisk');
+        scratchDrop = await reconcileScratchReport(id, body.scratchDisks, new Set(body.ownedSandboxes ?? []));
+      } catch (e: any) {
+        console.warn(`[hosts] ${id}: scratch reconcile failed: ${e?.message ?? e}`);
+      }
+    }
     // Chunk-warmer feed: which chunked templates should this host pre-fetch?
     //
     // Popularity filter: only pre-warm templates that are demonstrably USED:
@@ -2670,6 +2691,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     return c.json({
       ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests, peerGroups,
+      // Sandbox ids whose scratch file this host should delete; absent when it
+      // did not report or the reconcile failed (absent = no opinion).
+      ...(scratchDrop === undefined ? {} : { scratchDrop }),
       // Omitted entirely (not `{}`) when we could not compute it: an empty map
       // is a POSITIVE assertion that nothing on this host has a binding, and
       // the host narrows its reconcile on it. Absent means "no opinion".
@@ -2963,6 +2987,27 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await hostGetMeta(id, c.req.param('kind'), c.req.param('sha'), { volumeId: c.req.query('volumeId'), commitId: c.req.query('commitId') });
     if ('bytes' in r) return c.body(r.bytes as any, 200, { 'content-type': 'application/octet-stream', 'x-pt-sha256': c.req.param('sha') });
     return c.json(r.body, r.status as any);
+  })
+
+  // POST /internal/hosts/:id/evictable-scratch {limit}: stopped sandboxes'
+  // scratch files on this host, oldest stop first — what the host may delete
+  // under disk pressure (scratchDisk.ts). Never a running sandbox's.
+  .post('/:id/evictable-scratch', async (c) => {
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const body = z.object({ limit: z.number().int().min(1).max(500).default(50) }).parse(await c.req.json().catch(() => ({})));
+    const { evictableScratch } = await import('../scratchDisk');
+    return c.json({ scratch: await evictableScratch(hostId, body.limit) });
+  })
+  // POST /internal/hosts/:id/scratch/evicted {sandboxIds}: the host deleted
+  // these scratch files under disk pressure; they stop billing now rather than
+  // at its next report.
+  .post('/:id/scratch/evicted', async (c) => {
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const body = z.object({ sandboxIds: z.array(z.string().max(128)).max(500) }).parse(await c.req.json().catch(() => ({ sandboxIds: [] })));
+    const { markScratchEvicted } = await import('../scratchDisk');
+    return c.json({ evicted: await markScratchEvicted(hostId, body.sandboxIds) });
   })
 
   .post('/:id/evictable-stop-snaps', async (c) => {

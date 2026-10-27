@@ -1081,6 +1081,17 @@
               }
             ],
             "description": "The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved."
+          },
+          "scratch_disk": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ScratchDisk"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none."
           }
         },
         "required": [
@@ -1148,6 +1159,45 @@
           "saved_at",
           "unsaved_bytes",
           "warning"
+        ]
+      },
+      "ScratchDisk": {
+        "type": "object",
+        "description": "A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it.",
+        "properties": {
+          "size_gb": {
+            "type": "integer",
+            "description": "Its size in GiB (the most it can hold)."
+          },
+          "allocated_bytes": {
+            "type": "integer",
+            "description": "Bytes it actually holds on its host, as last reported. Billed by this."
+          },
+          "host_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host that holds it. A start prefers this host; a start elsewhere begins with an empty disk."
+          },
+          "state": {
+            "type": "string",
+            "description": "pending, present or evicted. pending: not yet reported by its host; present: on its host; evicted: gone (stopped 7 days, host disk pressure, or a start elsewhere), the next start makes a new empty one."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs."
+          }
+        },
+        "required": [
+          "size_gb",
+          "allocated_bytes",
+          "host_id",
+          "state",
+          "expires_at"
         ]
       },
       "RootDiskWarning": {
@@ -4425,6 +4475,16 @@
                     "minimum": 1,
                     "maximum": 1000,
                     "description": "At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume)."
+                  },
+                  "scratch_gb": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 400,
+                    "description": "A scratch disk of this many GiB at /scratch: never saved or replicated, for caches, package stores, node_modules, build output, Docker and dev databases. Only with root_volume, and only where scratch disks are enabled for the organization. Billed by the bytes it holds. 0 or omitted: none."
+                  },
+                  "scratch_from": {
+                    "type": "string",
+                    "description": "A sandbox of this organization whose scratch disk this one starts as a copy of, when it is placed on the same host (preferred); empty otherwise. Needs scratch_gb."
                   },
                   "gpus": {
                     "type": "integer",

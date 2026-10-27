@@ -156,7 +156,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'scratchDisk']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -181,6 +181,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
   'volAsyncIndex', 'volRpo',
+  'scratchDisk',
 ]);
 
 /**
@@ -723,6 +724,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_chunked_format': { type: 'boolean', default: false, category: 'flags', description: 'Volume format 2 (P5, docs/internal/volume-node-share-plan.md): a NEW volume stores each committed block as a recipe of file-aligned, content-defined chunks packed into packs and deduplicated per org through the chunk catalog, so sessions that write the same files store them once. Existing volumes keep their format; forks keep their source\'s. A format 2 volume mounts only on hosts that read it (heartbeat volChunkV >= 1), and its commits are chunked only on hosts that write it (volChunkV >= 2); elsewhere they store whole blocks, which a format 2 volume reads as well. Off stops new format 2 volumes; it never converts one. Per-org: limits.org_overrides[orgId].volChunked = true / false.' },
   'flags.vol_async_index_enabled': { type: 'boolean', default: false, category: 'flags', description: 'ptxp-v2 P1 (docs/internal/ptxp-v2.md, component A): a single-writer mount (a root disk; an exclusive data volume) commits without its file index (policy.asyncIndex). A commit is accepted once its blocks and image.json are durable; the host builds the index afterwards, in commit order, and reports it (POST vol/commits/:id/index). A failed or too-large index never fails a save, holds a stop or refuses a start; the files API answers 409 index_pending for a commit whose index has not landed. Only hosts that advertise vol_v >= 12. Per-org: limits.org_overrides[orgId].volAsyncIndex = true/false.' },
   'flags.vol_rpo_enabled': { type: 'boolean', default: false, category: 'flags', description: 'ptxp-v2 P1 (docs/internal/ptxp-v2.md, component D): the enforced RPO of a single-writer mount (a root disk; an exclusive data volume). Its host reports the age of the oldest unsaved write in every heartbeat (volSave); root_disk/work_disk carry unsaved_age_s and warn past vol.rpo_warn_s; the host alerts vold.rpo_breach past vol.rpo_alert_s and slows (never fails) the device\'s writes past vol.rpo_backpressure_s or vol.rpo_backpressure_bytes until a commit lands. Only hosts that advertise vol_v >= 12. Per-org: limits.org_overrides[orgId].volRpo = true/false.' },
+  'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
   'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume prewarm (P4, docs/internal/volume-node-share-plan.md): when a node replica opens, or a create or hot attach places a volume on a host, the control plane sends that host volume.prewarm, which pulls the commit\'s blocks (ext4 metadata first) into its block cache in the background, ahead of the first reads. Advisory: nothing waits on it. Only hosts that advertise volPrewarmV >= 1. Per-org: limits.org_overrides[orgId].volPrewarm = true/false.' },
   'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume blocks are read and filled through the regional L2 cache. Sent to hosts in every mount payload as policy.l2.' },
   'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'flags', description: 'A volume commit acks once its blocks sit on host L1 plus L2 NVMe and the S3 PUT follows behind. No effect unless flags.vol_l2_enabled is on.' },
@@ -1001,6 +1003,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   // from the next settlement and never reprices what was already settled.
   'pricing.egress_gib_micros': { type: 'number', default: 40000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB a sandbox sends to the internet (40000 = $0.04/GiB). Counted on the host: guest traffic to public addresses plus the egress proxy for domain-policy sandboxes. Not counted: preview/edge traffic, sandbox-to-sandbox, volumes and object storage, downloads. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
   'pricing.template_build_minute_micros': { type: 'number', default: 1800, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per build-minute'), description: 'µ$ per wall-clock minute of a template build (1800 = $0.108/hour). Billed for the final attempt when the build is ready, fails on the tenant\'s own step, is cancelled mid-build, or stalls past its visibility timeout (the CPU it burned on the shared build fleet is charged whichever way it ends); platform faults, retried attempts, builds whose command was never claimed, and global templates are free. Applies to builds completing after the change.' },
+  // PROPOSED — pending founder sign-off (docs/internal/ptxp-v2.md, open
+  // question 2): half the disk rate, because scratch is never replicated. Read
+  // by the volume meter (resource_kind 'scratch'); an epoch without this key
+  // settles at this default.
+  'pricing.scratch_gb_hour_micros': { type: 'number', default: 36, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB-hour'), description: 'PROPOSED — pending founder sign-off (docs/internal/ptxp-v2.md open question 2). µ$ per GiB-hour of a scratch disk\'s ALLOCATED bytes (st_blocks, what the sparse file really holds on host NVMe), running or stopped, from creation until it is evicted or its sandbox is deleted. Settled by the volume meter as resource_kind scratch; applies from the next settlement.' },
   'pricing.snapshot_gib_hour_micros': { type: 'number', default: 72, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB-hour'), description: 'µ$ per GiB-hour of user snapshot data (POST /v1/sandboxes/:id/snapshot), from creation until the snapshot or its sandbox is deleted. Fork snapshots and snapshots taken before metering began are free. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
   'pricing.worker_storage_gib_micros': { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB a worker-storage PUT stores through the S3 gateway (POST /v1/workers/:name/storage-credentials → /v1/worker-storage). 0 = recorded but not charged (the shipped default), so stock celld deploys are unaffected. Over its hard spend limit a worker-storage credential already refuses writes regardless of this price (apps/api/src/api/workerStorage.ts). Applies to writes completing after the change.' },
   // ── billing: rows owned by code (internal) ─────────────────────────────
@@ -1123,6 +1130,8 @@ export const K = {
   VOL_RPO_ALERT_S:  'vol.rpo_alert_s',
   VOL_RPO_BP_S:     'vol.rpo_backpressure_s',
   VOL_RPO_BP_BYTES: 'vol.rpo_backpressure_bytes',
+  SCRATCH_DISK:     'flags.scratch_disk_enabled',
+  SCRATCH_PRICE:    'pricing.scratch_gb_hour_micros',
   TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
   VOL_CHUNKED:      'flags.vol_chunked_format',
   VOL_PREWARM_MAX_BYTES: 'vol.prewarm_max_bytes',
@@ -1968,6 +1977,26 @@ export function volRpoLimits(): { warnS: number; alertS: number; backpressureS: 
  * Volume prewarm (vol/prewarm.ts): volumes v1 for the org AND (the org's
  * volPrewarm override, else flags.vol_prewarm_enabled).
  */
+/**
+ * Scratch disks (create option scratch_gb, PTXP v2 P1): root volumes for the
+ * org AND (the org's scratchDisk override, else flags.scratch_disk_enabled).
+ */
+export function scratchDiskEnabled(orgId: string): boolean {
+  if (!rootVolumeEnabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { scratchDisk?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.scratchDisk; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.SCRATCH_DISK);
+}
+
+/** A scratch disk's size bounds, GiB (docs/internal/ptxp-v2.md §3). */
+export const SCRATCH_MIN_GB = 1;
+export const SCRATCH_MAX_GB = 400;
+/** A stopped sandbox's scratch disk is kept on its host this long, then evicted. */
+export const SCRATCH_KEEP_STOPPED_MS = 7 * 86_400_000;
+
 export function volPrewarmEnabled(orgId: string): boolean {
   if (!volV1Enabled(orgId)) return false;
   let override: unknown;

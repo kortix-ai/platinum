@@ -768,6 +768,9 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
  *  left out, the guest came back with empty directories at its mount paths
  *  while every mount still read `mounted`. */
 export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'sandbox.clone']);
+/** Boot ops that carry a scratch disk (scratchDisk.ts). A root-volume sandbox boots only by
+ *  sandbox.create (a start is a cold boot, sandbox.start is never used for it). */
+export const SCRATCH_BOOT_OPS = new Set(['sandbox.create']);
 /** Ops whose host-side run includes a final volume commit: more visibility when a read/write mount exists. */
 export const VOL_FLUSH_OPS = new Set(['sandbox.stop', 'sandbox.pause', 'sandbox.start', 'sandbox.restore', 'sandbox.delete']);
 export const VOL_FLUSH_EXTRA_S = 120;
@@ -1094,6 +1097,20 @@ export async function enqueueHostCommand<O extends string>(
     const vol = await volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true);
     if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
     volRw ??= vol.hasRw;
+  }
+  // Scratch disk (scratchDisk.ts): a boot of a sandbox that has one carries
+  // `scratch: {sizeGb}` so the host makes (or keeps) the file and attaches it,
+  // and the row moves to that host. Only sandboxes with volume mounts can have
+  // one (root volumes), so every other boot pays nothing. A caller's
+  // `scratch.from` (a fork's first boot) is kept.
+  if (args.sandboxId && replay.volMounts && SCRATCH_BOOT_OPS.has(args.op)
+      && payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+    const scratch = await (await import('./scratchDisk')).scratchForCommand(dbOrTx, args.sandboxId, args.hostId);
+    if (scratch) {
+      const given = (payload as Record<string, unknown>).scratch;
+      const from = given && typeof given === 'object' ? (given as { from?: unknown }).from : undefined;
+      payload = { ...(payload as Record<string, unknown>), scratch: { sizeGb: scratch.sizeGb, ...(typeof from === 'string' ? { from } : {}) } };
+    }
   }
   if (args.sandboxId && args.visibilityTimeoutS === undefined && VOL_FLUSH_OPS.has(args.op)) {
     if (volRw === undefined && args.op === 'sandbox.delete') {

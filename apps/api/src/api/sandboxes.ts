@@ -73,7 +73,7 @@ import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCap
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled, exclusiveMountsEnabled } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
@@ -118,6 +118,7 @@ import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { rootDiskFor, withRootDisks } from '../vol/rootDisk';
+import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
 import { hostMeetsVol, insertMountRows, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHosts, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
@@ -568,6 +569,13 @@ const CreateBody = z.object({
   // Boot from a volume instead of a copy of the template: true makes one from
   // the template, {"volume": name} boots an existing one (vol/rootVolume.ts).
   root_volume: z.union([z.boolean(), z.object({ volume: z.union([z.string().min(1), z.literal(true)]), delete_with_sandbox: z.boolean().optional() })]).optional(),
+  // A never-saved local disk at /scratch for rebuildable data (caches, package
+  // stores, node_modules, build output, Docker, dev databases), in GiB. Only
+  // with root_volume, behind flags.scratch_disk_enabled (scratchDisk.ts).
+  // scratch_from: a sandbox whose scratch disk is copied when this one lands on
+  // its host (a fork); empty otherwise.
+  scratch_gb: z.number().int().min(0).max(400).optional(),
+  scratch_from: z.string().min(1).max(128).optional(),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
   // Auto-lifecycle — the sole description of a sandbox's lifecycle. 0 = disabled
   // (never make that transition). Omitted fields fall back to the defaults in the
@@ -1800,6 +1808,14 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
   }
   if (carried && Object.keys(carried).length) body.volumes = carried;
   else if (opts.volumes !== undefined) body.volumes = opts.volumes;
+  // A scratch disk of the same size, copied from the source's when the copy
+  // lands on its host (preferred; scratchDisk.ts), empty anywhere else.
+  // Rebuildable by definition, so a copy elsewhere starting empty is correct.
+  const srcScratch = await scratchDiskFor(sbx as any);
+  if (srcScratch && scratchDiskEnabled(sbx.orgId)) {
+    body.scratch_gb = srcScratch.size_gb;
+    if (srcScratch.state !== 'evicted') body.scratch_from = sbx.id;
+  }
   if (opts.name !== undefined) body.name = opts.name;
   if (sbx.region) body.region = sbx.region;
   // The same parent a memory fork/clone gets (confinedCopyParent). Left to the
@@ -3838,6 +3854,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }
 
+    // Scratch disk (scratchDisk.ts): validated before placement so a copy from
+    // another sandbox (scratch_from, a fork) prefers that sandbox's host, the
+    // only place its file can be copied from.
+    let scratchReq: Awaited<ReturnType<typeof parseScratchCreate>> = null;
+    try { scratchReq = await parseScratchCreate(auth.orgId, raw); }
+    catch (e: any) {
+      if (e instanceof ScratchError) return err(c, e.status, e.code, e.message);
+      throw e;
+    }
+    if (scratchReq?.fromHostId) {
+      const fromHost = scratchReq.fromHostId;
+      mountNeeds = { ...mountNeeds, preferHostIds: [fromHost, ...(mountNeeds.preferHostIds ?? []).filter((h) => h !== fromHost)] };
+    }
+
     type SpawnOutcome =
       | { kind: 'inflight_exceeded'; inflight: number; cap: number }
       | { kind: 'pool_exceeded';     resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number }
@@ -4443,6 +4473,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // back (same transaction) into the sandbox.create payload's volMounts.
       if (preparedMounts.length) await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id);
       if (preparedMounts.length) await (await import('../vol/rootVolume')).assertSingleWriter(tx, preparedMounts, sbxId);
+      // The scratch disk's row, on this host. enqueueHostCommand reads it back
+      // (same transaction) into the boot payload's `scratch`.
+      if (scratchReq) await insertScratchRow(tx, { sandboxId: sbxId, orgId: auth.orgId, createdBy: auth.userId ?? null, sizeGb: scratchReq.sizeGb, hostId: placement.hostId });
       // The `egress` bytes the host applies to the TAP before the VM starts.
       //
       // The EFFECTIVE policy, not the tenant's: the transform rules and domains
@@ -4506,7 +4539,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // region exists this is what stops a US host resolving an
               // EU-built key against the wrong bucket.
               manifestS3Bucket: manifestBucketForPlacement ?? undefined,
-              totalSizeBytes: tpl.totalSizeBytes ?? undefined },
+              totalSizeBytes: tpl.totalSizeBytes ?? undefined,
+              // The size comes from the row (enqueueHostCommand); `from` only on
+              // this first boot: the host copies that sandbox's file when it
+              // holds it, and starts empty otherwise.
+              ...(scratchReq?.from ? { scratch: { sizeGb: scratchReq.sizeGb, from: scratchReq.from } } : {}) },
       }, tx);
       // On the collapsed plain path the sandbox INSERT + watermark were deferred
       // above; await them together with the enqueue so all three travel as one
@@ -4929,7 +4966,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }
     // root_disk: one batched lookup for the page (vol/rootDisk.ts).
-    const out = await withRootDisks((rows as any[]).map(withPublicRegion) as any[]);
+    const out = await withScratchDisks(await withRootDisks((rows as any[]).map(withPublicRegion) as any[]));
 
     // Multi-region organizations see one list automatically, preserving the
     // existing response shape. EU-only organizations stay local. regions=local
@@ -4969,7 +5006,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       eq(sandboxes.orgId, sbx.orgId),
       sqlExpr`deleted_at IS NULL`,
     )!, limit, offset);
-    return c.json(await withRootDisks((rows as any[]).map(withPublicRegion) as any[]));
+    return c.json(await withScratchDisks(await withRootDisks((rows as any[]).map(withPublicRegion) as any[])));
   })
 
   // GET /v1/sandboxes/:id — and, with ?include_deleted=true, a tombstoned row
@@ -5027,14 +5064,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     //   - the volume mounts, only where Volumes v1 is on for the org
     //   - root_disk: whether a box booting from a volume is saving its disk
     //     (vol/rootDisk.ts) — a disk that stopped saving must be loud here
-    const [tpl, fresh, mounts, rootDisk] = await Promise.all([
+    //   - scratch_disk: the never-saved local disk at /scratch, if any (scratchDisk.ts)
+    const [tpl, fresh, mounts, rootDisk, scratchDisk] = await Promise.all([
       sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
       freshenReadinessIfPending(sbx as any),
       volV1Enabled(sbx.orgId) ? sandboxMounts(sbx.id) : Promise.resolve(null),
       safeRootDisk(sbx.id),
+      scratchDiskFor(sbx as any),
     ]);
     if (tpl !== null) (fresh as any).templateName = tpl;
-    const body = { ...withPublicRegion(fresh), root_disk: rootDisk };
+    const body = { ...withPublicRegion(fresh), root_disk: rootDisk, scratch_disk: scratchDisk };
     return c.json(mounts ? { ...body, volume_mounts: mounts } : body);
   })
 

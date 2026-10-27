@@ -333,6 +333,17 @@ class Type(Enum):
     ephemeral = 'ephemeral'
 
 
+class ScratchDisk(BaseModel):
+    """
+    A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it.
+    """
+    size_gb: int = Field(..., description='Its size in GiB (the most it can hold).')
+    allocated_bytes: int = Field(..., description='Bytes it actually holds on its host, as last reported. Billed by this.')
+    host_id: str | None = Field(..., description='The host that holds it. A start prefers this host; a start elsewhere begins with an empty disk.')
+    state: str = Field(..., description='pending, present or evicted. pending: not yet reported by its host; present: on its host; evicted: gone (stopped 7 days, host disk pressure, or a start elsewhere), the next start makes a new empty one.')
+    expires_at: str | None = Field(..., description="When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs.")
+
+
 class RootDiskWarning(BaseModel):
     code: str = Field(..., description="Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet).")
     message: str = Field(..., description='A sentence for humans that leads with the consequence and says how to recover.')
@@ -889,3 +900,4 @@ class SandboxState(BaseModel):
     autoResume: bool | None = Field(None, description='Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.')
     volume_mounts: list[VolumeMount] | None = Field(None, description='Present when Volumes are enabled for the org.')
     root_disk: RootDisk | None = Field(None, description="The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved.")
+    scratch_disk: ScratchDisk | None = Field(None, description="The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none.")

@@ -4779,6 +4779,39 @@ export const volumeBillingIntervals = pgTable('volume_billing_intervals', {
   pending: index('volume_billing_intervals_pending_idx').on(t.lastAttemptAt, t.settledThrough, t.id),
 }));
 
+/**
+ * A sandbox's scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md §2-§3): a
+ * sparse file on ONE host's data root (<data root>/scratch/<sandbox id>.img),
+ * attached as a second virtio-blk disk (serial pt-scratch) and mounted at
+ * /scratch. Never versioned, never replicated: a host loss or an eviction
+ * loses it and the sandbox rebuilds it. One row per sandbox; `id` is the
+ * sandbox id (the volume meter keys every resource by `id`).
+ *
+ * state: pending (asked for, no host has reported the file yet), present
+ * (the host that holds it last reported it), evicted (that host dropped it:
+ * 7 days stopped, disk pressure, or the sandbox started elsewhere; the next
+ * boot makes a new empty one), deleted (its sandbox is deleted).
+ *
+ * Billed by the volume meter (volume_billing_record, resource_kind 'scratch')
+ * on allocated_bytes while state = 'present'.
+ */
+export const sandboxScratchDisks = pgTable('sandbox_scratch_disks', {
+  id:             text('id').primaryKey(),             // the sandbox id
+  orgId:          text('org_id').notNull().references(() => bauthOrganization.id),
+  createdBy:      text('created_by'),
+  sizeGb:         integer('size_gb').notNull(),
+  hostId:         text('host_id'),
+  state:          text('state').notNull().default('pending'),
+  allocatedBytes: bigint('allocated_bytes', { mode: 'number' }).notNull().default(0),
+  createdAt:      timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  reportedAt:     timestamp('reported_at', { withTimezone: true }),
+  updatedAt:      timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  stateCk: check('sandbox_scratch_disks_state_ck', sql`${t.state} in ('pending','present','evicted','deleted')`),
+  sizeCk:  check('sandbox_scratch_disks_size_ck', sql`${t.sizeGb} between 1 and 400`),
+  hostIdx: index('sandbox_scratch_disks_host_idx').on(t.hostId).where(sql`${t.state} in ('pending','present')`),
+}));
+
 /** Frozen settings at a moment. Settlement reads the epoch covering the slice,
  *  so changing a price never reprices history. */
 // legacy: dropped in a later contract migration

@@ -1509,6 +1509,8 @@ export interface components {
             volume_mounts?: components["schemas"]["VolumeMount"][];
             /** @description The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved. */
             root_disk?: components["schemas"]["RootDisk"] | null;
+            /** @description The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none. */
+            scratch_disk?: components["schemas"]["ScratchDisk"] | null;
         };
         /** @description Whether a sandbox that boots from a volume is saving its disk. */
         RootDisk: {
@@ -1526,6 +1528,19 @@ export interface components {
             unsaved_age_s?: number | null;
             /** @description The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org. */
             backpressure?: boolean;
+        };
+        /** @description A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it. */
+        ScratchDisk: {
+            /** @description Its size in GiB (the most it can hold). */
+            size_gb: number;
+            /** @description Bytes it actually holds on its host, as last reported. Billed by this. */
+            allocated_bytes: number;
+            /** @description The host that holds it. A start prefers this host; a start elsewhere begins with an empty disk. */
+            host_id: string | null;
+            /** @description pending, present or evicted. pending: not yet reported by its host; present: on its host; evicted: gone (stopped 7 days, host disk pressure, or a start elsewhere), the next start makes a new empty one. */
+            state: string;
+            /** @description When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs. */
+            expires_at: string | null;
         };
         RootDiskWarning: {
             /** @description Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet). */
@@ -3158,6 +3173,10 @@ export interface operations {
                     ram_mb?: number;
                     /** @description At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume). */
                     disk_gb?: number;
+                    /** @description A scratch disk of this many GiB at /scratch: never saved or replicated, for caches, package stores, node_modules, build output, Docker and dev databases. Only with root_volume, and only where scratch disks are enabled for the organization. Billed by the bytes it holds. 0 or omitted: none. */
+                    scratch_gb?: number;
+                    /** @description A sandbox of this organization whose scratch disk this one starts as a copy of, when it is placed on the same host (preferred); empty otherwise. Needs scratch_gb. */
+                    scratch_from?: string;
                     gpus?: number;
                     env?: {
                         [key: string]: string;

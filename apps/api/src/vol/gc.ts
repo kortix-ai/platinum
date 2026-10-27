@@ -825,6 +825,12 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     t.unref?.();
   };
   every(60_000, 'reapers', runReapers);
+  // Scratch disks (scratchDisk.ts): rows of deleted sandboxes, and rows a lost
+  // host stopped reporting, stop billing.
+  every(60_000, 'scratch-sweep', async () => {
+    const r = await (await import('../scratchDisk')).sweepScratchDisks();
+    if (r.deleted || r.stale) console.log(`[scratch] sweep: deleted=${r.deleted} stale=${r.stale}`);
+  });
   // Where this region's volumes live, for every other region (vol/directory.ts).
   // The first pass is the backfill; later passes repair missed best-effort writes.
   const directory = async () => {
