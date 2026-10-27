@@ -41,6 +41,10 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/commands/release-claims',
   // Which stopped sandboxes may drop their local memory image (stopsnap_evict.go).
   'POST /internal/hosts/:hostId/evictable-stop-snaps',
+  // Scratch disks (scratch_disk.go): which stopped sandboxes' scratch files
+  // this host may evict under disk pressure, and which it evicted.
+  'POST /internal/hosts/:hostId/evictable-scratch',
+  'POST /internal/hosts/:hostId/scratch/evicted',
   // The host's claimed guest-IP set, for the CP to diff against its own view and
   // clear stale claims (claimedGuestIps.ts, added with #1533). Missing here it
   // 403'd every refresh, so the guest-IP RECONCILIATION half of #1533 never ran
