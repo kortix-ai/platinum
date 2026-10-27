@@ -35,6 +35,11 @@ pub fn write_to(path: &Path, p: &LinkPolicy) -> io::Result<()> {
 /// no idea of this computer's cwd). `.`/`..` folded lexically, so the part
 /// that does not exist yet can never climb back out.
 pub(crate) fn expand(p: &str, home: &Path) -> PathBuf {
+    if let Some(rest) = p.strip_prefix(super::protocol::TMPDIR_ROOT) {
+        if rest.is_empty() || rest.starts_with('/') {
+            return normalize(&temp_dir().join(rest.trim_start_matches('/')));
+        }
+    }
     let raw = if p == "~" {
         home.to_path_buf()
     } else if let Some(rest) = p.strip_prefix("~/") {
@@ -43,6 +48,34 @@ pub(crate) fn expand(p: &str, home: &Path) -> PathBuf {
         home.join(p) // absolute `p` replaces `home`
     };
     normalize(&raw)
+}
+
+/// A policy root (`~/x`, `$TMPDIR`) as a path here, symlinks not resolved.
+pub fn expand_root(p: &str, home: &Path) -> PathBuf {
+    expand(p, home)
+}
+
+/// This user's temp folder here: `$TMPDIR` (what the user's shell has, and
+/// a fixture's), else macOS's per-user one (`confstr`, the same folder
+/// launchd gives every app: screenshots dragged into a terminal live in its
+/// `TemporaryItems`), else `/tmp`.
+pub fn temp_dir() -> PathBuf {
+    if let Some(t) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(t);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = vec![0u8; 1024];
+        // SAFETY: confstr writes at most buf.len() bytes, NUL included.
+        let n = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 1 && n <= buf.len() {
+            buf.truncate(n - 1);
+            if let Ok(s) = String::from_utf8(buf) {
+                return PathBuf::from(s);
+            }
+        }
+    }
+    PathBuf::from("/tmp")
 }
 
 fn normalize(p: &Path) -> PathBuf {
@@ -105,40 +138,101 @@ pub(crate) fn resolve(p: &Path) -> io::Result<PathBuf> {
 /// its nearest existing ancestor) and inside an allowed root, else
 /// [`LinkError::Denied`] naming the flag that would allow it.
 pub fn allowed_path(policy: &LinkPolicy, p: &str, for_write: bool, home: &Path) -> Result<PathBuf, LinkError> {
-    if for_write && !policy.write {
-        return Err(LinkError::Denied("writing to this computer is not allowed (ptxp link --allow-write)".into()));
-    }
     if p.contains('\0') {
         return Err(LinkError::Denied("a path with a NUL byte".into()));
     }
-    let roots: Vec<PathBuf> = policy.files.iter().filter_map(|r| std::fs::canonicalize(expand(r, home)).ok()).collect();
+    let real = resolve(&expand(p, home))?;
+    check(policy, p, &real, for_write, home)?;
+    Ok(real)
+}
+
+/// [`allowed_path`] for the entry itself: its folder resolved, its last
+/// component not followed (`fs.lstat` shows a symlink as a symlink; what it
+/// points to is checked when something reads through it).
+pub fn allowed_entry(policy: &LinkPolicy, p: &str, for_write: bool, home: &Path) -> Result<PathBuf, LinkError> {
+    if p.contains('\0') {
+        return Err(LinkError::Denied("a path with a NUL byte".into()));
+    }
+    let full = expand(p, home);
+    let real = match (full.parent(), full.file_name()) {
+        (Some(dir), Some(name)) => resolve(dir)?.join(name),
+        _ => resolve(&full)?,
+    };
+    check(policy, p, &real, for_write, home)?;
+    Ok(real)
+}
+
+/// One root boxes may reach, resolved, and whether they may write under it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Root {
+    pub path: PathBuf,
+    pub write: bool,
+    /// The policy entry it came from (`~`, `$TMPDIR`).
+    pub from: String,
+}
+
+/// Every root that exists here: `files` (writable when `write`) and
+/// `read_only` (never). A folder in both is writable.
+pub fn roots(policy: &LinkPolicy, home: &Path) -> Vec<Root> {
+    let mut out: Vec<Root> = Vec::new();
+    let list = policy.files.iter().map(|r| (r, policy.write)).chain(policy.read_only.iter().map(|r| (r, false)));
+    for (r, write) in list {
+        let Ok(path) = std::fs::canonicalize(expand(r, home)) else { continue };
+        match out.iter_mut().find(|x| x.path == path) {
+            Some(x) => x.write |= write,
+            None => out.push(Root { path, write, from: r.clone() }),
+        }
+    }
+    out
+}
+
+/// Where writes may land: `write_files` resolved (empty: anywhere writable).
+pub fn write_under(policy: &LinkPolicy, home: &Path) -> Vec<PathBuf> {
+    policy.write_files.iter().filter_map(|r| resolve(&expand(r, home)).ok()).collect()
+}
+
+/// An entry a box never reads (held back, or a login or key), whose
+/// listing shows its name only.
+pub fn hidden(policy: &LinkPolicy, real: &Path, home: &Path) -> bool {
+    policy.deny.iter().any(|d| resolve(&expand(d, home)).is_ok_and(|d| real.starts_with(&d))) || protected(real, false, home).is_some()
+}
+
+fn check(policy: &LinkPolicy, p: &str, real: &Path, for_write: bool, home: &Path) -> Result<(), LinkError> {
+    if for_write && !policy.write {
+        return Err(LinkError::Denied("writing to this computer is not allowed (ptxp link --allow-write)".into()));
+    }
+    let roots = roots(policy, home);
     if roots.is_empty() {
-        let why = if policy.files.is_empty() {
+        let why = if policy.files.is_empty() && policy.read_only.is_empty() {
             "boxes may not reach files on this computer (ptxp link --allow-files ~)".to_string()
         } else {
-            format!("none of the folders boxes may reach exists here ({})", policy.files.join(", "))
+            format!("none of the folders boxes may reach exists here ({})", policy.files.iter().chain(&policy.read_only).cloned().collect::<Vec<_>>().join(", "))
         };
         return Err(LinkError::Denied(why));
     }
-    let real = resolve(&expand(p, home))?;
     // Path::starts_with compares whole components: ~/Projects-evil is not under ~/Projects.
-    if !roots.iter().any(|r| real.starts_with(r)) {
-        return Err(LinkError::Denied(format!("{p} is outside what boxes may reach ({})", policy.files.join(", "))));
+    let under: Vec<&Root> = roots.iter().filter(|r| real.starts_with(&r.path)).collect();
+    if under.is_empty() {
+        let all: Vec<String> = policy.files.iter().chain(&policy.read_only).cloned().collect();
+        return Err(LinkError::Denied(format!("{p} is outside what boxes may reach ({})", all.join(", "))));
+    }
+    if for_write && !under.iter().any(|r| r.write) {
+        return Err(LinkError::Denied(format!("{p} is read-only for boxes ({})", under.iter().map(|r| r.from.as_str()).collect::<Vec<_>>().join(", "))));
     }
     if policy.deny.iter().any(|d| resolve(&expand(d, home)).is_ok_and(|d| real.starts_with(&d))) {
         return Err(LinkError::Denied(format!("{p}: held back on this computer when you moved (ptxp link --status lists them)")));
     }
-    if let Some(why) = protected(&real, for_write, home) {
+    if let Some(why) = protected(real, for_write, home) {
         return Err(LinkError::Denied(format!("{p}: {why}; no policy allows it")));
     }
     if for_write && !policy.write_files.is_empty() {
-        let w: Vec<PathBuf> = policy.write_files.iter().filter_map(|r| resolve(&expand(r, home)).ok()).collect();
+        let w = write_under(policy, home);
         if !w.iter().any(|r| real.starts_with(r)) {
             let to = policy.write_files.join(", ");
             return Err(LinkError::Denied(format!("boxes may write only to {to} here (ptxp link --allow-write)")));
         }
     }
-    Ok(real)
+    Ok(())
 }
 
 /// Logins and keys under the home that are never read from a box: other

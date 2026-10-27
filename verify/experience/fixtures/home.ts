@@ -125,6 +125,9 @@ function stubs(bin: string, logs: string, ghToken: string, ghLogin: string, keyc
     'case "$1" in',
     `  copy) cat > ${L}/clipboard ;;`,
     `  paste) cat ${L}/clipboard 2>/dev/null ;;`,
+    // The computer's clipboard as types and a PNG (R30: xclip/wl-paste on a box).
+    `  targets) cat ${L}/clip-targets 2>/dev/null ;;`,
+    `  paste-image) cat ${L}/clip-image ;;`,
     '  *) exit 2 ;;',
     'esac',
   ].join('\n'));

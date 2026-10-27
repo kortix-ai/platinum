@@ -49,6 +49,9 @@ pub struct Opts {
     pub ports: Option<PortsFn>,
     /// How often /ports and /link carry a heartbeat.
     pub heartbeat: Duration,
+    /// Serve the computer's files at `/mac` (macfs/): on a box, unless
+    /// `PT_MACFS=0`; never in tests that do not ask.
+    pub macfs: Option<super::macfs::Opts>,
 }
 
 impl std::fmt::Debug for Opts {
@@ -70,6 +73,7 @@ impl Default for Opts {
             pidfile: Some(AGENT_PIDFILE.into()),
             ports: None,
             heartbeat: Duration::from_millis(HEARTBEAT_MS),
+            macfs: (Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() && std::env::var("PT_MACFS").as_deref() != Ok("0")).then(super::macfs::Opts::default),
         }
     }
 }
@@ -83,7 +87,13 @@ pub async fn run() -> anyhow::Result<()> {
 /// [`run`], with the context writer's options (the `ptxp` binary passes
 /// the API facts; None writes no context file).
 pub async fn run_with(context: Option<super::agent_context::ContextOpts>) -> anyhow::Result<()> {
-    let agent = Agent::bind(Opts::default()).await?;
+    run_full(context, None).await
+}
+
+/// [`run_with`], and where /mac's events go (the binary's metrics log).
+pub async fn run_full(context: Option<super::agent_context::ContextOpts>, recorder: Option<super::macfs::Recorder>) -> anyhow::Result<()> {
+    let mut agent = Agent::bind(Opts::default()).await?;
+    agent.recorder = recorder;
     eprintln!("{} link agent on :{AGENT_PORT} and {SOCKET_PATH}", super::clock());
     let pidfile = agent.opts.pidfile.clone();
     let socket = agent.opts.socket.clone();
@@ -105,10 +115,109 @@ pub async fn run_with(context: Option<super::agent_context::ContextOpts>) -> any
 #[derive(Default)]
 struct Hub {
     link: Option<(u64, mpsc::UnboundedSender<Message>)>,
-    pending: HashMap<u64, (u64, oneshot::Sender<Response>)>,
+    pending: HashMap<u64, (u64, oneshot::Sender<Reply>)>,
+    /// When the computer last said anything on /link.
+    seen: Option<std::time::Instant>,
+    /// The current /link's computer sends heartbeats (a newer daemon): its
+    /// silence then means it is gone.
+    beating: bool,
 }
 
-struct State {
+/// The computer's answer, and the bytes of a binary one (`fs.pread`).
+#[derive(Debug)]
+pub struct Reply {
+    pub resp: Response,
+    pub data: Vec<u8>,
+}
+
+/// Why a request to the computer got no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskError {
+    /// No /link right now.
+    NotConnected,
+    /// The /link that carried it closed.
+    Gone,
+    Timeout,
+    /// It sent heartbeats, then stopped (a computer killed or asleep behind
+    /// an edge that keeps the socket open).
+    Quiet,
+}
+
+impl AskError {
+    pub fn text(self) -> &'static str {
+        match self {
+            AskError::NotConnected => NOT_CONNECTED,
+            AskError::Gone => "the computer went away",
+            AskError::Timeout => "the computer did not answer in time",
+            AskError::Quiet => "your computer stopped answering (no heartbeat): open a terminal with `ptxp attach` (or run `ptxp link`) on it",
+        }
+    }
+}
+
+/// One request to the computer over /link, waiting at most `wait`.
+pub(crate) async fn ask(st: &State, op: Op, args: serde_json::Value, wait: Duration) -> Result<Reply, AskError> {
+    let id = st.seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let (tx, mut rx) = oneshot::channel();
+    let quiet = |hub: &Hub| hub.beating && hub.seen.is_some_and(|t| t.elapsed() > super::protocol::COMPUTER_QUIET);
+    {
+        let mut hub = st.hub.lock().unwrap();
+        let Some((g, link)) = hub.link.clone() else { return Err(AskError::NotConnected) };
+        if quiet(&hub) {
+            return Err(AskError::Quiet);
+        }
+        let msg = serde_json::to_string(&Request { id, op, args }).unwrap_or_default();
+        if link.send(Message::Text(msg.into())).is_err() {
+            return Err(AskError::NotConnected);
+        }
+        hub.pending.insert(id, (g, tx));
+    }
+    let deadline = tokio::time::Instant::now() + wait;
+    let r = loop {
+        tokio::select! {
+            r = &mut rx => break r.map_err(|_| AskError::Gone),
+            _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(250))) => {
+                if tokio::time::Instant::now() >= deadline {
+                    break Err(AskError::Timeout);
+                }
+                if quiet(&st.hub.lock().unwrap()) {
+                    break Err(AskError::Quiet);
+                }
+            }
+        }
+    };
+    if r.is_err() {
+        st.hub.lock().unwrap().pending.remove(&id);
+    }
+    r
+}
+
+/// The agent's request path as /mac uses it (macfs.rs).
+pub(crate) struct LinkRemote(pub Arc<State>);
+
+impl super::macfs::Remote for LinkRemote {
+    fn call(&self, op: Op, args: serde_json::Value, wait: Duration) -> super::macfs::Pending {
+        let st = self.0.clone();
+        Box::pin(async move {
+            match ask(&st, op, args, wait).await {
+                Ok(r) if r.resp.ok => Ok((r.resp.result.unwrap_or(serde_json::Value::Null), r.data)),
+                Ok(r) => Err(super::macfs::RemoteError::Answer(r.resp.error.unwrap_or_else(|| "failed".into()))),
+                Err(e) => Err(super::macfs::RemoteError::Link(e)),
+            }
+        })
+    }
+    fn connected(&self) -> bool {
+        self.0.hub.lock().unwrap().link.is_some()
+    }
+    fn quiet_for(&self) -> Option<Duration> {
+        let hub = self.0.hub.lock().unwrap();
+        hub.seen.filter(|_| hub.beating && hub.link.is_some()).map(|t| t.elapsed())
+    }
+    fn link_gen(&self) -> u64 {
+        self.0.hub.lock().unwrap().link.as_ref().map(|(g, _)| *g).unwrap_or(0)
+    }
+}
+
+pub(crate) struct State {
     opts: Opts,
     hub: Mutex<Hub>,
     seq: AtomicU64,
@@ -127,6 +236,8 @@ struct State {
     /// The relays up: port → their accept tasks.
     relays: Mutex<HashMap<u16, Vec<tokio::task::JoinHandle<()>>>>,
     relay_kick: tokio::sync::Notify,
+    /// `/mac`, when this agent serves it.
+    macfs: std::sync::OnceLock<Arc<super::macfs::Core>>,
 }
 
 impl State {
@@ -145,6 +256,7 @@ pub struct Agent {
     opts: Opts,
     tcp: TcpListener,
     unix: UnixListener,
+    recorder: Option<super::macfs::Recorder>,
 }
 
 impl Agent {
@@ -175,7 +287,7 @@ impl Agent {
             std::fs::write(&tmp, format!("{}\n", std::process::id()))?;
             std::fs::rename(&tmp, p)?;
         }
-        Ok(Agent { opts, tcp, unix })
+        Ok(Agent { opts, tcp, unix, recorder: None })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -228,14 +340,22 @@ impl Agent {
             relay_want: Mutex::default(),
             relays: Mutex::default(),
             relay_kick: tokio::sync::Notify::new(),
+            macfs: std::sync::OnceLock::new(),
         });
         tokio::spawn(relayer(st.clone()));
+        if let Some(o) = st.opts.macfs.clone() {
+            let core = super::macfs::Core::new(Arc::new(LinkRemote(st.clone())), o);
+            core.set_recorder(self.recorder.clone());
+            let _ = st.macfs.set(core.clone());
+            tokio::spawn(super::macfs::run(core));
+        }
         if let Some(o) = context {
             let s3 = st.clone();
             let link: Arc<dyn Fn() -> super::agent_context::Link + Send + Sync> = Arc::new(move || super::agent_context::Link {
                 connected: s3.hub.lock().unwrap().link.is_some(),
                 ports: (s3.read)().into_iter().filter(|p| !not_forwarded(*p)).collect(),
                 forwarded: s3.tables().into_iter().next().map(|t| t.ports).unwrap_or_default(),
+                mac_fs: s3.macfs.get().is_some_and(|m| m.is_mounted()),
             });
             tokio::spawn(super::agent_context::run(o, link, st.kick.clone()));
         }
@@ -584,7 +704,12 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     let id = st.gens.fetch_add(1, Ordering::Relaxed) + 1;
     let (out, mut queue) = mpsc::unbounded_channel::<Message>();
     let hb_out = out.clone();
-    let old = st.hub.lock().unwrap().link.replace((id, out));
+    let old = {
+        let mut hub = st.hub.lock().unwrap();
+        hub.seen = Some(std::time::Instant::now());
+        hub.beating = false;
+        hub.link.replace((id, out))
+    };
     if let Some((_, old)) = old {
         let _ = old.send(Message::Close(Some(CloseFrame { code: CloseCode::Library(4000), reason: "replaced".into() })));
     }
@@ -600,14 +725,30 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     };
     let reader = async {
         while let Some(Ok(m)) = rx.next().await {
-            let text = match m {
-                Message::Text(t) => t.to_string(),
-                Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
+            {
+                let mut hub = st.hub.lock().unwrap();
+                if hub.link.as_ref().is_some_and(|(g, _)| *g == id) {
+                    hub.seen = Some(std::time::Instant::now());
+                }
+            }
+            let reply = match m {
+                Message::Text(t) if super::protocol::parse_heartbeat(&t).is_some() => {
+                    let mut hub = st.hub.lock().unwrap();
+                    if hub.link.as_ref().is_some_and(|(g, _)| *g == id) {
+                        hub.beating = true;
+                    }
+                    continue;
+                }
+                Message::Text(t) => serde_json::from_str::<Response>(&t).ok().map(|resp| Reply { resp, data: Vec::new() }),
+                Message::Binary(b) => match super::protocol::parse_bin_frame(&b) {
+                    Some((resp, data)) => Some(Reply { resp, data: data.to_vec() }),
+                    None => serde_json::from_slice::<Response>(&b).ok().map(|resp| Reply { resp, data: Vec::new() }),
+                },
                 Message::Close(_) => break,
                 _ => continue,
             };
-            let Ok(r) = serde_json::from_str::<Response>(&text) else { continue };
-            if let Some((_, waiter)) = st.hub.lock().unwrap().pending.remove(&r.id) {
+            let Some(r) = reply else { continue };
+            if let Some((_, waiter)) = st.hub.lock().unwrap().pending.remove(&r.resp.id) {
                 let _ = waiter.send(r);
             }
         }
@@ -633,7 +774,7 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     let gone: Vec<u64> = hub.pending.iter().filter(|(_, (g, _))| *g == id).map(|(k, _)| *k).collect();
     for k in gone {
         if let Some((_, w)) = hub.pending.remove(&k) {
-            let _ = w.send(Response::err(k, "the computer went away"));
+            let _ = w.send(Reply { resp: Response::err(k, "the computer went away"), data: Vec::new() });
         }
     }
 }
@@ -673,32 +814,29 @@ async fn handle_local(st: &State, line: &str) -> Response {
         let tables = st.tables();
         // Box port → this computer's port, from the newest computer's table.
         let forwarded: serde_json::Map<String, serde_json::Value> = tables.first().map(|t| t.ports.iter().map(|r| (r.box_port.to_string(), json!(r.local_port))).collect()).unwrap_or_default();
-        let mut v = json!({ "connected": connected, "ports": ports, "tables": tables });
+        let mac_fs = st.macfs.get().is_some_and(|m| m.is_mounted());
+        let mut v = json!({ "connected": connected, "ports": ports, "tables": tables, "mac_fs": mac_fs });
         if !tables.is_empty() {
             v["forwarded"] = serde_json::Value::Object(forwarded);
         }
         return Response::ok(0, v);
     }
-    let id = st.seq.fetch_add(1, Ordering::Relaxed) + 1;
-    let (tx, rx) = oneshot::channel();
-    {
-        let mut hub = st.hub.lock().unwrap();
-        let Some((g, link)) = hub.link.clone() else { return Response::err(0, NOT_CONNECTED) };
-        let msg = serde_json::to_string(&Request { id, op: q.op, args: q.args }).unwrap_or_default();
-        if link.send(Message::Text(msg.into())).is_err() {
-            return Response::err(0, NOT_CONNECTED);
-        }
-        hub.pending.insert(id, (g, tx));
+    if q.op == Op::MacfsStatus {
+        let v = st.macfs.get().map(|m| m.status()).unwrap_or_else(|| json!({ "mounted": false, "why": "/mac is not served by this agent" }));
+        return Response::ok(0, v);
     }
-    match tokio::time::timeout(q.op.timeout(), rx).await {
-        Ok(Ok(mut r)) => {
-            r.id = 0;
-            r
+    match ask(st, q.op, q.args, q.op.timeout()).await {
+        Ok(Reply { mut resp, data }) => {
+            resp.id = 0;
+            // A binary answer over the line protocol: its bytes as base64.
+            if !data.is_empty() || (resp.ok && matches!(q.op, Op::FsPread | Op::ClipboardRead)) {
+                use base64::Engine as _;
+                let mut v = resp.result.take().unwrap_or_else(|| json!({}));
+                v["b64"] = json!(base64::engine::general_purpose::STANDARD.encode(&data));
+                resp.result = Some(v);
+            }
+            resp
         }
-        Ok(Err(_)) => Response::err(0, "the computer went away"),
-        Err(_) => {
-            st.hub.lock().unwrap().pending.remove(&id);
-            Response::err(0, "the computer did not answer in time")
-        }
+        Err(e) => Response::err(0, e.text()),
     }
 }

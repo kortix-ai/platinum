@@ -1241,11 +1241,18 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   during a copy), `open <url>`, `copy` / `paste` (clipboard; `pbcopy` /
   `pbpaste` on the box), `notify`, and `exec` only when allowed. What is
   allowed is `~/.config/platinum/link.json`, by default:
-  `{ "files": ["~"], "write": true, "write_files": ["~/Desktop", "~/Downloads"], "open": true, "clipboard": true, "paste": false, "exec": false }`.
+  `{ "files": ["~"], "write": true, "write_files": ["~/Desktop", "~/Downloads"], "read_only": ["$TMPDIR"], "open": true, "clipboard": true, "paste": false, "paste_images": true, "exec": false }`.
   `clipboard` is box → this computer (`copy`); `paste` (this computer's
-  clipboard read by a box) is off by default, since people copy passwords and
-  one-time codes, and when on (`ptxp link --allow-paste`) every read shows a
-  notification here. Paths are resolved and must stay under an allowed root
+  clipboard text read by a box) is off by default, since people copy
+  passwords and one-time codes, and when on (`ptxp link --allow-paste`) every
+  read shows a notification here. `paste_images` (an image on this computer's
+  clipboard, as PNG) is on by default (`--deny-paste-images`), each read
+  announced. `read_only` roots are readable and never writable, whatever
+  `write` says: `$TMPDIR` is this user's temp folder (`$TMPDIR`, else macOS's
+  per-user `confstr` folder, `/var/folders/<..>/<..>/T`), where a screenshot
+  dragged into a terminal lives (`…/T/TemporaryItems/NSIRD_screencaptureui_…/`);
+  `--deny-temp` / `--allow-temp` toggle it, `--allow-files none` leaves it, and
+  `ptxp link --status` lists each root as it resolves here. Paths are resolved and must stay under an allowed root
   (symlinks resolved). Whatever the policy says, this computer's Platinum login
   and link files, `~/.ssh`, the Keychains, other providers' logins, production
   env files, browsers' cookie and login stores and the `deny` list (what a move
@@ -1260,6 +1267,89 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   on macOS it carries the quarantine flag. `--allow-write` (anywhere under
   `files`) still means a box can change a repository's source, which runs the
   next time you build or test it here: it is code execution, by design.
+- **`/mac`: this computer's files on the box, at its own paths.** A path the
+  user pastes or drags into a box terminal works there as it is: `cat`,
+  `sha256sum`, an agent's Read tool or an image viewer open
+  `/var/folders/4b/…/T/TemporaryItems/NSIRD_screencaptureui_…/Screenshot ….png`
+  or `/Users/<user>/Projects/x` directly. (The failure this fixes: a screenshot
+  dragged into Claude Code on a box pasted that path and the agent could not
+  read it.)
+  - **The mount.** The box's link agent serves a FUSE filesystem at `/mac`
+    (fuser, pure Rust, no libfuse: the musl build stays static; the guest
+    kernel has `fuse` and `/dev/fuse` 0666, the image has no `fusermount3`).
+    Mounting needs root: the agent (dev) runs `sudo -n ptxp macfs-mount /mac
+    --send <socket>`, which opens `/dev/fuse`, mounts it `allow_other,
+    default_permissions` (root and Docker reach it too, by mode bits) for uid
+    1000, and hands the open device back over a unix socket (SCM_RIGHTS); the
+    agent serves it as dev, never as root. A mount an exited agent left
+    (`ENOTCONN`) is detached first. `/mac` lists only the way down to what the
+    computer shares (`/mac/Users/<user>`, `/mac/private/var/folders/<..>/<..>/T`),
+    plus `/mac/home` → the computer's home and `/mac/var` → `private/var`. A
+    path outside every root is `EACCES` with one line in the agent's log
+    (`/tmp/pt-link.log`, once a minute per path) and the daemon's.
+  - **The same paths.** Box setup links `/Users` → `/mac/Users`,
+    `/var/folders` and `/private/var/folders` → `/mac/private/var/folders`,
+    each only where the box has nothing of its own (the mount helper re-creates
+    them). `/tmp` is never mapped: the box's `/tmp` stays the box's. `$HOME` on
+    the box stays `/home/dev`.
+  - **Policy.** The computer decides every request with the same
+    `allowed_path` as `ptxp local` (symlinks resolved, the never-reachable
+    list, `deny`); `fs.lstat` checks the entry itself, so a symlink to
+    outside shows as a link and reading through it is refused; a listing
+    names a protected entry (`.ssh`, a login) without its size or times.
+    Absolute symlink targets read back under `/mac` (`/etc/hosts` →
+    `/mac/etc/hosts`), never the box's own file. Attributes show the
+    computer's mode bits owned by dev, with the write bits cleared wherever the
+    policy refuses writes (outside `write_files`, read-only roots), so a
+    refused write is `EACCES` from the kernel at once. Writes (create, write,
+    truncate, rename, unlink, mkdir, rmdir) land only where `write` and
+    `write_files` allow; what runs code there (`package.json`, `.git`, rc
+    files) is refused as for `ptxp local cp`.
+  - **Data.** Attributes and listings are trusted 1 s; file data is fetched
+    in 1 MiB blocks (`fs.pread`, answered as a binary frame on `/link`:
+    `\0ptb · json length · JSON · bytes`, no base64, no 100 MB limit) with
+    readahead growing to 8 blocks for a sequential reader, kept in a 192 MiB
+    LRU on the box; a block from another version of the file (mtime or size
+    changed) drops what was cached of it, and an open sees a changed file
+    afresh (no `keep_cache`). File bytes queue behind every other message on
+    the daemon's side, so a `stat` or a heartbeat never waits behind a read. A
+    file opened for writing is spooled on the box (`/tmp/pt-macfs-1000`, 0700)
+    and sent on close or fsync in 4 MiB `fs.write_at` chunks into a part file
+    renamed into place there.
+  - **A dead link never hangs a process.** Not linked: every request is
+    `EIO` at once (`ls /mac` is empty). Every request has a deadline (10 s
+    metadata, 20 s a block). The daemon sends `{"hb":"computer"}` on `/link`
+    every 2 s; once the agent has seen one, 7 s without one fails every request
+    at once, waiting ones included (a killed daemon behind a preview edge that
+    keeps the socket open; WebSocket pings alone may be answered by the edge).
+    The same rule covers `ptxp local` (a Ctrl+V never waits two minutes).
+    Measured on a throwaway box (eu-west, from Belgrade): the first read after
+    the daemon was SIGKILLed failed with EIO in 6.3 s, the next ones in 7 ms,
+    nothing in D state; a 200 MB file streamed byte-exact in 25.9 s (7.7 MB/s,
+    203 block fetches for 805 kernel reads).
+  - **Status and events.** `ptxp local fs status [-o json]`: mounted,
+    connected, the roots (read/write, write only to …, read-only), per
+    operation counts and p50/p99, bytes from the computer, served, written,
+    the cache, the last error. Events: `macfs.read` per file read (ms waited,
+    bytes, blocks fetched and cached), `macfs.write` per upload (ms, bytes),
+    and per minute one `macfs.<op>` per operation (ms = p50, `n`, `errors`,
+    `p99_ms`); never a path or a name.
+  - **Agents know.** `/run/pt/context.md` says "paths from the user's computer
+    work here as-is (/Users/…, /var/folders/… screenshots); /mac is the
+    computer's filesystem; write only where the user allowed" while `/mac` is
+    mounted and linked, and the skill says how.
+- **Clipboard images on a box.** Coding agents on Linux read a pasted image
+  with `xclip`/`wl-paste` (Claude Code 2.1.310 runs `xclip -selection
+  clipboard -t TARGETS -o | grep -E "image/(png|…)"`, then `xclip -selection
+  clipboard -t image/png -o > file`, and `wl-paste -l` / `wl-paste --type
+  image/png` after). Box setup writes `/usr/local/bin/{xclip,wl-paste,wl-copy}`
+  as `exec ptxp local <tool> -- "$@"`; they answer from this computer's
+  clipboard over the link (`clipboard.read`: `TARGETS`, text under `paste`,
+  `image/png` under `paste_images` as a binary frame). On the Mac,
+  `osascript -l JavaScript` reads `NSPasteboard` (PNG, or a TIFF-only board
+  converted), nothing to install. Live: Ctrl+V in Claude Code on a box showed
+  `[Image #1]`. Copying into the shims goes to this computer's clipboard as
+  text (`clipboard`).
 - **Upgrades.** The daemon records its build (version, binary path, size,
   mtime) beside its pidfile; `ptxp`, `attach`, the hook and onboarding replace
   a daemon of another build (or one from before builds were recorded), and a
@@ -1316,7 +1406,8 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
   `ptxp resize`, `up`, `save` (first) and `restore` restart a running daemon,
   and a daemon whose sandbox is gone follows the box's name to its new one.
 - **Events:** `link.prepare` (phases `agent`, `preview`) per prepare,
-  `port.forward` (attrs `port`, `remapped`) per port bound here.
+  `port.forward` (attrs `port`, `remapped`) per port bound here; on a box,
+  `macfs.read`, `macfs.write` and `macfs.<op>` (above).
 - **The web app** (`/ptxp/app`, Ports panel): the exec that lists the box's
   listeners also asks the box's agent for the table the computer pushed
   (`ptxp local ports -o json`), so each port shows `your computer:

@@ -349,3 +349,8 @@ pub async fn url(port: u16) -> anyhow::Result<String> {
 pub async fn share(port: u16, ttl_seconds: u64) -> anyhow::Result<Value> {
     call(Op::Share, json!({ "port": port, "ttl_seconds": ttl_seconds })).await
 }
+
+/// `/mac` on this box: mounted, the roots the computer shares, counters.
+pub async fn fs_status() -> anyhow::Result<Value> {
+    call(Op::MacfsStatus, Value::Null).await
+}

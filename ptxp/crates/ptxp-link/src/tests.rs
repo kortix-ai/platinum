@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::Message;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -30,7 +31,7 @@ fn hooks() -> &'static Path {
         let d = std::env::temp_dir().join(format!("ptxp-link-hooks-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let clip = d.join("clip.sh");
-        std::fs::write(&clip, format!("#!/bin/sh\ncase \"$1\" in copy) cat > '{0}/clip' ;; paste) cat '{0}/clip' ;; esac\n", d.display()))
+        std::fs::write(&clip, format!("#!/bin/sh\ncase \"$1\" in copy) cat > '{0}/clip' ;; paste) cat '{0}/clip' ;; targets) cat '{0}/targets' 2>/dev/null ;; paste-image) cat '{0}/image' ;; esac\n", d.display()))
             .unwrap();
         std::fs::set_permissions(&clip, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::env::set_var("PT_LINK_OPEN_CMD", format!("printf '%s\\n' >> '{}/opened'", d.display()));
@@ -60,8 +61,9 @@ fn home() -> Home {
     Home { _dir: dir, path }
 }
 
+/// No temp root: these fixture homes live inside `$TMPDIR` itself.
 fn policy(files: &[&str], write: bool, exec: bool) -> LinkPolicy {
-    LinkPolicy { files: files.iter().map(|s| s.to_string()).collect(), write, exec, ..LinkPolicy::default() }
+    LinkPolicy { files: files.iter().map(|s| s.to_string()).collect(), write, exec, read_only: vec![], ..LinkPolicy::default() }
 }
 
 fn denied(r: Result<PathBuf, LinkError>) -> String {
@@ -100,8 +102,14 @@ fn default_policy_reaches_nothing() {
 #[test]
 fn nothing_is_reachable_by_default() {
     let h = home();
-    let m = denied(allowed_path(&LinkPolicy::default(), "~/Projects/a.txt", false, &h.path));
+    // By default only the temp folder is (read-only); this fixture home is inside it.
+    let none = LinkPolicy { read_only: vec![], ..LinkPolicy::default() };
+    let m = denied(allowed_path(&none, "~/Projects/a.txt", false, &h.path));
     assert!(m.contains("may not reach files") && m.contains("--allow-files"), "{m}");
+    let d = LinkPolicy::default();
+    assert!(d.files.is_empty() && !d.write && d.read_only == vec!["$TMPDIR".to_string()]);
+    let m = denied(allowed_path(&d, "/etc/hosts", false, &h.path));
+    assert!(m.contains("outside"), "{m}");
 }
 
 #[test]
@@ -435,6 +443,10 @@ async fn agent_rig() -> Rig {
 }
 
 async fn agent_rig_beating(heartbeat: Duration) -> Rig {
+    agent_rig_with(heartbeat, None).await
+}
+
+async fn agent_rig_with(heartbeat: Duration, macfs: Option<super::macfs::Opts>) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let secret = dir.path().join("secret");
     std::fs::write(&secret, format!("{SECRET}\n")).unwrap();
@@ -448,6 +460,7 @@ async fn agent_rig_beating(heartbeat: Duration) -> Rig {
         pidfile: Some(dir.path().join("agent.pid")),
         ports: Some(Arc::new(move || p2.lock().unwrap().clone())),
         heartbeat,
+        macfs,
     };
     let a = Agent::bind(opts).await.unwrap();
     let addr = a.local_addr();
@@ -1564,4 +1577,187 @@ async fn a_burst_against_a_small_backlog_server_completes() {
     eprintln!("burst: {ok}/100 in {:?}, {hung} hung", t0.elapsed());
     assert_eq!((ok, hung), (100, 0));
     channels.iter().for_each(|c| c.abort());
+}
+
+/// /mac's wire, end to end: `fs.roots`, `fs.pread` as binary frames
+/// through a daemon session and the agent (base64 only on the box's own
+/// socket), [`macfs::Core`] reading a multi-block file through all of it,
+/// and a clipboard image.
+#[tokio::test]
+async fn files_and_images_come_back_as_binary_frames() {
+    use super::macfs::{Core, Opts, Pending, Remote, RemoteError};
+    let _clip = CLIPBOARD.lock().await;
+    let h = home();
+    let big: Vec<u8> = (0..(5u32 << 20) + 77).map(|i| (i % 249) as u8).collect();
+    std::fs::write(h.path.join("Projects/big.bin"), &big).unwrap();
+    let rig = agent_rig().await;
+    let s = session(&h.path, policy(&["~/Projects"], true, false));
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    for _ in 0..300 {
+        if local::call_at(&rig.socket, Op::Status, Value::Null).await.unwrap()["connected"] == json!(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let roots = local::call_at(&rig.socket, Op::FsRoots, json!({})).await.unwrap();
+    assert_eq!(roots["roots"][0]["path"], json!(h.path.join("Projects")));
+    assert_eq!(roots["roots"][0]["write"], json!(true));
+    let p = h.path.join("Projects/big.bin").to_string_lossy().into_owned();
+    let v = local::call_at(&rig.socket, Op::FsPread, json!({ "path": p, "offset": 1 << 20, "len": 4 << 20 })).await.unwrap();
+    assert_eq!(B64.decode(v["b64"].as_str().unwrap()).unwrap(), &big[1 << 20..5 << 20]);
+    assert_eq!(v["size"], json!(big.len()));
+    let e = local::call_at(&rig.socket, Op::FsLstat, json!({ "path": h.path.join("secret/key") })).await.unwrap_err().to_string();
+    assert!(e.starts_with("EACCES: "), "{e}");
+
+    /// The box's socket as /mac's remote (the agent's own path is in-process).
+    struct Sock(PathBuf);
+    impl Remote for Sock {
+        fn call(&self, op: Op, args: Value, _wait: Duration) -> Pending {
+            let sock = self.0.clone();
+            Box::pin(async move {
+                match local::call_at(&sock, op, args).await {
+                    Ok(mut v) => {
+                        let data = v.get("b64").and_then(Value::as_str).map(|b| B64.decode(b).unwrap()).unwrap_or_default();
+                        if let Some(o) = v.as_object_mut() {
+                            o.remove("b64");
+                        }
+                        Ok((v, data))
+                    }
+                    Err(e) => Err(RemoteError::Answer(e.to_string())),
+                }
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+    let spool = tempfile::tempdir().unwrap();
+    let core = Core::new(Arc::new(Sock(rig.socket.clone())), Opts { spool: spool.path().to_path_buf(), ..Opts::default() });
+    let mut ino = 1;
+    for part in p.split('/').filter(|x| !x.is_empty()) {
+        ino = core.lookup(ino, part).await.unwrap().attr.ino;
+    }
+    let (fh, _) = core.open(ino, false, false).await.unwrap();
+    let mut got = Vec::new();
+    loop {
+        let b = core.read(fh, got.len() as u64, 128 << 10).await.unwrap();
+        if b.is_empty() {
+            break;
+        }
+        got.extend_from_slice(&b);
+    }
+    core.release(fh).await.unwrap();
+    assert!(got == big, "{} of {} bytes", got.len(), big.len());
+
+    // The clipboard: an image is readable by default, text is not.
+    let png = b"\x89PNG\r\n\x1a\n-fixture-image".to_vec();
+    std::fs::write(hooks().join("image"), &png).unwrap();
+    std::fs::write(hooks().join("targets"), "public.png\npublic.utf8-plain-text\n").unwrap();
+    let t = local::call_at(&rig.socket, Op::ClipboardRead, json!({ "target": "TARGETS" })).await.unwrap();
+    assert_eq!(t["targets"], json!(["image/png"]), "no text targets while paste is off");
+    let img = local::call_at(&rig.socket, Op::ClipboardRead, json!({ "target": "image/png" })).await.unwrap();
+    assert_eq!(B64.decode(img["b64"].as_str().unwrap()).unwrap(), png);
+    let mut told = String::new();
+    for _ in 0..200 {
+        told = std::fs::read_to_string(hooks().join("notified")).unwrap_or_default();
+        if told.contains("read an image from your clipboard") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(told.contains("read an image from your clipboard"), "{told}");
+    let e = local::call_at(&rig.socket, Op::ClipboardRead, json!({ "target": "text/plain" })).await.unwrap_err().to_string();
+    assert!(e.contains("allow-paste"), "{e}");
+    let _ = std::fs::remove_file(hooks().join("targets"));
+    channels.iter().for_each(|c| c.abort());
+}
+
+#[test]
+fn clipboard_types_from_either_side() {
+    let t = |v: &[&str]| answer::clip_types(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(t(&["public.png", "public.tiff"]), answer::ClipTypes { image: true, text: false });
+    assert_eq!(t(&["public.utf8-plain-text", "NSStringPboardType"]), answer::ClipTypes { image: false, text: true });
+    assert_eq!(t(&["image/png", "text/plain"]), answer::ClipTypes { image: true, text: true });
+    assert_eq!(t(&["public.file-url"]), answer::ClipTypes::default());
+}
+
+/// The real macOS path (osascript JXA, nothing installed), on a private
+/// pasteboard: the user's clipboard is never read or written. A TIFF-only
+/// board (what some apps leave) comes back as PNG.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_clipboard_images_read_as_png() {
+    let board = format!("ptxp-test-{}", std::process::id());
+    let put = |script: &str| {
+        let out = std::process::Command::new("osascript").args(["-l", "JavaScript", "-e", script, "--", &board]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let png = b"\x89PNG\r\n\x1a\n-as-given";
+    let b64 = B64.encode(png);
+    put(&format!("ObjC.import('AppKit');function run(a){{var pb=$.NSPasteboard.pasteboardWithName(a[0]);pb.clearContents;pb.setDataForType($.NSData.alloc.initWithBase64EncodedStringOptions('{b64}',0),'public.png');}}"));
+    assert_eq!(answer::types_on(&board).await.unwrap(), answer::ClipTypes { image: true, text: false });
+    assert_eq!(answer::png_on(&board).await.unwrap().unwrap(), png);
+    // A 2x2 TIFF only.
+    put("ObjC.import('AppKit');function run(a){var pb=$.NSPasteboard.pasteboardWithName(a[0]);pb.clearContents;var img=$.NSImage.alloc.initWithSize($.NSMakeSize(2,2));img.lockFocus;$.NSColor.redColor.set;$.NSRectFill($.NSMakeRect(0,0,2,2));img.unlockFocus;pb.setDataForType(img.TIFFRepresentation,'public.tiff');}");
+    let got = answer::png_on(&board).await.unwrap().expect("a PNG from the TIFF");
+    assert!(got.starts_with(b"\x89PNG\r\n\x1a\n"), "{:?}", &got[..8.min(got.len())]);
+    put("ObjC.import('AppKit');function run(a){var pb=$.NSPasteboard.pasteboardWithName(a[0]);pb.clearContents;pb.setStringForType('t','public.utf8-plain-text');}");
+    assert_eq!(answer::types_on(&board).await.unwrap(), answer::ClipTypes { image: false, text: true });
+    assert_eq!(answer::png_on(&board).await.unwrap(), None);
+    put("ObjC.import('AppKit');function run(a){$.NSPasteboard.pasteboardWithName(a[0]).releaseGlobally;}");
+}
+
+/// The computer beats on /link, so /mac on the box can tell a computer that
+/// went quiet (WebSocket pings may be answered by the preview edge alone).
+#[tokio::test]
+async fn the_computers_heartbeat_reaches_the_agent() {
+    let h = home();
+    let spool = tempfile::tempdir().unwrap();
+    let rig = agent_rig_with(Duration::from_millis(HEARTBEAT_MS), Some(super::macfs::Opts { spool: spool.path().to_path_buf(), ..super::macfs::Opts::default() })).await;
+    let st = local::call_at(&rig.socket, Op::MacfsStatus, Value::Null).await.unwrap();
+    assert_eq!((st["connected"].clone(), st["quiet_ms"].clone()), (json!(false), Value::Null));
+    let s = session(&h.path, policy(&["~/Projects"], false, false));
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    let mut quiet = Value::Null;
+    for _ in 0..300 {
+        quiet = local::call_at(&rig.socket, Op::MacfsStatus, Value::Null).await.unwrap()["quiet_ms"].clone();
+        if quiet.is_u64() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(quiet.as_u64().is_some_and(|q| q < 2000), "{quiet}");
+    channels.iter().for_each(|c| c.abort());
+}
+
+/// A computer that beat, then went silent behind an edge that keeps its
+/// socket open (killed, asleep): requests fail once it has been quiet for
+/// [`COMPUTER_QUIET`], not after their own timeout (a Ctrl+V never waits 2 min).
+#[tokio::test]
+async fn a_computer_that_stops_beating_fails_requests_fast() {
+    let rig = agent_rig().await;
+    let mut req = format!("ws://{}/link", rig.addr).into_client_request().unwrap();
+    req.headers_mut().insert(SECRET_HEADER, SECRET.parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws.send(Message::Text(heartbeat("computer").into())).await.unwrap();
+    // Read (and never answer) whatever the agent sends, keeping the socket open.
+    let hold = tokio::spawn(async move { while let Some(Ok(_)) = ws.next().await {} });
+    for _ in 0..100 {
+        if local::call_at(&rig.socket, Op::Status, Value::Null).await.unwrap()["connected"] == json!(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let t = std::time::Instant::now();
+    let e = local::call_at(&rig.socket, Op::ClipboardRead, json!({ "target": "TARGETS" })).await.unwrap_err().to_string();
+    let took = t.elapsed();
+    assert!(e.contains("stopped answering"), "{e}");
+    assert!(took >= COMPUTER_QUIET - Duration::from_millis(500) && took < COMPUTER_QUIET + Duration::from_secs(2), "{took:?}");
+    // And at once after that.
+    let t = std::time::Instant::now();
+    assert!(local::call_at(&rig.socket, Op::Info, Value::Null).await.is_err());
+    assert!(t.elapsed() < Duration::from_millis(200));
+    hold.abort();
 }

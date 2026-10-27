@@ -174,11 +174,20 @@ opens this terminal on a fresh box.
 - `ptxp local status`: is the computer connected, which ports it forwards.
 - `ptxp local open <url>` opens their browser (`$BROWSER` already does this, so
   `gh auth login` and OAuth flows work).
-- Files: `ptxp local ls ~/Downloads`, `ptxp local cat <path>`,
-  `ptxp local cp mac:~/x.csv .`, `ptxp local cp report.pdf mac:~/Desktop/`.
-  By default the box reads the user's home and writes only to `~/Desktop` and
-  `~/Downloads`; their Platinum login, ssh keys and startup files are never
-  reachable. Big files copy in chunks.
+- Files: paths from the user's computer work here as-is (`/Users/…`,
+  `/var/folders/…` screenshots): a path they paste or drag in
+  (`/var/folders/…/T/TemporaryItems/…/Screenshot ….png`) opens with `cat`,
+  your Read tool or an image viewer directly. `/mac` is the computer's
+  filesystem (`/mac/home` is their home); `/tmp` is this box's own. Write
+  only where the user allowed: by default their home is readable, `~/Desktop`
+  and `~/Downloads` writable, the temp folder read-only; anything else is
+  "Permission denied", and their Platinum login, ssh keys and startup files
+  are never reachable. Their computer not linked: reads there fail at once
+  with "Input/output error" (ask them to attach a window). `ptxp local fs
+  status` shows what is shared. Copies: `ptxp local cp mac:~/x.csv .`,
+  `ptxp local cp report.pdf mac:~/Desktop/` (big files in chunks).
+- An image the user copied (Ctrl+V in Claude Code) comes from their
+  computer's clipboard: `xclip` and `wl-paste` here read it.
 - `echo text | ptxp local copy`, `ptxp local notify "done"`; `ptxp local paste`
   only when the user allowed it (`ptxp link --allow-paste` on their computer).
 - `ptxp local exec -- <cmd>` runs on their computer only if they allowed it

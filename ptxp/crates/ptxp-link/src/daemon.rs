@@ -478,6 +478,18 @@ pub async fn ports_live(box_name: &str) -> bool {
     matches!(tokio::time::timeout(Duration::from_secs(2), ask).await, Ok(Ok(true)))
 }
 
+/// A box asked for a path the policy refuses: one line in the daemon's log,
+/// the same path at most once a minute (a tool probing a folder asks often).
+fn refused(label: &str, e: &str) {
+    static SEEN: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    let mut seen = SEEN.get_or_init(Mutex::default).lock().unwrap();
+    seen.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+    if seen.len() < 512 && !seen.contains_key(e) {
+        seen.insert(e.to_string(), Instant::now());
+        log(&format!("{label}: refused a file request: {}", e.trim_start_matches("EACCES: ")));
+    }
+}
+
 pub(crate) fn log(s: &str) {
     eprintln!("{} {s}", clock());
 }
@@ -719,9 +731,16 @@ impl Session {
     async fn drive_inner(self: &Arc<Self>, path: &str, ws: Ws, answered: &mut bool) -> String {
         let (mut tx, mut rx) = ws.split();
         let (out, mut queue) = mpsc::unbounded_channel::<Message>();
+        // File bytes (`fs.pread`) wait behind everything else on /link: a
+        // stat or a heartbeat never queues behind megabytes of a read.
+        let (bulk, mut bulk_queue) = mpsc::unbounded_channel::<Message>();
         let live = self.live;
         let mut ping = tokio::time::interval(live.ping.min(live.heartbeat / 3));
         ping.tick().await;
+        // This computer's own heartbeat on /link: the agent's /mac fails fast
+        // once these stop (WebSocket pings may be answered by the edge alone).
+        let mut beat_out = tokio::time::interval(super::protocol::COMPUTER_BEAT);
+        let beats_out = path == "/link";
         use std::sync::atomic::Ordering::Relaxed;
         let mut last = Instant::now();
         let mut beat = self.beating.load(Relaxed).then_some(last);
@@ -756,15 +775,19 @@ impl Session {
                             self.ports_live.store(true, Relaxed);
                         }
                     } else {
-                        self.on_request(text, out.clone());
+                        self.on_request(text, out.clone(), bulk.clone());
                     }
                 }
-                Some(m) = queue.recv() => {
+                biased_m = async { tokio::select! { biased; m = queue.recv() => m, m = bulk_queue.recv() => m } } => {
+                    let Some(m) = biased_m else { continue };
                     match tokio::time::timeout(SEND_TIMEOUT, tx.send(m)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => return e.to_string(),
                         Err(_) => return "a send did not complete".into(),
                     }
+                }
+                _ = beat_out.tick(), if beats_out => {
+                    let _ = out.send(Message::Text(super::protocol::heartbeat("computer").into()));
                 }
                 _ = ping.tick() => {
                     if last.elapsed() > live.idle {
@@ -792,7 +815,7 @@ impl Session {
         *cur = Some(boot);
     }
 
-    fn on_request(&self, text: String, out: mpsc::UnboundedSender<Message>) {
+    fn on_request(&self, text: String, out: mpsc::UnboundedSender<Message>, bulk: mpsc::UnboundedSender<Message>) {
         let (policy, ports, home) = ((self.policy)(), self.port_map(), self.home.clone());
         let (sharer, label, notify, recheck) = (self.sharer.get().cloned(), self.label.clone(), self.notify, self.recheck.clone());
         tokio::spawn(async move {
@@ -825,9 +848,18 @@ impl Session {
                     Ok(v) => Response::ok(q.id, v),
                     Err(e) => Response::err(q.id, e),
                 },
-                Ok(q) => match answer::answer(&policy, &q, &ports, &home).await {
-                    Ok(v) => Response::ok(q.id, v),
-                    Err(e) => Response::err(q.id, e),
+                Ok(q) => match answer::answer_full(&policy, &q, &ports, &home).await {
+                    Ok((v, Some(data))) => {
+                        let _ = bulk.send(Message::Binary(super::protocol::bin_frame(&Response::ok(q.id, v), &data).into()));
+                        return;
+                    }
+                    Ok((v, None)) => Response::ok(q.id, v),
+                    Err(e) => {
+                        if super::protocol::fs_errno(&e) == Some("EACCES") {
+                            refused(&label, &e);
+                        }
+                        Response::err(q.id, e)
+                    }
                 },
                 // A newer box asking for something this ptxp does not know.
                 Err(_) => {

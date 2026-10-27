@@ -112,7 +112,12 @@ pub struct Link {
     pub ports: Vec<u16>,
     /// Where those ports are on the computer (its link's table), when it said.
     pub forwarded: Vec<super::table::PortRow>,
+    /// `/mac` is mounted (macfs/): the computer's paths work here.
+    pub mac_fs: bool,
 }
+
+/// The line agents act on when a user pastes a path from their computer.
+pub const MAC_FS: &str = "Files: paths from the user's computer work here as-is (/Users/…, /var/folders/… screenshots); /mac is the computer's filesystem; write only where the user allowed (`ptxp local fs status`).\n";
 
 /// `3000 → http://localhost:3000, 54321 → http://localhost:54325 (54321 is taken there)`, at most 12.
 fn forwarded_list(rows: &[super::table::PortRow]) -> String {
@@ -418,6 +423,11 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
     } else {
         let _ = writeln!(s, "Computer: not linked right now{ports} (it links when the user attaches a window).");
     }
+    if link.mac_fs && link.connected {
+        s.push_str(MAC_FS);
+    } else if link.mac_fs {
+        s.push_str("Files: /mac is the computer's filesystem (its /Users/… and /var/folders/… paths work here) once it links; until then reads there fail with EIO.\n");
+    }
     s.push_str(WHERE_WORK_RUNS);
     s.push_str(RULE);
     s.push('\n');
@@ -620,11 +630,11 @@ mod tests {
             url: http.then(|| format!("http://localhost:{lp}")),
             ..PortRow::default()
         };
-        let link = Link { connected: true, ports: vec![3000, 5432, 54321], forwarded: vec![row(3000, 3000, true), row(5432, 5433, false), row(54321, 54325, true)] };
+        let link = Link { connected: true, ports: vec![3000, 5432, 54321], forwarded: vec![row(3000, 3000, true), row(5432, 5433, false), row(54321, 54325, true)], mac_fs: false };
         let s = render("t", &l, None, &link);
         assert!(s.contains("Box ports on its localhost: 3000 → http://localhost:3000, 5432 → localhost:5433 (5432 is taken there), 54321 → http://localhost:54325 (54321 is taken there)."), "{s}");
         assert!(s.contains("`ptxp local url <port>`") && s.chars().count() <= MAX_CHARS, "{s}");
-        let many = Link { connected: true, ports: vec![], forwarded: (3000..3040).map(|p| row(p, p + 1, true)).collect() };
+        let many = Link { connected: true, ports: vec![], forwarded: (3000..3040).map(|p| row(p, p + 1, true)).collect(), mac_fs: false };
         let s = render("t", &l, None, &many);
         assert!(s.contains("and 28 more") && s.chars().count() <= MAX_CHARS, "{s}");
     }
@@ -633,7 +643,7 @@ mod tests {
     /// box reads first. Change it on purpose, here and in the skill.
     #[test]
     fn golden_context() {
-        let s = render_full("2026-10-24T14:03:11Z", &golden_local(), Some(&fleet()), &Link { connected: true, ports: vec![3000, 5173], ..Link::default() }, &golden_peers());
+        let s = render_full("2026-10-24T14:03:11Z", &golden_local(), Some(&fleet()), &Link { connected: true, ports: vec![3000, 5173], mac_fs: true, ..Link::default() }, &golden_peers());
         assert_eq!(s, GOLDEN, "\n--- got ---\n{s}");
         assert!(s.chars().count() <= MAX_CHARS && s.lines().count() <= 60);
     }
@@ -785,6 +795,7 @@ Running now: 2 boxes ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spent 
 
 ## The user's computer
 Computer: linked, forwarding 3000, 5173 (`ptxp local …` reaches it; box ports are on its localhost).
+Files: paths from the user's computer work here as-is (/Users/…, /var/folders/… screenshots); /mac is the computer's filesystem; write only where the user allowed (`ptxp local fs status`).
 
 ## Where work runs
 - Light work (edits, one test, git): this box.
