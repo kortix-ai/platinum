@@ -345,7 +345,7 @@ dbTest('p95 < 50 ms on a volume with 10,000 commits, mounts far behind, and a hi
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, mount_id)
            SELECT 'vc_s' || ${v.id.slice(5)} || lpad(g::text, 6, '0'), ${v.id}, ${orgId}, NULL, false, 'side', 'sandbox', ${sha('5')}, ${sha('6')}, 1073741824, true, 'vm_other'
              FROM generate_series(1, ${N / 10}) g`;
-  await pg`UPDATE volume_commits SET kind = 'merge', merged_from = jsonb_build_array('vc_s' || ${v.id.slice(5)} || lpad((seq / 10)::text, 6, '0'))
+  await pg`UPDATE volume_commits SET kind = 'merge', merged_from = jsonb_build_array('vc_s' || ${v.id.slice(5)}::text || lpad((seq / 10)::text, 6, '0'))
             WHERE volume_id = ${v.id} AND seq % 10 = 0`;
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, created_at, finished_at)
            SELECT 'vj_' || ${v.id.slice(4)} || lpad(g::text, 6, '0'), ${v.id}, 'vc_s' || ${v.id.slice(5)} || lpad(g::text, 6, '0'), 'done', now(), now()
