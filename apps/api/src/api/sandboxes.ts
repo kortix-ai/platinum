@@ -3108,17 +3108,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         return err(c, 400, 'bad_request', String(e?.message ?? e));
       }
+      // The volumes a fork or clone of a root-volume sandbox just copied for
+      // it (asCaller's volumeGrants): the same box's own disks, not a request
+      // for someone else's data.
+      const grants = c.get('volumeGrants') ?? [];
       if (mountSpecs.some((m) => m.exclusive)) {
-        if (!exclusiveMountsEnabled(auth.orgId)) return err(c, 404, 'not_found', 'exclusive mounts are not enabled for this organization');
+        // The flag gates NEW exclusive mounts. A fork or clone carries the
+        // copy of a box's existing work volume whatever the flag says now:
+        // the copy is the same box (forkRootVolumeSandbox).
+        const fresh = mountSpecs.some((m) => m.exclusive && !grants.includes(m.volume));
+        if (fresh && !exclusiveMountsEnabled(auth.orgId)) return err(c, 404, 'not_found', 'exclusive mounts are not enabled for this organization');
         // Only a sandbox that boots from a volume: it never takes a memory
         // image, so every boot opens the mount fresh at the head its last
         // session left (docs/internal/ptxp-v2.md, the work volume).
         if (!raw.root_volume) return err(c, 400, 'bad_request', 'an exclusive mount needs root_volume: only a sandbox that boots from a volume can mount one');
       }
-      // The volumes a fork or clone of a root-volume sandbox just copied for
-      // it (asCaller's volumeGrants): the same box's own disks, not a request
-      // for someone else's data.
-      const grants = c.get('volumeGrants') ?? [];
       const graded = mountSpecs.filter((m) => !grants.includes(m.volume));
       if (!mountScopeAllowed(auth, graded)) {
         const required = `volumes:${graded.some((m) => !m.readOnly) ? 'write' : 'read'}`;

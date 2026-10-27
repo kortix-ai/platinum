@@ -313,10 +313,38 @@ export async function assertMountableBeside(vol: { id: string; name: string }, e
   if (live.length) {
     throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted by ${live.length} other mount(s); an exclusive mount must be its only mount`, { mounts: live.length });
   }
-  const [busy] = await ex.execute(sql`
-    SELECT 1 FROM volume_merge_jobs WHERE volume_id = ${vol.id} AND state IN ('pending', 'running') LIMIT 1
-  `) as any[];
-  if (busy) throw new VolConflict(409, 'volume_busy', `volume ${vol.name} still has a merge queued; retry once it lands`, { retry_after: 5 });
+  await assertNothingMovesHead(vol, ex);
+}
+
+/**
+ * An exclusive mount's volume must have nothing that could still move its
+ * head: its writer only fast-forwards the head it holds. Checked when it is
+ * prepared and again under the create's lock (assertSingleWriter).
+ */
+export async function assertNothingMovesHead(vol: { id: string; name: string }, ex: Tx = db): Promise<void> {
+  // Anything that could still move the head under the new writer: a merge
+  // queued or running, a parked (failed) merge an admin may retry, or a node
+  // replica not yet closed (it commits as a writer of its own).
+  const [jobs] = await ex.execute(sql`
+    SELECT count(*) FILTER (WHERE state IN ('pending', 'running'))::int AS queued,
+           count(*) FILTER (WHERE state = 'failed' AND superseded_at IS NULL)::int AS parked
+      FROM volume_merge_jobs WHERE volume_id = ${vol.id} AND state IN ('pending', 'running', 'failed')
+  `) as Array<{ queued: number; parked: number }>;
+  if (Number(jobs?.queued ?? 0) > 0) {
+    throw new VolConflict(409, 'volume_busy', `volume ${vol.name} still has a merge queued; retry once it lands`, { retry_after: 5 });
+  }
+  if (Number(jobs?.parked ?? 0) > 0) {
+    throw new VolConflict(409, 'volume_busy',
+      `volume ${vol.name} has ${jobs!.parked} failed merge job(s) that could still land on its head; retry or settle them (GET /internal/admin/vol/volumes/${vol.id}/merge-queue) before mounting it exclusively`,
+      { parked_merge_jobs: Number(jobs!.parked) });
+  }
+  const [replica] = await ex.execute(sql`
+    SELECT id, state FROM volume_node_replicas WHERE volume_id = ${vol.id} AND closed_at IS NULL LIMIT 1
+  `) as Array<{ id: string; state: string }>;
+  if (replica) {
+    throw new VolConflict(409, 'volume_busy', `volume ${vol.name} still has a node replica (${replica.id}, ${replica.state}); retry once it has closed`,
+      { retry_after: 10, replica_id: replica.id });
+  }
 }
 
 export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { subimageWaitMs: number; mayCreateSubdirs: boolean }): Promise<PreparedMount[]> {

@@ -240,8 +240,10 @@ export async function prepareRootMount(orgId: string, opt: RootVolumeOpt, tpl: T
  * volumes made for this sandbox to it.
  */
 export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sandboxId?: string): Promise<void> {
+  // One lock order for every create: by volume id, each volume once.
+  const ids = [...new Set(prepared.map((p) => p.vol.id))].sort();
+  for (const id of ids) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`);
   for (const p of prepared) {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${p.vol.id}`}))`);
     const rows = await tx.execute(sql`
       SELECT mount_path, exclusive FROM volume_mounts WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL
     `) as Array<{ mount_path: string; exclusive: boolean }>;
@@ -249,35 +251,57 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
     if (hasRoot && rows.length > 1) {
       throw new VolConflict(409, 'root_volume_in_use', `volume ${p.vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
     }
-    // An exclusive mount (the work volume) is its volume's only mount, too.
+    // An exclusive mount (the work volume) is its volume's only mount, too,
+    // and nothing may still be on its way to that volume's head.
     if (rows.some((r) => r.exclusive === true) && rows.length > 1) {
       throw new VolConflict(409, 'volume_in_use', `volume ${p.vol.name} is mounted exclusively by a sandbox; it has one writer`);
     }
+    if (p.exclusive) {
+      const { assertNothingMovesHead } = await import('./mounts');
+      await assertNothingMovesHead(p.vol, tx);
+    }
     if (sandboxId && (p as PreparedRootMount).ownedRoot) {
       await tx.update(volumes).set({ attachedTo: sandboxId, mountPath: ROOT_MOUNT_PATH, updatedAt: new Date() }).where(eq(volumes.id, p.vol.id));
-    }
-    if (sandboxId && p.exclusive && p.deleteWithSandbox) {
+    } else if (sandboxId && p.exclusive && p.deleteWithSandbox) {
       await tx.update(volumes).set({ attachedTo: sandboxId, deleteWithSandbox: true, updatedAt: new Date() }).where(eq(volumes.id, p.vol.id));
+    } else if ((p.vol as { deleteWithSandbox?: boolean }).deleteWithSandbox !== false) {
+      // Only a volume some sandbox owned (or one read before the column):
+      // every other create pays no extra statement.
+      await releaseOwnership(tx, p.vol.id);
     }
   }
 }
 
 /**
- * The attach of a mount to a running sandbox, inside its insert transaction:
- * the same single-writer rule as a create (assertSingleWriter), under the
- * same lock. An exclusive mount is only ever made by a create.
+ * A mount that did not ask for the volume to go with its sandbox takes it
+ * out of any earlier sandbox's ownership (delete_with_sandbox): sandbox A
+ * owned it, A was deleted, and before the reaper ran the user mounted it in
+ * B. The reaper must not then delete what B mounts. Under the volume's
+ * rootvol lock, which the reaper takes too (service.ts deleteVolume).
+ * Root volumes (mount_path '/') keep their own rules.
  */
-export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string }): Promise<void> {
+async function releaseOwnership(tx: Tx, volumeId: string): Promise<void> {
+  await tx.update(volumes).set({ deleteWithSandbox: false, attachedTo: null, updatedAt: new Date() })
+    .where(and(eq(volumes.id, volumeId), eq(volumes.deleteWithSandbox, true)));
+}
+
+/**
+ * The attach of a mount to a running sandbox, inside its insert transaction,
+ * under the lock a create takes: refused while the volume has an exclusive
+ * mount (an exclusive mount is only ever made by a create), and the attach
+ * takes the volume out of any earlier sandbox's ownership. A volume some
+ * sandbox boots from keeps today's rules (prepareMounts; a pinned read-only
+ * mount of it is allowed).
+ */
+export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; deleteWithSandbox?: boolean }): Promise<void> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`}))`);
   const rows = await tx.execute(sql`
-    SELECT mount_path, exclusive FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL
-  `) as Array<{ mount_path: string; exclusive: boolean }>;
-  if (rows.some((r) => r.mount_path === ROOT_MOUNT_PATH)) {
-    throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
-  }
-  if (rows.some((r) => r.exclusive === true)) {
+    SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1
+  `) as unknown[];
+  if (rows.length) {
     throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by a sandbox; it has one writer`);
   }
+  if (vol.deleteWithSandbox !== false) await releaseOwnership(tx, vol.id);
 }
 
 /** The root mount row of a sandbox, if it boots from a volume. */

@@ -286,3 +286,24 @@ dbTest('an exclusive mount is never detached or pulled', async () => {
   expect([res.status, body?.code], JSON.stringify(body)).toEqual([409, 'exclusive_volume']);
   await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${R}`;
 });
+
+dbTest('with the flag turned off, a fork still carries a copy of the box\'s existing work volume; a new exclusive mount is refused', async () => {
+  auth = keyAuth(null);
+  const { R, work } = await box();
+  const forkRoot = await volume(true);
+  forkResult = { id: forkRoot.id };
+  await overrides({ exclusiveMounts: false });
+  try {
+    const r = await post(`/v1/sandboxes/${R}/fork`);
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    const w = (await liveMounts(r.body.id)).find((m: any) => m.mount_path === '/work') as any;
+    expect([w.exclusive, w.volume_id === work.id]).toEqual([true, false]);
+    // Naming the copy (or any volume) as a new exclusive mount is still gated.
+    const root2 = await volume(true);
+    const fresh = await post('/v1/sandboxes', { template: TPL, root_volume: { volume: root2.id }, volumes: { '/w': { volume: (await volume(false)).name, exclusive: true } } });
+    expect([fresh.status, fresh.body?.code]).toEqual([404, 'not_found']);
+  } finally {
+    forkResult = null;
+    await overrides({ exclusiveMounts: true });
+  }
+});

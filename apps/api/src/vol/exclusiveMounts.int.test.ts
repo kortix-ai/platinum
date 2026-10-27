@@ -34,6 +34,7 @@ afterAll(async () => {
   if (!DB_READY) return pg.end();
   for (const v of vols) {
     await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
@@ -45,6 +46,7 @@ afterAll(async () => {
     await pg`DELETE FROM sandboxes WHERE id = ${s}`;
   }
   await pg`DELETE FROM host_commands WHERE host_id IN (${hostA}, ${hostB})`;
+  await pg`UPDATE volumes SET attached_to = null WHERE org_id = ${orgId}`;
   await pg`DELETE FROM templates WHERE id = ${templateId}`;
   for (const h of [hostA, hostB]) await pg`DELETE FROM hosts WHERE id = ${h}`;
   await cleanupOrg(pg, orgId);
@@ -374,4 +376,142 @@ dbTest('an exclusive mount commits without its index as a fast-forward, like a r
   } finally {
     await pg`UPDATE hosts SET vol_v = 1 WHERE id = ${hostA}`;
   }
+});
+
+// ── review fixes ──────────────────────────────────────────────────────────
+
+/** A side commit and its merge job in `state`; superseded when asked. */
+async function mergeJob(vid: string, state: string, o: { superseded?: boolean; commandId?: string } = {}) {
+  const side = newCommitId();
+  const job = 'vj_' + side.slice(3);
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${side}, ${vid}, ${orgId}, null, false, 'side', 'system', ${sha('3')}, ${sha('4')}, 1073741824, true)`;
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state, superseded_at, command_id)
+           VALUES (${job}, ${vid}, ${side}, '', ${state}, ${o.superseded ? new Date() : null}, ${o.commandId ?? null})`;
+  return job;
+}
+
+dbTest('a mount without delete_with_sandbox takes the volume out of a deleted owner\'s hands; the reaper keeps it', async () => {
+  const { assertSingleWriter, assertAttachBeside, reapRootVolumes } = await import('./rootVolume');
+  const { onSandboxState } = await import('./mounts');
+  const { db } = await import('../db/client');
+  const own = async (v: { id: string; name: string; head: string }) => {
+    const a = await workSandbox(v.id, v.head, hostA, { sbxState: 'stopped', state: 'parked' });
+    await db.transaction(async (tx: any) => assertSingleWriter(tx, [
+      { vol: { id: v.id, name: v.name } as any, mountPath: '/work', readOnly: false, subPath: '', commit: {} as any, baseCommitId: v.head, exclusive: true, deleteWithSandbox: true },
+    ], a.sbx));
+    // A is deleted; its mount ends. The reaper has not run yet.
+    await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${a.sbx}`;
+    await onSandboxState(a.sbx, 'deleted');
+    return a;
+  };
+  const deleted = async (id: string) => (await pg`SELECT deleted_at FROM volumes WHERE id = ${id}`)[0]!.deleted_at !== null;
+
+  // A create in B mounts it plainly: ownership released under the lock.
+  const v = await volume();
+  await own(v);
+  const b = await makeSandbox(pg, { orgId, templateId, hostId: hostA }, { state: 'stopped' });
+  sandboxesMade.push(b);
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${newMountId()}, ${v.id}, ${orgId}, ${b}, ${hostA}, '/data', 1, ${v.head}, ${v.head}, 'parked')`;
+  await db.transaction(async (tx: any) => assertSingleWriter(tx, [
+    { vol: { id: v.id, name: v.name, deleteWithSandbox: true } as any, mountPath: '/data', readOnly: false, subPath: '', commit: {} as any, baseCommitId: v.head },
+  ], b));
+  const [o] = await pg`SELECT attached_to, delete_with_sandbox FROM volumes WHERE id = ${v.id}`;
+  expect([o!.attached_to, o!.delete_with_sandbox]).toEqual([null, false]);
+  // B's mount ends too; still never reaped.
+  await pg`UPDATE volume_mounts SET unmounted_at = now(), state = 'unmounted' WHERE volume_id = ${v.id}`;
+  await reapRootVolumes();
+  expect(await deleted(v.id)).toBe(false);
+
+  // A hot attach releases it the same way.
+  const w = await volume();
+  await own(w);
+  await db.transaction(async (tx: any) => assertAttachBeside(tx, { id: w.id, name: w.name, deleteWithSandbox: true }));
+  expect((await pg`SELECT delete_with_sandbox FROM volumes WHERE id = ${w.id}`)[0]!.delete_with_sandbox).toBe(false);
+
+  // A mount that slipped past the release (still marked owned): the reaper re-checks under the lock and keeps it.
+  const x = await volume();
+  await own(x);
+  const c = await makeSandbox(pg, { orgId, templateId, hostId: hostA }, { state: 'stopped' });
+  sandboxesMade.push(c);
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, unmounted_at, created_at)
+           VALUES (${newMountId()}, ${x.id}, ${orgId}, ${c}, ${hostA}, '/data', 1, ${x.head}, ${x.head}, 'unmounted', now(), now() + interval '1 second')`;
+  await reapRootVolumes();
+  expect(await deleted(x.id)).toBe(false);
+
+  // Nobody else ever mounted it: reaped with its owner.
+  const y = await volume();
+  await own(y);
+  await reapRootVolumes();
+  expect(await deleted(y.id)).toBe(true);
+});
+
+dbTest('an exclusive mount waits for parked merges and open node replicas, not for superseded ones', async () => {
+  const { prepareMounts } = await import('./mounts');
+  const opts = { subimageWaitMs: 1000, mayCreateSubdirs: false };
+  const excl = (v: { id: string }) => code(prepareMounts(orgId, [{ mountPath: '/work', volume: v.id, readOnly: false, subdir: '', exclusive: true }], opts));
+  const parked = await volume();
+  await mergeJob(parked.id, 'failed');
+  expect(await excl(parked)).toBe('volume_busy');
+  const superseded = await volume();
+  await mergeJob(superseded.id, 'failed', { superseded: true });
+  expect(await excl(superseded)).toBe('ok');
+  // A replica still open or closing (prepareMounts first waits up to 15 s for
+  // it as a departing writer; the check itself is what holds it back).
+  const { assertMountableBeside } = await import('./mounts');
+  const beside = (r: { id: string; name: string }) => code(assertMountableBeside(r, true));
+  for (const state of ['open', 'closing']) {
+    const r = await volume();
+    await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state, mounted_commit_id)
+             VALUES (${'vnr_' + newCommitId().slice(3)}, ${r.id}, ${orgId}, ${hostA}, 1, ${state}, ${r.head})`;
+    expect(await beside(r), state).toBe('volume_busy');
+  }
+  const closed = await volume();
+  await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state, mounted_commit_id, closed_at)
+           VALUES (${'vnr_' + newCommitId().slice(3)}, ${closed.id}, ${orgId}, ${hostA}, 1, 'closed', ${closed.head}, now())`;
+  expect(await beside(closed)).toBe('ok');
+});
+
+dbTest('a merge never lands under an exclusive mount: no retry, dispatch parks it, a completion does not move the head', async () => {
+  const { retryFailedMergeJob, dispatchMerge, completeMerge } = await import('./commits');
+  const v = await volume();
+  await workSandbox(v.id, v.head, hostA);
+  const failed = await mergeJob(v.id, 'failed');
+  expect(await retryFailedMergeJob(failed)).toBe('exclusive');
+  expect((await pg`SELECT state FROM volume_merge_jobs WHERE id = ${failed}`)[0]!.state).toBe('failed');
+
+  // A pending job (a race past the create): dispatch parks it instead of sending it.
+  const pending = await mergeJob(v.id, 'pending');
+  expect(await dispatchMerge(v.id)).toBeNull();
+  const [p] = await pg`SELECT state, error FROM volume_merge_jobs WHERE id = ${pending}`;
+  expect(p!.state).toBe('failed');
+  expect(p!.error).toContain('exclusively');
+
+  // A merge already running when the mount came: its completion is parked, head stays.
+  const cmd = 'hc_' + newCommitId().slice(3);
+  const running = await mergeJob(v.id, 'running', { commandId: cmd });
+  const res = await completeMerge(hostA, {
+    commandId: cmd, headCommitId: v.head, commitId: newCommitId(), imageSha: sha('8'), indexSha: sha('9'), sizeBytes: 1073741824,
+    logicalBytes: 0, fileCount: 0, jobs: [{ jobId: running, overwritten: [], skipped: [] }], stats: {}, unchanged: false,
+  } as any);
+  expect(res.headCommitId).toBe(v.head);
+  expect((await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`)[0]!.head_commit_id).toBe(v.head);
+  expect((await pg`SELECT state FROM volume_merge_jobs WHERE id = ${running}`)[0]!.state).toBe('failed');
+
+  // Without an exclusive mount the admin retry works as before.
+  const plainV = await volume();
+  const plainJob = await mergeJob(plainV.id, 'failed');
+  expect(await retryFailedMergeJob(plainJob)).toBe('ok');
+});
+
+dbTest('flag-off behaviour: a pinned read-only attach of a volume some sandbox boots from is still allowed', async () => {
+  const { assertAttachBeside } = await import('./rootVolume');
+  const { db } = await import('../db/client');
+  const v = await volume();
+  const sbx = await makeSandbox(pg, { orgId, templateId, hostId: hostA }, { state: 'running' });
+  sandboxesMade.push(sbx);
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${newMountId()}, ${v.id}, ${orgId}, ${sbx}, ${hostA}, '/', 1, ${v.head}, ${v.head}, 'mounted')`;
+  expect(await code(db.transaction(async (tx: any) => assertAttachBeside(tx, { id: v.id, name: v.name, deleteWithSandbox: false })))).toBe('ok');
 });
