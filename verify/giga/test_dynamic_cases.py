@@ -1515,22 +1515,43 @@ class DynamicCasesTests(unittest.TestCase):
                     self.assertGreater(self.fixture.metrics["request_elapsed_ms"], 0)
         self.fixture.cleanup_s = 3
 
-    def test_queued_create_must_still_fit_response_and_cleanup_reserve(self):
+    def test_queued_create_with_expired_reserve_does_not_delay_next_healthy_write(self):
+        self.assert_pass(self.run_one(self.case("ranges")))
+        sid = self.fixture.slots["ranges"]
+        self.fixture.reset(sid)
+        path = self.fixture.root + "/admission-successor.bin"
         clock = AdmissionClock()
         admission = dynamic.MutationAdmission(1)
         self.fixture.mutation_admission = admission
         self.fixture.cleanup_s = 1
-        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
-             patch.object(dynamic.time, "sleep", side_effect=clock.sleep):
-            admission.admit(dynamic.Guard(110))
-            self.fixture.guard = dynamic.Guard(102)
-            with self.assertRaises(dynamic.Incomplete) as error:
-                self.fixture.bound.create()
-        self.assertEqual(error.exception.category, "operation_budget")
-        self.assertFalse(any(method == "POST" for method, *_ in self.platform.traces))
-        self.assertFalse(self.fixture.pending)
-        self.assertFalse(self.fixture.quarantined)
-        self.assertAlmostEqual(self.fixture.metrics["mutation_admission_wait_ms"], 1000)
+        sent = []
+        original = self.platform.dispatch
+
+        def dispatch(method, url, data):
+            if method in ("POST", "PUT", "PATCH", "DELETE"):
+                sent.append((clock.now, method, urlsplit(url).path))
+            return original(method, url, data)
+
+        try:
+            with patch.object(dynamic, "time", SimpleNamespace(
+                    monotonic=clock.monotonic, sleep=clock.sleep, time=time.time)), \
+                 patch.object(self.platform, "dispatch", side_effect=dispatch):
+                self.fixture.guard = dynamic.Guard(110)
+                self.fixture.put(sid, path, b"first")
+                self.fixture.guard = dynamic.Guard(102)
+                with self.assertRaises(dynamic.Incomplete) as error:
+                    self.fixture.bound.create()
+                self.fixture.guard = dynamic.Guard(110)
+                self.fixture.put(sid, path, b"second")
+                self.assertEqual(self.fixture.raw(sid, "GET", "?path=" + g.q(path))[:2],
+                                 (200, b"second"))
+            self.assertEqual(error.exception.category, "operation_budget")
+            self.assertEqual([(at, method) for at, method, _ in sent], [(100, "PUT"), (101, "PUT")])
+            self.assertFalse(self.fixture.pending)
+            self.assertFalse(self.fixture.quarantined)
+        finally:
+            self.fixture.mutation_admission = None
+            self.fixture.cleanup_s = 3
 
     def test_json_and_file_reads_do_not_wait_for_mutation_admission(self):
         self.assert_pass(self.run_one(self.case("ranges")))

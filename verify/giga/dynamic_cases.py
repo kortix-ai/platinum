@@ -289,7 +289,7 @@ class MutationAdmission:
         self.next_at = 0
         self._waiters = deque()
 
-    def admit(self, guard):
+    def admit(self, guard, *, reserve_s=0):
         started = time.monotonic()
         guard.check()
         ticket = object()
@@ -303,6 +303,8 @@ class MutationAdmission:
                     now = time.monotonic()
                     remaining = self.next_at - now
                     if self._waiters[0] is ticket and remaining <= 0:
+                        if reserve_s and guard.deadline - now < reserve_s:
+                            raise Incomplete("operation_budget")
                         self._waiters.popleft()
                         ticket = None
                         self.next_at = now + self.interval
@@ -346,7 +348,8 @@ class _BoundCtx:
         dispatched = False
         elapsed = None
         try:
-            waited = self.fixture.admit_mutation(method)
+            waited = self.fixture.admit_mutation(
+                method, reserve_s=timeout + self.fixture.cleanup_s if operation else 0)
             if operation and self.guard.deadline - time.monotonic() < timeout + self.fixture.cleanup_s:
                 raise Incomplete("operation_budget")
             bounded_timeout = self.guard.timeout(timeout)
@@ -458,12 +461,12 @@ class OwnedFixture:
         self.events.append(value)
         self.metrics["operations"] = self.metrics.get("operations", 0) + 1
 
-    def admit_mutation(self, method):
+    def admit_mutation(self, method, *, reserve_s=0):
         if self.mutation_admission is None or method not in ("POST", "PUT", "PATCH", "DELETE"):
             return 0
         started = time.monotonic()
         try:
-            self.mutation_admission.admit(self.guard)
+            self.mutation_admission.admit(self.guard, reserve_s=reserve_s)
         finally:
             waited = time.monotonic() - started
             self.metrics["mutation_admission_wait_ms"] = self.metrics.get("mutation_admission_wait_ms", 0) + waited * 1000

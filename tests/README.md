@@ -133,6 +133,11 @@ need a migrated database, and host tests need Linux capabilities.
     every completed request. Keep request, body, cleanup and product deadlines
     unchanged; verify owned-file lifetime and final listener/thread cleanup,
     not an incidental poll-interval value.
+27. A queued lifecycle request must still fit its response and cleanup reserve
+    before consuming a shared mutation grant. Undispatched work cannot spend the
+    next healthy request's slot. Preserve FIFO order, real-grant spacing,
+    cancellation and existing deadlines; prove actual successor requests and
+    exact bytes instead of pinning an internal wait duration.
 
 ## Running everything against a region
 
