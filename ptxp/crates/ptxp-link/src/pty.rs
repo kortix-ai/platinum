@@ -60,6 +60,14 @@ impl Pty {
         if unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // openpty makes them inheritable: a shell (and anything spawned meanwhile)
+        // would hold this window's master open, so a dropped window's processes
+        // never see the hangup and stay attached to their session forever.
+        // SAFETY: fcntl on the two fds openpty just returned.
+        unsafe {
+            libc::fcntl(m, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(s, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
         // SAFETY: openpty just returned both fds, owned by nobody else.
         let (master, slave) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
         winsize(master.as_raw_fd(), cols.max(1), rows.max(1));
@@ -193,5 +201,20 @@ where
     if pty.child.try_wait().ok().flatten().is_none() {
         let _ = pty.child.start_kill();
         let _ = pty.child.wait().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_master_is_never_inherited() {
+        let p = Pty::spawn(80, 24).unwrap();
+        let fd = p.master.get_ref().as_raw_fd();
+        // SAFETY: F_GETFD on our own fd.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags & libc::FD_CLOEXEC != 0, "a spawned process would hold this window's master open");
+        p.hangup();
     }
 }

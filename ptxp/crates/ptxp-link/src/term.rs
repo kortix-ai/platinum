@@ -139,22 +139,42 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
 }
 
 /// Frames both ways until either side closes (its close frame passed on).
-/// The client's pings are answered here, so the box side (`b`) gets its own
-/// every [`super::tunnel::KEEPALIVE`]: the edge never idles a quiet terminal out.
+/// The client's pings are answered here, so they prove only this computer is
+/// there. The box side (`b`) is pinged every [`BOX_PING`] (which also keeps
+/// the edge from idling a quiet terminal out) and a box side silent for
+/// [`BOX_DEAD`] ends the relay: the client's own reconnect takes over. Without
+/// it a box connection that died without a close left the window waiting
+/// forever on answers from this computer.
 async fn relay<A, B>(a: A, b: B)
+where
+    A: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + SinkExt<Message> + Unpin,
+    B: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + SinkExt<Message> + Unpin,
+{
+    relay_with(a, b, BOX_PING, BOX_DEAD).await
+}
+
+/// How often the box side is pinged.
+const BOX_PING: Duration = Duration::from_secs(5);
+/// Silence from the box side that means its connection is gone.
+const BOX_DEAD: Duration = Duration::from_secs(15);
+
+async fn relay_with<A, B>(a: A, b: B, ping: Duration, dead: Duration)
 where
     A: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + SinkExt<Message> + Unpin,
     B: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + SinkExt<Message> + Unpin,
 {
     let (mut atx, mut arx) = a.split();
     let (mut btx, mut brx) = b.split();
+    let heard = std::sync::Mutex::new(std::time::Instant::now());
     let ab = async {
-        let k = super::tunnel::KEEPALIVE;
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + k, k);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + ping, ping);
         loop {
             let m = tokio::select! {
                 m = arx.next() => match m { Some(Ok(m)) => m, _ => break },
                 _ = tick.tick() => {
+                    if heard.lock().map(|h| h.elapsed() > dead).unwrap_or(false) {
+                        break;
+                    }
                     if btx.send(Message::Ping(Vec::new().into())).await.is_err() {
                         break;
                     }
@@ -173,6 +193,9 @@ where
     };
     let ba = async {
         while let Some(Ok(m)) = brx.next().await {
+            if let Ok(mut h) = heard.lock() {
+                *h = std::time::Instant::now();
+            }
             let close = matches!(m, Message::Close(_));
             if matches!(m, Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) {
                 continue;
@@ -184,4 +207,43 @@ where
         let _ = atx.close().await;
     };
     tokio::select! { _ = ab => {}, _ = ba => {} }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::WebSocketStream;
+
+    async fn pair() -> (WebSocketStream<tokio::io::DuplexStream>, WebSocketStream<tokio::io::DuplexStream>) {
+        let (x, y) = tokio::io::duplex(1 << 16);
+        (WebSocketStream::from_raw_socket(x, Role::Client, None).await, WebSocketStream::from_raw_socket(y, Role::Server, None).await)
+    }
+
+    #[tokio::test]
+    async fn a_box_side_that_goes_silent_ends_the_relay() {
+        let (a_near, _a_far) = pair().await; // the window's side
+        let (b_near, b_far) = pair().await; // the box's side
+        // The box side never reads (so never answers a ping) and never closes.
+        let silent = tokio::spawn(async move {
+            let _keep = b_far;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let t = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), relay_with(a_near, b_near, Duration::from_millis(50), Duration::from_millis(300)))
+            .await
+            .expect("the relay ended once the box side went silent");
+        assert!(t.elapsed() >= Duration::from_millis(300));
+        silent.abort();
+    }
+
+    #[tokio::test]
+    async fn a_box_side_that_answers_keeps_the_relay() {
+        let (a_near, _a_far) = pair().await;
+        let (b_near, mut b_far) = pair().await;
+        // A live box side: reading answers pings (tungstenite pongs on read).
+        tokio::spawn(async move { while let Some(Ok(_)) = b_far.next().await {} });
+        let r = tokio::time::timeout(Duration::from_millis(800), relay_with(a_near, b_near, Duration::from_millis(50), Duration::from_millis(300))).await;
+        assert!(r.is_err(), "a box that answers its pings is not dropped");
+    }
 }

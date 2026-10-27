@@ -193,7 +193,7 @@ impl Default for Tuning {
             debounce: Duration::from_millis(RESIZE_DEBOUNCE_MS),
             ping: Duration::from_secs(5),
             dead: Duration::from_secs(15),
-            dead_unproven: Duration::from_secs(80),
+            dead_unproven: Duration::from_secs(40),
             idle: Duration::from_millis(2500),
             kill: Duration::from_secs(5),
             reconnect_for: RECONNECT_FOR,
