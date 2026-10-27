@@ -72,7 +72,7 @@ const numeric = (s: Settings, key: string, fallback = 0) => {
 const RATE_KEY: Record<VolumeBillingKind, string> = {
   volume: 'billing.volume_gib_hour_micros',
   volume_snapshot: 'billing.volume_snapshot_gib_hour_micros',
-  // A scratch disk's allocated bytes (sandbox_scratch_disks, migration 0157).
+  // A scratch disk's allocated bytes (sandbox_scratch_disks, migration 0159).
   scratch: 'pricing.scratch_gb_hour_micros',
 };
 
@@ -130,7 +130,7 @@ async function enrollExisting(limit: number): Promise<void> {
     // are unreachable through the API and bill nothing (migration 0112).
     const sources: [string, string][] = [
       ['volumes', "r.driver = 'vold' AND r.state NOT IN ('pending','deleted','failed') AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL"],
-      // A scratch disk bills while its host holds it (migration 0157).
+      // A scratch disk bills while its host holds it (migration 0159).
       ['sandbox_scratch_disks', "r.state = 'present'"],
     ];
     for (const [source, filter] of sources) {

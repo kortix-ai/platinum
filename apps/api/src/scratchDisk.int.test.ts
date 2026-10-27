@@ -1,4 +1,4 @@
-// Scratch disks (scratchDisk.ts, migration 0157) against real rows: what a
+// Scratch disks (scratchDisk.ts, migration 0159) against real rows: what a
 // host's report does to the row and the bill, where a boot moves it, what a
 // host under pressure may evict, and that the volume meter settles it at the
 // scratch price.

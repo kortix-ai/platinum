@@ -130,7 +130,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // way every other regional meter does — through the settlement outbox.
   'volume_billing_intervals', 'volume_billing_usage', 'volume_barriers',
   // A sandbox's scratch disk: one host's local file, billed through the same
-  // volume meter (migration 0157), so regional with its sandbox.
+  // volume meter (migration 0159), so regional with its sandbox.
   'sandbox_scratch_disks',
   // Storage nodes are fleet hardware, like hosts and cache_nodes.
   'storage_nodes', 'storage_node_bootstrap_tokens',

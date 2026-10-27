@@ -1051,6 +1051,13 @@
       "when": 1793137445094,
       "tag": "0158_vol_exclusive_mounts",
       "breakpoints": true
+    },
+    {
+      "idx": 159,
+      "version": "7",
+      "when": 1793141461898,
+      "tag": "0159_sandbox_scratch_disks",
+      "breakpoints": true
     }
   ]
 }
