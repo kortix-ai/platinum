@@ -555,7 +555,9 @@ the last step: the user never has to see, choose or name a box.
    The choice is recorded in `~/.config/platinum/primary` by every listing.
    A new window reads that file and the box cache only, with no listing, so
    window → prompt stays ≤ 0.6 s. Each window then refreshes the record in
-   the background for the next one.
+   the background for the next one, so a rescue made on another computer
+   reaches this one at its next window, not the first (closed in P3 by a
+   server-side primary).
 
    | Machines | Primary | Why |
    |---|---|---|
@@ -633,7 +635,7 @@ after, ptxp status -v
 ```
 
 **Phases:**
-- **Now (P0, ptxp only):** primary resolution and its record, the
+- **Now (P0, ptxp only, #2057, verified live on prod):** primary resolution and its record, the
   migration, the aggregate status and `-v`, the hidden `--box`, `pt.role` and
   `pt.supersedes` at create, the informing window line, and the wording in
   the CLI, the machine context and the skill.
