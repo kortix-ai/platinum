@@ -1326,7 +1326,13 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
     Measured on a throwaway box (eu-west, from Belgrade): the first read after
     the daemon was SIGKILLed failed with EIO in 6.3 s, the next ones in 7 ms,
     nothing in D state; a 200 MB file streamed byte-exact in 25.9 s (7.7 MB/s,
-    203 block fetches for 805 kernel reads).
+    203 block fetches for 805 kernel reads). Live E2E R30 (12 rows,
+    `e2e-2026-10-27T00-37-24.md`, run `mf-1f68`): the temp-folder screenshot
+    and a Desktop PNG read at their exact paths (`/var/folders/…` and
+    `/private/var/folders/…`), 200 MB byte-exact at 8.6 MB/s, a Desktop write
+    landed, writes to the temp folder, a `package.json` and outside every
+    root refused, `xclip`/`wl-paste` returned the PNG, the link killed → EIO
+    in 4.8 s, back 2.5 s after the restart.
   - **Status and events.** `ptxp local fs status [-o json]`: mounted,
     connected, the roots (read/write, write only to …, read-only), per
     operation counts and p50/p99, bytes from the computer, served, written,
