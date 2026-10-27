@@ -222,8 +222,8 @@ export const flows: Flow[] = [
     id: "worker-storage",
     journey: "Write, read, range, list and delete an owned Worker's objects",
     surfaces: ["rest"], suites: ["api-unit", "api-integration"],
-    edgeCases: ["opaque owned keys may contain orgs/ and XML characters", "list keys and common prefixes retain exact Unicode", "foreign keys and untranslated namespaces fail closed", "successful deletion does not return a false 502 after committing", "other org and Worker objects survive cleanup", "concurrent 256 KiB writes retain exact HEAD, full GET and range bytes", "conditional creates elect one winner without overwriting its bytes", "protocol gzip is decoded before namespace rewriting; corrupt, unsupported and oversized decoded XML fails closed", "revoked or expired credentials cannot read, write or delete"],
-    gap: "Private PostgreSQL/MinIO and real Hono HTTP prove the local storage path, not a live celld fleet.",
+    edgeCases: ["opaque owned keys may contain orgs/ and XML characters", "list keys and common prefixes retain exact Unicode", "foreign keys and untranslated namespaces fail closed", "successful deletion does not return a false 502 after committing", "other org and Worker objects survive cleanup", "concurrent 256 KiB writes retain exact HEAD, full GET and range bytes", "conditional creates elect one winner without overwriting its bytes", "protocol gzip is decoded before namespace rewriting; corrupt, unsupported and oversized decoded XML fails closed", "revoked or expired credentials cannot read, write or delete", "streamed competing conditional uploads retain valid refusals and exact winner bytes without mutation retries or whole-body buffering"],
+    gap: "Private PostgreSQL/MinIO and real Hono HTTP prove the local storage path, not Production R2/TLS or a live celld fleet.",
   },
   {
         id: "sandbox-lifecycle",

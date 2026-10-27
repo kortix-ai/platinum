@@ -25,6 +25,12 @@ need a migrated database, and host tests need Linux capabilities.
     completion. A client deadline does not prove the remote commit happened.
     Use a bounded commit barrier; preserve the request deadline, single-attempt
     semantics and byte-exact failure assertions.
+    Signed Worker uploads stay streamed and single-attempt: Bun 1.4.2 uses a
+    fresh upstream connection for streamed bodies to avoid pooled-upload socket
+    resets under competing S3 refusals. Reads and buffered deployment metadata
+    retain pooling. This trades per-upload TCP/TLS setup for correctness, not a
+    claimed speedup. Keep the unique byte-exact CAS winner, valid loser statuses,
+    real credential expiry/revocation and scoped-cleanup assertions unchanged.
 11. Preview correctness requires the intended app instance and a fresh challenge,
     not a marker substring or a generic WebSocket echo. Clock corrections must
     neither erase admission tokens nor mint extra burst capacity; refill resumes
