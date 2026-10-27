@@ -399,17 +399,52 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
   }
 }
 
+/**
+ * Why an owned volume (delete_with_sandbox) must NOT be reaped after all,
+ * re-read under its lock; null when it still belongs to a sandbox that is
+ * gone. Kept when: it is no longer owned (a later mount released it); its
+ * owner still exists; or any other sandbox mounted it since its owner did
+ * (a mount from before the release existed, or one that raced it). An
+ * orphan nobody was handed (attached_to unset) is reaped only if no
+ * sandbox ever mounted it.
+ */
+async function ownershipLapsed(tx: Tx, v: VolumeRecord): Promise<string | null> {
+  if (!v.deleteWithSandbox) return 'no longer owned by a sandbox';
+  if (v.attachedTo) {
+    const [owner] = await tx.execute(sql`SELECT deleted_at FROM sandboxes WHERE id = ${v.attachedTo}`) as Array<{ deleted_at: Date | null }>;
+    if (owner && !owner.deleted_at) return `its sandbox ${v.attachedTo} still exists`;
+    const [other] = await tx.execute(sql`
+      SELECT m.sandbox_id FROM volume_mounts m
+       WHERE m.volume_id = ${v.id} AND m.sandbox_id <> ${v.attachedTo}
+         AND m.created_at >= COALESCE((SELECT min(o.created_at) FROM volume_mounts o WHERE o.volume_id = ${v.id} AND o.sandbox_id = ${v.attachedTo}), '-infinity'::timestamptz)
+       LIMIT 1`) as Array<{ sandbox_id: string }>;
+    return other ? `sandbox ${other.sandbox_id} mounted it after its owner did` : null;
+  }
+  const [any] = await tx.execute(sql`SELECT sandbox_id FROM volume_mounts WHERE volume_id = ${v.id} LIMIT 1`) as Array<{ sandbox_id: string }>;
+  return any ? `sandbox ${any.sandbox_id} mounted it and it was never handed to one` : null;
+}
+
 /** Soft delete. Refused while any mount pins the volume; blocks are reclaimed by the sweep after 48 h. */
-export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolean } = {}): Promise<{ ok: true } | { busy: Array<typeof volumeMounts.$inferSelect> }> {
+export type DeleteResult = { ok: true } | { busy: Array<typeof volumeMounts.$inferSelect> } | { kept: string };
+
+export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolean } = {}): Promise<DeleteResult> {
   const r = await deleteVolumeRow(vol, opts);
   if ('ok' in r) void unpublishVolume(vol.id);
   return r;
 }
 
-async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean }): Promise<{ ok: true } | { busy: Array<typeof volumeMounts.$inferSelect> }> {
+async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean }): Promise<DeleteResult> {
   return db.transaction(async (tx: Tx) => {
+    // The reaper of an owned (delete_with_sandbox) volume takes the lock a
+    // create or attach takes to mount it, first: a mount that releases the
+    // ownership is either seen below or waits for the delete.
+    if (opts.ownerReap && vol.mountPath !== '/') await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`}))`);
     const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
     if (!locked || locked.deletedAt) return { ok: true } as const;
+    if (opts.ownerReap && locked.mountPath !== '/') {
+      const kept = await ownershipLapsed(tx, locked);
+      if (kept) return { kept };
+    }
     if (!opts.ownerReap) {
       // A sandbox boots from it: deleting it would leave that sandbox with no
       // disk to start. The sandbox's delete takes a volume it owns with it.
@@ -417,6 +452,13 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
         .where(and(eq(volumeMounts.volumeId, vol.id), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt))).limit(1);
       if (root) {
         throw new VolConflict(409, 'root_volume_in_use', `volume ${locked.name} is the root disk of sandbox ${root.sandboxId}; delete the sandbox instead`, { sandbox_id: root.sandboxId });
+      }
+      // Mounted exclusively (the work volume): a stopped sandbox's next start
+      // needs it as much as its root disk.
+      const [excl] = await tx.select({ sandboxId: volumeMounts.sandboxId }).from(volumeMounts)
+        .where(and(eq(volumeMounts.volumeId, vol.id), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt))).limit(1);
+      if (excl) {
+        throw new VolConflict(409, 'volume_in_use', `volume ${locked.name} is mounted exclusively by sandbox ${excl.sandboxId}; delete the sandbox instead`, { sandbox_id: excl.sandboxId });
       }
     }
     const busy = await tx.select().from(volumeMounts)

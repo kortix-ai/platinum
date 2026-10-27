@@ -6,7 +6,7 @@
 // so every writer — a mount commit from vold, a gateway mutation, a merge, a
 // restore — is serialized per volume by Postgres and nothing else.
 
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { cfgNumber, K } from '../config';
@@ -167,21 +167,33 @@ export async function assertRootWriter(tx: Tx, vol: { id: string; headCommitId: 
   checkRootWriter(await rootMountOf(tx, vol.id), vol, args);
 }
 
-/** The mount a sandbox boots from on this volume, if any (see assertRootWriter). */
-async function rootMountOf(tx: Tx, volumeId: string): Promise<{ id: string; hostId: string; generation: number } | null> {
-  const [root] = await tx.select({ id: volumeMounts.id, hostId: volumeMounts.hostId, generation: volumeMounts.generation })
+/**
+ * The one mount allowed to write this volume, if any: the mount a sandbox
+ * boots from ("/"), or an exclusive mount (docs/internal/ptxp-v2.md, the work
+ * volume). Both have exactly one writer and are fenced the same way
+ * (assertRootWriter). The create and the attach make sure a volume never has
+ * both, nor two of either (rootVolume.ts assertSingleWriter).
+ */
+export type SoleWriter = { id: string; hostId: string; generation: number; mountPath: string; exclusive: boolean };
+
+async function rootMountOf(tx: Tx, volumeId: string): Promise<SoleWriter | null> {
+  const [root] = await tx.select({ id: volumeMounts.id, hostId: volumeMounts.hostId, generation: volumeMounts.generation, mountPath: volumeMounts.mountPath, exclusive: volumeMounts.exclusive })
     .from(volumeMounts)
-    .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt))).limit(1);
+    .where(and(eq(volumeMounts.volumeId, volumeId), or(eq(volumeMounts.mountPath, '/'), eq(volumeMounts.exclusive, true)), isNull(volumeMounts.unmountedAt))).limit(1);
   return root ?? null;
 }
 
-function checkRootWriter(root: { id: string; hostId: string; generation: number } | null, vol: { headCommitId: string | null },
+function checkRootWriter(root: SoleWriter | null, vol: { headCommitId: string | null },
   args: Pick<SubmitArgs, 'mountId' | 'hostId' | 'generation' | 'baseCommitId' | 'subPath'>): void {
   if (!root) return;
+  const isRoot = root.mountPath === '/';
   if (!args.mountId || args.mountId !== root.id) {
-    throw new VolConflict(409, 'root_volume_in_use', 'this volume is the root disk of a sandbox; only that sandbox writes to it');
+    throw isRoot
+      ? new VolConflict(409, 'root_volume_in_use', 'this volume is the root disk of a sandbox; only that sandbox writes to it')
+      : new VolConflict(409, 'volume_in_use', 'this volume is mounted exclusively by a sandbox; only that mount writes to it');
   }
-  const fenced = (why: string) => new VolConflict(409, 'mount_fenced', `this root disk generation is no longer the writer: ${why}`,
+  const what = isRoot ? 'root disk' : 'exclusive mount';
+  const fenced = (why: string) => new VolConflict(409, 'mount_fenced', `this ${what} generation is no longer the writer: ${why}`,
     { mountGeneration: root.generation });
   if (!args.hostId || args.hostId !== root.hostId) throw fenced('the sandbox was started on another host');
   if (args.generation == null || Number(args.generation) !== Number(root.generation)) throw fenced(`generation ${args.generation ?? 'unknown'} is not ${root.generation}`);
@@ -539,6 +551,14 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
     checkRootWriter(root, vol, args);
+    // A sole writer's commit only ever moves the head forward: it is never a
+    // side commit and never merged. A merge still queued from before the
+    // writer was mounted (the create refuses that, so this is a race) or a
+    // foreign-only commit would make one; the commit is refused and retried
+    // (5xx: vold keeps the writes and tries again), never queued.
+    if (root?.exclusive && (busy || args.foreignOnly === true)) {
+      throw new VolConflict(503, 'merge_pending', 'this volume has one writer and a merge is still queued on it; the commit is retried', { retryable: true, retry_after: 5 });
+    }
     if (args.requireActiveIntent && args.intentId) {
       const [it] = await tx.select({ state: volumeCommitIntents.state }).from(volumeCommitIntents)
         .where(eq(volumeCommitIntents.id, args.intentId)).limit(1).for('update');
@@ -552,7 +572,9 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     }
     // What the writing mount (or node replica) is known to have been given;
     // a replica's commit of another epoch or host is fenced here.
-    const given = args.mountId ? await givenOf(tx, vol.id, args.mountId, args.generation, args.hostId) : null;
+    // A sole writer (root disk, exclusive mount) was fenced above to commit
+    // onto the head it holds: like a root disk it has no given set to judge.
+    const given = args.mountId && !root ? await givenOf(tx, vol.id, args.mountId, args.generation, args.hostId) : null;
     // Copies the mount removed before any of its commits indexed them, kept
     // only where the mount could have held that version (givenRemovedCopies).
     let removed = subPath === '' ? removedCopiesOf(args.stats) : [];
@@ -743,6 +765,32 @@ type JobAuthor = { kind: string; id: string | null; mountId?: string | null };
  * commit on the volume's gateway host. A no-op while a batch is running; the
  * hand-off (or the command's failure) dispatches the next one.
  */
+/** A live exclusive mount of the volume (the work volume's one writer), if any. */
+async function exclusiveHolder(tx: Tx, volumeId: string): Promise<{ id: string; sandboxId: string } | null> {
+  const [m] = await tx.select({ id: volumeMounts.id, sandboxId: volumeMounts.sandboxId }).from(volumeMounts)
+    .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt))).limit(1);
+  return m ?? null;
+}
+
+/**
+ * Merge jobs never land under an exclusive mount: its commits only
+ * fast-forward the head it holds, so a merge moving the head under it would
+ * fence it for good. The create refuses an exclusive mount while any job is
+ * queued or parked, so a job here is a race (an admin retry, a merge already
+ * running). It is parked as failed instead, nothing lost: its side commit
+ * stays, and once the exclusive mount ends an admin retry lands it.
+ */
+async function parkMergesUnderExclusive(tx: Tx, volumeId: string, holder: { id: string; sandboxId: string }, jobIds: string[]): Promise<void> {
+  if (!jobIds.length) return;
+  const error = `not merged: volume is mounted exclusively by sandbox ${holder.sandboxId} (mount ${holder.id}); retry once that mount has ended`;
+  await tx.update(volumeMergeJobs).set({ state: 'failed', error, commandId: null, finishedAt: new Date(), notBefore: null })
+    .where(and(inArray(volumeMergeJobs.id, jobIds), inArray(volumeMergeJobs.state, ['pending', 'running'])));
+  console.error(`[vol] ALERT ${jobIds.length} merge job(s) of volume ${volumeId} parked: ${error}`);
+  captureMessage('volume merge parked under an exclusive mount', 'warning', {
+    alertKey: 'vol_merge_under_exclusive', volumeId, mountId: holder.id, sandboxId: holder.sandboxId, jobs: jobIds.length,
+  });
+}
+
 export async function dispatchMerge(volumeId: string): Promise<string | null> {
   // The unlocked look first, in one round trip. A batch already running means
   // nothing to do (its hand-off, or its command's failure, dispatches the next
@@ -791,7 +839,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     const [vol] = await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1).for('update');
     if (!vol || !vol.headCommitId || vol.deletedAt) return null; // a deleted volume's jobs end in the reaper
     // Reads under the lock go out together: the volume's writers wait on it.
-    const [running, pending, head, waits] = await Promise.all([
+    const [running, pending, head, waits, holder] = await Promise.all([
       tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
         .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'running'))).limit(1),
       tx.select().from(volumeMergeJobs)
@@ -799,8 +847,13 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
         .orderBy(asc(volumeMergeJobs.seq)).limit(MERGE_BATCH_MAX),
       commitById(vol.headCommitId, tx),
       pendingBlockWaits(volumeId, Date.now(), tx),
+      exclusiveHolder(tx, volumeId),
     ]);
     if (running.length) return null;
+    if (holder) {
+      await parkMergesUnderExclusive(tx, volumeId, holder, pending.map((j: any) => j.id));
+      return null;
+    }
     const now = Date.now();
     // A job whose blocks are still in flight waits like one backing off: the
     // batch stops short of it, and it heads the next one (blocksFlushed, or
@@ -993,6 +1046,12 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
     if (jobs.some((j: any) => j.commandId !== body.commandId || j.state !== 'running')) {
       throw new VolConflict(409, 'conflict', 'merge jobs are not running under this command');
     }
+    // A merge that ran while an exclusive mount took the volume never lands.
+    const holder = body.unchanged ? null : await exclusiveHolder(tx, volumeId);
+    if (holder) {
+      await parkMergesUnderExclusive(tx, volumeId, holder, jobIds);
+      return { headCommitId: vol.headCommitId!, seq: Number(vol.commitSeq), moved: false, unchanged: true };
+    }
     if (vol.headCommitId !== body.headCommitId) {
       // Requeue inside this transaction and report the conflict after it
       // commits: a throw here would roll the requeue back with it.
@@ -1110,7 +1169,11 @@ export async function onMergeCommandFailed(commandId: string, error: string | nu
  * versions landed since it was parked. A job its mount already committed
  * again (superseded) is refused: re-applying it could only bring old bytes back.
  */
-export async function retryFailedMergeJob(jobId: string): Promise<'ok' | 'not_found' | 'superseded'> {
+export async function retryFailedMergeJob(jobId: string): Promise<'ok' | 'not_found' | 'superseded' | 'exclusive'> {
+  // Never under an exclusive mount: the merge would move the head its one
+  // writer holds (parkMergesUnderExclusive).
+  const [job0] = await db.select({ volumeId: volumeMergeJobs.volumeId }).from(volumeMergeJobs).where(eq(volumeMergeJobs.id, jobId)).limit(1);
+  if (job0 && await exclusiveHolder(db, job0.volumeId)) return 'exclusive';
   const rows = await db.update(volumeMergeJobs)
     .set({ state: 'pending', attempts: 0, failures: 0, notBefore: null, error: null, finishedAt: null, commandId: null })
     .where(and(eq(volumeMergeJobs.id, jobId), eq(volumeMergeJobs.state, 'failed'), isNull(volumeMergeJobs.supersededAt)))

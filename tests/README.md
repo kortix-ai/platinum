@@ -197,6 +197,16 @@ need a migrated database, and host tests need Linux capabilities.
     Preserve the 50 ms excess-health and 1,000 ms WebSocket budgets. W6 records the
     actual worst socket and client gap-start time, including window edges; these
     witnesses locate silence but cannot distinguish server delay from client pause.
+35. Snapshot-upload cancellation discards queued cache primers within the existing
+    one-second bound, but joins already-active writers before returning. A queued
+    backlog needs a deterministic barrier, not a timer during large filesystem I/O.
+    Keep cancellation errors, no-manifest publication and active-writer ownership
+    assertions; these fixture controls are not live-storage performance evidence.
+36. Cold-image warming fixtures control the existing memory-info input rather
+    than assume other CI jobs leave enough RAM. Keep real sparse extents, exact
+    data-byte reads and measured page-cache residency. A constrained-memory
+    counterpart must leave cold data untouched; do not lower production admission
+    thresholds or count this local policy fixture as a live resume speedup.
 
 ## Running everything against a region
 

@@ -21,6 +21,15 @@ const mib = 1 << 20
 func coldSparseImage(t *testing.T) (dir string, dataBytes int64) {
 	t.Helper()
 	dir = t.TempDir()
+	// The file/cache behavior is real; memory headroom is a controlled fixture
+	// prerequisite, not an assumption about other jobs sharing the test host.
+	meminfo := filepath.Join(dir, "meminfo")
+	if err := os.WriteFile(meminfo, []byte("MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	orig := meminfoPath
+	meminfoPath = meminfo
+	t.Cleanup(func() { meminfoPath = orig })
 	path := filepath.Join(dir, "memory-ranges")
 	f, err := os.Create(path)
 	if err != nil {
@@ -81,6 +90,20 @@ func TestSyncWarmReadsAColdImageAndLeavesItResident(t *testing.T) {
 	}
 	if after := residentOf(t, dir); after < 0.9 {
 		t.Fatalf("resident after the warm = %.2f, want >= 0.9", after)
+	}
+}
+
+func TestSyncWarmLeavesColdImageUnchangedWhenMemoryIsTight(t *testing.T) {
+	dir, _ := coldSparseImage(t)
+	if err := os.WriteFile(meminfoPath, []byte("MemTotal: 8388608 kB\nMemAvailable: 1048576 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	read, before, why := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
+	if read != 0 || before < 0 || before > 0.2 {
+		t.Fatalf("memory-constrained warm: read=%d resident=%.2f reason=%q, want no reads from a measured cold image", read, before, why)
+	}
+	if after := residentOf(t, dir); after < 0 || after > 0.2 {
+		t.Fatalf("memory-constrained warm changed cold residency to %.2f", after)
 	}
 }
 

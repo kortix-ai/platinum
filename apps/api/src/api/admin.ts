@@ -2592,6 +2592,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (res === 'superseded') {
       return c.json({ error: 'the writing mount already committed these changes again; retrying would re-apply stale data', code: 'conflict' }, 409);
     }
+    if (res === 'exclusive') {
+      return c.json({ error: 'the volume is mounted exclusively; its one writer only fast-forwards the head, so a merge cannot land until that mount ends', code: 'volume_in_use' }, 409);
+    }
     const auth = c.get('auth');
     await auditRaw({
       orgId: null, apiKeyId: auth?.apiKeyId ?? null,

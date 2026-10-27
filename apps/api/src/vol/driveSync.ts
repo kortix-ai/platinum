@@ -51,6 +51,8 @@ async function enqueueStale(where: ReturnType<typeof sql>, replicaWhere: SQL | n
        AND m.unmounted_at IS NULL AND m.state = 'mounted'
        -- A node attachment has no device of its own to catch up: it shows its replica.
        AND m.share_effective IS DISTINCT FROM 'node'
+       -- An exclusive mount is the head's one writer: it is never synced into.
+       AND NOT m.exclusive
        AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
        AND h.vol_v >= ${DRIVE_SYNC_MIN_VOL_V}
        AND COALESCE(m.sub_current_commit_id, m.mounted_commit_id) IS DISTINCT FROM v.head_commit_id

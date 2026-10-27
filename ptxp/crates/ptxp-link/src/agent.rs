@@ -52,6 +52,9 @@ pub struct Opts {
     /// Serve the computer's files at `/mac` (macfs/): on a box, unless
     /// `PT_MACFS=0`; never in tests that do not ask.
     pub macfs: Option<super::macfs::Opts>,
+    /// The box's cleanup record ([`super::cleanup::FILE`]), pushed on
+    /// `/ports?v=2` whenever it changes; None (tests that do not ask) sends none.
+    pub clean: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Opts {
@@ -74,6 +77,7 @@ impl Default for Opts {
             ports: None,
             heartbeat: Duration::from_millis(HEARTBEAT_MS),
             macfs: (Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() && std::env::var("PT_MACFS").as_deref() != Ok("0")).then(super::macfs::Opts::default),
+            clean: Some(super::cleanup::FILE.into()),
         }
     }
 }
@@ -610,6 +614,9 @@ async fn serve_ports(st: Arc<State>, ws: WebSocketStream<TcpStream>, v2: bool) {
     // the box stops must not go 15 s without proving anything.
     let mut beat = tokio::time::interval(st.opts.heartbeat);
     beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The cleanup record: read on every heartbeat, sent when it changed (v2 only).
+    let clean_file = st.opts.clean.clone().filter(|_| v2);
+    let mut clean_sent: Option<super::cleanup::Record> = None;
     loop {
         if last.as_ref() != Some(&now) {
             let text = if v2 { ports_msg(&now, &mut known).await } else { serde_json::to_string(&now).unwrap_or_else(|_| "[]".into()) };
@@ -617,6 +624,13 @@ async fn serve_ports(st: Arc<State>, ws: WebSocketStream<TcpStream>, v2: bool) {
                 break;
             }
             last = Some(now.clone());
+        }
+        if let Some(rec) = clean_file.as_deref().and_then(super::cleanup::Record::read).filter(|r| clean_sent.as_ref() != Some(r)) {
+            let text = serde_json::to_string(&super::cleanup::CleanMsg { clean: rec.clone() }).unwrap_or_default();
+            if tx.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+            clean_sent = Some(rec);
         }
         tokio::select! {
             r = rx.changed() => {

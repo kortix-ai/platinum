@@ -31,9 +31,9 @@ here and whether node share is on), this box's size, load, pressure and
 headroom, its terminal sessions and the coding agents running on it, **every
 box on the same home** with its state, size, load, sessions and agents, the
 saved machine version, the link to the user's computer with each forwarded
-port's URL there, the run rate of the running boxes and the spend limit, and
-where work should run. Claude Code gets it at session start, opencode with
-every request; Codex and pi read it when their AGENTS.md block points there.
+port's URL there, the run rate of the running boxes and the spend limit,
+where work should run, and what the box last cleaned by itself. Claude Code
+gets it at session start, opencode with every request; Codex and pi read it when their AGENTS.md block points there.
 It is a snapshot: read it again before anything heavy and before touching
 another box. Without it, `ptxp status -o json` lists the boxes, `ptxp tabs
 <box>` their sessions, and `nproc; free -m; uptime` describes this one.
@@ -132,9 +132,14 @@ Every box has the same home, so the same logins and agents:
 5. **Clean up what you created**: `ptxp stop <box>` (sleeps, disk kept) or
    `ptxp rm <box> --yes` (deletes its disk; the home is untouched), and only
    boxes you created in this task. Remove your finished worktrees too
-   (`git worktree remove <path>` once pushed). `ptxp gc --dry-run` lists what
-   is safe to remove on a box (finished agent worktrees, a second pnpm store,
-   dangling Docker); run `ptxp gc` only when the user asks for it.
+   (`git worktree remove <path>` once pushed). Beyond that there is nothing
+   to run: every box cleans its own disk by itself, daily and whenever it
+   fills (finished worktrees that are pushed and untouched, unused package
+   caches, Docker build cache; never anything uncommitted, unpushed, running
+   or recent, and branches always stay). The context's `Housekeeping:` line
+   says what it last removed. A disk still nearly full afterwards (`ptxp
+   status` says so): `ptxp doctor <box> --fix` cleans it at once; if that
+   frees nothing, tell the user what fills it.
 
 ## Safety
 

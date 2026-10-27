@@ -1350,6 +1350,12 @@ export const volumes = pgTable('volumes', {
   storageConfigFingerprint: text('storage_config_fingerprint'),
   state: text('state').notNull(),                                      // 'pending' | 'available' | 'attached' | 'deleted'
   attachedTo: text('attached_to').references(() => sandboxes.id, { onDelete: 'set null' }),
+  // A volume a sandbox owns (a create's exclusive mount with
+  // delete_with_sandbox, or the copy a fork of a root-volume sandbox made of
+  // the source's exclusive mount): attached_to names the sandbox and the
+  // volume is deleted once that sandbox is (rootVolume.ts reapRootVolumes).
+  // Root volumes say the same with mount_path '/'.
+  deleteWithSandbox: boolean('delete_with_sandbox').notNull().default(false),
   // Guest-side device path the host-agent picked when hot-attaching (e.g.
   // /dev/vdb). Stored so /detach knows what to umount + which CH disk id
   // to remove.
@@ -1661,6 +1667,11 @@ export const volumeMounts = pgTable('volume_mounts', {
   mountPath: text('mount_path').notNull(),
   subPath: text('sub_path').notNull().default(''),
   readOnly: boolean('read_only').notNull().default(false),
+  // One writer, fenced like a root disk (docs/internal/ptxp-v2.md, the work
+  // volume): while this mount is live no other mount of the volume exists,
+  // its commits only fast-forward the head on its host and generation, and a
+  // start waits for its last session's writes (vol/rootVolume.ts).
+  exclusive: boolean('exclusive').notNull().default(false),
   generation: integer('generation').notNull().default(1),
   baseCommitId: text('base_commit_id'),
   mountedCommitId: text('mounted_commit_id'),

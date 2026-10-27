@@ -298,8 +298,8 @@ def _source_binding(evidence, expected_sha, *, run_ids=None, decision=None):
             or len(set(run_ids)) != len(run_ids) or len(set(bound_ids)) != len(bound_ids)
             or set(bound_ids) != set(run_ids)):
         reason = "run_identity_unbound"
-    expected_version = "git:" + expected_sha
-    exact = signature is not None and reason is None and before == after == expected_version
+    exact = (signature is not None and reason is None and before == after
+             and loadlab_identity.names_source(before, expected_sha))
     if not exact and reason is None:
         reason = "source_mismatch"
     return {"exact": exact, "before": before, "after": after, "runtime_identity": signature,

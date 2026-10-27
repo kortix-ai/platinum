@@ -303,6 +303,47 @@ cap; `ptxp resize --autogrow <GB|off>` sets a box's own limit. A root disk is
 billed by the bytes it stores, never by its size. `ptxp status` and the box's
 context show its size, what is free and how it grows.
 
+**Box cleanup: automatic, for everyone (2026-10-27).** Nobody runs a command
+to keep a box's disk clean and nobody is asked. `ptxp agent` (always running on
+the box) runs one pass of [`cleanup.sh`](../../ptxp/crates/ptxp/src/cleanup.sh)
+as dev under `nice -n 19` and `ionice -c 3`
+([`cleanup.rs`](../../ptxp/crates/ptxp/src/cleanup.rs)):
+
+| When | What it may take |
+|---|---|
+| once a day, when the box is idle (1-min load under a quarter of its CPUs; never more than 36 h apart; the first an hour after the agent starts) | linked worktrees untouched for 7 days in a folder coding agents make worktrees in (`<dot-folder>/worktrees/…`, `.worktrees/…`, `conductor/workspaces/…`), 30 days anywhere else; a second pnpm store no `node_modules` came from; dangling Docker images and build cache older than the age |
+| the disk passes 80% used (space or inodes, of `/` and `/work`): at once, then at most every 30 min, every 3 h while a pass frees under 1 GB, every 5 min from 85% (5 points below the grow) | the same at 1 day / 7 days, plus the download caches (npm, yarn, bun, uv, pip, Go's build cache: emptied) and the pnpm store's unused packages (`pnpm store prune`), each only at 512 MB or more and never while an install runs; all unused Docker build cache older than a day |
+| `ptxp doctor <box> --fix` when its `Disk room` row fails (90% or more) | the disk-filling rules, at once |
+
+The rules are the same for every user, repository, layout, package manager and
+agent. Worktrees are found through git (every repository under `/work`, and
+each worktree's `.git` names its repository, so a worktree made anywhere by
+any agent is found). One goes only when it is on this box's own disk (never a
+FUSE or network filesystem, so never the home or a shared `/work`: another box
+may be in it), clean (no change, no untracked file, no ignored file but build
+output, links out of it or byte-for-byte copies of the main worktree's), with
+its HEAD on a remote-tracking ref, no submodules, not locked, no process with
+its cwd or an open file in it or a running container mounting it, and
+untouched for the age; it is checked again right before `git worktree remove`,
+and its branch stays. Caches are asked of each tool (`npm config get cache`,
+`pnpm store path`, `yarn cache dir`, `bun pm cache`, …), so wherever a box or
+a user put them they are found, and only those on the box's own disk are
+touched. A tagged image, a container or a volume is never touched.
+
+Cleaning starts at 80%, comes back every 5 min from 85%, and the control
+plane grows a root disk at 90%, so a disk filling at any ordinary pace is
+cleaned first and grows only if it still needs to (a test pins
+`AUTOGROW_AT_PCT` in apps/api/src/diskGrow.ts). A burst past 90% within
+seconds gets both: the grow costs nothing until the space is written. What a pass removed is one
+quiet line, kept in `/run/pt/clean.json` on the box: the box context's
+`Housekeeping: cleaned 12 finished worktrees, 9.6 GB, 2 h ago`, the same at
+the end of the box's `disk` line in `ptxp status` (pushed to the computer as
+a `{"clean": …}` message on `/ports?v=2`, kept in `link-<box>.clean`; `-o json`
+has it as `cleaned`), and a `box.clean` metrics event per pass (why, bytes,
+files, worktrees, caches, percent used before and after). A disk still 90% or
+more used adds `ptxp doctor <box> --fix` to that line. `ptxp cleanup
+[--dry-run]` (hidden, on a box) is the pass by hand.
+
 **Hot resize (platform, ranked below).** CPU and RAM grow live with
 `--cpus boot=N,max=M`, `--memory …,hotplug_method=virtio-mem,hotplug_size=…`,
 a host `sandbox.resize_live` (`ch-remote resize` + cgroup `set-property`), guest
@@ -339,7 +380,6 @@ tags outlive any box (a box's own `root-…` volume dies with the box):
 | `ptxp restore <vK>` | move `ref` to `ref-vK`; for main itself: stop → `POST /v1/volumes/ptxp-machine/restore {to:"ref-vK"}` → start |
 | `ptxp rename <a> <b>` | `PATCH /v1/sandboxes/:id {name:"box-<b>"}`; the box's name is its sandbox name (`pt.box` is the name it was made with: the API cannot change metadata yet); the cache, the default box, the link and `/etc/pt-experience/box` follow. Volumes are named by id and do not move |
 | `ptxp retire <a>` / `ptxp repoint <a> --to <b>` | retire = stop, then rename to `retired-<a>-<yyyymmdd>`; repoint = retire `a`, rename `b` to `a`, make it the default. A `retired-` box is in no listing, picker or default (`ptxp status --all` lists it); nothing is deleted ([`ptxp-v2.md`](ptxp-v2.md) §5) |
-| `ptxp gc [box] [--dry-run]` | one bash script on the box as dev ([`gc.sh`](../../ptxp/crates/ptxp/src/gc.sh)): removes agent worktrees (`.claude/worktrees`, …) that are clean, whose ignored files are only build output, links out of the worktree or copies of the main worktree's, whose HEAD is on a remote-tracking ref, with no process in them and untouched for `--older-than` (7d); keeps their branches. A pnpm store that is not the configured one and that no `node_modules/.modules.yaml` names goes whole. Dangling Docker images and build cache only. Lists first, asks, and re-checks each item before removing it. A shared `/work` keeps every worktree |
 
 The box key needs `volumes:write` (fork, tag, boot an existing volume). A
 volume fork counts toward the org's volume quota until a create owns it, so

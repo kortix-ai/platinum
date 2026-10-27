@@ -1787,11 +1787,12 @@ func volPullAfterRestore(sandboxID string, metas []volMeta) {
 // view) is caught up in place by the control plane's volume.sync (a pull
 // would unmount a read/write one in the guest until its commit merged, and
 // the guest's writes meanwhile would land in the bare directory on its root
-// disk), and a root disk is never pulled.
+// disk), and a root disk or an exclusive mount (opened at head, the volume's
+// one writer) is never pulled.
 func volBootPullTargets(mounts []vold.VolMount) []vold.VolMount {
 	var out []vold.VolMount
 	for _, m := range mounts {
-		if m.Root || m.Drive || m.View {
+		if m.Root || m.Exclusive || m.Drive || m.View {
 			continue
 		}
 		out = append(out, m)
@@ -1804,6 +1805,9 @@ func volBootPullTargets(mounts []vold.VolMount) []vold.VolMount {
 // A pull of a mount already at head is a lookup and nothing else.
 func volPullToHead(sandboxID string, mounts []vold.VolMount) {
 	for _, m := range mounts {
+		if m.Root || m.Exclusive {
+			continue // one writer, opened at head: never pulled
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		out, err := volPull(ctx, sandboxID, m.MountID, nil)
 		cancel()

@@ -69,6 +69,9 @@ pub struct Local {
     pub root: Option<(u64, u64)>,
     /// Coding agents running here ([`peers::census`]).
     pub agents: std::collections::BTreeMap<String, usize>,
+    /// What the box last cleaned by itself ([`super::cleanup`]):
+    /// `cleaned 12 finished worktrees, 9.6 GB, 2 h ago`.
+    pub clean: Option<String>,
 }
 
 /// From the API and the box's sessions, through the `ptxp` binary.
@@ -234,6 +237,7 @@ pub fn read_local(proc_root: &Path, work: &Path, name: String) -> Local {
         work_origin,
         root: statvfs(Path::new("/")),
         agents: peers::census(proc_root),
+        clean: super::cleanup::Record::read(Path::new(super::cleanup::FILE)).and_then(|r| r.line(ptxp_api::root_disk::now_secs())),
     }
 }
 
@@ -462,6 +466,11 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
             }
         }
     }
+    if let Some(c) = &l.clean {
+        // Quiet: one fact. The box keeps its own disk clean (finished worktrees,
+        // unused package caches, dangling Docker) and never removes work.
+        let _ = writeln!(s, "Housekeeping: {c} (the box does this by itself; never anything uncommitted, unpushed, running or recent).");
+    }
     match busy(l) {
         Some(why) => {
             let _ = writeln!(s, "This box is busy ({why}).");
@@ -653,6 +662,7 @@ mod tests {
             work_origin: None,
             root: Some((32 << 30, 50 << 30)),
             agents: std::collections::BTreeMap::from([("claude".into(), 2), ("codex".into(), 1)]),
+            clean: None,
         }
     }
 
@@ -675,6 +685,18 @@ mod tests {
         let u = Fleet { disk_warning: Some(DiskWarning { code: "unflushed".into(), message: "m".into() }), ..fleet() };
         assert!(render("t", &golden_local(), Some(&u), &Link::default()).contains("## WARNING: this box's disk has not finished saving\n"));
         assert!(!render("t", &golden_local(), Some(&fleet()), &Link::default()).contains("WARNING"), "a saving disk says nothing");
+    }
+
+    #[test]
+    fn what_the_box_cleaned_is_one_quiet_line() {
+        let quiet = render("t", &golden_local(), Some(&fleet()), &Link::default());
+        assert!(!quiet.contains("Housekeeping"), "nothing cleaned yet: nothing said");
+        let l = Local { clean: Some("cleaned 12 finished worktrees, 9.6 GB, 2 h ago".into()), ..golden_local() };
+        let s = render("t", &l, Some(&fleet()), &Link::default());
+        let line = s.lines().find(|x| x.starts_with("Housekeeping: ")).expect(&s);
+        assert_eq!(line, "Housekeeping: cleaned 12 finished worktrees, 9.6 GB, 2 h ago (the box does this by itself; never anything uncommitted, unpushed, running or recent).");
+        assert!(s.find(line).unwrap() > s.find("## This box").unwrap());
+        assert_eq!(s.lines().count(), quiet.lines().count() + 1);
     }
 
     #[test]

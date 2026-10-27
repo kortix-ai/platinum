@@ -178,8 +178,9 @@ class PRBenchmarkReportTests(unittest.TestCase):
             elif mutation == "changed":
                 evidence["benchmark"]["source"]["product_observation"]["after"]["control_plane_version"] = "git:" + "c" * 40
             else:
+                # Another commit's short form; the candidate's own git:<12 hex> names it (names_source).
                 source = evidence["live"]["source"]
-                source["product_identity"] = "git:" + SHA[:12]
+                source["product_identity"] = "git:" + "a" * 12
                 for snapshot in source["product_observation"].values():
                     snapshot["control_plane_version"] = source["product_identity"]
             with self.subTest(mutation=mutation):

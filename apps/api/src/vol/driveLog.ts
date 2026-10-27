@@ -455,7 +455,7 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   const { m, v } = row;
   if (m.unmountedAt) return { status: 409, body: { error: 'the mount has ended', code: 'mount_ended' } };
   const volV = await hostVolV(hostId);
-  if (m.readOnly || (m.subPath && volV < VOL_V_DRIVE_LOG_SUBDIR) || m.mountPath === '/' || v.syncMode !== 'drive' || v.deletedAt) {
+  if (m.readOnly || (m.subPath && volV < VOL_V_DRIVE_LOG_SUBDIR) || m.mountPath === '/' || ('exclusive' in m && m.exclusive === true) || v.syncMode !== 'drive' || v.deletedAt) {
     return { status: 409, body: { error: 'only a writable drive mount keeps a change log', code: 'not_drive_writer' } };
   }
   // Always on for a drive volume, but only for a host that can apply it back.

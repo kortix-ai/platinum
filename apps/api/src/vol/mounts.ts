@@ -56,7 +56,35 @@ export function privateMountRefusal(max: number, why?: string): VolConflict {
 // ── the create-time `volumes` field ───────────────────────────────────────
 
 /** `ref` (a tag or commit id) pins a read-only mount to that commit instead of the head. */
-export type MountSpec = { mountPath: string; volume: string; readOnly: boolean; subdir: string; ref?: string; share?: ShareMode; shareFallback?: ShareFallback };
+export type MountSpec = {
+  mountPath: string; volume: string; readOnly: boolean; subdir: string; ref?: string; share?: ShareMode; shareFallback?: ShareFallback;
+  /** One writer, fenced like a root disk (exclusiveOpt). */
+  exclusive?: boolean;
+  /** An exclusive mount's volume belongs to the sandbox and is deleted with it. */
+  deleteWithSandbox?: boolean;
+};
+
+/**
+ * `{exclusive, deleteWithSandbox}` for a map entry (docs/internal/ptxp-v2.md,
+ * the work volume). An exclusive mount is the volume's one writer: read/write,
+ * the whole volume (a sub_path image cannot fast-forward the head), private
+ * (a node share has many writers), at the head (no ref). delete_with_sandbox
+ * is only for an exclusive mount.
+ */
+function exclusiveOpt(v: any, mountPath: string, readOnly: boolean): Pick<MountSpec, 'exclusive' | 'deleteWithSandbox'> {
+  const field = `volumes["${mountPath}"]`;
+  const exclusive = boolField(v.exclusive, `${field}.exclusive`);
+  const deleteWithSandbox = boolField(v.delete_with_sandbox, `${field}.delete_with_sandbox`);
+  if (!exclusive) {
+    if (deleteWithSandbox) throw new VolPathError(`${field}.delete_with_sandbox needs exclusive: true`);
+    return {};
+  }
+  if (readOnly) throw new VolPathError(`${field}: an exclusive mount is the volume's one writer; it cannot be read_only`);
+  if (v.subdir) throw new VolPathError(`${field}: an exclusive mount takes the whole volume; it cannot have a subdir`);
+  if (v.ref) throw new VolPathError(`${field}: an exclusive mount opens at the head; it cannot have a ref`);
+  if (v.share === 'node') throw new VolPathError(`${field}: an exclusive mount has one writer; it cannot use share "node"`);
+  return { exclusive: true, ...(deleteWithSandbox ? { deleteWithSandbox: true } : {}) };
+}
 
 /** A pinned mount's ref: read-only only, since a writer always works on the head. */
 export function mountRef(raw: unknown, readOnly: boolean, field: string): string | undefined {
@@ -112,6 +140,9 @@ export function parseSandboxVolumes(raw: unknown): MountSpec[] {
       const mode = e.mode ?? 'rw';
       if (mode !== 'rw' && mode !== 'ro') throw new VolPathError('volumes[].mode must be "rw" or "ro"');
       const readOnly = mode === 'ro' || boolField(e.read_only, 'volumes[].read_only');
+      if (e.exclusive !== undefined || e.delete_with_sandbox !== undefined) {
+        throw new VolPathError('exclusive mounts use the map form: volumes: {"/work": {"volume": "<name>", "exclusive": true}}');
+      }
       specs.push({ mountPath: e.mount_path, volume, readOnly, subdir: e.subpath ?? e.subdir ?? '', ref: mountRef(e.ref, readOnly, 'volumes[].ref'), ...shareOpt(e, 'volumes[]') });
     }
   } else if (typeof raw === 'object') {
@@ -119,7 +150,7 @@ export function parseSandboxVolumes(raw: unknown): MountSpec[] {
       const v = typeof e === 'string' ? { volume: e } : e;
       if (!v || typeof v !== 'object' || typeof v.volume !== 'string' || !v.volume) throw new VolPathError(`volumes["${mountPath}"].volume is required`);
       const readOnly = boolField(v.read_only, `volumes["${mountPath}"].read_only`);
-      specs.push({ mountPath, volume: v.volume, readOnly, subdir: v.subdir ?? '', ref: mountRef(v.ref, readOnly, `volumes["${mountPath}"].ref`), ...shareOpt(v, `volumes["${mountPath}"]`) });
+      specs.push({ mountPath, volume: v.volume, readOnly, subdir: v.subdir ?? '', ref: mountRef(v.ref, readOnly, `volumes["${mountPath}"].ref`), ...shareOpt(v, `volumes["${mountPath}"]`), ...exclusiveOpt(v, mountPath, readOnly) });
     }
   } else {
     throw new VolPathError('volumes must be an object keyed by mount path');
@@ -155,6 +186,10 @@ export type PreparedMount = {
   share?: ShareMode;
   /** What a node request does when node share cannot serve it; absent = the volume's default. */
   shareFallback?: ShareFallback;
+  /** The volume's one writer, fenced like a root disk (MountSpec.exclusive). */
+  exclusive?: boolean;
+  /** An exclusive mount's volume belongs to the sandbox (rootVolume.ts assertSingleWriter). */
+  deleteWithSandbox?: boolean;
 };
 
 export async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
@@ -259,6 +294,59 @@ export async function mountsHomeElsewhere(orgId: string, specs: MountSpec[]) {
 const shareFields = (s: MountSpec): Pick<PreparedMount, 'share' | 'shareFallback'> =>
   ({ ...(s.share ? { share: s.share } : {}), ...(s.shareFallback ? { shareFallback: s.shareFallback } : {}) });
 
+/**
+ * Who else holds the volume, for a new mount of it: refused while it has an
+ * exclusive mount, and an exclusive mount is refused while it has any mount
+ * or a merge still queued (its commits only ever fast-forward the head, so a
+ * merge landing under it would fence it). Rechecked under the volume's
+ * advisory lock in the create and attach transactions (assertSingleWriter).
+ */
+export async function assertMountableBeside(vol: { id: string; name: string }, exclusive: boolean, ex: Tx = db): Promise<void> {
+  const live = await ex.execute(sql`
+    SELECT exclusive, sandbox_id FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL
+  `) as Array<{ exclusive: boolean; sandbox_id: string }>;
+  const holder = live.find((r) => r.exclusive === true);
+  if (holder) {
+    throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by sandbox ${holder.sandbox_id}; it has one writer`, { sandbox_id: holder.sandbox_id });
+  }
+  if (!exclusive) return;
+  if (live.length) {
+    throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted by ${live.length} other mount(s); an exclusive mount must be its only mount`, { mounts: live.length });
+  }
+  await assertNothingMovesHead(vol, ex);
+}
+
+/**
+ * An exclusive mount's volume must have nothing that could still move its
+ * head: its writer only fast-forwards the head it holds. Checked when it is
+ * prepared and again under the create's lock (assertSingleWriter).
+ */
+export async function assertNothingMovesHead(vol: { id: string; name: string }, ex: Tx = db): Promise<void> {
+  // Anything that could still move the head under the new writer: a merge
+  // queued or running, a parked (failed) merge an admin may retry, or a node
+  // replica not yet closed (it commits as a writer of its own).
+  const [jobs] = await ex.execute(sql`
+    SELECT count(*) FILTER (WHERE state IN ('pending', 'running'))::int AS queued,
+           count(*) FILTER (WHERE state = 'failed' AND superseded_at IS NULL)::int AS parked
+      FROM volume_merge_jobs WHERE volume_id = ${vol.id} AND state IN ('pending', 'running', 'failed')
+  `) as Array<{ queued: number; parked: number }>;
+  if (Number(jobs?.queued ?? 0) > 0) {
+    throw new VolConflict(409, 'volume_busy', `volume ${vol.name} still has a merge queued; retry once it lands`, { retry_after: 5 });
+  }
+  if (Number(jobs?.parked ?? 0) > 0) {
+    throw new VolConflict(409, 'volume_busy',
+      `volume ${vol.name} has ${jobs!.parked} failed merge job(s) that could still land on its head; retry or settle them (GET /internal/admin/vol/volumes/${vol.id}/merge-queue) before mounting it exclusively`,
+      { parked_merge_jobs: Number(jobs!.parked) });
+  }
+  const [replica] = await ex.execute(sql`
+    SELECT id, state FROM volume_node_replicas WHERE volume_id = ${vol.id} AND closed_at IS NULL LIMIT 1
+  `) as Array<{ id: string; state: string }>;
+  if (replica) {
+    throw new VolConflict(409, 'volume_busy', `volume ${vol.name} still has a node replica (${replica.id}, ${replica.state}); retry once it has closed`,
+      { retry_after: 10, replica_id: replica.id });
+  }
+}
+
 export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { subimageWaitMs: number; mayCreateSubdirs: boolean }): Promise<PreparedMount[]> {
   const out: PreparedMount[] = [];
   const settleBy = Date.now() + DEPARTING_WAIT_MS;
@@ -269,6 +357,7 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
       throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
     }
     if (s.ref) {
+      await assertMountableBeside(vol, false);
       const pinned = await preparePinned(vol, s, opts.subimageWaitMs);
       out.push({ ...pinned, ...shareFields(s) });
       continue;
@@ -284,6 +373,7 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
       SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND mount_path = '/' AND unmounted_at IS NULL LIMIT 1
     `) as any[];
     if (rootUse) throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
+    await assertMountableBeside(vol, s.exclusive === true);
     if (s.subdir) {
       const { ensureDir } = await import('./files');
       vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs });
@@ -296,7 +386,10 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
       if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
       commit = derived;
     }
-    out.push({ vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id, ...shareFields(s) });
+    out.push({
+      vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id, ...shareFields(s),
+      ...(s.exclusive ? { exclusive: true } : {}), ...(s.deleteWithSandbox ? { deleteWithSandbox: true } : {}),
+    });
   }
   return out;
 }
@@ -540,7 +633,7 @@ export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, 
     values.push({
       id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
       readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
-      pinnedCommitId: p.pinnedCommitId ?? null,
+      pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
       ...(p.share ? await nodeShareColumns(orgId, p.share, { hostId, templateId, vol: p.vol, mountPath: p.mountPath, fallback: p.shareFallback }, tx) : {}),
     });
   }
@@ -586,6 +679,13 @@ export type VolMount = {
   view?: boolean;
   /** The sandbox boots from this volume (vol/rootVolume.ts). */
   root?: boolean;
+  /**
+   * The volume's one writer (an exclusive mount, the PTXP v2 work volume):
+   * it opens at head on every boot (the start re-points it), so the host
+   * never pulls it, and it commits on a root disk's cadence. An older host
+   * ignores the field and pulls it, which at head is a lookup.
+   */
+  exclusive?: boolean;
   /**
    * A root disk's device size when its image is smaller (rootDeviceBytes):
    * the room its filesystem can grow into live (diskGrow.ts). vold opens the
@@ -688,7 +788,9 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     policy.writeBehind = false;
     policy.fastAck = false;
   }
-  if (root) {
+  // A root disk's cadence, and an exclusive mount's (the work volume: a
+  // commit every 10 s at most while dirty, at least 5 s apart).
+  if (root || singleWriter) {
     policy.backgroundMs = Math.max(policy.backgroundMs, ROOT_POLICY.backgroundMs);
     policy.minIntervalMs = Math.max(policy.minIntervalMs, cfgNumber(K.VOL_ROOT_MIN_INTERVAL_MS) || ROOT_POLICY.minIntervalMs);
     policy.flushDebounceMs = ROOT_POLICY.flushDebounceMs;
@@ -713,17 +815,24 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
 }
 
 /**
- * A single-writer mount (ptxp-v2 P1): today the root disk. Its commits are
- * fast-forwards fenced on its generation (commits.ts checkRootWriter), so it
- * may commit without an index and carries the work RPO.
+ * A single-writer mount (ptxp-v2 P1): the root disk, or an exclusive mount
+ * (the work volume). Its commits are fast-forwards fenced on its generation
+ * (commits.ts checkRootWriter), so it may commit without an index and
+ * carries the work RPO. An exclusive mount runs git semantics whatever the
+ * volume's sync mode (volMountPayload sends it no drive sync or drive log).
  */
-export function singleWriterMount(row: { mountPath: string; readOnly: boolean; subPath: string }, syncMode?: string | null): boolean {
-  return row.mountPath === '/' && !row.readOnly && !row.subPath && syncMode !== 'drive';
+export function singleWriterMount(row: { mountPath: string; readOnly: boolean; subPath: string; exclusive?: boolean | null }, syncMode?: string | null): boolean {
+  if (row.readOnly || row.subPath) return false;
+  if (row.exclusive === true) return true;
+  return row.mountPath === '/' && syncMode !== 'drive';
 }
 
 export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null, format = 1): VolMount {
+  // An exclusive mount is the volume's one writer: no drive sync, no drive
+  // log, no read-only view; its commits fast-forward the head (git mode).
+  const exclusive = row.exclusive === true;
   const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/', format, singleWriterMount(row, syncMode));
-  if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/'
+  if (syncMode === 'drive' && !row.readOnly && row.mountPath !== '/' && !exclusive
     && hostVolV >= (row.subPath ? VOL_V_DRIVE_LOG_SUBDIR : VOL_V_DRIVE_LOG)) policy.driveLog = true;
   // Only a sub_path writer: its commits merge into a subtree no other child's
   // mount is synced for (driveSync markSubCurrent), so committing sooner costs
@@ -741,7 +850,8 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
     s3Prefix: s3PrefixFor(row.orgId), policy,
     ...(row.readOnly && syncMode === 'drive' ? { view: true } : {}),
     ...(row.mountPath === '/' ? { root: true } : {}),
-    ...(!row.readOnly && syncMode === 'drive' ? { drive: true } : {}),
+    ...(exclusive ? { exclusive: true } : {}),
+    ...(!row.readOnly && syncMode === 'drive' && !exclusive ? { drive: true } : {}),
   };
 }
 
@@ -810,7 +920,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   // The root disk, then unflushed generations (their writes exist only on
   // this host's overlay), then private rows, then node rows: a node row that
   // falls back to private takes a disk only while one is left.
-  const rank = (r: MountRow) => (r.mountPath === '/' ? 0 : r.state === 'unflushed' ? 1 : runsPrivate(r) ? 2 : 3);
+  const rank = (r: MountRow) => (r.mountPath === '/' || r.exclusive ? 0 : r.state === 'unflushed' ? 1 : runsPrivate(r) ? 2 : 3);
   rows.sort((a, b) => rank(a) - rank(b));
   const maxPrivate = volLimits(rows[0]?.orgId ?? '').volMaxMountsPerSandbox;
   let privateDisks = 0;
@@ -828,14 +938,19 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     }
     // An unflushed overlay lives on the host that has it. Only that host can
     // bring the mount back; anywhere else it stays unflushed until it drains.
-    if (row.state === 'unflushed' && row.hostId !== hostId) continue;
+    if (row.state === 'unflushed' && row.hostId !== hostId) {
+      // Never boot without an exclusive mount's last writes (the start
+      // refuses first: rootVolume.ts repointExclusiveMounts).
+      if (row.exclusive) throw exclusiveUnsavedElsewhere(row);
+      continue;
+    }
     // A detach that left the mount unflushed: the user took it off; it only
     // drains now and is never mounted again.
     if (row.state === 'unflushed' && await detachRequested(row, ex)) continue;
     // Every private mount is a disk. One past the cap would fail the VM's
     // boot, so it waits parked (mounted at a later start that has room); a
     // node request goes back to asking for a node share then.
-    if (privateDisks >= maxPrivate && row.state !== 'unflushed' && row.mountPath !== '/') {
+    if (privateDisks >= maxPrivate && row.state !== 'unflushed' && row.mountPath !== '/' && !row.exclusive) {
       await ex.update(volumeMounts).set({
         state: 'parked', updatedAt: new Date(),
         error: `no room: the sandbox already has ${maxPrivate} private mounts${row.shareFallbackReason ? ` (share "node" runs private here: ${row.shareFallbackReason})` : ''}`,
@@ -893,6 +1008,13 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
 }
 
 const GIB = 1024 ** 3;
+
+/** An exclusive mount whose last session's writes are on another host's overlay. */
+export function exclusiveUnsavedElsewhere(row: { id: string; hostId: string | null; dirtyBytes: number | null }): VolConflict {
+  return new VolConflict(409, 'exclusive_volume_flushing',
+    `the last session's writes to exclusive mount ${row.id} are still being saved on host ${row.hostId ?? 'unknown'}; retry shortly`,
+    { retry_after: 5, mount_id: row.id, host_id: row.hostId, dirty_bytes: Number(row.dirtyBytes ?? 0) });
+}
 
 /**
  * The device a root disk boots on: its sandbox's plan cap for a root disk
@@ -1073,7 +1195,7 @@ export function serializeMount(m: MountRow, volumeName: string | null, stale = f
     error: m.error ?? null,
     share: requestedShare(m.shareRequested), share_effective: m.shareEffective === 'node' ? 'node' : 'private',
     share_fallback_reason: m.shareFallbackReason ?? null,
-    stale, durability: mountDurability(m),
+    stale, durability: mountDurability(m), exclusive: m.exclusive === true,
     created_at: iso(m.createdAt),
   };
 }

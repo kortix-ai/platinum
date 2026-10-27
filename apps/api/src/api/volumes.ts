@@ -892,6 +892,9 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const mountPath = validateGuestMountPath(raw.startsWith('/') ? raw : body?.mount_path);
     if (sbx.state !== 'running' || !sbx.hostId) return err(c, 409, 'sandbox_not_running', 'sandbox is not running');
     if (typeof body?.volume !== 'string' || !body.volume) return err(c, 400, 'bad_request', 'volume is required');
+    if (body?.exclusive !== undefined && body.exclusive !== false) {
+      return err(c, 400, 'bad_request', 'an exclusive mount is made by the create (volumes: {"/work": {"volume": "<name>", "exclusive": true}}), never attached to a running sandbox');
+    }
     if (!mountScopeAllowed(auth, [{ readOnly: readOnly }])) {
       const required = `volumes:${readOnly ? 'read' : 'write'}`;
       return c.json({ error: `mounting a volume needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
@@ -932,6 +935,9 @@ export const sandboxVolumesRoute = new Hono<Env>()
         return { row: clash, cmd: clash.commandId as string | null, replayed: true };
       }
       if (clash) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clash.mountPath}`, { path: clash.mountPath });
+      // A volume some sandbox boots from, or mounts exclusively, has one
+      // writer: rechecked under the lock a create takes for it.
+      await (await import('../vol/rootVolume')).assertAttachBeside(tx, prepared!.vol);
       // The share is decided here (a node request can fall back to private,
       // or refuse to: share_fallback), so the private cap is checked here
       // too. A refusal rolls back the replica nodeShareColumns may have placed.
@@ -965,6 +971,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
+    if (m.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
     const commit = !m.readOnly && boolQ(c.req.query('commit'), true);
     if (m.state === 'unflushed') {
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, status: 'error', metadata: { mount_id: m.id, unflushed: true } });
@@ -1053,6 +1060,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
+    if (m.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
     if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
     if (m.pinnedCommitId) throw new VolConflict(409, 'conflict', 'this mount is pinned to a ref; detach it and mount the new ref instead');
     if (m.shareEffective === 'node') throw new VolConflict(409, 'conflict', 'this mount is node-shared: it shows the volume\'s replica on this host, which nothing pulls');

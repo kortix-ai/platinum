@@ -132,9 +132,6 @@ pub enum Command {
         #[arg(short, long)]
         yes: bool,
     },
-    /// Clean a box's disk: finished agent worktrees, a second pnpm store,
-    /// dangling Docker. Lists first; never removes anything with work in it.
-    Gc(GcArgs),
     /// Delete a box and its disk. The home volume is not touched.
     #[command(visible_alias = "delete")]
     Rm {
@@ -288,6 +285,9 @@ pub enum Command {
     /// (on a box) the box side of the link.
     #[command(hide = true)]
     Agent,
+    /// (on a box) one cleanup pass now; `ptxp agent` runs them by itself.
+    #[command(hide = true)]
+    Cleanup(CleanupArgs),
     /// (on a box) the held shell behind a window.
     #[command(hide = true)]
     Hold(HoldArgs),
@@ -639,24 +639,15 @@ pub struct LinkArgs {
     pub daemon: bool,
 }
 
-/// `ptxp gc`.
+/// `ptxp cleanup` (hidden: the box agent runs it by itself; `ptxp doctor --fix` asks for one).
 #[derive(Args, Debug, Default)]
-pub struct GcArgs {
-    /// Box name (default: this box, on a box; else your default box).
-    pub name: Option<String>,
-    /// Only list what would be removed and what it frees.
+pub struct CleanupArgs {
+    /// Only list what a pass would remove and why the rest stays.
     #[arg(long)]
     pub dry_run: bool,
-    /// No confirmation.
-    #[arg(short, long)]
-    pub yes: bool,
-    /// Worktrees touched more recently stay: 7d (default), 24h, 90m, 0.
-    #[arg(long, value_name = "AGE")]
-    pub older_than: Option<String>,
-    /// Every linked worktree that is clean and pushed, not only agents'
-    /// (.claude/worktrees, .codex/worktrees, .worktrees, …).
+    /// The disk-is-filling rules (the default: what `ptxp doctor --fix` runs; the same today).
     #[arg(long)]
-    pub all_worktrees: bool,
+    pub disk: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -923,7 +914,7 @@ impl Command {
     }
     /// Needs no Platinum login (runs on a box, or only touches this computer).
     pub fn needs_auth(&self) -> bool {
-        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::MacfsMount(_) | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update | Command::Migrate { .. } | Command::Gc(_))
+        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::MacfsMount(_) | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update | Command::Migrate { .. } | Command::Cleanup(_))
     }
     /// The op name of this command's event (`cmd.<name>`).
     pub fn op(&self) -> &'static str {
@@ -945,7 +936,7 @@ impl Command {
             Command::Rename { .. } => "cmd.rename",
             Command::Retire { .. } => "cmd.retire",
             Command::Repoint { .. } => "cmd.repoint",
-            Command::Gc(_) => "cmd.gc",
+            Command::Cleanup(_) => "cmd.cleanup",
             Command::Move { .. } => "cmd.move",
             Command::MoveFile { .. } => "cmd.move_file",
             Command::MoveSecret(_) => "cmd.move_secret",
@@ -1067,7 +1058,9 @@ mod tests {
         assert!(matches!(c(&["ptxp", "ls", "--all"]), Command::Status { all: true, .. }));
         assert!(matches!(c(&["ptxp", "rename", "main2", "main"]), Command::Rename { ref from, ref to } if from == "main2" && to == "main"));
         assert!(matches!(c(&["ptxp", "repoint", "main", "--to", "main2", "-y"]), Command::Repoint { ref to, yes: true, .. } if to == "main2"));
-        assert!(matches!(c(&["ptxp", "gc", "main2", "--dry-run", "--older-than", "24h"]), Command::Gc(GcArgs { dry_run: true, ref older_than, .. }) if older_than.as_deref() == Some("24h")));
+        assert!(Cli::try_parse_from(["ptxp", "gc"]).is_err(), "no command to learn: a box cleans itself");
+        assert!(matches!(c(&["ptxp", "cleanup", "--dry-run"]), Command::Cleanup(CleanupArgs { dry_run: true, .. })));
+        assert!(!c(&["ptxp", "cleanup"]).needs_auth());
         assert!(!c(&["ptxp", "agent"]).needs_auth() && !c(&["ptxp", "local", "status"]).needs_auth());
     }
 }
