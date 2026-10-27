@@ -258,7 +258,7 @@ export const flows: Flow[] = [
     id: "snapshots-forks",
     journey: "Snapshot, restore, clone, fork, and remove snapshots",
     surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "rest-live", "deep-live", "giga-harness"],
-    edgeCases: ["snapshot lock contention", "restore race", "name collision", "fork cleanup after failure", "partial committed fork identity", "same-size historical clone selection and bidirectional post-clone writes", "acknowledged snapshot deletion with remaining inventory", "parent delete refusal", "secret inheritance", "crash consistency", "fixed fork batch needs its entire check/run budget before dispatch", "offline snapshot/clone/restore fixtures preserve relative and dangling symlinks"],
+    edgeCases: ["snapshot lock contention", "restore race", "name collision", "fork cleanup after failure", "partial committed fork identity", "same-size historical clone selection and bidirectional post-clone writes", "acknowledged snapshot deletion with remaining inventory", "parent delete refusal", "secret inheritance", "crash consistency", "fixed fork batch needs its entire check/run budget before dispatch", "offline snapshot/clone/restore fixtures preserve relative and dangling symlinks", "offline deletion reclaims owned files without following external links"],
     recorder: dashboard("Sandboxes"), gap: "Secret inheritance behavior needs an explicit cross-surface contract.",
   },
   {

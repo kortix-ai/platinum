@@ -154,6 +154,8 @@ need a migrated database, and host tests need Linux capabilities.
     their unchanged parent/three-fork matrix must fit both budgets. Offline
     lifecycle fixtures preserve symlinks rather than following their targets,
     including dangling links through snapshot, clone and restore.
+    Their acknowledged deletions release only owned backing files; metadata-only
+    deletion must not accumulate data or turn later fixture cases into ENOSPC.
 
 ## Running everything against a region
 

@@ -160,8 +160,10 @@ class LocalPlatform:
                 if self.fault == "cleanup":
                     return 503, {"code": "busy"}, {}
                 self.deleted.append(sid)
-                del self.disks[sid]
+                directory = self.disks.pop(sid)
                 del self.states[sid]
+                if directory not in self.disks.values():
+                    shutil.rmtree(directory)
                 return 204, b"", {}
             return 200, {"id": sid, "state": self.states[sid]}, {}
         operation = parts[3]
@@ -217,7 +219,9 @@ class LocalPlatform:
             if method == "DELETE":
                 self.deleted_snapshots.append((sid, parts[4]))
                 if self.fault != "snapshot_delete_noop":
-                    self.snaps.pop((sid, parts[4]), None)
+                    directory = self.snaps.pop((sid, parts[4]), None)
+                    if directory is not None:
+                        shutil.rmtree(directory)
                 return 204, b"", {}
             return 200, [{"id": snap, "sandboxId": box} for box, snap in self.snaps if box == sid], {}
         if operation == "restore":
@@ -2300,6 +2304,36 @@ class DynamicCasesTests(unittest.TestCase):
 
 
 class LocalPlatformLifetimeTests(unittest.TestCase):
+    def test_snapshot_delete_reclaims_files_without_deleting_source(self):
+        platform = LocalPlatform()
+        self.addCleanup(platform.close)
+        platform.root = "/root"
+        ctx = Ctx(Target("offline", f"http://127.0.0.1:{platform.server.server_port}",
+                         "not-a-credential"), "snapshot-delete-files")
+        sid, _ = ctx.create()
+        ctx.exec(sid, "printf retained-source > /root/data")
+        code, result, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/snapshot", {})
+        self.assertEqual(code, 202)
+        snap = result["id"]
+        directory = platform.snaps[(sid, snap)]
+        self.assertEqual(ctx.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}")[0], 204)
+        self.assertFalse(directory.exists())
+        self.assertEqual((platform.disks[sid] / "data").read_bytes(), b"retained-source")
+
+    def test_sandbox_delete_reclaims_owned_files_without_following_external_links(self):
+        platform = LocalPlatform()
+        self.addCleanup(platform.close)
+        ctx = Ctx(Target("offline", f"http://127.0.0.1:{platform.server.server_port}",
+                         "not-a-credential"), "sandbox-delete-files")
+        sid, _ = ctx.create()
+        directory = platform.disks[sid]
+        protected = platform.disks[platform.new_box()]
+        (protected / "sentinel").write_bytes(b"independent-owned-state")
+        (directory / "external").symlink_to(protected, target_is_directory=True)
+        self.assertEqual(ctx.delete(sid), 204)
+        self.assertFalse(directory.exists())
+        self.assertEqual((protected / "sentinel").read_bytes(), b"independent-owned-state")
+
     def test_close_drains_request_users_before_removing_owned_files(self):
         platform = LocalPlatform()
         owned = Path(platform.tmp.name) / "request-owned"
