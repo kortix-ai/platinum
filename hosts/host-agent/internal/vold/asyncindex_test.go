@@ -538,3 +538,36 @@ func TestIndexCommitBuildsAFullIndexOnce(t *testing.T) {
 		t.Fatal("a request with no org was taken")
 	}
 }
+
+// An explicit request is never folded into a newer commit: the reader waits
+// on that very commit.
+func TestIndexCommitIsNeverFolded(t *testing.T) {
+	ctx := context.Background()
+	m, cp, idx, _ := newAsyncMount(t)
+	var ids []string
+	for i := 0; i < indexBehindMax+2; i++ {
+		if err := m.writeAt(ctx, bytes.Repeat([]byte{'n'}, 4096), BlockSize+int64(i)*8192); err != nil {
+			t.Fatal(err)
+		}
+		res, err := m.commitEpoch(ctx, takeEpoch(t, m))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, res.CommitID)
+	}
+	q := m.d.idxQ()
+	q.mu.Lock()
+	old := *q.jobs["vol_fast"][1]
+	q.mu.Unlock()
+	if _, err := m.d.IndexCommit(IndexCommitReq{OrgID: "org", VolumeID: "vol_fast", Commit: old.Ref}); err != nil {
+		t.Fatal(err)
+	}
+	drainIndex(t, m.d)
+	if _, ok := cp.report(old.Ref.CommitID); !ok {
+		t.Fatalf("the commit a reader asked for (%s) was folded away", old.Ref.CommitID)
+	}
+	if _, ok := cp.report(ids[len(ids)-1]); !ok {
+		t.Fatal("the newest commit was not indexed")
+	}
+	_ = idx
+}

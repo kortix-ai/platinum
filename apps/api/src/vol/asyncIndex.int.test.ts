@@ -241,10 +241,16 @@ dbTest('a commit nobody indexed is handed to a host on its object store, once pe
   expect(cmds.length).toBe(1);
   expect([cmds[0]!.payload.commit.commitId, cmds[0]!.payload.commit.indexSha, cmds[0]!.payload.orgId]).toEqual([id, '', orgId]);
   expect([hostId, otherHost]).toContain(cmds[0]!.host_id);
-  // The reconciler takes commits older than its adopt window, kicked long enough ago.
-  await pg`UPDATE volume_commits SET created_at = now() - interval '1 hour', stats = stats - 'index_kicked_at' WHERE id = ${id}`;
+  // The reconciler takes the volume's newest unindexed commit once it is
+  // older than its adopt window and kicked long enough ago; never an older one.
+  const { id: newer, r: rn } = await hostCommit(v, id, true, hostId, { imageSha: sha('c') });
+  expect((rn.body as any).outcome).toBe('fast');
+  await pg`UPDATE volume_commits SET created_at = now() - interval '2 hours', stats = stats - 'index_kicked_at' WHERE id = ${id}`;
+  await pg`UPDATE volume_commits SET created_at = now() - interval '1 hour' WHERE id = ${newer}`;
   expect(await reconcilePendingIndexes()).toBeGreaterThanOrEqual(1);
-  expect((await pg`SELECT id FROM host_commands WHERE op = 'volume.index' AND payload->>'volumeId' = ${v.id}`).length).toBe(2);
+  const sent = await pg`SELECT payload FROM host_commands WHERE op = 'volume.index' AND payload->>'volumeId' = ${v.id} ORDER BY created_at`;
+  expect(sent.map((r: any) => r.payload.commit.commitId)).toEqual([id, newer]);
+  expect(await reconcilePendingIndexes()).toBe(0); // kicked: not again within the window
   expect(await kickIndex(await commitById(v.b) as any)).toBe(null); // has an index
 });
 

@@ -66,6 +66,9 @@ type indexJob struct {
 	// Full: the extents are unknown (folded past what a job file keeps):
 	// index the whole filesystem.
 	Full bool `json:"full,omitempty"`
+	// Explicit: asked for by name (volume.index: a reader waits on this very
+	// commit). Never folded into a newer one.
+	Explicit bool `json:"explicit,omitempty"`
 }
 
 // indexQueue is the daemon's late-index state.
@@ -244,6 +247,13 @@ func (q *indexQueue) next(now time.Time) (*indexJob, []*indexJob) {
 	}
 	js := q.jobs[pick]
 	q.busy[pick] = true
+	for i, j := range js {
+		if j.Explicit {
+			// A reader waits on this commit: it goes alone, first.
+			q.jobs[pick] = append(append([]*indexJob{j}, js[:i]...), js[i+1:]...)
+			return j, q.jobs[pick][:1]
+		}
+	}
 	if len(js) <= indexBehindMax {
 		return js[0], js[:1]
 	}
@@ -464,6 +474,9 @@ func (d *Daemon) IndexCommit(req IndexCommitReq) (int, error) {
 	q.mu.Lock()
 	for _, j := range q.jobs[req.VolumeID] {
 		if j.Ref.CommitID == req.Commit.CommitID {
+			// Already queued (its own late index): a reader now waits on it,
+			// so it is never folded away.
+			j.Explicit = true
 			n := len(q.jobs[req.VolumeID])
 			q.mu.Unlock()
 			return n, nil
@@ -472,6 +485,6 @@ func (d *Daemon) IndexCommit(req IndexCommitReq) (int, error) {
 	q.mu.Unlock()
 	ref := req.Commit
 	ref.IndexSha = ""
-	d.queueIndex(&indexJob{Org: req.OrgID, VolumeID: req.VolumeID, Ref: ref, Full: true, L2: req.L2, Format: req.Format, QueuedAt: time.Now()})
+	d.queueIndex(&indexJob{Org: req.OrgID, VolumeID: req.VolumeID, Ref: ref, Full: true, Explicit: true, L2: req.L2, Format: req.Format, QueuedAt: time.Now()})
 	return len(d.IndexBacklog()), nil
 }

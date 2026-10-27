@@ -14,9 +14,9 @@
 // on one (files.ts assertIndexed) send `volume.index` to a host on the
 // volume's object store: that host builds a full index from the image alone
 // and reports it like its own. At most once per commit per KICK_EVERY_MS.
-import { and, eq, gte, isNull, sql } from 'drizzle-orm';
+import { and, eq, gte, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { hosts, volumeCommits, volumes } from '../db/schema';
+import { hosts, volumes } from '../db/schema';
 import { cfgBool, K } from '../config';
 import { refOf, type CommitRecord } from './commits';
 import { VOL_V_ASYNC_INDEX } from './meta';
@@ -68,17 +68,30 @@ export async function kickIndex(c: Pick<CommitRecord, 'id' | 'volumeId' | 'orgId
 }
 
 /**
- * The reconciler's pass: live commits without an index older than
- * ADOPT_AFTER_MS whose last kick (if any) is older than KICK_EVERY_MS.
+ * The reconciler's pass: per volume, its NEWEST live commit without an index,
+ * when that is older than ADOPT_AFTER_MS and its last kick (if any) is older
+ * than KICK_EVERY_MS. Only the newest: a host builds it in full from the
+ * image (a 2M-file tree is minutes of work), and every later commit of the
+ * volume deltas from it; an older unindexed commit is built only when a
+ * files-API read asks for it (on demand). Kicking every orphan re-ran a
+ * full index per commit, forever for the ones a host folded away.
  */
 export async function reconcilePendingIndexes(): Promise<number> {
-  const rows = await db.select().from(volumeCommits)
-    .where(and(isNull(volumeCommits.indexSha), isNull(volumeCommits.expiredAt), isNull(volumeCommits.purgedAt),
-      sql`${volumeCommits.createdAt} < now() - (${ADOPT_AFTER_MS}::int * interval '1 millisecond')`,
-      sql`(${volumeCommits.stats}->>'index_kicked_at' IS NULL OR (${volumeCommits.stats}->>'index_kicked_at')::timestamptz < now() - (${KICK_EVERY_MS}::int * interval '1 millisecond'))`))
-    .orderBy(volumeCommits.createdAt).limit(PER_PASS);
+  const rows = await db.execute(sql`
+    SELECT DISTINCT ON (volume_id) id, volume_id AS "volumeId", org_id AS "orgId", image_sha AS "imageSha",
+           index_sha AS "indexSha", size_bytes AS "sizeBytes", sub_path AS "subPath", stats, created_at
+      FROM volume_commits
+     WHERE index_sha IS NULL AND expired_at IS NULL AND purged_at IS NULL AND sub_path = ''
+     ORDER BY volume_id, created_at DESC
+     LIMIT ${PER_PASS * 4}`) as unknown as Array<CommitRecord & { stats: Record<string, unknown> | null; created_at: string }>;
+  const now = Date.now();
+  const due = Array.from(rows).filter((c) => {
+    if (now - Date.parse(String(c.created_at)) < ADOPT_AFTER_MS) return false;
+    const k = c.stats?.index_kicked_at;
+    return !k || now - Date.parse(String(k)) >= KICK_EVERY_MS;
+  }).slice(0, PER_PASS);
   let sent = 0;
-  for (const c of rows) {
+  for (const c of due) {
     try { if (await kickIndex(c)) sent++; } catch (e) { console.warn(`[vol] late index ${c.id}: ${(e as Error)?.message ?? e}`); }
   }
   return sent;
