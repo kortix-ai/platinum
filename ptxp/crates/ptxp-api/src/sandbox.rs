@@ -89,8 +89,13 @@ const EXEC_PARALLEL: usize = 6;
 /// too, the PUT again with growing backoff. A box that is not running ends
 /// it at once. Prod 2026-10-27: the PUT of a 5 MB build answered 503
 /// `overloaded` 17 times in 60 s and the new box was never set up.
+/// `PTXP_PUT_VIA=exec` skips the PUT (a files API known to be refusing; the
+/// live E2E uses it to run the exec path on a real box).
 pub async fn put_file_robust(ctx: &Ctx, b: &DevBox, path: &str, data: Bytes, mode: u32) -> Result<Sent> {
     check_box_path(path)?;
+    if std::env::var("PTXP_PUT_VIA").as_deref() == Ok("exec") {
+        return put_by_exec(ctx, b, path, &data, mode).await.map(|()| Sent::Exec);
+    }
     let first = match put_file_within(ctx, b, path, data.clone(), mode, true, PUT_FIRST).await {
         Ok(()) => return Ok(Sent::Files),
         Err(e) if worth_another_path(&e) => e,
