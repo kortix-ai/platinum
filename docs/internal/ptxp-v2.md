@@ -36,9 +36,11 @@ grows CPU and RAM live under load and shrinks when idle. A second box is made
 only when the first is at its size cap, or when isolation is asked for. That
 second box is a copy-on-write fork of the first box's machine and work as they
 are now. Its results come back through git and are never merged as files.
-Nothing waits on a question with a timeout. Box names are stable handles:
-they can be renamed and pointed at another box, and a retired box never shows
-up as a choice.
+Nothing waits on a question with a timeout. Compute is implicit (§11):
+the user has one computer on Platinum, and machines (boxes) sit underneath
+with auto-generated names. Windows land on the primary machine, which the
+system chooses and moves by itself after a rescue. Names are handles for
+scripts, and a retired machine never shows up as a choice.
 
 **Effort and asks.** About **7 engineer-weeks of platform work** (scratch disk,
 work volume with one writer, save never blocked by the file index, RPO
@@ -58,7 +60,7 @@ Live shared `/work` across boxes, which needs node share and shared-fs-10k, is
 
 | Phase | What | Who | Effort | Done when (measured) |
 |---|---|---|---|---|
-| **P0 Hygiene now** | worktree GC, one package store + prune, Docker prune, rename/retire, window never auto-creates, create lock, resumable setup, client RPO watch | ptxp | 1 wk | main2 root < 1.2M files and < 40 GB; 0 auto-created boxes; save age p99 ≤ 60 s for 3 days |
+| **P0 Hygiene now** | worktree GC, one package store + prune, Docker prune, rename/retire, window never auto-creates, create lock, resumable setup, client RPO watch, implicit compute CLI (§11) | ptxp | 1 wk | main2 root < 1.2M files and < 40 GB; 0 auto-created boxes; save age p99 ≤ 60 s for 3 days |
 | **P1 Split storage** | scratch disk, single-writer work volume, index off the save path, RPO enforcement; migrate main2 | platform + ptxp | 5 eng-wk platform, 1 wk ptxp | work commit p95 ≤ 5 s; unsaved age p99 ≤ 60 s for 7 days; files per commit p95 ≤ 5k; host-loss drill loses ≤ 60 s |
 | **P2 Elastic box** | live CPU/RAM validated and on for root boxes; autopilot grows and shrinks | platform + ptxp | 1 eng-wk + 0.5 wk | 4→16 vCPU live in ≤ 15 s with 0 process restarts; window → prompt p50 ≤ 0.6 s, 0 questions |
 | **P3 Fork-at-now, identity, restore** | fork = machine + work as they are now, scratch copied on the same host; `ptxp land`; handles; session restore | ptxp + 2 days API | 1.5 wk | fork p50 ≤ 6 s (same host, `node_modules` ready); restart → sessions back ≤ 10 s after boot |
@@ -213,8 +215,10 @@ Rejected:
 1. **A window or agent opens on the user's current box, instantly, every time.**
    There is no question and no timeout that picks an action. The gate's probe
    stays, but only to inform: when the box is saturated **and at its cap**,
-   the window opens on the box and prints one line, `main is at 16 vCPU and
-   saturated — ptxp new opens a box forked from now (~6 s)`. The old prompt
+   the window opens on the box and prints one line, `your computer is at
+   16 vCPU and saturated — ptxp new gives a task its own machine, forked from
+   now (~6 s)`. §11 gives the line before P2 and says which box is "the
+   user's current box" (the primary). The old prompt
    is still available as `new-window = ask`, but its timeout always means
    "here".
 2. **A bigger box is the first response to load.** Autopilot (the link daemon,
@@ -286,7 +290,8 @@ Rejected:
   2. Rename `main2` to `main`.
   3. Move the default box (`ptxp use`).
 
-  Nothing is deleted.
+  Nothing is deleted. §11 makes this unnecessary for users: the primary
+  moves by itself, and `repoint` stays only as a hidden advanced command.
 - **No stale picks.**
   - Pickers, the busy line, `ptxp ls` and the web list show only handles
     without `pt.retired`.
@@ -446,8 +451,9 @@ Preconditions: A–D are in the lane, and main2's `root_disk` reads saved
    3. Sessions restore by intent (§6).
    4. `pnpm install` per active worktree runs in the background into scratch
       (warm about 16 s on suna).
-7. **Rename.** `ptxp repoint main --to main2`. The stale `main` becomes
-   `retired-main-<date>`.
+7. **Retire the stale `main`.** No rename is needed: main2 is already the
+   primary (§11). The stale `main` becomes `retired-main-<date>`, which is
+   automatic from P3 and `ptxp retire main` until then.
 8. **After 14 days green** (RPO p99 ≤ 60 s, no restore mismatch): delete
    `/var/lib/pt/work-v1` and the root's caches in one commit, so stored bytes
    drop. Delete the retired `main`. The `pre-v2` tag is kept 30 days.
@@ -488,6 +494,164 @@ per lane against the exact SHA:
   session in its cwd. No retired box appears in any picker.
 - **P4:** the gates in [`shared-fs-10k.md`](shared-fs-10k.md) (F1) and the
   flush-durability chaos drill.
+
+## 11. Implicit compute: your computer, not boxes
+
+Founder feedback, 2026-10-27: the `main` wording, and having to think about
+compute at all, is the wrong product. The bar is a cloud dev experience where
+housekeeping is automatic for every user. §4 already sends every window to
+one elastic box, and §5 already treats names as handles. This section takes
+the last step: the user never has to see, choose or name a box.
+
+### Decision
+
+1. **One identity: your computer on Platinum.**
+   - What a user has is **your computer**: the home (who you are: logins,
+     agents, settings), the work (repositories and uncommitted changes), and
+     whatever compute runs them right now.
+   - `ptxp`, `ptxp attach` and every new terminal window open on it.
+   - The default UX never shows a box name, never asks "which box?", and
+     never says `main`.
+   - The laptop or desktop the user types on is **this computer** (or the
+     local computer). It is never "your computer" in a message.
+2. **Machines underneath.**
+   - A box is now called a **machine** in every message. It is one sandbox,
+     auto-named, and its name is only a handle for scripts and agents.
+   - Machines show up only where they help:
+     - the `ptxp status` line, as an aggregate (`16 CPU · 64 GB · 2 machines
+       · $0.90/h`);
+     - `ptxp status --machines` (`-v`), one row per machine with its role;
+     - the machine context (`/run/pt/context.md`), because agents place work;
+     - a hidden global `--box <name>` flag for scripts and agents.
+   - Existing names (`main`, `main2`, `main-2`, …) keep resolving, through
+     `--box` and through the positional names commands already take.
+   - The saved OS and tools (`ptxp save`, §2's machine volume) are the
+     **saved setup** in messages, so "machine" means only one thing.
+3. **The primary machine is the system's choice.** A window lands on the
+   **primary**. It is resolved in this order:
+   1. `--box <name>`;
+   2. `$PT_BOX` (on a machine: that machine);
+   3. a pin (`~/.config/platinum/default-box`), written only by the hidden
+      `ptxp use <name>` and ignored while it names a retired or gone machine;
+   4. the automatic primary.
+
+   The automatic primary is the newest live machine that holds the current
+   work:
+   - **Candidates:** machines that are not retired, not failed, and not
+     **extra**. A machine is extra when it has `pt.role=extra`, which `ptxp
+     new`, `fork`, `scale` and the autopilot set at create. A machine made
+     before this change is extra when it is named `<other machine>-N`, the
+     only name those commands ever gave.
+   - **Superseded** candidates drop out. A candidate is superseded when
+     another one names it in `pt.supersedes` (`ptxp fork --replace` and
+     rescue tooling set this), or when it is asleep and was last used
+     before another candidate was made. That second case is the signature
+     of a rescue, and it is the same rule `newwin.rs` `superseded` already
+     uses to keep stale machines out of the busy offer.
+   - **Choice:** the recorded primary while it is still a candidate. This
+     keeps it sticky, so starting or stopping something never moves windows.
+     Otherwise the choice is running before asleep, then the newest.
+
+   The choice is recorded in `~/.config/platinum/primary` by every listing.
+   A new window reads that file and the box cache only, with no listing, so
+   window → prompt stays ≤ 0.6 s. Each window then refreshes the record in
+   the background for the next one.
+
+   | Machines | Primary | Why |
+   |---|---|---|
+   | `main` | `main` | the only candidate |
+   | `main` running, `main-1`/`main-2` running (scale) | `main` | the others are extra |
+   | `main` asleep since 04:32, `main2` made at 14:48 (a rescue) | `main2` | `main` is superseded; nothing is renamed or repointed |
+   | `main2` (recorded), `main` started again by hand | `main2` | the recorded primary is sticky |
+   | `main` and `main2`, pin `main2` from an older `ptxp use` | `main2` | migration turns that pin into the record (item 7) |
+   | everything retired except `main-3` | `main-3` | with no candidate, the newest live machine |
+
+4. **A window opens; it never asks.**
+   - On a busy primary, the window opens there and prints one line:
+     `your computer is busy · cpu 92% · mem 81% · 5 sessions — this window
+     opens here; ptxp new gives a task its own machine`.
+   - `new-window = ask` keeps the old picker as an opt-in. `new-window =
+     here` turns even the line off (`main` still parses as `here`).
+   - Load is answered by growing the primary live (P2, §4.2). Extra machines
+     come only from the autopilot and agents (`scale --for-agent`), or from
+     `ptxp new` and `fork` when someone explicitly asks for isolation.
+5. **What users address are sessions and projects.** Users address
+   terminals and agents (`ptxp tabs`, `attach --tab`) and repositories under
+   `/work`. They do not address machines. Every command whose box argument
+   used to default to `main` now defaults to the primary.
+6. **Housekeeping is automatic.**
+   - `rename`, `retire`, `repoint` and `use` from #2043 stay as advanced
+     commands, hidden from `--help`.
+   - After a rescue the primary simply moves (item 3). The superseded
+     machine is retired automatically once its work is captured: its root is
+     saved and the replacement was forked from it. Nothing is deleted for 14
+     days (§5). This step needs metadata `PATCH` (§8 F), so it is P3. Until
+     then a superseded machine is never a window's target, and `status -v`
+     shows it as `superseded`.
+   - A machine's idle stop follows its role, not its name: 60 min for the
+     primary line and 30 min for an extra machine.
+7. **Migration needs zero action.**
+   - The first run of the new `ptxp` turns an existing `default-box` file
+     (written by `ptxp use` or `repoint`) into the primary record. It is no
+     longer a pin, so a later rescue moves the primary by itself.
+   - Nothing is renamed. `main`, `main2` and every older extra keep their
+     names and keep resolving.
+   - The running link daemon of an older build is not restarted. It keeps
+     the machine it was started for until the next attach.
+
+**Wording:**
+
+| Before | After |
+|---|---|
+| `main is busy … — open this window on a new box? [Y/n]` | `your computer is busy … — this window opens here; ptxp new gives a task its own machine` |
+| `⬡ main…` (slow first byte) | `⬡ your computer…` |
+| `ptxp attach main` · `ptxp exec main -- cmd` | `ptxp attach` · `ptxp exec -- cmd` (`--box <name>` for one machine) |
+| `Box main · running · ptxp attach main` | `your computer is running · 16 cpu · 64 GB · ptxp attach` |
+| "your saved machine" | "your saved setup" |
+| skill and context: "the box", "main", "the user's computer" (the laptop) | "your computer", "machines", "the user's local computer" |
+
+**`ptxp status`, before and after** (prod shape, main2 after the rescue):
+
+```text
+before
+ name   state    size            region   ports
+ main   stopped  8 cpu · 15 GB   eu-west
+ main2  running  16 cpu · 64 GB  eu-west  3000 5432
+disk  main2  500 GB, 435 GB free · grows by itself, live, up to 500 GB when 90% full
+home  home at /home/dev, shared by every box · hook on · link on
+
+after
+your computer  running · 16 CPU · 64 GB · 1 machine · $0.90/h
+  disk   500 GB, 435 GB free · grows by itself, live, up to 500 GB when 90% full
+  ports  3000 5432 on localhost
+  home   home at /home/dev · hook on · link on
+
+after, ptxp status -v
+ machine  state    size            role        region   ports
+ main2    running  16 cpu · 64 GB  primary     eu-west  3000 5432
+ main     stopped  8 cpu · 15 GB   superseded  eu-west
+```
+
+**Phases:**
+- **Now (P0, ptxp only):** primary resolution and its record, the
+  migration, the aggregate status and `-v`, the hidden `--box`, `pt.role` and
+  `pt.supersedes` at create, the informing window line, and the wording in
+  the CLI, the machine context and the skill.
+- **P2:** "grown live when busy" becomes true (§4.2, live resize on). The
+  busy line then reads `growing to 32 CPU`.
+- **P3:** the server keeps the role and the supersede link (metadata
+  `PATCH`, §8 F). That brings automatic retirement of a superseded machine,
+  and the primary readable by the web app and by other computers.
+
+Rejected:
+- **Keeping `main` as the visible name and renaming after each rescue.**
+  It is the churn the founder objected to. It also needs `repoint` at
+  exactly the moment the user is least able to think about it.
+- **Hiding machines completely.** Agents need handles to place work, and
+  the cost line has to say what is running.
+- **A server-side primary flag now.** It needs metadata `PATCH` (P3). For
+  one user, the local record plus the rules above give the same answer on
+  every computer that lists the same machines.
 
 ## Open questions (answers change details, not the decision)
 
