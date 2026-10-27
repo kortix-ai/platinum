@@ -226,6 +226,14 @@ pub fn cleanup_note(name: &str, c: Cleanup) -> String {
     }
 }
 
+/// `box setup failed on <box>: <why>; <what became of it>` (the cause may
+/// already name the box and say setup failed: said once).
+pub fn failed_line(name: &str, cause: &str, fate: Cleanup) -> String {
+    let lead = format!("box setup failed on {name}: ");
+    let why = cause.strip_prefix(&lead).unwrap_or(cause);
+    format!("{lead}{why}; {}", cleanup_note(name, fate))
+}
+
 /// [`setup_box`] for a box this command has just made (a fork or the saved
 /// machine: nothing on it but copies). When setup fails the box is removed
 /// (else stopped) and the error says so: prod 2026-10-27, a new window's
@@ -249,7 +257,7 @@ pub async fn setup_or_remove(ctx: &Ctx, b: &DevBox, sink: &dyn Sink) -> anyhow::
             .attr("fate", serde_json::to_value(fate).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default())
             .attr("cause", crate::ui::short(&e)),
     );
-    Err(CliError::new(format!("box setup failed on {}: {}; {}", b.name, crate::ui::short(&e), cleanup_note(&b.name, fate))).hint(match fate {
+    Err(CliError::new(failed_line(&b.name, &crate::ui::short(&e), fate)).hint(match fate {
         Cleanup::Removed => "try again in a moment (ptxp new)".to_string(),
         _ => format!("ptxp rm {}", b.name),
     })
@@ -447,6 +455,11 @@ mod tests {
         assert!(cleanup_note("main2-1", Cleanup::Removed).starts_with("main2-1 was removed"));
         assert!(cleanup_note("main2-1", Cleanup::Stopped).contains("stopped: `ptxp rm main2-1`"));
         assert!(cleanup_note("main2-1", Cleanup::Left).contains("may still be running: `ptxp rm main2-1`"));
+        assert_eq!(
+            failed_line("x", "box setup failed on x: the ptxp upload did not unpack", Cleanup::Removed),
+            "box setup failed on x: the ptxp upload did not unpack; x was removed (a box that is not set up is never left running)"
+        );
+        assert!(failed_line("x", "overloaded", Cleanup::Stopped).starts_with("box setup failed on x: overloaded; x could not be removed"));
     }
 
     #[test]
