@@ -99,7 +99,8 @@ class LocalPlatform:
                     pass  # The deadline regression intentionally disconnects.
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.server.daemon_threads = False
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
 
     def close(self):
@@ -2275,6 +2276,72 @@ class DynamicCasesTests(unittest.TestCase):
         self.assertNotIn("$HOME", serialized)
         self.assertNotIn("stdout", serialized)
         self.assertEqual(row["definition_sha256"], self.case("execution", env="shell_literal", io="unicode")["definition_sha256"])
+
+
+class LocalPlatformLifetimeTests(unittest.TestCase):
+    def test_close_drains_request_users_before_removing_owned_files(self):
+        platform = LocalPlatform()
+        owned = Path(platform.tmp.name) / "request-owned"
+        owned.write_text("fixture-alive")
+        entered, release = threading.Event(), threading.Event()
+        closing, closed = threading.Event(), threading.Event()
+        responses, errors = [], []
+        original_dispatch = platform.dispatch
+        original_close = platform.server.server_close
+
+        def dispatch(method, url, data):
+            if urlsplit(url).path == "/fixture-owned":
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("request fixture was not released")
+                return 200, {"data": owned.read_text()}, {}
+            return original_dispatch(method, url, data)
+
+        def server_close():
+            closing.set()
+            original_close()
+
+        def request():
+            try:
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{platform.server.server_port}/fixture-owned", timeout=5) as response:
+                    responses.append((response.status, json.load(response)))
+            except Exception as exc:
+                errors.append(exc)
+
+        def close():
+            try:
+                platform.close()
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                closed.set()
+
+        platform.dispatch = dispatch
+        platform.server.server_close = server_close
+        client = threading.Thread(target=request, daemon=True)
+        closer = threading.Thread(target=close, daemon=True)
+        try:
+            client.start()
+            self.assertTrue(entered.wait(3), "request did not reach its owned file")
+            closer.start()
+            self.assertTrue(closing.wait(3), "server did not enter request-worker drain")
+            # Let a broken non-draining close finish while the request remains
+            # blocked. This is a lifecycle barrier, not a latency assertion.
+            closed.wait(1)
+        finally:
+            release.set()
+            if client.ident is not None:
+                client.join(5)
+            if closer.ident is not None:
+                closer.join(5)
+            else:
+                platform.close()
+        self.assertFalse(client.is_alive())
+        self.assertFalse(closer.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(responses, [(200, {"data": "fixture-alive"})])
+        self.assertFalse(owned.exists())
 
 
 if __name__ == "__main__":

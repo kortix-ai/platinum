@@ -127,6 +127,12 @@ need a migrated database, and host tests need Linux capabilities.
     selected template's catalogue minimums without adding a sizing retry.
     Controlled-process oracle tests and local Docker-engine smoke do not
     certify Platinum guest kernels, lifecycle behavior or under-load delivery.
+26. Offline HTTP fixtures must drain request workers before deleting files those
+    workers still use. Use the existing non-daemon-worker/short-idle-poll
+    convention so shutdown does not pay the stdlib's idle polling delay for
+    every completed request. Keep request, body, cleanup and product deadlines
+    unchanged; verify owned-file lifetime and final listener/thread cleanup,
+    not an incidental poll-interval value.
 
 ## Running everything against a region
 
