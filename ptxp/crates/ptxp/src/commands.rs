@@ -763,7 +763,7 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
         let primary = ptxp_api::primary::resolve(&list).cloned();
         let pc = computer(&list, primary.as_ref(), &ptxp_api::billing::FALLBACK);
         out(&format!("{}  {}\n", paint(Tone::Strong, "your computer"), computer_line(&pc)))?;
-        ptxp_ui::note(&format!("  {}", status_footer(&list)));
+        ptxp_ui::note(&status_footer(&list));
         if crate::autopilot::on_box() {
             // Already on a machine: nothing to open, the commands are the next step.
             ptxp_ui::note("ptxp new · fork · scale · exec -- cmd");
@@ -1084,7 +1084,7 @@ async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Re
             lines.push(format!("{others} more machine{} underneath: ptxp status -v", if others == 1 { "" } else { "s" }));
         }
         for l in lines {
-            ptxp_ui::note(&format!("  {l}"));
+            ptxp_ui::note(&l);
         }
     }
     Ok(0)
