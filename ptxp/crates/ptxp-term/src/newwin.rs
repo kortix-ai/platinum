@@ -15,21 +15,22 @@ use std::fmt;
 pub enum Policy {
     /// Always show the choice.
     Ask,
-    /// Ask only when the box is busy ([`Thresholds`]).
+    /// Never ask; a busy machine gets one line in the window ([`busy_line`]).
     #[default]
     Auto,
-    /// Never ask: every window opens on the box.
-    Main,
+    /// Never ask, never a line: every window opens on your computer.
+    Here,
 }
 
 impl Policy {
-    pub const NAMES: &'static str = "ask | auto | main";
+    pub const NAMES: &'static str = "auto | ask | here";
 
     pub fn parse(s: &str) -> Option<Policy> {
         match s.trim().to_ascii_lowercase().as_str() {
             "ask" => Some(Policy::Ask),
             "auto" => Some(Policy::Auto),
-            "main" | "never" | "off" => Some(Policy::Main),
+            // `main`: what this was called before compute was implicit.
+            "here" | "main" | "never" | "off" | "quiet" => Some(Policy::Here),
             _ => None,
         }
     }
@@ -38,7 +39,7 @@ impl Policy {
         match self {
             Policy::Ask => "ask",
             Policy::Auto => "auto",
-            Policy::Main => "main",
+            Policy::Here => "here",
         }
     }
 }
@@ -159,6 +160,8 @@ impl Thresholds {
 pub enum Decision {
     /// Open on the box, no question.
     Open,
+    /// Open on the box, and say it is busy in one line ([`busy_line`]).
+    Inform,
     /// Ask; `new_by_default`: Enter opens a new box. No answer (the
     /// timeout) never does: the window opens on the box.
     Ask { new_by_default: bool },
@@ -168,11 +171,19 @@ pub enum Decision {
 /// A box that could not be read is never called busy.
 pub fn decide(policy: Policy, busy: bool, probed: bool) -> Decision {
     match policy {
-        Policy::Main => Decision::Open,
+        Policy::Here => Decision::Open,
         Policy::Ask => Decision::Ask { new_by_default: busy && probed },
-        Policy::Auto if busy && probed => Decision::Ask { new_by_default: true },
+        // A window never waits on a question (docs/internal/ptxp-v2.md §4, §11).
+        Policy::Auto if busy && probed => Decision::Inform,
         Policy::Auto => Decision::Open,
     }
+}
+
+/// The one line a busy machine's new window gets: `your computer is busy ·
+/// cpu 92% · mem 81% · 5 sessions — this window opens here; ptxp new gives a
+/// task its own machine`.
+pub fn busy_line(label: &str, load: &Load) -> String {
+    format!("{label} is busy · {} — this window opens here; ptxp new gives a task its own machine", load.summary())
 }
 
 /// The question: `main is busy · cpu 92% · mem 81% · 5 sessions — open
@@ -184,7 +195,7 @@ pub fn question(box_name: &str, load: Option<&Load>, busy: bool, offers_boxes: b
         Some(l) => format!("{box_name} · {}", l.summary()),
         None => box_name.to_string(),
     };
-    let tail = if offers_boxes { "open this window on" } else { "open this window on a new box?" };
+    let tail = if offers_boxes { "open this window on" } else { "open this window on a new machine?" };
     format!("{head} — {tail}")
 }
 
@@ -320,10 +331,10 @@ mod tests {
     fn the_policy_decides() {
         use Decision::*;
         for (busy, probed) in [(true, true), (false, true), (false, false)] {
-            assert_eq!(decide(Policy::Main, busy, probed), Open, "main never asks");
+            assert_eq!(decide(Policy::Here, busy, probed), Open, "here never asks");
         }
         assert_eq!(decide(Policy::Auto, false, true), Open);
-        assert_eq!(decide(Policy::Auto, true, true), Ask { new_by_default: true });
+        assert_eq!(decide(Policy::Auto, true, true), Inform, "busy: one line, never a question");
         assert_eq!(decide(Policy::Auto, false, false), Open, "a probe that failed is calm");
         assert_eq!(decide(Policy::Ask, true, true), Ask { new_by_default: true });
         assert_eq!(decide(Policy::Ask, false, true), Ask { new_by_default: false }, "asked on a calm box: n by default");
@@ -334,10 +345,11 @@ mod tests {
     fn policies_parse() {
         assert_eq!(Policy::parse("ASK"), Some(Policy::Ask));
         assert_eq!(Policy::parse(" auto "), Some(Policy::Auto));
-        assert_eq!(Policy::parse("main"), Some(Policy::Main));
+        assert_eq!(Policy::parse("main"), Some(Policy::Here), "the old name still parses");
+        assert_eq!(Policy::parse("here"), Some(Policy::Here));
         assert_eq!(Policy::parse("sometimes"), None);
         assert_eq!(Policy::default(), Policy::Auto);
-        for p in [Policy::Ask, Policy::Auto, Policy::Main] {
+        for p in [Policy::Ask, Policy::Auto, Policy::Here] {
             assert_eq!(Policy::parse(p.as_str()), Some(p));
         }
     }
@@ -345,9 +357,10 @@ mod tests {
     #[test]
     fn the_question_reads() {
         let l = load(4, 3.68, 30.0, 0.0, 19, 5);
-        assert_eq!(question("main", Some(&l), true, false), "main is busy · cpu 92% · mem 81% · 5 sessions — open this window on a new box?");
-        assert_eq!(question("main", Some(&l), true, true), "main is busy · cpu 92% · mem 81% · 5 sessions — open this window on");
-        assert_eq!(question("main", None, false, false), "main — open this window on a new box?");
+        assert_eq!(question("your computer", Some(&l), true, false), "your computer is busy · cpu 92% · mem 81% · 5 sessions — open this window on a new machine?");
+        assert_eq!(question("your computer", Some(&l), true, true), "your computer is busy · cpu 92% · mem 81% · 5 sessions — open this window on");
+        assert_eq!(question("main-2", None, false, false), "main-2 — open this window on a new machine?");
+        assert_eq!(busy_line("your computer", &l), "your computer is busy · cpu 92% · mem 81% · 5 sessions — this window opens here; ptxp new gives a task its own machine");
     }
 
     #[test]

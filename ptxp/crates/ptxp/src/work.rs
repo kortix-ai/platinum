@@ -665,7 +665,7 @@ fn here_or(path: Option<String>) -> anyhow::Result<PathBuf> {
 
 fn on_shared_box() -> anyhow::Result<PathBuf> {
     if !Path::new(spec::BOX_NAME_FILE).exists() {
-        return Err(CliError::new("this runs on a box").hint("ptxp exec main -- ptxp work …").code(2).into());
+        return Err(CliError::new("this runs on a box").hint("ptxp exec -- ptxp work …").code(2).into());
     }
     if !shared_here() {
         return Err(CliError::new("/work on this box is its own disk, not the shared workspace").hint("ptxp work status").code(2).into());

@@ -94,15 +94,17 @@ pub struct BoxExtra {
 }
 
 pub fn box_table_with(boxes: &[DevBox], extra: &std::collections::HashMap<String, BoxExtra>, wide: bool) -> String {
-    let mut head = vec!["name", "state", "size", "region", "ports"];
+    let mut head = vec!["machine", "state", "size", "role", "region", "ports"];
     if wide {
         head.push("id");
     }
     let mut t = Table::new(head);
+    let primary = ptxp_api::primary::choose(boxes, ptxp_api::primary::pinned().as_deref(), ptxp_api::primary::recorded().as_deref());
     for b in boxes {
         let x = extra.get(&b.name).cloned().unwrap_or_default();
         let ports = x.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(" ");
-        let mut r = vec![b.name.clone(), b.state.to_string(), b.size_label(), b.region.clone().unwrap_or_default(), ports];
+        let role = ptxp_api::primary::role_of(b, boxes, primary).as_str().to_string();
+        let mut r = vec![b.name.clone(), b.state.to_string(), b.size_label(), role, b.region.clone().unwrap_or_default(), ports];
         if wide {
             r.push(b.id.clone());
         }
@@ -148,13 +150,68 @@ fn disk_line(b: &DevBox, cleaned: Option<String>) -> Option<String> {
     (!parts.is_empty()).then(|| format!("disk  {}  {}", b.name, parts.join(" · ")))
 }
 
+/// `home  home-x at /home/dev · hook on · link on`.
 fn status_footer(list: &[DevBox]) -> String {
     if crate::autopilot::on_box() {
         let here = std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| std::fs::read_to_string(spec::BOX_NAME_FILE).unwrap_or_default().trim().to_string());
-        return format!("you are on {here} · home {} at {}, shared by every box", spec::home_volume(), spec::HOME_MOUNT);
+        return format!("this machine is {here} · home {} at {}, shared by every machine", spec::home_volume(), spec::HOME_MOUNT);
     }
     let link = if list.iter().any(|b| ptxp_link::daemon::running(&b.name)) { "on" } else { "off" };
-    format!("home  {} at {}, shared by every box · hook {} · link {link}", spec::home_volume(), spec::HOME_MOUNT, hook_word())
+    format!("home  {} at {} · hook {} · link {link}", spec::home_volume(), spec::HOME_MOUNT, hook_word())
+}
+
+/// Your computer, summed over the machines that run (docs/internal/ptxp-v2.md §11).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Computer {
+    /// `running`, `asleep` or `none`.
+    pub state: &'static str,
+    pub cpu: u32,
+    pub ram_mb: u32,
+    /// Running machines.
+    pub machines: usize,
+    pub usd_per_hour: f64,
+    /// The primary machine's name (a handle; not shown by default).
+    pub primary: Option<String>,
+}
+
+pub fn computer(list: &[DevBox], primary: Option<&DevBox>, rates: &ptxp_api::billing::Rates) -> Computer {
+    let running: Vec<&DevBox> = list.iter().filter(|b| b.is_running() && !b.is_retired()).collect();
+    let state = if !running.is_empty() {
+        "running"
+    } else if list.iter().any(|b| !b.is_retired()) {
+        "asleep"
+    } else {
+        "none"
+    };
+    Computer {
+        state,
+        cpu: running.iter().map(|b| b.cpu).sum(),
+        ram_mb: running.iter().map(|b| b.ram_mb).sum(),
+        machines: running.len(),
+        usd_per_hour: running.iter().map(|b| rates.hourly(b.cpu, b.ram_mb)).sum(),
+        primary: primary.map(|b| b.name.clone()),
+    }
+}
+
+/// `running · 16 CPU · 64 GB · 2 machines · $0.90/h`, or `asleep · your next window wakes it`.
+pub fn computer_line(c: &Computer) -> String {
+    match c.state {
+        "running" => format!(
+            "running · {} CPU · {} · {} machine{} · {}/h",
+            c.cpu,
+            if c.ram_mb.is_multiple_of(1024) { format!("{} GB", c.ram_mb / 1024) } else { format!("{:.1} GB", c.ram_mb as f64 / 1024.0) },
+            c.machines,
+            if c.machines == 1 { "" } else { "s" },
+            crate::usage::usd(c.usd_per_hour)
+        ),
+        "asleep" => "asleep · your next window wakes it · $0.00/h".into(),
+        _ => "not set up yet".into(),
+    }
+}
+
+/// The disk and save warnings, the primary's as "your computer".
+fn computer_warnings(list: &[DevBox], primary: Option<&DevBox>) -> Vec<String> {
+    list.iter().filter(|b| !b.is_retired()).filter_map(|b| disk_warning(b).map(|w| if primary.is_some_and(|p| p.id == b.id) { format!("your computer: {w}") } else { format!("{}: {w}", b.name) })).collect()
 }
 
 /// A rendered table ends its last row.
@@ -465,9 +522,9 @@ fn config_cmd(g: &Global, a: Option<&ConfigCmd>) -> anyhow::Result<i32> {
             let p = ptxp_term::newwin::Policy::parse(value).ok_or_else(|| CliError::new(format!("{value:?} is not a new-window policy")).hint(format!("ptxp config set new-window {}", ptxp_term::newwin::Policy::NAMES)).code(2))?;
             newwin::set_policy(p)?;
             let what = match p {
-                ptxp_term::newwin::Policy::Ask => "every new window asks: this box or a new one",
-                ptxp_term::newwin::Policy::Auto => "a new window asks only when the box is busy",
-                ptxp_term::newwin::Policy::Main => "new windows always open on the box",
+                ptxp_term::newwin::Policy::Ask => "every new window asks: your computer or a machine of its own",
+                ptxp_term::newwin::Policy::Auto => "new windows open on your computer; a busy one says so in one line",
+                ptxp_term::newwin::Policy::Here => "new windows open on your computer, without a line",
             };
             step_ok(g, newwin::KEY, format!("{} · {what}", p.as_str()), None);
         }
@@ -492,7 +549,7 @@ fn metrics(g: &Global, m: &MetricsArgs) -> anyhow::Result<i32> {
         Some(s) => Some(query::parse_since(s, now).ok_or_else(|| CliError::new(format!("--since {s:?}: use 24h, 7d or a date")).code(2))?),
         None => None,
     };
-    let f = query::Filter { op: m.op.clone(), since_ms, lane: g.lane.clone(), region: m.region.clone(), box_name: m.box_name.clone() };
+    let f = query::Filter { op: m.op.clone(), since_ms, lane: g.lane.clone(), region: m.region.clone(), box_name: g.box_name.clone() };
     let events = query::load(&ptxp_metrics::metrics_file(), &f);
     let stats = query::summarize(&events);
     if m.json || g.output == Output::Json {
@@ -526,7 +583,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
 
 async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
     match cmd {
-        Command::Status { wide, all } => status(g, wide, all).await,
+        Command::Status { wide, all, machines } => status(g, wide, all, machines).await,
         Command::Rename { from, to } => crate::handles::rename(g, &from, &to).await,
         Command::Retire { name, yes } => crate::handles::retire(g, &name, yes).await,
         Command::Repoint { name, to, yes } => crate::handles::repoint(g, &name, &to, yes).await,
@@ -534,9 +591,9 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
         Command::Up(a) => up(g, a).await,
         Command::Attach(a) => attach(g, a).await,
         Command::Tabs { name } => tabs(g, name).await,
-        Command::Fork { first, second } => {
+        Command::Fork { first, second, replace } => {
             let (from, to) = Command::fork_names(first, second);
-            fork(g, from, to).await
+            fork(g, from, to, replace).await
         }
         Command::New(a) => new_cmd(g, a).await,
         Command::Scale { for_agent: Some(a), reason, .. } => crate::autopilot::scale_cmd(g, a, reason).await,
@@ -552,7 +609,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             if g.output == Output::Json {
                 json(&json!({ "name": b.name, "state": "stopped", "ms": t0.elapsed().as_millis() as u64 }))?;
             }
-            step_ok(g, &b.name, "asleep: its disk is saved (ptxp up wakes it)", Some(t0.elapsed()));
+            step_ok(g, &ptxp_api::primary::label(&b.name), "asleep: its disks are saved (your next window wakes it)", Some(t0.elapsed()));
             Ok(0)
         }
         Command::Use { name } => use_box(g, name).await,
@@ -576,9 +633,9 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             step_ok(g, &b.name, format!("deleted{disk} (your home volume is untouched)"), Some(t0.elapsed()));
             Ok(0)
         }
-        Command::Move { path, box_name, no_worktrees, no_env_files, secrets, skip_prod, .. } => {
+        Command::Move { path, no_worktrees, no_env_files, secrets, skip_prod, .. } => {
             let level = if no_env_files { None } else { Some(secret_level(secrets.as_deref(), skip_prod)?) };
-            move_cmd(g, &path, box_name.as_deref(), !no_worktrees, level).await
+            move_cmd(g, &path, g.box_name.as_deref(), !no_worktrees, level).await
         }
         Command::MoveFile { path } => move_file(g, &path).await,
         Command::MoveSecret(a) => move_secret(g, a).await,
@@ -688,7 +745,7 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
         upgrade_here();
     }
     if !interactive {
-        return status(g, false, false).await;
+        return status(g, false, false, false).await;
     }
     let c = match ctx(g) {
         Ok(c) => c,
@@ -698,20 +755,22 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
         }
         Err(e) => return Err(e),
     };
-    let tk = Ui::new(false, false, None).task("Your boxes");
+    let tk = Ui::new(false, false, None).task("Your computer");
     let list = boxes::list(&c).await;
     tk.clear();
     let list = list?;
     if !list.is_empty() {
-        out(&box_table(&list))?;
-        ptxp_ui::note(&status_footer(&list));
+        let primary = ptxp_api::primary::resolve(&list).cloned();
+        let pc = computer(&list, primary.as_ref(), &ptxp_api::billing::FALLBACK);
+        out(&format!("{}  {}\n", paint(Tone::Strong, "your computer"), computer_line(&pc)))?;
+        ptxp_ui::note(&format!("  {}", status_footer(&list)));
         if crate::autopilot::on_box() {
-            // Already on a box: nothing to open, the commands are the next step.
-            ptxp_ui::note("ptxp new · fork · scale · exec <box> -- cmd");
+            // Already on a machine: nothing to open, the commands are the next step.
+            ptxp_ui::note("ptxp new · fork · scale · exec -- cmd");
             return Ok(0);
         }
-        let b = boxes::pick(&list, None).cloned().unwrap_or_else(|| list[0].clone());
-        if ptxp_ui::prompt::confirm(&format!("Open a terminal on {} now?", b.name), true)? {
+        let b = primary.unwrap_or_else(|| list[0].clone());
+        if ptxp_ui::prompt::confirm("Open a terminal on your computer now?", true)? {
             if std::env::var("PT_LINK").as_deref() != Ok("0") {
                 let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
             }
@@ -918,7 +977,7 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
         no_repos: a.plan.no_repos,
         worktrees: !a.plan.no_worktrees,
         history: history(&a.plan.history)?,
-        box_name: a.box_name.clone(),
+        box_name: g.box_name.clone(),
         hook: !a.no_hook,
         cpu: a.size.cpu,
         ram_mb: a.size.ram,
@@ -970,7 +1029,76 @@ async fn onboard_cmd(g: &Global, a: OnboardArgs) -> anyhow::Result<i32> {
 
 // ── boxes ────────────────────────────────────────────────────────────────────
 
-async fn status(g: &Global, wide: bool, all: bool) -> anyhow::Result<i32> {
+async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Result<i32> {
+    if machines || wide || all {
+        return status_machines(g, wide, all).await;
+    }
+    let c = ctx(g)?;
+    let tk = Ui::new(silent(g) || g.output == Output::Json, false, None).task("your computer");
+    let day = ptxp_metrics::time::now_ms().saturating_sub(86_400_000);
+    let (list, usage) = tokio::join!(boxes::list(&c), tokio::time::timeout(Duration::from_millis(1500), ptxp_api::billing::usage(&c, Some(day))));
+    tk.clear();
+    let list = list?;
+    let rates = usage.ok().and_then(|u| u.ok()).map(|u| ptxp_api::billing::rates_in(&u)).unwrap_or(ptxp_api::billing::FALLBACK);
+    let primary = ptxp_api::primary::resolve(&list);
+    let pc = computer(&list, primary, &rates);
+    for b in &list {
+        cache::refresh(b);
+    }
+    if let Some(p) = primary {
+        cache::remember(p);
+    }
+    if g.output == Output::Json {
+        let hook = match ptxp_term::hook::state() {
+            ptxp_term::hook::HookState::On => "on",
+            ptxp_term::hook::HookState::Off => "off",
+            ptxp_term::hook::HookState::Absent => "absent",
+        };
+        let work = tokio::time::timeout(Duration::from_secs(3), boxes::work_for_create(&c)).await.ok();
+        let rows: Vec<Value> = list.iter().map(|b| with_role(b, &list, primary)).collect();
+        json(&json!({ "computer": pc, "home": spec::home_volume(), "hook": hook, "boxes": rows, "work": work }))?;
+        return Ok(0);
+    }
+    if pc.state == "none" {
+        ptxp_ui::note("your computer on Platinum is not set up yet: run ptxp to move your development onto it");
+        return Ok(0);
+    }
+    out(&format!("{}  {}\n", paint(Tone::Strong, "your computer"), computer_line(&pc)))?;
+    for w in computer_warnings(&list, primary) {
+        ptxp_ui::warn(&w);
+    }
+    if !g.quiet {
+        let mut lines = Vec::new();
+        if let Some(d) = primary.and_then(|p| p.root_disk.as_ref()?.size_line()) {
+            lines.push(format!("disk   {d}"));
+        }
+        if let Some(p) = primary.and_then(|p| crate::ports_cmd::ports_line(&p.name)) {
+            lines.push(format!("ports  {p}"));
+        }
+        lines.push(status_footer(&list).replacen("home  ", "home   ", 1));
+        if let Some(w) = crate::work::status_line(&c).await {
+            lines.push(w.replacen("work  ", "work   ", 1));
+        }
+        let others = list.iter().filter(|b| !b.is_retired() && primary.is_none_or(|p| p.id != b.id)).count();
+        if others > 0 {
+            lines.push(format!("{others} more machine{} underneath: ptxp status -v", if others == 1 { "" } else { "s" }));
+        }
+        for l in lines {
+            ptxp_ui::note(&format!("  {l}"));
+        }
+    }
+    Ok(0)
+}
+
+/// A machine as JSON, with its role ([`ptxp_api::primary::Role`]).
+fn with_role(b: &DevBox, all: &[DevBox], primary: Option<&DevBox>) -> Value {
+    let mut v = pub_box(b);
+    v["role"] = json!(ptxp_api::primary::role_of(b, all, primary).as_str());
+    v
+}
+
+/// `ptxp status -v`: one row per machine, with its role.
+async fn status_machines(g: &Global, wide: bool, all: bool) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     // The cached list at once; the live one replaces it (DESIGN.md "Performance").
     let cached = if all { cache::all() } else { boxes::offered(cache::all()) };
@@ -994,16 +1122,18 @@ async fn status(g: &Global, wide: bool, all: bool) -> anyhow::Result<i32> {
             ptxp_term::hook::HookState::Absent => "absent",
         };
         let work = tokio::time::timeout(Duration::from_secs(3), boxes::work_for_create(&c)).await.ok();
-        json(&json!({ "home": spec::home_volume(), "hook": hook, "boxes": list.iter().map(status_box).collect::<Vec<_>>(), "work": work }))?;
+        let primary = ptxp_api::primary::resolve(&list);
+        json(&json!({ "home": spec::home_volume(), "hook": hook, "primary": primary.map(|p| p.name.clone()), "boxes": list.iter().map(|b| with_role(b, &list, primary)).collect::<Vec<_>>(), "work": work }))?;
         return Ok(0);
     }
     if drawn > 0 {
         out(&format!("\x1b[{drawn}F\x1b[J"))?;
     }
     if list.is_empty() {
-        ptxp_ui::note("no boxes yet: run ptxp to move your development onto Platinum");
+        ptxp_ui::note("no machines yet: run ptxp to move your development onto Platinum");
         return Ok(0);
     }
+    let _ = ptxp_api::primary::resolve(&list);
     let extra: std::collections::HashMap<String, BoxExtra> = list.iter().map(|b| (b.name.clone(), BoxExtra { ports: forwarded(&b.name) })).collect();
     out(&box_table_with(&list, &extra, wide))?;
     print_disk_warnings(&list);
@@ -1032,13 +1162,20 @@ fn size_of(s: &Size, base: spec::Size) -> spec::Size {
 
 async fn up(g: &Global, a: UpArgs) -> anyhow::Result<i32> {
     let c = ctx(g)?;
-    let name = a.name.clone().unwrap_or_else(spec::default_box);
+    let named = a.name.clone().or_else(spec::target);
+    // No name: your computer's primary (the first machine is named for you).
+    let existing = match &named {
+        Some(n) => boxes::find(&c, Some(n)).await?.filter(|b| &b.name == n),
+        None => boxes::find(&c, None).await?,
+    };
+    let any_live = existing.is_some() || !boxes::list(&c).await.unwrap_or_default().is_empty();
+    let name = named.clone().or_else(|| existing.as_ref().map(|b| b.name.clone())).unwrap_or_else(|| "main".into());
     let ui = Ui::new(silent(g), false, None);
-    let tk = ui.task(format!("Box {name}"));
+    let tk = ui.task(if named.is_some() { format!("Machine {name}") } else { "Your computer".to_string() });
     let t0 = Instant::now();
     let mut woke = false;
     let r = async {
-        let b = match boxes::find(&c, Some(&name)).await?.filter(|b| b.name == name) {
+        let b = match existing {
             Some(b) => {
                 tk.set(if b.is_running() { "running" } else { "waking" });
                 woke = !b.is_running();
@@ -1052,10 +1189,13 @@ async fn up(g: &Global, a: UpArgs) -> anyhow::Result<i32> {
                 h?;
                 tk.set("booting");
                 let size = size_of(&a.size, crate::usage_size::resolve(&c, false).await);
-                let from_ref = if a.fresh { None } else { machine::create_from_reference(&c, &name, size).await? };
+                // A machine asked for by name beside a live one is an extra
+                // (never the primary); else it is the primary line.
+                let kind = if named.is_some() && any_live { boxes::Kind::Extra } else { boxes::Kind::Line };
+                let from_ref = if a.fresh || kind == boxes::Kind::Extra { None } else { machine::create_from_reference(&c, &name, size).await? };
                 match from_ref {
                     Some(b) => b,
-                    None => boxes::create(&c, &name, size).await?,
+                    None => boxes::create_as(&c, &name, size, &kind).await?,
                 }
             }
         };
@@ -1075,7 +1215,8 @@ async fn up(g: &Global, a: UpArgs) -> anyhow::Result<i32> {
             return Err(e);
         }
     };
-    tk.ok(Some(&format!("running · {} · ptxp attach {}", b.size_label(), b.name)));
+    let attach = if named.is_some() { format!("ptxp attach --box {}", b.name) } else { "ptxp attach".to_string() };
+    tk.ok(Some(&format!("running · {} · {attach}", b.size_label())));
     ui.finish();
     if g.output == Output::Json {
         let mut v = pub_box(&b);
@@ -1091,10 +1232,17 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
         // exit 1 and the local shell takes over.
         let r = async {
             let c = ctx(g)?;
-            // The fast path: the remembered box, no listing (a stale entry costs one failed connect).
+            // The fast path: the remembered primary, no listing (a stale entry
+            // costs one failed connect). The record is refreshed behind the
+            // window, so a primary that moved (a rescue) is the next one's.
             let b = match cache::cached(a.name.as_deref()) {
-                Some(b) => b,
-                None => boxes::find(&c, a.name.as_deref()).await?.ok_or_else(|| anyhow::anyhow!("no box yet"))?,
+                Some(b) => {
+                    if a.name.is_none() {
+                        refresh_primary_later(&c);
+                    }
+                    b
+                }
+                None => boxes::find(&c, a.name.as_deref()).await?.ok_or_else(|| anyhow::anyhow!("your computer is not set up yet"))?,
             };
             let b = warn_disk_on_attach(&c, b).await;
             if std::env::var("PT_LINK").as_deref() != Ok("0") {
@@ -1117,14 +1265,19 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
         });
     }
     if !ptxp_term::raw::is_tty(0) {
-        return Err(CliError::new("attach needs a terminal").hint("ptxp exec <box> -- <command>   (for scripts)").code(2).into());
+        return Err(CliError::new("attach needs a terminal").hint("ptxp exec -- <command>   (for scripts)").code(2).into());
     }
     upgrade_here();
     let c = ctx(g)?;
     // The remembered box, like the hook: no listing before the WebSocket
     // (a stale entry is looked up and woken after one failed connect).
     let b = match cache::cached(a.name.as_deref()) {
-        Some(b) => b,
+        Some(b) => {
+            if a.name.is_none() {
+                refresh_primary_later(&c);
+            }
+            b
+        }
         None => boxes::must(&c, a.name.as_deref()).await?,
     };
     let b = warn_disk_on_attach(&c, b).await;
@@ -1132,6 +1285,32 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
         let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
     }
     attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab, keep: a.keep, quiet: g.quiet, from_hook: false, dir: start_dir(a.cwd.as_deref()) }).await
+}
+
+/// How old the primary record may be before a window lists the machines
+/// again (in the background) to refresh it.
+const PRIMARY_FRESH: Duration = Duration::from_secs(60);
+
+/// Lists the machines behind an attaching window and records the primary,
+/// when the record is older than [`PRIMARY_FRESH`] (or missing).
+fn refresh_primary_later(c: &Ctx) {
+    let rec = ptxp_api::paths::config_dir().join(ptxp_api::paths::PRIMARY_FILE);
+    let fresh = std::fs::metadata(&rec).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age < PRIMARY_FRESH);
+    if fresh || ptxp_api::spec::target().is_some() || crate::autopilot::on_box() {
+        return;
+    }
+    let c = c.clone();
+    tokio::spawn(async move {
+        if let Ok(list) = boxes::list(&c).await {
+            if let Some(p) = ptxp_api::primary::resolve(&list) {
+                cache::remember(p);
+            }
+        }
+        // Touch it, so the next window does not list again within the minute.
+        if let Some(name) = ptxp_api::primary::recorded() {
+            let _ = ptxp_api::config::write_atomic(&rec, format!("{name}\n").as_bytes(), 0o644);
+        }
+    });
 }
 
 /// Before attaching: the box's disk warning, when the last listing saw one
@@ -1159,7 +1338,7 @@ async fn warn_disk_on_attach(c: &Ctx, b: DevBox) -> DevBox {
 async fn new_window(g: &Global, c: &Ctx, b: DevBox, opts: ptxp_term::AttachOpts) -> anyhow::Result<i32> {
     let policy = newwin::policy();
     let Some(newwin::Gated { gate, found, outcome }) = newwin::gate(c, &b, policy) else {
-        newwin::record(&b, policy, &newwin::Found { source: "none", ..Default::default() }, None, "main");
+        newwin::record(&b, policy, &newwin::Found { source: "none", ..Default::default() }, None, "here");
         return attach_box(c, b, opts).await;
     };
     let here = b.clone();
@@ -1171,7 +1350,7 @@ async fn new_window(g: &Global, c: &Ctx, b: DevBox, opts: ptxp_term::AttachOpts)
         (_, 130) if out.as_ref().is_some_and(|o| o.asked && o.choice.is_none()) => "cancel",
         (Some(newwin::Target::New), _) => "new",
         (Some(newwin::Target::Box(_)), _) => "box",
-        _ => "main",
+        _ => "here",
     };
     newwin::record(&here, policy, &found, out.as_ref(), choice);
     if code != ptxp_term::EXIT_ELSEWHERE {
@@ -1288,30 +1467,35 @@ async fn tabs(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-async fn fork(g: &Global, from: Option<String>, to: Option<String>) -> anyhow::Result<i32> {
+/// `ptxp fork`: a machine of its own for a task (`pt.role=extra`), or with
+/// `--replace` the machine that takes over (a rescue: `pt.supersedes`, and
+/// the primary moves to it). No source named: this machine, else the primary.
+async fn fork(g: &Global, from: Option<String>, to: Option<String>, replace: bool) -> anyhow::Result<i32> {
     let c = ctx(g)?;
-    // No source named: the current box ($PT_BOX on a box), else main.
-    let from = from.unwrap_or_else(spec::default_box);
     if let Some(t) = &to {
         check_name(t)?;
     }
     let all = boxes::list(&c).await?;
     let names: Vec<String> = all.iter().map(|b| b.name.clone()).collect();
-    let src = all.iter().find(|b| b.name == from).cloned().ok_or_else(|| CliError::new(format!("no box named {from}")).hint("ptxp status   (lists your boxes)"))?;
+    let src = match from.as_deref() {
+        Some(f) => all.iter().find(|b| b.name == f).cloned().ok_or_else(|| CliError::new(format!("no machine named {f}")).hint("ptxp status -v   (lists your machines)"))?,
+        None => boxes::must(&c, None).await?,
+    };
     let to = match to {
-        Some(t) if names.contains(&t) => return Err(CliError::new(format!("a box named {t} exists")).hint(format!("ptxp rm {t}   (or pick another name)")).into()),
+        Some(t) if names.contains(&t) => return Err(CliError::new(format!("a machine named {t} exists")).hint("pick another name, or leave it out").into()),
         Some(t) => t,
         None => ptxp_term::newwin::next_free(&src.name, &names),
     };
     let to = to.as_str();
+    let kind = if replace { boxes::Kind::Replaces(src.id.clone()) } else { boxes::Kind::Extra };
     let ui = Ui::new(silent(g), false, None);
-    let tk = ui.task(format!("{} → {to}", src.name));
+    let tk = ui.task(if replace { "your computer, onto a new machine".to_string() } else { "a machine of its own".to_string() });
     let t0 = Instant::now();
     let r = async {
         let src = boxes::wake(&c, src).await?;
         tk.set("saving the disk and forking");
         let at = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());
-        let b = machine::fork_box(&c, &src, to).await?;
+        let b = machine::fork_box(&c, &src, to, &kind).await?;
         setup::setup_or_remove(&c, &b, &tk).await?;
         if boxes::work_for_create(&c).await.volume().is_none() {
             if let Some(text) = newwin::work_origin_text(newwin::Origin::Fork, &src.name, &at, None, false) {
@@ -1329,7 +1513,16 @@ async fn fork(g: &Global, from: Option<String>, to: Option<String>) -> anyhow::R
             return Err(e);
         }
     };
-    tk.ok(Some(&format!("same home, a copy of /work · ptxp attach {to}")));
+    if replace {
+        // The primary moves now (a pin to the old machine would hold windows there).
+        if ptxp_api::primary::pinned().as_deref() == Some(src_name_of(&all, &kind).as_str()) {
+            let _ = std::fs::remove_file(ptxp_api::paths::default_box_file());
+        }
+        ptxp_api::primary::record(&b.name);
+        tk.ok(Some("new windows open there; the old machine is kept and never offered again"));
+    } else {
+        tk.ok(Some(&format!("same home, a copy of /work as of now · ptxp attach --box {to}")));
+    }
     ui.finish();
     if g.output == Output::Json {
         let mut v = pub_box(&b);
@@ -1339,7 +1532,15 @@ async fn fork(g: &Global, from: Option<String>, to: Option<String>) -> anyhow::R
     Ok(0)
 }
 
-/// `ptxp new`: a new box for this terminal, then this terminal on it.
+/// The name of the machine `kind` replaces.
+fn src_name_of(all: &[DevBox], kind: &boxes::Kind) -> String {
+    match kind {
+        boxes::Kind::Replaces(id) => all.iter().find(|b| &b.id == id).map(|b| b.name.clone()).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// `ptxp new`: a new machine for this terminal, then this terminal on it.
 async fn new_cmd(g: &Global, a: NewArgs) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let ui = Ui::new(silent(g), false, None);
@@ -1355,7 +1556,7 @@ async fn new_cmd(g: &Global, a: NewArgs) -> anyhow::Result<i32> {
     }
     if !attach_now {
         if g.output != Output::Json {
-            ptxp_ui::note(&format!("ptxp attach {}", made.b.name));
+            ptxp_ui::note(&format!("ptxp attach --box {}", made.b.name));
         }
         return Ok(0);
     }
@@ -1414,7 +1615,7 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
             };
             let base = spec::default_box();
             let read = start_guard(fresh(&base), size);
-            (m.volume, machine::REF.to_string(), base, size, "your saved machine".to_string(), spec::home_volume(), read)
+            (m.volume, machine::REF.to_string(), base, size, "your saved setup".to_string(), spec::home_volume(), read)
         }
         None => {
             let src = boxes::wake(&c, boxes::must(&c, from.as_deref()).await?).await?;
@@ -1475,7 +1676,7 @@ async fn scale(g: &Global, n: u32, from: Option<String>, yes: bool) -> anyhow::R
             tk.set(&format!("from {what}"));
             let t = Instant::now();
             let r = async {
-                let b = machine::boot_from(c, vol, at, &name, size, home, "scale").await?;
+                let b = machine::boot_from(c, vol, at, &name, size, home, "scale", &boxes::Kind::Extra).await?;
                 tk.set("setting up");
                 setup::setup_or_remove(c, &b, &tk).await?;
                 anyhow::Ok(b)
@@ -1568,10 +1769,10 @@ fn parse_sessions(stdout: &str) -> (String, Vec<(String, String)>) {
 
 async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
     if a.cpu.is_none() && a.ram.is_none() && a.disk.is_none() && a.autogrow.is_none() {
-        return Err(CliError::new("pass --cpu, --ram, --disk and/or --autogrow").hint("ptxp resize main --disk 200   ·   ptxp resize main --cpu 8 --ram 16g").code(2).into());
+        return Err(CliError::new("pass --cpu, --ram, --disk and/or --autogrow").hint("ptxp resize --disk 200   ·   ptxp resize --cpu 8 --ram 16g").code(2).into());
     }
     if a.disk.is_some() && (a.cpu.is_some() || a.ram.is_some()) {
-        return Err(CliError::new("grow the disk and change CPU or RAM in two commands").hint("ptxp resize main --disk 200, then ptxp resize main --cpu 8").code(2).into());
+        return Err(CliError::new("grow the disk and change CPU or RAM in two commands").hint("ptxp resize --disk 200, then ptxp resize --cpu 8").code(2).into());
     }
     let c = ctx(g)?;
     let b = boxes::must(&c, a.name.as_deref()).await?;
@@ -2192,7 +2393,7 @@ pub const BAKED: &[&str] = &[
 async fn image_cmd(g: &Global, rebuild: bool) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let ui = Ui::new(silent(g), false, None);
-    let tk = ui.task("Box image");
+    let tk = ui.task("Machine image");
     let list: Value = c.client.get("/v1/templates").query("name", spec::TEMPLATE).query("limit", 200).send().await?;
     let rows: Vec<Value> = list.get("rows").or_else(|| list.get("data")).or_else(|| list.get("templates")).and_then(|r| r.as_array()).cloned().or_else(|| list.as_array().cloned()).unwrap_or_default();
     let ready = rows.iter().filter(|t| t["name"] == spec::TEMPLATE).find(|t| t["state"] == "ready").cloned();
@@ -2351,7 +2552,7 @@ async fn save(g: &Global, name: Option<String>, list: bool) -> anyhow::Result<i3
         if g.output == Output::Json {
             json(&json!({ "volume": machine::machine_volume(), "versions": versions }))?;
         } else if versions.is_empty() {
-            ptxp_ui::note("nothing saved yet: ptxp save keeps your box's whole disk as your machine");
+            ptxp_ui::note("nothing saved yet: ptxp save keeps your computer's whole disk as your saved setup");
         } else {
             let mut t = Table::new(["version", "saved", "", "commit"]);
             for v in &versions {
@@ -2395,7 +2596,7 @@ async fn restore(g: &Global, version: &str, name: Option<String>, yes: bool) -> 
         Some(n) => Some(boxes::must(&c, Some(n)).await?),
         None => None,
     };
-    if !yes && !confirm(g, &format!("reset {} to {version}? what it installed since is gone (the home is kept)", target.as_ref().map_or("your machine's box", |b| b.name.as_str())), false)? {
+    if !yes && !confirm(g, &format!("reset {} to {version}? what it installed since is gone (the home is kept)", target.as_ref().map_or("your computer", |b| b.name.as_str())), false)? {
         return Ok(1);
     }
     let ui = Ui::new(silent(g), false, None);
@@ -2506,7 +2707,7 @@ async fn logout(g: &Global, everywhere: bool) -> anyhow::Result<i32> {
             step_ok(g, "Link", format!("stopped ({}): boxes no longer reach this computer", links.join(", ")), None);
         }
         match box_key {
-            Some(k) => step_ok(g, "Box keys", k, None),
+            Some(k) => step_ok(g, "Machine keys", k, None),
             None => ptxp_ui::note("your boxes keep their own key (30 days at most): ptxp logout --everywhere revokes it"),
         }
         if r.env_key {
@@ -2577,7 +2778,7 @@ impl ptxp_metrics::bench::Hooks for Hooks {
         }))
     }
     fn fork<'a>(&'a self, ctx: &'a Ctx, from: &'a DevBox, name: &'a str) -> Option<HookFut<'a, DevBox>> {
-        Some(Box::pin(machine::fork_box(ctx, from, name)))
+        Some(Box::pin(machine::fork_box(ctx, from, name, &boxes::Kind::Extra)))
     }
     fn save<'a>(&'a self, ctx: &'a Ctx, b: &'a DevBox, machine_vol: &'a str) -> Option<HookFut<'a, DevBox>> {
         Some(Box::pin(async move {
@@ -2588,7 +2789,7 @@ impl ptxp_metrics::bench::Hooks for Hooks {
         }))
     }
     fn boot_reference<'a>(&'a self, ctx: &'a Ctx, machine_vol: &'a str, name: &'a str, home: &'a str, size: spec::Size) -> Option<HookFut<'a, DevBox>> {
-        Some(Box::pin(async move { machine::boot_from(ctx, machine_vol, machine::REF, name, size, home, "reference").await }))
+        Some(Box::pin(async move { machine::boot_from(ctx, machine_vol, machine::REF, name, size, home, "reference", &boxes::Kind::Extra).await }))
     }
     fn upload_home<'a>(&'a self, ctx: &'a Ctx, volume: &'a str, cold: bool) -> Option<HookFut<'a, ptxp_metrics::bench::HomeUpload>> {
         Some(Box::pin(async move {
@@ -2788,26 +2989,43 @@ mod session_tests {
     }
 }
 
-/// `ptxp use [box]`: the default box on this computer (new terminals attach to it).
+/// `ptxp use` (advanced, hidden): no name shows the primary and whether it
+/// is pinned; `use <name>` pins it; `use auto` unpins (the primary is then
+/// the system's choice again, docs/internal/ptxp-v2.md §11).
 async fn use_box(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
     let file = ptxp_api::paths::default_box_file();
-    let Some(name) = name else {
-        out(&format!("{}\n", spec::default_box()))?;
-        return Ok(0);
-    };
     let c = ctx(g)?;
     let list = boxes::list(&c).await?;
-    if !list.iter().any(|b| b.name == name) {
-        return Err(CliError::new(format!("no box named {name}")).hint("ptxp ls").code(2).into());
-    }
-    if name == "main" {
-        let _ = std::fs::remove_file(&file);
-    } else {
-        if let Some(d) = file.parent() {
-            std::fs::create_dir_all(d)?;
+    let Some(name) = name else {
+        let pin = ptxp_api::primary::pinned();
+        let p = ptxp_api::primary::resolve(&list).map(|b| b.name.clone());
+        if g.output == Output::Json {
+            json(&json!({ "primary": p, "pinned": pin }))?;
+        } else {
+            let how = match &pin {
+                Some(x) if p.as_deref() == Some(x.as_str()) => " (pinned: ptxp use auto unpins)".to_string(),
+                Some(x) => format!(" (the pin {x} is not a live machine, so it is ignored)"),
+                None => " (chosen automatically)".to_string(),
+            };
+            out(&format!("{}{how}\n", p.unwrap_or_else(|| "-".into())))?;
         }
-        std::fs::write(&file, format!("{name}\n"))?;
+        return Ok(0);
+    };
+    if name == "auto" {
+        let _ = std::fs::remove_file(&file);
+        let p = ptxp_api::primary::resolve(&list).map(|b| b.name.clone()).unwrap_or_default();
+        ptxp_ui::note(&format!("unpinned: new terminals open on your computer's primary ({p}), chosen automatically"));
+        return Ok(0);
     }
-    ptxp_ui::note(&format!("new terminals and commands without a box name now use {name}"));
+    match list.iter().find(|b| b.name == name) {
+        Some(b) if b.is_retired() => return Err(CliError::new(format!("{name} is retired")).hint("ptxp status -v").code(2).into()),
+        Some(_) => {}
+        None => return Err(CliError::new(format!("no machine named {name}")).hint("ptxp status -v").code(2).into()),
+    }
+    if let Some(d) = file.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&file, format!("{name}\n"))?;
+    ptxp_ui::note(&format!("pinned: new terminals and commands open on {name} (ptxp use auto unpins)"));
     Ok(0)
 }

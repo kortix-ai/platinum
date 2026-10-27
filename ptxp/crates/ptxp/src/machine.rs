@@ -175,7 +175,7 @@ async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Insta
                 boxes::stop(ctx, b).await?;
             }
             span.phase("stop");
-            sink.status("copying the disk into your machine");
+            sink.status("copying the disk into your saved setup");
             let fork: Value = ctx
                 .client
                 .post(format!("/v1/volumes/{}/fork", volume_segment(&root)?))
@@ -191,14 +191,15 @@ async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Insta
                 None => volume_head(ctx, &seg).await?,
             };
             span.phase("fork");
-            sink.status(&format!("starting {} on your machine", b.name));
+            sink.status(&format!("starting {} from your saved setup", b.name));
             let size = spec::Size { cpu: b.cpu.max(1), ram_mb: b.ram_mb.max(1024), disk_gb: b.disk_gb.max(1) };
             // Sandbox names are unique: the new box boots under a temporary
             // one (it is `pt.box` = the name already) and takes the name once
             // the old box is gone.
             let tmp = format!("{}-m{}", spec::sandbox_name(&b.name), ptxp_api::util::rand_hex(2));
             let (root_spec, home) = (json!({ "volume": name }), b.home_volume());
-            let (made, tagged) = tokio::join!(boot_on_as(ctx, &b.name, &tmp, size, &root_spec, &home, "machine"), tag(ctx, &seg, &tag_name, &head));
+            let kind = boxes::Kind::of(b);
+            let (made, tagged) = tokio::join!(boot_on_as(ctx, &b.name, &tmp, size, &root_spec, &home, "machine", &kind), tag(ctx, &seg, &tag_name, &head));
             let nb = match (made, tagged) {
                 (Ok(nb), Ok(_)) => nb,
                 (made, tagged) => {
@@ -220,7 +221,7 @@ async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Insta
             if let Err(e) = boxes::delete(ctx, b).await {
                 // Saved, and the box runs on the machine; only the old one is left over.
                 ptxp_api::cache::remember(&nb);
-                return Err(CliError::new(format!("saved, and {} runs on your machine as {}; the old box could not be removed: {}", b.name, nb.sandbox_name, e.human()))
+                return Err(CliError::new(format!("saved, and {} runs from your saved setup as {}; the old box could not be removed: {}", b.name, nb.sandbox_name, e.human()))
                     .hint(format!("ptxp status, then remove the stopped {} in the dashboard", b.sandbox_name))
                     .into());
             }
@@ -232,9 +233,9 @@ async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Insta
         }
         Some(_) => {
             if !on_machine {
-                let on = machine_box(ctx).await.ok().flatten().map(|m| m.name).unwrap_or_else(|| "main".into());
-                return Err(CliError::new(format!("{} is not on your machine; ptxp save keeps the box your machine runs on", b.name))
-                    .hint(format!("ptxp save {on}   (or ptxp rm {} && ptxp up {})", b.name, b.name))
+                let on = machine_box(ctx).await.ok().flatten().map(|m| ptxp_api::primary::cmd("save", &m.name)).unwrap_or_else(|| "ptxp save".into());
+                return Err(CliError::new(format!("{} does not run from your saved setup; ptxp save keeps the machine it runs on", b.name))
+                    .hint(format!("{on}   (or ptxp rm {} && ptxp up --box {})", b.name, b.name))
                     .into());
             }
             sink.status("committing the disk");
@@ -348,7 +349,7 @@ pub async fn restore(ctx: &Ctx, version: &str, b: Option<DevBox>, sink: &dyn Sin
         let Some(target) = target else { return Ok((Version { current: true, ..v }, None)) };
         let root = root_volume(ctx, &target).await?.unwrap_or_default();
         if !root.eq_ignore_ascii_case(&m.volume) && !is_machine_id(ctx, &root, &m.volume).await {
-            return Err(CliError::new(format!("{} does not run on your machine: new boxes start from {} now, {} keeps its disk", target.name, v.version, target.name))
+            return Err(CliError::new(format!("{} does not run from your saved setup: new machines start from {} now, {} keeps its disk", target.name, v.version, target.name))
                 .hint(format!("ptxp rm {} && ptxp up {}   (a fresh box from {})", target.name, target.name, v.version))
                 .into());
         }
@@ -367,8 +368,8 @@ pub async fn restore(ctx: &Ctx, version: &str, b: Option<DevBox>, sink: &dyn Sin
 
 /// A new box that boots `root` (`{volume}` with or without the delete flag):
 /// the box metadata and `home`, like [`boxes::create`].
-pub async fn boot_on(ctx: &Ctx, name: &str, size: spec::Size, root: &Value, home: &str, from: &str) -> anyhow::Result<DevBox> {
-    boot_on_as(ctx, name, &spec::sandbox_name(name), size, root, home, from).await
+pub async fn boot_on(ctx: &Ctx, name: &str, size: spec::Size, root: &Value, home: &str, from: &str, kind: &boxes::Kind) -> anyhow::Result<DevBox> {
+    boot_on_as(ctx, name, &spec::sandbox_name(name), size, root, home, from, kind).await
 }
 
 /// `box-<name>` once the sandbox that held the name is gone (deleting is
@@ -385,13 +386,14 @@ async fn rename(ctx: &Ctx, b: &DevBox) {
 }
 
 /// [`boot_on`] under an explicit sandbox name.
-pub async fn boot_on_as(ctx: &Ctx, name: &str, sandbox_name: &str, size: spec::Size, root: &Value, home: &str, from: &str) -> anyhow::Result<DevBox> {
+#[allow(clippy::too_many_arguments)]
+pub async fn boot_on_as(ctx: &Ctx, name: &str, sandbox_name: &str, size: spec::Size, root: &Value, home: &str, from: &str, kind: &boxes::Kind) -> anyhow::Result<DevBox> {
     let mut span = ptxp_metrics::span("box.create");
     span.event().box_name = Some(name.to_string());
     span.event().attrs.insert("from".into(), from.into());
     let r = async {
         let home = home.to_string();
-        let mut body = boxes::create_body(name, size, &home, ctx.region());
+        let mut body = boxes::create_body(name, size, &home, ctx.region(), kind);
         body["root_volume"] = root.clone();
         body["name"] = Value::from(sandbox_name);
         let work = boxes::work_for_create(ctx).await;
@@ -420,6 +422,7 @@ pub async fn boot_on_as(ctx: &Ctx, name: &str, sandbox_name: &str, size: spec::S
         }
         b.name = name.to_string();
         b.home = Some(home);
+        (b.role, b.supersedes) = boxes::kind_fields(kind);
         ptxp_api::cache::remember(&b);
         Ok(b)
     }
@@ -430,7 +433,8 @@ pub async fn boot_on_as(ctx: &Ctx, name: &str, sandbox_name: &str, size: spec::S
 /// A box booted from a fork of `volume` at `at` (a tag or commit): the
 /// volume fork is metadata only, then a cold boot. The fork is deleted again
 /// when the create fails (it counts toward the volume quota until a box owns it).
-pub async fn boot_from(ctx: &Ctx, volume: &str, at: &str, name: &str, size: spec::Size, home: &str, from: &str) -> anyhow::Result<DevBox> {
+#[allow(clippy::too_many_arguments)]
+pub async fn boot_from(ctx: &Ctx, volume: &str, at: &str, name: &str, size: spec::Size, home: &str, from: &str, kind: &boxes::Kind) -> anyhow::Result<DevBox> {
     let fork_name = format!("root-box-{}-{}", name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(36).collect::<String>(), ptxp_api::util::rand_hex(3));
     let f: Value = ctx
         .client
@@ -441,7 +445,7 @@ pub async fn boot_from(ctx: &Ctx, volume: &str, at: &str, name: &str, size: spec
         .send()
         .await?;
     let id = f.get("id").and_then(|x| x.as_str()).unwrap_or(&fork_name).to_string();
-    match boot_on(ctx, name, size, &json!({ "volume": id, "delete_with_sandbox": true }), home, from).await {
+    match boot_on(ctx, name, size, &json!({ "volume": id, "delete_with_sandbox": true }), home, from, kind).await {
         Ok(b) => Ok(b),
         Err(e) => {
             // Unowned until a create hands it to a box, so no reaper takes
@@ -458,7 +462,7 @@ pub async fn create_from_reference(ctx: &Ctx, name: &str, size: spec::Size) -> a
     if !m.versions.iter().any(|v| v.current) {
         return Ok(None);
     }
-    Ok(Some(boot_from(ctx, &m.volume, REF, name, size, &spec::home_volume(), "reference").await?))
+    Ok(Some(boot_from(ctx, &m.volume, REF, name, size, &spec::home_volume(), "reference", &boxes::Kind::Line).await?))
 }
 
 /// `ptxp fork`: the source's disk committed, forked at that commit, and a
@@ -466,7 +470,7 @@ pub async fn create_from_reference(ctx: &Ctx, name: &str, size: spec::Size) -> a
 /// home in the one create. The API's own root-volume fork (`POST /:id/fork`)
 /// drops the caller's metadata and name (Known issues): a fork without
 /// `pt.home` would resolve to the org's default home.
-pub async fn fork_box(ctx: &Ctx, src: &DevBox, name: &str) -> anyhow::Result<DevBox> {
+pub async fn fork_box(ctx: &Ctx, src: &DevBox, name: &str, kind: &boxes::Kind) -> anyhow::Result<DevBox> {
     let mut span = ptxp_metrics::span("box.fork");
     span.event().box_name = Some(name.to_string());
     span.event().attrs.insert("from".into(), src.id.clone().into());
@@ -475,7 +479,7 @@ pub async fn fork_box(ctx: &Ctx, src: &DevBox, name: &str) -> anyhow::Result<Dev
         let at = commit_head(ctx, volume_segment(&root)?, src).await?;
         span.phase("commit");
         let size = spec::Size { cpu: src.cpu.max(1), ram_mb: src.ram_mb.max(1024), disk_gb: src.disk_gb.max(1) };
-        let b = boot_from(ctx, &root, &at, name, size, &src.home_volume(), "fork").await?;
+        let b = boot_from(ctx, &root, &at, name, size, &src.home_volume(), "fork", kind).await?;
         span.phase("boot");
         span.event().sandbox_id = Some(b.id.clone());
         anyhow::Ok(b)

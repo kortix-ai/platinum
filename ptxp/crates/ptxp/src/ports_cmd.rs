@@ -328,6 +328,21 @@ pub fn status_lines(names: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// `3000 · 5432 on localhost (1 shifted: ptxp ports)`: the ports the link
+/// forwards here for `name`, when it runs and forwards any.
+pub fn ports_line(name: &str) -> Option<String> {
+    if !daemon::running(name) {
+        return None;
+    }
+    let t = table::read(name)?;
+    if t.ports.is_empty() {
+        return None;
+    }
+    let shifted = t.ports.iter().filter(|r| r.local_port != r.box_port).count();
+    let note = if shifted > 0 { format!(" ({shifted} shifted: ptxp ports)") } else { String::new() };
+    Some(format!("{} on localhost{note}", table::compact(&t).replace(' ', " · ")))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::cli::{Cli, Command, LocalCmd};

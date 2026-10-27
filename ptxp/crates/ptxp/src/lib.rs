@@ -52,6 +52,15 @@ pub fn main() -> i32 {
         return macfs_mount(m);
     }
     let g = &cli.global;
+    // `--box`: the one machine this run is about; else the primary.
+    if let Some(b) = g.box_name.as_deref() {
+        ptxp_api::spec::set_target(b);
+    }
+    // Once per computer: an older `ptxp use` pin becomes the primary record
+    // (docs/internal/ptxp-v2.md §11), so a later rescue moves it by itself.
+    if !autopilot::on_box() {
+        let _ = ptxp_api::primary::migrate();
+    }
     if g.plain || g.output == output::Output::Json {
         let mut c = ptxp_ui::Caps::plain();
         c.width = ptxp_ui::Caps::detect().width;
@@ -92,11 +101,41 @@ pub fn main() -> i32 {
 /// nothing to `ptxp local`.
 fn parse() -> Result<Cli, clap::Error> {
     use clap::{CommandFactory, FromArgMatches};
+    let args = exec_args(std::env::args_os().collect());
     if !std::path::Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() {
-        return Cli::try_parse();
+        return Cli::try_parse_from(args);
     }
     let cmd = Cli::command().mut_arg("profile", |a| a.hide(true)).mut_arg("api_url", |a| a.hide(true)).mut_arg("lane", |a| a.hide(true));
-    Cli::from_arg_matches(&cmd.try_get_matches()?)
+    Cli::from_arg_matches(&cmd.try_get_matches_from(args)?)
+}
+
+/// `ptxp exec -- cmd` (no machine named: your computer) reads as `ptxp
+/// exec "" -- cmd`, so the older `ptxp exec <machine> -- cmd` still parses.
+pub fn exec_args(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    const VALUED: [&str; 7] = ["-o", "--output", "--profile", "--api-url", "--lane", "--box", "--agent"];
+    let Some(i) = args.iter().skip(1).position(|a| a == "exec").map(|i| i + 1) else { return args };
+    // Only when `exec` is the subcommand: everything before it is a flag (or a flag's value).
+    let mut j = 1;
+    while j < i {
+        let a = args[j].to_string_lossy();
+        if !a.starts_with('-') {
+            return args;
+        }
+        j += if VALUED.contains(&a.as_ref()) { 2 } else { 1 };
+    }
+    let mut k = i + 1;
+    while k < args.len() {
+        let a = args[k].to_string_lossy().to_string();
+        if a == "--" {
+            args.insert(k, std::ffi::OsString::new());
+            return args;
+        }
+        if !a.starts_with('-') {
+            return args;
+        }
+        k += if VALUED.contains(&a.as_str()) { 2 } else { 1 };
+    }
+    args
 }
 
 /// Bare interactive `ptxp` with no box remembered: the brand splash first.

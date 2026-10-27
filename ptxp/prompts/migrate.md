@@ -8,8 +8,9 @@ projects need, and loop until each project runs cleanly on the box. Their part
 is the conversation about projects and one "go" for the plan.
 
 You are moving the user's development from this computer onto PTXP, the
-Platinum Experience: their distributed cloud desktop: boxes that share one home volume. When you are done,
-every new terminal window the user opens is on their box, and they keep working
+Platinum Experience: their computer on Platinum: one home volume, with machines (boxes) underneath that
+they never have to pick or name. When you are done, every new terminal window the user opens is on their
+computer on Platinum, and they keep working
 as if nothing changed: same coding agents with the same logins, memory and
 sessions; same repositories with their uncommitted work; same tools, aliases
 and credentials; their dev servers reachable on `localhost`.
@@ -212,8 +213,8 @@ ptxp move-file <path> -o json                     # an extra credential/config f
 ptxp move-secret --keychain <service> [--account <a>] -o json   # a Keychain item a tool reads
 ptxp move-secret --env <NAME> -o json             # an exported variable from the user's shell
 ptxp move-secret --list -o json                   # what moved (names and sources, never values); --rm <name> takes one back
-ptxp exec main -- '<install commands>'            # the Linux equivalents you planned, as dev
-ptxp exec main -- 'cd /work/<repo> && <setup>'    # per repo: install deps, start compose services
+ptxp exec -- '<install commands>'                 # the Linux equivalents you planned, as dev
+ptxp exec -- 'cd /work/<repo> && <setup>'         # per repo: install deps, start compose services
 ptxp save -o json                                 # the box with everything installed becomes the reference
 ```
 

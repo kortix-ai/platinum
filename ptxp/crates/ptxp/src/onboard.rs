@@ -708,12 +708,12 @@ pub fn plan_lines(p: &Plan, caps: &ptxp_ui::Caps, agent: Option<&Agent>, share: 
         (Some(r), false) => r.clone(),
         (None, _) => "the nearest region".into(),
     };
-    l.push(row("Box", format!("{}{dot}{}{dot}{region}", p.box_name, spec::size_text(p.size.cpu, p.size.ram_mb))));
+    l.push(row("Computer", format!("{}{dot}{region}", spec::size_text(p.size.cpu, p.size.ram_mb))));
     // The blast radius, before the yes: Platinum keys cannot be scoped to one owner yet.
-    l.push(sub(t(Tone::Dim, "its key (30 days, on your home) can manage every box and volume in your org, as yours can")));
+    l.push(sub(t(Tone::Dim, "its key (30 days, on your home) can manage every machine and volume in your org, as yours can")));
     if p.hook {
         let wher = p.first_dir.as_deref().map(|d| format!(", in {d}")).unwrap_or_default();
-        l.push(row("Then", format!("new terminal windows open on your box{wher}{dot}its ports on your localhost")));
+        l.push(row("Then", format!("new terminal windows open on your computer on Platinum{wher}{dot}its ports on your localhost")));
     } else {
         l.push(row("Then", format!("ptxp attach opens a terminal on your box{dot}its ports on your localhost")));
     }
@@ -1083,7 +1083,7 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
     }
     ph.add("home volume", tk.ms(), None);
 
-    let (ti, th, tkey) = (ui.task("Box image"), ui.task("Moving your home"), ui.task("Box key"));
+    let (ti, th, tkey) = (ui.task("Machine image"), ui.task("Moving your home"), ui.task("Machine key"));
     let name = plan.box_name.clone();
     // The box once set up, the home once uploaded, and the home once pulled
     // and dev's: repos clone only after that (a private clone reads the
@@ -1101,11 +1101,11 @@ pub async fn run(ctx: &Ctx, plan: &Plan, opts: &OnboardOpts, ui: &Ui) -> anyhow:
         }
         ph.add("box image", ti.ms(), None);
         r?;
-        let tb = ui.task(format!("Box {name}"));
+        let tb = ui.task("Your computer on Platinum");
         let (b, fresh) = boot(ctx, &name, plan.size, &tb).await.inspect_err(|e| tb.fail(&short(e)))?;
         tb.ok(Some(&format!("{} · {}", b.size_label(), b.region.as_deref().unwrap_or(""))));
         ph.add("boot box", tb.ms(), None);
-        let ts = ui.task("Box setup");
+        let ts = ui.task("Machine setup");
         let rep = if fresh { setup::setup_new_box(ctx, &b, &ts, true).await } else { setup::setup_box_with(ctx, &b, &ts, true).await }.inspect_err(|e| ts.fail(&short(e)))?;
         ts.ok(Some(&format!("{} · ptxp {}", rep.arch, if rep.binary_current { "current" } else { "installed" })));
         ph.add("box setup", ts.ms(), None);
@@ -1670,11 +1670,11 @@ pub fn print_result(res: &OnboardResult, ui: &Ui) {
     ui.line("");
     ui.line(&format!("  {} {} in {secs}", paint(Tone::Accent, ptxp_ui::glyphs().ok), paint(Tone::Strong, "Done")));
     if !res.node_share {
-        ui.warn("home changes reach other boxes in about 1-3 s (node share is off for your org)");
+        ui.warn("home changes reach other machines in about 1-3 s (node share is off for your org)");
     }
     let failed: Vec<&RepoOutcome> = res.repos.iter().filter(|r| !r.ok).collect();
     for r in &failed {
-        ui.warn(&format!("{} did not move: ptxp move {} --box {}", r.name, r.name, res.box_name));
+        ui.warn(&format!("{} did not move: ptxp move {}", r.name, r.name));
     }
     for n in &res.logins {
         if n.state == "moved" {
@@ -1685,10 +1685,10 @@ pub fn print_result(res: &OnboardResult, ui: &Ui) {
     }
     ui.line("");
     match &res.first_dir {
-        Some(d) => ui.line(&format!("  Open a new terminal window: it is on {}, in {d}.", paint(Tone::Strong, &res.box_name))),
-        None => ui.line(&format!("  Open a new terminal window: it is on {}.", paint(Tone::Strong, &res.box_name))),
+        Some(d) => ui.line(&format!("  Open a new terminal window: it is on {}, in {d}.", paint(Tone::Strong, "your computer on Platinum"))),
+        None => ui.line(&format!("  Open a new terminal window: it is on {}.", paint(Tone::Strong, "your computer on Platinum"))),
     }
-    ui.note(&format!("ptxp attach {}  ·  PT_LOCAL=1 for a local shell  ·  ptxp open for the web", res.box_name));
+    ui.note("ptxp attach  ·  PT_LOCAL=1 for a local shell  ·  ptxp open for the web");
     ui.line("");
 }
 
@@ -1942,7 +1942,7 @@ mod tests {
         };
         let lines = plan_lines(&p, &ptxp_ui::Caps::plain(), None, Some(true));
         let text = lines.join("\n");
-        for want in ["Moving to your Platinum home", "30 days of sessions", "GitHub", "1 in ~/Projects: r", "1 older, clean", "main, 16 cpu · 64 GB, eu-west (nearest)", "Enter to start", "timings shared", "write to ~/Desktop, ~/Downloads"] {
+        for want in ["Moving to your Platinum home", "30 days of sessions", "GitHub", "1 in ~/Projects: r", "1 older, clean", "16 cpu · 64 GB, eu-west (nearest)", "Enter to start", "timings shared", "write to ~/Desktop, ~/Downloads"] {
             assert!(text.contains(want), "missing {want:?} in\n{text}");
         }
         // One value column for every row and item.

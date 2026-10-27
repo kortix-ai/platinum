@@ -121,7 +121,7 @@ pub fn file_for_box(home: &std::path::Path, path: &str) -> anyhow::Result<(Strin
         return Err(CliError::new(format!("{path} stays on this computer: it only works here")).hint("a box keeps its own (Docker, the kortix worktree registry, toolchains)").code(2).into());
     }
     if portable::is_macho_file(&p) {
-        return Err(CliError::new(format!("{path} is a macOS binary: it cannot run on a box")).hint("install the Linux build there (ptxp exec main -- …)").code(2).into());
+        return Err(CliError::new(format!("{path} is a macOS binary: it cannot run on a box")).hint("install the Linux build there (ptxp exec -- …)").code(2).into());
     }
     let data = std::fs::read(&p).map_err(|e| CliError::new(format!("{path}: {e}")))?;
     let local_home = home.to_string_lossy();

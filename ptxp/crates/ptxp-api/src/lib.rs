@@ -34,6 +34,7 @@ pub mod config;
 pub mod error;
 pub mod exec;
 pub mod metrics;
+pub mod primary;
 pub mod root_disk;
 pub mod sandbox;
 pub mod util;
@@ -68,6 +69,13 @@ pub mod spec {
     pub const META_KIND: &str = "pt.experience";
     pub const META_BOX: &str = "pt.box";
     pub const META_HOME: &str = "pt.home";
+    /// `extra`: a machine asked for (`ptxp new`, `fork`, `scale`, the
+    /// autopilot), never the primary while another exists (ptxp-v2 §11).
+    pub const META_ROLE: &str = "pt.role";
+    pub const ROLE_EXTRA: &str = "extra";
+    /// The sandbox id of the machine this one replaced (a rescue): that one
+    /// is never a window's target again.
+    pub const META_SUPERSEDES: &str = "pt.supersedes";
     pub const KIND_BOX: &str = "box";
     /// Where box setup puts this binary on every box.
     pub const BOX_BIN: &str = "/usr/local/bin/ptxp";
@@ -132,12 +140,30 @@ pub mod spec {
         }
     }
 
-    /// `PT_BOX`, else the box `ptxp use` chose on this computer, else `main`.
+    static TARGET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    /// `--box <name>`: the one machine this run is about (scripts, agents).
+    /// Set once, before any command runs.
+    pub fn set_target(name: &str) {
+        if !name.is_empty() {
+            let _ = TARGET.set(name.to_string());
+        }
+    }
+
+    /// `--box`, when given.
+    pub fn target() -> Option<String> {
+        TARGET.get().cloned()
+    }
+
+    /// The machine a command means when it names none, without a listing:
+    /// `--box`, else `PT_BOX` (on a machine: itself), else the pin (`ptxp
+    /// use`), else the recorded primary ([`super::primary`]), else `main`.
+    /// With a listing, [`super::boxes::pick`] checks it is still live.
     pub fn default_box() -> String {
-        std::env::var("PT_BOX")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::fs::read_to_string(super::paths::default_box_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        target()
+            .or_else(|| std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()))
+            .or_else(super::primary::pinned)
+            .or_else(super::primary::recorded)
             .unwrap_or_else(|| "main".into())
     }
 
@@ -175,10 +201,14 @@ pub mod paths {
     pub fn state_dir() -> PathBuf {
         env_dir("XDG_STATE_HOME").unwrap_or_else(|| home().join(".local/state")).join("ptxp")
     }
-    /// The box new terminals and commands use when none is named (`ptxp use`).
+    /// The pin (`ptxp use <name>`): the machine new terminals and commands
+    /// use when none is named, over the automatic primary.
     pub fn default_box_file() -> PathBuf {
-        config_dir().join("default-box")
+        config_dir().join(DEFAULT_BOX_FILE)
     }
+    pub const DEFAULT_BOX_FILE: &str = "default-box";
+    /// The automatic primary as last chosen ([`super::primary`]), under the config dir.
+    pub const PRIMARY_FILE: &str = "primary";
     /// The last box each name resolved to (`boxes.json`).
     pub fn boxes_cache() -> PathBuf {
         config_dir().join("boxes.json")

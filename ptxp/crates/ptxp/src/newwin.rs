@@ -184,7 +184,7 @@ pub struct Gated {
 /// no question can be asked (stdin not a terminal, `--no-input`): nothing
 /// is probed then.
 pub fn gate(c: &Ctx, b: &DevBox, policy: Policy) -> Option<Gated> {
-    if policy == Policy::Main || !ptxp_ui::prompt::possible() {
+    if policy == Policy::Here || !ptxp_ui::prompt::possible() {
         return None;
     }
     let found = Arc::new(Mutex::new(Found { source: "none", ..Found::default() }));
@@ -230,12 +230,17 @@ async fn ask(c: Ctx, b: DevBox, policy: Policy, found: Arc<Mutex<Found>>) -> Opt
     if let Ok(mut f) = found.lock() {
         *f = Found { load: load.clone(), source, probe_ms, busy: busy.clone(), decision: Some(decision), targets: Vec::new() };
     }
+    let label = ptxp_api::primary::label(&b.name);
+    if decision == Decision::Inform {
+        let line = load.as_ref().map(|l| newwin::busy_line(&label, l)).unwrap_or_default();
+        return Some(Question { pick: Pick { question: line, options: Vec::new(), default: 0 }, here: 0 });
+    }
     let Decision::Ask { new_by_default } = decision else { return None };
     let offered = match listing {
         Some(h) => h.await.unwrap_or_default(),
         None => offers(&c, &b).await,
     };
-    let (q, targets) = question(&b.name, load.as_ref(), !busy.is_empty(), new_by_default, &offered);
+    let (q, targets) = question(&label, load.as_ref(), !busy.is_empty(), new_by_default, &offered);
     if let Ok(mut f) = found.lock() {
         f.targets = targets;
     }
@@ -410,7 +415,7 @@ pub fn work_origin_text(origin: Origin, src: &str, at_iso: &str, saved: Option<&
     Some(match origin {
         Origin::Fork => format!("a copy of {src}'s /work as of {at} UTC (this box was forked from {src} then); it does not follow {src} after that"),
         Origin::Saved => format!(
-            "the saved machine's /work ({}): repositories as they were at that save, not {src}'s current work; fetch or pull what you need",
+            "the saved setup's /work ({}): repositories as they were at that save, not {src}'s current work; fetch or pull what you need",
             saved.unwrap_or("the saved version")
         ),
     })
@@ -488,11 +493,14 @@ pub async fn create(c: &Ctx, ui: &Ui, from: Option<&str>, name: Option<&str>, op
         phases.push((name, mark.elapsed().as_millis() as u64));
         mark = Instant::now();
     };
-    let src_name = from.map(String::from).unwrap_or_else(spec::default_box);
     let all = boxes::list(c).await?;
     lap("list", &mut phases);
     let names: Vec<String> = all.iter().map(|b| b.name.clone()).collect();
-    let src = all.iter().find(|b| b.name == src_name).cloned().ok_or_else(|| CliError::new(format!("no box named {src_name}")).hint("ptxp status   (lists your boxes)"))?;
+    // No source named: this machine, else your computer's primary.
+    let src = match from {
+        Some(n) => all.iter().find(|b| b.name == n).cloned().ok_or_else(|| CliError::new(format!("no machine named {n}")).hint("ptxp status -v   (lists your machines)"))?,
+        None => boxes::pick(&all, None).cloned().ok_or_else(|| CliError::new("your computer on Platinum is not set up yet").hint("ptxp   (sets it up)"))?,
+    };
     if let Some(n) = name {
         crate::commands::check_name(n)?;
         if names.iter().any(|x| x == n) {
@@ -531,17 +539,17 @@ pub async fn create(c: &Ctx, ui: &Ui, from: Option<&str>, name: Option<&str>, op
                 Some(n) => n.to_string(),
                 None => claim_next(&claims, &src.name, &taken, std::time::SystemTime::now()),
             };
-            let tk = ui.task(n.clone());
+            let tk = ui.task(format!("a machine of its own ({n})"));
             let at = ptxp_metrics::time::iso(ptxp_metrics::time::now_ms());
             let booted = match (how, saved.as_ref()) {
                 (Origin::Saved, Some(m)) => {
-                    tk.set("from your saved machine");
-                    machine::boot_from(c, &m.volume, machine::REF, &n, size, &src.home_volume(), "new").await
+                    tk.set("from your saved setup");
+                    machine::boot_from(c, &m.volume, machine::REF, &n, size, &src.home_volume(), "new", &boxes::Kind::Extra).await
                 }
                 _ => {
-                    tk.set(&format!("saving {}'s disk and forking", src.name));
+                    tk.set(&format!("saving {}'s disk and forking", ptxp_api::primary::label(&src.name)));
                     match boxes::wake(c, src.clone()).await {
-                        Ok(src) => machine::fork_box(c, &src, &n).await,
+                        Ok(src) => machine::fork_box(c, &src, &n, &boxes::Kind::Extra).await,
                         Err(e) => Err(e),
                     }
                 }
@@ -585,8 +593,8 @@ pub async fn create(c: &Ctx, ui: &Ui, from: Option<&str>, name: Option<&str>, op
     let from_label = if how == Origin::Saved { "reference" } else { "fork" };
     let what = match (how, shared) {
         (_, true) => "the shared /work".to_string(),
-        (Origin::Fork, false) => format!("a copy of {}'s /work", src.name),
-        (Origin::Saved, false) => format!("the saved machine's /work ({}), not {}'s", saved_label.as_deref().unwrap_or("saved"), src.name),
+        (Origin::Fork, false) => format!("a copy of {}'s /work as of now", ptxp_api::primary::label(&src.name)),
+        (Origin::Saved, false) => format!("the saved setup's /work ({}), not {}'s", saved_label.as_deref().unwrap_or("saved"), ptxp_api::primary::label(&src.name)),
     };
     tk.ok(Some(&format!("{} · same home · {what}", b.size_label())));
     lap("boot", &mut phases);
@@ -614,8 +622,9 @@ mod tests {
         assert_eq!(read_policy(&p), Policy::Ask);
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(crate::usage_size::parse(&text).cpu, Some(8), "the [box] table is kept: {text}");
-        set_policy_in(&p, Policy::Main).unwrap();
-        assert_eq!(read_policy(&p), Policy::Main);
+        set_policy_in(&p, Policy::Here).unwrap();
+        assert_eq!(read_policy(&p), Policy::Here);
+        assert_eq!(parse_policy("new-window = \"main\""), Policy::Here, "the old name still reads");
         assert_eq!(parse_policy("new-window = \"sometimes\""), Policy::Auto, "a bad value: auto");
         std::fs::write(&p, "not = [toml").unwrap();
         assert!(set_policy_in(&p, Policy::Ask).is_err(), "a file that does not parse is never overwritten");
@@ -627,9 +636,9 @@ mod tests {
 
     #[test]
     fn a_busy_box_asks_y_n_with_y_by_default() {
-        let (q, t) = question("main", Some(&busy_load()), true, true, &[]);
+        let (q, t) = question("your computer", Some(&busy_load()), true, true, &[]);
         let line = q.pick.render(&ptxp_ui::Caps::plain().at_width(200));
-        assert!(line.ends_with(" main is busy · cpu 92% · mem 81% · 5 sessions — open this window on a new box? [Y/n]"), "{line}");
+        assert!(line.ends_with(" your computer is busy · cpu 92% · mem 81% · 5 sessions — open this window on a new machine? [Y/n]"), "{line}");
         assert_eq!(t, vec![Target::New, Target::Here]);
         assert_eq!((q.here, q.pick.default), (1, 0));
         // Asked by policy on a calm box: n by default.
@@ -723,7 +732,7 @@ mod tests {
         let t = work_origin_text(Origin::Fork, "main2", "2026-10-27T20:40:47.576Z", None, false).unwrap();
         assert_eq!(t, "a copy of main2's /work as of 2026-10-27 20:40 UTC (this box was forked from main2 then); it does not follow main2 after that");
         let t = work_origin_text(Origin::Saved, "main2", "2026-10-27T20:40:47Z", Some("v1, 2026-10-25"), false).unwrap();
-        assert!(t.starts_with("the saved machine's /work (v1, 2026-10-25): repositories as they were at that save, not main2's current work"), "{t}");
+        assert!(t.starts_with("the saved setup's /work (v1, 2026-10-25): repositories as they were at that save, not main2's current work"), "{t}");
         assert_eq!(work_origin_text(Origin::Fork, "main2", "x", None, true), None, "shared: the context already says so");
     }
 

@@ -64,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
         ok &= rm_and_watch(&ctx, &f, rf.as_deref(), t0).await?;
         made.retain(|b| b.id != f.id);
         // `ptxp fork` / `ptxp new`: a volume fork booted as the root disk.
-        let g = ptxp::machine::fork_box(&ctx, &a, &format!("e2e-fu-{tag}-3")).await?;
+        let g = ptxp::machine::fork_box(&ctx, &a, &format!("e2e-fu-{tag}-3"), &boxes::Kind::Extra).await?;
         made.push(g.clone());
         let rg = ptxp::machine::root_volume(&ctx, &g).await?;
         roots.extend(rg.clone());

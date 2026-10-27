@@ -42,6 +42,12 @@ pub struct DevBox {
     /// per box, how old a sleeping box's work is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_active_at: Option<String>,
+    /// `pt.role` (`extra`: asked for, never the primary while another exists).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// `pt.supersedes`: the sandbox id of the machine this one replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
 }
 
 fn s(v: &Value, keys: &[&str]) -> Option<String> {
@@ -89,6 +95,8 @@ impl DevBox {
             root_disk: super::root_disk::RootDisk::from_sandbox(v),
             created_at: s(v, &["created_at", "createdAt"]),
             last_active_at: s(v, &["last_activity_at", "lastActivityAt"]),
+            role: s(&md, &[spec::META_ROLE]),
+            supersedes: s(&md, &[spec::META_SUPERSEDES]),
             id,
         })
     }
@@ -343,25 +351,36 @@ async fn sandboxes(ctx: &Ctx, state: Option<&str>, pages: usize) -> Result<Vec<V
     Ok(out)
 }
 
-/// The box `name` names in `boxes` (box name, sandbox id or sandbox name),
-/// or the default box ([`spec::default_box`], else the first).
+/// The machine `name` names in `boxes` (machine name, sandbox id or
+/// sandbox name). No name: `--box`, else `$PT_BOX`, else the primary
+/// ([`super::primary::choose`] with this computer's pin and record).
 pub fn pick<'a>(boxes: &'a [DevBox], name: Option<&str>) -> Option<&'a DevBox> {
-    match name.filter(|n| !n.is_empty()) {
+    let named = name.filter(|n| !n.is_empty()).map(String::from).or_else(spec::target).or_else(|| std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()));
+    match named {
         Some(n) => boxes.iter().find(|b| b.name == n).or_else(|| boxes.iter().find(|b| b.id == n || b.sandbox_name == n)),
-        None => {
-            let d = spec::default_box();
-            boxes.iter().find(|b| b.name == d).or_else(|| boxes.first())
-        }
+        None => super::primary::choose(boxes, super::primary::pinned().as_deref(), super::primary::recorded().as_deref()),
     }
 }
 
-/// `name` (box name, sandbox id or sandbox name), or the default box
-/// ([`super::spec::default_box`], else the first).
+/// Nothing names a machine: the primary is chosen (and recorded).
+fn unnamed(name: Option<&str>) -> bool {
+    name.is_none_or(|n| n.is_empty()) && spec::target().is_none() && std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()).is_none()
+}
+
+/// `name` (machine name, sandbox id or sandbox name), or the one [`pick`]
+/// chooses; the primary, when chosen, is recorded for the next window.
 pub async fn find(ctx: &Ctx, name: Option<&str>) -> Result<Option<DevBox>> {
-    let boxes = list_until(ctx, name).await?;
-    // A retired box is found only by its own name, never as the default.
-    let boxes = if name.is_some_and(|n| !n.is_empty()) { boxes } else { offered(boxes) };
-    let found = pick(&boxes, name).cloned();
+    let want = name.filter(|n| !n.is_empty()).map(String::from).or_else(spec::target);
+    let boxes = list_until(ctx, want.as_deref()).await?;
+    if unnamed(name) {
+        let found = super::primary::resolve(&boxes).cloned();
+        if let Some(b) = &found {
+            super::cache::remember(b);
+        }
+        return Ok(found);
+    }
+    // A retired machine is found only by its own name.
+    let found = pick(&boxes, want.as_deref()).cloned();
     if let Some(b) = &found {
         super::cache::remember(b);
     }
@@ -373,8 +392,11 @@ pub async fn must(ctx: &Ctx, name: Option<&str>) -> anyhow::Result<DevBox> {
     match find(ctx, name).await? {
         Some(b) => Ok(b),
         None => Err(match name.filter(|n| !n.is_empty()) {
-            Some(n) => CliError::new(format!("no box named {n}")).hint("ptxp status   (lists your boxes)"),
-            None => CliError::new("you have no box yet").hint("ptxp   (sets one up)"),
+            Some(n) => CliError::new(format!("no machine named {n}")).hint("ptxp status -v   (lists your machines)"),
+            None => match spec::target() {
+                Some(n) => CliError::new(format!("no machine named {n}")).hint("ptxp status -v   (lists your machines)"),
+                None => CliError::new("your computer on Platinum is not set up yet").hint("ptxp   (sets it up)"),
+            },
         }
         .into()),
     }
@@ -422,17 +444,61 @@ pub async fn box_cap(ctx: &Ctx) -> Option<Size> {
     tier.ok().as_ref().and_then(super::billing::cap_from_tier).or_else(|| quota.ok().as_ref().and_then(super::billing::cap_from_quota))
 }
 
-/// The idle window before a box sleeps (R28 "Pay for use"): 60 min for
-/// `main`, 30 for every extra box (fork, scale, `up <name>`).
-pub fn auto_stop_minutes(name: &str) -> u32 {
-    if name == "main" {
-        60
-    } else {
-        30
+/// The [`DevBox`] fields a [`Kind`] sets.
+pub fn kind_fields(kind: &Kind) -> (Option<String>, Option<String>) {
+    match kind {
+        Kind::Line => (None, None),
+        Kind::Extra => (Some(spec::ROLE_EXTRA.into()), None),
+        Kind::Replaces(id) => (None, Some(id.clone())),
     }
 }
 
-pub fn create_body(name: &str, size: Size, home: &str, region: Option<&str>) -> Value {
+/// What a new machine is to the primary rule (docs/internal/ptxp-v2.md
+/// §11, [`super::primary`]): written into its metadata at create, since the
+/// API cannot change metadata later.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// The primary line: the first machine, or one made for itself (`up`).
+    #[default]
+    Line,
+    /// Asked for (`ptxp new`, `fork`, `scale`, the autopilot): `pt.role=extra`.
+    Extra,
+    /// Takes over this sandbox id's work (a rescue, `fork --replace`): `pt.supersedes`.
+    Replaces(String),
+}
+
+impl Kind {
+    /// What `b` was made as: a machine booted again under its own name
+    /// (`ptxp save`) stays what it was.
+    pub fn of(b: &DevBox) -> Kind {
+        match (b.role.as_deref(), &b.supersedes) {
+            (Some(r), _) if r == spec::ROLE_EXTRA => Kind::Extra,
+            (_, Some(id)) => Kind::Replaces(id.clone()),
+            _ => Kind::Line,
+        }
+    }
+
+    /// Its metadata keys, added to `md`.
+    pub fn add_to(&self, md: &mut Value) {
+        match self {
+            Kind::Line => {}
+            Kind::Extra => md[spec::META_ROLE] = Value::from(spec::ROLE_EXTRA),
+            Kind::Replaces(id) => md[spec::META_SUPERSEDES] = Value::from(id.as_str()),
+        }
+    }
+}
+
+/// The idle window before a machine sleeps (R28 "Pay for use"): 60 min for
+/// the primary line, 30 for an extra machine (its role, not its name).
+pub fn auto_stop_minutes(kind: &Kind) -> u32 {
+    if *kind == Kind::Extra {
+        30
+    } else {
+        60
+    }
+}
+
+pub fn create_body(name: &str, size: Size, home: &str, region: Option<&str>, kind: &Kind) -> Value {
     let mut body = serde_json::json!({
         "template": spec::TEMPLATE,
         "name": spec::sandbox_name(name),
@@ -447,10 +513,11 @@ pub fn create_body(name: &str, size: Size, home: &str, region: Option<&str>) -> 
         // file"). The name reaches its shells through /etc/pt-experience/box.
         // A box sleeps when left (stop = a final commit of its root volume) and
         // is never archived or deleted for it.
-        "auto_stop_minutes": auto_stop_minutes(name),
+        "auto_stop_minutes": auto_stop_minutes(kind),
         "auto_archive_days": 0,
         "auto_delete_days": 0,
     });
+    kind.add_to(&mut body["metadata"]);
     if let Some(r) = region.filter(|r| !r.is_empty()) {
         body["region"] = Value::from(r);
     }
@@ -461,11 +528,16 @@ pub fn create_body(name: &str, size: Size, home: &str, region: Option<&str>) -> 
 /// `/home/dev` with `share: "node"`, the three metadata keys, auto-stop
 /// 60 min for `main` and 30 for extra boxes, never archived or deleted. No env (Known issues).
 pub async fn create(ctx: &Ctx, name: &str, size: Size) -> anyhow::Result<DevBox> {
+    create_as(ctx, name, size, &Kind::Line).await
+}
+
+/// [`create`] as `kind` ([`Kind`]).
+pub async fn create_as(ctx: &Ctx, name: &str, size: Size, kind: &Kind) -> anyhow::Result<DevBox> {
     let mut span = Span::start("box.create");
     span.attr("cpu", size.cpu).attr("ram_mb", size.ram_mb).attr("disk_gb", size.disk_gb);
     let r = async {
         let home = spec::home_volume();
-        let mut body = create_body(name, size, &home, ctx.region());
+        let mut body = create_body(name, size, &home, ctx.region(), kind);
         let work = work_for_create(ctx).await;
         with_work(&mut body, &work);
         let v: Value = ctx
@@ -487,6 +559,7 @@ pub async fn create(ctx: &Ctx, name: &str, size: Size) -> anyhow::Result<DevBox>
         }
         b.name = name.to_string();
         b.home = Some(home);
+        (b.role, b.supersedes) = kind_fields(kind);
         span.on_box(&b.name, &b.id, b.region.as_deref());
         let b = if b.is_running() { b } else { wait_running(ctx, &b.id, BOOT_TIMEOUT).await? };
         span.phase("running");
@@ -1068,7 +1141,7 @@ mod tests {
         assert_eq!(decide_work(None, true, None, v), Work::Local { reason: WorkLocal::NodeShareOff }, "no answer: per box");
         assert_eq!(decide_work(Some(true), true, Some("0"), v), Work::Local { reason: WorkLocal::Disabled });
         assert_eq!(decide_work(Some(false), false, Some("request"), v), Work::Shared { volume: "work".into() });
-        let mut b = create_body("main", Size::default(), "home", None);
+        let mut b = create_body("main", Size::default(), "home", None, &Kind::Line);
         with_work(&mut b, &Work::Local { reason: WorkLocal::NodeShareOff });
         assert!(b["volumes"].get("/work").is_none());
         with_work(&mut b, &Work::Shared { volume: "home-e2e-vc-1-work".into() });
@@ -1128,18 +1201,24 @@ mod tests {
 
     #[test]
     fn the_create_body() {
-        let b = create_body("main", Size::default(), "home-e2e-1", Some("eu-west"));
+        let b = create_body("main", Size::default(), "home-e2e-1", Some("eu-west"), &Kind::Line);
         assert_eq!(b["name"], "box-main");
         assert_eq!(b["root_volume"], true);
         assert_eq!(b["volumes"]["/home/dev"], json!({"volume":"home-e2e-1","share":"node","share_fallback":"private"}));
         assert_eq!(b["metadata"], json!({"pt.experience":"box","pt.box":"main","pt.home":"home-e2e-1"}));
         assert_eq!(b["region"], "eu-west");
         assert_eq!(b["auto_archive_days"], 0);
-        assert_eq!(b["auto_stop_minutes"], 60, "main sleeps after an hour");
-        assert_eq!(create_body("main-2", Size::default(), "h", None)["auto_stop_minutes"], 30, "an extra box after half an hour");
+        assert_eq!(b["auto_stop_minutes"], 60, "the primary line sleeps after an hour");
+        let extra = create_body("main-2", Size::default(), "h", None, &Kind::Extra);
+        assert_eq!(extra["auto_stop_minutes"], 30, "an extra machine after half an hour");
+        assert_eq!(extra["metadata"]["pt.role"], "extra");
+        let rescue = create_body("main2", Size::default(), "h", None, &Kind::Replaces("sbx_old".into()));
+        assert_eq!((rescue["auto_stop_minutes"].as_u64(), rescue["metadata"]["pt.supersedes"].as_str()), (Some(60), Some("sbx_old")));
+        let parsed = DevBox::from_sandbox(&json!({"id": "sbx_n", "name": "box-main2", "state": "running", "metadata": rescue["metadata"]})).unwrap();
+        assert_eq!(Kind::of(&parsed), Kind::Replaces("sbx_old".into()), "a save boots it again as what it was");
         // Known issue: env on a root-volume box breaks its boot.
         assert!(b.get("env").is_none() && b.get("envVars").is_none() && b.get("env_vars").is_none());
-        assert!(create_body("x", Size::default(), "h", None).get("region").is_none());
+        assert!(create_body("x", Size::default(), "h", None, &Kind::Line).get("region").is_none());
     }
 
     #[test]

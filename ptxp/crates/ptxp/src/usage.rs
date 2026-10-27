@@ -478,7 +478,7 @@ pub async fn run(g: &Global, a: UsageArgs) -> anyhow::Result<i32> {
         unread.push(format!("per {}", bucket.as_deref().unwrap_or("day")));
     }
     let answers = Answers { usage, by_box: per, series, volumes: vols, volume_names: names, limits, account: acct, tier, quota, boxes: list.unwrap_or_default(), rates_from, unread };
-    let r = report(&answers, Some(since), period, now, a.box_name.as_deref());
+    let r = report(&answers, Some(since), period, now, g.box_name.as_deref());
     if g.output == Output::Json {
         json(&r)?;
         return Ok(0);

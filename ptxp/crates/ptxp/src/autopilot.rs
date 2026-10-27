@@ -684,7 +684,7 @@ where
                                 Some(Err(e)) => return Err(ptxp_api::CliError::new(format!("no source to create boxes from: {e}")).into()),
                                 None => return Err(ptxp_api::CliError::new("no source to create boxes from").into()),
                             };
-                            let b = crate::machine::boot_from(ctx, &vol, &at, &t.name, size, &home, "autopilot").await?;
+                            let b = crate::machine::boot_from(ctx, &vol, &at, &t.name, size, &home, "autopilot", &ptxp_api::boxes::Kind::Extra).await?;
                             crate::setup::setup_or_remove(ctx, &b, &ptxp_ui::Quiet).await?;
                             Ok(b)
                         }
@@ -810,7 +810,7 @@ pub async fn command(g: &crate::cli::Global, action: Option<crate::cli::Autopilo
         return Ok(0);
     }
     let mut s = format!(
-        "autopilot  {}\nmax        {} boxes running · ${:.2}/h\nidle stop  {} min (extra boxes; main follows its auto-stop)\nask above  ${:.2}/h added · {} agents per box\n",
+        "autopilot  {}\nmax        {} boxes running · ${:.2}/h\nidle stop  {} min (extra machines; the primary follows its auto-stop)\nask above  ${:.2}/h added · {} agents per box\n",
         if c.enabled { "on" } else { "off   (ptxp autopilot on)" },
         c.max_boxes,
         c.max_hourly_usd,

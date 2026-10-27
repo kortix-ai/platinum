@@ -45,7 +45,7 @@ pub const FLEET_EVERY: Duration = Duration::from_secs(30);
 pub const MAX_CHARS: usize = 6000;
 
 /// The last line every agent gets. Factual, names the skill.
-pub const RULE: &str = "The ptxp skill has the commands and the patterns for work across boxes (one git branch per box, claims in ~/.pt/tasks).";
+pub const RULE: &str = "The ptxp skill has the commands and the patterns for work across machines (one git branch per machine, claims in ~/.pt/tasks).";
 
 /// This box, from /proc (and statvfs for /work).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -82,6 +82,8 @@ pub struct Fleet {
     pub disk_gb: Option<u32>,
     /// The other boxes on the same home, as the API lists them.
     pub others: Vec<Other>,
+    /// The primary machine of the user's computer (docs/internal/ptxp-v2.md §11).
+    pub primary: Option<String>,
     /// `v3 (2026-10-22)`; None when nothing is saved.
     pub reference: Option<String>,
     /// The API was asked and did not answer.
@@ -116,14 +118,14 @@ pub struct DiskWarning {
 /// an agent needs before it writes anything else to this disk.
 fn disk_warning(s: &mut String, w: &DiskWarning) {
     if w.code == "unflushed" {
-        s.push_str("\n## WARNING: this box's disk has not finished saving\n");
+        s.push_str("\n## WARNING: this machine's disk has not finished saving\n");
     } else if w.code == "save_behind" {
-        s.push_str("\n## WARNING: this box's disk is behind on saving\n");
+        s.push_str("\n## WARNING: this machine's disk is behind on saving\n");
     } else {
-        s.push_str("\n## WARNING: this box's disk is not being saved\n");
+        s.push_str("\n## WARNING: this machine's disk is not being saved\n");
     }
     let _ = writeln!(s, "{}", w.message.trim());
-    s.push_str("Until this clears, what is written to this box's own disk (`/`, and `/work` when it is not a shared mount) exists only on its host: stopping, resizing or deleting the box loses it. The home (`~`) is a separate volume. `ptxp status` shows the same warning; it clears by itself once a save succeeds.\n");
+    s.push_str("Until this clears, what is written to this box's own disk (`/`, and `/work` when it is not a shared mount) exists only on its host: stopping, resizing or deleting the machine loses it. The home (`~`) is a separate volume. `ptxp status` shows the same warning; it clears by itself once a save succeeds.\n");
 }
 
 /// Another box on the same home, from the API.
@@ -154,7 +156,7 @@ pub struct Link {
 }
 
 /// The line agents act on when a user pastes a path from their computer.
-pub const MAC_FS: &str = "Files: paths from the user's computer work here as-is (/Users/…, /var/folders/… screenshots); /mac is the computer's filesystem; write only where the user allowed (`ptxp local fs status`).\n";
+pub const MAC_FS: &str = "Files: paths from the user's local computer work here as-is (/Users/…, /var/folders/… screenshots); /mac is its filesystem; write only where the user allowed (`ptxp local fs status`).\n";
 
 /// `3000 → http://localhost:3000, 54321 → http://localhost:54325 (54321 is taken there)`, at most 12.
 fn forwarded_list(rows: &[super::table::PortRow]) -> String {
@@ -345,18 +347,18 @@ fn reported(r: &peers::Report) -> String {
 /// The state model: what lives where, shared or not, for this box.
 fn state_model(s: &mut String, l: &Local, f: Option<&Fleet>) {
     s.push_str("\n## State: one computer made of volumes\n");
-    s.push_str("- `~` (/home/dev): the home volume, shared live by every box: agent sessions, logins, memory, settings, shell history, Desktop.\n");
+    s.push_str("- `~` (/home/dev): the home volume, shared live by every machine: agent sessions, logins, memory, settings, shell history, Desktop.\n");
     let saved = match f.map(|f| (f.unavailable, f.reference.as_deref())) {
-        Some((false, Some(r))) if !l.work_shared => format!("Saved: {r}; `ptxp scale` starts from it (`ptxp new` forks the box, so a new window keeps its /work)"),
-        Some((false, Some(r))) => format!("Saved: {r}; new boxes and `ptxp scale` start from it"),
-        Some((false, None)) => "Nothing saved yet: new boxes start from the image".into(),
-        _ => "The saved version is unknown here".into(),
+        Some((false, Some(r))) if !l.work_shared => format!("Saved setup: {r}; `ptxp scale` starts from it (`ptxp new` forks this machine, so a new machine keeps its /work)"),
+        Some((false, Some(r))) => format!("Saved setup: {r}; new machines and `ptxp scale` start from it"),
+        Some((false, None)) => "Nothing saved yet: new machines start from the image".into(),
+        _ => "The saved setup is unknown here".into(),
     };
-    let _ = writeln!(s, "- `/` (the machine): this box's own root volume, OS and installed tools; `ptxp save` keeps it as the next version. {saved}.");
+    let _ = writeln!(s, "- `/`: this machine's own root volume, OS and installed tools; `ptxp save` keeps it as the next version of the saved setup. {saved}.");
     if l.work_shared {
-        s.push_str("- `/work` (`~/code`): a shared volume mount: the same repositories on every box that mounts it; one worktree per box keeps git safe.\n");
+        s.push_str("- `/work` (`~/code`): a shared volume mount: the same repositories on every machine that mounts it; one worktree per machine keeps git safe.\n");
     } else {
-        s.push_str("- `/work` (`~/code`): repositories on this box's disk only; other boxes do not see it, a fork starts with a copy and then diverges.");
+        s.push_str("- `/work` (`~/code`): repositories on this machine's disk only; other machines do not see it, a fork starts with a copy and then diverges.");
         if let Some(o) = &l.work_origin {
             let _ = write!(s, " Here it began as {o}.");
         }
@@ -365,12 +367,12 @@ fn state_model(s: &mut String, l: &Local, f: Option<&Fleet>) {
     if let Some(w) = f.and_then(|f| f.workspace.as_deref()) {
         let _ = writeln!(s, "- {w}");
     }
-    s.push_str("- Caches (`/work/.cache`, package stores, build output): local to each box, rebuilt anywhere.\n");
-    s.push_str("- Compute: disposable. A box is CPU and RAM attached to these volumes; stopping, forking or deleting one keeps the home and the saved machine.\n");
+    s.push_str("- Caches (`/work/.cache`, package stores, build output): local to each machine, rebuilt anywhere.\n");
+    s.push_str("- Compute: disposable. A machine is CPU and RAM attached to these volumes; stopping, forking or deleting one keeps the home and the saved setup.\n");
     let ns = match f.and_then(|f| f.node_share) {
-        Some(true) => "on: boxes on the same host see home writes at once, other hosts in about 1 s",
-        Some(false) => "off: home writes reach the other boxes in about 1 s",
-        None => "unknown here: home writes reach the other boxes within about 1 s",
+        Some(true) => "on: machines on the same host see home writes at once, other hosts in about 1 s",
+        Some(false) => "off: home writes reach the other machines in about 1 s",
+        None => "unknown here: home writes reach the other machines within about 1 s",
     };
     let _ = writeln!(s, "- Node share for this org: {ns}.");
 }
@@ -378,10 +380,10 @@ fn state_model(s: &mut String, l: &Local, f: Option<&Fleet>) {
 /// Every box on this home: this one first, then the API's list joined with
 /// the boxes' own reports; at most `keep` other boxes, the rest counted.
 fn box_lines(s: &mut String, l: &Local, f: Option<&Fleet>, peers: &std::collections::BTreeMap<String, peers::Report>, keep: usize) {
-    s.push_str("\n## Every box on this home\n");
+    s.push_str("\n## Every machine of the user's computer\n");
     let mine_sessions = f.and_then(|f| f.sessions).map(|n| format!(", {n} session{}", if n == 1 { "" } else { "s" })).unwrap_or_default();
     let mine_load = l.load.map(|x| format!("load {:.2}{}", x[0], if busy(l).is_some() { " (busy)" } else { "" })).unwrap_or_else(|| "load unknown".into());
-    let _ = writeln!(s, "- `{}` (this box): running, {} cpu · {:.0} GB, {mine_load}{mine_sessions}, {}.", l.name, l.cpus, l.mem_total_kb as f64 / 1_048_576.0, peers::agents_text(&l.agents));
+    let _ = writeln!(s, "- `{}` (this machine{}): running, {} cpu · {:.0} GB, {mine_load}{mine_sessions}, {}.", l.name, if f.and_then(|f| f.primary.as_deref()) == Some(l.name.as_str()) { ", primary" } else { "" }, l.cpus, l.mem_total_kb as f64 / 1_048_576.0, peers::agents_text(&l.agents));
     let mut lines: Vec<String> = Vec::new();
     let mut listed: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     match f {
@@ -394,11 +396,12 @@ fn box_lines(s: &mut String, l: &Local, f: Option<&Fleet>, peers: &std::collecti
                     None if o.running => ", no report yet".into(),
                     _ => String::new(),
                 };
-                lines.push(format!("- `{}`: {}{size}{rep}.", o.name, o.state));
+                let primary = if f.primary.as_deref() == Some(o.name.as_str()) { " (primary)" } else { "" };
+                lines.push(format!("- `{}`{primary}: {}{size}{rep}.", o.name, o.state));
             }
         }
-        Some(_) => s.push_str("The API did not answer just now; the boxes below are the ones reporting (`ptxp status -o json`).\n"),
-        None => s.push_str("The API is not reachable from here (no key yet); the boxes below are the ones reporting (`ptxp status -o json`).\n"),
+        Some(_) => s.push_str("The API did not answer just now; the machines below are the ones reporting (`ptxp status -v -o json`).\n"),
+        None => s.push_str("The API is not reachable from here (no key yet); the machines below are the ones reporting (`ptxp status -v -o json`).\n"),
     }
     for (name, r) in peers {
         if !listed.contains(name.as_str()) && f.is_none_or(|f| f.unavailable) {
@@ -406,7 +409,7 @@ fn box_lines(s: &mut String, l: &Local, f: Option<&Fleet>, peers: &std::collecti
         }
     }
     if lines.is_empty() && f.is_some_and(|f| !f.unavailable) {
-        s.push_str("No other boxes: `ptxp fork` or `ptxp scale <n>` adds some.\n");
+        s.push_str("No other machines: `ptxp fork` or `ptxp scale <n>` adds some.\n");
     }
     let more = lines.len().saturating_sub(keep);
     for line in lines.iter().take(keep) {
@@ -414,7 +417,7 @@ fn box_lines(s: &mut String, l: &Local, f: Option<&Fleet>, peers: &std::collecti
         s.push('\n');
     }
     if more > 0 {
-        let _ = writeln!(s, "- and {more} more (`ptxp status -o json`).");
+        let _ = writeln!(s, "- and {more} more (`ptxp status -v -o json`).");
     }
     if let Some(sp) = f.and_then(|f| f.spend.as_deref()) {
         let _ = writeln!(s, "{sp}");
@@ -424,25 +427,31 @@ fn box_lines(s: &mut String, l: &Local, f: Option<&Fleet>, peers: &std::collecti
 /// When to use more compute, and how work moves between boxes. Conditions
 /// and facts, not orders.
 const WHERE_WORK_RUNS: &str = "\n## Where work runs
-- Light work (edits, one test, git): this box.
-- A build, a full test suite, a big install or another agent while this box is busy: a fork (`ptxp fork`, a copy of this disk with /work), then `ptxp exec <box> -- 'cd /work/<repo> && <cmd>'`.
-- Parallel agents or a test matrix: `ptxp scale <n>` (prints the hourly rate first, creates nothing past the spend limit), one task per box.
-- Room for N more agents of yours: `ptxp scale --for-agent N --reason '<task>'` (the user's computer grants idle, sleeping or new boxes within its autopilot budget, asks above its threshold, and says why when it refuses).
-- Tools every box should have: installed here, then `ptxp save`.
-- Results between boxes: one git branch per box (pushed there, fetched here); files through `~` only for small artefacts.
-- A box with sessions or agents of its own is someone's work in progress: stopping, resizing or deleting it interrupts that work.
+- Light work (edits, one test, git): this machine.
+- A build, a full test suite, a big install or another agent while this machine is busy: a machine of its own (`ptxp fork -o json`, a copy of this disk with /work as it is now), then `ptxp exec --box <machine> -- 'cd /work/<repo> && <cmd>'`.
+- Parallel agents or a test matrix: `ptxp scale <n>` (prints the hourly rate first, creates nothing past the spend limit), one task per machine.
+- Room for N more agents of yours: `ptxp scale --for-agent N --reason '<task>'` (the user's local computer grants idle, sleeping or new machines within its autopilot budget, asks above its threshold, and says why when it refuses).
+- Tools every machine should have: installed here, then `ptxp save`.
+- Results between machines: one git branch per machine (pushed there, fetched here); files through `~` only for small artefacts.
+- A machine with sessions or agents of its own is someone's work in progress: stopping, resizing or deleting it interrupts that work.
+- New terminal windows of the user open on the primary machine; the user never picks or names machines.
 ";
 
 fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: &std::collections::BTreeMap<String, peers::Report>, keep_others: usize) -> String {
-    let mut s = format!("# PTXP box context (updated {now_iso})\n");
+    let mut s = format!("# PTXP machine context (updated {now_iso})\n");
     let region = f.and_then(|f| f.region.as_deref()).map(|r| format!(", {r}")).unwrap_or_default();
     let disk = f.and_then(|f| f.disk_gb).filter(|d| *d > 0).map(|d| format!(", {d} GiB disk")).unwrap_or_default();
-    let _ = writeln!(s, "This session runs on PTXP box `{}` (Platinum{region}), {} CPU, {} RAM{disk}: one of the user's boxes, which together are one distributed computer. State lives in volumes; compute is disposable and grows with the work.", l.name, l.cpus, gib_kb(l.mem_total_kb));
+    let role = match f.and_then(|f| f.primary.as_deref()) {
+        Some(p) if p == l.name => ", the primary (the user's windows open here)".to_string(),
+        Some(p) => format!(" (the primary is `{p}`)"),
+        None => String::new(),
+    };
+    let _ = writeln!(s, "This session runs on machine `{}` (Platinum{region}), {} CPU, {} RAM{disk}: one machine of the user's computer on Platinum{role}. The user has one computer: state lives in volumes, machines are disposable compute under it that grows with the work.", l.name, l.cpus, gib_kb(l.mem_total_kb));
     if let Some(w) = f.and_then(|f| f.disk_warning.as_ref()) {
         disk_warning(&mut s, w);
     }
     state_model(&mut s, l, f);
-    let _ = writeln!(s, "\n## This box: `{}`", l.name);
+    let _ = writeln!(s, "\n## This machine: `{}`", l.name);
     let load = l.load.map(|[a, b, c]| format!("{a:.2} / {b:.2} / {c:.2}")).unwrap_or_else(|| "unknown".into());
     let pct = |p: Option<f64>| p.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "unknown".into());
     let _ = writeln!(
@@ -456,10 +465,10 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
     );
     match (l.root, l.work) {
         // One filesystem: /work is a folder on this box's own disk.
-        (Some((free, total)), _) if !l.work_shared => disk_line(&mut s, "`/` and `/work`, this box's own", free, total, l, f),
+        (Some((free, total)), _) if !l.work_shared => disk_line(&mut s, "`/` and `/work`, this machine's own", free, total, l, f),
         (root, work) => {
             if let Some((free, total)) = root {
-                disk_line(&mut s, "`/`, this box's own", free, total, l, f);
+                disk_line(&mut s, "`/`, this machine's own", free, total, l, f);
             }
             if let Some((free, total)) = work {
                 let _ = writeln!(s, "/work: {} free of {}.", gib(free), gib(total));
@@ -473,33 +482,33 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
     }
     match busy(l) {
         Some(why) => {
-            let _ = writeln!(s, "This box is busy ({why}).");
+            let _ = writeln!(s, "This machine is busy ({why}).");
         }
-        None => s.push_str("This box has headroom.\n"),
+        None => s.push_str("This machine has headroom.\n"),
     }
     if let Some(n) = f.and_then(|f| f.sessions) {
-        let _ = writeln!(s, "Terminal sessions on this box: {n}. Agents running here: {}.", peers::agents_text(&l.agents));
+        let _ = writeln!(s, "Terminal sessions on this machine: {n}. Agents running here: {}.", peers::agents_text(&l.agents));
     } else {
         let _ = writeln!(s, "Agents running here: {}.", peers::agents_text(&l.agents));
     }
     box_lines(&mut s, l, f, peers, keep_others);
-    s.push_str("\n## The user's computer\n");
+    s.push_str("\n## The user's local computer\n");
     let ports = if link.ports.is_empty() { String::new() } else { format!(", forwarding {}", link.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")) };
     if link.connected && !link.forwarded.is_empty() {
         let _ = writeln!(
             s,
-            "Computer: linked (`ptxp local …` reaches it). Box ports on its localhost: {}. `ptxp local url <port>` prints the computer's URL for a box port.",
+            "Local computer: linked (`ptxp local …` reaches it). This machine's ports on its localhost: {}. `ptxp local url <port>` prints its URL for a port here.",
             forwarded_list(&link.forwarded)
         );
     } else if link.connected {
-        let _ = writeln!(s, "Computer: linked{ports} (`ptxp local …` reaches it; box ports are on its localhost).");
+        let _ = writeln!(s, "Local computer: linked{ports} (`ptxp local …` reaches it; ports here are on its localhost).");
     } else {
-        let _ = writeln!(s, "Computer: not linked right now{ports} (it links when the user attaches a window).");
+        let _ = writeln!(s, "Local computer: not linked right now{ports} (it links when the user opens a window).");
     }
     if link.mac_fs && link.connected {
         s.push_str(MAC_FS);
     } else if link.mac_fs {
-        s.push_str("Files: /mac is the computer's filesystem (its /Users/… and /var/folders/… paths work here) once it links; until then reads there fail with EIO.\n");
+        s.push_str("Files: /mac is the local computer's filesystem (its /Users/… and /var/folders/… paths work here) once it links; until then reads there fail with EIO.\n");
     }
     s.push_str(WHERE_WORK_RUNS);
     s.push_str(RULE);
@@ -511,10 +520,10 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
 fn disk_line(s: &mut String, what: &str, free: u64, total: u64, l: &Local, f: Option<&Fleet>) {
     let grow = match f.and_then(|f| f.disk_autogrow_gb) {
         Some(m) if m > 0 => format!(
-            "; it grows by itself, live, up to {m} GB when 90% full, and `ptxp resize {} --disk <GB>` grows it now without a restart",
+            "; it grows by itself, live, up to {m} GB when 90% full, and `ptxp resize --box {} --disk <GB>` grows it now without a restart",
             l.name
         ),
-        Some(_) => format!("; it does not grow by itself (autogrow off); `ptxp resize {} --disk <GB>` grows it live, without a restart", l.name),
+        Some(_) => format!("; it does not grow by itself (autogrow off); `ptxp resize --box {} --disk <GB>` grows it live, without a restart", l.name),
         None => String::new(),
     };
     let _ = writeln!(s, "Disk ({what}): {} free of {}{grow}.", gib(free), gib(total));
@@ -636,6 +645,7 @@ mod tests {
             region: Some("eu-west".into()),
             disk_gb: Some(50),
             others: vec![Other::new("main-1", "running", "4 cpu · 8 GB", true), Other::new("exp-1", "stopped", "4 cpu · 8 GB", false)],
+            primary: Some("main".into()),
             reference: Some("v3 (2026-10-22)".into()),
             unavailable: false,
             sessions: Some(2),
@@ -643,7 +653,7 @@ mod tests {
             workspace: None,
             disk_warning: None,
             disk_autogrow_gb: Some(250),
-            spend: Some("Running now: 2 boxes ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spent this period, about 87 h left at this rate.".into()),
+            spend: Some("Running now: 2 machines ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spent this period, about 87 h left at this rate.".into()),
         }
     }
 
@@ -676,14 +686,14 @@ mod tests {
         let msg = "This box's disk is not being saved: the folder tree is too large to save; changes since 2026-10-27 00:43 UTC (14.6 GB) are not saved — delete files (node_modules, caches, docker data) or move them to a scratch path to recover.";
         let f = Fleet { disk_warning: Some(DiskWarning { code: "tree_too_large".into(), message: msg.into() }), ..fleet() };
         let s = render("2026-10-27T05:00:00Z", &golden_local(), Some(&f), &Link::default());
-        let warn = s.find("## WARNING: this box's disk is not being saved\n").expect(&s);
+        let warn = s.find("## WARNING: this machine's disk is not being saved\n").expect(&s);
         assert!(warn < s.find("## State").unwrap(), "above everything else:\n{s}");
         assert!(s.contains(msg), "{s}");
-        assert!(s.contains("stopping, resizing or deleting the box loses it"), "{s}");
+        assert!(s.contains("stopping, resizing or deleting the machine loses it"), "{s}");
         assert!(s.chars().count() <= MAX_CHARS);
 
         let u = Fleet { disk_warning: Some(DiskWarning { code: "unflushed".into(), message: "m".into() }), ..fleet() };
-        assert!(render("t", &golden_local(), Some(&u), &Link::default()).contains("## WARNING: this box's disk has not finished saving\n"));
+        assert!(render("t", &golden_local(), Some(&u), &Link::default()).contains("## WARNING: this machine's disk has not finished saving\n"));
         assert!(!render("t", &golden_local(), Some(&fleet()), &Link::default()).contains("WARNING"), "a saving disk says nothing");
     }
 
@@ -715,16 +725,16 @@ mod tests {
         let p = fake_proc("3.40 2.90 2.10", 2_202_009, "18.25", "0.00");
         let l = read_local(p.path(), p.path(), "main".into());
         let s = render("2026-10-24T14:03:11Z", &l, Some(&fleet()), &Link { connected: true, ports: vec![3000, 5173], ..Link::default() });
-        assert!(s.starts_with("# PTXP box context (updated 2026-10-24T14:03:11Z)\n"), "{s}");
+        assert!(s.starts_with("# PTXP machine context (updated 2026-10-24T14:03:11Z)\n"), "{s}");
         for want in [
-            "PTXP box `main` (Platinum, eu-west), 4 CPU, 8.0 GiB RAM, 50 GiB disk: one of the user's boxes",
+            "machine `main` (Platinum, eu-west), 4 CPU, 8.0 GiB RAM, 50 GiB disk: one machine of the user's computer on Platinum, the primary",
             "Load (1/5/15 min): 3.40 / 2.90 / 2.10 on 4 CPU. CPU pressure 18% (avg60). Memory: 2.1 GiB available of 8.0 GiB, pressure 0% (avg60).",
-            "This box has headroom.",
-            "Terminal sessions on this box: 2. Agents running here: no agents.",
+            "This machine has headroom.",
+            "Terminal sessions on this machine: 2. Agents running here: no agents.",
             "- `main-1`: running, 4 cpu · 8 GB, no report yet.",
             "- `exp-1`: stopped, 4 cpu · 8 GB.",
-            "Saved: v3 (2026-10-22); `ptxp scale` starts from it",
-            "Computer: linked, forwarding 3000, 5173",
+            "Saved setup: v3 (2026-10-22); `ptxp scale` starts from it",
+            "Local computer: linked, forwarding 3000, 5173",
             RULE,
         ] {
             assert!(s.contains(want), "missing {want:?} in\n{s}");
@@ -751,7 +761,7 @@ mod tests {
         };
         let link = Link { connected: true, ports: vec![3000, 5432, 54321], forwarded: vec![row(3000, 3000, true), row(5432, 5433, false), row(54321, 54325, true)], mac_fs: false };
         let s = render("t", &l, None, &link);
-        assert!(s.contains("Box ports on its localhost: 3000 → http://localhost:3000, 5432 → localhost:5433 (5432 is taken there), 54321 → http://localhost:54325 (54321 is taken there)."), "{s}");
+        assert!(s.contains("This machine's ports on its localhost: 3000 → http://localhost:3000, 5432 → localhost:5433 (5432 is taken there), 54321 → http://localhost:54325 (54321 is taken there)."), "{s}");
         assert!(s.contains("`ptxp local url <port>`") && s.chars().count() <= MAX_CHARS, "{s}");
         let many = Link { connected: true, ports: vec![], forwarded: (3000..3040).map(|p| row(p, p + 1, true)).collect(), mac_fs: false };
         let s = render("t", &l, None, &many);
@@ -812,7 +822,7 @@ mod tests {
             let p = fake_proc(load, avail, c, m);
             let l = read_local(p.path(), p.path(), "main".into());
             let s = render("t", &l, None, &Link::default());
-            assert!(s.contains("This box is busy (") && s.contains(why), "{why}: {s}");
+            assert!(s.contains("This machine is busy (") && s.contains(why), "{why}: {s}");
         }
     }
 
@@ -821,11 +831,11 @@ mod tests {
         let p = fake_proc("0.10 0.10 0.10", 6_000_000, "0.00", "0.00");
         let l = read_local(p.path(), p.path(), "exp-1".into());
         let s = render("t", &l, None, &Link::default());
-        assert!(s.contains("box `exp-1` (Platinum)") && s.contains("not reachable from here") && s.contains("Computer: not linked") && s.contains(RULE), "{s}");
+        assert!(s.contains("machine `exp-1` (Platinum)") && s.contains("not reachable from here") && s.contains("Local computer: not linked") && s.contains(RULE), "{s}");
         let s = render("t", &l, Some(&Fleet { unavailable: true, ..Fleet::default() }), &Link::default());
         assert!(s.contains("The API did not answer"), "{s}");
         let s = render("t", &l, Some(&Fleet { reference: None, ..Fleet::default() }), &Link::default());
-        assert!(s.contains("No other boxes") && s.contains("Nothing saved yet"), "{s}");
+        assert!(s.contains("No other machines") && s.contains("Nothing saved yet"), "{s}");
         // Without the API the reporting boxes are still listed.
         let s = render_full("t", &l, None, &Link::default(), &golden_peers());
         assert!(s.contains("- `main-1`: running (reported), 4 cpu · 8 GB, load 0.10, 0 sessions, opencode 1."), "{s}");
@@ -843,7 +853,7 @@ mod tests {
         let s = render("2026-10-24T14:03:11Z", &l, Some(&f), &Link { connected: true, ports: (3000..3010).collect(), ..Link::default() });
         assert!(s.chars().count() <= MAX_CHARS, "{}", s.len());
         assert!(s.lines().count() <= 64, "about 60 lines: {}", s.lines().count());
-        assert!(s.contains("`main-1`: running") && s.contains("- and 16 more (`ptxp status -o json`).") && s.ends_with(&format!("{RULE}\n")), "{s}");
+        assert!(s.contains("`main-1`: running") && s.contains("- and 16 more (`ptxp status -v -o json`).") && s.ends_with(&format!("{RULE}\n")), "{s}");
     }
 
     #[test]
@@ -894,50 +904,51 @@ mod tests {
                 false
             }
         };
-        assert!(wait_for("Computer: not linked right now, forwarding 3000").await);
+        assert!(wait_for("Local computer: not linked right now, forwarding 3000").await);
         on.store(true, std::sync::atomic::Ordering::SeqCst);
         kick.notify_one();
-        assert!(wait_for("Computer: linked, forwarding 3000").await, "a kick rewrites it at once");
+        assert!(wait_for("Local computer: linked, forwarding 3000").await, "a kick rewrites it at once");
         assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 1, "the API is asked on its own clock, not per kick");
         assert!(d.path().join("boxes/main.json").exists(), "this box reports itself to the others");
         task.abort();
     }
 
-    const GOLDEN: &str = r#"# PTXP box context (updated 2026-10-24T14:03:11Z)
-This session runs on PTXP box `main` (Platinum, eu-west), 4 CPU, 8.0 GiB RAM, 50 GiB disk: one of the user's boxes, which together are one distributed computer. State lives in volumes; compute is disposable and grows with the work.
+    const GOLDEN: &str = r#"# PTXP machine context (updated 2026-10-24T14:03:11Z)
+This session runs on machine `main` (Platinum, eu-west), 4 CPU, 8.0 GiB RAM, 50 GiB disk: one machine of the user's computer on Platinum, the primary (the user's windows open here). The user has one computer: state lives in volumes, machines are disposable compute under it that grows with the work.
 
 ## State: one computer made of volumes
-- `~` (/home/dev): the home volume, shared live by every box: agent sessions, logins, memory, settings, shell history, Desktop.
-- `/` (the machine): this box's own root volume, OS and installed tools; `ptxp save` keeps it as the next version. Saved: v3 (2026-10-22); `ptxp scale` starts from it (`ptxp new` forks the box, so a new window keeps its /work).
-- `/work` (`~/code`): repositories on this box's disk only; other boxes do not see it, a fork starts with a copy and then diverges.
-- Caches (`/work/.cache`, package stores, build output): local to each box, rebuilt anywhere.
-- Compute: disposable. A box is CPU and RAM attached to these volumes; stopping, forking or deleting one keeps the home and the saved machine.
-- Node share for this org: off: home writes reach the other boxes in about 1 s.
+- `~` (/home/dev): the home volume, shared live by every machine: agent sessions, logins, memory, settings, shell history, Desktop.
+- `/`: this machine's own root volume, OS and installed tools; `ptxp save` keeps it as the next version of the saved setup. Saved setup: v3 (2026-10-22); `ptxp scale` starts from it (`ptxp new` forks this machine, so a new machine keeps its /work).
+- `/work` (`~/code`): repositories on this machine's disk only; other machines do not see it, a fork starts with a copy and then diverges.
+- Caches (`/work/.cache`, package stores, build output): local to each machine, rebuilt anywhere.
+- Compute: disposable. A machine is CPU and RAM attached to these volumes; stopping, forking or deleting one keeps the home and the saved setup.
+- Node share for this org: off: home writes reach the other machines in about 1 s.
 
-## This box: `main`
+## This machine: `main`
 Load (1/5/15 min): 3.40 / 2.90 / 2.10 on 4 CPU. CPU pressure 18% (avg60). Memory: 2.1 GiB available of 8.0 GiB, pressure 0% (avg60).
-Disk (`/` and `/work`, this box's own): 32 GiB free of 50 GiB; it grows by itself, live, up to 250 GB when 90% full, and `ptxp resize main --disk <GB>` grows it now without a restart.
-This box has headroom.
-Terminal sessions on this box: 2. Agents running here: claude 2, codex 1.
+Disk (`/` and `/work`, this machine's own): 32 GiB free of 50 GiB; it grows by itself, live, up to 250 GB when 90% full, and `ptxp resize --box main --disk <GB>` grows it now without a restart.
+This machine has headroom.
+Terminal sessions on this machine: 2. Agents running here: claude 2, codex 1.
 
-## Every box on this home
-- `main` (this box): running, 4 cpu · 8 GB, load 3.40, 2 sessions, claude 2, codex 1.
+## Every machine of the user's computer
+- `main` (this machine, primary): running, 4 cpu · 8 GB, load 3.40, 2 sessions, claude 2, codex 1.
 - `main-1`: running, 4 cpu · 8 GB, load 0.10, 0 sessions, opencode 1.
 - `exp-1`: stopped, 4 cpu · 8 GB.
-Running now: 2 boxes ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spent this period, about 87 h left at this rate.
+Running now: 2 machines ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spent this period, about 87 h left at this rate.
 
-## The user's computer
-Computer: linked, forwarding 3000, 5173 (`ptxp local …` reaches it; box ports are on its localhost).
-Files: paths from the user's computer work here as-is (/Users/…, /var/folders/… screenshots); /mac is the computer's filesystem; write only where the user allowed (`ptxp local fs status`).
+## The user's local computer
+Local computer: linked, forwarding 3000, 5173 (`ptxp local …` reaches it; ports here are on its localhost).
+Files: paths from the user's local computer work here as-is (/Users/…, /var/folders/… screenshots); /mac is its filesystem; write only where the user allowed (`ptxp local fs status`).
 
 ## Where work runs
-- Light work (edits, one test, git): this box.
-- A build, a full test suite, a big install or another agent while this box is busy: a fork (`ptxp fork`, a copy of this disk with /work), then `ptxp exec <box> -- 'cd /work/<repo> && <cmd>'`.
-- Parallel agents or a test matrix: `ptxp scale <n>` (prints the hourly rate first, creates nothing past the spend limit), one task per box.
-- Room for N more agents of yours: `ptxp scale --for-agent N --reason '<task>'` (the user's computer grants idle, sleeping or new boxes within its autopilot budget, asks above its threshold, and says why when it refuses).
-- Tools every box should have: installed here, then `ptxp save`.
-- Results between boxes: one git branch per box (pushed there, fetched here); files through `~` only for small artefacts.
-- A box with sessions or agents of its own is someone's work in progress: stopping, resizing or deleting it interrupts that work.
-The ptxp skill has the commands and the patterns for work across boxes (one git branch per box, claims in ~/.pt/tasks).
+- Light work (edits, one test, git): this machine.
+- A build, a full test suite, a big install or another agent while this machine is busy: a machine of its own (`ptxp fork -o json`, a copy of this disk with /work as it is now), then `ptxp exec --box <machine> -- 'cd /work/<repo> && <cmd>'`.
+- Parallel agents or a test matrix: `ptxp scale <n>` (prints the hourly rate first, creates nothing past the spend limit), one task per machine.
+- Room for N more agents of yours: `ptxp scale --for-agent N --reason '<task>'` (the user's local computer grants idle, sleeping or new machines within its autopilot budget, asks above its threshold, and says why when it refuses).
+- Tools every machine should have: installed here, then `ptxp save`.
+- Results between machines: one git branch per machine (pushed there, fetched here); files through `~` only for small artefacts.
+- A machine with sessions or agents of its own is someone's work in progress: stopping, resizing or deleting it interrupts that work.
+- New terminal windows of the user open on the primary machine; the user never picks or names machines.
+The ptxp skill has the commands and the patterns for work across machines (one git branch per machine, claims in ~/.pt/tasks).
 "#;
 }

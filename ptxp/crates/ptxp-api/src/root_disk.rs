@@ -150,7 +150,7 @@ fn age_text(s: u64) -> String {
 }
 
 /// Unix seconds of `YYYY-MM-DDTHH:MM:SS[.fff](Z|+00:00)`; None otherwise.
-fn unix_secs(iso: &str) -> Option<u64> {
+pub(crate) fn unix_secs(iso: &str) -> Option<u64> {
     let b = iso.as_bytes();
     if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b' ') || b[13] != b':' || b[16] != b':' {
         return None;

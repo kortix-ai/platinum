@@ -95,7 +95,7 @@ pub async fn attach_gated(ctx: &Ctx, b: DevBox, opts: AttachOpts, gate: Option<G
     if b.state != BoxState::Running {
         let note = !opts.quiet && raw::is_tty(2);
         if note {
-            eprint!("{}", ptxp_ui::paint(ptxp_ui::Tone::Dim, format!("waking {}…", b.name)));
+            eprint!("{}", ptxp_ui::paint(ptxp_ui::Tone::Dim, format!("waking {}…", ptxp_api::primary::label(&b.name))));
         }
         let woke = boxes::wake(ctx, b).await;
         if note {
@@ -105,7 +105,7 @@ pub async fn attach_gated(ctx: &Ctx, b: DevBox, opts: AttachOpts, gate: Option<G
     }
     cache::remember(&b);
     if !opts.quiet {
-        eprintln!("{}", ptxp_ui::paint(ptxp_ui::Tone::Dim, format!("⬡ {} · {session}", b.name)));
+        eprintln!("{}", ptxp_ui::paint(ptxp_ui::Tone::Dim, format!("⬡ {} · {session}", ptxp_api::primary::label(&b.name))));
     }
     let remote = ApiRemote {
         ctx,

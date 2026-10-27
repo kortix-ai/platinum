@@ -501,7 +501,7 @@ mod tests {
         assert!(body.lines().count() < 500 && body.chars().count() / 4 < 5000, "{} lines", body.lines().count());
         assert!(!SKILL_MD.contains('\t') && !SKILL_MD.contains("\r"));
         // The model it teaches: the context first, the state model, the patterns, the limits.
-        for w in ["cat ~/.pt/context.md", "home volume", "root volume", "`/work`", "disposable", "~/.pt/tasks/", "git switch -c", "Never exhaust", "Never scale beyond the budget", "Never kill other boxes' work"] {
+        for w in ["cat ~/.pt/context.md", "home volume", "root volume", "`/work`", "disposable", "~/.pt/tasks/", "git switch -c", "Never exhaust", "Never scale beyond the budget", "Never kill other machines' work"] {
             assert!(SKILL_MD.contains(w), "the skill teaches `{w}`");
         }
     }

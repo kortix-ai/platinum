@@ -33,18 +33,25 @@ fn entry(v: &Value) -> Option<DevBox> {
     DevBox::parse(&row)
 }
 
-/// `name`, else `$PT_BOX`/`main`, else any. Its state reads `running`.
+/// `name`, else the machine [`spec::default_box`] names (`--box`,
+/// `$PT_BOX`, the pin, the recorded primary), else the primary among the
+/// cached machines ([`super::primary::choose`]). Its state reads `running`.
 pub fn cached(name: Option<&str>) -> Option<DevBox> {
     cached_in(&paths::boxes_cache(), name)
 }
 
 pub fn cached_in(path: &Path, name: Option<&str>) -> Option<DevBox> {
     let all = read_in(path);
-    let v = match name.filter(|n| !n.is_empty()) {
-        Some(n) => all.get(n)?,
-        None => all.get(&spec::default_box()).or_else(|| all.values().next())?,
+    let mut b = match name.filter(|n| !n.is_empty()) {
+        Some(n) => entry(all.get(n)?)?,
+        None => match all.get(&spec::default_box()).and_then(entry) {
+            Some(b) => b,
+            None => {
+                let boxes: Vec<DevBox> = all.values().filter_map(entry).collect();
+                super::primary::choose(&boxes, None, None)?.clone()
+            }
+        },
     };
-    let mut b = entry(v)?;
     b.state = BoxState::Running;
     Some(b)
 }

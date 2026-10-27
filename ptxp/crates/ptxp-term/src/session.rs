@@ -14,6 +14,7 @@
 //! to the same session (300 ms × n, cap 5 s, 30 tries), waking a box that went
 //! to sleep; SIGHUP ends the session unless `--keep`.
 
+use ptxp_api::primary::{cmd, label};
 use crate::reveal::Reveal;
 use crate::{has_session_script, init_line_via, kill_script, raw, resize_script, AttachOpts, ENDED_AT_ONCE, EXIT_SHELL_ENDED, MAX_RECONNECTS, RESIZE_DEBOUNCE_MS};
 use futures_util::{SinkExt, StreamExt};
@@ -495,7 +496,7 @@ impl<R: Remote> Session<'_, R> {
     }
 
     fn slow(&mut self) {
-        self.slow_note(&format!("⬡ {}…", self.b.name));
+        self.slow_note(&format!("⬡ {}…", label(&self.b.name)));
     }
 
     /// The shell ended: 0, or [`EXIT_SHELL_ENDED`] when it ended at once
@@ -504,7 +505,7 @@ impl<R: Remote> Session<'_, R> {
     fn shell_ended(&mut self) -> anyhow::Result<i32> {
         let at_once = self.ready_at.is_some_and(|t| t.elapsed() < ENDED_AT_ONCE);
         if self.opts.from_hook && !self.typed && at_once {
-            self.note(&format!("ptxp: the shell on {} exited at once, staying local (ptxp doctor {})", self.b.name, self.b.name));
+            self.note(&format!("ptxp: the shell on {} exited at once, staying local ({})", label(&self.b.name), cmd("doctor", &self.b.name)));
             return Ok(EXIT_SHELL_ENDED);
         }
         Ok(0)
@@ -523,8 +524,8 @@ impl<R: Remote> Session<'_, R> {
     }
 
     fn lost(&self) -> anyhow::Error {
-        CliError::new(format!("lost {}; your session is still there", self.b.name))
-            .hint(format!("ptxp attach {} --tab {}", self.b.name, self.session))
+        CliError::new(format!("lost {}; your session is still there", label(&self.b.name)))
+            .hint(format!("{} --tab {}", cmd("attach", &self.b.name), self.session))
             .into()
     }
 
@@ -551,7 +552,7 @@ impl<R: Remote> Session<'_, R> {
                     let down = *self.down_since.get_or_insert_with(Instant::now);
                     // A blip shorter than this shows nowhere at all.
                     if down.elapsed() >= TITLE_AFTER && self.ctrl_c_at.is_none() {
-                        self.title(&format!("⬡ {} · reconnecting…", self.b.name));
+                        self.title(&format!("⬡ {} · reconnecting…", label(&self.b.name)));
                     }
                 }
                 let wait = (self.tune.backoff * attempt).min(self.tune.backoff_cap);
@@ -575,7 +576,7 @@ impl<R: Remote> Session<'_, R> {
                     if !ever_open && !looked_up {
                         looked_up = true;
                         if e.status() == Some(409) {
-                            self.slow_note(&format!("waking {}…", self.b.name));
+                            self.slow_note(&format!("waking {}…", label(&self.b.name)));
                         }
                         self.times.lookups += 1;
                         match guard!(self, remote.lookup(&b), ever_ready) {
@@ -587,7 +588,7 @@ impl<R: Remote> Session<'_, R> {
                             Err(le) => {
                                 if le.downcast_ref::<ApiError>().is_some_and(|a| a.is_not_found()) {
                                     remote.forget(&self.b);
-                                    return Err(CliError::new(format!("box {} is gone", self.b.name)).hint("ptxp status").into());
+                                    return Err(CliError::new(format!("machine {} is gone", self.b.name)).hint("ptxp status -v").into());
                                 }
                                 return Err(le);
                             }
@@ -647,6 +648,12 @@ impl<R: Remote> Session<'_, R> {
             Err(r) => return Gated::End(r),
         };
         out.held_ms = held.elapsed().as_millis() as u64;
+        // No options: a line to read (a busy machine), never a question.
+        if let Some(q) = pick.as_ref().filter(|q| self.term.tty && q.pick.options.is_empty() && !q.pick.question.is_empty()) {
+            let line = format!("\r\x1b[K{}\r\n", self.remote.dim(&q.pick.question));
+            self.term.out.write(line.as_bytes());
+            self.slow_shown = false;
+        }
         let Some(Question { pick, here }) = pick.filter(|q| self.term.tty && !q.pick.options.is_empty()) else {
             g.report(out);
             return Gated::Here;
@@ -704,7 +711,7 @@ impl<R: Remote> Session<'_, R> {
     }
 
     fn unreachable(&self) -> anyhow::Error {
-        CliError::new(format!("cannot reach {}", self.b.name)).hint(format!("ptxp doctor {}", self.b.name)).into()
+        CliError::new(format!("cannot reach {}", label(&self.b.name))).hint(cmd("doctor", &self.b.name)).into()
     }
 
     /// Ctrl-C before the box ever answered: give up (the hook stays local).
@@ -728,7 +735,7 @@ impl<R: Remote> Session<'_, R> {
                         return Some(self.give_up(ever_ready));
                     }
                     self.ctrl_c_at = Some(Instant::now());
-                    self.title(&format!("⬡ {} · reconnecting… (Ctrl-C again to leave)", self.b.name));
+                    self.title(&format!("⬡ {} · reconnecting… (Ctrl-C again to leave)", label(&self.b.name)));
                 }
                 self.typed = true;
                 if self.held.len() + d.len() <= HOLD_INPUT_MAX {
@@ -1001,8 +1008,8 @@ impl<R: Remote> Session<'_, R> {
             1000 => {
                 if !reveal.is_open() {
                     // The shell exited before the session started (no dev, an old ptxp): show why.
-                    return End::Done(Err(CliError::new(format!("the shell on {} exited before the session started", self.b.name))
-                        .hint(format!("ptxp up {}, then ptxp doctor {}", self.b.name, self.b.name))
+                    return End::Done(Err(CliError::new(format!("the shell on {} exited before the session started", label(&self.b.name)))
+                        .hint(format!("{}, then {}", cmd("up", &self.b.name), cmd("doctor", &self.b.name)))
                         .into()));
                 }
                 let said = |w: &[u8]| crate::reveal::find(tail, w).is_some();
@@ -1017,7 +1024,7 @@ impl<R: Remote> Session<'_, R> {
                 }
             }
             // Policy (forbidden, no terminal for this runtime): retrying will not help.
-            1008 => End::Done(Err(CliError::new(format!("{} refused the terminal: {reason}", self.b.name)).into())),
+            1008 => End::Done(Err(CliError::new(format!("{} refused the terminal: {reason}", label(&self.b.name))).into())),
             _ => End::Dropped,
         }
     }

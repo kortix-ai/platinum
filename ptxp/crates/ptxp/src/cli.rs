@@ -4,7 +4,7 @@
 use crate::output::Output;
 use clap::{Args, Parser, Subcommand};
 
-/// Cloud-first development on Platinum boxes that share one home.
+/// Your computer on Platinum: cloud-first development, one home, compute that comes and goes.
 #[derive(Parser, Debug)]
 #[command(name = "ptxp", version, about, long_about = None, disable_help_subcommand = true)]
 pub struct Cli {
@@ -16,7 +16,7 @@ pub struct Cli {
     /// The coding agent that guides onboarding: claude, codex, opencode or pi.
     #[arg(long, value_name = "AGENT")]
     pub agent: Option<String>,
-    /// No command: onboarding when you have no box yet, else your boxes.
+    /// No command: onboarding when your computer is not set up yet, else your computer.
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -44,45 +44,56 @@ pub struct Global {
     /// No color, no animation, ASCII glyphs.
     #[arg(long, global = true, help_heading = "Global options")]
     pub plain: bool,
+    /// (scripts, agents) one machine by name instead of your computer's
+    /// primary. Every older name (main, main2, main-2) keeps working.
+    #[arg(long = "box", global = true, hide = true, value_name = "MACHINE")]
+    pub box_name: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Your boxes, the home volume, the shell hook and the link.
+    /// Your computer: what runs, its size and cost, the home, the hook and the link.
     #[command(visible_aliases = ["ls", "list"])]
     Status {
-        /// Also each box's sandbox id.
+        /// The machines underneath, one row each, with their role.
+        #[arg(short = 'v', long = "machines", visible_alias = "verbose")]
+        machines: bool,
+        /// Also each machine's sandbox id.
         #[arg(long)]
         wide: bool,
-        /// Retired boxes too (never offered anywhere else).
+        /// Retired machines too (never offered anywhere else).
         #[arg(long)]
         all: bool,
     },
-    /// What onboarding would do here: kinds, repositories, the box (no side effects).
+    /// What onboarding would do here: kinds, repositories, the size (no side effects).
     Plan(PlanArgs),
-    /// Create or start a box (a new one boots from your saved machine).
+    /// Start your computer (or set it up: a new one boots from your saved setup).
     #[command(visible_alias = "start")]
     Up(UpArgs),
-    /// This terminal, on your box (a tmux session that survives a dropped connection).
+    /// This terminal, on your computer (a session that survives a dropped connection).
     Attach(AttachArgs),
-    /// Terminal sessions running on a box.
-    Tabs { name: Option<String> },
-    /// A new box from an existing one: same home, a copy of its disk (/work).
-    /// `fork` = the current box (main on your computer) into the next free
-    /// `<box>-N`; `fork <to>` = it into <to>; `fork <from> <to>`.
-    Fork {
-        /// <to> alone, or <from> when <to> follows.
-        #[arg(value_name = "FROM|TO")]
-        first: Option<String>,
-        #[arg(value_name = "TO")]
-        second: Option<String>,
+    /// Terminal sessions running on your computer.
+    Tabs {
+        #[arg(hide = true)]
+        name: Option<String>,
     },
-    /// A new box for this terminal: the next free <box>-N on the same home, a
-    /// fork of the box (its current /work) while /work is per box, else from
-    /// your saved machine; then attach to it.
+    /// A machine of its own for a task: same home, a copy of /work as it is now.
+    Fork {
+        /// (advanced) <to> alone, or <from> when <to> follows.
+        #[arg(value_name = "FROM|TO", hide = true)]
+        first: Option<String>,
+        #[arg(value_name = "TO", hide = true)]
+        second: Option<String>,
+        /// (rescue) the new machine takes over: windows open there from now
+        /// on and the old one is never offered again. Nothing is deleted.
+        #[arg(long, hide = true)]
+        replace: bool,
+    },
+    /// This terminal on a machine of its own: same home, a copy of /work as
+    /// it is now (or your saved setup with --saved).
     New(NewArgs),
-    /// N more boxes on the same home, named <box>-1…<box>-N, created in parallel.
-    /// `--for-agent N` (on a box): boxes for N agents, decided by your computer's autopilot.
+    /// N more machines on the same home, created in parallel.
+    /// `--for-agent N` (on a machine): room for N agents, decided by the autopilot.
     Scale {
         #[arg(required_unless_present = "for_agent")]
         n: Option<u32>,
@@ -93,38 +104,45 @@ pub enum Command {
         /// Why, shown when you are asked (with --for-agent).
         #[arg(long, requires = "for_agent")]
         reason: Option<String>,
-        /// Copy this box's live disk (default: your saved machine, else main).
+        /// Copy this machine's live disk (default: your saved setup, else your computer's).
         #[arg(long)]
         from: Option<String>,
         /// No confirmation of the run rate.
         #[arg(short, long)]
         yes: bool,
     },
-    /// Demand-driven scaling: stop idle extra boxes, give agents boxes within a budget.
+    /// Demand-driven scaling: stop idle extra machines, give agents machines within a budget.
     Autopilot {
         #[command(subcommand)]
         action: Option<AutopilotCmd>,
     },
-    /// What your boxes cost: this period, per box and kind, the run rate, the month.
+    /// What your computer costs: this period, per machine and kind, the run rate, the month.
     Usage(UsageArgs),
     /// Change CPU and RAM: live where the platform can, else a quick stop and start.
     Resize(ResizeArgs),
-    /// Put a box to sleep (its disk is saved).
-    Stop { name: Option<String> },
-    /// The box new terminals and commands use when none is named (no name: show it; `main` resets).
+    /// Put your computer to sleep (its disks are saved; the next window wakes it).
+    Stop {
+        #[arg(hide = true)]
+        name: Option<String>,
+    },
+    /// (advanced) Pin the machine new terminals use; no name: show the
+    /// primary; `auto` (or `main`'s old meaning) unpins.
+    #[command(hide = true)]
     Use { name: Option<String> },
-    /// Give a box another name. Its disk, home and running processes stay.
+    /// (advanced) Give a machine another name. Its disk, home and processes stay.
+    #[command(hide = true)]
     Rename { from: String, to: String },
-    /// Put a box away: stop it and rename it retired-<name>-<date>. Nothing is
-    /// deleted, and it is never offered again (`status --all` lists it;
-    /// `rename` brings it back).
+    /// (advanced) Put a machine away: stop it and rename it
+    /// retired-<name>-<date>. Nothing is deleted.
+    #[command(hide = true)]
     Retire {
         name: String,
         #[arg(short, long)]
         yes: bool,
     },
-    /// Point a name at another box (after a rescue): retire <name>, rename
-    /// --to to <name>, and make it the default. Nothing is deleted.
+    /// (advanced) Point a name at another machine. The primary moves by
+    /// itself after a rescue; this is for scripts that need the name.
+    #[command(hide = true)]
     Repoint {
         name: String,
         #[arg(long)]
@@ -132,18 +150,16 @@ pub enum Command {
         #[arg(short, long)]
         yes: bool,
     },
-    /// Delete a box and its disk. The home volume is not touched.
+    /// Delete a machine and its disk. The home volume is not touched.
     #[command(visible_alias = "delete")]
     Rm {
         name: String,
         #[arg(short, long)]
         yes: bool,
     },
-    /// Move a local repository (or a folder of them) onto a box, uncommitted work included.
+    /// Move a local repository (or a folder of them) onto your computer, uncommitted work included.
     Move {
         path: String,
-        #[arg(long = "box")]
-        box_name: Option<String>,
         /// Linked worktrees move too (the default); kept for scripts.
         #[arg(long, hide = true)]
         worktrees: bool,
@@ -164,8 +180,10 @@ pub enum Command {
     MoveFile { path: String },
     /// Move one Keychain item or login-shell variable to your home volume (never printed).
     MoveSecret(MoveSecretArgs),
-    /// Run a command on a box as dev (long commands stream).
+    /// Run a command on your computer as dev: `ptxp exec -- cmd` (long commands stream).
     Exec {
+        /// (advanced) the machine: `ptxp exec <machine> -- cmd` = `--box <machine>`.
+        #[arg(hide = true)]
         name: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
@@ -184,7 +202,7 @@ pub enum Command {
         #[arg(long)]
         no_worktrees: bool,
     },
-    /// Move this computer onto Platinum: agents, logins and configs to your home, repos onto a box.
+    /// Move this computer onto Platinum: agents, logins and configs to your home, repos to /work.
     Onboard(OnboardArgs),
     /// Hand onboarding to your coding agent (the migration prompt), or --print it.
     Migrate {
@@ -194,57 +212,62 @@ pub enum Command {
         #[arg(long, value_name = "AGENT")]
         agent: Option<String>,
     },
-    /// The shell hook: new terminal windows open on your box.
+    /// The shell hook: new terminal windows open on your computer on Platinum.
     Hook {
         #[command(subcommand)]
         action: HookCmd,
     },
-    /// Link this computer to a box: its ports here, and the box reaching this computer.
+    /// Link this computer to your computer on Platinum: its ports here, and it reaching this one.
     Link(LinkArgs),
-    /// The box's ports on this computer: local URL, what listens, 1:1 or shifted and why.
+    /// Your computer's ports here: local URL, what listens, 1:1 or shifted and why.
     Ports(PortsArgs),
-    /// A link to a box port for someone else (private with a token by default).
+    /// A link to one of your computer's ports for someone else (private with a token by default).
     Share(ShareArgs),
-    /// On a box: reach the computer you are working from.
+    /// On a machine: reach the local computer you are working from.
     Local {
         #[command(subcommand)]
         action: LocalCmd,
     },
-    /// Your boxes, Desktop, files and metrics on the web.
+    /// Your computer, Desktop, files and metrics on the web.
     Open,
-    /// The box image: its state, or --rebuild it.
+    /// The machine image: its state, or --rebuild it.
     Image {
         #[arg(long)]
         rebuild: bool,
     },
-    /// Check that your box and everything you moved actually work.
+    /// Check that your computer and everything you moved actually work.
     Doctor {
+        #[arg(hide = true)]
         name: Option<String>,
         /// Repair what it can: /Users/<you> paths in agent configs, the Claude login, stray ptxp files.
         #[arg(long)]
         fix: bool,
     },
-    /// Check your box the way you use it (agents, logins, every moved repo's dev flow); --fix repairs until it works.
+    /// Check your computer the way you use it (agents, logins, every moved repo's dev flow); --fix repairs until it works.
     Verify {
+        #[arg(hide = true)]
         name: Option<String>,
         /// Repair and check again, at most 5 rounds.
         #[arg(long)]
         fix: bool,
     },
-    /// Bring a running box to the current image (re-runs the image script; keeps what is installed).
-    Upgrade { name: Option<String> },
-    /// Keep a box's whole disk as your machine: new boxes and scale start from it.
+    /// Bring your computer to the current image (re-runs the image script; keeps what is installed).
+    Upgrade {
+        #[arg(hide = true)]
+        name: Option<String>,
+    },
+    /// Keep your computer's whole disk as your saved setup: new machines start from it.
     Save {
-        /// Box to save (default main).
+        #[arg(hide = true)]
         name: Option<String>,
         /// The saved versions.
         #[arg(long)]
         list: bool,
     },
-    /// Go back to a saved version (vN): new boxes start from it; the saved box is reset to it.
+    /// Go back to a saved version (vN): new machines start from it; your computer is reset to it.
     Restore {
         version: String,
-        /// The box to reset (default: the box your machine runs on).
+        #[arg(hide = true)]
         name: Option<String>,
         #[arg(short, long)]
         yes: bool,
@@ -253,7 +276,7 @@ pub enum Command {
     Login(LoginArgs),
     /// Sign out: revokes this computer's key and removes it.
     Logout {
-        /// Also revoke the key your boxes use.
+        /// Also revoke the key your machines use.
         #[arg(long)]
         everywhere: bool,
     },
@@ -277,7 +300,7 @@ pub enum Command {
     Version,
     /// Install the newest ptxp over this one.
     Update,
-    /// The shared /work: status, moving a box's /work in (`share`), worktree leases.
+    /// The shared /work: status, moving a machine's /work in (`share`), worktree leases.
     Work {
         #[command(subcommand)]
         action: Option<crate::work::WorkCmd>,
@@ -294,7 +317,7 @@ pub enum Command {
     /// (on a box, as root) mount /mac and hand it to the link agent.
     #[command(hide = true)]
     MacfsMount(MacfsMountArgs),
-    /// (on a box) ~/.pt/context.md: this box, the others, the machine, the link.
+    /// (on a machine) ~/.pt/context.md: this machine, the others, the saved setup, the link.
     #[command(hide = true)]
     Context {
         /// Rewrite it every 20 s (box setup starts this).
@@ -321,25 +344,26 @@ pub struct Size {
 
 #[derive(Args, Debug)]
 pub struct UpArgs {
-    /// Box name (default main).
+    /// (advanced) a machine by name (= --box).
+    #[arg(hide = true)]
     pub name: Option<String>,
     #[command(flatten)]
     pub size: Size,
-    /// A new box from the image, not from your saved machine.
+    /// A new machine from the image, not from your saved setup.
     #[arg(long)]
     pub fresh: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct NewArgs {
-    /// The box it is for: its home, and while /work is per box a copy of its disk and /work (default: the current box, else main).
-    #[arg(long)]
+    /// (advanced) the machine it copies (default: this one, else your computer's primary).
+    #[arg(long, hide = true)]
     pub from: Option<String>,
-    /// From your saved machine even while /work is per box: its repositories are the save's, not the box's current work.
+    /// From your saved setup even while /work is per machine: its repositories are the save's, not the current work.
     #[arg(long)]
     pub saved: bool,
-    /// Its name (default: the next free <from>-N).
-    #[arg(long)]
+    /// (advanced) its name (default: generated).
+    #[arg(long, hide = true)]
     pub name: Option<String>,
     /// Create it, do not attach.
     #[arg(long)]
@@ -360,7 +384,8 @@ impl Command {
 
 #[derive(Args, Debug)]
 pub struct AttachArgs {
-    /// Box name (default $PT_BOX, else main).
+    /// (advanced) a machine by name (= --box); default: your computer's primary.
+    #[arg(hide = true)]
     pub name: Option<String>,
     /// Reattach this tab (see ptxp tabs).
     #[arg(long)]
@@ -425,7 +450,8 @@ impl HoldArgs {
 
 #[derive(Args, Debug)]
 pub struct ResizeArgs {
-    /// Box name (default main).
+    /// (advanced) a machine by name (= --box).
+    #[arg(hide = true)]
     pub name: Option<String>,
     /// vCPUs.
     #[arg(long)]
@@ -479,7 +505,7 @@ pub struct PlanArgs {
     /// Which repository secrets move: all (default), dev+staging or dev.
     #[arg(long, value_name = "all|dev+staging|dev")]
     pub secrets: Option<String>,
-    /// The region for the box (default: the nearest).
+    /// The region for your computer (default: the nearest).
     #[arg(long)]
     pub region: Option<String>,
 }
@@ -497,15 +523,13 @@ pub struct OnboardArgs {
     pub skip: Vec<String>,
     #[command(flatten)]
     pub plan: PlanArgs,
-    #[arg(long = "box")]
-    pub box_name: Option<String>,
     /// Install the shell hook (the default).
     #[arg(long, overrides_with = "no_hook")]
     pub hook: bool,
     /// New terminal windows stay local.
     #[arg(long)]
     pub no_hook: bool,
-    /// Folders here boxes may reach (~ = home), comma separated; "none" for none.
+    /// Folders here your computer may reach (~ = home), comma separated; "none" for none.
     #[arg(long, value_delimiter = ',')]
     pub link_files: Option<Vec<String>>,
     #[arg(long)]
@@ -529,9 +553,6 @@ pub struct UsageArgs {
     /// 24h, 7d, an ISO date (default: this billing period).
     #[arg(long)]
     pub since: Option<String>,
-    /// Only this box.
-    #[arg(long = "box")]
-    pub box_name: Option<String>,
     /// Spend per day or per hour (`/v1/billing/usage?series=`).
     #[arg(long, value_name = "day|hour")]
     pub series: Option<String>,
@@ -539,13 +560,13 @@ pub struct UsageArgs {
 
 #[derive(Args, Debug, Default)]
 pub struct MoveSecretArgs {
-    /// A Keychain item's service; on a box, `security find-generic-password -s … -w` answers it.
+    /// A Keychain item's service; on a machine, `security find-generic-password -s … -w` answers it.
     #[arg(long, value_name = "SERVICE", conflicts_with_all = ["env", "list", "rm"])]
     pub keychain: Option<String>,
     /// The Keychain item's account.
     #[arg(long, requires = "keychain")]
     pub account: Option<String>,
-    /// A variable from your login shell; box login shells export it.
+    /// A variable from your login shell; login shells on your computer export it.
     #[arg(long, value_name = "NAME", conflicts_with_all = ["list", "rm"])]
     pub env: Option<String>,
     /// Names and sources of moved secrets (never values).
@@ -573,7 +594,7 @@ pub struct LoginArgs {
 pub enum HookCmd {
     Install,
     Uninstall,
-    /// New windows open on your box.
+    /// New windows open on your computer on Platinum.
     On,
     /// New windows stay local.
     Off,
@@ -595,11 +616,12 @@ pub struct MacfsMountArgs {
 
 #[derive(Args, Debug)]
 pub struct LinkArgs {
+    #[arg(hide = true)]
     pub name: Option<String>,
-    /// Folders boxes may read, comma separated (~ = home); "none" to stop.
+    /// Folders your computer on Platinum may read, comma separated (~ = home); "none" to stop.
     #[arg(long, value_delimiter = ',')]
     pub allow_files: Option<Vec<String>>,
-    /// Boxes may write anywhere under the folders they read. Writing into a
+    /// It may write anywhere under the folders they read. Writing into a
     /// repository is running code here (its scripts, hooks, package.json);
     /// shell, agent and editor configs and `.git` stay refused.
     #[arg(long)]
@@ -610,19 +632,19 @@ pub struct LinkArgs {
     pub allow_exec: bool,
     #[arg(long)]
     pub deny_exec: bool,
-    /// Boxes may read this computer's clipboard (`ptxp local paste`); each
+    /// It may read this computer's clipboard (`ptxp local paste`); each
     /// read shows a notification. Off by default.
     #[arg(long)]
     pub allow_paste: bool,
     #[arg(long)]
     pub deny_paste: bool,
-    /// Boxes may read this computer's temp folder ($TMPDIR, where a
+    /// It may read this computer's temp folder ($TMPDIR, where a
     /// screenshot dragged into a terminal lives), read-only. On by default.
     #[arg(long)]
     pub allow_temp: bool,
     #[arg(long)]
     pub deny_temp: bool,
-    /// Boxes may read an image on this computer's clipboard (Ctrl+V of a
+    /// It may read an image on this computer's clipboard (Ctrl+V of a
     /// screenshot in a coding agent); each read shows a notification. On by default.
     #[arg(long)]
     pub allow_paste_images: bool,
@@ -652,21 +674,23 @@ pub struct CleanupArgs {
 
 #[derive(Args, Debug, Default)]
 pub struct PortsArgs {
-    /// The box (default: every box linked here).
+    /// (advanced) one machine (default: every machine linked here).
+    #[arg(hide = true)]
     pub name: Option<String>,
     /// Keep the table on screen, updated as ports come and go.
     #[arg(long)]
     pub watch: bool,
-    /// Name what holds this port here and move the box's port to it once it is free.
+    /// Name what holds this port here and move your computer's port to it once it is free.
     #[arg(long, value_name = "PORT")]
     pub take: Option<u16>,
 }
 
 #[derive(Args, Debug, Default)]
 pub struct ShareArgs {
-    /// The box port to share.
+    /// The port to share.
     pub port: Option<u16>,
-    /// The box (default: your box).
+    /// (advanced) a machine by name (default: your computer's primary).
+    #[arg(hide = true)]
     pub name: Option<String>,
     /// No token: anyone with the URL reaches the port.
     #[arg(long)]
@@ -687,52 +711,52 @@ pub struct ShareArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum LocalCmd {
-    /// The computer this box is linked to, and what it allows.
+    /// The local computer this machine is linked to, and what it allows.
     Info,
-    /// Is your computer connected, and which ports it forwards.
+    /// Is the local computer connected, and which ports it forwards.
     Status,
-    /// List a folder on your computer (default: its home).
+    /// List a folder on the local computer (default: its home).
     Ls { path: Option<String> },
-    /// Print a file from your computer.
+    /// Print a file from the local computer.
     Cat { path: String },
-    /// Copy between your computer (mac:PATH) and this box.
+    /// Copy between the local computer (mac:PATH) and this machine.
     Cp { src: String, dst: String },
-    /// Open a link in your computer's browser (localhost links reach this box).
+    /// Open a link in the local computer's browser (localhost links reach this machine).
     Open { url: String },
-    /// Put stdin on your computer's clipboard.
+    /// Put stdin on the local computer's clipboard.
     Copy,
-    /// Print your computer's clipboard.
+    /// Print the local computer's clipboard.
     Paste,
-    /// Show a notification on your computer.
+    /// Show a notification on the local computer.
     Notify {
         message: String,
         #[arg(long)]
         title: Option<String>,
     },
-    /// Run a command on your computer (only if you allowed it there).
+    /// Run a command on the local computer (only if you allowed it there).
     Exec {
         #[arg(long)]
         cwd: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
-    /// Where this box's ports are on your computer (localhost:N there, shifted or 1:1).
+    /// Where this machine's ports are on the local computer (localhost:N there, shifted or 1:1).
     Ports,
-    /// The URL on your computer for this box's port.
+    /// The URL on the local computer for this machine's port.
     Url { port: u16 },
-    /// A private link to this box's port for someone else, made by your computer.
+    /// A private link to this machine's port for someone else, made by the local computer.
     Share {
         port: u16,
         /// 1h, 1d (default), 7d.
         #[arg(long)]
         ttl: Option<String>,
     },
-    /// Your computer's files at /mac (and /Users, /var/folders): status.
+    /// The local computer's files at /mac (and /Users, /var/folders): status.
     Fs {
         #[command(subcommand)]
         action: Option<LocalFsCmd>,
     },
-    /// (box setup's xclip) your computer's clipboard: text, image/png, TARGETS.
+    /// (machine setup's xclip) the local computer's clipboard: text, image/png, TARGETS.
     #[command(hide = true)]
     Xclip {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -754,7 +778,7 @@ pub enum LocalCmd {
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum LocalFsCmd {
-    /// Mounted or not, what your computer shares, operations and bytes.
+    /// Mounted or not, what the local computer shares, operations and bytes.
     Status,
 }
 
@@ -762,14 +786,14 @@ pub enum LocalFsCmd {
 pub enum SkillCmd {
     /// Into ~/.claude/skills/ptxp and ~/.agents/skills/ptxp (Codex, opencode, pi); older copies elsewhere removed.
     Install {
-        /// Only for these agents (claude, codex, opencode, pi; default all). On a box, Codex and pi also get their AGENTS.md pointer block.
+        /// Only for these agents (claude, codex, opencode, pi; default all). On a machine, Codex and pi also get their AGENTS.md pointer block.
         #[arg(long, value_enum, value_delimiter = ',')]
         agent: Vec<crate::skill::Agent>,
         /// Into this project instead (.claude/skills/ptxp, .agents/skills/ptxp), listed in the clone's .git/info/exclude.
         #[arg(long, value_name = "PATH")]
         project: Option<std::path::PathBuf>,
     },
-    /// Remove the copies install made (and, on a box, the pointer blocks).
+    /// Remove the copies install made (and, on a machine, the pointer blocks).
     Uninstall {
         /// From this project (and its .git/info/exclude lines) instead.
         #[arg(long, value_name = "PATH")]
@@ -777,9 +801,9 @@ pub enum SkillCmd {
     },
     /// The SKILL.md on stdout.
     Print,
-    /// The skill copies, the box context wiring (on a box) and plaintext tokens in agent configs (names only).
+    /// The skill copies, the machine context wiring (on a machine) and plaintext tokens in agent configs (names only).
     Check {
-        /// One part: context (the skill and the box's agent wiring) or tokens.
+        /// One part: context (the skill and the machine's agent wiring) or tokens.
         #[arg(long, value_enum)]
         only: Option<SkillCheckPart>,
     },
@@ -797,9 +821,9 @@ pub enum AutopilotCmd {
     On,
     /// Turn it off.
     Off,
-    /// The policy, the boxes as it reads them now, its last decisions.
+    /// The policy, the machines as it reads them now, its last decisions.
     Status,
-    /// One setting: max-boxes, max-hourly-usd, idle-stop-minutes, ask-above-usd, agents-per-box.
+    /// One setting: max-boxes, max-hourly-usd, idle-stop-minutes, ask-above-usd, agents-per-box (machines).
     Set { key: String, value: String },
 }
 
@@ -807,7 +831,7 @@ pub enum AutopilotCmd {
 pub enum ConfigCmd {
     /// One setting (api-url, web-url, region, profile, lane, new-window).
     Get { key: String },
-    /// Store a setting in the profile (new-window ask|auto|main: in ptxp.toml).
+    /// Store a setting in the profile (new-window auto|ask|here: in ptxp.toml).
     Set { key: String, value: String },
 }
 
@@ -821,8 +845,6 @@ pub struct MetricsArgs {
     pub since: Option<String>,
     #[arg(long)]
     pub region: Option<String>,
-    #[arg(long = "box")]
-    pub box_name: Option<String>,
     /// JSON on stdout (same as -o json).
     #[arg(long)]
     pub json: bool,
@@ -1018,7 +1040,7 @@ mod tests {
     #[test]
     fn fork_defaults() {
         let f = |a: &[&str]| match Cli::try_parse_from(a).unwrap().command.unwrap() {
-            Command::Fork { first, second } => Command::fork_names(first, second),
+            Command::Fork { first, second, .. } => Command::fork_names(first, second),
             _ => panic!(),
         };
         assert_eq!(f(&["ptxp", "fork"]), (None, None), "the current box into the next free name");
@@ -1048,13 +1070,52 @@ mod tests {
     }
 
     #[test]
+    fn compute_is_implicit_in_the_help_and_box_is_a_hidden_handle() {
+        use clap::CommandFactory;
+        let help = Cli::command().render_help().to_string();
+        for gone in ["main", "repoint", "retire", "rename", "--box", "\n  use "] {
+            assert!(!help.contains(gone), "{gone:?} in the help:\n{help}");
+        }
+        assert!(help.contains("your computer on Platinum"), "{help}");
+        // `--box` is global (any command, before or after it) and hidden.
+        let c = Cli::try_parse_from(["ptxp", "--box", "main2", "status"]).unwrap();
+        assert_eq!(c.global.box_name.as_deref(), Some("main2"));
+        let c = Cli::try_parse_from(["ptxp", "attach", "--box", "main"]).unwrap();
+        assert!(matches!(c.command, Some(Command::Attach(AttachArgs { name: None, .. }))) && c.global.box_name.as_deref() == Some("main"));
+        let c = Cli::try_parse_from(["ptxp", "usage", "--box", "main-2"]).unwrap();
+        assert_eq!(c.global.box_name.as_deref(), Some("main-2"), "usage's filter is the same flag");
+        // The older positional names keep working.
+        assert!(matches!(Cli::try_parse_from(["ptxp", "attach", "main2"]).unwrap().command, Some(Command::Attach(AttachArgs { name: Some(ref n), .. })) if n == "main2"));
+        assert!(matches!(Cli::try_parse_from(["ptxp", "fork", "--replace"]).unwrap().command, Some(Command::Fork { replace: true, first: None, .. })));
+        assert!(matches!(Cli::try_parse_from(["ptxp", "use", "auto"]).unwrap().command, Some(Command::Use { name: Some(ref n) }) if n == "auto"));
+    }
+
+    #[test]
+    fn exec_needs_no_machine_name() {
+        let parse = |a: &[&str]| {
+            let args = crate::exec_args(a.iter().map(std::ffi::OsString::from).collect());
+            match Cli::try_parse_from(args).unwrap() {
+                Cli { command: Some(Command::Exec { name, command }), global, .. } => (name, command, global.box_name),
+                _ => panic!(),
+            }
+        };
+        assert_eq!(parse(&["ptxp", "exec", "--", "ls", "-la"]), (String::new(), vec!["ls".to_string(), "-la".to_string()], None), "your computer");
+        assert_eq!(parse(&["ptxp", "exec", "--box", "main-2", "--", "uptime"]), (String::new(), vec!["uptime".to_string()], Some("main-2".to_string())));
+        assert_eq!(parse(&["ptxp", "-o", "json", "exec", "--", "uptime"]).1, vec!["uptime".to_string()]);
+        assert_eq!(parse(&["ptxp", "exec", "main", "--", "uptime"]).0, "main", "the older form");
+        assert_eq!(parse(&["ptxp", "exec", "main", "uptime"]), ("main".to_string(), vec!["uptime".to_string()], None), "no -- : the first word is the machine, as before");
+    }
+
+    #[test]
     fn local_commands_need_no_runtime() {
         let c = |a: &[&str]| Cli::try_parse_from(a).unwrap().command.unwrap();
         assert!(c(&["ptxp", "scan"]).is_local());
         assert!(c(&["ptxp", "config", "get", "lane"]).is_local());
         assert!(!c(&["ptxp", "metrics", "--push"]).is_local());
         assert!(!c(&["ptxp", "status"]).is_local() && c(&["ptxp", "status"]).needs_auth());
-        assert!(matches!(c(&["ptxp", "status", "--wide"]), Command::Status { wide: true, all: false }));
+        assert!(matches!(c(&["ptxp", "status", "--wide"]), Command::Status { wide: true, all: false, machines: false }));
+        assert!(matches!(c(&["ptxp", "status", "-v"]), Command::Status { machines: true, .. }));
+        assert!(matches!(c(&["ptxp", "status", "--machines"]), Command::Status { machines: true, .. }));
         assert!(matches!(c(&["ptxp", "ls", "--all"]), Command::Status { all: true, .. }));
         assert!(matches!(c(&["ptxp", "rename", "main2", "main"]), Command::Rename { ref from, ref to } if from == "main2" && to == "main"));
         assert!(matches!(c(&["ptxp", "repoint", "main", "--to", "main2", "-y"]), Command::Repoint { ref to, yes: true, .. } if to == "main2"));

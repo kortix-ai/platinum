@@ -1,6 +1,7 @@
-//! Box names are handles (docs/internal/ptxp-v2.md §5, P0): `ptxp rename`,
-//! `retire` and `repoint`. A name moves; storage (named by id), the home and
-//! running processes do not, and nothing is deleted.
+//! Machine names are handles (docs/internal/ptxp-v2.md §5, P0): `ptxp
+//! rename`, `retire` and `repoint`, advanced and hidden since compute is
+//! implicit (§11: the primary moves by itself). A name moves; storage (named
+//! by id), the home and running processes do not, and nothing is deleted.
 //!
 //! Why: after a rescue the old box kept its name and stayed in every picker,
 //! so a new window could land on the stale box. A retired box is
@@ -31,19 +32,24 @@ fn here() -> Option<String> {
     std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()).or_else(|| std::fs::read_to_string(spec::BOX_NAME_FILE).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
-/// The default box (`ptxp use`) follows a rename; a retired one is no default.
+/// The pin (`ptxp use`) and the primary record follow a rename; a retired
+/// machine is neither.
 fn follow_default(from: &str, to: Option<&str>) {
+    let live = to.filter(|t| !t.starts_with(spec::RETIRED_PREFIX));
     let file = ptxp_api::paths::default_box_file();
-    let cur = std::fs::read_to_string(&file).ok().map(|s| s.trim().to_string()).unwrap_or_default();
-    if cur != from {
-        return;
-    }
-    match to.filter(|t| *t != "main" && !t.starts_with(spec::RETIRED_PREFIX)) {
-        Some(t) => {
-            let _ = std::fs::write(&file, format!("{t}\n"));
+    if ptxp_api::primary::pinned().as_deref() == Some(from) {
+        match live {
+            Some(t) => {
+                let _ = std::fs::write(&file, format!("{t}\n"));
+            }
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
         }
-        None => {
-            let _ = std::fs::remove_file(&file);
+    }
+    if ptxp_api::primary::recorded().as_deref() == Some(from) {
+        if let Some(t) = live {
+            ptxp_api::primary::record(t);
         }
     }
 }
@@ -70,7 +76,7 @@ async fn do_rename(c: &Ctx, b: &DevBox, to: &str) -> anyhow::Result<DevBox> {
 /// A box name that is free: no box (retired or not) has it.
 async fn must_be_free(c: &Ctx, name: &str) -> anyhow::Result<()> {
     if boxes::list_all(c).await?.iter().any(|b| b.name == name) {
-        return Err(CliError::new(format!("a box named {name} already exists")).hint("ptxp status --all").code(2).into());
+        return Err(CliError::new(format!("a machine named {name} already exists")).hint("ptxp status --all").code(2).into());
     }
     Ok(())
 }
@@ -99,7 +105,7 @@ async fn do_retire(c: &Ctx, b: &DevBox) -> anyhow::Result<String> {
         return Err(CliError::new(format!("{} is already retired", b.name)).code(2).into());
     }
     if here().as_deref() == Some(b.name.as_str()) {
-        return Err(CliError::new(format!("this terminal runs on {}: retire it from another box or your computer", b.name)).code(2).into());
+        return Err(CliError::new(format!("this terminal runs on {}: retire it from another machine or this computer", b.name)).code(2).into());
     }
     let day = ptxp_metrics::time::day(ptxp_metrics::time::now_ms());
     let mut name = retired_name(&b.name, &day);
@@ -149,7 +155,7 @@ pub async fn repoint(g: &Global, name: &str, to: &str, yes: bool) -> anyhow::Res
     let old = boxes::list_all(&c).await?.into_iter().find(|b| b.name == name);
     if let Some(o) = &old {
         if here().as_deref() == Some(o.name.as_str()) {
-            return Err(CliError::new(format!("this terminal runs on {name}: repoint from another box or your computer")).code(2).into());
+            return Err(CliError::new(format!("this terminal runs on {name}: repoint from another machine or this computer")).code(2).into());
         }
     }
     let q = match &old {
@@ -165,23 +171,16 @@ pub async fn repoint(g: &Global, name: &str, to: &str, yes: bool) -> anyhow::Res
     };
     let from = target.name.clone();
     do_rename(&c, &target, name).await?;
-    // The default is now `name` (no file for main).
-    let file = ptxp_api::paths::default_box_file();
-    if name == "main" {
-        let _ = std::fs::remove_file(&file);
-    } else {
-        if let Some(d) = file.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let _ = std::fs::write(&file, format!("{name}\n"));
-    }
+    // `name` is the primary now: recorded, not pinned (a pin would hold
+    // windows there after the next rescue).
+    ptxp_api::primary::record(name);
     if g.output == Output::Json {
         json(&json!({ "name": name, "id": target.id, "from": from, "retired": retired }))?;
     } else {
         if let Some(r) = &retired {
-            step_ok(g, name, format!("old box retired as {r}"), None);
+            step_ok(g, name, format!("old machine retired as {r}"), None);
         }
-        step_ok(g, name, format!("now the box that was {from}; the default for new terminals"), None);
+        step_ok(g, name, format!("now the machine that was {from}; new terminals open there"), None);
     }
     Ok(0)
 }

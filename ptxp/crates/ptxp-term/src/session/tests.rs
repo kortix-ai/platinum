@@ -192,6 +192,8 @@ fn dev_box() -> DevBox {
         root_disk: None,
             created_at: None,
             last_active_at: None,
+            role: None,
+            supersedes: None,
     }
 }
 
@@ -430,7 +432,7 @@ async fn a_gone_box_is_forgotten() {
     r.fake.fail.lock().unwrap().push_back(http(404));
     *r.fake.lookup_fail.lock().unwrap() = Some(http(404));
     let e = done(r.start(AttachOpts::default())).await.unwrap_err();
-    assert_eq!(cli(&e).message, "box main is gone");
+    assert_eq!(cli(&e).message, "machine main is gone");
     assert_eq!(r.fake.forgot.load(Ordering::SeqCst), 1);
 }
 
@@ -468,8 +470,9 @@ async fn a_lost_box_names_the_session_to_come_back_to() {
     }
     r.ctl(0, Ctl::Cut).await;
     let e = done(h).await.unwrap_err();
-    assert_eq!(cli(&e).message, "lost main; your session is still there");
-    assert_eq!(cli(&e).hint.as_deref(), Some("ptxp attach main --tab tab-t"));
+    // The primary reads "your computer" (its hint needs no name); another machine keeps its name.
+    assert_eq!(cli(&e).message, format!("lost {}; your session is still there", ptxp_api::primary::label("main")));
+    assert_eq!(cli(&e).hint.as_deref(), Some(format!("{} --tab tab-t", ptxp_api::primary::cmd("attach", "main")).as_str()));
 }
 
 #[tokio::test]

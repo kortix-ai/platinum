@@ -28,7 +28,7 @@ pub fn spend_line(running: &[(u32, u32)], limits: Option<&Value>) -> String {
     let r = ptxp_api::billing::FALLBACK;
     let per_hour: f64 = running.iter().map(|(c, m)| r.hourly(*c, *m)).sum();
     let n = running.len();
-    let mut s = format!("Running now: {n} box{} ≈ {}/h (list rates).", if n == 1 { "" } else { "es" }, crate::usage::usd(per_hour));
+    let mut s = format!("Running now: {n} machine{} ≈ {}/h (list rates).", if n == 1 { "" } else { "s" }, crate::usage::usd(per_hour));
     let of = |k: &str| limits.and_then(|l| l.get(k)).and_then(|x| x.as_f64());
     match (of("usage_limit_usd"), of("period_spend_usd")) {
         (Some(x), sp) => {
@@ -37,7 +37,7 @@ pub fn spend_line(running: &[(u32, u32)], limits: Option<&Value>) -> String {
             if per_hour > 0.0 && x > sp {
                 s.push_str(&format!(", about {:.0} h left at this rate.", (x - sp) / per_hour));
             } else if sp >= x {
-                s.push_str(": reached, new boxes are refused.");
+                s.push_str(": reached, new machines are refused.");
             } else {
                 s.push('.');
             }
@@ -80,7 +80,8 @@ pub async fn fleet_with(ctx: Option<&Ctx>, name: &str, limits: Option<&Value>) -
     };
     let disk_warning = me.and_then(disk_warning_of);
     let disk_autogrow_gb = me.and_then(|b| b.root_disk.as_ref()).and_then(|d| d.autogrow_max_gb);
-    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, reference, unavailable: false, sessions, node_share, spend, workspace, disk_warning, disk_autogrow_gb }
+    let primary = ptxp_api::primary::choose(&all, None, None).map(|b| b.name.clone());
+    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, primary, reference, unavailable: false, sessions, node_share, spend, workspace, disk_warning, disk_autogrow_gb }
 }
 
 /// This box's `root_disk.warning` as the context file states it: the
@@ -240,11 +241,11 @@ mod tests {
     fn the_spend_line_prices_running_boxes_and_reads_the_limit() {
         use serde_json::json;
         let run = [(4, 8192), (16, 32768)];
-        assert_eq!(super::spend_line(&run, None), "Running now: 2 boxes ≈ $1.08/h (list rates). Spend limit: not read yet (`ptxp usage`).");
+        assert_eq!(super::spend_line(&run, None), "Running now: 2 machines ≈ $1.08/h (list rates). Spend limit: not read yet (`ptxp usage`).");
         let lim = json!({"usage_limit_usd": 50.0, "period_spend_usd": 12.3});
-        assert_eq!(super::spend_line(&run[..1], Some(&lim)), "Running now: 1 box ≈ $0.22/h (list rates). Spend limit $50.00, $12.30 spent this period, about 175 h left at this rate.");
+        assert_eq!(super::spend_line(&run[..1], Some(&lim)), "Running now: 1 machine ≈ $0.22/h (list rates). Spend limit $50.00, $12.30 spent this period, about 175 h left at this rate.");
         let hit = json!({"usage_limit_usd": 10.0, "period_spend_usd": 10.0});
-        assert!(super::spend_line(&run, Some(&hit)).ends_with("spent this period: reached, new boxes are refused."));
+        assert!(super::spend_line(&run, Some(&hit)).ends_with("spent this period: reached, new machines are refused."));
         assert!(super::spend_line(&run, Some(&json!({"period_spend_usd": 3.0}))).ends_with("No spend limit; $3.00 spent this period."));
     }
 }

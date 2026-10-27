@@ -1,6 +1,6 @@
 [package]
 name = "ptxp"
-description = "ptxp — the Platinum Experience: cloud-first development on Platinum boxes."
+description = "ptxp — the Platinum Experience: your computer on Platinum, cloud-first development."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
