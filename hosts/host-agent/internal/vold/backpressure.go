@@ -46,6 +46,9 @@ func (m *Mount) noteWrite(e *epoch) {
 func (m *Mount) persistFirstWrite(id int, at int64) {
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
+	if p := m.st.Policy; p.RpoAlertS <= 0 && p.BackpressureS <= 0 && p.BackpressureBytes <= 0 && !p.ReportSave {
+		return // no RPO on this mount: no extra state write (a freeze records it anyway)
+	}
 	for i := range m.st.Epochs {
 		if m.st.Epochs[i].E == id && m.st.Epochs[i].FirstWrite == 0 {
 			m.st.Epochs[i].FirstWrite = at
