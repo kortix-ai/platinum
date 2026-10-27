@@ -1759,5 +1759,7 @@ async fn a_computer_that_stops_beating_fails_requests_fast() {
     let t = std::time::Instant::now();
     assert!(local::call_at(&rig.socket, Op::Info, Value::Null).await.is_err());
     assert!(t.elapsed() < Duration::from_millis(200));
+    // And the box no longer calls it linked (the context, `ptxp local status`).
+    assert_eq!(local::call_at(&rig.socket, Op::Status, Value::Null).await.unwrap()["connected"], json!(false));
     hold.abort();
 }
