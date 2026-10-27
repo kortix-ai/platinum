@@ -11,6 +11,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,6 +20,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
@@ -1419,9 +1421,8 @@ class DynamicCasesTests(unittest.TestCase):
             sent.append((clock.now, method, urlsplit(path).path))
             return original(method, path, data)
 
-        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
-             patch.object(dynamic.time, "sleep", side_effect=clock.sleep), \
-             patch.object(dynamic.time, "time", side_effect=lambda: 1000 + clock.now), \
+        with patch.object(dynamic, "time", SimpleNamespace(
+                monotonic=clock.monotonic, sleep=clock.sleep, time=lambda: 1000 + clock.now)), \
              patch.object(self.platform, "dispatch", side_effect=dispatch):
             admission.admit(dynamic.Guard(200))
             result = dynamic.run_cases(self.ctx, [self.case("snapshots", journey="fork")["case_id"]],
@@ -1451,11 +1452,15 @@ class DynamicCasesTests(unittest.TestCase):
         self.fixture.mutation_admission = dynamic.MutationAdmission(8)
         self.fixture.metrics = {}
         before = len(self.platform.traces)
-        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
-             patch.object(dynamic.time, "sleep", side_effect=clock.sleep):
+        # A child can close its output before exiting. Its real subprocess.wait
+        # sleeps must not advance the admission clock shared with the client.
+        command = shlex.join([sys.executable, "-c",
+                              "import os,time;os.close(1);os.close(2);time.sleep(0.075)"])
+        with patch.object(dynamic, "time", SimpleNamespace(
+                monotonic=clock.monotonic, sleep=clock.sleep, time=time.time)):
             self.fixture.guard = dynamic.Guard(110)
             for _ in range(2):
-                code, _, _ = self.fixture.bound.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true"})
+                code, _, _ = self.fixture.bound.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": command})
                 self.assertEqual(code, 200)
         dispatched = len(self.platform.traces) - before
         self.assertEqual(dispatched, 2)
