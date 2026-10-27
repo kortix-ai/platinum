@@ -83,15 +83,17 @@ a pin later. Runtime identity alone does not qualify an optimization score.
   Periodic label reconciliation also admits a labeled request whose original
   GitHub event was replaced in the concurrency queue; an existing attempt is
   never replayed.
-  The compact comment puts the W1/client end-to-end p95 chart first, with
-  milliseconds, actual sample counts and source identity. Correctness and
-  regression are separate: a missing or unqualified reference means UNKNOWN,
-  never measured nonregression. A qualified chart uses both arms' counts and
-  p95 from the same immutable decision, not a reference paired with a different
-  live capture's candidate or median. Failed/partial captures stay diagnostic;
-  missing loads or references are absent, never zero. Per-operation client-wall
-  charts, full counts, source proof and blockers stay collapsed and separate
-  by load/source; response timings are not correctness goodput or W1 timing.
+  The compact comment puts the live verdict, regression decision and
+  passed/failed/unproven coverage first, followed by the W1/client end-to-end
+  p95 image with milliseconds, actual sample counts and source identity.
+  Correctness and regression are separate: a missing or unqualified reference
+  means UNKNOWN, never measured nonregression. A qualified chart uses both arms'
+  counts and p95 from the same immutable decision, not a reference paired with a
+  different live capture's candidate or median. Failed/partial captures stay
+  diagnostic; missing loads or references are absent, never zero. Exact
+  reference/candidate p95 and sample counts, per-operation client-wall tables,
+  source proof and blockers stay collapsed. Operation observations remain
+  separate by load/source, never pooled or scored as W1 or correctness goodput.
   GitHub renders the metric charts as inline images without an external image
   host or publishing credential. Plot availability never changes native check
   verdicts.

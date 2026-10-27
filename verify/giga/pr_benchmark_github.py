@@ -422,7 +422,7 @@ def timing_charts(job, *, same_source=True):
     def plot(points, arms, title):
         diagram = mermaid_xy_chart(
             title, [labels[lid] for lid, _ in points],
-            [(arm, [row[arm]["p95_ms"] for _, row in points]) for arm in arms])
+            [(arm, [row[arm]["p95_ms"] for _, row in points]) for arm in arms], bars=len(arms) == 1)
         samples = []
         for arm in arms:
             counts = {row[arm]["n"] for _, row in points}
@@ -443,7 +443,17 @@ def timing_charts(job, *, same_source=True):
         primary.append("Diagnostic only; not a qualified comparison.")
     else:
         primary.append("**Timing unavailable:** no recorded candidate W1/client E2E p95 in ms.")
-    details = ["<details><summary>Timing diagnostics and load labels</summary>", ""]
+    details = ["<details><summary>Exact timings, samples and operation diagnostics</summary>", ""]
+    if observed:
+        details += ["W1 client end-to-end p95, including waits/retries. "
+                    + ("Paired reference → candidate." if qualified else "Unpaired observations; no before/after performance credit."),
+                    "", "| Load | Reference p95 ms | n | Candidate p95 ms | n |",
+                    "|:--|--:|--:|--:|--:|"]
+        for lid, row in observed:
+            cells = [_number_cell(row[arm].get(key)) if row[arm] else "—"
+                     for arm in ("reference", "candidate") for key in ("p95_ms", "n")]
+            details.append("| " + labels[lid] + " | " + " | ".join(cells) + " |")
+        details.append("")
     reference = [(lid, row) for lid, row in observed if row["reference"]]
     if reference and not qualified:
         details += ["Reference observations below are not paired with the candidate.", ""]
@@ -468,18 +478,13 @@ def timing_charts(job, *, same_source=True):
         grouped[key] = sample
     grouped = {key: sample for key, sample in grouped.items() if key not in duplicate_operations}
     if grouped:
-        details += ["Per-operation client wall p95 (ms), all outcomes; includes recorded waits/retries. "
-                    "Not W1 E2E or a score. Sources stay separate: load, continuity victim, and native/registered/other cases."]
-        for lid in load_ids:
-            for source in sorted({key[1] for key in grouped if key[0] == lid}):
-                points = sorted((operation, sample) for (load, src, operation), sample in grouped.items()
-                                if load == lid and src == source)
-                diagram = mermaid_xy_chart(
-                    labels[lid] + " / " + source + " - operation wall p95",
-                    [operation for operation, _ in points],
-                    [("response", [sample["p95_ms"] for _, sample in points])])
-                details += ["", "```mermaid", diagram, "```",
-                            "n: " + ", ".join(operation + "=" + str(sample["n"]) for operation, sample in points) + "."]
+        details += ["Per-operation client wall p95, all outcomes, including waits/retries; not W1 or a score. "
+                    "Load, continuity victim and case observations are not pooled.",
+                    "", "| Load | Source | Operation | p95 ms | n |",
+                    "|:--|:--|:--|--:|--:|"]
+        for (lid, source, operation), sample in sorted(grouped.items()):
+            details.append("| " + labels[lid] + " | " + source + " | " + operation + " | "
+                           + str(sample["p95_ms"]) + " | " + str(sample["n"]) + " |")
     details += ["", "; ".join(short + ": `" + lid + "`" for lid, short in labels.items()) + ".",
                 "Counts are actual samples; absent or duplicate observations are unavailable, never zero.",
                 "", "</details>"]
@@ -510,15 +515,17 @@ def comment_body(job, current, run_url):
     lines = [marker_for(job), f"## Benchmaxxer · `{job['candidate_sha'][:12]}` · {job['mode']}", ""]
     if not same_source:
         lines += ["**STALE:** this result does not qualify the current PR source.", ""]
-    lines += [primary, "", "**" + status + "** · All-tests/correctness: **" + correctness_status + "**",
+    lines += ["**" + status + "** · Live correctness: **" + correctness_status + "**",
               "Regression: " + regression + ".", "",
-              "Registered checks " + _number_cell(passed) + "/" + _number_cell(required)
-              + " passed · " + _number_cell(failed) + " failed · " + _number_cell(unproven_checks) + " unproven.  ",
-              "Native case/load observations " + _number_cell(dynamic.get("passed_case_loads")) + "/"
-              + _number_cell(dynamic.get("required_case_loads")) + " oracle passes · "
-              + _number_cell(dynamic.get("failed_case_loads")) + " failed · "
-              + _number_cell(dynamic.get("unproven_case_loads")) + " unproven; fully qualified loads "
-              + _number_cell(dynamic.get("complete_loads")) + "/" + _number_cell(dynamic.get("required_loads")) + "."]
+              "| Correctness scope | Passed | Failed | Unproven | Required |",
+              "|:--|--:|--:|--:|--:|",
+              "| Registered checks | " + " | ".join(_number_cell(value) for value in
+                  (passed, failed, unproven_checks, required)) + " |",
+              "| Native case/load pairs | " + " | ".join(_number_cell(dynamic.get(key)) for key in
+                  ("passed_case_loads", "failed_case_loads", "unproven_case_loads", "required_case_loads")) + " |",
+              "",
+              "Qualified loads: **" + _number_cell(dynamic.get("complete_loads")) + "/"
+              + _number_cell(dynamic.get("required_loads")) + "**. Every required case must pass under every load."]
     if checks.get("failed_runs") or checks.get("unproven_runs"):
         runs = obj(checks.get("loads"))
         lines.append("Runs " + _number_cell(runs.get("completed")) + "/" + _number_cell(runs.get("required"))
@@ -534,6 +541,7 @@ def comment_body(job, current, run_url):
         lines.append("Native oracle failure observations: " + str(failed_oracles) + " (status.json).")
     if current and current["mode"] == "benchmark" and job["mode"] != "benchmark":
         lines += ["", "Benchmark unavailable: the immutable live-only attempt cannot be upgraded, rerun or rescored."]
+    lines += ["", primary]
     binding = obj(obj(report.get("source")).get("live"))
     observed = binding.get("after") or binding.get("before")
     observed = observed if isinstance(observed, str) and re.fullmatch(r"(?:git:[0-9a-f]{12,40}|sha256:[0-9a-f]{64})", observed) else "unavailable"
