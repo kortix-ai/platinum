@@ -114,6 +114,13 @@ need a migrated database, and host tests need Linux capabilities.
     default only on a cold key; otherwise retain its last valid value, flag the
     rejection, and recover when repaired. The focused config files run in
     separate Bun processes so module mocks cannot leak across them.
+24. A guest can reject a file destination before consuming its upload body.
+    Preserve its queued negative acknowledgement after a closed network write,
+    rather than replacing the filesystem refusal with an internal proxy error.
+    An early positive acknowledgement cannot complete an unsent upload; client
+    body resets/truncation remain failures. Keep frame caps and existing
+    deadlines unchanged. Real local Unix/TLS fixtures do not certify a guest VM
+    or the live fleet.
 
 ## Running everything against a region
 
