@@ -38,7 +38,7 @@ func (m *Mount) noteWrite(e *epoch) {
 		return
 	}
 	now := time.Now().UnixNano()
-	if e.firstWrite.CompareAndSwap(0, now) {
+	if e.firstWrite.CompareAndSwap(0, now) && m.rpoOn.Load() {
 		go m.persistFirstWrite(e.id, now)
 	}
 }
@@ -46,9 +46,6 @@ func (m *Mount) noteWrite(e *epoch) {
 func (m *Mount) persistFirstWrite(id int, at int64) {
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
-	if p := m.st.Policy; p.RpoAlertS <= 0 && p.BackpressureS <= 0 && p.BackpressureBytes <= 0 && !p.ReportSave {
-		return // no RPO on this mount: no extra state write (a freeze records it anyway)
-	}
 	for i := range m.st.Epochs {
 		if m.st.Epochs[i].E == id && m.st.Epochs[i].FirstWrite == 0 {
 			m.st.Epochs[i].FirstWrite = at
@@ -116,6 +113,9 @@ func (m *Mount) rpoCheck(now time.Time) {
 	m.stMu.Lock()
 	p := m.st.Policy
 	m.stMu.Unlock()
+	// Only a mount with an RPO persists its epochs' first writes as they
+	// happen (no extra state write with the flag off).
+	m.rpoOn.Store(p.RpoAlertS > 0 || p.BackpressureS > 0 || p.BackpressureBytes > 0 || p.ReportSave)
 	if p.RpoAlertS <= 0 && p.BackpressureS <= 0 && p.BackpressureBytes <= 0 {
 		m.bp.Store(false)
 		return

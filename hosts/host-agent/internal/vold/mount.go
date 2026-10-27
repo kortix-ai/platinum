@@ -250,8 +250,9 @@ type Mount struct {
 	noAsync atomic.Bool
 	// bp: the mount is past its RPO backpressure limits (backpressure.go);
 	// writes are slowed until a commit lands.
-	bp   atomic.Bool
-	bpMu sync.Mutex // one write at a time under backpressure
+	bp    atomic.Bool
+	rpoOn atomic.Bool // the policy has an RPO (rpoCheck keeps it)
+	bpMu  sync.Mutex  // one write at a time under backpressure
 	// rpoAlert throttles the vold.rpo_breach alert (unix nanos).
 	rpoAlert atomic.Int64
 	// dropped is the warning of a close that dropped unsaveable changes. No
