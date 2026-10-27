@@ -662,6 +662,8 @@ export async function refForRead(vol: VolumeRecord, at: string | undefined): Pro
  */
 export function assertIndexed(c: CommitRecord): void {
   if (indexPending(c)) {
+    // On demand: a read waiting on it asks a host to build it now.
+    void import('./lateIndex').then((m) => m.kickIndex(c, { onDemand: true })).catch(() => {});
     throw new VolConflict(409, 'index_pending', `the file index of commit ${c.id} is still being built; the data is saved. Retry shortly`, { retryable: true, commit_id: c.id });
   }
 }

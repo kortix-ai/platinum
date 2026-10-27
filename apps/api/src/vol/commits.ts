@@ -539,12 +539,6 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
     checkRootWriter(root, vol, args);
-    // Without an index only the single writer's fast-forward (checkRootWriter
-    // just held it to base == head): a side commit is merged, and a merge
-    // reads the side's index.
-    if (args.indexSha == null && !(root && args.mountId && root.id === args.mountId && subPath === '' && !busy)) {
-      throw new VolConflict(409, 'index_required', 'this commit must carry its file index: only a single-writer mount\'s fast-forward may come without one');
-    }
     if (args.requireActiveIntent && args.intentId) {
       const [it] = await tx.select({ state: volumeCommitIntents.state }).from(volumeCommitIntents)
         .where(eq(volumeCommitIntents.id, args.intentId)).limit(1).for('update');
@@ -583,6 +577,13 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       && !(carries && (vol.headCommitId !== args.baseCommitId || busy))) {
       if (args.intentId) await finishIntent(args.intentId, 'done', tx);
       return { outcome: 'noop', headCommitId: vol.headCommitId!, commitId: base.id };
+    }
+    // Without an index only the single writer's fast-forward (checkRootWriter
+    // held it to base == head): a side commit is merged, and a merge reads
+    // the side's index. After the noop check: an image identical to its base
+    // is a noop with or without one.
+    if (args.indexSha == null && !(root && args.mountId && root.id === args.mountId && subPath === '' && !busy)) {
+      throw new VolConflict(409, 'index_required', 'this commit must carry its file index: only a single-writer mount\'s fast-forward may come without one');
     }
     // The base the merge diffs against: never a head commit this mount was
     // not given (givenBase), or the merge deletes what the mount never saw.

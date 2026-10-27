@@ -312,6 +312,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, res)
+	case p == "index" && r.Method == http.MethodPost:
+		// volume.index: build a commit's missing file index (asyncindex.go).
+		var req IndexCommitReq
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		n, err := s.d.IndexCommit(req)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]int{"queued": n})
 	case p == "shares" || strings.HasPrefix(p, "shares/"):
 		if s.d.shares == nil {
 			writeJSON(w, 404, rpcError{Error: "node shares are not served here"})
@@ -808,6 +821,15 @@ func (c *Client) CloseReplica(ctx context.Context, req ReplicaCloseReq) (Replica
 	var out ReplicaCloseResult
 	err := c.do(ctx, http.MethodPost, "replicas/close", req, &out)
 	return out, err
+}
+
+// IndexCommit queues the late index of a commit that has none (Daemon.IndexCommit).
+func (c *Client) IndexCommit(ctx context.Context, req IndexCommitReq) (int, error) {
+	var out struct {
+		Queued int `json:"queued"`
+	}
+	err := c.do(ctx, http.MethodPost, "index", req, &out)
+	return out.Queued, err
 }
 
 // Prewarm pulls a commit's blocks into the host's L1 (Daemon.Prewarm).

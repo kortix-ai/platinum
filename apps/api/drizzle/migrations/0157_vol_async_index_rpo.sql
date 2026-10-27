@@ -14,5 +14,11 @@
 -- host is slowing its writes, from the heartbeat's volSave
 -- (flags.vol_rpo_enabled). Nullable / defaulted: no backfill.
 ALTER TABLE "volume_commits" ALTER COLUMN "index_sha" DROP NOT NULL;--> statement-breakpoint
+--
+-- volume_commits_index_pending_idx is declared in schema.ts (and so in this
+-- snapshot) but built CONCURRENTLY by
+-- migrations/2026-10-27-volume-commits-index-pending.sql: a plain CREATE INDEX
+-- here would block every commit's insert for the whole build.
+ALTER TABLE "volume_commits" ALTER COLUMN "index_sha" DROP NOT NULL;--> statement-breakpoint
 ALTER TABLE "volume_mounts" ADD COLUMN "unsaved_since" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "volume_mounts" ADD COLUMN "backpressure" boolean DEFAULT false NOT NULL;

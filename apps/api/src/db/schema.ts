@@ -1563,6 +1563,11 @@ export const volumeCommits = pgTable('volume_commits', {
   // small slice of an ever-growing table; without these they seq-scan it.
   jsonPendingIdx: index('volume_commits_json_pending_idx').on(t.createdAt).where(sql`${t.s3Written} = false`),
   expiredIdx: index('volume_commits_expired_idx').on(t.expiredAt).where(sql`${t.expiredAt} is not null and ${t.purgedAt} is null`),
+  // The late-index reconciler (vol/lateIndex.ts): the few commits accepted
+  // without their index. Built CONCURRENTLY by
+  // migrations/2026-10-27-volume-commits-index-pending.sql (0157 carries the
+  // snapshot only).
+  indexPendingIdx: index('volume_commits_index_pending_idx').on(t.createdAt).where(sql`${t.indexSha} is null`),
   purgedIdx: index('volume_commits_purged_idx').on(t.purgedAt).where(sql`${t.purgedAt} is not null`),
   metaPendingIdx: index('volume_commits_meta_pending_idx').on(t.createdAt).where(sql`${t.metaFlushed} = false`),
   kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),

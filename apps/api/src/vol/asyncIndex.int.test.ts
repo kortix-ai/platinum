@@ -122,7 +122,11 @@ dbTest('the late index lands once, from the host that wrote the commit; usage fo
   const v = await volume('/');
   const { id } = await hostCommit(v, v.b, true);
   const body = { volumeId: v.id, indexSha: sha('d'), logicalBytes: 4096, fileCount: 15088, changedPaths: 12, deletedPaths: 1 };
+  // A host on another object store may not report it; one on the volume's
+  // store may (the writer may have lost the mount; the reconciler's host).
+  await pg`UPDATE hosts SET vol_config_fingerprint = ${'d'.repeat(64)} WHERE id = ${otherHost}`;
   const stranger = await hostCommitIndexed(otherHost, id, body);
+  await pg`UPDATE hosts SET vol_config_fingerprint = ${FP} WHERE id = ${otherHost}`;
   expect(stranger.status).toBe(403);
   const r = await hostCommitIndexed(hostId, id, body);
   expect(r.status).toBe(200);
@@ -211,4 +215,52 @@ dbTest('mountPolicy: asyncIndex and the RPO only for a single writer on a vol_v 
   const off = mountPolicy(orgId, 12, true, 1);
   expect([off.asyncIndex, off.reportSave, off.rpoAlertS]).toEqual([undefined, undefined, undefined]);
   void overrides;
+});
+
+dbTest('another host on the volume\'s object store may report the late index (the writer moved away)', async () => {
+  const { hostCommitIndexed } = await import('./hostApi');
+  const v = await volume('/');
+  const { id } = await hostCommit(v, v.b, true);
+  await pg`UPDATE volume_mounts SET host_id = ${otherHost} WHERE id = ${v.mount}`; // the box started elsewhere
+  const r = await hostCommitIndexed(otherHost, id, { volumeId: v.id, indexSha: sha('7') });
+  expect(r.status).toBe(200);
+  const [c] = await pg`SELECT index_sha FROM volume_commits WHERE id = ${id}`;
+  expect(c!.index_sha).toBe(sha('7'));
+});
+
+dbTest('a commit nobody indexed is handed to a host on its object store, once per window; an indexed one never', async () => {
+  const { kickIndex, reconcilePendingIndexes } = await import('./lateIndex');
+  const { commitById } = await import('./commits');
+  const v = await volume('/');
+  const { id } = await hostCommit(v, v.b, true);
+  const c = (await commitById(id))!;
+  const first = await kickIndex(c, { onDemand: true });
+  expect(first).toBeTruthy();
+  expect(await kickIndex(c, { onDemand: true })).toBe(null); // claimed: one command
+  const cmds = await pg`SELECT host_id, payload FROM host_commands WHERE op = 'volume.index' AND payload->>'volumeId' = ${v.id}`;
+  expect(cmds.length).toBe(1);
+  expect([cmds[0]!.payload.commit.commitId, cmds[0]!.payload.commit.indexSha, cmds[0]!.payload.orgId]).toEqual([id, '', orgId]);
+  expect([hostId, otherHost]).toContain(cmds[0]!.host_id);
+  // The reconciler takes commits older than its adopt window, kicked long enough ago.
+  await pg`UPDATE volume_commits SET created_at = now() - interval '1 hour', stats = stats - 'index_kicked_at' WHERE id = ${id}`;
+  expect(await reconcilePendingIndexes()).toBeGreaterThanOrEqual(1);
+  expect((await pg`SELECT id FROM host_commands WHERE op = 'volume.index' AND payload->>'volumeId' = ${v.id}`).length).toBe(2);
+  expect(await kickIndex(await commitById(v.b) as any)).toBe(null); // has an index
+});
+
+dbTest('volSave clears a mount this host no longer lists', async () => {
+  const { hostVolSave } = await import('./hostApi');
+  const v = await volume('/');
+  await hostVolSave(hostId, [{ mountId: v.mount, generation: 1, dirtyBytes: 5, unsavedSince: new Date(Date.now() - 5000).toISOString(), backpressure: true }]);
+  await hostVolSave(hostId, []);
+  const [m] = await pg`SELECT unsaved_since, backpressure FROM volume_mounts WHERE id = ${v.mount}`;
+  expect([m!.unsaved_since, m!.backpressure]).toEqual([null, false]);
+});
+
+dbTest('an image identical to an indexed base without an index is a noop, even for a mount that is not the single writer', async () => {
+  const { hostSubmitCommit } = await import('./hostApi');
+  const v = await volume('/home/dev');
+  const r = await hostSubmitCommit(hostId, { volumeId: v.id, mountId: v.mount, commitId: newCommitId(), baseCommitId: v.b, generation: 1,
+    imageSha: sha('1'), indexSha: '', indexPending: true, sizeBytes: 1073741824 });
+  expect([r.status, (r.body as any).outcome]).toEqual([200, 'noop']);
 });

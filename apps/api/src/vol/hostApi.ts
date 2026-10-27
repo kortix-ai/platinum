@@ -397,9 +397,21 @@ const IndexBody = z.object({
 export async function hostCommitIndexed(hostId: string, commitId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = IndexBody.parse(raw);
-    const { commit, ok: allowed } = await commitAuthority(hostId, commitId);
+    const commit = await commitById(commitId);
     if (!commit || commit.volumeId !== b.volumeId) return { status: 404, body: { error: 'commit not found', code: 'commit_not_found' } };
-    if (!allowed) return deny('this host did not write that commit');
+    // The writing host, or any host on the volume's object store: the
+    // writer may have lost the mount (a stop, a move) before its index
+    // landed, and the reconciler has another host build it (volume.index).
+    // The row only takes a sha while it has none, and the sha must name an
+    // index.bin in the commit's directory for any reader to load it.
+    const [[h], [v]] = await Promise.all([
+      db.select({ fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, hostId)).limit(1),
+      db.select({ fp: volumes.storageConfigFingerprint }).from(volumes).where(eq(volumes.id, commit.volumeId)).limit(1),
+    ]);
+    if (!h || !v?.fp || h.fp !== v.fp) {
+      const { ok: allowed } = await commitAuthority(hostId, commitId);
+      if (!allowed) return deny('this host is not on the volume\'s object store');
+    }
     if (commit.indexSha != null) {
       return commit.indexSha === b.indexSha ? ok({ indexed: true }) : { status: 409, body: { error: 'the commit already has an index', code: 'index_settled' } };
     }
@@ -434,6 +446,13 @@ export async function hostVolSave(hostId: string, raw: unknown[]): Promise<numbe
     rows.push({ id: r.mountId, gen, dirty: typeof r.dirtyBytes === 'number' && r.dirtyBytes >= 0 ? Math.floor(r.dirtyBytes) : 0,
       since: ts(r.unsavedSince), last: ts(r.lastCommitAt), bp: r.backpressure === true });
   }
+  // A single-writer mount this host no longer lists (closed, moved, or the
+  // flag turned off) has no unsaved age to show: never a stale one.
+  const listed = rows.map((r) => r.id);
+  await db.execute(sql`
+    UPDATE volume_mounts SET unsaved_since = NULL, backpressure = false
+     WHERE host_id = ${hostId} AND (unsaved_since IS NOT NULL OR backpressure)
+       AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`);
   if (!rows.length) return 0;
   const res = await db.execute(sql`
     UPDATE volume_mounts m SET
@@ -877,6 +896,10 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         return;
       case 'volume.prewarm':
         // Advisory (vol/prewarm.ts): the result stays on the command row.
+        return;
+      case 'volume.index':
+        // The index lands through POST vol/commits/:id/index; a failure is
+        // retried by the reconciler (vol/lateIndex.ts).
         return;
       case 'volume.gateway.mkempty':
         if (body.status === 'done' && r.imageSha && r.indexSha && Number(p.sizeGiB) > 0) {

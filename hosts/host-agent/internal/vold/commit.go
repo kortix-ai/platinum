@@ -815,7 +815,16 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	idxErr := func() error {
 		defer func() { tIndex = time.Since(t0) }()
 		if imageSha == st.BaseRef.ImageSha && !e.carrier {
-			return nil
+			if indexSha != "" {
+				return nil
+			}
+			// The base's own index has not landed (it was committed
+			// without one): the same image goes without one too, and the
+			// control plane takes it as the noop it is. Inline, it is built.
+			if async {
+				indexPending = true
+				return nil
+			}
 		}
 		if async {
 			indexSha, indexPending = "", true

@@ -429,3 +429,112 @@ func TestRPOBackpressureByBytes(t *testing.T) {
 		t.Fatal("no backpressure past the byte limit")
 	}
 }
+
+// Review fix: after a commit without an index, a commit whose image equals
+// its base (a discard of zeroed space, the thaw's superblock rewrite) goes
+// without one too and lands as the noop it is, instead of being refused for
+// good and blocking every later save.
+func TestAsyncIndexSameImageAfterAsyncCommitIsNotStuck(t *testing.T) {
+	ctx := context.Background()
+	m, cp, _, _ := newAsyncMount(t)
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{'s'}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	if m.snapshotState().BaseRef.IndexSha != "" {
+		t.Fatal("the base has an index before its late index ran")
+	}
+	// The same bytes again: the image does not change.
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{'s'}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+		t.Fatalf("a same-image commit after an async one: %v", err)
+	}
+	req := cp.reqs[len(cp.reqs)-1]
+	if req.IndexSha != "" || !req.IndexPending {
+		t.Fatalf("sent indexSha=%q indexPending=%v, want an empty index marked pending", req.IndexSha, req.IndexPending)
+	}
+}
+
+// Review fix: the late index lands in the mount's own base, so its next
+// inline commit deltas from it instead of walking the whole tree.
+func TestAsyncIndexWritesTheLateShaIntoTheMountsBase(t *testing.T) {
+	ctx := context.Background()
+	m, _, _, _ := newAsyncMount(t)
+	m.d.mounts = map[string]*Mount{m.key(): m}
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{'b'}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.commitEpoch(ctx, takeEpoch(t, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainIndex(t, m.d)
+	if got := m.snapshotState().BaseRef; got.CommitID != res.CommitID || got.IndexSha != sum([]byte("PTVI root of "+res.CommitID)).String() {
+		t.Fatalf("base %+v after the late index", got)
+	}
+}
+
+// Review fix: a report the control plane refuses for good (this host is not
+// on the volume's object store) is dropped, not retried every 15 minutes.
+func TestAsyncIndexForbiddenReportIsDropped(t *testing.T) {
+	ctx := context.Background()
+	m, _, _, _ := newAsyncMount(t)
+	fcp := m.d.cfg.CP.(*idxCP)
+	m.d.cfg.CP = &forbidCP{idxCP: fcp}
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{'f'}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	drainIndex(t, m.d)
+	if n := m.d.IndexBacklog()["vol_fast"]; n != 0 {
+		t.Fatalf("backlog %d after a forbidden report", n)
+	}
+}
+
+type forbidCP struct{ *idxCP }
+
+func (c *forbidCP) CommitIndexed(context.Context, string, IndexReport) error {
+	return errors.New(`403 {"error":"this host is not on the volume's object store","code":"forbidden"}`)
+}
+
+// volume.index: a commit no host queued (a fork's, a lost host's) is indexed
+// in full from its image, once however often it is asked.
+func TestIndexCommitBuildsAFullIndexOnce(t *testing.T) {
+	ctx := context.Background()
+	m, cp, idx, _ := newAsyncMount(t)
+	m.st.Policy.AsyncIndex = false // the commit is made with an index; ask for another commit id's
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{'x'}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.commitEpoch(ctx, takeEpoch(t, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := *res.Ref
+	for i := 0; i < 3; i++ {
+		if _, err := m.d.IndexCommit(IndexCommitReq{OrgID: "org", VolumeID: "vol_fast", Commit: ref}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := m.d.IndexBacklog()["vol_fast"]; n != 1 {
+		t.Fatalf("%d jobs queued for one commit", n)
+	}
+	before := len(idx.reqs)
+	drainIndex(t, m.d)
+	r := idx.reqs[before]
+	if r.Base.IndexSha != "" || r.Dirty != nil {
+		t.Fatalf("an on-demand index was a delta: base %+v", r.Base)
+	}
+	if _, ok := cp.report(ref.CommitID); !ok {
+		t.Fatal("not reported")
+	}
+	if _, err := m.d.IndexCommit(IndexCommitReq{VolumeID: "vol_fast", Commit: ref}); err == nil {
+		t.Fatal("a request with no org was taken")
+	}
+}

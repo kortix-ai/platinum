@@ -542,6 +542,8 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.share.detach":  volCmdShareDetach,
 
 	"volume.prewarm": volCmdPrewarm,
+	// ptxp-v2 P1: build the file index of a commit accepted without one.
+	"volume.index": volCmdIndex,
 }
 
 // volFlushL2Max bounds one volume.flush_l2 command.

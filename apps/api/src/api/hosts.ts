@@ -1804,7 +1804,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ptxp-v2 P1 work RPO: the single-writer mounts' unsaved age, onto their
     // rows (root_disk.unsaved_age_s). Off the beat's critical path: a slow
     // update never fails or delays the heartbeat.
-    if (body.volSave?.length) {
+    if (Array.isArray(body.volSave)) {
       const { hostVolSave } = await import('../vol/hostApi');
       void hostVolSave(id, body.volSave).catch((e) => console.warn(`[vol] volSave ${id}: ${e?.message ?? e}`));
     }

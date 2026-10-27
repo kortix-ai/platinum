@@ -30,10 +30,28 @@ import (
 // box stays usable while the commit path recovers.
 const bpDelay = 25 * time.Millisecond
 
-// noteWrite records the epoch's first write (unix nanos), once.
-func (e *epoch) noteWrite() {
-	if e.firstWrite.Load() == 0 {
-		e.firstWrite.CompareAndSwap(0, time.Now().UnixNano())
+// noteWrite records the epoch's first write (unix nanos), once. It is in
+// state.json right after (off the write path), so a daemon restart does not
+// read an idle box's last write as hours unsaved.
+func (m *Mount) noteWrite(e *epoch) {
+	if e.firstWrite.Load() != 0 {
+		return
+	}
+	now := time.Now().UnixNano()
+	if e.firstWrite.CompareAndSwap(0, now) {
+		go m.persistFirstWrite(e.id, now)
+	}
+}
+
+func (m *Mount) persistFirstWrite(id int, at int64) {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	for i := range m.st.Epochs {
+		if m.st.Epochs[i].E == id && m.st.Epochs[i].FirstWrite == 0 {
+			m.st.Epochs[i].FirstWrite = at
+			_ = m.saveStateLocked()
+			return
+		}
 	}
 }
 
@@ -92,7 +110,9 @@ func (m *Mount) dirtyBytes() int64 {
 // rpoCheck runs from the commit loop about once a second: it sets or clears
 // backpressure and raises the breach alert.
 func (m *Mount) rpoCheck(now time.Time) {
+	m.stMu.Lock()
 	p := m.st.Policy
+	m.stMu.Unlock()
 	if p.RpoAlertS <= 0 && p.BackpressureS <= 0 && p.BackpressureBytes <= 0 {
 		m.bp.Store(false)
 		return
@@ -148,6 +168,9 @@ func (m *Mount) throttle(ctx context.Context) {
 	}
 	m.bpMu.Lock()
 	defer m.bpMu.Unlock()
+	if !m.bp.Load() || m.freezing.Load() {
+		return // a commit's freeze (or the save that ended it) began meanwhile
+	}
 	t := time.NewTimer(bpDelay)
 	defer t.Stop()
 	select {

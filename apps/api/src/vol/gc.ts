@@ -694,6 +694,7 @@ export async function runReapers(): Promise<void> {
   await step('drive-sync', reconcileDriveSync);
   await step('drive-log-compact', compactDriveLog);
   await step('commit-json', () => flushPendingCommitJson());
+  await step('late-index', async () => (await import('./lateIndex')).reconcilePendingIndexes());
   await step('fast-ack-lost-rows', reapLostPendingBlocks);
   await step('empty-images', bootstrapEmptyImages);
 }
@@ -898,8 +899,9 @@ export async function claimCommitObjects(vol: { id: string; orgId: string }, com
       c.imageSha ? readWithMetaFallback(s3, `${dir}image.json`, vol.orgId, 'image', c.imageSha, commit.id) : getObject(s3, `${dir}image.json`),
       c.indexSha ? readWithMetaFallback(s3, `${dir}index.bin`, vol.orgId, 'index', c.indexSha, commit.id) : getObject(s3, `${dir}index.bin`),
     ]);
-    if (!img || !idx) throw new VolConflict(404, 'not_found', `commit ${commit.id} was purged`);
-    const root = parseIndexRoot(idx);
+    // A commit whose index never landed (ptxp-v2 P1) is its image alone.
+    if (!img || (!idx && c.indexSha)) throw new VolConflict(404, 'not_found', `commit ${commit.id} was purged`);
+    const root = idx ? parseIndexRoot(idx) : { pages: [] as string[], inoPages: [] as string[] };
     const segs = parseImageJson(img).segments.filter((x): x is string => !!x);
     await eachLimit([...new Set([...root.pages, ...root.inoPages])], GC_PARALLEL, (p) => claim('idx', p));
     await eachLimit([...new Set(segs)], GC_PARALLEL, (seg) => claim('maps', seg));

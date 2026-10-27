@@ -555,7 +555,7 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 	if a == nil {
 		return syscall.EROFS
 	}
-	a.noteWrite()
+	m.noteWrite(a)
 	end := off + int64(len(p))
 	u0, u1 := off/UnitSize, (end+UnitSize-1)/UnitSize
 	fast := true
@@ -648,7 +648,7 @@ func (m *Mount) punch(u0, u1 int64) error {
 	if a == nil {
 		return syscall.EROFS
 	}
-	a.noteWrite()
+	m.noteWrite(a)
 	unlock := m.lockBlocks(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
 	defer unlock()
 	off, n := u0*UnitSize, (u1-u0)*UnitSize

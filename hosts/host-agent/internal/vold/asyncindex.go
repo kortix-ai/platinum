@@ -314,7 +314,11 @@ func (q *indexQueue) finish(d *Daemon, j *indexJob, taken []*indexJob, err error
 		drop()
 		return
 	}
-	if volumeGone(err) || strings.Contains(err.Error(), `"commit_not_found"`) || strings.Contains(err.Error(), `"index_settled"`) {
+	if volumeGone(err) || strings.Contains(err.Error(), `"commit_not_found"`) || strings.Contains(err.Error(), `"index_settled"`) ||
+		strings.Contains(err.Error(), `"forbidden"`) {
+		// Final answers: the control plane will never take this report
+		// (forbidden: this host is not on the volume's object store any more;
+		// its reconciler has another host build the index).
 		log.Printf("[vold] late index %s: %v (dropped)", j.Ref.CommitID, err)
 		drop()
 		return
@@ -403,6 +407,7 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 	q.mu.Lock()
 	q.done[j.VolumeID] = ref
 	q.mu.Unlock()
+	d.noteIndexed(j.VolumeID, ref)
 	kind := "delta"
 	if base.IndexSha == "" {
 		kind = "full"
@@ -411,4 +416,62 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 		j.Ref.CommitID, j.VolumeID, kind, base.CommitID, idx.FileCount, idx.ChangedPaths, idx.DeletedPaths,
 		time.Since(t0).Round(time.Millisecond), time.Since(j.QueuedAt).Round(time.Millisecond))
 	return nil
+}
+
+// noteIndexed writes a late index into every live mount of the volume whose
+// base is that commit, so their next commit (an inline one after a refusal,
+// or a reopen) deltas from it instead of walking the whole tree.
+func (d *Daemon) noteIndexed(volumeID string, ref CommitRef) {
+	d.mu.Lock()
+	ms := make([]*Mount, 0, 2)
+	for _, m := range d.mounts {
+		if m.st.VolumeID == volumeID {
+			ms = append(ms, m)
+		}
+	}
+	d.mu.Unlock()
+	for _, m := range ms {
+		m.stMu.Lock()
+		if m.st.BaseRef.CommitID == ref.CommitID && m.st.BaseRef.IndexSha == "" {
+			m.st.BaseRef.IndexSha = ref.IndexSha
+			_ = m.saveStateLocked()
+		}
+		m.stMu.Unlock()
+	}
+}
+
+// IndexCommitReq asks for the file index of a commit that has none, from
+// nothing but its image (volume.index: the control plane's reconciler, or a
+// files-API read waiting on it). Its host may never have mounted it.
+type IndexCommitReq struct {
+	OrgID    string    `json:"orgId"`
+	VolumeID string    `json:"volumeId"`
+	Commit   CommitRef `json:"commit"`
+	L2       bool      `json:"l2,omitempty"`
+	Format   int       `json:"format,omitempty"`
+}
+
+// IndexCommit queues a full late index of one commit (once: a job for it
+// already queued is left alone). The answer is the queue position.
+func (d *Daemon) IndexCommit(req IndexCommitReq) (int, error) {
+	if req.OrgID == "" || req.VolumeID == "" || req.Commit.CommitID == "" || req.Commit.ImageSha == "" {
+		return 0, errors.New("vold: index needs an org, a volume and a commit with an image")
+	}
+	if d.indexCP() == nil {
+		return 0, errors.New("vold: no index reporter")
+	}
+	q := d.idxQ()
+	q.mu.Lock()
+	for _, j := range q.jobs[req.VolumeID] {
+		if j.Ref.CommitID == req.Commit.CommitID {
+			n := len(q.jobs[req.VolumeID])
+			q.mu.Unlock()
+			return n, nil
+		}
+	}
+	q.mu.Unlock()
+	ref := req.Commit
+	ref.IndexSha = ""
+	d.queueIndex(&indexJob{Org: req.OrgID, VolumeID: req.VolumeID, Ref: ref, Full: true, L2: req.L2, Format: req.Format, QueuedAt: time.Now()})
+	return len(d.IndexBacklog()), nil
 }
