@@ -114,6 +114,9 @@ const ALLOWED: Route[] = [
   // Fast commits (vol_v >= 2): inline metadata flushed, fast-acked blocks
   // flushed, and the metadata read fallback (a GET).
   'POST /internal/hosts/:hostId/vol/commits/:commitId/meta-flushed',
+  // ptxp-v2 P1: the late file index of a commit accepted without one
+  // (vol/hostApi.ts hostCommitIndexed).
+  'POST /internal/hosts/:hostId/vol/commits/:commitId/index',
   'POST /internal/hosts/:hostId/vol/blocks/flushed',
   'GET /internal/hosts/:hostId/vol/meta/:kind/:sha',
   // Format 2 (vol/chunks.ts): the chunk catalog a commit claims its new
