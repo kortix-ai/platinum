@@ -115,7 +115,9 @@ export async function createBox(ctx: Ctx, name: string, size: Partial<typeof BOX
     ram_mb: size.ram_mb ?? BOX_DEFAULTS.ram_mb,
     disk_gb: size.disk_gb ?? BOX_DEFAULTS.disk_gb,
     root_volume: true,
-    volumes: { [HOME_MOUNT]: { volume: home, share: 'node' } },
+    // share_fallback "private": where the home cannot be node-shared, mount it
+    // private (as before share_fallback existed) rather than be refused 409.
+    volumes: { [HOME_MOUNT]: { volume: home, share: 'node', share_fallback: 'private' } },
     metadata: { [META.kind]: 'box', [META.box]: name, [META.home]: home },
     // No env vars: a root-volume box with env fails to boot on hosts before
     // fix/root-volume-boot-env ("inject boot environment … not a regular file").
@@ -205,7 +207,7 @@ export async function forkBox(ctx: Ctx, from: Box, name: string): Promise<Box> {
   const mounts: any = await ctx.client.get(`/v1/sandboxes/${box.id}/volumes`).catch(() => []);
   const rows: any[] = Array.isArray(mounts) ? mounts : mounts.data ?? mounts.mounts ?? [];
   if (!rows.some((m) => m.mount_path === HOME_MOUNT)) {
-    await ctx.client.post(`/v1/sandboxes/${box.id}/volumes/_`, { volume: from.raw?.metadata?.[META.home] ?? homeVolume(), mount_path: HOME_MOUNT, read_only: false, share: 'node' });
+    await ctx.client.post(`/v1/sandboxes/${box.id}/volumes/_`, { volume: from.raw?.metadata?.[META.home] ?? homeVolume(), mount_path: HOME_MOUNT, read_only: false, share: 'node', share_fallback: 'private' });
   }
   box = await getBox(ctx, box.id);
   await bootstrap(ctx, box);
