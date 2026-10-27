@@ -20,9 +20,11 @@
 #   - journald beyond PT_MAINT_JOURNAL_MAX (default 500M), plus a persistent cap
 #   - the apt package cache
 #   - rotated logs (*.gz, *.1 .. *.9, *.old) under /var/log
-#   - pt-install-bundle-* / pt-version-* temp dirs in /tmp left by a control
-#     plane process that no longer exists (each live process builds its own at
-#     boot; a SIGKILLed or OOM-killed one never runs its exit cleanup)
+#   - pt-install-bundle-* / pt-version-* / pt-vol-sweep-* temp dirs in /tmp
+#     left by a control plane process that no longer exists (each live process
+#     builds its bundle at boot and a volume sweep spills gigabytes there; a
+#     swapped-out, SIGKILLed or OOM-killed one never runs its cleanup). On
+#     2026-10-27 three leaked sweep spills were 7 GB of pt-cp's 17 GB disk.
 #   - upload spool files older than 48 h (the API's own orphan age is 24 h and
 #     the longest a receive may run is 15 min; nothing live is that old)
 #   - crash dumps in /var/crash and /var/lib/systemd/coredump
@@ -69,7 +71,7 @@ if [ "$MODE" != predeploy ]; then
   say "-- /opt/platinum (live tree, never pruned)"
   timeout 60 du -xh --max-depth=1 /opt/platinum 2>/dev/null | sort -h | tail -12
   say "-- /tmp"
-  timeout 60 du -xh --max-depth=1 /tmp 2>/dev/null | sort -h | tail -12
+  timeout 60 du -xh --max-depth=1 --time /tmp 2>/dev/null | sort -h | tail -12
   say "-- /root"
   timeout 60 du -xh --max-depth=2 /root 2>/dev/null | sort -h | tail -12
   [ -d /var/lib/docker ] && { say "-- docker"; timeout 60 docker system df 2>/dev/null; }
@@ -89,7 +91,9 @@ if act; then
   journalctl --vacuum-size="$JOURNAL_MAX" 2>&1 | tail -1
   # Persist the cap so the journal never again grows into the root disk.
   install -d -m 0755 /etc/systemd/journald.conf.d
-  want=$'[Journal]\nSystemMaxUse='"$JOURNAL_MAX"$'\nSystemKeepFree=1G\nMaxRetentionSec=14day\n'
+  # ForwardToSyslog=no: rsyslog kept a second, uncapped copy of every line in
+  # /var/log/syslog (1.8 GB live plus 2.6 GB rotated on pt-cp, 2026-10-27).
+  want=$'[Journal]\nSystemMaxUse='"$JOURNAL_MAX"$'\nSystemKeepFree=1G\nMaxRetentionSec=14day\nForwardToSyslog=no\n'
   if [ "$(cat /etc/systemd/journald.conf.d/platinum-cap.conf 2>/dev/null)" != "${want%$'\n'}" ]; then
     printf '%s' "$want" > /etc/systemd/journald.conf.d/platinum-cap.conf
     systemctl restart systemd-journald && say "  journald cap installed: SystemMaxUse=$JOURNAL_MAX SystemKeepFree=1G"
@@ -107,7 +111,7 @@ mapfile -t rotated < <(find /var/log -xdev -type f \( -name '*.gz' -o -regex '.*
 [ "${#rotated[@]}" -gt 0 ] && removed "${#rotated[@]} rotated log file(s), $(du -ch "${rotated[@]}" 2>/dev/null | tail -1 | cut -f1)"
 if act && [ "${#rotated[@]}" -gt 0 ]; then rm -f -- "${rotated[@]}"; fi
 
-say "-- orphaned install-bundle temp dirs"
+say "-- orphaned install-bundle / sweep-spill temp dirs"
 # The oldest live control-plane process. Every live process built its bundle
 # dir after it started, so a dir older than the oldest start belongs to none.
 oldest=""
@@ -120,7 +124,7 @@ done
 if [ -z "$oldest" ]; then
   say "  no live control-plane process found; leaving install-bundle dirs alone"
 else
-  for d in /tmp/pt-install-bundle-* /tmp/pt-version-*; do
+  for d in /tmp/pt-install-bundle-* /tmp/pt-version-* /tmp/pt-vol-sweep-*; do
     [ -d "$d" ] || continue
     if [ "$(stat -c %Y "$d")" -lt "$((oldest - 60))" ]; then
       removed "$d ($(du -sh "$d" 2>/dev/null | cut -f1))"

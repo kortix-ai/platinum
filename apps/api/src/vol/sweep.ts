@@ -31,7 +31,7 @@
 // progress is kept so the next run resumes where this one stopped.
 
 import { createHash } from 'node:crypto';
-import { appendFile, mkdtemp, open, rm, writeFile, type FileHandle } from 'node:fs/promises';
+import { appendFile, mkdtemp, open, readdir, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ObjKind } from './s3';
@@ -553,6 +553,52 @@ const NONE = 0xffffffff;
 const REC = 36;
 const CHUNK = REC * 32_768;
 
+const SPILL_PREFIX = 'pt-vol-sweep-';
+
+/** True when `pid` names a live process (EPERM: alive, just not ours). */
+function pidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return (e as NodeJS.ErrnoException)?.code === 'EPERM'; }
+}
+
+/**
+ * Remove the spills of sweeps that are no longer running.
+ *
+ * A spill holds one 36-byte record per reachable sha, gigabytes at production
+ * size, and it is removed only by close() in the sweep's finally. The sweep runs
+ * inside the API process, and every blue-green swap stops the outgoing colour:
+ * a swap, an OOM kill or a SIGKILL after TimeoutStopSec mid-sweep never reaches
+ * that finally. 2026-10-27: three such spills (1.2, 2.5 and 3.2 GB) filled 7 GB of
+ * pt-cp's 17 GB root disk, the upload spool fell under its 1 GiB floor, and every
+ * file upload answered 503 disk-short.
+ *
+ * A spill is named for the pid that owns it, so a dead owner is certain. A spill
+ * from before the pid was in the name is removed only when it is older than this
+ * process, which a sweep this process is running cannot be.
+ */
+export async function reapDeadSpills(base: string, self: number = process.pid, bootMs: number = Date.now() - process.uptime() * 1000): Promise<string[]> {
+  let names: string[];
+  try { names = await readdir(base); } catch { return []; }
+  const reaped: string[] = [];
+  for (const name of names) {
+    if (!name.startsWith(SPILL_PREFIX)) continue;
+    const m = /^(\d+)-/.exec(name.slice(SPILL_PREFIX.length));
+    const path = join(base, name);
+    let dead: boolean;
+    if (m) {
+      const pid = Number(m[1]);
+      dead = pid !== self && !pidAlive(pid);
+    } else {
+      const st = await stat(path).catch(() => null);
+      dead = !!st && st.isDirectory() && st.mtimeMs < bootMs;
+    }
+    if (!dead) continue;
+    await rm(path, { recursive: true, force: true }).then(() => reaped.push(name), () => {});
+  }
+  if (reaped.length) console.warn(`[vol-sweep] removed ${reaped.length} spill(s) left by sweeps that died mid-run: ${reaped.join(', ')}`);
+  return reaped;
+}
+
 class Spill {
   private cur: Buffer[] = [];
   private off: number[] = [];
@@ -563,7 +609,9 @@ class Spill {
   private spare: Buffer[] = [];
   private constructor(readonly dir: string, private pending: Pool, private meter: Meter) {}
   static async open(passes: number, pending: Pool, meter: Meter, base?: string): Promise<Spill> {
-    const s = new Spill(await mkdtemp(join(base ?? tmpdir(), 'pt-vol-sweep-')), pending, meter);
+    const root = base ?? tmpdir();
+    await reapDeadSpills(root);
+    const s = new Spill(await mkdtemp(join(root, `${SPILL_PREFIX}${process.pid}-`)), pending, meter);
     // Every pass has a buffer open at once: they share SPILL_OPEN_BYTES.
     s.size = Math.max(REC * 256, Math.min(CHUNK, Math.floor(SPILL_OPEN_BYTES / passes / REC) * REC));
     for (let p = 0; p < passes; p++) {
