@@ -1,9 +1,16 @@
 """Regressions for generator-owned lifecycle and tenant distribution boundaries."""
+from contextlib import ExitStack
+from pathlib import Path
+import shlex
+import sqlite3
+import subprocess
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import aggressors as ag
+import chaos
 import checks_load_storms as storms
 import core
 import loadkit as lk
@@ -98,6 +105,93 @@ class PublicationAuthorityTests(unittest.TestCase):
             done, failed = storms.published(None, ["sbx_a"], "fixture", timeout=1)
         self.assertEqual(set(done), {"sbx_a"})
         self.assertEqual(failed, set())
+
+
+class EvictionAcknowledgementTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="offline-eviction-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.vms, self.uploads = self.root / "vms", self.root / "snap-upload"
+        self.sids = ["sbx_a", "sbx_b", "sbx_c", "sbx_d"]
+        self.copies = []
+        for sid in self.sids:
+            for directory in (self.vms / sid / "stop-snap", self.uploads / sid):
+                directory.mkdir(parents=True)
+                copy = directory / "memory"
+                copy.write_bytes(b"last local snapshot copy")
+                self.copies.append(copy)
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.execute("CREATE TABLE sandboxes (id TEXT PRIMARY KEY, stopped_at TEXT, snap_refs_uploaded_at TEXT)")
+        self.db.executemany("INSERT INTO sandboxes VALUES (?, ?, ?)", [
+            (sid, "2026-10-27T01:00:00Z", "2026-10-27T01:00:01Z") for sid in self.sids])
+        self.ctx = SimpleNamespace(
+            t=core.Target(name="offline", api="https://unit.invalid", key="unused"), note=lambda message: None)
+
+    def evict(self, db_access=True):
+        def query(context, sql, timeout=30):
+            # Execute the actual aggregate predicate; only the psql boolean
+            # encoding is adapted. PostgreSQL is exercised by the real smoke.
+            return [["t" if row[0] else "f"] for row in self.db.execute(sql).fetchall()]
+
+        def remove(context, command, timeout=120):
+            args = shlex.split(command)
+            self.assertEqual(args[:4], ["sudo", "-n", "rm", "-rf"])
+            paths = []
+            for raw in args[4:]:
+                prefix = "/var/platinum/data/snap-upload/"
+                path = self.uploads / raw[len(prefix):] if raw.startswith(prefix) else Path(raw)
+                self.assertTrue(path.resolve().is_relative_to(self.root.resolve()), "nonfixture deletion")
+                paths.append(str(path))
+            subprocess.run(["rm", "-rf", *paths], check=True, timeout=10)
+            return ""
+
+        clock = iter(range(0, 100000, 100))
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(storms, "VMS", str(self.vms)))
+            stack.enter_context(patch.object(lk, "host_run_all", side_effect=remove))
+            stack.enter_context(patch.object(lm.time, "time", side_effect=lambda: next(clock)))
+            stack.enter_context(patch.object(lm.time, "sleep", return_value=None))
+            if db_access:
+                stack.enter_context(patch.object(chaos, "db", side_effect=query))
+            storms.evict(self.ctx, self.sids, proven={sid: (1, 1) for sid in self.sids})
+
+    def assert_local_copies_untouched(self):
+        self.assertEqual([p.read_bytes() for p in self.copies], [b"last local snapshot copy"] * len(self.copies))
+
+    def test_one_unacknowledged_box_prevents_any_batch_eviction(self):
+        self.db.execute("UPDATE sandboxes SET snap_refs_uploaded_at = NULL WHERE id = 'sbx_d'")
+        with self.assertRaises(core.Skip):
+            self.evict()
+        self.assert_local_copies_untouched()
+
+    def test_previous_stop_references_cannot_authorize_new_stop_eviction(self):
+        self.db.execute("UPDATE sandboxes SET snap_refs_uploaded_at = '2026-10-27T00:59:59Z' WHERE id = 'sbx_d'")
+        with self.assertRaises(core.Skip):
+            self.evict()
+        self.assert_local_copies_untouched()
+
+    def test_missing_requested_box_cannot_be_hidden_by_other_fresh_rows(self):
+        self.db.execute("DELETE FROM sandboxes WHERE id = 'sbx_d'")
+        with self.assertRaises(core.Skip):
+            self.evict()
+        self.assert_local_copies_untouched()
+
+    def test_unknown_stop_timestamp_cannot_authorize_eviction(self):
+        self.db.execute("UPDATE sandboxes SET stopped_at = NULL WHERE id = 'sbx_d'")
+        with self.assertRaises(core.Skip):
+            self.evict()
+        self.assert_local_copies_untouched()
+
+    def test_unavailable_cp_is_not_a_publication_receipt(self):
+        with self.assertRaises(core.Skip):
+            self.evict(db_access=False)
+        self.assert_local_copies_untouched()
+
+    def test_every_fresh_row_authorizes_actual_snapshot_cache_eviction(self):
+        self.evict()
+        self.assertEqual([p.exists() for p in self.copies], [False] * len(self.copies))
 
 
 class StopStormLifecycleTests(unittest.TestCase):

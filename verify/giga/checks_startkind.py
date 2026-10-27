@@ -286,16 +286,17 @@ def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None, bef
 
 
 def evict_local_stopsnap(ctx, sid, since, timeout=300):
-    """What prod's evictor does (stopsnap_evict.go), but only AFTER the snapshot is
-    published (sidecar + snap_refs): the agent's 'snap → S3 elapsed=' line. Evicting
-    earlier deletes the only complete copy and forces a lossy cold boot."""
+    """Evict only after a nonempty upload and fresh CP refs acknowledgement.
+
+    The upload completion line alone cannot authorize removal of the local copy.
+    """
     end = time.time() + timeout
     while time.time() < end:
         out = host(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | "
                         f"grep -E 'sandbox {sid} (snap → S3 elapsed=|snap→S3 failed|snap→S3 partial)' | tail -1")
         if ("snap → S3 elapsed=" in out and " mem=0B" not in out):
             import loadmix
-            if loadmix.refs_acked(ctx, sid) != "ok":   # uploaded, but the CP never got the refs
+            if loadmix.refs_acked(ctx, [sid]) != "ok":   # uploaded, but the CP never got the refs
                 return False
             host(ctx, f"sudo -n rm -rf {VMS}/{sid}/stop-snap /var/platinum/data/snap-upload/{sid}")
             time.sleep(1.0)

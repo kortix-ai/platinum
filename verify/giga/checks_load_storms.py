@@ -194,8 +194,11 @@ def _jts(line):
 
 
 def published(ctx, sids, since, timeout=600):
-    """Wait for each box's stop snapshot to publish ('snap → S3 elapsed='), polling the host
-    journal once for all of them. {sid: (wall time of the line, elapsed ms)}, failed set."""
+    """Wait for nonempty stop-snapshot S3 uploads, polling all host journals together.
+
+    Return {sid: (wall time of the line, elapsed ms)}, failed set. The completion
+    line precedes the CP refs POST; evict() separately requires its acknowledgement.
+    """
     want, done, failed = set(sids), {}, set()
     end = time.time() + timeout
     # "snap → S3 elapsed=… mem=0B" is the line a PARTIAL upload logs just before "not persisting
@@ -220,18 +223,17 @@ def published(ctx, sids, since, timeout=600):
 
 
 def evict(ctx, sids, *, proven):
-    """What prod's evictor does after publication: drop the local stop snapshot.
-
-    `proven` is published()'s done map: only those boxes are evicted. Evicting a box whose
-    snapshot has not reached S3 deletes its only copy; the next start finds no stop-meta and
-    cold-boots (the C2 aggressor did exactly that: 98 'state losses' on the load lane,
-    2026-10-17, that were the harness's own rm -rf)."""
+    """Drop only uploaded snapshots whose latest refs the CP has acknowledged."""
     unproven = [s for s in sids if s not in proven]
     if unproven:
         ctx.note(f"evict: {len(unproven)} box(es) not proven published, kept local: {unproven[:3]}")
     sids = [s for s in sids if s in proven]
     if not sids:
         return
+    import loadmix
+    acknowledgement = loadmix.refs_acked(ctx, sids)
+    if acknowledgement != "ok":
+        raise Skip(f"INVALID: snapshot refs {acknowledgement}; no eviction or remote resume")
     paths = " ".join(f"{VMS}/{s}/stop-snap /var/platinum/data/snap-upload/{s}" for s in sids)
     lk.host_run_all(ctx, f"sudo -n rm -rf {paths}", timeout=120)
     time.sleep(1.0)

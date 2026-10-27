@@ -97,18 +97,27 @@ def on_all_hosts(ctx, cmd, timeout=120):
     return out
 
 
-def refs_acked(ctx, sid, timeout=90):
-    """'ok' once the CP's row carries snapshot refs for the latest stop (what prod's evictor
-    requires), 'unacked' after timeout. Without a CP shell (no DB access), 'ok' as before."""
+def refs_acked(ctx, sids, timeout=90):
+    """Require fresh CP refs for every SID in a batch, with one read per poll.
+
+    Return 'unacked' at the deadline or 'unavailable' without CP access. An
+    uploaded object is not an acknowledgement and unknown proof is never 'ok'.
+    """
     import chaos
     from core import Skip
+    sids = tuple(dict.fromkeys(sids))
+    if not sids:
+        return "unacked"
+    ids = ", ".join(f"'{sid}'" for sid in sids)
+    query = (f"SELECT count(*) = {len(sids)} FROM sandboxes WHERE id IN ({ids}) "
+             "AND snap_refs_uploaded_at IS NOT NULL AND stopped_at IS NOT NULL "
+             "AND snap_refs_uploaded_at >= stopped_at")
     end = time.time() + timeout
     while True:
         try:
-            rows = chaos.db(ctx, "SELECT (snap_refs_uploaded_at IS NOT NULL AND stopped_at IS NOT NULL "
-                                 f"AND snap_refs_uploaded_at >= stopped_at) FROM sandboxes WHERE id = '{sid}'")
+            rows = chaos.db(ctx, query)
         except Skip:
-            return "ok"
+            return "unavailable"
         if rows and rows[0][0] == "t":
             return "ok"
         if time.time() >= end:
@@ -447,7 +456,7 @@ class Pool:
                 # CP, and that can fail (host↔CP cut, chaos f, 2026-10-16: the harness evicted, the
                 # CP had no refs, the next start cold-booted). Prod's evictor asks the CP, which
                 # only offers a stop once snap_refs_uploaded_at >= stopped_at. Do the same.
-                st = refs_acked(self.ctx, box.sid)
+                st = refs_acked(self.ctx, [box.sid])
             row["publish_ms"] = round((time.time() - t0) * 1000 - stop_ms, 1)
             row["publish"] = st
             if st == "ok":
