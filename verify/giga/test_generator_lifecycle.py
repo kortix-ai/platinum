@@ -298,6 +298,58 @@ class PoolReplacementTests(unittest.TestCase):
                 self.assertEqual(pool.boxes, [old])
 
 
+class PoolDeleteVisibilityTests(unittest.TestCase):
+    """mixed-arrivals-read-file in the #1977 cohort failed on two `get: HTTP 404`: op_get had picked a
+    box that a concurrent recreate was deleting, because the pool marked it deleted only after the
+    DELETE returned."""
+
+    def pool(self, org):
+        ctx = SimpleNamespace(run_id="offline", t=SimpleNamespace(meta={}))
+        pool = lm.Pool(ctx, [org], remote_fraction=0, watch_snaps=False)
+        box = lm.Box("sbx_old", org)
+        pool.boxes = [box]
+        org.sandboxes = [box.sid]
+        return pool, box
+
+    def test_box_is_hidden_from_get_and_checkout_before_its_delete_is_sent(self):
+        seen = []
+        org = SimpleNamespace()
+        pool, box = self.pool(org)
+
+        def req(method, path, **_):
+            seen.append((method, pool.any_box(), pool.checkout("running")))
+            return 204, None, None
+
+        org.req = req
+        pool.delete(box)
+        self.assertEqual(seen, [("DELETE", None, None)])
+        self.assertEqual(pool.boxes, [])
+        self.assertEqual(box.state, "deleted")
+
+    def test_get_404_racing_the_pools_own_delete_is_harness_not_platform(self):
+        org = SimpleNamespace()
+        pool, box = self.pool(org)
+
+        def req(method, path, **_):
+            box.state = "deleting"      # the recreate's DELETE lands while this GET is in flight
+            return 404, {"error": "not found"}, None
+
+        org.req = req
+        row = lm.op_get(pool, 0, 0)
+        self.assertTrue(row["harness"])
+        self.assertFalse(row["ok"])
+        self.assertEqual(lm.finish_rows([{**row, "end": 1, "ms": 1, "service_ms": 1}])[0], [])
+
+    def test_get_404_for_a_box_the_pool_never_deleted_stays_a_platform_failure(self):
+        for state in ("running", "stopped"):
+            with self.subTest(state=state):
+                org = SimpleNamespace(req=lambda method, path, **_: (404, {"error": "not found"}, None))
+                pool, box = self.pool(org)
+                box.state = state
+                row = lm.op_get(pool, 0, 0)
+                self.assertEqual(row, {"op": "get", "code": 404, "ok": False})
+
+
 class TenantFloodDistributionTests(unittest.TestCase):
     def test_every_fortieth_arrival_rotates_churn_without_harmonic_org_pinning(self):
         for nboxes in (2, 8, 16):
