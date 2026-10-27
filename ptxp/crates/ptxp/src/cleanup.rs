@@ -8,10 +8,13 @@
 //! `ptxp agent` (the box side of the link, always running) runs one pass
 //! ([`pass`]) when:
 //! - the disk passes [`CLEAN_AT_PCT`] used (space or inodes), at most every
-//!   30 min, backing off to 3 h when the last such pass freed under 1 GB
-//!   (every 30 min again from [`URGENT_PCT`]). It sits below the control
-//!   plane's auto-grow ([`AUTOGROW_AT_PCT`], apps/api/src/diskGrow.ts), so a
-//!   filling disk is cleaned first and grows only if it still needs to;
+//!   30 min, backing off to 3 h when the last such pass freed under 1 GB,
+//!   and every 5 min from [`URGENT_PCT`], 5 points below the control plane's
+//!   auto-grow ([`AUTOGROW_AT_PCT`], apps/api/src/diskGrow.ts). So a disk
+//!   filling at any ordinary pace is cleaned first and grows only if it still
+//!   needs to. (Live, 2026-10-27: waiting the 30 min at 85% let a refill reach
+//!   97%, and the disk grew in the same 30 s it was cleaned.) A burst past
+//!   90% within seconds gets both; growing costs nothing until it is written;
 //! - once a day otherwise, when the box is idle (it is never later than 36 h).
 //!
 //! A pass is one bash script ([`SCRIPT`], `cleanup.sh`) run as dev at the
@@ -43,8 +46,9 @@ pub const STORES: [&str; 5] = ["/opt/pt/pnpm/store", "/var/cache/pt/pnpm-store",
 
 /// A pass starts when the disk is this full (percent of space or inodes).
 pub const CLEAN_AT_PCT: u32 = 80;
-/// From here a pass that freed little does not hold the next one back.
-pub const URGENT_PCT: u32 = 95;
+/// From here the next pass waits only 5 min, however much the last one freed:
+/// the disk is about to grow.
+pub const URGENT_PCT: u32 = AUTOGROW_AT_PCT - 5;
 /// The control plane grows a root disk at this (apps/api/src/diskGrow.ts AUTOGROW_AT_PCT).
 pub const AUTOGROW_AT_PCT: u32 = 90;
 
@@ -54,6 +58,8 @@ const OVERDUE: u64 = 36 * 3600;
 /// The first daily pass after the agent starts: an hour in, when idle.
 const FIRST_AFTER: u64 = 3600;
 const PRESSURE_EVERY: u64 = 30 * 60;
+/// A disk about to grow (from [`URGENT_PCT`]) is looked at again this soon.
+const URGENT_EVERY: u64 = 5 * 60;
 const PRESSURE_BACKOFF: u64 = 3 * 3600;
 const FREED_ENOUGH: u64 = 1 << 30;
 /// A pass never runs longer.
@@ -248,8 +254,8 @@ pub fn update(rec: &mut Record, why: Why, now: u64, rep: Option<&Report>) {
 /// the box is quiet, `started` when this agent started (unix seconds).
 pub fn decide(now: u64, rec: &Record, used_pct: Option<u32>, idle: bool, started: u64) -> Option<Why> {
     if let Some(p) = used_pct.filter(|p| *p >= CLEAN_AT_PCT) {
-        let little = rec.pressure_at > 0 && rec.pressure_freed < FREED_ENOUGH && p < URGENT_PCT;
-        let wait = if little { PRESSURE_BACKOFF } else { PRESSURE_EVERY };
+        let little = rec.pressure_at > 0 && rec.pressure_freed < FREED_ENOUGH;
+        let wait = if p >= URGENT_PCT { URGENT_EVERY } else if little { PRESSURE_BACKOFF } else { PRESSURE_EVERY };
         if rec.pressure_at == 0 || now.saturating_sub(rec.pressure_at) >= wait {
             return Some(Why::Disk);
         }
@@ -530,7 +536,7 @@ mod tests {
 
     #[test]
     fn cleaning_starts_below_where_the_disk_grows() {
-        const { assert!(CLEAN_AT_PCT < AUTOGROW_AT_PCT && AUTOGROW_AT_PCT < URGENT_PCT) };
+        const { assert!(CLEAN_AT_PCT < URGENT_PCT && URGENT_PCT < AUTOGROW_AT_PCT) };
         // The control plane's number, read from its source: a change there must change this.
         let ts = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../apps/api/src/diskGrow.ts")).unwrap();
         assert!(ts.contains(&format!("export const AUTOGROW_AT_PCT = {AUTOGROW_AT_PCT};")), "apps/api/src/diskGrow.ts AUTOGROW_AT_PCT moved");
@@ -553,13 +559,16 @@ mod tests {
         assert_eq!(decide(t0 + 60, &ran, Some(CLEAN_AT_PCT), false, t0), Some(Why::Disk));
         assert_eq!(decide(t0 + 60, &ran, Some(CLEAN_AT_PCT - 1), false, t0), None);
         let freed = Record { ran_at: t0, pressure_at: t0, pressure_freed: 5 << 30, ..Default::default() };
-        assert_eq!(decide(t0 + 29 * 60, &freed, Some(85), false, t0), None);
-        assert_eq!(decide(t0 + 30 * 60, &freed, Some(85), false, t0), Some(Why::Disk));
-        // One that freed little backs off to 3 h, unless the disk is nearly full.
+        assert_eq!(decide(t0 + 29 * 60, &freed, Some(82), false, t0), None);
+        assert_eq!(decide(t0 + 30 * 60, &freed, Some(82), false, t0), Some(Why::Disk));
+        // One that freed little backs off to 3 h, unless the disk is about to grow.
         let little = Record { pressure_freed: 10 << 20, ..freed.clone() };
-        assert_eq!(decide(t0 + 2 * H, &little, Some(88), false, t0), None);
-        assert_eq!(decide(t0 + 3 * H, &little, Some(88), false, t0), Some(Why::Disk));
-        assert_eq!(decide(t0 + 30 * 60, &little, Some(URGENT_PCT), false, t0), Some(Why::Disk));
+        assert_eq!(decide(t0 + 2 * H, &little, Some(84), false, t0), None);
+        assert_eq!(decide(t0 + 3 * H, &little, Some(84), false, t0), Some(Why::Disk));
+        assert_eq!(decide(t0 + 4 * 60, &little, Some(URGENT_PCT), false, t0), None);
+        assert_eq!(decide(t0 + 5 * 60, &little, Some(URGENT_PCT), false, t0), Some(Why::Disk), "about to grow: 5 min, however little the last freed");
+        assert_eq!(decide(t0 + 5 * 60, &freed, Some(85), false, t0), Some(Why::Disk), "filled again right after a big pass (live, 2026-10-27)");
+        assert_eq!(decide(t0 + 5 * 60, &freed, Some(84), false, t0), None);
         assert_eq!(decide(t0 + 60, &ran, None, false, t0), None, "no disk reading: no pressure pass");
     }
 

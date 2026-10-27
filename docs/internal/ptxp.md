@@ -312,7 +312,7 @@ as dev under `nice -n 19` and `ionice -c 3`
 | When | What it may take |
 |---|---|
 | once a day, when the box is idle (1-min load under a quarter of its CPUs; never more than 36 h apart; the first an hour after the agent starts) | linked worktrees untouched for 7 days in a folder coding agents make worktrees in (`<dot-folder>/worktrees/…`, `.worktrees/…`, `conductor/workspaces/…`), 30 days anywhere else; a second pnpm store no `node_modules` came from; dangling Docker images and build cache older than the age |
-| the disk passes 80% used (space or inodes, of `/` and `/work`): at once, then at most every 30 min, every 3 h while a pass frees under 1 GB (every 30 min again from 95%) | the same at 1 day / 7 days, plus the download caches (npm, yarn, bun, uv, pip, Go's build cache: emptied) and the pnpm store's unused packages (`pnpm store prune`), each only at 512 MB or more and never while an install runs; all unused Docker build cache older than a day |
+| the disk passes 80% used (space or inodes, of `/` and `/work`): at once, then at most every 30 min, every 3 h while a pass frees under 1 GB, every 5 min from 85% (5 points below the grow) | the same at 1 day / 7 days, plus the download caches (npm, yarn, bun, uv, pip, Go's build cache: emptied) and the pnpm store's unused packages (`pnpm store prune`), each only at 512 MB or more and never while an install runs; all unused Docker build cache older than a day |
 | `ptxp doctor <box> --fix` when its `Disk room` row fails (90% or more) | the disk-filling rules, at once |
 
 The rules are the same for every user, repository, layout, package manager and
@@ -330,9 +330,11 @@ and its branch stays. Caches are asked of each tool (`npm config get cache`,
 a user put them they are found, and only those on the box's own disk are
 touched. A tagged image, a container or a volume is never touched.
 
-Cleaning starts at 80% and the control plane grows a root disk at 90%, so a
-filling disk is cleaned first and grows only if it still needs to (a test pins
-`AUTOGROW_AT_PCT` in apps/api/src/diskGrow.ts). What a pass removed is one
+Cleaning starts at 80%, comes back every 5 min from 85%, and the control
+plane grows a root disk at 90%, so a disk filling at any ordinary pace is
+cleaned first and grows only if it still needs to (a test pins
+`AUTOGROW_AT_PCT` in apps/api/src/diskGrow.ts). A burst past 90% within
+seconds gets both: the grow costs nothing until the space is written. What a pass removed is one
 quiet line, kept in `/run/pt/clean.json` on the box: the box context's
 `Housekeeping: cleaned 12 finished worktrees, 9.6 GB, 2 h ago`, the same at
 the end of the box's `disk` line in `ptxp status` (pushed to the computer as
