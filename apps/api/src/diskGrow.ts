@@ -36,7 +36,7 @@ import { sandboxes } from './db/schema';
 import { reserveCapacity, releaseCapacity } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { finalizeInterval, noteDeferredSettlement } from './billingFinalize';
-import { cfgBool, cfgNumber, K, orgSpecLimits, orgPoolLimits, rootDiskCapGb } from './config';
+import { cfgBool, cfgNumber, diskAutogrowMaxGb, K, orgPoolLimits } from './config';
 import { creditGateBlockReason } from './billingGate';
 import { recordHostEvent } from './hostEvents';
 import { regionScope } from './regionSql';
@@ -60,21 +60,8 @@ export function growWaitsForStart(errorMessage: string | undefined | null): bool
   return !!errorMessage && (errorMessage.startsWith(GROW_LATER) || errorMessage.startsWith(OLD_AGENT_ROOT_REFUSAL));
 }
 
-/**
- * The size a sandbox's disk may autogrow to: its own setting
- * (metadata.diskAutogrow.maxGb, 0 = off), else for a root-volume sandbox its
- * plan's root disk cap while limits.root_disk_autogrow is on, else
- * limits.disk_autogrow_max_gb. Never past the plan's cap for its kind of disk.
- */
-export function autogrowMaxGb(orgId: string, metadata: unknown, root: boolean): number {
-  const cap = root ? rootDiskCapGb(orgId) : orgSpecLimits(orgId).maxDiskGb;
-  const own = (metadata as any)?.diskAutogrow?.maxGb;
-  let max: number;
-  if (own != null && Number.isFinite(Number(own))) max = Number(own);
-  else if (root) max = cfgBool(K.ROOT_DISK_AUTOGROW) ? cap : 0;
-  else max = cfgNumber(K.DISK_AUTOGROW_MAX_GB);
-  return Math.max(0, Math.min(max, cap));
-}
+/** The size a sandbox's disk may autogrow to (config.ts diskAutogrowMaxGb). */
+export const autogrowMaxGb = diskAutogrowMaxGb;
 
 const GIB = 2 ** 30;
 /** Auto-grow fires at this share of the guest's own disk used. */

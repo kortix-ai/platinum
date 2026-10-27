@@ -1663,6 +1663,22 @@ export function rootDiskCapGb(orgId: string): number {
   return Math.max(1, Math.min(max, orgSpecLimits(orgId).maxDiskGb * ROOT_DISK_CAP_FACTOR));
 }
 
+/**
+ * The size a sandbox's disk may autogrow to: its own setting
+ * (metadata.diskAutogrow.maxGb, 0 = off), else for a root-volume sandbox its
+ * plan's root disk cap while limits.root_disk_autogrow is on, else
+ * limits.disk_autogrow_max_gb. Never past the plan's cap for its kind of disk.
+ */
+export function diskAutogrowMaxGb(orgId: string, metadata: unknown, root: boolean): number {
+  const cap = root ? rootDiskCapGb(orgId) : orgSpecLimits(orgId).maxDiskGb;
+  const own = (metadata as any)?.diskAutogrow?.maxGb;
+  let max: number;
+  if (own != null && Number.isFinite(Number(own))) max = Number(own);
+  else if (root) max = cfgBool(K.ROOT_DISK_AUTOGROW) ? cap : 0;
+  else max = cfgNumber(K.DISK_AUTOGROW_MAX_GB);
+  return Math.max(0, Math.min(max, cap));
+}
+
 // Max BUILT SIZE (MB) of a single template rootfs for an org. Same resolution as
 // orgSpecLimits(): explicit override > named tier > global default. Callers pass 0
 // for admins (uncapped) rather than calling this. Never throws — a malformed map or

@@ -28,8 +28,7 @@
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes, volumeMounts } from '../db/schema';
-import { rootDiskCapGb } from '../config';
-import { autogrowMaxGb } from '../diskGrow';
+import { diskAutogrowMaxGb as autogrowMaxGb, rootDiskCapGb } from '../config';
 
 /** The mount row fields root_disk is derived from. */
 export type RootMountLike = {

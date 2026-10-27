@@ -49,7 +49,7 @@ function answerNextGrow(id: string, error: string | null, result: Record<string,
                             WHERE sandbox_id = ${id} AND op = 'sandbox.grow_disk' AND status = 'pending' LIMIT 1` as any[];
       if (c) {
         await pg`UPDATE host_commands SET status = ${error ? 'failed' : 'done'}, error_message = ${error},
-                   result = ${error ? null : pg.json(result)}, finished_at = now() WHERE id = ${c.id}`;
+                   result = ${error ? null : pg.json(result as any)}, finished_at = now() WHERE id = ${c.id}`;
         await settleDiskGrow({ hostId: c.host_id, sandboxId: c.sandbox_id, payload: c.payload }, error ? 'failed' : 'done', error ?? undefined, error ? null : result);
         return c.id as string;
       }
