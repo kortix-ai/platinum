@@ -186,6 +186,11 @@ need a migrated database, and host tests need Linux capabilities.
 33. A subprocess matrix gives each independent CLI input/value invocation its
     own test and normal timeout. Do not make twelve cold starts share one
     cumulative deadline, raise the timeout, drop a mode or weaken wire assertions.
+34. CP `health_ms` measures client HTTP round-trip, including a cached or live DB
+    probe, not event-loop scheduling. Do not relabel old fields into new evidence.
+    Preserve the 50 ms excess-health and 1,000 ms WebSocket budgets. W6 records the
+    actual worst socket and client gap-start time, including window edges; these
+    witnesses locate silence but cannot distinguish server delay from client pause.
 
 ## Running everything against a region
 

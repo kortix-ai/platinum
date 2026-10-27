@@ -512,7 +512,7 @@ def compare(a, b):
     delta = {"achieved_ops_s": _d(la.get("achieved_ops_s"), lb.get("achieved_ops_s")),
              "shed_pct": _d(la.get("shed_pct"), lb.get("shed_pct")), "err_pct": _d(la.get("err_pct"), lb.get("err_pct")),
              "host_cpu_peak": _d((sa.get("peaks") or {}).get("host_cpu"), (sb.get("peaks") or {}).get("host_cpu")),
-             "cp_loop_lag_ms_peak": _d((sa.get("peaks") or {}).get("cp_loop_lag_ms"), (sb.get("peaks") or {}).get("cp_loop_lag_ms")),
+             "cp_health_ms_peak": _d((sa.get("peaks") or {}).get("cp_health_ms"), (sb.get("peaks") or {}).get("cp_health_ms")),
              "state_loss": _d(sa.get("state_loss"), sb.get("state_loss"))}
     ops = set(la.get("p99_ms") or {}) | set(lb.get("p99_ms") or {})
     delta["p99_ms"] = {op: _d((la.get("p99_ms") or {}).get(op), (lb.get("p99_ms") or {}).get(op)) for op in sorted(ops)}

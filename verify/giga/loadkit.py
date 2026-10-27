@@ -463,9 +463,9 @@ class Telemetry:
       host  (every host of the target: meta.hosts_ssh, else the one host; samples carry h=<ip>)
             CPU busy %, memory available / swap, loadavg, disk read/write MB/s and IO busy %
             (all physical disks; busy = the busiest one), data-disk used bytes        (needs host access)
-      cp    API process CPU %, RSS MB, open FDs, and /health latency as the event-loop lag
-            proxy (the CP answers /health from the loop with no DB work)  (runner on the CP box,
-            or over meta.cp_ssh + meta.cp_unit when the CP is its own box, like the load lane's)
+      cp    API process CPU %, RSS MB, open FDs, and /health HTTP round-trip latency
+            (includes network, request handling and a cached or live DB probe; not event-loop delay)
+            (runner on the CP box, or over meta.cp_ssh + meta.cp_unit for a separate CP)
       db    connections active / total (local postgres of the bench CP), every 5th sample
 
     with Telemetry(ctx, "/var/lib/giga/load/<run>/<scenario>.jsonl") as tm:

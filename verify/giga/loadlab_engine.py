@@ -1379,10 +1379,9 @@ class Run:
                                "iowait": _f(s.get("iowait_pct"), 100), "disk_busy": _f(s.get("disk_busy_pct"), 100),
                                "net_rx_mbs": s.get("net_rx_mbs"), "net_tx_mbs": s.get("net_tx_mbs"), "vms": s.get("vms_n")}
                 elif s["src"] == "cp":
-                    for k_src, k_dst in (("health_ms", "loop_lag_ms"), ("rss_mb", "rss_mb"), ("db_conns", "db_conns"),
-                                         ("cpu_pct", "cpu_pct"), ("hb_age_s", "hb_age_s")):
-                        if s.get(k_src) is not None:
-                            cp[k_dst] = s[k_src]
+                    for key in ("health_ms", "rss_mb", "db_conns", "cpu_pct", "hb_age_s"):
+                        if s.get(key) is not None:
+                            cp[key] = s[key]
         cp["req_s"] = len(allreq)
         victims = {}
         now = time.time()
@@ -2185,8 +2184,8 @@ class Run:
                         d[k] = max(d.get(k, v[k]), v[k])
         cpus = [d["cpu"] for d in hpk.values() if "cpu" in d]
         host_cpu = round(max(cpus), 3) if cpus else None
-        lags = [p["cp"].get("loop_lag_ms") for p in allpts if isinstance((p.get("cp") or {}).get("loop_lag_ms"), (int, float))]
-        lag = max(lags) if lags else None
+        health_samples = [p["cp"].get("health_ms") for p in allpts if isinstance((p.get("cp") or {}).get("health_ms"), (int, float))]
+        health_peak_ms = max(health_samples) if health_samples else None
         dur = max(1.0, t1 - t0) if t0 else 1.0
         evidence = self._evidence({r: cont_reps.get(r) or self.ep_reps.get(r) or []
                                    for r in self.spec["workflows"]},
@@ -2216,7 +2215,7 @@ class Run:
                      "generators": gstats},
             "host_access": self.host_access,
             "host_note": self.rd.status.get("host_note"),
-            "peaks": {"host_cpu": host_cpu, "cp_loop_lag_ms": lag, "hosts": hpk, "window": "whole run"},
+            "peaks": {"host_cpu": host_cpu, "cp_health_ms": health_peak_ms, "hosts": hpk, "window": "whole run"},
             "state_loss": len(self.state_loss), "state_loss_detail": self.state_loss[:10],
             "leaked": (cleanup or {}).get("leaked"),
             "cleanup": cleanup,
