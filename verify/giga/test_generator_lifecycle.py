@@ -123,8 +123,9 @@ class EvictionAcknowledgementTests(unittest.TestCase):
                 self.copies.append(copy)
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
-        self.db.execute("CREATE TABLE sandboxes (id TEXT PRIMARY KEY, stopped_at TEXT, snap_refs_uploaded_at TEXT)")
-        self.db.executemany("INSERT INTO sandboxes VALUES (?, ?, ?)", [
+        self.db.execute("CREATE TABLE sandboxes (id TEXT PRIMARY KEY, stopped_at TEXT, snap_refs_uploaded_at TEXT, "
+                        "snap_capture_token TEXT, snap_refs_capture_token TEXT)")
+        self.db.executemany("INSERT INTO sandboxes VALUES (?, ?, ?, NULL, NULL)", [
             (sid, "2026-10-27T01:00:00Z", "2026-10-27T01:00:01Z") for sid in self.sids])
         self.ctx = SimpleNamespace(
             t=core.Target(name="offline", api="https://unit.invalid", key="unused"), note=lambda message: None)
@@ -188,6 +189,24 @@ class EvictionAcknowledgementTests(unittest.TestCase):
         with self.assertRaises(core.Skip):
             self.evict(db_access=False)
         self.assert_local_copies_untouched()
+
+    def restamp(self, capture, refs):
+        """sbx_d's stop was restamped after its refs landed (the #2030 resume-burst boxes)."""
+        self.db.execute("UPDATE sandboxes SET stopped_at = '2026-10-27T01:15:00Z', snap_capture_token = ?, "
+                        "snap_refs_capture_token = ? WHERE id = 'sbx_d'", (capture, refs))
+
+    def test_restamped_stop_whose_refs_carry_its_capture_token_is_acknowledged(self):
+        self.restamp("cmd_stop1", "cmd_stop1")
+        self.evict()
+        self.assertEqual([p.exists() for p in self.copies], [False] * len(self.copies))
+
+    def test_refs_from_before_the_guest_ran_again_cannot_authorize_eviction(self):
+        for capture, refs in (("ran:cmd_stop1", "cmd_stop1"), ("cmd_stop2", "cmd_stop1"), (None, None)):
+            with self.subTest(capture=capture, refs=refs):
+                self.restamp(capture, refs)
+                with self.assertRaises(core.Skip):
+                    self.evict()
+                self.assert_local_copies_untouched()
 
     def test_every_fresh_row_authorizes_actual_snapshot_cache_eviction(self):
         self.evict()
