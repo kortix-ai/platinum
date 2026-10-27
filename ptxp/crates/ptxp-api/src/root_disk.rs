@@ -25,6 +25,20 @@ pub struct RootDisk {
     /// Non-null when the disk is not being saved (or has not finished saving).
     #[serde(default)]
     pub warning: Option<RootDiskWarning>,
+    /// Its size in GB (disk_gb). Absent from control planes before live grow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_gb: Option<u32>,
+    /// The largest it may grow to (the plan's root disk cap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gb: Option<u32>,
+    /// It grows by itself, live, up to this when nearly full; 0 = off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autogrow_max_gb: Option<u32>,
+    /// The guest's last report of `/`: percent used and bytes free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -44,6 +58,28 @@ impl RootDisk {
     /// `root_disk` of a sandbox row; None when absent, null or malformed.
     pub fn from_sandbox(v: &serde_json::Value) -> Option<RootDisk> {
         v.get("root_disk").filter(|x| x.is_object()).and_then(|x| serde_json::from_value(x.clone()).ok())
+    }
+
+    /// Whether it grows by itself when nearly full, and up to what.
+    pub fn autogrows(&self) -> Option<u32> {
+        self.autogrow_max_gb.filter(|m| *m > 0)
+    }
+
+    /// `80 GB, 12.1 GB free · grows by itself (live) up to 500 GB when 90% full`:
+    /// the disk line of `ptxp status` and the box context. None from an API
+    /// without the size fields.
+    pub fn size_line(&self) -> Option<String> {
+        let size = self.size_gb?;
+        let free = self.free_bytes.map(|f| format!(", {} free", human_bytes(f))).unwrap_or_default();
+        let grow = match self.autogrows() {
+            Some(m) if m > size => format!(" · grows by itself, live, up to {m} GB when 90% full"),
+            Some(_) => " · at its largest size".to_string(),
+            None => match self.max_gb.filter(|m| *m > size) {
+                Some(m) => format!(" · autogrow off; `ptxp resize --disk N` grows it live up to {m} GB"),
+                None => " · autogrow off".to_string(),
+            },
+        };
+        Some(format!("{size} GB{free}{grow}"))
     }
 
     /// The warning, when the disk is not being saved.
@@ -166,6 +202,20 @@ mod tests {
         d.saved_at = None;
         d.unsaved_bytes = 0;
         assert_eq!(d.warning_line(NOON).unwrap(), "disk still saving: changes have not reached storage yet (kept on its host)");
+    }
+
+    #[test]
+    fn the_size_line_says_how_it_grows() {
+        let mut d = RootDisk::from_sandbox(&json!({ "root_disk": { "volume_id": "v", "mount_id": "m", "state": "mounted",
+            "size_gb": 80, "max_gb": 500, "autogrow_max_gb": 500, "used_pct": 84, "free_bytes": 12_818_718_720u64 } }))
+        .unwrap();
+        assert_eq!(d.size_line().unwrap(), "80 GB, 12.8 GB free · grows by itself, live, up to 500 GB when 90% full");
+        d.autogrow_max_gb = Some(0);
+        assert_eq!(d.size_line().unwrap(), "80 GB, 12.8 GB free · autogrow off; `ptxp resize --disk N` grows it live up to 500 GB");
+        d.autogrow_max_gb = Some(80);
+        d.free_bytes = None;
+        assert_eq!(d.size_line().unwrap(), "80 GB · at its largest size");
+        assert_eq!(RootDisk::from_sandbox(&tree()).unwrap().size_line(), None, "an older API says nothing about size");
     }
 
     #[test]

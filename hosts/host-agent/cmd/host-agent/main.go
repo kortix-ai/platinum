@@ -1597,6 +1597,10 @@ func register() (string, error) {
 			// op" and the control plane falls back to the stopped-box path.
 			"liveResizeV":    liveResizeWireVersion,
 			"liveResizeBoot": liveResizeMode(),
+			// sandbox.grow_disk of a root-volume sandbox (disk_grow.go
+			// growRootDisk). Without it the control plane does not ask: an
+			// older agent refuses the op for a root disk outright.
+			"rootDiskGrowV": rootDiskGrowWireVersion,
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud

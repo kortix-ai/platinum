@@ -286,9 +286,22 @@ Measured: 4c/8g → 8c/16g = 5.9 s (stop, row update, cold start).
 resize → start, then restore the session (held sessions reopened in their
 directories, agents resumable, link and ports re-prepared; an open window says
 "<box> restarted (resized to …): running processes stopped; /work and your
-home are kept"). Disk: a volume
-fork of the machine volume (`POST /v1/volumes/<v>/fork`) is grown to the org's
-per-volume maximum; boot it and grow `/` inside the box.
+home are kept"). Disk: see below.
+
+**Disk: live, in place (2026-10-27).** `ptxp resize <box> --disk N` is
+`POST /:id/resize {"disk_gb": N}`: on a running box the guest's ext4 grows
+online, nothing restarts or is copied; on a stopped one it takes the size at
+its next start. A root disk is a ublk device, which cannot change size while
+it runs on the hosts' kernel 6.8 (`UBLK_U_CMD_UPDATE_SIZE` is 6.16+), so a
+box boots on a device as big as its plan's root disk cap (vold
+`VolMount.deviceBytes`: the rest is holes, nothing is stored or billed for
+it) and a grow is only the filesystem's (host-agent `growRootDisk`, invm-agent
+`grow_rootfs_to`). A box that booted before that answers `applies_at:
+next_start`. Root disks autogrow at 90% used, +50% (at least 10 GB), up to the
+cap: `limits.root_disk_max_gb` (500), at most 5x the plan's per-sandbox disk
+cap; `ptxp resize --autogrow <GB|off>` sets a box's own limit. A root disk is
+billed by the bytes it stores, never by its size. `ptxp status` and the box's
+context show its size, what is free and how it grows.
 
 **Hot resize (platform, ranked below).** CPU and RAM grow live with
 `--cpus boot=N,max=M`, `--memory …,hotplug_method=virtio-mem,hotplug_size=…`,

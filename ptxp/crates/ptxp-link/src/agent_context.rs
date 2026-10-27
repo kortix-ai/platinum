@@ -62,6 +62,8 @@ pub struct Local {
     pub work: Option<(u64, u64)>,
     /// /work is a shared (FUSE) volume mount, not this box's own disk.
     pub work_shared: bool,
+    /// `/`, this box's own disk: (free, total) bytes.
+    pub root: Option<(u64, u64)>,
     /// Coding agents running here ([`peers::census`]).
     pub agents: std::collections::BTreeMap<String, usize>,
 }
@@ -90,6 +92,9 @@ pub struct Fleet {
     /// The API's `root_disk.warning` for this box: its disk is not being
     /// saved (or has not finished saving). Rendered first, above everything.
     pub disk_warning: Option<DiskWarning>,
+    /// The API's `root_disk.autogrow_max_gb`: the disk grows by itself, live,
+    /// up to this when 90% full (0 = off); None from an older API.
+    pub disk_autogrow_gb: Option<u32>,
 }
 
 /// This box's root disk is not being saved, as the API says (`root_disk`).
@@ -220,6 +225,7 @@ pub fn read_local(proc_root: &Path, work: &Path, name: String) -> Local {
         mem_psi: psi("pressure/memory"),
         work: statvfs(work),
         work_shared: work_is_shared(&read("mounts"), work),
+        root: statvfs(Path::new("/")),
         agents: peers::census(proc_root),
     }
 }
@@ -422,8 +428,17 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
         gib_kb(l.mem_total_kb),
         pct(l.mem_psi)
     );
-    if let Some((free, total)) = l.work {
-        let _ = writeln!(s, "/work: {} free of {}.", gib(free), gib(total));
+    match (l.root, l.work) {
+        // One filesystem: /work is a folder on this box's own disk.
+        (Some((free, total)), _) if !l.work_shared => disk_line(&mut s, "`/` and `/work`, this box's own", free, total, l, f),
+        (root, work) => {
+            if let Some((free, total)) = root {
+                disk_line(&mut s, "`/`, this box's own", free, total, l, f);
+            }
+            if let Some((free, total)) = work {
+                let _ = writeln!(s, "/work: {} free of {}.", gib(free), gib(total));
+            }
+        }
     }
     match busy(l) {
         Some(why) => {
@@ -459,6 +474,19 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
     s.push_str(RULE);
     s.push('\n');
     s
+}
+
+/// `Disk (`/` and `/work`, this box's own): 32 GiB free of 50 GiB; it grows by itself, …`.
+fn disk_line(s: &mut String, what: &str, free: u64, total: u64, l: &Local, f: Option<&Fleet>) {
+    let grow = match f.and_then(|f| f.disk_autogrow_gb) {
+        Some(m) if m > 0 => format!(
+            "; it grows by itself, live, up to {m} GB when 90% full, and `ptxp resize {} --disk <GB>` grows it now without a restart",
+            l.name
+        ),
+        Some(_) => format!("; it does not grow by itself (autogrow off); `ptxp resize {} --disk <GB>` grows it live, without a restart", l.name),
+        None => String::new(),
+    };
+    let _ = writeln!(s, "Disk ({what}): {} free of {}{grow}.", gib(free), gib(total));
 }
 
 /// Atomic: a temp file beside it, then rename (a reader never sees half a file).
@@ -583,6 +611,7 @@ mod tests {
             node_share: Some(false),
             workspace: None,
             disk_warning: None,
+            disk_autogrow_gb: Some(250),
             spend: Some("Running now: 2 boxes ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spent this period, about 87 h left at this rate.".into()),
         }
     }
@@ -599,6 +628,7 @@ mod tests {
             mem_psi: Some(0.0),
             work: Some((32 << 30, 50 << 30)),
             work_shared: false,
+            root: Some((32 << 30, 50 << 30)),
             agents: std::collections::BTreeMap::from([("claude".into(), 2), ("codex".into(), 1)]),
         }
     }
@@ -827,7 +857,7 @@ This session runs on PTXP box `main` (Platinum, eu-west), 4 CPU, 8.0 GiB RAM, 50
 
 ## This box: `main`
 Load (1/5/15 min): 3.40 / 2.90 / 2.10 on 4 CPU. CPU pressure 18% (avg60). Memory: 2.1 GiB available of 8.0 GiB, pressure 0% (avg60).
-/work: 32 GiB free of 50 GiB.
+Disk (`/` and `/work`, this box's own): 32 GiB free of 50 GiB; it grows by itself, live, up to 250 GB when 90% full, and `ptxp resize main --disk <GB>` grows it now without a restart.
 This box has headroom.
 Terminal sessions on this box: 2. Agents running here: claude 2, codex 1.
 

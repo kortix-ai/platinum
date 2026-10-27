@@ -873,6 +873,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_CPU ?? '2'),      min: 1,   max: 16,     category: 'limits', description: 'Default (free-tier) max vCPU per SINGLE sandbox for an unassigned org. Per-tier via limits.tiers[tier].maxCpu, per-org via limits.org_overrides[org].maxCpu.' },
   'limits.org_max_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_RAM_MB ?? '2048'), min: 128, max: 32768,  category: 'limits', description: 'Default (free-tier) max RAM (MB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxRamMb.' },
   'limits.org_max_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_DISK_GB ?? '10'),  min: 1,   max: 100,    category: 'limits', description: 'Default (free-tier) max disk (GB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxDiskGb.' },
+  'limits.root_disk_max_gb': { type: 'number', default: 500, min: 10, max: 2000, category: 'limits', description: 'Largest disk (GB) a sandbox whose root disk is a volume may have: its plan\'s per-sandbox disk cap x5, never past this. Its disk is billed by the bytes it stores, not by its size, and it boots on a device of this size so it can grow live to it (diskGrow.ts, vold VolMount.deviceBytes).' },
+  'limits.root_disk_autogrow': { type: 'boolean', default: true, category: 'limits', description: 'A running sandbox whose root disk is a volume grows its disk live by itself when it passes 90% used, up to its plan\'s root disk cap (limits.root_disk_max_gb). A sandbox can set its own limit or turn it off (/resize disk_autogrow_max_gb).' },
   'limits.disk_autogrow_max_gb': { type: 'number', default: 0, min: 0, max: 100, category: 'limits', description: 'A running sandbox whose own disk passes 90% used grows live (no restart) by half, at least 10 GB, up to this size, never past its plan\'s per-sandbox disk cap, and is billed at the new size (diskGrow.ts). 0 turns it off. A guest that cannot grow its filesystem online is left alone.' },
   // How many LIVE organizations one user may own. Counts orgs where the user is
   // `owner` and the org is not tombstoned, so deleting an org frees a slot and a
@@ -1169,6 +1171,8 @@ export const K = {
   ORG_MAX_RAM_MB:   'limits.org_max_ram_mb',
   ORG_MAX_DISK_GB:  'limits.org_max_disk_gb',
   DISK_AUTOGROW_MAX_GB: 'limits.disk_autogrow_max_gb',
+  ROOT_DISK_MAX_GB: 'limits.root_disk_max_gb',
+  ROOT_DISK_AUTOGROW: 'limits.root_disk_autogrow',
   MAX_ORGS_PER_USER: 'limits.max_orgs_per_user',
   ORG_MAX_TOTAL_CPU:     'limits.org_max_total_cpu',
   ORG_MAX_TOTAL_RAM_MB:  'limits.org_max_total_ram_mb',
@@ -1643,6 +1647,20 @@ export function orgSpecLimits(orgId: string): { maxCpu: number; maxRamMb: number
     };
     return { maxCpu: pick('maxCpu'), maxRamMb: pick('maxRamMb'), maxDiskGb: pick('maxDiskGb') };
   } catch { return def; }
+}
+
+/** How many times its plan's per-sandbox disk cap a root-volume sandbox's disk may be. */
+export const ROOT_DISK_CAP_FACTOR = 5;
+
+/**
+ * The largest disk (GB) one sandbox of this org may have when its root disk
+ * is a volume: its plan's per-sandbox disk cap x ROOT_DISK_CAP_FACTOR, never
+ * past limits.root_disk_max_gb. Such a disk lives in object storage and is
+ * billed by the bytes it stores, so its size is a ceiling, not a cost.
+ */
+export function rootDiskCapGb(orgId: string): number {
+  const max = cfgNumber(K.ROOT_DISK_MAX_GB) || 500;
+  return Math.max(1, Math.min(max, orgSpecLimits(orgId).maxDiskGb * ROOT_DISK_CAP_FACTOR));
 }
 
 // Max BUILT SIZE (MB) of a single template rootfs for an org. Same resolution as

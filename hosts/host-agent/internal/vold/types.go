@@ -193,6 +193,13 @@ type VolMount struct {
 	// this device (vda) instead of a template copy, and the guest never
 	// mounts it through the volume verbs (the kernel mounts it as /).
 	Root bool `json:"root,omitempty"`
+	// DeviceBytes (a root disk only): the size the device is built at when
+	// the image is smaller. The new space is holes, so nothing is stored for
+	// it, and the guest's filesystem stays at its own size: it can then grow
+	// online into the space (host-agent disk_grow.go) without the device
+	// changing size, which a ublk device cannot do on the hosts' kernel 6.8
+	// (UBLK_U_CMD_UPDATE_SIZE is 6.16+). The image never shrinks.
+	DeviceBytes int64 `json:"deviceBytes,omitempty"`
 	// Drive: a read/write mount of a drive-mode volume. The control plane
 	// catches it up with head file by file (volume.sync), without unmounting
 	// it, so nothing else swaps its disk to catch it up.

@@ -4397,7 +4397,8 @@
                   "disk_gb": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 100
+                    "maximum": 1000,
+                    "description": "At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume)."
                   },
                   "gpus": {
                     "type": "integer",

@@ -382,7 +382,7 @@ export const PREFAULT_HOST_S_PER_GIB = 30;    // pause.go: 30s per GiB of guest 
 export const PREFAULT_HOST_CEILING_S = 900;   // pause.go: the cap, AND the unknown-size answer
 export const STOP_WORK_SLACK_S = 120;         // margin the CP holds on top of the host's budget
 export const STAGE_CLONE_S_PER_GIB = 4;       // 1 of 533 measured clones exceeds it; 5 and 6 exclude no more
-export const SANDBOX_MAX_DISK_GB = 100;       // api/sandboxes.ts: disk_gb is validated to <= 100
+export const SANDBOX_MAX_DISK_GB = 100;       // api/sandboxes.ts NON_ROOT_DISK_MAX_GB: a host-file disk is <= 100 (a root volume's leaves nothing on the host to clone)
 export const STAGE_CLONE_CEILING_S = STAGE_CLONE_S_PER_GIB * SANDBOX_MAX_DISK_GB;
 
 /** The host-agent's own prefault wait budget for a guest of `ramMb`, mirrored

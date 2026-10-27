@@ -64,6 +64,10 @@ type mountState struct {
 	// LastLogical and LastFiles are the base image's usage, sent again when
 	// the base is resubmitted.
 	LastLogical int64 `json:"lastLogical,omitempty"`
+	// DeviceBytes: the size a root disk's base was grown to when it opened
+	// (VolMount.DeviceBytes). A base rebuilt from an older image is grown to
+	// it again, so it always matches the epochs sized from it.
+	DeviceBytes int64 `json:"deviceBytes,omitempty"`
 	LastFiles   int64 `json:"lastFiles,omitempty"`
 	// PendingJobs are this mount's side commits not yet seen merged, oldest
 	// first. Kept here, not only in memory, so a pull after a daemon restart

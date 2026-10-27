@@ -73,7 +73,7 @@ import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCap
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
@@ -497,6 +497,11 @@ const PORTS_ALIAS_MSG =
   'ports are exposed with `expose: [{ port, public }]` on create (or POST /v1/sandboxes/:id/expose afterwards); '
   + '`exposed_ports` is the READ-ONLY field on a sandbox row and is not accepted here';
 
+/** The largest disk_gb a sandbox whose root disk is NOT a volume may have. */
+const NON_ROOT_DISK_MAX_GB = 100;
+/** The schema's ceiling on disk_gb: a root-volume sandbox's, before its plan's cap (rootDiskCapGb). */
+const ROOT_DISK_SCHEMA_MAX_GB = 1000;
+
 const CreateBody = z.object({
   template: z.string().optional(),
   // A cell's Worker: one plain path segment, its folder under the org prefix.
@@ -517,8 +522,10 @@ const CreateBody = z.object({
   cpu:     z.number().int().min(1).max(16).optional(),
   ram_mb:  z.number().int().min(128).max(32768).optional(),
   ramMb:   z.number().int().min(128).max(32768).optional(),
-  disk_gb: z.number().int().min(1).max(100).optional(),
-  diskGb:  z.number().int().min(1).max(100).optional(),
+  // Up to 100 GB, or up to 1000 GB when the root disk is a volume
+  // (root_volume): checked in the handler (NON_ROOT_DISK_MAX_GB, rootDiskCapGb).
+  disk_gb: z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
+  diskGb:  z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
   gpus: z.number().int().min(0).max(8).default(0),
   // metadata serialized capped at 16 KiB so callers can't slip arbitrary blobs
   // (50 MiB JSON would land in sandboxes.metadata jsonb + pollute listings).
@@ -532,7 +539,7 @@ const CreateBody = z.object({
     // free, unstoppable compute if user-settable — audit finding); the others
     // drive drain force-stops and disk-pressure events. Silent strip, not 400:
     // SDKs pass metadata through opaquely and a reject would break them.
-    const { pool, maintenance, vmDisk, ...rest } = m as Record<string, unknown>;
+    const { pool, maintenance, vmDisk, diskGrow, ...rest } = m as Record<string, unknown>;
     return rest;
   }),
   envVars: z.record(z.string()).default({}),
@@ -1059,13 +1066,23 @@ function shellq(s: string): string { return "'" + s.replace(/'/g, "'\\''") + "'"
 // FINAL resolved cpu/ram/disk on create AND resize — so it also closes the "omit the
 // spec and inherit a big template default" path, not just explicit over-requests. With
 // no tier/override configured the caps equal the create-schema max, so this is a no-op.
-function overSpecCap(orgId: string, cpu: number, ramMb: number, diskGb: number):
+// A sandbox whose root disk is a volume (root) is held to its plan's root disk
+// cap instead (rootDiskCapGb): that disk lives in object storage and is billed
+// by the bytes it stores, not by its size.
+function overSpecCap(orgId: string, cpu: number, ramMb: number, diskGb: number, root = false):
   { field: 'cpu' | 'ram_mb' | 'disk_gb'; value: number; cap: number } | null {
   const lim = orgSpecLimits(orgId);
+  const diskCap = root ? rootDiskCapGb(orgId) : lim.maxDiskGb;
   if (cpu   > lim.maxCpu)    return { field: 'cpu',     value: cpu,   cap: lim.maxCpu };
   if (ramMb > lim.maxRamMb)  return { field: 'ram_mb',  value: ramMb, cap: lim.maxRamMb };
-  if (diskGb > lim.maxDiskGb) return { field: 'disk_gb', value: diskGb, cap: lim.maxDiskGb };
+  if (diskGb > diskCap) return { field: 'disk_gb', value: diskGb, cap: diskCap };
   return null;
+}
+
+/** A disk_gb past what a sandbox of this kind can ever have, admins included. */
+function overDiskSchemaMax(diskGb: number, root: boolean): number | null {
+  const max = root ? ROOT_DISK_SCHEMA_MAX_GB : NON_ROOT_DISK_MAX_GB;
+  return diskGb > max ? max : null;
 }
 
 // GLOBAL per-sandbox FLOOR (sandboxSpecMin): reject a spec below the boot-safety minimum
@@ -1618,7 +1635,7 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * is the caller's and is carried.
  */
 const UNCARRIED_METADATA = new Set([
-  'pool', 'maintenance', 'vmDisk',
+  'pool', 'maintenance', 'vmDisk', 'diskGrow',
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
   'migratingSince', 'last_start', 'restore_fallback', 'resize_prev', 'nodeShareMove',
@@ -1645,6 +1662,59 @@ async function carriedMounts(sandboxId: string): Promise<Record<string, Record<s
     };
   }
   return out;
+}
+
+/** How long /resize waits for a root disk's live grow (a grow lands in about a second). */
+const ROOT_GROW_WAIT_MS = 45_000;
+
+/**
+ * /resize of a RUNNING root-volume sandbox's disk (diskGrow.ts): the guest's
+ * filesystem grows live into the device the box booted on. Answers once the
+ * host has: applies_at 'now' when it grew, 'next_start' when the box booted
+ * on a device too small for the size (disk_gb keeps it and the grow lands
+ * when the box next starts), 'pending' when the host has not answered yet
+ * (the reconciler sends it again).
+ */
+async function growRootDiskLive(c: any, auth: AuthCtx, sbx: typeof sandboxes.$inferSelect, newDisk: number) {
+  const id = sbx.id;
+  const meta = (sbx.metadata ?? {}) as any;
+  if (meta?.diskGrow?.unsupported) {
+    return err(c, 409, 'disk_grow_unsupported', `this sandbox cannot grow its disk while running (${meta.diskGrow.unsupported})`);
+  }
+  const { hostMetadataOf } = await import('../liveResize');
+  const { growRunningDisk, hostGrowsRootDisks, growWaitsForStart, GROW_UNSUPPORTED } = await import('../diskGrow');
+  if (!sbx.hostId || !hostGrowsRootDisks(await hostMetadataOf(sbx.hostId))) {
+    return err(c, 409, 'sandbox_not_resizable',
+      "this box's host cannot grow a root disk live yet; resize it while it is stopped (the disk grows at its next start)",
+      { state: sbx.state, hint: { action: 'stop_then_resize', applies_at: 'next_start' } });
+  }
+  const r = await growRunningDisk({
+    id, orgId: sbx.orgId, hostId: sbx.hostId, cpu: sbx.cpu, ramMb: sbx.ramMb,
+    diskGb: sbx.diskGb, createdBy: sbx.createdBy ?? null,
+  }, newDisk, 'api');
+  invalidateSbx(id);
+  if (!r.ok) return err(c, r.code === 'capacity' ? 503 : 409, r.code, r.message);
+  const base = { id, state: 'running', cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: newDisk, host_id: sbx.hostId };
+  let cmd: Awaited<ReturnType<typeof waitForCommand>> = null;
+  if (r.commandId) {
+    wakeHost(sbx.hostId);
+    cmd = await waitForCommand(r.commandId, ROOT_GROW_WAIT_MS);
+  }
+  invalidateSbx(id);
+  if (cmd?.status === 'done' && !(cmd.result as any)?.deferred) {
+    await audit(auth, 'sandbox.resize', `${id} disk ${sbx.diskGb}g -> ${newDisk}g live`, c);
+    const fsBytes = Number((cmd.result as any)?.fsBytes ?? 0) || null;
+    return c.json({ ...base, applies_at: 'now', fs_bytes: fsBytes });
+  }
+  if (cmd?.status === 'failed' && growWaitsForStart(cmd.errorMessage)) {
+    await audit(auth, 'sandbox.resize', `${id} disk ${sbx.diskGb}g -> ${newDisk}g at next start`, c);
+    return c.json({ ...base, applies_at: 'next_start', message: String(cmd.errorMessage).replace(/^grow_disk (later|unsupported): /, '') });
+  }
+  if (cmd?.status === 'failed' && cmd.errorMessage?.startsWith(GROW_UNSUPPORTED)) {
+    return err(c, 409, 'disk_grow_unsupported', `this sandbox cannot grow its disk while running (${cmd.errorMessage.slice(GROW_UNSUPPORTED.length)})`);
+  }
+  await audit(auth, 'sandbox.resize', `${id} disk ${sbx.diskGb}g -> ${newDisk}g live (pending)`, c);
+  return c.json({ ...base, applies_at: 'pending', message: 'the host has not finished the grow yet; it is sent again until it lands' }, 202);
 }
 
 /**
@@ -3444,8 +3514,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Per-sandbox SIZE ceiling for the org's tier (max cpu/ram/disk of ONE sandbox).
     // Admins bypass (platform operator can provision anything). Enforced on the FINAL
     // resolved spec so inheriting a big template default can't bypass it either.
+    const diskMax = overDiskSchemaMax(body.disk_gb, !!raw.root_volume);
+    if (diskMax != null) {
+      return c.json({
+        error: `disk_gb=${body.disk_gb} is past the largest disk this sandbox can have (${diskMax} GB${raw.root_volume ? '' : '; a sandbox whose root disk is a volume (root_volume) can have more'})`,
+        code: 'spec_over_tier_cap', field: 'disk_gb', requested: body.disk_gb, cap: diskMax,
+      }, 400);
+    }
     if (auth.role !== 'admin') {
-      const over = overSpecCap(auth.orgId, body.cpu, body.ram_mb, body.disk_gb);
+      const over = overSpecCap(auth.orgId, body.cpu, body.ram_mb, body.disk_gb, !!raw.root_volume);
       if (over) return c.json({
         error: `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap}) — request a smaller sandbox or ask the operator to raise your tier`,
         code: 'spec_over_tier_cap', field: over.field, requested: over.value, cap: over.cap,
@@ -7349,13 +7426,40 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const body = z.object({
       cpu:     z.number().int().min(1).max(16).optional(),
       ram_mb:  z.number().int().min(128).max(32768).optional(),
-      disk_gb: z.number().int().min(1).max(100).optional(),
+      disk_gb: z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
+      // The size this sandbox's disk may grow to by itself when it is nearly
+      // full (diskGrow.ts autogrowMaxGb); 0 turns that off.
+      disk_autogrow_max_gb: z.number().int().min(0).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
     }).parse(await c.req.json());
-    if (body.cpu == null && body.ram_mb == null && body.disk_gb == null) {
-      return err(c, 400, 'bad_request', 'provide at least one of cpu, ram_mb, disk_gb');
+    if (body.cpu == null && body.ram_mb == null && body.disk_gb == null && body.disk_autogrow_max_gb == null) {
+      return err(c, 400, 'bad_request', 'provide at least one of cpu, ram_mb, disk_gb, disk_autogrow_max_gb');
     }
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A sandbox whose root disk is a volume: its disk grows live into the
+    // device it booted on (diskGrow.ts), or at its next start.
+    const rootVol = await (await import('../vol/rootVolume')).isRootSandbox(id);
+    if (body.disk_gb != null) {
+      const diskMax = overDiskSchemaMax(body.disk_gb, rootVol);
+      if (diskMax != null) {
+        return err(c, 400, 'spec_over_tier_cap', `disk_gb=${body.disk_gb} is past the largest disk this sandbox can have (${diskMax} GB)`, { field: 'disk_gb', requested: body.disk_gb, cap: diskMax });
+      }
+    }
+    if (body.disk_autogrow_max_gb != null) {
+      const cap = rootVol ? rootDiskCapGb(sbx.orgId) : orgSpecLimits(sbx.orgId).maxDiskGb;
+      if (body.disk_autogrow_max_gb > cap) {
+        return err(c, 400, 'spec_over_tier_cap', `disk_autogrow_max_gb=${body.disk_autogrow_max_gb} exceeds your plan's per-sandbox disk limit (${cap})`, { field: 'disk_autogrow_max_gb', requested: body.disk_autogrow_max_gb, cap });
+      }
+      await db.execute(sqlExpr`
+        UPDATE ${sandboxes}
+           SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('diskAutogrow', jsonb_build_object('maxGb', ${body.disk_autogrow_max_gb}::int))
+         WHERE id = ${id} AND deleted_at IS NULL`);
+      invalidateSbx(id);
+      if (body.cpu == null && body.ram_mb == null && (body.disk_gb == null || body.disk_gb === sbx.diskGb)) {
+        await audit(auth, 'sandbox.resize', `${id} disk autogrow up to ${body.disk_autogrow_max_gb}g`, c);
+        return c.json({ id, state: sbx.state, cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: sbx.diskGb, disk_autogrow_max_gb: body.disk_autogrow_max_gb, applies_at: 'now' });
+      }
+    }
     // resize cold-boots from the sandbox's OWN overlay (rootfs), so it works on
     // any box whose disk is intact — not just a cleanly-stopped one. A
     // 'failed-start' box (a resume whose stop-snap was lost, or a boot that
@@ -7373,7 +7477,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // hostLiveResizeEnabled).
     if (live && computeChange) {
       const { hostLiveResizeEnabled, hostMetadataOf } = await import('../liveResize');
-      const rootVol = await (await import('../vol/rootVolume')).isRootSandbox(id);
       if (!sbx.hostId || !hostLiveResizeEnabled(await hostMetadataOf(sbx.hostId), rootVol)) {
         return err(c, 409, 'sandbox_not_resizable', 'a running sandbox can only grow disk_gb; stop it to change cpu or ram_mb', { state: sbx.state });
       }
@@ -7427,7 +7530,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Per-sandbox SIZE ceiling for the org's tier — same cap as create, so a resize
     // can't grow a box past the tier limit (admins bypass).
     if (auth.role !== 'admin') {
-      const over = overSpecCap(auth.orgId, newCpu, newRam, newDisk);
+      const over = overSpecCap(auth.orgId, newCpu, newRam, newDisk, rootVol);
       if (over) return err(c, 400, 'spec_over_tier_cap', `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap})`, { field: over.field, requested: over.value, cap: over.cap });
       // Growing + booting this box re-enters the org pool at its NEW size (it's stopped
       // now, so not yet counted — exclude it defensively and add the new size).
@@ -7442,7 +7545,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (newDisk !== sbx.diskGb) {
         return err(c, 400, 'one_live_change', 'change cpu/ram_mb and disk_gb of a running sandbox in separate /resize requests');
       }
-      const rootVol = await (await import('../vol/rootVolume')).isRootSandbox(id);
       const { resizeRunningCompute } = await import('../liveResize');
       const r = await resizeRunningCompute({
         id, orgId: sbx.orgId, hostId: sbx.hostId!, cpu: sbx.cpu, ramMb: sbx.ramMb,
@@ -7486,10 +7588,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // A root-volume sandbox holds nothing on a host while stopped and every
     // start is a cold boot: cpu and ram take effect at the next start. Its
-    // disk is the volume, which cannot grow yet.
-    if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
+    // disk grows live while it runs (into the device it booted on), or at its
+    // next start (diskGrow.ts).
+    if (rootVol) {
+      if (live) return await growRootDiskLive(c, auth, sbx, newDisk);
       if (newDisk !== sbx.diskGb) {
-        return err(c, 409, 'root_volume', 'disk_gb cannot change for a sandbox whose root disk is a volume yet; fork it into a new sandbox with a larger disk_gb');
+        const { growStoppedRootDisk } = await import('../diskGrow');
+        if (!await growStoppedRootDisk(id, sbx.diskGb, newDisk, { cpu: newCpu, ramMb: newRam })) {
+          return err(c, 409, 'operation_in_progress', 'sandbox is no longer stopped (concurrent start?)');
+        }
+        invalidateSbx(id);
+        await audit(auth, 'sandbox.resize', `${id} ${sbx.cpu}c/${sbx.ramMb}m/${sbx.diskGb}g -> ${newCpu}c/${newRam}m/${newDisk}g at next start`, c);
+        return c.json({ id, state: sbx.state, cpu: newCpu, ram_mb: newRam, disk_gb: newDisk, applies_at: 'next_start' });
       }
       const upd = await db.execute(sqlExpr`
         UPDATE ${sandboxes} SET cpu = ${newCpu}, ram_mb = ${newRam}

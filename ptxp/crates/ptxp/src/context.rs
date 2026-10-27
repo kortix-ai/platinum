@@ -79,7 +79,8 @@ pub async fn fleet_with(ctx: Option<&Ctx>, name: &str, limits: Option<&Value>) -
         _ => None,
     };
     let disk_warning = me.and_then(disk_warning_of);
-    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, reference, unavailable: false, sessions, node_share, spend, workspace, disk_warning }
+    let disk_autogrow_gb = me.and_then(|b| b.root_disk.as_ref()).and_then(|d| d.autogrow_max_gb);
+    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, reference, unavailable: false, sessions, node_share, spend, workspace, disk_warning, disk_autogrow_gb }
 }
 
 /// This box's `root_disk.warning` as the context file states it: the

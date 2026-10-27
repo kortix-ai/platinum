@@ -44,6 +44,8 @@ type req struct {
 	Op        string   `json:"op"`
 	Cmd       []string `json:"cmd,omitempty"`
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
+	// grow_rootfs_to: the root filesystem's new size in bytes.
+	Bytes int64 `json:"bytes,omitempty"`
 	// reconfigure_net params:
 	IP      string `json:"ip,omitempty"`
 	Mask    int    `json:"mask,omitempty"`
@@ -518,6 +520,8 @@ func handle(c net.Conn) {
 			out = doFreeTempSpace()
 		case "grow_rootfs":
 			out = doGrowRootfs() // growfs.go
+		case "grow_rootfs_to":
+			out = doGrowRootfsTo(r.Bytes) // growfs.go
 		case "cpu_online":
 			out = doCPUOnline() // compute.go
 		// Managed processes. Unlike exec, these outlive the connection that

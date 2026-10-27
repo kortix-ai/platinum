@@ -115,6 +115,11 @@ fn forwarded(name: &str) -> Vec<u16> {
 }
 
 /// `home  home-x at /home/dev, shared by every box · hook on · link on`.
+/// `disk  main2  80 GB, 12.8 GB free · grows by itself, live, up to 500 GB when 90% full`.
+fn disk_lines(list: &[DevBox]) -> Vec<String> {
+    list.iter().filter_map(|b| Some(format!("disk  {}  {}", b.name, b.root_disk.as_ref()?.size_line()?))).collect()
+}
+
 fn status_footer(list: &[DevBox]) -> String {
     if crate::autopilot::on_box() {
         let here = std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| std::fs::read_to_string(spec::BOX_NAME_FILE).unwrap_or_default().trim().to_string());
@@ -974,6 +979,9 @@ async fn status(g: &Global, wide: bool) -> anyhow::Result<i32> {
         for l in crate::ports_cmd::status_lines(&list.iter().map(|b| b.name.clone()).collect::<Vec<_>>()) {
             ptxp_ui::note(&l);
         }
+        for l in disk_lines(&list) {
+            ptxp_ui::note(&l);
+        }
         ptxp_ui::note(&status_footer(&list));
         if let Some(w) = crate::work::status_line(&c).await {
             ptxp_ui::note(&w);
@@ -1502,16 +1510,17 @@ fn parse_sessions(stdout: &str) -> (String, Vec<(String, String)>) {
 }
 
 async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
-    if a.disk.is_some() {
-        return Err(CliError::new("a box's disk cannot grow yet: root disks keep their size on Platinum today")
-            .hint("ptxp resize --cpu/--ram; for more disk, ptxp up <name> --disk N makes a bigger box")
-            .into());
+    if a.cpu.is_none() && a.ram.is_none() && a.disk.is_none() && a.autogrow.is_none() {
+        return Err(CliError::new("pass --cpu, --ram, --disk and/or --autogrow").hint("ptxp resize main --disk 200   ·   ptxp resize main --cpu 8 --ram 16g").code(2).into());
     }
-    if a.cpu.is_none() && a.ram.is_none() {
-        return Err(CliError::new("pass --cpu and/or --ram").hint("ptxp resize main --cpu 8 --ram 16g").code(2).into());
+    if a.disk.is_some() && (a.cpu.is_some() || a.ram.is_some()) {
+        return Err(CliError::new("grow the disk and change CPU or RAM in two commands").hint("ptxp resize main --disk 200, then ptxp resize main --cpu 8").code(2).into());
     }
     let c = ctx(g)?;
     let b = boxes::must(&c, a.name.as_deref()).await?;
+    if a.disk.is_some() || a.autogrow.is_some() {
+        return resize_disk(g, &c, &b, a.disk, a.autogrow).await;
+    }
     let running = b.is_running();
     let (to_cpu, to_ram) = (a.cpu.unwrap_or(b.cpu), a.ram.unwrap_or(b.ram_mb));
     let grow = to_cpu >= b.cpu && to_ram >= b.ram_mb;
@@ -1574,6 +1583,75 @@ async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
         v["ms"] = json!(t0.elapsed().as_millis() as u64);
         v["live"] = json!(live);
         json(&v)?;
+    }
+    Ok(0)
+}
+
+/// `ptxp resize --disk N` / `--autogrow`: the disk grows in place, live on a
+/// running box (nothing restarts, nothing is copied), else at its next start.
+async fn resize_disk(g: &Global, c: &Ctx, b: &boxes::DevBox, disk: Option<u32>, autogrow: Option<u32>) -> anyhow::Result<i32> {
+    let ui = Ui::new(silent(g), false, None);
+    if let Some(m) = autogrow {
+        let tk = ui.task(format!("Disk autogrow on {}", b.name));
+        match boxes::set_disk_autogrow(c, b, m).await {
+            Ok(()) => tk.ok(Some(&if m == 0 { "off".to_string() } else { format!("grows by itself, live, up to {m} GB when 90% full") })),
+            Err(e) => {
+                tk.fail(&short(&e));
+                ui.finish();
+                return Err(ptxp_api::Reported(1).into());
+            }
+        }
+    }
+    let Some(to) = disk else {
+        ui.finish();
+        return Ok(0);
+    };
+    if to < b.disk_gb {
+        ui.finish();
+        return Err(CliError::new(format!("{} has a {} GB disk; a disk only grows", b.name, b.disk_gb)).code(2).into());
+    }
+    if to == b.disk_gb {
+        ui.finish();
+        step_ok(g, "Disk", format!("{} is already {to} GB", b.name), None);
+        return Ok(0);
+    }
+    let tk = ui.task(format!("Growing {}'s disk", b.name));
+    tk.set(&format!("{} → {to} GB", b.disk_gb));
+    let t0 = Instant::now();
+    let r = boxes::grow_disk(c, b, to).await;
+    let how = match r {
+        Ok(boxes::DiskGrow::Now(_)) => {
+            let df = if b.is_running() {
+                exec::exec(c, b, "df -h / | tail -1 | awk '{print $2\" total, \"$4\" free\"}'", Duration::from_secs(20)).await.map(|r| r.stdout.trim().to_string()).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let df = if df.is_empty() { String::new() } else { format!(" ({df})") };
+            tk.ok(Some(&format!("{to} GB{df} · live, nothing restarted")));
+            "now"
+        }
+        Ok(boxes::DiskGrow::NextStart(why)) => {
+            tk.ok(Some(&format!("{to} GB at its next start · {why}")));
+            "next_start"
+        }
+        Ok(boxes::DiskGrow::Pending) => {
+            tk.ok(Some(&format!("{to} GB · asked; it lands within minutes, live (`ptxp status` shows it)")));
+            "pending"
+        }
+        Err(e) => {
+            tk.fail(&short(&e));
+            ui.finish();
+            if let Some(h) = e.chain().find_map(|c| c.downcast_ref::<ptxp_api::ApiError>()).and_then(crate::api_hint) {
+                ptxp_ui::eprintln_above(&format!("    {} {h}", paint(Tone::Dim, "→")))?;
+            } else {
+                ptxp_ui::eprintln_above(&format!("    {} the platform did not grow the disk; nothing was changed or restarted", paint(Tone::Dim, "→")))?;
+            }
+            return Err(ptxp_api::Reported(1).into());
+        }
+    };
+    ui.finish();
+    if g.output == Output::Json {
+        json(&json!({ "name": b.name, "disk_gb": to, "from_gb": b.disk_gb, "applies_at": how, "ms": t0.elapsed().as_millis() as u64 }))?;
     }
     Ok(0)
 }

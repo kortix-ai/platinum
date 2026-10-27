@@ -761,7 +761,7 @@ const CreateRequest: JSON = {
     pool_fallback: { type: 'string', enum: ['any', 'none'], default: 'any', description: "When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`." },
     cpu: { type: 'integer', minimum: 1, maximum: 16 },
     ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
-    disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+    disk_gb: { type: 'integer', minimum: 1, maximum: 1000, description: 'At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume).' },
     gpus: { type: 'integer', minimum: 0, maximum: 8 },
     env: { type: 'object', additionalProperties: { type: 'string' } },
     ssh_keys: { type: 'array', items: { type: 'string' } },

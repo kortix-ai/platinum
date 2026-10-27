@@ -18,11 +18,18 @@
 //     saved_at,       // last_commit_at, ISO, or null
 //     unsaved_bytes,  // dirty_bytes
 //     warning: null | { code, message, detail }
+//     // its size (2026-10-27, live grow; diskGrow.ts): absent from older control planes
+//     size_gb,          // disk_gb: the filesystem's size once its grow has landed
+//     max_gb,           // the largest it may grow to (its plan's root disk cap)
+//     autogrow_max_gb,  // it grows by itself up to this when nearly full; 0 = off
+//     used_pct, free_bytes, // the guest's last report of its root filesystem, or null
 //   }
 
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { db } from '../db/client';
-import { volumeMounts } from '../db/schema';
+import { sandboxes, volumeMounts } from '../db/schema';
+import { rootDiskCapGb } from '../config';
+import { autogrowMaxGb } from '../diskGrow';
 
 /** The mount row fields root_disk is derived from. */
 export type RootMountLike = {
@@ -43,7 +50,28 @@ export type RootDisk = {
   saved_at: string | null;
   unsaved_bytes: number;
   warning: RootDiskWarning | null;
+  size_gb?: number;
+  max_gb?: number;
+  autogrow_max_gb?: number;
+  used_pct?: number | null;
+  free_bytes?: number | null;
 };
+
+/** The sandbox fields the size half of root_disk is derived from. */
+export type RootSandboxLike = { orgId: string; diskGb: number; metadata: unknown };
+
+/** The size half of root_disk: how big the disk is, may become, and grows by itself to. */
+export function rootDiskSize(s: RootSandboxLike): Pick<RootDisk, 'size_gb' | 'max_gb' | 'autogrow_max_gb' | 'used_pct' | 'free_bytes'> {
+  const vm = (s.metadata as any)?.vmDisk;
+  const num = (v: unknown) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+  return {
+    size_gb: s.diskGb,
+    max_gb: Math.max(rootDiskCapGb(s.orgId), s.diskGb),
+    autogrow_max_gb: autogrowMaxGb(s.orgId, s.metadata, true),
+    used_pct: num(vm?.usedPct),
+    free_bytes: num(vm?.availBytes),
+  };
+}
 
 /** States in which the disk is live or still being saved, so an error means changes are at risk now. */
 const LIVE_STATES = new Set(['mounted', 'unflushed', 'pending', 'pulling']);
@@ -159,10 +187,11 @@ export async function rootDisksFor(sandboxIds: readonly string[]): Promise<Map<s
   const out = new Map<string, RootDisk>();
   const ids = [...new Set(sandboxIds.filter(Boolean))];
   if (!ids.length) return out;
-  const rows = await db.select(ROOT_COLUMNS).from(volumeMounts).where(and(
-    inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt),
-  ));
-  for (const r of rows) out.set(r.sandboxId, rootDiskView(r));
+  const rows = await db.select({ ...ROOT_COLUMNS, orgId: sandboxes.orgId, diskGb: sandboxes.diskGb, metadata: sandboxes.metadata })
+    .from(volumeMounts)
+    .innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+    .where(and(inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt)));
+  for (const r of rows) out.set(r.sandboxId!, { ...rootDiskView(r), ...rootDiskSize(r as RootSandboxLike) });
   return out;
 }
 

@@ -735,6 +735,50 @@ pub async fn resize(ctx: &Ctx, b: &DevBox, cpu: Option<u32>, ram_mb: Option<u32>
     r
 }
 
+/// How a disk grow went (`POST /resize {"disk_gb"}`, apps/api diskGrow.ts).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DiskGrow {
+    /// Grown live: the filesystem is the new size now (its bytes, when the host said).
+    Now(Option<u64>),
+    /// Kept: the box takes the size at its next start (the platform's reason).
+    NextStart(String),
+    /// Asked; the host has not answered yet (it is sent again until it lands).
+    Pending,
+}
+
+/// Grow a box's disk to `disk_gb`: live on a running box, at its next start
+/// on a stopped one. Never stops, restarts or copies the box.
+pub async fn grow_disk(ctx: &Ctx, b: &DevBox, disk_gb: u32) -> anyhow::Result<DiskGrow> {
+    let mut span = Span::start("box.grow_disk");
+    span.on_box(&b.name, &b.id, b.region.as_deref());
+    span.attr("disk_gb", disk_gb);
+    let r = async {
+        let c = ctx.client.for_origin(b.api_url.as_deref());
+        let path = format!("/v1/sandboxes/{}/resize", seg(&b.id)?);
+        let v: Value = c.post(&path).json(&serde_json::json!({ "disk_gb": disk_gb })).timeout(Duration::from_secs(90)).send().await?;
+        Ok(parse_disk_grow(&v))
+    }
+    .await;
+    ctx.client.record(span.end_with(&r));
+    r
+}
+
+fn parse_disk_grow(v: &Value) -> DiskGrow {
+    match v.get("applies_at").and_then(|x| x.as_str()) {
+        Some("now") => DiskGrow::Now(v.get("fs_bytes").and_then(|x| x.as_u64())),
+        Some("next_start") => DiskGrow::NextStart(s(v, &["message"]).unwrap_or_else(|| "it takes the new size at its next start".into())),
+        _ => DiskGrow::Pending,
+    }
+}
+
+/// Set how far a box's disk grows by itself when nearly full (0 = off).
+pub async fn set_disk_autogrow(ctx: &Ctx, b: &DevBox, max_gb: u32) -> anyhow::Result<()> {
+    let c = ctx.client.for_origin(b.api_url.as_deref());
+    let path = format!("/v1/sandboxes/{}/resize", seg(&b.id)?);
+    c.post(&path).json(&serde_json::json!({ "disk_autogrow_max_gb": max_gb })).send_unit().await?;
+    Ok(())
+}
+
 /// The box template, built from `spec` when missing (or `rebuild`), polled
 /// every 5 s until ready (30 min cap).
 pub async fn ensure_template(ctx: &Ctx, spec: &Value, rebuild: bool, sink: &dyn Sink) -> anyhow::Result<()> {
@@ -933,6 +977,16 @@ pub async fn settle_work(ctx: &Ctx, b: &DevBox) -> WorkMount {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_disk_grow_answer_says_when_it_lands() {
+        assert_eq!(parse_disk_grow(&json!({"applies_at":"now","disk_gb":200,"fs_bytes":214_748_364_800u64})), DiskGrow::Now(Some(214_748_364_800)));
+        assert_eq!(
+            parse_disk_grow(&json!({"applies_at":"next_start","message":"the root disk started on a 80 GB device; it grows to 200 GB at its next start"})),
+            DiskGrow::NextStart("the root disk started on a 80 GB device; it grows to 200 GB at its next start".into())
+        );
+        assert_eq!(parse_disk_grow(&json!({"applies_at":"pending"})), DiskGrow::Pending);
+    }
 
     #[test]
     fn the_work_rule() {

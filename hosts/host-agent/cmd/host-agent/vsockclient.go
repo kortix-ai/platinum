@@ -31,6 +31,8 @@ type guestReq struct {
 	Op        string   `json:"op"`
 	Cmd       []string `json:"cmd,omitempty"`
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
+	// Bytes: grow_rootfs_to's target size.
+	Bytes int64 `json:"bytes,omitempty"`
 }
 type guestResp struct {
 	OK            bool            `json:"ok"`

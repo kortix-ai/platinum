@@ -3139,6 +3139,7 @@ export interface operations {
                     pool_fallback?: "any" | "none";
                     cpu?: number;
                     ram_mb?: number;
+                    /** @description At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume). */
                     disk_gb?: number;
                     gpus?: number;
                     env?: {

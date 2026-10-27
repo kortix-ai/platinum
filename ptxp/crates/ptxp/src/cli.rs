@@ -404,12 +404,24 @@ pub struct ResizeArgs {
     /// RAM: 16g, 512m, or GB as a bare number up to 64 (16 = 16 GB).
     #[arg(long, value_parser = parse_ram)]
     pub ram: Option<u32>,
-    /// Grow the disk (GiB): a copy of the box on a larger disk.
+    /// Grow the disk to N GB: live on a running box (no restart, nothing
+    /// copied), at its next start on a stopped one. Disks only grow.
     #[arg(long)]
     pub disk: Option<u32>,
+    /// How far the disk grows by itself when it is 90% full: GB, or off.
+    #[arg(long, value_name = "GB|off", value_parser = parse_autogrow)]
+    pub autogrow: Option<u32>,
     /// No confirmation.
     #[arg(short, long)]
     pub yes: bool,
+}
+
+/// `--autogrow`: GB, or off (0).
+fn parse_autogrow(v: &str) -> Result<u32, String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "off" | "no" | "0" => Ok(0),
+        n => n.trim_end_matches("gb").trim_end_matches('g').parse::<u32>().map_err(|_| format!("{v}: a size in GB, or off")),
+    }
 }
 
 #[derive(Args, Debug, Default)]
