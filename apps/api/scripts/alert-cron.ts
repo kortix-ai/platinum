@@ -17,8 +17,11 @@
 //   - queue_backlog      : a pending command older than N min isn't being picked.
 //   - failed_commands    : finished_at bounds a recent failure burst.
 //   - host_disk          : allocation vs capacity, a capacity early-warning.
+//   - cp_root_disk       : THIS control-plane node's own root filesystem (statfs,
+//                          no DB), so it pages even when the database is down.
 
 import os from 'node:os';
+import { statfsSync } from 'node:fs';
 import postgres from 'postgres';
 import { initObservability, captureMessage, observabilityEnabled, flushSentry } from '../src/observability';
 import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
@@ -2084,6 +2087,61 @@ async function postAlerts(url: string, payload: unknown): Promise<void> {
   if (!res.ok) throw new Error(`webhook POST ${res.status}`);
 }
 
+// ── This control-plane node's own root disk ──────────────────────────────────
+// 2026-10-27: pt-cp's 17 GB root reached 98% (394 MB free) and nothing paged.
+// The upload spool refuses below 1 GiB free (fileUploadSpool.ts), so every
+// PUT /v1/sandboxes/:id/files answered 503 disk-short for every customer, and a
+// deploy writing onto that disk could have taken the API down. Every check
+// above reads the database; this one reads the node, so it is evaluated on
+// every tick, including one where the database is unreachable.
+const GiB = 1024 ** 3;
+export const CP_DISK_WARN_FREE_PCT = 15;
+export const CP_DISK_CRIT_FREE_PCT = 8;
+/** Under this the upload spool (min free 1 GiB) is about to refuse uploads. */
+export const CP_DISK_CRIT_FREE_BYTES = 1.5 * GiB;
+
+export interface RootDisk { path: string; totalBytes: number; freeBytes: number }
+
+export function readRootDisk(path = '/'): RootDisk | null {
+  try {
+    const s = statfsSync(path);
+    return { path, totalBytes: Number(s.blocks) * Number(s.bsize), freeBytes: Number(s.bavail) * Number(s.bsize) };
+  } catch (e) {
+    console.error(`[alert-cron] statfs ${path} failed:`, (e as Error)?.message ?? e);
+    return null;
+  }
+}
+
+export function cpRootDiskAlerts(
+  disk: RootDisk | null,
+  host: string,
+  env: Record<string, string | undefined> = process.env,
+): Alert[] {
+  if (!disk || !(disk.totalBytes > 0)) return [];
+  const pct = (name: string, d: number) => {
+    const v = Number(env[name]);
+    return Number.isFinite(v) && v > 0 && v < 100 ? v : d;
+  };
+  const warnPct = pct('PT_ALERT_CP_DISK_WARN_FREE_PCT', CP_DISK_WARN_FREE_PCT);
+  const critPct = Math.min(warnPct, pct('PT_ALERT_CP_DISK_CRIT_FREE_PCT', CP_DISK_CRIT_FREE_PCT));
+  const freePct = (disk.freeBytes / disk.totalBytes) * 100;
+  const critical = freePct < critPct || disk.freeBytes < CP_DISK_CRIT_FREE_BYTES;
+  if (!critical && freePct >= warnPct) return [];
+  const usedPct = Math.round(100 - freePct);
+  const gb = (b: number) => (b / GiB).toFixed(1);
+  return [{
+    // Per node: two nodes of one region share the delivery state, and each
+    // disk fills on its own.
+    key: `cp_root_disk:${host}`,
+    severity: critical ? 'critical' : 'warning',
+    // Used %, so the re-notify gate re-pages when it gets worse.
+    count: usedPct,
+    message: `control-plane node ${host}: ${disk.path} is ${usedPct}% used (${gb(disk.freeBytes)} GiB free of ${gb(disk.totalBytes)} GiB). `
+      + `File uploads refuse with 503 disk-short below 1 GiB free and a deploy needs room to write. `
+      + `Run cp-maintenance.yml (report, then apply) for this environment; grow the volume if the report shows live data.`,
+  }];
+}
+
 export interface RunDeps {
   post: (url: string, payload: unknown) => Promise<void>;
   // Raise into Better Stack. Returns false when error tracking isn't configured,
@@ -2097,6 +2155,8 @@ export interface RunDeps {
   home?: boolean;
   // Injected only so the tests do not have to wait out the real retry backoff.
   sleep?: (ms: number) => Promise<void>;
+  /** This node's root disk (main() passes statfs('/')); unset = not checked. */
+  rootDisk?: () => RootDisk | null;
 }
 
 /** Stamp cordonAlertedAt on every ready+cordoned host that has not been
@@ -2334,6 +2394,8 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail);
     }
   }
+  // The node's own disk, whatever the database said.
+  alerts.push(...cpRootDiskAlerts(deps.rootDisk?.() ?? null, (deps.host ?? (() => os.hostname()))()));
   if (alerts.length === 0) return alerts;
 
   // The re-notify gate. db_unreachable bypasses it deliberately: if the DB is
@@ -2472,7 +2534,7 @@ async function main() {
   // main already ignores. The event looked like a live queue fault, and nothing
   // in it pointed at the stale box.
   initObservability({ release: alertCronRelease(process.env.PT_SOURCE_VERSION) });
-  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts }); }
+  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/') }); }
   // A throw from sql.end() must not discard a successful run's result.
   finally { try { await sql.end({ timeout: 5 }); } catch {} }
 }

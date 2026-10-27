@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
   alertRegion, alertFingerprint,
-  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN,
+  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts,
   type Metrics, type Config,
 } from './alert-cron';
 
@@ -901,6 +901,15 @@ describe('run', () => {
     expect(sql.calls.every((q: string) => q === 'select 1')).toBe(true);
   });
 
+  test('a full control-plane root disk pages even when the database is down', async () => {
+    const sql = makeSql(['fail', 'fail', 'fail'], 'fail');
+    const { posts, deps: d } = deps();
+    const GiB = 1024 ** 3;
+    const alerts = await run(sql, webhookCfg, { ...d, rootDisk: () => ({ path: '/', totalBytes: 17 * GiB, freeBytes: 0.4 * GiB }) });
+    expect(alerts.map(a => a.key)).toEqual(['db_unreachable', 'cp_root_disk:cp-1']);
+    expect(posts[0].payload.alerts[1].severity).toBe('critical');
+  });
+
   test('all-clear stays silent', async () => {
     // fleetSlots is INVERTED — its healthy value is a big number, so the 'ok'
     // fallback of n:0 would mean a fleet with zero placement capacity and would
@@ -1331,4 +1340,33 @@ test('a sandbox stuck in stopping pages, and the page says where to look', () =>
 
 test('no sandbox stuck in stopping is silent', () => {
   expect(evaluate(zero, cfg).some((x) => x.key === 'stuck_stopping')).toBe(false);
+});
+
+describe('cp_root_disk — the control-plane node watches its own root filesystem', () => {
+  const GiB = 1024 ** 3;
+  const disk = (totalGb: number, freeGb: number) => ({ path: '/', totalBytes: totalGb * GiB, freeBytes: freeGb * GiB });
+
+  test('the 2026-10-27 pt-cp state (17 GB, 394 MB free) is critical and names the node', () => {
+    const [a] = cpRootDiskAlerts(disk(17, 0.385), 'pt-cp', {});
+    expect(a.severity).toBe('critical');
+    expect(a.key).toBe('cp_root_disk:pt-cp');
+    expect(a.count).toBe(98);
+    expect(a.message).toContain('pt-cp');
+  });
+
+  test('under 15% free warns; plenty free is silent', () => {
+    expect(cpRootDiskAlerts(disk(100, 12), 'n', {})[0].severity).toBe('warning');
+    expect(cpRootDiskAlerts(disk(100, 40), 'n', {})).toHaveLength(0);
+  });
+
+  test('under 8% free, or under the spool floor plus headroom, is critical', () => {
+    expect(cpRootDiskAlerts(disk(100, 7), 'n', {})[0].severity).toBe('critical');
+    // 12% of a small disk is still below 1.5 GiB: uploads are about to refuse.
+    expect(cpRootDiskAlerts(disk(10, 1.2), 'n', {})[0].severity).toBe('critical');
+  });
+
+  test('thresholds are tunable and an unreadable disk raises nothing', () => {
+    expect(cpRootDiskAlerts(disk(100, 20), 'n', { PT_ALERT_CP_DISK_WARN_FREE_PCT: '25' })).toHaveLength(1);
+    expect(cpRootDiskAlerts(null, 'n', {})).toHaveLength(0);
+  });
 });
