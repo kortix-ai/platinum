@@ -87,3 +87,31 @@ dbTest('an unflushed report without the figure keeps the unsaved bytes the row k
   await reportMount(hostId, m, { state: 'mounted', generation: 1, dirtyBytes: 0 });
   expect(await dirty(m)).toBe(0);
 });
+
+dbTest('a mount past entry 1024 of a complete list keeps the figure the host sends', async () => {
+  const { hostVolSave } = await import('./hostApi');
+  const late = await mount('mounted', 0);
+  const filler = Array.from({ length: 1099 }, (_, i) => ({ mountId: `mnt_filler${i}`, generation: 1, dirtyBytes: 0 }));
+  await hostVolSave(hostId, [...filler, { mountId: late, generation: 1, dirtyBytes: 40 * GIB }], true);
+  expect(await dirty(late)).toBe(40 * GIB);
+  await hostVolSave(hostId, [...filler, { mountId: late, generation: 1, dirtyBytes: 40 * GIB }], true);
+  expect(await dirty(late)).toBe(40 * GIB);
+});
+
+dbTest('a complete list that drops entries never reads an absent mount as saved', async () => {
+  const { hostVolSave, VOL_SAVE_MAX } = await import('./hostApi');
+  const absent = await mount('mounted', 9 * GIB);
+  await pg`UPDATE volume_mounts SET unsaved_since = now(), backpressure = true WHERE id = ${absent}`;
+  // An entry that names no mount: the absent one may be it.
+  await hostVolSave(hostId, [{ generation: 1, dirtyBytes: 1 }], true);
+  // A list past the cap: the absent one may be beyond it.
+  const over = Array.from({ length: VOL_SAVE_MAX + 1 }, (_, i) => ({ mountId: `mnt_over${i}`, generation: 1, dirtyBytes: 0 }));
+  await hostVolSave(hostId, over, true);
+  const [row] = await pg`SELECT dirty_bytes, unsaved_since, backpressure FROM volume_mounts WHERE id = ${absent}`;
+  expect(Number(row!.dirty_bytes)).toBe(9 * GIB);
+  expect(row!.unsaved_since).not.toBeNull();
+  expect(row!.backpressure).toBe(true);
+  // An entry that names the mount but does not parse still holds it.
+  await hostVolSave(hostId, [{ mountId: absent, generation: 'x' }], true);
+  expect(await dirty(absent)).toBe(9 * GIB);
+});

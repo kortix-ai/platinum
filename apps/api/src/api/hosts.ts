@@ -64,7 +64,7 @@ import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent } from '../vol/hostApi';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 
 // Ceiling on how long the CP will hold a command poll open. It must stay under the common
@@ -594,7 +594,7 @@ const HeartbeatBody = z.object({
   // Every writable mount's dirty bytes, and the single-writer mounts' unsaved
   // age (ptxp-v2 P1 work RPO); vol/hostApi.ts hostVolSave. volSaveAll: the
   // list holds every mount of the host, so an absent one has nothing unsaved.
-  volSave: z.array(z.unknown()).max(10_000).nullable().optional(),
+  volSave: z.array(z.unknown()).max(VOL_SAVE_MAX).nullable().optional(),
   volSaveAll: z.boolean().optional(),
   snapRepushV: z.number().int().min(0).max(1000).optional(),
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
