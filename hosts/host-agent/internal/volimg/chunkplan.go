@@ -1,6 +1,7 @@
 package volimg
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +37,10 @@ const (
 	// this is not sliced further; its unchanged units are stored again as
 	// pieces, so a cold read of a block stays a few requests.
 	maxInheritPacks = 16
+	// baseAhead bounds the base recipes a plan fetches at once. One at a
+	// time, a commit of many partly rewritten blocks waits a store round
+	// trip per block before it reads a byte of the next.
+	baseAhead = 32
 )
 
 // FileExtents is one regular file's data: its extents (file offset, image
@@ -55,7 +60,8 @@ type ChunkPlanIn struct {
 	// a changed block it does not report are the base's.
 	Dirty func(unit int64) bool
 	// Base returns the recipe the base image stores block blk with, or nil
-	// when the base block is not chunked (format 1, or a hole).
+	// when the base block is not chunked (format 1, or a hole). It is
+	// called from several goroutines at once (baseAhead).
 	Base func(blk int64) (*Recipe, error)
 	// Files are the commit's changed regular files.
 	Files []FileExtents
@@ -138,9 +144,29 @@ func PlanChunks(in ChunkPlanIn) (*ChunkPlan, error) {
 	}
 	blocks := append([]int64(nil), in.Blocks...)
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
-	for _, blk := range blocks {
-		if err := p.inherit(blk); err != nil {
-			return nil, err
+	// Only a block with unchanged units it has no source for needs its
+	// base; files() covered what it will, and each block's own inherit and
+	// pieces change nothing of another's.
+	todo := make([][]unitRun, len(blocks))
+	var want []int
+	if in.Base != nil {
+		for i, blk := range blocks {
+			if todo[i] = p.unchanged(blk); len(todo[i]) > 0 {
+				want = append(want, i)
+			}
+		}
+	}
+	nextBase, stop := readAhead(context.Background(), want, baseAhead, func(_ context.Context, i int) (*Recipe, error) {
+		return in.Base(blocks[i])
+	})
+	defer stop()
+	for i, blk := range blocks {
+		if len(todo[i]) > 0 {
+			rec, err := nextBase()
+			if err != nil {
+				return nil, fmt.Errorf("base recipe of block %d: %w", blk, err)
+			}
+			p.inherit(blk, todo[i], rec)
 		}
 		if err := p.pieces(blk); err != nil {
 			return nil, err
@@ -332,11 +358,8 @@ func (p *planner) layout(off, n int64, idx int, chunkOff uint32) {
 	}
 }
 
-// inherit gives the unchanged, uncovered units of blk their base spans.
-func (p *planner) inherit(blk int64) error {
-	if p.in.Base == nil {
-		return nil
-	}
+// unchanged lists the unchanged, uncovered units of blk.
+func (p *planner) unchanged(blk int64) []unitRun {
 	pb := p.blocks[blk]
 	var todo []unitRun
 	for i := 0; i < unitsPerBlock; i++ {
@@ -350,16 +373,16 @@ func (p *planner) inherit(blk int64) error {
 			todo = append(todo, unitRun{u: u, n: 1})
 		}
 	}
-	if len(todo) == 0 {
-		return nil
-	}
-	rec, err := p.in.Base(blk)
-	if err != nil {
-		return fmt.Errorf("base recipe of block %d: %w", blk, err)
-	}
+	return todo
+}
+
+// inherit gives the units in todo, the unchanged ones of blk, their spans in
+// rec, the base recipe of blk.
+func (p *planner) inherit(blk int64, todo []unitRun, rec *Recipe) {
 	if rec == nil || len(rec.Packs()) > maxInheritPacks {
-		return nil
+		return
 	}
+	pb := p.blocks[blk]
 	ci := make([]int, len(rec.Chunks))
 	for i := range ci {
 		ci[i] = -1
@@ -382,7 +405,6 @@ func (p *planner) inherit(blk int64) error {
 			p.plan.Stats.InheritedBytes += int64(b - a)
 		}
 	}
-	return nil
 }
 
 func (p *planner) inheritChunk(ref ChunkRef) int {

@@ -359,7 +359,7 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   WorkDisk: {
     type: 'object',
-    description: 'Whether a sandbox\'s exclusive work volume is saving (ptxp-v2: the precious /work).',
+    description: 'Whether a sandbox\'s exclusive work volume is saving (its single-writer data volume).',
     properties: {
       volume_id: { type: 'string' },
       mount_id: { type: 'string' },

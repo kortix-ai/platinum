@@ -144,7 +144,7 @@ func (volGuest) nativeCaps(ctx context.Context, sandboxID string) ([]string, err
 }
 
 func (volGuest) Freeze(ctx context.Context, sandboxID, serial string, hold time.Duration) error {
-	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: int(hold.Milliseconds())}, 10*time.Second)
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: int(hold.Milliseconds())}, vold.GuestFreezeTimeout)
 	if err != nil {
 		return err
 	}
@@ -154,8 +154,14 @@ func (volGuest) Freeze(ctx context.Context, sandboxID, serial string, hold time.
 	return nil
 }
 
+// Thaw waits 5 s for the guest, or until ctx's deadline when that is later:
+// a thaw after a freeze that timed out waits in the guest for that freeze.
 func (volGuest) Thaw(ctx context.Context, sandboxID, serial string) error {
-	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_thaw", Serial: serial}, 5*time.Second)
+	timeout := 5 * time.Second
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) > timeout {
+		timeout = time.Until(dl)
+	}
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_thaw", Serial: serial}, timeout)
 	if err != nil {
 		return err
 	}

@@ -1,7 +1,7 @@
 # Migrate this computer's development to PTXP
 
-The user pasted something like "Set me up on PTXP: follow
-https://platinum.dev/ptxp/migrate.md". From here you do everything: install
+The user pasted something like "Set me up on PTXP" (this prompt is also
+`ptxp migrate --print`). From here you do everything: install
 `ptxp`, sign them in (their only action is one click in the browser), agree
 with them which projects move, take over every credential and setting those
 projects need, and loop until each project runs cleanly on the box. Their part
@@ -48,7 +48,9 @@ and credentials; their dev servers reachable on `localhost`.
 ## 0. Install ptxp
 
 ```bash
-command -v ptxp || curl -fsSL https://platinum.dev/ptxp/install.sh | sh
+# PTXP is private: platinum.dev serves the installer and releases only to a key
+# of an org with PTXP, read from PLATINUM_API_KEY (never type it into a command).
+command -v ptxp || curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://platinum.dev/ptxp/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"   # this session only; the installer told the user's shell already
 ptxp --version
 ```

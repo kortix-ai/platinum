@@ -93,6 +93,12 @@ export async function performLogin(ctx: Ctx, args: any) {
     throw new CliError(`that key belongs to ${orgLabel(me)}, not "${wantedOrg}"; nothing was saved`,
       'pick the org on the authorize page (or switch to it in the dashboard sidebar), then run `pt login --org` again');
   }
+  // `ptxp login`: PTXP exists only for an org that has it (commands/box/gate.ts);
+  // any other org's key is refused before anything is stored.
+  if (process.env.PT_PROGRAM === 'ptxp') {
+    const { ptxpEnabled, ptxpUnavailable } = await import('./box/gate');
+    if (!ptxpEnabled(me)) throw ptxpUnavailable(me, 'nothing was saved');
+  }
   const credPath = setToken(profile, token);
   setProfileSettings(profile, { api_url: args['api-url'] as string | undefined });
   note(ctx, paint.green('✓') + ` logged in as ${me?.user?.email ?? me?.userId} @ ${me?.activeOrg?.name ?? me?.orgId}`

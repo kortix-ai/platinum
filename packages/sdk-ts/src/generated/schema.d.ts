@@ -1544,7 +1544,7 @@ export interface components {
             /** @description When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs. */
             expires_at: string | null;
         };
-        /** @description Whether a sandbox's exclusive work volume is saving (ptxp-v2: the precious /work). */
+        /** @description Whether a sandbox's exclusive work volume is saving (its single-writer data volume). */
         WorkDisk: {
             volume_id: string;
             mount_id: string;

@@ -1147,6 +1147,17 @@ impl<R: Remote> Session<'_, R> {
 
     async fn closed(&mut self, code: u16, reason: &str, reveal: &Reveal, tail: &[u8]) -> End {
         if self.ended {
+            // The holder's end while the machine goes down (its idle timer, a
+            // stop): its shells were stopped, the user did not exit. The window
+            // waits over the sleeping box instead of closing (prod 2026-10-28:
+            // an idle-stopped box closed its window with no word).
+            if let Ok(nb) = self.remote.peek(&self.b).await {
+                if matches!(nb.state, BoxState::Stopping | BoxState::Stopped | BoxState::Archived | BoxState::Paused) {
+                    self.ended = false;
+                    self.went_down = true;
+                    return End::Dropped;
+                }
+            }
             return End::Done(self.shell_ended());
         }
         match code {

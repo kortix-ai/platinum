@@ -1,4 +1,6 @@
-// /ptxp/install.sh — the ptxp installer: `curl -fsSL https://platinum.dev/ptxp/install.sh | sh`.
+// /ptxp/install.sh — the ptxp installer. PRIVATE: proxy.ts answers 404 unless
+// the caller's org has PTXP (lib/ptxp-access.ts), so it is fetched with the
+// caller's key: `curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" …`.
 // Served verbatim from the repo's ptxp/install.sh, read once when the route is
 // prerendered (force-static), so the script in git is the script users run and
 // a deploy is what changes it. The build runs in apps/web with the whole repo
@@ -15,9 +17,8 @@ export function GET() {
   return new Response(INSTALL_SH, {
     headers: {
       'content-type': 'text/plain; charset=utf-8',
-      // Browsers and proxies revalidate after 5 minutes; the CDN keeps the
-      // copy of this deploy (the next deploy replaces it).
-      'cache-control': 'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400',
+      // Per caller (proxy.ts decides who may have it): never in a shared cache.
+      'cache-control': 'private, no-store',
       'content-disposition': 'inline; filename="install.sh"',
     },
   });

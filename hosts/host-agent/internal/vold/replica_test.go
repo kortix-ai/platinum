@@ -237,7 +237,13 @@ func (e *replicaEnv) daemon() *Daemon {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	e.t.Cleanup(d.cancel)
+	e.t.Cleanup(func() {
+		d.cancel()
+		// Cancellation is not a join: a commit may still be writing mount state.
+		for _, m := range d.All() {
+			m.stopLoop()
+		}
+	})
 	if _, err := d.Recover(context.Background()); err != nil {
 		e.t.Fatal(err)
 	}

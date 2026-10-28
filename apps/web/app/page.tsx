@@ -143,7 +143,6 @@ export default async function Home() {
         <section id="readme" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
           <div className="pt-band">
             <span className="pt-label">README</span>
-            <a href="/ptxp" className="pt-band-meta" style={{ color: 'var(--pt-300)' }}>New · PTXP →</a>
           </div>
 
           <h1 className="pt-hero-h1">

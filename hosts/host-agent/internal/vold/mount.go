@@ -170,7 +170,10 @@ type Mount struct {
 	baseGen  atomic.Int64
 	baseWG   sync.WaitGroup
 	freezeMu sync.Mutex // one guest freeze sequence at a time
-	commitMu sync.Mutex // one commit in flight
+	// thawUnconfirmed: a thaw after a failed freeze timed out, and may still
+	// be queued in the guest (see freezeGuest). Guarded by freezeMu.
+	thawUnconfirmed bool
+	commitMu        sync.Mutex // one commit in flight
 	// switchMu is held by the commit in flight from its start until its
 	// epoch switch is done (the guest thawed): what a stream step's hold
 	// waits for (StreamHolderPrefix), not the rest of the commit.
@@ -227,6 +230,8 @@ type Mount struct {
 	// Mount. This one's reports are stale from then on (an "unmounted" from
 	// its drain would park the live mount the reopen just reported).
 	reopened atomic.Bool
+	// reportMu serializes report.
+	reportMu sync.Mutex
 	// fenced: the control plane refused this generation's commits for good
 	// (a root disk started elsewhere). It commits nothing more.
 	fenced atomic.Bool

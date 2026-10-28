@@ -7,7 +7,8 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { CliError } from '../../../context';
 import { paint, render } from '../../../output';
-import { GLOBAL_ARGS, handler } from '../../../util';
+import { GLOBAL_ARGS } from '../../../util';
+import { boxHandler as handler } from '../gate';
 import { SOCKET_PATH, type LinkOp } from './protocol';
 
 export function call(op: LinkOp, args?: Record<string, unknown>): Promise<any> {

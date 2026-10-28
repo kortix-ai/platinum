@@ -76,7 +76,7 @@ export const FAQ: { q: string; a: string }[] = [
   },
   {
     q: 'Who guides the onboarding?',
-    a: 'Your own coding agent, if you have one: paste "Set me up on PTXP: follow https://platinum.dev/ptxp/migrate.md" into Claude Code, Codex, opencode or pi. It shows you one plan and does it on your yes. Without an agent, ptxp shows the same plan in the terminal: one Enter, and every choice can be changed with e or a flag.',
+    a: 'Your own coding agent, if you have one: paste "Set me up on PTXP: run `ptxp migrate --print` and follow it" into Claude Code, Codex, opencode or pi. It shows you one plan and does it on your yes. Without an agent, ptxp shows the same plan in the terminal: one Enter, and every choice can be changed with e or a flag.',
   },
   {
     q: 'What happens to my credentials?',

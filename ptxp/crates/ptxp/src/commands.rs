@@ -598,6 +598,14 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
     let Some(cmd) = cli.command else { return bare(&cli.global, cli.no_agent, cli.agent.as_deref()).await };
     let op = cmd.op();
     let networked = cmd.needs_auth();
+    // PTXP is only for an org that has it (auth::require_ptxp): checked before
+    // the command reads or creates anything. Not signed in at all is the
+    // command's own error, as before.
+    if networked {
+        if let Ok(c) = ctx(&g) {
+            auth::require_ptxp(&c).await?;
+        }
+    }
     let span = ptxp_metrics::span(op);
     let r = dispatch(&g, cmd).await;
     let r = span.result(r);
@@ -773,6 +781,9 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
         upgrade_here();
     }
     if !interactive {
+        if let Ok(c) = ctx(g) {
+            auth::require_ptxp(&c).await?;
+        }
         return status(g, false, false, false).await;
     }
     let c = match ctx(g) {
@@ -783,6 +794,8 @@ async fn bare(g: &Global, no_agent: bool, agent: Option<&str>) -> anyhow::Result
         }
         Err(e) => return Err(e),
     };
+    // The first run, and every bare `ptxp`: PTXP before anything is read or made.
+    auth::require_ptxp(&c).await?;
     let tk = Ui::new(false, false, None).task("Your computer");
     let list = boxes::list(&c).await;
     tk.clear();
