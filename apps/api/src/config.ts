@@ -1074,6 +1074,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'placement.start_admission_wait_ms': { type: 'number', default: 30000, min: 0, max: 120000, category: 'placement', description: 'Longest a resident /start waits for a start slot before it is relocated (when eligible) or answered 503 + Retry-After. Capped by the call\'s wait_timeout_ms.' },
   'placement.start_admission_max_queue': { type: 'number', default: 64, min: 1, max: 4096, category: 'placement', description: 'Waiters per host beyond which a resident /start is answered 503 + Retry-After at once (bounded queue).' },
   'placement.prefer_polling_hosts': { type: 'boolean', default: false, category: 'placement', description: 'In new-placement, break ties toward a host that is RIGHT NOW holding an open command long-poll (commandWake waiter registry), ranked below the locality keys and above the queue-depth/RAM lottery. A create\'s post-commit wakeHost() only lands if its chosen host has an armed waiter; a host mid-execution of a heavy byte-mover (backup) is between polls, misses the wake, and the create waits a whole poll window (prod 2026-10-14: create pickup p50 0.7s but p90 10.6s / max 74s — the tail is creates whose host was not polling, NOT advisory-lock serialization, which a dev burst measures at ~10ms/tx). Steers creates to hosts that will claim them immediately. A reorder only, never a filter: no host is excluded, so it cannot empty the fleet; a no-op when all or no hosts are polling. Read per-call so it retunes live like ram_alloc_ratio; default OFF.' },
+  'placement.reserve_before_spawn_tx': { type: 'boolean', default: false, category: 'placement', description: 'PERF: reserve the create\'s host capacity in its own short statement BEFORE the spawn transaction, instead of inside it. Inside, schedule()\'s UPDATE hosts holds the chosen host\'s row lock until COMMIT, so every create placed on that host waits for the one ahead of it to finish its writes and commit; prod 2026-10-28 [create-timing]: schedule p50 519 ms / p90 3.7 s on the one-host fast pool (74-114 ms elsewhere). Reserved first, the lock lasts one statement; the reservation is released if the create does not commit, and the reconciler\'s every-cycle recompute reclaims one a crash leaks. Only the unpinned path (no worker, template not host-pinned); pinned creates are unchanged. OFF (default) = current behaviour.' },
 };
 
 // Key constants so wiring code can't typo a key (a typo would silently read the
@@ -1253,6 +1254,7 @@ export const K = {
   WARM_SPARE_HOSTS: 'placement.warm_spare_hosts',
   UNARCHIVE_HOME_SPILL_MAX: 'placement.unarchive_home_spill_max',
   PREFER_POLLING_HOSTS: 'placement.prefer_polling_hosts',
+  SPAWN_RESERVE_BEFORE_TX: 'placement.reserve_before_spawn_tx',
   START_RELOCATE_ON_CAPACITY: 'placement.start_relocate_on_capacity',
   START_ADMISSION_QUEUE: 'placement.start_admission_queue',
   START_ADMISSION_SLOTS: 'placement.start_admission_slots',

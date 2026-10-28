@@ -63,7 +63,8 @@ import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity, residentStartFits,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions,
-  reconcileHostCapacity, newCapacityReconcileDeferral,
+  reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, placeReserved,
+  type CapacityReconcileDeferral,
   templateDirFromRootfsPath, templateLocalityFor,
   resumeHostHops, resumeFlapHostCap,
   hostInflightUnarchiveCount, unarchiveHomeSpillMax,
@@ -3944,9 +3945,78 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       inflightGated = adm.gated;
     }
 
+    // Template-locality hint: extract the on-disk dir name from the
+    // template's rootfsPath (".../<dirName>/rootfs.ext4") so the scheduler
+    // can prefer hosts that already have the rootfs materialized. Saves
+    // both the materialize delay AND replication storage cost across the
+    // fleet — popular templates stay clustered on the hosts already
+    // serving them; cold templates only land where actually needed.
+    const preferTemplateDir = templateDirFromRootfsPath(tpl.rootfsPath);
+    // Warm-snapshot locality: a stateful template forks sub-second ONLY on
+    // a host that already carries its warm snapshot — anywhere else it
+    // cold-boots for seconds. While a (re)baked snapshot propagates host by
+    // host, this keeps spawns landing on the warm hosts instead of playing
+    // the lottery. Resource shape must match the snapshot's, same gate the
+    // restore path applies below.
+    const poolPref = snapshotConfigForTemplate(tpl.name, tpl.id);
+    const preferSnapshotName =
+      poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
+        // A stateful cfg is resolved by id, so its templateId is tpl.id by
+        // construction; re-assert before steering placement at its snapshot so
+        // locality can never point a spawn at another org's warm host.
+        && poolPref.templateId === tpl.id
+        && poolPref.cpu === body.cpu && poolPref.ramMb === body.ram_mb && poolPref.diskGb === body.disk_gb
+        ? poolPref.snapshotName : null;
+    const minSecretPolicyV = attachSet.length ? SECRETS_WIRE_VERSION : 0;
+    // The unpinned placement request. ONE builder for the early reservation
+    // below and the in-transaction schedule(), so the two can never ask for
+    // different hosts.
+    const unpinnedPlacement = (defer: CapacityReconcileDeferral | undefined, roomiest: string | null) => ({
+      cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb,
+      gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
+      preferTemplateId: tpl.id,
+      // Only hosts that boot the guest kernel this template was built
+      // with (guestKernel.ts). Null for templates from before it was
+      // recorded: no constraint.
+      guestKernel: tpl.guestKernel,
+      preferSnapshotName, minSecretPolicyV, runtime,
+      ...mountNeeds,
+      pool: reqPool, poolFallback: reqPoolFallback,
+      deferCapacityReconcile: defer,
+      // A Worker's first cell (a later one is pinned above) sets the host
+      // every later one joins: it goes to the roomiest one, not where the
+      // template already is nor where the queue is shortest (dev
+      // 2026-10-20: a 93-99%-allocated host beside a 250 GB empty one).
+      ...(worker !== null ? { preferTemplateDir: null, preferTemplateId: null, preferHostIds: roomiest ? [roomiest] : null } : {}),
+    });
+    // RESERVED BEFORE THE TRANSACTION (placement.reserve_before_spawn_tx).
+    //
+    // schedule() inside the spawn transaction takes the chosen host's row lock
+    // with its UPDATE hosts and holds it until COMMIT, so every create placed on
+    // that host waits for the one ahead of it to finish its writes and commit.
+    // Prod 2026-10-28 ([create-timing], 30 min): schedule p50 519 ms / p90 3.7 s
+    // on the one-host fast pool, 74-114 ms p50 elsewhere; a whole CI burst lands
+    // on that one row. Run first as its own statement, the reservation is the
+    // same SELECT .. FOR UPDATE + UPDATE (so a burst still spreads: the next
+    // create sees this allocation committed) but its lock ends when it returns.
+    //
+    // Only the unpinned path: no worker (its host comes from workerFleetHost
+    // inside the transaction) and no host-pinned template. The vsock cid is
+    // still drawn inside the transaction, so a collision retry re-draws it.
+    // A create that does not commit gives the reservation back (below and in
+    // the finally); one a crash strands is reclaimed by the reconciler, which
+    // recomputes every host's allocation from its live sandboxes each cycle.
+    const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);
+    let early: { id: string; pool: string } | null | undefined;
+    let earlyKept = false;
+
     timing.mark('pre');
     try {
     while (true) {
+    if (reserveEarly) {
+      early = await reserveHost(unpinnedPlacement(undefined, null));
+      timing.mark('reserve');
+    }
     // Bounded concurrency for the spawn transaction — see spawnAdmission.ts.
     // Wraps the ENTIRE transaction, not a part of it: what has to be bounded is
     // how many requests hold a pooled connection at once, and that begins at
@@ -4092,31 +4162,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         pinnedHostId = tpl.hostId;
       }
 
-      // Template-locality hint: extract the on-disk dir name from the
-      // template's rootfsPath (".../<dirName>/rootfs.ext4") so the scheduler
-      // can prefer hosts that already have the rootfs materialized. Saves
-      // both the materialize delay AND replication storage cost across the
-      // fleet — popular templates stay clustered on the hosts already
-      // serving them; cold templates only land where actually needed.
-      const preferTemplateDir = templateDirFromRootfsPath(tpl.rootfsPath);
-      // Warm-snapshot locality: a stateful template forks sub-second ONLY on
-      // a host that already carries its warm snapshot — anywhere else it
-      // cold-boots for seconds. While a (re)baked snapshot propagates host by
-      // host, this keeps spawns landing on the warm hosts instead of playing
-      // the lottery. Resource shape must match the snapshot's, same gate the
-      // restore path applies below.
-      const poolPref = snapshotConfigForTemplate(tpl.name, tpl.id);
-      const preferSnapshotName =
-        poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
-          // A stateful cfg is resolved by id, so its templateId is tpl.id by
-          // construction; re-assert before steering placement at its snapshot so
-          // locality can never point a spawn at another org's warm host.
-          && poolPref.templateId === tpl.id
-          && poolPref.cpu === body.cpu && poolPref.ramMb === body.ram_mb && poolPref.diskGb === body.disk_gb
-          ? poolPref.snapshotName : null;
-      const minSecretPolicyV = attachSet.length ? SECRETS_WIRE_VERSION : 0;
       const roomiest = worker !== null && !pinnedHostId ? await roomiestCellHost(tx) : null;
-      const placement = pinnedHostId
+      const placement = early !== undefined
+          ? (early ? await placeReserved(early, tx) : null)
+        : pinnedHostId
           ? await scheduleOnHost(pinnedHostId, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb,
             gpus: body.gpus, minSecretPolicyV, runtime,
@@ -4128,24 +4177,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             pools: poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }),
             deferCapacityReconcile: deferral,
           }, tx)
-        : await schedule({
-            cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb,
-            gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
-            preferTemplateId: tpl.id,
-            // Only hosts that boot the guest kernel this template was built
-            // with (guestKernel.ts). Null for templates from before it was
-            // recorded: no constraint.
-            guestKernel: tpl.guestKernel,
-            preferSnapshotName, minSecretPolicyV, runtime,
-            ...mountNeeds,
-            pool: reqPool, poolFallback: reqPoolFallback,
-            deferCapacityReconcile: deferral,
-            // A Worker's first cell (a later one is pinned above) sets the host
-            // every later one joins: it goes to the roomiest one, not where the
-            // template already is nor where the queue is shortest (dev
-            // 2026-10-20: a 93-99%-allocated host beside a 250 GB empty one).
-            ...(worker !== null ? { preferTemplateDir: null, preferTemplateId: null, preferHostIds: roomiest ? [roomiest] : null } : {}),
-          }, tx);
+        : await schedule(unpinnedPlacement(deferral, roomiest), tx);
       timing.mark('schedule');
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId, workerHost }; return; }
 
@@ -4186,7 +4218,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // (423), but refusing there means booting a box that can never work;
       // refusing here means never placing it wrong in the first place.
       if (attachSet.length && !hostSupportsSecrets(hostRow)) {
-        await releaseCapacity(
+        // An early reservation is not part of this transaction: returned after it.
+        if (early === undefined) await releaseCapacity(
           placement.hostId, body.cpu, body.ram_mb, placeDiskGb, body.gpus, tx,
         );
         outcome = { kind: 'secrets_unsupported', hostId: placement.hostId };
@@ -4203,7 +4236,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // had been rolled. Agents advertise `metadata.netPolicyV`; anything less
       // than the version this policy needs means "do not place here".
       if (netPolicy && !hostSupportsPolicy(hostRow?.metadata, netPolicy)) {
-        await releaseCapacity(
+        if (early === undefined) await releaseCapacity(
           placement.hostId, body.cpu, body.ram_mb, placeDiskGb, body.gpus, tx,
         );
         outcome = { kind: 'policy_unsupported', hostId: placement.hostId };
@@ -4580,6 +4613,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Committed with the sandbox INSERT, so the admission was deleted with it.
     // Any other outcome committed nothing that holds the slot.
     if (outcome?.kind === 'cold') inflightAdmissionConsumed = true;
+    // The early reservation became the committed sandbox's allocation; any other
+    // outcome committed no sandbox, so it is returned now.
+    if (outcome?.kind === 'cold') earlyKept = true;
+    else if (early) {
+      await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
+      early = undefined;
+    }
     // THE DEFERRED RECOMPUTE, run here and only here: the transaction has ended,
     // so the advisory lock is released and this request holds no pooled
     // connection. Retry the whole admission once — a leaked allocation dropped
@@ -4662,6 +4702,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // now: a refusal from inside the transaction, a shed, an error. Awaited,
       // so the next create from this org already sees the slot free.
       if (inflightAdmissionId && !inflightAdmissionConsumed) await releaseInflight(inflightAdmissionId);
+      // Thrown out of the transaction (a unique violation, a busy shed, a
+      // collision past its retries): nothing committed, so nothing holds it.
+      if (early && !earlyKept) await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
     }
 
     // POST-COMMIT WAKE. The sandbox.create/restore_clone enqueue above runs INSIDE the

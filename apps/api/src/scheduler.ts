@@ -948,8 +948,7 @@ export async function templateLocalityFor(templateId: string | null | undefined)
   };
 }
 
-export async function schedule(
-  req: {
+export type ScheduleRequest = {
     cpu: number; ramMb: number; diskGb: number;
     gpus?: number; region?: string | null;
     // Template's on-disk dir name (e.g. "kortix-computer" or "org_XYZ__inline-abc").
@@ -1027,9 +1026,20 @@ export async function schedule(
     // Relocation callers pass the sandbox's stored request (poolPlacementOf).
     pool?: string | null;
     poolFallback?: PoolFallback | null;
-  },
-  tx?: DBOrTx,
-): Promise<Placement | null> {
+};
+
+/**
+ * Choose a host and reserve the request's capacity on it (the hosts row's
+ * *_allocated counters); no vsock cid. schedule() is this plus the cid.
+ *
+ * The reservation is one statement -- SELECT .. FOR UPDATE + UPDATE hosts --
+ * so its row lock lasts as long as the transaction it runs in. Without `tx` it
+ * is its own autocommit statement and the lock is released the moment it
+ * returns; inside a transaction it is held until COMMIT, and every other create
+ * placed on the same host waits for it. See the create path's
+ * placement.reserve_before_spawn_tx for why that difference matters.
+ */
+export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ id: string; pool: string } | null> {
   const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
   // Resolve the requested region (public region like 'eu-west', or a legacy raw
@@ -1093,8 +1103,21 @@ export async function schedule(
     row = await tryTiers();
     if (!row) return null;
   }
-  const vsockCid = requiredVsockCid ?? await allocVsockCid(row.id, tx);
-  return { hostId: row.id, vsockCid, pool: row.pool };
+  return row;
+}
+
+export async function schedule(req: ScheduleRequest, tx?: DBOrTx): Promise<Placement | null> {
+  const row = await reserveHost(req, tx);
+  if (!row) return null;
+  if (req.requiredVsockCid != null) return { hostId: row.id, vsockCid: req.requiredVsockCid, pool: row.pool };
+  return placeReserved(row, tx);
+}
+
+/** The placement for a host reserveHost() already reserved: draws its vsock cid
+ *  in `tx` -- the create transaction, whose withRetry(isVsockCidCollision)
+ *  re-draws it on a collision, exactly as for schedule(). */
+export async function placeReserved(row: { id: string; pool: string }, tx?: DBOrTx): Promise<Placement> {
+  return { hostId: row.id, vsockCid: await allocVsockCid(row.id, tx), pool: row.pool };
 }
 
 // Place a sandbox on a SPECIFIC host (capacity-checked) — used by the warm
