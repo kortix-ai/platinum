@@ -465,3 +465,27 @@ func TestScratchMountScriptNeverFormatsADiskThatMayHoldData(t *testing.T) {
 		}
 	})
 }
+
+// The fork copy's argv is one cp accepts: the old --sparse=always beside
+// --reflink=always is refused by GNU cp before it copies anything. On a
+// filesystem without reflink the copy fails for that reason only.
+func TestScratchCopyArgvIsAcceptedByCp(t *testing.T) {
+	if _, err := exec.LookPath("cp"); err != nil {
+		t.Skip("no cp")
+	}
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "a.img"), filepath.Join(dir, "b.img")
+	if err := os.WriteFile(src, []byte("scratch"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argv := scratchCopyArgv(src, dst)
+	out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput()
+	if strings.Contains(string(out), "can be used only") || strings.Contains(string(out), "invalid") {
+		t.Fatalf("cp refuses the copy's arguments: %s", out)
+	}
+	if err == nil {
+		if b, _ := os.ReadFile(dst); string(b) != "scratch" {
+			t.Fatalf("copied %q", b)
+		}
+	}
+}

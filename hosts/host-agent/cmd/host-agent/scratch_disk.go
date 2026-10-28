@@ -151,7 +151,7 @@ func scratchPrepare(sandboxID string, spec *scratchSpec) (fresh bool, err error)
 		src := scratchPath(spec.From)
 		if _, err := os.Stat(src); err == nil {
 			scratchSyncGuest(spec.From)
-			if out, _, _, err := runReflink("scratch fork "+spec.From+"→"+sandboxID, false, "cp", "--reflink=always", "--sparse=always", src, tmp); err != nil {
+			if out, _, _, err := runReflink("scratch fork "+spec.From+"→"+sandboxID, false, scratchCopyArgv(src, tmp)...); err != nil {
 				log.Printf("[scratch] %s: reflink copy of %s failed, starting empty: %v %s", sandboxID, spec.From, err, strings.TrimSpace(string(out)))
 				_ = os.Remove(tmp)
 			} else {
@@ -229,6 +229,14 @@ func scratchGrowFS(sandboxID, path string) {
 	if out, err := exec.CommandContext(ctx, "resize2fs", path).CombinedOutput(); err != nil {
 		log.Printf("[scratch] %s: resize2fs: %v %s (left at its size)", sandboxID, err, strings.TrimSpace(string(out)))
 	}
+}
+
+// scratchCopyArgv is the same-host fork's copy: a reflink (instant, copy on
+// write, holes kept). Never with --sparse=always: GNU cp refuses that pair
+// ("--reflink can be used only with --sparse=auto"), and every fork's scratch
+// started empty (Development, 2026-10-28).
+func scratchCopyArgv(src, dst string) []string {
+	return []string{"cp", "--reflink=always", src, dst}
 }
 
 // scratchSyncGuest asks a running source guest to flush /scratch before its
