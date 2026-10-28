@@ -28,6 +28,8 @@ test('a create that does not commit returns the reservation, and only once', () 
   expect((handler.match(/if \(early === undefined\) await releaseCapacity\(/g) ?? []).length).toBe(2);
   // ...which returns it on any outcome but a committed cold create...
   expect(handler).toMatch(/if \(outcome\?\.kind === 'cold'\) earlyKept = true;\s+else if \(early\) \{\s+await releaseCapacity\(early\.id,[^;]+;\s+early = undefined;/);
-  // ...and the finally covers a throw out of the transaction.
-  expect(handler).toContain('if (early && !earlyKept) await releaseCapacity(early.id,');
+  // ...and the finally returns it only for a throw before any transaction
+  // began; after one began the commit may have landed, so it is kept.
+  expect(handler).toContain('if (early && !earlyKept && !spawnTxBegan) await releaseCapacity(early.id,');
+  expect(handler).toMatch(/timing\.mark\('slot_begin'\);\s+spawnTxBegan = true;/);
 });

@@ -4009,6 +4009,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);
     let early: { id: string; pool: string } | null | undefined;
     let earlyKept = false;
+    // Set once a spawn transaction has begun; see the finally.
+    let spawnTxBegan = false;
 
     timing.mark('pre');
     try {
@@ -4024,6 +4026,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // re-admits rather than holding its slot across the recompute.
     await withSpawnSlot(() => withRetry(() => db.transaction(async (tx) => {
       timing.mark('slot_begin');
+      spawnTxBegan = true;
       // Per-org, PER-REGION spawn serialization. Released automatically on
       // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
       // collisions cost one extra tx of wait — harmless.
@@ -4702,9 +4705,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // now: a refusal from inside the transaction, a shed, an error. Awaited,
       // so the next create from this org already sees the slot free.
       if (inflightAdmissionId && !inflightAdmissionConsumed) await releaseInflight(inflightAdmissionId);
-      // Thrown out of the transaction (a unique violation, a busy shed, a
-      // collision past its retries): nothing committed, so nothing holds it.
-      if (early && !earlyKept) await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
+      // A throw BEFORE any spawn transaction began (a busy shed in withSpawnSlot)
+      // committed nothing: return the reservation. A throw AFTER one began is
+      // ambiguous -- a COMMIT the database applied can still reach us as an error
+      // (CONNECTION_ENDED on the acknowledgement), and then a sandbox exists that
+      // this reservation is the only allocation for. Releasing it would undercount
+      // the host, which admits more than fits; keeping it overcounts until the
+      // reconciler's per-cycle recompute, which is the safe direction.
+      if (early && !earlyKept && !spawnTxBegan) await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
+      else if (early && !earlyKept) console.warn(`[spawn] reservation on ${early.id} kept after a spawn transaction threw; the reconciler's recompute settles it`);
     }
 
     // POST-COMMIT WAKE. The sandbox.create/restore_clone enqueue above runs INSIDE the
