@@ -484,6 +484,10 @@ struct Keep {
     rows: u16,
     saved: Instant,
     dirty: bool,
+    /// Written once more a save interval after the last activity: what a
+    /// keystroke started (a command with no output yet, the environment it
+    /// was given, a `cd`) is only there a moment later.
+    settle: bool,
     /// [`record::SAVE_EVERY`] (`$PTXP_HOLD_SAVE_MS` in tests).
     every: Duration,
 }
@@ -629,6 +633,7 @@ impl Server {
                 // The first output is written at once; nothing before it.
                 saved: Instant::now().checked_sub(record::SAVE_EVERY).unwrap_or_else(Instant::now),
                 dirty: false,
+                settle: false,
                 every: std::env::var("PTXP_HOLD_SAVE_MS").ok().and_then(|v| v.parse().ok()).map_or(record::SAVE_EVERY, Duration::from_millis),
             });
         }
@@ -639,7 +644,7 @@ impl Server {
     fn save(&mut self) {
         let Some(k) = &mut self.keep else { return };
         // Only what changed is written: an idle session costs the home volume nothing.
-        let due = k.dirty && k.saved.elapsed() >= k.every;
+        let due = (k.dirty || k.settle) && k.saved.elapsed() >= k.every;
         if !due {
             return;
         }
@@ -659,6 +664,7 @@ impl Server {
         };
         if k.writer.save(r, tail, self.pid as u32) {
             k.saved = Instant::now();
+            k.settle = k.dirty;
             k.dirty = false;
         }
     }

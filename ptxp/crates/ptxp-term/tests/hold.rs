@@ -319,3 +319,24 @@ fn the_server_records_the_directory_and_the_agent_in_the_foreground() {
     assert_eq!(r.cmd.as_ref().and_then(|c| c.first()).map(String::as_str), Some("claude"));
     frame(&mut c, KILL, &[]).unwrap();
 }
+
+/// A command typed with no output yet (and the environment it was given) is
+/// recorded too: one more save follows the last activity, though nothing
+/// happens after it (live 2026-10-28: `export NODE_ENV=e2e`, then `sleep
+/// 9999`, came back without NODE_ENV when the only save ran before `sleep`).
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_keystroke_started_is_recorded_though_nothing_follows() {
+    std::env::set_var("SHELL", "/bin/sh");
+    std::env::set_var("PTXP_HOLD_SAVE_MS", "300");
+    let d = tempfile::Builder::new().prefix("ptxp-hold-").tempdir_in("/tmp").unwrap();
+    let recs = tempfile::tempdir().unwrap();
+    let o = HoldOpts { session: "tab-s".into(), cols: 80, rows: 24, dir: Some("/".into()), from: None, records: Some(recs.path().to_path_buf()) };
+    let mut c = ensure(d.path(), &o).unwrap();
+    frame(&mut c, HELLO, &hello(None)).unwrap();
+    frame(&mut c, DATA, b"stty -echo; export NODE_ENV=quiet; sleep 60\n").unwrap();
+    wait_for("the command and its environment recorded", || {
+        record::load(recs.path(), "tab-s").is_some_and(|(r, _)| r.env.get("NODE_ENV").map(String::as_str) == Some("quiet") && r.cmd.as_ref().is_some_and(|c| c.first().map(String::as_str) == Some("sleep")))
+    });
+    frame(&mut c, KILL, &[]).unwrap();
+}
