@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/procspawn"
 )
 
 // DefaultHelper is where the installer puts pt-volfs.
@@ -249,7 +250,7 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		theirs.Close()
 		return nil, err
 	}
-	if err := startOnSpawnThread(cmd); err != nil {
+	if err := procspawn.Start(cmd); err != nil {
 		mine.Close()
 		theirs.Close()
 		return nil, fmt.Errorf("volfs: start %s: %w", helper, err)
@@ -303,38 +304,6 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		return nil, errors.New("volfs: short OPEN reply")
 	}
 	return v, nil
-}
-
-// spawnReqs feeds the one OS thread every helper is forked from.
-var (
-	spawnOnce sync.Once
-	spawnReqs chan spawnReq
-)
-
-type spawnReq struct {
-	cmd *exec.Cmd
-	err chan error
-}
-
-// startOnSpawnThread starts cmd from a thread that lives as long as the
-// process. Pdeathsig fires when the THREAD that forked the child exits, not
-// the process; the runtime runs goroutines on any thread, and a goroutine
-// that locks its thread and returns (a ublk queue, when its device stops)
-// takes the thread with it. A helper forked from such a thread was SIGKILLed
-// mid-walk, and its next call failed "write |1: broken pipe".
-func startOnSpawnThread(cmd *exec.Cmd) error {
-	spawnOnce.Do(func() {
-		spawnReqs = make(chan spawnReq)
-		go func() {
-			runtime.LockOSThread() // never unlocked: the thread must not end
-			for r := range spawnReqs {
-				r.err <- r.cmd.Start()
-			}
-		}()
-	})
-	r := spawnReq{cmd: cmd, err: make(chan error, 1)}
-	spawnReqs <- r
-	return <-r.err
 }
 
 // stderrTail forwards the helper's stderr and keeps its last bytes.
