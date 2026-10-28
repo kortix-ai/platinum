@@ -869,6 +869,17 @@ per running hour, 8c/16g ≈ $0.43.
   idle window (`auto_stop_minutes`, default 30 for extra boxes, 60 for `main`).
   Platinum bills allocation, not utilisation: shrinking idle boxes is what makes
   the bill follow real use.
+- **What keeps a box awake** (`ptxp_term::hold::activity`, read by `ptxp agent`
+  every 4 min): only real activity in a held session within the last 25 min:
+  input (a key, a paste, a window opened on it), output (≥ 1 KB in a minute),
+  or its processes working (≥ 3% of a core, or ≥ 16 KB/s read and written,
+  reaped children included). An open window, or `claude`, `vim` or a dev
+  server idle at its prompt, is not activity, so such a box sleeps within
+  25 min + its idle timer. No input in any session for 8 h lets a box sleep
+  whatever runs. A window over a box that went to sleep never wakes it: it
+  says so and waits for a key. A box that has run 12 h tells the computer
+  (a notification, with what it cost today); `ptxp status` and each window's
+  title show `$X today`.
 - **`ptxp usage`:** this period's spend (total, and compute, memory, disk,
   volumes, other from `/v1/billing/usage` `by_event`), per box
   (`?group=sandbox`), the run rate of the boxes running now (the org's own
