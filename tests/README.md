@@ -224,6 +224,10 @@ need a migrated database, and host tests need Linux capabilities.
     owned inference settlements to ship before comparing monetary totals.
     Preserve the exact prices and test deadlines; neither visible token rows
     nor an arbitrary change in the total proves settlement completion.
+39. Cache-race integration fixtures share a controlled monotonic clock across
+    queue budgets, cache age and admission overlays. Keep the 50ms caller budget
+    and real SQL/winner/loser assertions; slow fixture coordination must not
+    silently turn the functional cache test into an unrelated latency SLO.
 
 ## Running everything against a region
 

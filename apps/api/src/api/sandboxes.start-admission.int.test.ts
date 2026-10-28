@@ -11,7 +11,7 @@
 // against real Postgres; a stand-in host agent finishes each sandbox.start after a
 // short while, which is what frees a slot.
 
-import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
@@ -146,13 +146,31 @@ describe('resident /start on a CPU-saturated host', () => {
     const h = await host(98);
     const ids = [await stopped(h), await stopped(h)];
     const originalLoad = defaultAdmissionDeps.load;
+    const originalSleep = defaultAdmissionDeps.sleep;
+    // This is a cache/exclusion race, not a 50ms SQL latency assertion. Share
+    // one controlled clock across queue budgets, load-cache age and overlays.
+    let now = Math.floor(performance.now());
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
     let signalFirst!: () => void, signalSecond!: () => void, signalRead!: () => void;
     const firstEntered = new Promise<void>(resolve => { signalFirst = resolve; });
     const bothQueued = new Promise<void>(resolve => { signalSecond = resolve; });
     const firstReadDone = new Promise<void>(resolve => { signalRead = resolve; });
+    let signalWinner!: () => void;
+    const winnerReady = new Promise<void>(resolve => { signalWinner = resolve; });
+    let watchdog!: ReturnType<typeof setTimeout>;
+    const progress = new Promise<never>((_, reject) => {
+      watchdog = setTimeout(() => reject(new Error('cached-load admission made no progress')), 3000);
+    });
     const requests: ReturnType<typeof start>[] = [];
+    const launch = (id: string) => {
+      requests.push(Promise.resolve(start(id, '?wait_timeout_ms=50')).then(response => {
+        if (response.status === 200) signalWinner();
+        return response;
+      }));
+    };
     let initial = true;
     try {
+      defaultAdmissionDeps.sleep = () => new Promise(resolve => setTimeout(resolve, 0));
       // Order real database reads: the first snapshot excludes only the first
       // caller, while the second must exclude both callers now waiting.
       defaultAdmissionDeps.load = async (hostId, exclude) => {
@@ -170,14 +188,15 @@ describe('resident /start on a CPU-saturated host', () => {
         }
         return originalLoad(hostId, exclude);
       };
-      requests.push(start(ids[0], '?wait_timeout_ms=50'));
-      await Promise.race([
-        firstEntered,
-        Bun.sleep(3000).then(() => { throw new Error('first admission was not reached'); }),
-      ]);
-      requests.push(start(ids[1], '?wait_timeout_ms=50'));
+      launch(ids[0]);
+      await Promise.race([firstEntered, progress]);
+      launch(ids[1]);
+      await Promise.race([winnerReady, progress]);
+      now += 50; // The remaining caller exhausts the original, unchanged budget.
       const responses = await Promise.all(requests);
       expect(responses.map(response => response.status).sort()).toEqual([200, 503]);
+      expect(await responses.find(response => response.status === 503)!.json())
+        .toMatchObject({ reason: 'start_queue_timeout', queued_ms: 50 });
       const winner = ids[responses.findIndex(response => response.status === 200)];
       const loser = ids.find(id => id !== winner)!;
       expect(await state(winner)).toBe('starting');
@@ -191,6 +210,9 @@ describe('resident /start on a CPU-saturated host', () => {
       signalSecond();
       signalRead();
       defaultAdmissionDeps.load = originalLoad;
+      defaultAdmissionDeps.sleep = originalSleep;
+      clock.mockRestore();
+      clearTimeout(watchdog);
       await Promise.allSettled(requests);
     }
   }, 10_000);
