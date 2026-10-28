@@ -435,11 +435,20 @@ export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolea
 
 async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean }): Promise<DeleteResult> {
   return db.transaction(async (tx: Tx) => {
-    // The reaper of an owned (delete_with_sandbox) volume takes the lock a
-    // create or attach takes to mount it, first: a mount that releases the
-    // ownership is either seen below or waits for the delete.
-    if (opts.ownerReap && vol.mountPath !== '/') await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`}))`);
-    const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
+    // Every delete takes the lock a create or attach takes to mount the
+    // volume, first. prepareMounts reads the volume outside their
+    // transactions, so without it a delete could land between that read and
+    // the mount row's insert: a sandbox writing into a deleted volume, its
+    // commits refused forever. Under the lock, a mount committed first is
+    // seen below (busy), and a mount after it finds the volume deleted
+    // (rootVolume.ts assertVolumeLive). The reaper of an owned
+    // (delete_with_sandbox) volume relies on the same order: a mount that
+    // releases the ownership is either seen below or waits for the delete.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`}))`);
+    // NO KEY UPDATE, not UPDATE: the create inserts its mount row (whose
+    // foreign key holds KEY SHARE on this row) before it takes the lock
+    // above, and FOR UPDATE would wait on that while the create waits on us.
+    const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('no key update');
     if (!locked || locked.deletedAt) return { ok: true } as const;
     if (opts.ownerReap && locked.mountPath !== '/') {
       const kept = await ownershipLapsed(tx, locked);
