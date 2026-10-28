@@ -524,6 +524,18 @@ const NON_ROOT_RAM_MAX_MB = 32768;
 /** A root-volume sandbox's: a stop is a commit of its disk, never a memory image. */
 const ROOT_RAM_SCHEMA_MAX_MB = 65536;
 
+// Strip RESERVED keys the control plane writes and trusts. 'pool' exempts
+// a VM from the usage sampler AND the negative-balance reaper (perpetual
+// free, unstoppable compute if user-settable — audit finding); maintenance,
+// vmDisk and diskGrow drive drain force-stops and disk-pressure events; and
+// last_start / last_stop are the records behind a sandbox's restore and
+// memory_saved fields, which a caller must not be able to forge. Silent strip,
+// not 400: SDKs pass metadata through opaquely and a reject would break them.
+export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
+  const { pool, maintenance, vmDisk, diskGrow, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, ...rest } = m;
+  return rest;
+}
+
 const CreateBody = z.object({
   template: z.string().optional(),
   // A cell's Worker: one plain path segment, its folder under the org prefix.
@@ -558,13 +570,7 @@ const CreateBody = z.object({
     (m) => JSON.stringify(m).length <= 16 * 1024,
     { message: 'metadata too large (16 KiB max)' },
   ).transform((m) => {
-    // Strip RESERVED keys the control plane writes and trusts. 'pool' exempts
-    // a VM from the usage sampler AND the negative-balance reaper (perpetual
-    // free, unstoppable compute if user-settable — audit finding); the others
-    // drive drain force-stops and disk-pressure events. Silent strip, not 400:
-    // SDKs pass metadata through opaquely and a reject would break them.
-    const { pool, maintenance, vmDisk, diskGrow, ...rest } = m as Record<string, unknown>;
-    return rest;
+    return stripReservedMetadata(m as Record<string, unknown>);
   }),
   envVars: z.record(z.string()).default({}),
   env: z.record(z.string()).optional(),   // E2B-style key
