@@ -74,6 +74,19 @@ async function lockWaitOn(re: RegExp, ms = 5000): Promise<void> {
   throw new Error(`no backend waited on a lock for ${re}`);
 }
 
+/** The backends of this database waiting on a lock while running a statement matching `re`, with who blocks each. */
+async function lockWaitersOn(re: RegExp, ms = 5000): Promise<Array<{ pid: number; blockedBy: number[] }>> {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    const rows = await pg`SELECT pid, query, pg_blocking_pids(pid) AS blocked_by FROM pg_stat_activity
+                          WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+    const hit = rows.filter((r: any) => re.test(String(r.query)));
+    if (hit.length) return hit.map((r: any) => ({ pid: Number(r.pid), blockedBy: (r.blocked_by as any[]).map(Number) }));
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error(`no backend waited on a lock for ${re}`);
+}
+
 const settle = async <T>(p: Promise<T>) => p.then((v) => ({ ok: true as const, v }), (e: any) => ({ ok: false as const, code: e?.code ?? String(e) }));
 
 dbTest('a submit waiting on a mount row does not deadlock the holder that then inserts a child of the volume', async () => {
@@ -181,6 +194,7 @@ dbTest('a gateway commit racing the create of an exclusive mount: the create hol
   const { insertMountRows, prepareMounts } = await import('./mounts');
   const { assertSingleWriter } = await import('./rootVolume');
   const { db } = await import('../db/client');
+  const { sql } = await import('drizzle-orm');
   const v = await volume();
   // A side commit for the gateway's write: it would queue a merge onto the
   // head the new sole writer is opening at.
@@ -192,6 +206,7 @@ dbTest('a gateway commit racing the create of an exclusive mount: the create hol
   const sbx = 'sbx_' + newMountId().slice(3);
   let commit!: Promise<{ ok: boolean; code?: string; v?: any }>;
   const create = settle(db.transaction(async (tx: any) => {
+    const [{ pid }] = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
     await insertMountRows(tx, sbx, orgId, hostId, prepared);
     await assertSingleWriter(tx, prepared);
     // Every check of the create is behind it; the commit arrives now.
@@ -199,9 +214,11 @@ dbTest('a gateway commit racing the create of an exclusive mount: the create hol
       volumeId: v.id, commitId: newCommitId(), baseCommitId: side, mountId: null, hostId, imageSha: sha('7'), indexSha: sha('8'),
       sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'system',
     }));
-    // The only other backend of this test is the commit: it waits on the volume row.
-    const waited = await lockWaitOn(/./, 1500).then(() => true, () => false);
-    expect(waited).toBe(true);
+    // The commit waits on the volume row, and on this create: its own lock
+    // statement (the select of every volumes column; pg_stat_activity cuts
+    // it before FOR NO KEY UPDATE), not any lock waiter of the database.
+    const waiters = await lockWaitersOn(/^select "id", "org_id", "name", "type", "driver", "kind", "host_id"/, 1500).catch(() => []);
+    expect(waiters.some((w) => w.blockedBy.includes(Number(pid)))).toBe(true);
   }));
   const c = await create;
   const s = await commit;
