@@ -244,6 +244,14 @@ export function createTcpIngress(deps: TcpIngressDeps) {
 
 // ── the control plane's instance ─────────────────────────────────────────────
 
+/** The row-level test "this sandbox has at least one tcp exposure". It is the
+ *  predicate of the partial index sandboxes_tcp_exposure_idx
+ *  (migrations/2026-10-28-sandboxes-sweep-indexes.sql) and MUST stay
+ *  byte-identical to it: the planner uses a partial index only when it can prove
+ *  the query implies the index predicate. It is written into the query below as
+ *  literal text, never a bind parameter, for the same reason. */
+export const TCP_EXPOSURE_JSONPATH = `'$.* ? (@.protocol == "tcp")'`;
+
 /** The tcp exposures this control plane serves: its region's, or all of them
  *  on a single-region deployment (PT_REGION unset). */
 export async function listBindingsFromDb(): Promise<TcpBinding[]> {
@@ -251,6 +259,11 @@ export async function listBindingsFromDb(): Promise<TcpBinding[]> {
     SELECT s.id AS sbx_id, s.region AS region, e.key AS port, (e.value->>'public_port')::int AS public_port
       FROM sandboxes s, jsonb_each(coalesce(s.metadata->'exposures', '{}'::jsonb)) e
      WHERE s.deleted_at IS NULL
+       -- The partial index predicate, verbatim (TCP_EXPOSURE_JSONPATH). Without
+       -- it this was a full scan of every sandbox row every refresh: prod
+       -- 2026-10-28, 4,517 ms and 17,922 buffers read from disk to return the one
+       -- sandbox in the fleet with a tcp exposure.
+       AND (s.metadata -> 'exposures') @? '$.* ? (@.protocol == "tcp")'
        -- Skip archived/archiving BEFORE the LATERAL jsonb_each. An archived box
        -- has no VM on its host (its memory image is off-host in S3), so a
        -- connection to its public port cannot be served and cannot wake it:
