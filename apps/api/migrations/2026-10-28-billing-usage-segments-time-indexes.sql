@@ -23,11 +23,22 @@
 -- Large table: CONCURRENTLY, so it lives here, applied by psql outside any
 -- transaction; infra/scripts/apply-hand-migrations.sh lifts the role's 30 s
 -- statement_timeout for the session and refuses to swap over an INVALID
--- index. IDEMPOTENT + expand-only. Recovery from an interrupted build: see
--- 2026-10-15-sandboxes-direct-tcp-index.sql.
+-- index. Each build first drops an INVALID copy of its own index (what an
+-- interrupted concurrent build leaves, and what IF NOT EXISTS would otherwise
+-- skip for ever). IDEMPOTENT + expand-only; a valid index makes it a no-op.
 
+SELECT format('DROP INDEX CONCURRENTLY IF EXISTS %s', i.indexrelid::regclass)
+  FROM pg_index i
+ WHERE i.indexrelid = to_regclass('billing_usage_segments_started_at_idx')
+   AND NOT i.indisvalid
+\gexec
 CREATE INDEX CONCURRENTLY IF NOT EXISTS billing_usage_segments_started_at_idx
     ON billing_usage_segments (started_at);
 
+SELECT format('DROP INDEX CONCURRENTLY IF EXISTS %s', i.indexrelid::regclass)
+  FROM pg_index i
+ WHERE i.indexrelid = to_regclass('billing_usage_segments_created_at_idx')
+   AND NOT i.indisvalid
+\gexec
 CREATE INDEX CONCURRENTLY IF NOT EXISTS billing_usage_segments_created_at_idx
     ON billing_usage_segments (created_at);
