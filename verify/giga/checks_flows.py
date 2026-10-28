@@ -63,7 +63,7 @@ def make(ctx, **kw):
     sid, _ = ctx.create(**kw)
     st = g.state_of(ctx, sid)
     if st != "running":
-        st = ctx.wait_state(sid, {"running", "failed-start", "failed", "error"}, timeout=120, step=0.5)
+        st = ctx.wait_state(sid, {"running", "failed-start", "failed", "error"}, timeout=120, step=g.JOURNEY_POLL_S)
     if st != "running":
         raise Fail(f"create answered 2xx but {sid} is {st!r} ({kw.get('template') or ctx.t.template})")
     ctx.exec(sid, "true")
@@ -107,7 +107,7 @@ def edge_get(ctx, url, path="", want=None, timeout=60, what="edge", sid=None):
             return body
         return None
     try:
-        return g.until(once, timeout, 1.0, f"{what} serving {want!r}")
+        return g.until(once, timeout, 0.2, f"{what} serving {want!r}")
     except Fail:
         net = ""
         if sid:
