@@ -4,7 +4,7 @@
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
 import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot } from './guestFileErrors';
-import { restoreFieldsFromRecord, LAST_START_KEY } from '../startRestore';
+import { restoreFieldsFromRecord, LAST_START_KEY, LAST_STOP_KEY, memorySavedFromRow, stopFieldsFromRecord } from '../startRestore';
 import { sedSubstExpr } from './sedExpr';
 import { parsePortParam } from '../portParam';
 import { publicSnapshot } from './publicShape';
@@ -370,7 +370,7 @@ export function childRegion(sbx: { hostId: string | null; region: string | null 
 // column for size (SANDBOX_LIST_COLUMNS). Nothing in this repo reads the value
 // back — the SDKs and CLI only SEND env on create — so the response carries
 // the names alone, which is what a caller legitimately needs to know.
-const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T, 'envVars' | 'envVarKeys' | 'envVersion'> & { env_var_keys: string[]; datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
+const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T, 'envVars' | 'envVarKeys' | 'envVersion'> & { env_var_keys: string[]; datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null; memory_saved: boolean | null } => {
   // env_var_keys and env_version are the trigger-derived columns (drizzle 0137): the
   // names come from env_var_keys when the row has them, and the version is internal.
   // A row the backfill did not reach (keys NULL) still answers from env_vars when
@@ -386,7 +386,9 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // regional DNS exists), but shipping the FIELD now means SDKs can pin to it
   // before a second region exists — so deployed clients already route correctly
   // on the day it appears, instead of needing a coordinated upgrade.
-  return { ...s, env_var_keys, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason } as any;
+  // memory_saved: whether the latest stop saved memory (startRestore.ts). false
+  // means the next start cold-boots the disk: every process is gone.
+  return { ...s, env_var_keys, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any) } as any;
 };
 
 /**
@@ -1684,7 +1686,7 @@ const UNCARRIED_METADATA = new Set([
   'pool', 'maintenance', 'vmDisk', 'diskGrow',
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
-  'migratingSince', 'last_start', 'restore_fallback', 'resize_prev', 'nodeShareMove',
+  'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
   'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts',
 ]);
 
@@ -2167,6 +2169,15 @@ async function startRestoreFields(id: string, state: string, since: number) {
   if (state !== 'running') return {};
   const [r] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
   return restoreFieldsFromRecord((r?.metadata as any)?.[LAST_START_KEY], since);
+}
+
+// memory_saved of this request's stop once the box is stopped (startRestore.ts):
+// false when the host could save only the disk. null when its host agent does
+// not report it. Absent while the box is still stopping.
+async function stopMemoryFields(id: string, state: string, commandId: string) {
+  if (state !== 'stopped') return {};
+  const [r] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+  return stopFieldsFromRecord((r?.metadata as any)?.[LAST_STOP_KEY], commandId);
 }
 
 // The answer to a lifecycle call after its optional wait. A caller that asked to
@@ -6897,7 +6908,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // (same long-poll create has had; /stop and /start were the odd ones out
     // and every client ended up hand-rolling the poll).
     const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
-    return waitedLifecycleResponse(c, { id, state: finalState }, ['stopping']);
+    return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, stopCommandId)) }, ['stopping']);
   })
   .post('/:id/start', async (c) => {
     const auth = c.get('auth');
@@ -8611,7 +8622,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Same opt-in hold as /stop: ?wait_for_state=stopped (or =paused) returns
     // once the host confirms. A paused sandbox IS a stopped one.
     const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
-    return waitedLifecycleResponse(c, { id, state: finalState }, ['stopping']);
+    return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, pauseCommandId)) }, ['stopping']);
   })
 
   // POST /:id/resume — alias for /start. E2B SDK calls this.

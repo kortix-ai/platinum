@@ -4527,6 +4527,11 @@ func handle(ctx context.Context, c hostCommand) {
 				// No memory image: nothing for a capture token to name.
 				delete(stateUpdate, "snapCaptureToken")
 			}
+			// Whether this stop saved memory or downgraded to disk-only, so the
+			// stop's own answer says it rather than the next start (stop_memory.go).
+			if r := stopCompletionResult(p.SandboxID, rootVol); r != nil {
+				result = r
+			}
 		}
 
 	case "sandbox.start":

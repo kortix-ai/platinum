@@ -369,6 +369,24 @@ A start the queue cannot admit is relocated through its S3 stop-snapshot when th
 
 Create follows the same rule. `POST /v1/sandboxes` with `?wait_for_state=running` or `"wait": true` whose wait runs out while the sandbox is still `provisioning` answers `202` with `wait_timed_out: true` and `Retry-After: 5`, not `201`. The body names the sandbox, so poll it by `id` and do not create it again. A create that did not ask to wait answers `201` as before. The E2B-compatible create, whose `Sandbox.create()` promises a ready sandbox, answers a retryable `503 sandbox_not_ready` in that case and deletes the sandbox it made.
 
+### What a stop saved
+
+`stop` saves memory where it can. Sometimes the host can save only the disk: for example a guest that stopped responding, a guest filesystem that would not freeze, a host low on disk, or a sandbox that was itself resumed moments ago and whose memory had not finished loading. The stop still succeeds, and says so:
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `memory_saved` | `true` | The stop saved memory. The next start resumes processes and memory as they were. |
+| | `false` | The stop saved only the disk. Files are intact. **The next start cold-boots it: every process, and anything held only in memory, is gone.** |
+| | `null` | Unknown: the sandbox has not stopped since it last ran, or its host does not report it yet. |
+
+`memory_saved` is on `GET /v1/sandboxes/:id` and every sandbox in `GET /v1/sandboxes` for the latest stop, and goes back to `null` when the sandbox runs again. `/stop` and `/pause` with `?wait_for_state=stopped` carry it for their own stop once the answer is `stopped`, and so does the `sandbox.state_updated` [webhook](webhooks.md) for a stop. Sandboxes that boot from a volume (`root_volume`) never save memory, so their stops are always `false`. The latest value is also kept on the sandbox as `metadata.last_stop`.
+
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Authorization: Bearer $PT_TOKEN"
+# {"id":"sbx_01K…","state":"stopped","memory_saved":false}
+# memory_saved=false: the next start cold-boots; plan to restart what the sandbox runs
+```
+
 ### What a start restored
 
 A start that reaches `running` says what it brought back:

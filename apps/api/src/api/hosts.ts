@@ -28,7 +28,10 @@ import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats'
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
-import { LAST_START_KEY, lastStartRecord, startRestoreFromResult, type StartRestoreInfo } from '../startRestore';
+import {
+  LAST_START_KEY, LAST_STOP_KEY, lastStartRecord, lastStopRecord, startRestoreFromResult, stopMemorySavedFromResult,
+  type StartRestoreInfo,
+} from '../startRestore';
 import { rateAllow } from '../rateLimit';
 import { peerGroupsForHost, resetPeerGroupCache } from '../peerGroups';
 import { RUNNER_KINDS } from '../runtimes';
@@ -3231,6 +3234,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let snapshotEpochMismatch: SnapshotEpochMismatch | null = null;
     // What a sandbox.start this completion records restored (startRestore.ts).
     let startRestored: { sandboxId: string; info: StartRestoreInfo } | null = null;
+    // What a sandbox.stop this completion records saved (startRestore.ts): set
+    // only for a stop that reached `stopped`, null when its host did not say.
+    let stopMemorySaved: boolean | null | undefined;
     if (willRetry) {
       // The retry gets a FRESH id. The host-agent dedupes deliveries by command
       // id and keeps each id for 30s AFTER completion (inflightCmds grace), and
@@ -3704,6 +3710,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             upd.metadata = sql`jsonb_set(COALESCE(${sandboxes.metadata}, '{}'::jsonb), ${'{' + LAST_START_KEY + '}'}::text[], ${JSON.stringify(lastStartRecord(info, body.commandId))}::jsonb)`;
           }
         }
+        // What this stop saved, memory or the disk only, kept on the row in the
+        // same write that makes it stopped so GET and the stop's own answer carry
+        // it. A host that does not say (an older agent) leaves no record, which
+        // reads as unknown: never as disk-only, and never as an earlier stop's.
+        if (u.state === 'stopped' && origCmd?.op === 'sandbox.stop') {
+          stopMemorySaved = stopMemorySavedFromResult(body.result);
+          const meta = upd.metadata ?? sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb)`;
+          upd.metadata = stopMemorySaved === null
+            ? sql`(${meta}) - ${LAST_STOP_KEY}::text`
+            : sql`jsonb_set(${meta}, ${'{' + LAST_STOP_KEY + '}'}::text[], ${JSON.stringify(lastStopRecord(stopMemorySaved, body.commandId))}::jsonb)`;
+        }
+        // Running again ends the stop that record describes.
+        if (u.state === 'running' && (lockedSandbox?.metadata as any)?.[LAST_STOP_KEY] !== undefined) {
+          upd.metadata = sql`(${upd.metadata ?? sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb)`}) - ${LAST_STOP_KEY}::text`;
+        }
         // The guest runs again, so the disk moves on from the stop the refs were
         // published under. Mark that epoch consumed: 'ran:<token>' never equals
         // snap_capture_token, and the snap-refs POST will not re-bind it if the
@@ -4164,6 +4185,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           sandbox_id: body.sandboxStateUpdate.sandboxId,
           state: body.sandboxStateUpdate.state,
           internal_ip: body.sandboxStateUpdate.internalIp,
+          ...(stopMemorySaved !== undefined ? { memory_saved: stopMemorySaved } : {}),
         });
       } catch {}
     }
