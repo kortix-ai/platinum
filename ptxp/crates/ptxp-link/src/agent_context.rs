@@ -297,12 +297,15 @@ impl std::fmt::Debug for ContextOpts {
     }
 }
 
-/// `$PT_BOX`, else the box file setup writes, else `main`.
+/// The box file setup writes (`ptxp rename` rewrites it), else `$PT_BOX`,
+/// else `main`. The file first: the agent runs for days, and the
+/// environment it started with keeps the name the machine had then.
 pub fn box_name() -> String {
-    std::env::var("PT_BOX")
+    std::fs::read_to_string(ptxp_api::spec::BOX_NAME_FILE)
         .ok()
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| std::fs::read_to_string(ptxp_api::spec::BOX_NAME_FILE).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "main".into())
 }
 

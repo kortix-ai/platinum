@@ -582,8 +582,9 @@ the last step: the user never has to see, choose or name a box.
    `/work`. They do not address machines. Every command whose box argument
    used to default to `main` now defaults to the primary.
 6. **Housekeeping is automatic.**
-   - `rename`, `retire`, `repoint` and `use` from #2043 stay as advanced
-     commands, hidden from `--help`.
+   - `retire`, `repoint` and `use` from #2043 stay as advanced commands,
+     hidden from `--help`. `rename` is a user command since 2026-10-28: the
+     founder asked that users name their machines whatever they like.
    - After a rescue the primary simply moves (item 3). The superseded
      machine is retired automatically once its work is captured: its root is
      saved and the replacement was forked from it. Nothing is deleted for 14

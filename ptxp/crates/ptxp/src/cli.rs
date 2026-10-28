@@ -129,9 +129,19 @@ pub enum Command {
     /// primary; `auto` (or `main`'s old meaning) unpins.
     #[command(hide = true)]
     Use { name: Option<String> },
-    /// (advanced) Give a machine another name. Its disk, home and processes stay.
-    #[command(hide = true)]
-    Rename { from: String, to: String },
+    /// Name your computer whatever you like (or one of its machines).
+    ///
+    /// `ptxp rename <name>` names your computer; `ptxp rename <machine>
+    /// <name>` names that machine. Letters, digits, - and _, up to 48. Its
+    /// disks, home, open windows and forwarded ports stay.
+    Rename {
+        /// The new name, or the machine when <NAME> follows.
+        #[arg(value_name = "NAME|MACHINE")]
+        first: String,
+        /// The new name of <MACHINE>.
+        #[arg(value_name = "NAME")]
+        second: Option<String>,
+    },
     /// (advanced) Put a machine away: stop it and rename it
     /// retired-<name>-<date>. Nothing is deleted.
     #[command(hide = true)]
@@ -1118,9 +1128,10 @@ mod tests {
     fn compute_is_implicit_in_the_help_and_box_is_a_hidden_handle() {
         use clap::CommandFactory;
         let help = Cli::command().render_help().to_string();
-        for gone in ["main", "repoint", "retire", "rename", "--box", "\n  use "] {
+        for gone in ["main", "repoint", "retire", "--box", "\n  use "] {
             assert!(!help.contains(gone), "{gone:?} in the help:\n{help}");
         }
+        assert!(help.contains("\n  rename "), "naming your computer is a user feature:\n{help}");
         assert!(help.contains("your computer on Platinum"), "{help}");
         // `--box` is global (any command, before or after it) and hidden.
         let c = Cli::try_parse_from(["ptxp", "--box", "main2", "status"]).unwrap();
@@ -1162,7 +1173,9 @@ mod tests {
         assert!(matches!(c(&["ptxp", "status", "-v"]), Command::Status { machines: true, .. }));
         assert!(matches!(c(&["ptxp", "status", "--machines"]), Command::Status { machines: true, .. }));
         assert!(matches!(c(&["ptxp", "ls", "--all"]), Command::Status { all: true, .. }));
-        assert!(matches!(c(&["ptxp", "rename", "main2", "main"]), Command::Rename { ref from, ref to } if from == "main2" && to == "main"));
+        assert!(matches!(c(&["ptxp", "rename", "main2", "main"]), Command::Rename { ref first, second: Some(ref to) } if first == "main2" && to == "main"));
+        assert!(matches!(c(&["ptxp", "rename", "marko-mac"]), Command::Rename { ref first, second: None } if first == "marko-mac"), "your computer");
+        assert!(Cli::try_parse_from(["ptxp", "rename"]).is_err(), "a name is needed");
         assert!(matches!(c(&["ptxp", "repoint", "main", "--to", "main2", "-y"]), Command::Repoint { ref to, yes: true, .. } if to == "main2"));
         assert!(Cli::try_parse_from(["ptxp", "gc"]).is_err(), "no command to learn: a box cleans itself");
         assert!(matches!(c(&["ptxp", "cleanup", "--dry-run"]), Command::Cleanup(CleanupArgs { dry_run: true, .. })));

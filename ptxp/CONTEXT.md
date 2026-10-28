@@ -59,7 +59,8 @@ that a developer and their coding agents live in.
 - **Stateful**: work, sessions and agents survive restarts, host loss and
   sleep. Losing a byte of a user's work is the worst outcome PTXP can have.
 - **Implicit compute**: the user has *your computer*, never boxes. Machines,
-  sizes, names and housekeeping are the system's job. A housekeeping chore
+  sizes, names and housekeeping are the system's job (a user may still
+  name them: *Names* below). A housekeeping chore
   that needs a user command is a design gap: the box does it by itself and
   says so in one quiet line.
 - **General**: every rule works for every user, repo layout, package manager
@@ -101,6 +102,7 @@ Making PTXP public is the founder's decision alone.
 | Identity | One identity: *your computer on Platinum* (home + work). The laptop is *this computer*. Boxes are *machines*, the saved OS is the *saved setup*. The system picks the **primary** machine; it moves by itself after a rescue. `--box` is hidden, for scripts. |
 | Storage | Split by what each byte is worth: **work** volume (repos, uncommitted changes; RPO ≤ 60 s), **machine** root (OS, tools), **home** (logins, sessions), **scratch** (caches, package stores, build output; never saved or replicated: "node modules caches … being replicated is ofc useless"). Databases and Docker volumes stay on a saved disk. |
 | Size | Default machine is laptop-class: 16 vCPU, 64 GB RAM, 100 GB disk growing live by itself at 90% up to 500 GB (root disks are billed by bytes stored). Capacity shortage steps down to a smaller machine instead of failing. |
+| Names | Users name their computer and machines whatever they like (founder, 2026-10-28: "give option so u can name em whatever u want"): `ptxp rename <name>` (your computer) or `ptxp rename <machine> <name>`, and a rename on each machine card of `/ptxp/app`. A rename never drops a window or a forwarded port. Messages still say *your computer* for the primary; the name shows where machines are listed (`status -v`, the web cards, a non-primary window's title). |
 | Scaling | Vertical first: live CPU/RAM resize up to a per-machine cap, live migration to a bigger or emptier host. Horizontal (more machines on one Desktop, placed per session) comes after. Until then a second machine is a fork of the current one as it is now, for an explicit task or agent. |
 | Housekeeping | The machine cleans itself (finished pushed worktrees, unused caches, Docker build cache) daily and from 80% full, before any disk grow. No `gc` command for users. |
 | Work safety | On a box, `git` goes through a safety net that saves what a destructive command would remove to `/work/.recovered/` first; `ptxp recover` restores it. |
