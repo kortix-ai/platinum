@@ -165,7 +165,12 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	if r.NewCommitID == "" {
 		return nil, badRequest("newCommitId is required")
 	}
-	unlock := g.lock(r.VolumeID, "merge")
+	// The deadline runs while the merge waits for the volume: one that ends
+	// there is retried, never started with no time left.
+	unlock, err := g.lockCtx(ctx, r.VolumeID, "merge", 0)
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 	start := time.Now()
 	s, err := g.open(ctx, r.OrgID, r.VolumeID, r.Head, r.NewCommitID)
@@ -320,7 +325,13 @@ func batchFailed(err error) error {
 		return err
 	}
 	if transientErr(err) {
-		return apiErr(503, "unavailable", err.Error(), map[string]any{"retryable": true})
+		extra := map[string]any{"retryable": true}
+		// The control plane grows the next try's deadline, and parks a lone
+		// job that runs past the largest one.
+		if errors.Is(err, context.DeadlineExceeded) {
+			extra["reason"] = "deadline"
+		}
+		return apiErr(503, "unavailable", err.Error(), extra)
 	}
 	return err
 }

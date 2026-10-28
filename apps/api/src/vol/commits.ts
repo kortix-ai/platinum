@@ -904,7 +904,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       }
     }
     const own = await ownCommitsOf(tx, volumeId, sides as CommitRecord[]);
-    let dirtyBlocks = 0, changedPaths = 0;
+    let dirtyBlocks = 0, changedPaths = 0, failures = 0;
     const payloadJobs: any[] = [];
     for (const j of jobs) {
       const side = byId.get(j.sideCommitId);
@@ -925,6 +925,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
         parked.push({ jobId: j.id, error });
         continue;
       }
+      failures = Math.max(failures, Number(j.failures) || 0);
       dirtyBlocks += mine ? mine.dirtyBlocks : statNum(side.stats, 'dirty_blocks');
       changedPaths += mine ? mine.changedPaths : statNum(side.stats, 'changed_paths');
       const author: JobAuthor = { kind: side.authorKind, id: side.authorId ?? side.sandboxId, mountId: side.mountId };
@@ -944,7 +945,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     const cmd = await enqueueHostCommand({
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.merge',
       payload: { volumeId, orgId: vol.orgId, head: refOf(head), newCommitId: newId, jobs: payloadJobs, allowUnchanged: true },
-      visibilityTimeoutS: mergeVisibilityTimeoutS(dirtyBlocks, changedPaths),
+      visibilityTimeoutS: mergeVisibilityTimeoutS(dirtyBlocks, changedPaths, failures),
     }, tx);
     // Attempts are charged on failure, and only to the job at fault
     // (onMergeCommandFailed), never to every job that rode along.

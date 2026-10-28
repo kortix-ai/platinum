@@ -141,6 +141,7 @@ type sizedIO interface {
 // Volfs is one running pt-volfs helper bound to one image.
 type Volfs struct {
 	cmd   *exec.Cmd
+	ctx   context.Context
 	in    io.WriteCloser
 	out   *bufio.Reader
 	sock  *os.File
@@ -251,7 +252,7 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	if opts.CPUSeconds > 0 {
 		_ = unix.Prlimit(cmd.Process.Pid, unix.RLIMIT_CPU, &unix.Rlimit{Cur: opts.CPUSeconds, Max: opts.CPUSeconds + 1}, nil)
 	}
-	v := &Volfs{cmd: cmd, in: stdin, out: bufio.NewReaderSize(stdout, 256<<10), sock: mine, img: img, done: make(chan struct{}),
+	v := &Volfs{cmd: cmd, ctx: ctx, in: stdin, out: bufio.NewReaderSize(stdout, 256<<10), sock: mine, img: img, done: make(chan struct{}),
 		settle: opts.RW && helperVersion(helper) < helperAcksWrites}
 	go v.serveImage()
 	go func() {
@@ -444,6 +445,12 @@ func (v *Volfs) callLocked(op byte, payload []byte) ([]byte, error) {
 }
 
 func (v *Volfs) deadErr(op byte, err error) error {
+	// The run's context ended and the helper was killed for it: that, not the
+	// broken pipe it left, is why the call failed (a merge past its deadline
+	// read as "helper gone: write |1: broken pipe").
+	if cerr := context.Cause(v.ctx); cerr != nil {
+		return fmt.Errorf("volfs %s: helper stopped: %w", opNames[op], cerr)
+	}
 	if ioe := v.getIOErr(); ioe != nil {
 		return fmt.Errorf("volfs %s: helper gone (%v) after image error: %w", opNames[op], err, ioe)
 	}

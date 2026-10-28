@@ -622,12 +622,18 @@ export const MERGE_VISIBILITY_MAX_S = 4 * 3600;
  *  carries), never below the table's floor. Reaped at the flat 600 s, a large
  *  side was failed while the gateway was still applying it, its late hand-off
  *  refused, and every retry started over. The host cancels the run at the same
- *  deadline (cmdExecDeadline), so a reaped merge does not keep the volume. */
-export function mergeVisibilityTimeoutS(dirtyBlocks: number, changedPaths: number): number {
+ *  deadline (cmdExecDeadline), so a reaped merge does not keep the volume.
+ *
+ *  The estimate knows only the sides: a few small files merged onto a head of
+ *  millions can still run past it, and a deadline failure is never charged to
+ *  a job, so the same 600 s came back on every retry and the FIFO never moved.
+ *  Each retryable failure of the batch's jobs doubles the deadline instead. */
+export function mergeVisibilityTimeoutS(dirtyBlocks: number, changedPaths: number, failures = 0): number {
   const b = Number.isFinite(dirtyBlocks) && dirtyBlocks > 0 ? dirtyBlocks : 0;
   const p = Number.isFinite(changedPaths) && changedPaths > 0 ? changedPaths : 0;
+  const f = Number.isFinite(failures) && failures > 0 ? Math.min(Math.floor(failures), 8) : 0;
   const est = MERGE_STARTUP_HEADROOM_S + Math.ceil(b / MERGE_BLOCKS_PER_S) + Math.ceil(p / MERGE_PATHS_PER_S);
-  return Math.min(MERGE_VISIBILITY_MAX_S, Math.max(POLICIES['volume.gateway.merge'].visibilityTimeoutS, est));
+  return Math.min(MERGE_VISIBILITY_MAX_S, Math.max(POLICIES['volume.gateway.merge'].visibilityTimeoutS, est) * 2 ** f);
 }
 
 /** Visibility timeout for a spawn command whose template carries CAS metadata.

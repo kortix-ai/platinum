@@ -52,3 +52,28 @@ func TestVolumeLockWaitIsBoundedAndCancellable(t *testing.T) {
 	}
 	unlock()
 }
+
+// A merge's deadline runs while it waits for the volume. One that ends there
+// is a retryable 503 at once: started with no time left, it would be killed
+// mid-apply and read as "pt-volfs helper gone".
+func TestMergeWaitingForTheVolumeEndsWithItsDeadline(t *testing.T) {
+	g := &Gateway{}
+	release := g.lock("vol_a", "upload_commit")
+	defer release()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := g.Merge(ctx, MergeReq{VolumeID: "vol_a", NewCommitID: "vc_x", Jobs: []MergeJob{{JobID: "vj_x"}}})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		var ae *Error
+		if !errors.As(err, &ae) || ae.Status != 503 || ae.Extra["retryable"] != true {
+			t.Fatalf("merge past its deadline in the lock wait: %v, want a retryable 503", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the merge kept waiting for the volume past its deadline")
+	}
+}

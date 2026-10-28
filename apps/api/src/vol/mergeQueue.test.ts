@@ -2,7 +2,7 @@
 // writes from the head (a job parked for someone else's failure) or reorders
 // them (a later commit merged before an earlier one).
 import { describe, expect, test } from 'bun:test';
-import { classifyMergeFailure, mergeBackoffMs, MERGE_MAX_ATTEMPTS, MERGE_MAX_UNATTRIBUTED, planMergeFailure, selectMergeBatch, type QueuedJob } from './mergeQueue';
+import { classifyMergeFailure, mergeBackoffMs, MERGE_MAX_ATTEMPTS, MERGE_MAX_DEADLINE_FAILURES, MERGE_MAX_UNATTRIBUTED, planMergeFailure, selectMergeBatch, type QueuedJob } from './mergeQueue';
 
 const NOW = 1_000_000;
 const J = (i: number, o: Partial<QueuedJob> = {}): QueuedJob => ({ id: `j${i}`, seq: i, attempts: 0, failures: 0, notBefore: null, ...o });
@@ -115,4 +115,34 @@ describe('selectMergeBatch', () => {
 
 test('a merge whose gateway agent restarted under it is an outage', () => {
   expect(classifyMergeFailure('host agent restarted while this was running', null)).toEqual({ failedJobId: null, transient: true });
+});
+
+// Prod 2026-10-28: a merge killed at its 600 s deadline ("volfs remove: helper
+// gone: write |1: broken pipe") was retried at the same 600 s forever. Its
+// deadline now doubles per failure (mergeVisibilityTimeoutS), and a lone job
+// that still runs past the capped one is parked instead of retried at 4 h a try.
+describe('a merge past its deadline', () => {
+  const host = `volgw: merge job ${VJ}: remove a.json: volfs remove: helper stopped: merge ran past the control plane's 600s deadline: context deadline exceeded`;
+  test('is recognised from the gateway and from the reaper', () => {
+    expect(classifyMergeFailure(host, { code: 'unavailable', retryable: true, reason: 'deadline' })).toEqual({ failedJobId: VJ, transient: true, deadline: true });
+    expect(classifyMergeFailure('x [reconcile: in_progress past visibility_timeout, host-agent crash?]', null).deadline).toBe(true);
+    expect(classifyMergeFailure('gateway host lost before the merge finished', null).deadline).toBeUndefined();
+  });
+  test('charges no one while the deadline can still grow', () => {
+    const f = classifyMergeFailure(host, { code: 'unavailable', retryable: true, reason: 'deadline' });
+    for (let k = 0; k < MERGE_MAX_DEADLINE_FAILURES; k++) {
+      const [u] = planMergeFailure([J(1, { failures: k })], f, 'x', NOW);
+      expect(u).toMatchObject({ state: 'pending', attempts: 0, failures: k + 1 });
+    }
+    expect(planMergeFailure(range(4, { failures: MERGE_MAX_DEADLINE_FAILURES }), f, 'x', NOW).every((u) => u.state === 'pending')).toBe(true);
+  });
+  test('parks a lone job that ran past the largest deadline', () => {
+    const f = classifyMergeFailure(host, { code: 'unavailable', retryable: true, reason: 'deadline' });
+    expect(planMergeFailure([J(1, { failures: MERGE_MAX_DEADLINE_FAILURES })], f, 'x', NOW)).toEqual([
+      { id: 'j1', state: 'failed', attempts: 1, failures: MERGE_MAX_DEADLINE_FAILURES + 1, error: 'x' },
+    ]);
+  });
+  test('the batch is down to one job by then', () => {
+    expect(selectMergeBatch(range(64, { failures: MERGE_MAX_DEADLINE_FAILURES }), NOW).batch).toHaveLength(1);
+  });
 });

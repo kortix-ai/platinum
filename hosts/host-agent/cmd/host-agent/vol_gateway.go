@@ -222,7 +222,8 @@ func volGatewayCommand(ctx context.Context, c hostCommand) (res any, msg string,
 		mctx := ctx
 		if dl, ok := cmdExecDeadline(c); ok {
 			var cancel context.CancelFunc
-			mctx, cancel = context.WithDeadline(ctx, dl)
+			mctx, cancel = context.WithDeadlineCause(ctx, dl,
+				fmt.Errorf("merge ran past the control plane's %ds deadline: %w", *c.VisibilityTimeoutS, context.DeadlineExceeded))
 			defer cancel()
 		}
 		res, err = gw.Merge(mctx, req)
