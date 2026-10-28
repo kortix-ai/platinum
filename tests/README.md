@@ -213,6 +213,11 @@ need a migrated database, and host tests need Linux capabilities.
     data-byte reads and measured page-cache residency. A constrained-memory
     counterpart must leave cold data untouched; do not lower production admission
     thresholds or count this local policy fixture as a live resume speedup.
+37. A one-shot fixture host must await drive-sync planning before reading its
+    command queue. `completeMerge` starts that planner asynchronously; returning
+    from the merge does not mean every sync command is visible. Use the existing
+    `syncsFor` barrier before the pending handoff and host reports. Preserve the
+    five-second handoff deadline and all applied/current assertions.
 
 ## Running everything against a region
 
