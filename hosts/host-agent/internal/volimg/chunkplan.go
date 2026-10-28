@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"sort"
+	"sync"
 )
 
 // The format 2 commit planner: which chunks make up each changed block.
@@ -54,7 +56,8 @@ type FileExtents struct {
 type ChunkPlanIn struct {
 	// Blocks are the changed blocks that are not all zero.
 	Blocks []int64
-	// Read reads the new image.
+	// Read reads the new image. It is called from several goroutines at
+	// once (planWorkers).
 	Read func(off int64, p []byte) error
 	// Dirty reports a unit the commit changed (written or zeroed). Units of
 	// a changed block it does not report are the base's.
@@ -68,7 +71,8 @@ type ChunkPlanIn struct {
 	// CDC cuts file data (FileCDC when nil).
 	CDC *Chunker
 	// New receives each new chunk once, in the order the plan first uses it
-	// (raw is only valid during the call). An error stops the plan.
+	// (raw is only valid during the call), on PlanChunks' goroutine. An
+	// error stops the plan.
 	New func(idx int, sha SHA, raw []byte) error
 }
 
@@ -110,22 +114,119 @@ type ChunkPlan struct {
 	Stats  ChunkPlanStats
 }
 
+// The plan runs as a pipeline. One goroutine walks the commit in plan order
+// (files, then blocks) and decides what each job reads: a file stream's
+// units, or a block's units nothing else covers. Each job reads, cuts and
+// hashes on its own goroutine, a bounded number ahead. PlanChunks' own
+// goroutine takes the jobs' chunks back in plan order and does everything
+// that depends on order: it numbers chunks, finds repeats, calls New and
+// lays out spans. So the plan, and the New calls, are those of reading the
+// commit front to back on one goroutine; only the reading and hashing
+// overlap, with each other and with New (which waits on the catalog and on
+// uploads).
+
+const (
+	// planSegBytes: a job hands its chunks back in segments of about this
+	// many bytes, so a large file is hashed by several workers at once.
+	planSegBytes = 1 << 20
+	// planSegsAhead bounds the segments a job cuts past the one PlanChunks
+	// is laying out.
+	planSegsAhead = 2
+	// streamPiece and streamAhead: a file stream is read in pieces, this
+	// many at once, so one large fragmented file still keeps several reads
+	// in flight.
+	streamPiece = 512 << 10
+	streamAhead = 4
+	// planWorkersMax bounds a plan's workers (and so its jobs ahead) on a
+	// large host: past this the plan waits on New, not on reads or hashes.
+	planWorkersMax = 8
+)
+
+// planWorkers is how many jobs and hashers a plan runs at once. Each of
+// the (workers+2) jobs in flight holds up to planSegsAhead+2 segments and
+// streamAhead+1 pieces, about 8 MiB: 80 MiB at the bound, about what the
+// writer's batch and pack uploads hold.
+func planWorkers() int { return min(max(runtime.GOMAXPROCS(0), 1), planWorkersMax) }
+
 type planner struct {
-	in      ChunkPlanIn
-	cdc     *Chunker
-	blocks  map[int64]*planBlock
-	byS     map[SHA]int
-	plan    *ChunkPlan
-	readBuf []byte
+	in       ChunkPlanIn
+	cdc      *Chunker
+	blocks   map[int64]*planBlock
+	byS      map[SHA]int
+	plan     *ChunkPlan
+	hashq    chan *planSeg
+	segBuf   sync.Pool // *[]byte
+	pieceBuf sync.Pool // *streamBuf
 }
 
 type planBlock struct {
-	covered [unitsPerBlock / 64]uint64
-	spans   []PlanSpan
+	// covered is the producer's alone: the units of the block a source
+	// was found for.
+	covered planCover
+	// spans is PlanChunks' goroutine's alone.
+	spans []PlanSpan
 }
 
-func (b *planBlock) isCovered(u int) bool { return b.covered[u/64]&(1<<(u%64)) != 0 }
-func (b *planBlock) cover(u int)          { b.covered[u/64] |= 1 << (u % 64) }
+type planCover [unitsPerBlock / 64]uint64
+
+func (c *planCover) isCovered(u int) bool { return c[u/64]&(1<<(u%64)) != 0 }
+func (c *planCover) cover(u int)          { c[u/64] |= 1 << (u % 64) }
+
+// planJob is one stretch of the plan, in plan order: a file stream, or a
+// block's inherited spans and pieces.
+type planJob struct {
+	err  error // the plan stops here
+	segs chan *planSeg
+	// A block job: inherit gives blk its todo units from rec first.
+	block bool
+	blk   int64
+	todo  []unitRun
+	rec   *Recipe
+}
+
+// planSeg is some of a job's chunks: their bytes back to back in buf.
+type planSeg struct {
+	buf   []byte
+	items []planItem
+	err   error         // after the items: the job stopped here
+	done  chan struct{} // closed once the items are hashed
+	bufp  *[]byte
+}
+
+type planItem struct {
+	off, n int
+	sha    SHA
+	src    []Extent
+	piece  bool
+	at     uint32 // a piece's offset in its block
+}
+
+func (s *planSeg) add(raw []byte, it planItem) {
+	it.off, it.n = len(s.buf), len(raw)
+	s.buf = append(s.buf, raw...)
+	s.items = append(s.items, it)
+}
+
+func (s *planSeg) hash() {
+	for i := range s.items {
+		it := &s.items[i]
+		it.sha = Sum(s.buf[it.off : it.off+it.n])
+	}
+}
+
+func (p *planner) newSeg() *planSeg {
+	bp, _ := p.segBuf.Get().(*[]byte)
+	if bp == nil {
+		b := make([]byte, 0, planSegBytes+p.cdc.p.Max)
+		bp = &b
+	}
+	return &planSeg{buf: (*bp)[:0], bufp: bp}
+}
+
+func (p *planner) freeSeg(s *planSeg) {
+	*s.bufp = s.buf[:0]
+	p.segBuf.Put(s.bufp)
+}
 
 // PlanChunks plans one commit.
 func PlanChunks(in ChunkPlanIn) (*ChunkPlan, error) {
@@ -139,44 +240,175 @@ func PlanChunks(in ChunkPlanIn) (*ChunkPlan, error) {
 	for _, b := range in.Blocks {
 		p.blocks[b] = &planBlock{}
 	}
-	if err := p.files(); err != nil {
+	workers := planWorkers()
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	p.hashq = make(chan *planSeg, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case s := <-p.hashq:
+					s.hash()
+					close(s.done)
+				}
+			}
+		}()
+	}
+	jobs := make(chan *planJob, workers)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(jobs)
+		p.produce(ctx, &wg, jobs)
+	}()
+	err := p.lay(jobs)
+	cancel()
+	wg.Wait()
+	if err != nil {
 		return nil, err
 	}
 	blocks := append([]int64(nil), in.Blocks...)
+	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
+	for _, blk := range blocks {
+		pb := p.blocks[blk]
+		p.plan.Blocks = append(p.plan.Blocks, PlannedBlock{Blk: blk, Spans: mergeSpans(pb.spans)})
+	}
+	return p.plan, nil
+}
+
+// lay takes the jobs' chunks back in plan order (PlanChunks' goroutine).
+func (p *planner) lay(jobs <-chan *planJob) error {
+	for j := range jobs {
+		if j.err != nil {
+			return j.err
+		}
+		if j.block && len(j.todo) > 0 {
+			p.inherit(j.blk, j.todo, j.rec)
+		}
+		for s := range j.segs {
+			if s.done != nil {
+				<-s.done
+			}
+			for _, it := range s.items {
+				raw := s.buf[it.off : it.off+it.n]
+				idx, err := p.chunk(it.sha, raw, it.src)
+				if err != nil {
+					return err
+				}
+				if it.piece {
+					pb := p.blocks[j.blk]
+					pb.spans = append(pb.spans, PlanSpan{Off: it.at, Len: uint32(it.n), Chunk: idx})
+					p.plan.Stats.PieceBytes += int64(it.n)
+					p.plan.Stats.Pieces++
+					continue
+				}
+				p.plan.Stats.FileBytes += int64(it.n)
+				p.plan.Stats.FileChunks++
+				var at uint32
+				for _, x := range it.src {
+					p.layout(int64(x.ImageOff), int64(x.Len), idx, at)
+					at += uint32(x.Len)
+				}
+			}
+			err := s.err
+			p.freeSeg(s)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// produce walks the commit in plan order and starts its jobs, at most a
+// channel's worth ahead of lay.
+func (p *planner) produce(ctx context.Context, wg *sync.WaitGroup, jobs chan<- *planJob) {
+	send := func(j *planJob, run func(*planJob)) bool {
+		if run != nil {
+			j.segs = make(chan *planSeg, planSegsAhead)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer close(j.segs)
+				run(j)
+			}()
+		}
+		select {
+		case jobs <- j:
+			return j.err == nil
+		case <-ctx.Done():
+			return false
+		}
+	}
+	if !p.files(func(runs []unitRun) bool {
+		return send(&planJob{}, func(j *planJob) { p.cutStream(ctx, j, runs) })
+	}) {
+		return
+	}
+	blocks := append([]int64(nil), p.in.Blocks...)
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
 	// Only a block with unchanged units it has no source for needs its
 	// base; files() covered what it will, and each block's own inherit and
 	// pieces change nothing of another's.
 	todo := make([][]unitRun, len(blocks))
 	var want []int
-	if in.Base != nil {
+	if p.in.Base != nil {
 		for i, blk := range blocks {
 			if todo[i] = p.unchanged(blk); len(todo[i]) > 0 {
 				want = append(want, i)
 			}
 		}
 	}
-	nextBase, stop := readAhead(context.Background(), want, baseAhead, func(_ context.Context, i int) (*Recipe, error) {
-		return in.Base(blocks[i])
+	nextBase, stop := readAhead(ctx, want, baseAhead, func(_ context.Context, i int) (*Recipe, error) {
+		return p.in.Base(blocks[i])
 	})
 	defer stop()
 	for i, blk := range blocks {
+		j := &planJob{block: true, blk: blk, todo: todo[i]}
+		cov := p.blocks[blk].covered
 		if len(todo[i]) > 0 {
 			rec, err := nextBase()
 			if err != nil {
-				return nil, fmt.Errorf("base recipe of block %d: %w", blk, err)
+				send(&planJob{err: fmt.Errorf("base recipe of block %d: %w", blk, err)}, nil)
+				return
 			}
-			p.inherit(blk, todo[i], rec)
+			j.rec = rec
+			if inheritable(rec) {
+				for _, r := range todo[i] {
+					for u := r.u; u < r.u+r.n; u++ {
+						cov.cover(int(u - blk*unitsPerBlock))
+					}
+				}
+			}
 		}
-		if err := p.pieces(blk); err != nil {
-			return nil, err
+		if !send(j, func(j *planJob) { p.pieces(ctx, j, cov) }) {
+			return
 		}
 	}
-	for _, blk := range blocks {
-		pb := p.blocks[blk]
-		p.plan.Blocks = append(p.plan.Blocks, PlannedBlock{Blk: blk, Spans: mergeSpans(pb.spans)})
+}
+
+// emit hands a job's segment to the hashers and to lay; false when the
+// plan stopped.
+func (p *planner) emit(ctx context.Context, j *planJob, s *planSeg) bool {
+	if len(s.items) > 0 {
+		s.done = make(chan struct{})
+		select {
+		case p.hashq <- s:
+		case <-ctx.Done():
+			return false
+		}
 	}
-	return p.plan, nil
+	select {
+	case j.segs <- s:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // eligible: a unit of a changed block that changed and has no source yet.
@@ -186,7 +418,7 @@ func (p *planner) eligible(u int64) (*planBlock, int, bool) {
 		return nil, 0, false
 	}
 	i := int(u % unitsPerBlock)
-	if pb.isCovered(i) || !p.in.Dirty(u) {
+	if pb.covered.isCovered(i) || !p.in.Dirty(u) {
 		return nil, 0, false
 	}
 	return pb, i, true
@@ -195,8 +427,9 @@ func (p *planner) eligible(u int64) (*planBlock, int, bool) {
 // unitRun is n consecutive image units starting at u.
 type unitRun struct{ u, n int64 }
 
-// files cuts the changed units of every changed file.
-func (p *planner) files() error {
+// files finds the changed units of every changed file, stream by stream,
+// and hands each stream to cut; false from cut stops it.
+func (p *planner) files(cut func([]unitRun) bool) bool {
 	files := append([]FileExtents(nil), p.in.Files...)
 	sort.SliceStable(files, func(i, j int) bool { return files[i].Ino < files[j].Ino })
 	var lastIno uint64
@@ -209,18 +442,18 @@ func (p *planner) files() error {
 		sort.Slice(ex, func(i, j int) bool { return ex[i].FileOff < ex[j].FileOff })
 		var stream []unitRun
 		nextFileU := int64(-1)
-		flush := func() error {
+		flush := func() bool {
 			if len(stream) == 0 {
-				return nil
+				return true
 			}
 			s := stream
 			stream = nil
-			return p.cutStream(s)
+			return cut(s)
 		}
 		for _, e := range ex {
 			if e.Len == 0 || e.FileOff%UnitSize != 0 || e.ImageOff%UnitSize != 0 {
-				if err := flush(); err != nil {
-					return err
+				if !flush() {
+					return false
 				}
 				nextFileU = -1
 				continue
@@ -231,15 +464,15 @@ func (p *planner) files() error {
 			for k := int64(0); k < n; k++ {
 				pb, i, ok := p.eligible(iu + k)
 				if !ok || fu+k != nextFileU && nextFileU >= 0 {
-					if err := flush(); err != nil {
-						return err
+					if !flush() {
+						return false
 					}
 				}
 				if !ok {
 					nextFileU = -1
 					continue
 				}
-				pb.cover(i) // claimed now: a unit two files report goes to the first
+				pb.covered.cover(i) // claimed now: a unit two files report goes to the first
 				if l := len(stream); l > 0 && stream[l-1].u+stream[l-1].n == iu+k {
 					stream[l-1].n++
 				} else {
@@ -248,98 +481,139 @@ func (p *planner) files() error {
 				nextFileU = fu + k + 1
 			}
 		}
-		if err := flush(); err != nil {
+		if !flush() {
+			return false
+		}
+	}
+	return true
+}
+
+// streamMap maps a stream's bytes onto the image: start[i] is the stream
+// offset of runs[i].
+type streamMap struct {
+	runs  []unitRun
+	start []int64
+	size  int64
+}
+
+func newStreamMap(runs []unitRun) *streamMap {
+	m := &streamMap{runs: runs, start: make([]int64, len(runs))}
+	for i, r := range runs {
+		m.start[i] = m.size
+		m.size += r.n * UnitSize
+	}
+	return m
+}
+
+// run is the index of the run that holds stream offset pos.
+func (m *streamMap) run(pos int64) int {
+	return sort.Search(len(m.runs), func(i int) bool { return m.start[i]+m.runs[i].n*UnitSize > pos })
+}
+
+// read reads stream bytes [pos, pos+len(b)).
+func (m *streamMap) read(read func(int64, []byte) error, pos int64, b []byte) error {
+	for i := m.run(pos); len(b) > 0; i++ {
+		in := pos - m.start[i]
+		n := min(int64(len(b)), m.runs[i].n*UnitSize-in)
+		if err := read(m.runs[i].u*UnitSize+in, b[:n]); err != nil {
 			return err
 		}
+		b = b[n:]
+		pos += n
 	}
 	return nil
 }
 
-// runReader reads the image bytes of a list of unit runs in order.
-type runReader struct {
-	p    *planner
-	runs []unitRun
-	i    int
-	off  int64 // within runs[i], in bytes
-}
-
-func (r *runReader) Read(b []byte) (int, error) {
-	for r.i < len(r.runs) && r.off >= r.runs[r.i].n*UnitSize {
-		r.i++
-		r.off = 0
-	}
-	if r.i >= len(r.runs) {
-		return 0, io.EOF
-	}
-	run := r.runs[r.i]
-	n := min(int64(len(b)), run.n*UnitSize-r.off)
-	if err := r.p.in.Read(run.u*UnitSize+r.off, b[:n]); err != nil {
-		return 0, err
-	}
-	r.off += n
-	return int(n), nil
-}
-
-// cutStream chunks one file stream and lays the chunks onto the image.
-func (p *planner) cutStream(runs []unitRun) error {
-	var pos int64 // stream offset of the next chunk
-	return p.cdc.Stream(&runReader{p: p, runs: runs}, func(c []byte) error {
-		src := streamExtents(runs, pos, int64(len(c)))
-		idx, err := p.chunk(c, src)
-		if err != nil {
-			return err
-		}
-		p.plan.Stats.FileBytes += int64(len(c))
-		p.plan.Stats.FileChunks++
-		var at uint32
-		for _, x := range src {
-			p.layout(int64(x.ImageOff), int64(x.Len), idx, at)
-			at += uint32(x.Len)
-		}
-		pos += int64(len(c))
-		return nil
-	})
-}
-
-// streamExtents maps stream bytes [pos, pos+n) back onto image ranges.
-func streamExtents(runs []unitRun, pos, n int64) []Extent {
+// extents maps stream bytes [pos, pos+n) back onto image ranges.
+func (m *streamMap) extents(pos, n int64) []Extent {
 	var out []Extent
-	var base int64
-	for _, r := range runs {
-		rlen := r.n * UnitSize
-		if pos < base+rlen && pos+n > base {
-			lo := max(pos, base)
-			hi := min(pos+n, base+rlen)
-			img := r.u*UnitSize + (lo - base)
-			if l := len(out); l > 0 && int64(out[l-1].ImageOff+out[l-1].Len) == img {
-				out[l-1].Len += uint64(hi - lo)
-			} else {
-				out = append(out, Extent{ImageOff: uint64(img), Len: uint64(hi - lo)})
-			}
-		}
-		base += rlen
-		if base >= pos+n {
-			break
+	for i := m.run(pos); i < len(m.runs) && m.start[i] < pos+n; i++ {
+		r, base := m.runs[i], m.start[i]
+		lo := max(pos, base)
+		hi := min(pos+n, base+r.n*UnitSize)
+		img := r.u*UnitSize + (lo - base)
+		if l := len(out); l > 0 && int64(out[l-1].ImageOff+out[l-1].Len) == img {
+			out[l-1].Len += uint64(hi - lo)
+		} else {
+			out = append(out, Extent{ImageOff: uint64(img), Len: uint64(hi - lo)})
 		}
 	}
 	return out
 }
 
-// chunk registers a new chunk (or finds it in the plan) and returns its index.
-func (p *planner) chunk(raw []byte, src []Extent) (int, error) {
-	sha := Sum(raw)
-	if i, ok := p.byS[sha]; ok {
-		return i, nil
+// pieceReader hands back a stream's pieces in order, read streamAhead at
+// once.
+type pieceReader struct {
+	next func() (*streamBuf, error)
+	free func(*streamBuf)
+	n, i int
+	held *streamBuf
+	cur  []byte
+}
+
+// streamBuf is one piece of a stream: its bytes are b[:n].
+type streamBuf struct {
+	b [streamPiece]byte
+	n int
+}
+
+func (p *planner) streamBuf() *streamBuf {
+	if b, ok := p.pieceBuf.Get().(*streamBuf); ok {
+		return b
 	}
-	i := len(p.plan.Chunks)
-	p.plan.Chunks = append(p.plan.Chunks, PlanChunk{Sha: sha, Raw: uint32(len(raw)), Src: src})
-	p.byS[sha] = i
-	if p.in.New != nil {
-		if err := p.in.New(i, sha, raw); err != nil {
+	return new(streamBuf)
+}
+
+func (r *pieceReader) Read(b []byte) (int, error) {
+	for len(r.cur) == 0 {
+		if r.held != nil {
+			r.free(r.held)
+			r.held = nil
+		}
+		if r.i >= r.n {
+			return 0, io.EOF
+		}
+		p, err := r.next()
+		if err != nil {
 			return 0, err
 		}
+		r.i++
+		r.held, r.cur = p, p.b[:p.n]
 	}
-	return i, nil
+	n := copy(b, r.cur)
+	r.cur = r.cur[n:]
+	return n, nil
+}
+
+// cutStream chunks one file stream (a job's goroutine).
+func (p *planner) cutStream(ctx context.Context, j *planJob, runs []unitRun) {
+	m := newStreamMap(runs)
+	pieces := make([]int, (m.size+streamPiece-1)/streamPiece)
+	for i := range pieces {
+		pieces[i] = i
+	}
+	next, stop := readAhead(ctx, pieces, streamAhead, func(_ context.Context, i int) (*streamBuf, error) {
+		pos := int64(i) * streamPiece
+		b := p.streamBuf()
+		b.n = int(min(streamPiece, m.size-pos))
+		return b, m.read(p.in.Read, pos, b.b[:b.n])
+	})
+	defer stop()
+	seg := p.newSeg()
+	var pos int64 // stream offset of the next chunk
+	err := p.cdc.Stream(&pieceReader{next: next, free: func(b *streamBuf) { p.pieceBuf.Put(b) }, n: len(pieces)}, func(c []byte) error {
+		seg.add(c, planItem{src: m.extents(pos, int64(len(c)))})
+		pos += int64(len(c))
+		if len(seg.buf) >= planSegBytes {
+			if !p.emit(ctx, j, seg) {
+				return ctx.Err()
+			}
+			seg = p.newSeg()
+		}
+		return nil
+	})
+	seg.err = err
+	p.emit(ctx, j, seg)
 }
 
 // layout adds spans for image bytes [off, off+n) that are chunk idx's bytes
@@ -358,13 +632,29 @@ func (p *planner) layout(off, n int64, idx int, chunkOff uint32) {
 	}
 }
 
+// chunk registers a new chunk (or finds it in the plan) and returns its index.
+func (p *planner) chunk(sha SHA, raw []byte, src []Extent) (int, error) {
+	if i, ok := p.byS[sha]; ok {
+		return i, nil
+	}
+	i := len(p.plan.Chunks)
+	p.plan.Chunks = append(p.plan.Chunks, PlanChunk{Sha: sha, Raw: uint32(len(raw)), Src: src})
+	p.byS[sha] = i
+	if p.in.New != nil {
+		if err := p.in.New(i, sha, raw); err != nil {
+			return 0, err
+		}
+	}
+	return i, nil
+}
+
 // unchanged lists the unchanged, uncovered units of blk.
 func (p *planner) unchanged(blk int64) []unitRun {
 	pb := p.blocks[blk]
 	var todo []unitRun
 	for i := 0; i < unitsPerBlock; i++ {
 		u := blk*unitsPerBlock + int64(i)
-		if pb.isCovered(i) || p.in.Dirty(u) {
+		if pb.covered.isCovered(i) || p.in.Dirty(u) {
 			continue
 		}
 		if l := len(todo); l > 0 && todo[l-1].u+todo[l-1].n == u {
@@ -376,10 +666,13 @@ func (p *planner) unchanged(blk int64) []unitRun {
 	return todo
 }
 
+// inheritable: a base recipe whose spans a block takes as they are.
+func inheritable(rec *Recipe) bool { return rec != nil && len(rec.Packs()) <= maxInheritPacks }
+
 // inherit gives the units in todo, the unchanged ones of blk, their spans in
-// rec, the base recipe of blk.
+// rec, the base recipe of blk. (The producer covered them.)
 func (p *planner) inherit(blk int64, todo []unitRun, rec *Recipe) {
-	if rec == nil || len(rec.Packs()) > maxInheritPacks {
+	if !inheritable(rec) {
 		return
 	}
 	pb := p.blocks[blk]
@@ -390,9 +683,6 @@ func (p *planner) inherit(blk int64, todo []unitRun, rec *Recipe) {
 	for _, r := range todo {
 		lo := uint32((r.u - blk*unitsPerBlock) * UnitSize)
 		hi := lo + uint32(r.n*UnitSize)
-		for i := lo / UnitSize; i < hi/UnitSize; i++ {
-			pb.cover(int(i))
-		}
 		// Spans are sorted: find the first that ends past lo.
 		j := sort.Search(len(rec.Spans), func(j int) bool { return rec.Spans[j].Off+rec.Spans[j].Len > lo })
 		for ; j < len(rec.Spans) && rec.Spans[j].Off < hi; j++ {
@@ -418,17 +708,17 @@ func (p *planner) inheritChunk(ref ChunkRef) int {
 	return i
 }
 
-// pieces stores the rest of blk's non-zero units, 64 KiB window by window.
-func (p *planner) pieces(blk int64) error {
-	pb := p.blocks[blk]
-	if cap(p.readBuf) < PieceSize {
-		p.readBuf = make([]byte, PieceSize)
-	}
-	buf := p.readBuf[:PieceSize]
+// pieces cuts the rest of blk's non-zero units, 64 KiB window by window,
+// cov being what has a source already (a job's goroutine).
+func (p *planner) pieces(ctx context.Context, j *planJob, cov planCover) {
+	seg := p.newSeg()
+	wb := p.streamBuf()
+	defer p.pieceBuf.Put(wb)
+	win := wb.b[:PieceSize]
 	for w := 0; w < unitsPerBlock; w += unitsPerPiece {
 		any := false
 		for i := w; i < w+unitsPerPiece; i++ {
-			if !pb.isCovered(i) {
+			if !cov.isCovered(i) {
 				any = true
 				break
 			}
@@ -436,45 +726,33 @@ func (p *planner) pieces(blk int64) error {
 		if !any {
 			continue
 		}
-		woff := blk*BlockSize + int64(w)*UnitSize
-		if err := p.in.Read(woff, buf); err != nil {
-			return err
+		woff := j.blk*BlockSize + int64(w)*UnitSize
+		if err := p.in.Read(woff, win); err != nil {
+			seg.err = err
+			break
 		}
 		start := -1
-		emit := func(end int) error {
+		cut := func(end int) {
 			if start < 0 {
-				return nil
+				return
 			}
-			raw := buf[(start-w)*UnitSize : (end-w)*UnitSize]
+			raw := win[(start-w)*UnitSize : (end-w)*UnitSize]
 			src := []Extent{{ImageOff: uint64(woff + int64(start-w)*UnitSize), Len: uint64(len(raw))}}
-			idx, err := p.chunk(raw, src)
-			if err != nil {
-				return err
-			}
-			pb.spans = append(pb.spans, PlanSpan{Off: uint32(start * UnitSize), Len: uint32(len(raw)), Chunk: idx})
-			p.plan.Stats.PieceBytes += int64(len(raw))
-			p.plan.Stats.Pieces++
+			seg.add(raw, planItem{src: src, piece: true, at: uint32(start * UnitSize)})
 			start = -1
-			return nil
 		}
 		for i := w; i < w+unitsPerPiece; i++ {
-			u := buf[(i-w)*UnitSize : (i-w+1)*UnitSize]
-			if pb.isCovered(i) || IsZero(u) {
-				if err := emit(i); err != nil {
-					return err
-				}
+			if cov.isCovered(i) || IsZero(win[(i-w)*UnitSize:(i-w+1)*UnitSize]) {
+				cut(i)
 				continue
 			}
-			pb.cover(i)
 			if start < 0 {
 				start = i
 			}
 		}
-		if err := emit(w + unitsPerPiece); err != nil {
-			return err
-		}
+		cut(w + unitsPerPiece)
 	}
-	return nil
+	p.emit(ctx, j, seg)
 }
 
 // mergeSpans sorts spans and joins neighbours that continue the same chunk.
