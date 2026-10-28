@@ -79,8 +79,11 @@ async function workSandbox(vid: string, head: string, host: string, o: { state?:
   return { sbx, mount };
 }
 
+// A distinct image per commit: a random one of nine repeated the last image
+// one run in nine, and an identical image is a noop, not a fast-forward.
+let imageN = 0;
 const commitArgs = (vid: string, base: string, extra: Record<string, unknown>) => ({
-  volumeId: vid, commitId: newCommitId(), baseCommitId: base, imageSha: sha(String(Math.floor(Math.random() * 9) + 1)),
+  volumeId: vid, commitId: newCommitId(), baseCommitId: base, imageSha: (++imageN).toString(16).padStart(64, 'c'),
   indexSha: sha('a'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const, ...extra,
 });
 const code = async (p: Promise<unknown>) => p.then(() => 'ok', (e: any) => e?.code ?? String(e));
