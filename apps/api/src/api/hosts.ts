@@ -3243,7 +3243,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           `) as any[];
           if (t) {
             const { buildMoveTarget } = await import('../buildScheduler');
-            movedTo = await buildMoveTarget({ orgId: t.org_id, name: t.name, region: t.region }, hostId);
+            movedTo = await buildMoveTarget({ orgId: t.org_id, name: t.name, region: t.region }, hostId, { sourceCanRun: true });
           }
         } catch (e: any) {
           console.warn(`[hosts] build retry ${body.commandId}: no other host picked (${e?.message ?? e}); retrying on ${hostId}`);
@@ -3324,7 +3324,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             ? `${RESTORE_FALLBACK_MARK} ${body.errorMessage ?? ''}`.trim()
             : body.errorMessage,
           ...(restoreColdPayload ? { op: 'sandbox.create', payload: restoreColdPayload } : {}),
-          ...(movedTo ? { hostId: movedTo } : {}),
+          // The row now ends on the target, so lineage health (buildScheduler.ts)
+          // reads the source's failure from here. The host ignores the field.
+          ...(movedTo ? {
+            hostId: movedTo,
+            payload: sql`${hostCommands.payload} || ${JSON.stringify({
+              retryMovedFrom: { hostId, err: String(body.errorMessage ?? '').slice(0, 300) },
+            })}::jsonb`,
+          } : {}),
         }).where(and(
           eq(hostCommands.id, body.commandId),
           eq(hostCommands.hostId, hostId),

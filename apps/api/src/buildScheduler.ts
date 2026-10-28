@@ -36,6 +36,10 @@ export const BUILD_REBALANCE_AFTER_S = safeIntEnv('PT_BUILD_REBALANCE_AFTER_S', 
 // How far back a lineage's outcomes count toward host health.
 const LINEAGE_WINDOW_H = 6;
 
+// Failures that end whatever a host was running, so say nothing about the host:
+// a cancel, a roll kill, a reaped visibility timeout.
+const NOT_THE_HOSTS_FAULT = ['cancelled', 'host-agent restarted mid-op', 'past visibility_timeout'];
+
 /**
  * The lineage of a template name: the name without its content hash.
  * `kortix-default-4031cc6b0af3` → `kortix-default`. A name with no hash suffix
@@ -83,23 +87,32 @@ async function readLineageAvoidHosts(orgId: string | null | undefined, name: str
   const rows = await db.execute(sql`
     SELECT hc.host_id AS "hostId", hc.status = 'done' AS ok, t.name,
            hc.error_message AS err,
-           CASE WHEN hc.status = 'failed' THEN right(hc.result->>'buildLogs', 8192) END AS logs
+           CASE WHEN hc.status = 'failed' THEN right(hc.result->>'buildLogs', 8192) END AS logs,
+           hc.payload->'retryMovedFrom'->>'hostId' AS "movedFrom",
+           hc.payload->'retryMovedFrom'->>'err' AS "movedErr"
       FROM host_commands hc
       JOIN templates t ON t.id = hc.payload->>'templateId'
      WHERE hc.created_at > now() - (${LINEAGE_WINDOW_H} || ' hours')::interval
        AND hc.op IN ${BUILD_GATED_OPS_SQL}
        AND hc.status IN ('done', 'failed')
-       AND COALESCE(hc.error_message, '') NOT LIKE '%cancelled%'
-       AND COALESCE(hc.error_message, '') NOT LIKE '%host-agent restarted mid-op%'
-       AND COALESCE(hc.error_message, '') NOT LIKE '%past visibility_timeout%'
+       ${sql.join(NOT_THE_HOSTS_FAULT.map((m) => sql`AND COALESCE(hc.error_message, '') NOT LIKE ${'%' + m + '%'}`), sql` `)}
        AND t.org_id = ${orgId}
        AND left(t.name, ${lineage.length}) = ${lineage}
      LIMIT 500
   `);
-  const outcomes = (rows as any[])
-    .filter((r) => typeof r?.name === 'string' && typeof r?.hostId === 'string' && buildLineage(r.name) === lineage)
+  const mine = (rows as any[])
+    .filter((r) => typeof r?.name === 'string' && typeof r?.hostId === 'string' && buildLineage(r.name) === lineage);
+  const outcomes = mine
     .filter((r) => r.ok === true || !isDeterministicInputFailure(r.err, r.logs))
     .map((r) => ({ hostId: r.hostId as string, ok: r.ok === true }));
+  // A final retry that moved (api/hosts.ts) leaves one row, on the host it moved
+  // to. The host it left failed the earlier attempts and still counts.
+  for (const r of mine) {
+    if (typeof r.movedFrom !== 'string' || !r.movedFrom) continue;
+    const err = String(r.movedErr ?? '');
+    if (NOT_THE_HOSTS_FAULT.some((m) => err.includes(m)) || isDeterministicInputFailure(err, null)) continue;
+    outcomes.push({ hostId: r.movedFrom, ok: false });
+  }
   const avoid = hostsToAvoid(outcomes);
   if (avoid.length) {
     const { recordHostEvent } = await import('./hostEvents');
@@ -121,16 +134,23 @@ async function readLineageAvoidHosts(orgId: string | null | undefined, name: str
  * Where a build leaving its host should go: a healthy host in its region with a
  * free build slot that its lineage is not failing on. Null when there is none;
  * the build then stays where it is.
+ *
+ * `sourceCanRun`: the source is live and has a free slot (the final retry), so
+ * only a fresh, uncordoned host beats it. The pick falls back to cordoned and
+ * stale hosts because a queued build otherwise waits on a host that cannot run
+ * it; a retry that leaves a healthy host for one of those would likely stall.
  */
 export async function buildMoveTarget(
   build: { orgId: string | null | undefined; name: string; region: string | null | undefined },
   srcHostId: string,
+  opts: { sourceCanRun?: boolean } = {},
 ): Promise<string | null> {
   const avoid = await lineageAvoidHosts(build.orgId, build.name);
   const { pickHealthyBuildHost } = await import('./api/templates');
   // The pick counts pending builds as load, so each move is seen by the next.
   const target = await pickHealthyBuildHost(build.region ?? undefined, srcHostId, { avoidHostIds: avoid });
   if (!target || target.freeSlots <= 0 || avoid.includes(target.id)) return null;
+  if (opts.sourceCanRun && (target.cordoned || target.stale)) return null;
   return target.id;
 }
 
