@@ -589,7 +589,30 @@ export interface GatherResult {
   keys: CheckKey[];
 }
 
-export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResult> {
+// SEGMENT_CHECK_WINDOW: the billing-segment checks (cutoverStraddling,
+// segmentInvariantBreaches) read only segments that are open or closed within
+// the last hour. A closed segment is the record and is not rewritten, so at the
+// 2-minute cadence every segment is checked ~30 times after it closes. They used
+// to scan the whole table: on prod 2026-10-28 that was 6.4M rows (6 GB) per
+// check per run, the run never finished inside TimeoutStartSec=60, and EVERY
+// alert in this file was silenced (78 consecutive 'timeout' failures).
+
+/** The share of TimeoutStartSec=60 the checks may use, leaving room to deliver. */
+export const CHECK_BUDGET_MS = Number(process.env.PT_ALERT_CHECK_BUDGET_MS ?? 40_000);
+
+/** Settle `q` by `deadlineAt`: past it, cancel the query (postgres.js frees the
+ *  connection for the next queued check) and reject with a named reason. */
+export function withinBudget<T>(q: Promise<T> & { cancel?: () => unknown }, deadlineAt: number, key: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try { q.cancel?.(); } catch { /* already settled */ }
+      reject(new Error(`check ${key} did not answer before the run's check deadline (cancelled)`));
+    }, Math.max(0, deadlineAt - Date.now()));
+    q.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+  });
+}
+
+export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BUDGET_MS): Promise<GatherResult> {
   // Each check runs independently (allSettled): a single failing query degrades
   // just THAT metric to 0 (logged) instead of silencing every alert for the run
   // — a broken query must never hide an unrelated host_silent critical.
@@ -1304,7 +1327,9 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
       )
       SELECT count(*)::int AS n
         FROM billing_usage_segments g, b
-       WHERE g.settled_through >= b.c AND g.started_at < b.c AND g.settle_count > 1`],
+       WHERE g.settled_through >= b.c AND g.started_at < b.c AND g.settle_count > 1
+         -- Open, or closed within the last hour (SEGMENT_CHECK_WINDOW below).
+         AND (g.ended_at IS NULL OR g.ended_at > now() - interval '1 hour')`],
     // The writer invariants. Before the cutover a breach is caught by the
     // pre-flight and the raw rows are still authoritative; after it, the
     // segments ARE the record, and nothing else looks at these again.
@@ -1317,13 +1342,16 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           (SELECT count(*) FROM (SELECT sandbox_id, bill_state FROM billing_usage_segments
              WHERE ended_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1) d)
         + (SELECT count(*) FROM billing_usage_segments
-            WHERE ended_at IS NOT NULL AND ended_at <> settled_through)
+            WHERE ended_at IS NOT NULL AND ended_at <> settled_through
+              AND ended_at > now() - interval '1 hour')
         + (SELECT count(*) FROM billing_usage_segments
-            WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at)))
+            WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at))
+              AND (ended_at IS NULL OR ended_at > now() - interval '1 hour'))
         + (SELECT count(*) FROM billing_usage_segments
             WHERE close_reason IS DISTINCT FROM 'cap'
               AND EXTRACT(EPOCH FROM (COALESCE(ended_at, settled_through) - started_at)) - billed_secs
-                  > settle_count)
+                  > settle_count
+              AND (ended_at IS NULL OR ended_at > now() - interval '1 hour'))
         FROM b), 0)::int AS n`],
     // THE ONE CHECK HERE THAT IS NOT AN INFERENCE, and the only one that can see
     // an 'accumulators'-mode offender at all: that build writes no raw row and no
@@ -1608,7 +1636,11 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
-  const settled = await Promise.allSettled(checks.map(([, q]) => q));
+  // Every check shares one run budget, attached in this same tick (see run()'s
+  // ordering note): a check still unanswered at the deadline is cancelled and
+  // counted failed, so the rest of the run still evaluates and delivers.
+  const deadlineAt = Date.now() + budgetMs;
+  const settled = await Promise.allSettled(checks.map(([key, q]) => withinBudget(q, deadlineAt, key)));
   settled.forEach((r, i) => {
     const key = checks[i][0];
     if (r.status === 'fulfilled') {
