@@ -235,6 +235,10 @@ need a migrated database, and host tests need Linux capabilities.
     `stopped` must never dispatch later; if launch wins, return202 and interrupt
     the active worker instead. Offline regressions use real HTTP, status files
     and an owned Unix process, not a live tenant or a passing fleet claim.
+41. Heap retention needs one real snapshot publication, not four heap walks in
+    one test watchdog. Seed three historical JSON files with distinct mtimes;
+    keep the four-candidate/keep-three boundary and assert exact survivors plus
+    the new snapshot's real JSC format. Existing deadlines remain unchanged.
 
 ## Running everything against a region
 

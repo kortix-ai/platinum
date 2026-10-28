@@ -229,7 +229,7 @@ test('the line sits well under the handover line, or it could never pre-empt it'
 import { shouldSnapshotHeap, HEAP_SNAPSHOT_AT_BYTES, HEAP_SNAPSHOT_MIN_INTERVAL_MS,
          HEAP_SNAPSHOT_AT_HANDOVER_FRACTION, writeHeapSnapshot } from './memoryWatch';
 import { handoverTrigger } from './selfHeal';
-import { readdirSync, rmSync, mkdtempSync } from 'node:fs';
+import { readdirSync, rmSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 test('a snapshot is taken at the line, at most once an hour', () => {
@@ -301,12 +301,40 @@ test('an unarmed handover cannot trigger a snapshot', () => {
 test('the snapshot lands on disk as parseable JSON and old ones are pruned', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'heap-'));
   try {
-    const paths: string[] = [];
-    for (let i = 0; i < 4; i++) { const p = await writeHeapSnapshot(dir); expect(p).toBeTruthy(); paths.push(p!); await Bun.sleep(5); }
+    // Only the new publication needs a real heap walk; retention reads historical names and mtimes.
+    const historicalSnapshot = JSON.stringify({
+      version: 3, nodes: [0, 0, 0, 0], nodeClassNames: ['Root'],
+      edges: [], edgeTypes: [], edgeNames: [],
+    });
+    // Neither creation order nor filename order matches the retention order.
+    const historical = [
+      { name: 'heap-a-newest.json', ageSeconds: 60 },
+      { name: 'heap-z-oldest.json', ageSeconds: 180 },
+      { name: 'heap-m-middle.json', ageSeconds: 120 },
+    ];
+    const now = Date.now() / 1000;
+    for (const { name, ageSeconds } of historical) {
+      const path = join(dir, name);
+      writeFileSync(path, historicalSnapshot);
+      utimesSync(path, now - ageSeconds, now - ageSeconds);
+    }
+    const path = await writeHeapSnapshot(dir);
+    expect(path).toBeTruthy();
     const files = readdirSync(dir).filter((f) => f.startsWith('heap-'));
     expect(files.length).toBe(3);
-    const snap = JSON.parse(await Bun.file(paths[3]).text());
+    expect(files.map((f) => join(dir, f)).sort()).toEqual([
+      join(dir, 'heap-a-newest.json'), join(dir, 'heap-m-middle.json'), path!,
+    ].sort());
+    const snap = JSON.parse(await Bun.file(path!).text());
+    expect(snap.version).toBe(3);
     expect(Array.isArray(snap.nodes)).toBe(true);
+    expect(snap.nodes.length).toBeGreaterThan(0);
     expect(snap.nodes.length % 4).toBe(0);
+    expect(Array.isArray(snap.nodeClassNames)).toBe(true);
+    expect(snap.nodeClassNames.length).toBeGreaterThan(0);
+    expect(Array.isArray(snap.edges)).toBe(true);
+    expect(snap.edges.length % 4).toBe(0);
+    expect(Array.isArray(snap.edgeTypes)).toBe(true);
+    expect(Array.isArray(snap.edgeNames)).toBe(true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
