@@ -223,6 +223,8 @@ type Mount struct {
 	// Mount. This one's reports are stale from then on (an "unmounted" from
 	// its drain would park the live mount the reopen just reported).
 	reopened atomic.Bool
+	// reportMu serializes report.
+	reportMu sync.Mutex
 	// fenced: the control plane refused this generation's commits for good
 	// (a root disk started elsewhere). It commits nothing more.
 	fenced atomic.Bool

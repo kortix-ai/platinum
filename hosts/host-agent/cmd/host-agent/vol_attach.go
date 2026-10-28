@@ -487,7 +487,10 @@ func volAbortBootReport(sandboxID, why string) {
 // volReportRetryDelays space the attempts of a device-close report
 // (unflushed, unmounted): nothing resends it, and lost, the row keeps what it
 // said before. A refusal (4xx) is final; a CP that is down or failing (5xx,
-// timeout, connection) is asked again, within volReportBudget.
+// timeout, connection) is asked again, within volReportBudget. An unflushed
+// one only while the daemon still holds the mount unflushed: once its drain
+// lands the daemon reports the mount itself, and a late unflushed from here
+// would undo that report.
 var (
 	volReportRetryDelays = []time.Duration{2 * time.Second, 5 * time.Second}
 	volReportBudget      = 30 * time.Second
@@ -517,7 +520,32 @@ func volReport(sandboxID, mountID string, r vold.MountReport) {
 			return
 		}
 		time.Sleep(volReportRetryDelays[i])
+		if r.State == "unflushed" && !volMayStillBeUnflushed(sandboxID, mountID, r.Generation) {
+			log.Printf("[host-agent] %s: report mount %s unflushed: %v; the daemon reports it now", sandboxID, mountID, err)
+			return
+		}
 	}
+}
+
+// volMayStillBeUnflushed: the daemon has not said that this generation of the
+// mount drained (it still lists it unflushed, or could not be asked).
+func volMayStillBeUnflushed(sandboxID, mountID string, gen int) bool {
+	c := volClient()
+	if c == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), volListTimeout())
+	defer cancel()
+	ms, err := c.Mounts(ctx, sandboxID)
+	if err != nil {
+		return true
+	}
+	for _, m := range ms {
+		if m.MountID == mountID && m.Generation == gen {
+			return m.Unflushed
+		}
+	}
+	return false
 }
 
 func volParseMounts(raw json.RawMessage) []vold.VolMount {

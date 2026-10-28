@@ -1064,7 +1064,9 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// rebuilds it from the image (see load).
 	m.persistBase(newMap, baseImage)
 	m.lastErr.Store(nil)
-	if wasUnflushed || m.closed.Load() {
+	if m.closed.Load() {
+		go m.reportClosed()
+	} else if wasUnflushed {
 		go func() {
 			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -1713,10 +1715,48 @@ func (d *Daemon) reportLost(mountID string, gen int) {
 	log.Printf("[vold] %s/g%d: could not report the mount lost", mountID, gen)
 }
 
-// report tells the control plane where the mount stands.
-func (m *Mount) report(ctx context.Context) {
+// closedReportRetry spaces the attempts of reportClosed, within
+// closedReportBudget. (Variables for tests.)
+var (
+	closedReportRetry  = []time.Duration{2 * time.Second, 5 * time.Second}
+	closedReportBudget = 30 * time.Second
+)
+
+// reportClosed is report for a closed mount whose commit landed. Nothing else
+// tells the control plane that its drain is done (the host-agent closed it
+// and moved on), and lost, the row stays unflushed for good: the volume's
+// delete refuses it and the next start waits on it. So a control plane that
+// is down or failing (5xx, timeout, connection) is asked again; a refusal
+// (4xx) is final. Each attempt reports the mount as it stands then.
+func (m *Mount) reportClosed() {
+	delays, end := closedReportRetry, time.Now().Add(closedReportBudget)
+	for i := 0; ; i++ {
+		dl := time.Now().Add(10 * time.Second)
+		if dl.After(end) {
+			dl = end
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), dl)
+		err := m.report(ctx)
+		cancel()
+		if err == nil || i >= len(delays) || (httpStatus(err) > 0 && httpStatus(err) < 500) ||
+			time.Until(end) <= delays[i] {
+			return
+		}
+		time.Sleep(delays[i])
+	}
+}
+
+// report tells the control plane where the mount stands. Reports go one at a
+// time, each reading the mount when it is sent, so the last to land is never
+// older than one before it.
+func (m *Mount) report(ctx context.Context) error {
 	if m.d.cfg.CP == nil || m.reopened.Load() {
-		return
+		return nil
+	}
+	m.reportMu.Lock()
+	defer m.reportMu.Unlock()
+	if m.reopened.Load() {
+		return nil
 	}
 	s := m.Stats()
 	r := MountReport{DirtyBytes: s.DirtyBytes, LastCommitID: s.LastCommitID, Error: s.LastError, Generation: s.Generation}
@@ -1743,9 +1783,11 @@ func (m *Mount) report(ctx context.Context) {
 	default:
 		r.State = "mounted"
 	}
-	if err := m.d.cfg.CP.ReportMount(ctx, m.st.MountID, r); err != nil {
+	err := m.d.cfg.CP.ReportMount(ctx, m.st.MountID, r)
+	if err != nil {
 		log.Printf("[vold] %s report %s: %v", m.key(), r.State, err)
 	}
+	return err
 }
 
 // ---- cadence ----

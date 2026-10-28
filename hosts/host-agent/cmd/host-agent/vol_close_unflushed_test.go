@@ -114,3 +114,69 @@ func TestVolReportRetriesACloseOnlyOnTransientFailures(t *testing.T) {
 		}
 	}
 }
+
+// An unflushed close report is asked again only while the daemon still holds
+// the mount unflushed: once the drain lands the daemon reports "unmounted"
+// itself, and a retry landing after it would mark the row unflushed again,
+// for good (nothing on this host reports that mount any more).
+func TestVolReportDropsAnUnflushedRetryOnceTheDaemonDrained(t *testing.T) {
+	const sbx = "sbx_drained"
+	sock := filepath.Join(t.TempDir(), "vold.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var listed []vold.MountInfo
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		_ = json.NewEncoder(w).Encode(listed)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	volClientMu.Lock()
+	prevC, prevReport, prevDelays := volClientV, volReportFn, volReportRetryDelays
+	volClientV = vold.NewClient(sock)
+	volClientMu.Unlock()
+	volReportRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+	t.Cleanup(func() {
+		volClientMu.Lock()
+		volClientV = prevC
+		volClientMu.Unlock()
+		volReportFn, volReportRetryDelays = prevReport, prevDelays
+	})
+
+	var still vold.MountInfo
+	still.MountID, still.SandboxID, still.Generation, still.Closed, still.Unflushed = "vm_drain", sbx, 4, true, true
+	drained := still
+	drained.Unflushed = false
+	for _, c := range []struct {
+		name   string
+		listed []vold.MountInfo
+		want   int
+	}{
+		{"still unflushed: retried", []vold.MountInfo{still}, 2},
+		{"drained and forgotten: dropped", nil, 1},
+		{"drained, not yet forgotten: dropped", []vold.MountInfo{drained}, 1},
+		{"another generation unflushed: dropped", []vold.MountInfo{func() vold.MountInfo { o := still; o.Generation = 5; return o }()}, 1},
+	} {
+		mu.Lock()
+		listed = c.listed
+		mu.Unlock()
+		n := 0
+		volReportFn = func(context.Context, string, vold.MountReport) error {
+			n++
+			if n == 1 {
+				return &httpStatusError{status: http.StatusServiceUnavailable}
+			}
+			return nil
+		}
+		volReport(sbx, "vm_drain", vold.MountReport{State: "unflushed", Generation: 4})
+		if n != c.want {
+			t.Errorf("%s: %d attempts, want %d", c.name, n, c.want)
+		}
+	}
+}
