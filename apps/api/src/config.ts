@@ -156,7 +156,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'templatePublishPrewarm']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'scratchDisk', 'ptxp']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -177,8 +177,13 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
-  'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
+  'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
   'templatePublishPrewarm',
+  // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
+  'volAsyncIndex', 'volRpo',
+  'scratchDisk',
+  // PTXP (the Platinum Experience) for one org: flags.ptxp_enabled, ptxpEnabled().
+  'ptxp',
 ]);
 
 /**
@@ -712,12 +717,17 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden.' },
   'flags.vol_v1_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volumes v1 (block-level commits, per-file merge). Requires flags.volumes_enabled. Per-org: limits.org_overrides[orgId].volV1 = true enables one org while this is off, false disables one org while it is on.' },
   'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed.' },
+  'flags.vol_exclusive_mounts_enabled': { type: 'boolean', default: false, category: 'flags', description: 'A create may mount a volume exclusively (volumes: {"/work": {volume, exclusive: true}}): one writer, fenced like a root disk (generation, host, base = head), commits only fast-forward and never merge, the start waits for the last session\'s writes, and a fork of a root-volume sandbox copies the volume instead of sharing it (docs/internal/ptxp-v2.md, the work volume). Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].exclusiveMounts = true enables one org while this is off, false disables one org while it is on.' },
   'flags.vol_node_share_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Node share (docs/internal/volume-node-share-plan.md): a mount attached with share "node" is served from one replica per compute node instead of a private disk. A request only; the control plane records share_effective and falls back to private when the host, guest or mount does not allow it. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].volNodeShare = true enables one org while this is off, false disables one org while it is on. In P1 a volume is node-shared on one host at a time; a node request on another host runs private (replica_elsewhere).' },
   'flags.vol_node_share_xnode': { type: 'boolean', default: false, category: 'flags', description: 'Node share across nodes (docs/internal/volume-node-share-plan.md, P2). On: a node replica on a host at vol_v >= 9 is a full drive-sync participant (other writers\' changes reach it through volume.logapply / volume.sync, applied into the host filesystem), and a volume may have one replica per such host, so node attachments on several hosts converge through the drive change log. Off: P1 (one replica host per volume, replica_elsewhere elsewhere; replicas see other writers only after they reopen). Needs flags.vol_node_share_enabled (or the org\'s volNodeShare). Per-org: limits.org_overrides[orgId].volNodeShareXnode = true / false. To revert fully once replicas on several hosts exist, turn on flags.vol_node_share_drain.' },
   'flags.vol_seq_stream': { type: 'boolean', default: false, category: 'flags', description: 'Sequencer stream for node replicas (docs/internal/volume-node-share-plan.md, P3). On: a node-shared volume whose every replica host is at vol_v >= 10 streams each closed small-file change (put of a file up to 64 KiB, delete, empty folder made or removed) from the writer replica to the control plane as it happens, which orders it in the volume\'s drive change log and pushes it to every other replica at once (cross-node visibility in tens of ms instead of ~1.2 s). Everything else, and every change\'s durability, still goes through the commit and the merge, which stay the authority. Off: the P2 path alone. Needs flags.vol_node_share_xnode (or the org\'s volNodeShareXnode). Per-org: limits.org_overrides[orgId].volSeqStream = true / false.' },
   'flags.vol_node_share_drain': { type: 'boolean', default: false, category: 'flags', description: 'Node share drain: every new attachment runs private (share_fallback_reason "draining") regardless of flags.vol_node_share_enabled, and existing node attachments are converted back to private by the region leader every 15 s (vol/nodeReplicas.ts reconcileNodeShareDrain; on demand: POST /internal/admin/vol/node-share/drain).' },
   'flags.template_publish_prewarm': { type: 'boolean', default: false, category: 'flags', description: 'Pre-assemble a NEW template on every eligible host when it is published (templatePrewarm.ts prewarmFreshTemplates), so the first create on each host clones a ready rootfs instead of fetching and assembling it. Lane 2026-10-17: the first creates after a new 2 GB template took 10-16 s (4-5x warm) because every host pulled it inside the first wave. Bounded: templates created in the last 2 h whose org spawned from any of its templates in the last 24 h (or global ones), newest first; general-pool, healthy hosts under 75% data disk; one template.materialize in flight per host; at most 6 publish prewarms per host per hour and 8 in flight per region; once per (host, template). The host runs it in its background heavy-op slot, behind any user create. Per-org: limits.org_overrides[orgId].templatePublishPrewarm = true/false.' },
   'flags.vol_chunked_format': { type: 'boolean', default: false, category: 'flags', description: 'Volume format 2 (P5, docs/internal/volume-node-share-plan.md): a NEW volume stores each committed block as a recipe of file-aligned, content-defined chunks packed into packs and deduplicated per org through the chunk catalog, so sessions that write the same files store them once. Existing volumes keep their format; forks keep their source\'s. A format 2 volume mounts only on hosts that read it (heartbeat volChunkV >= 1), and its commits are chunked only on hosts that write it (volChunkV >= 2); elsewhere they store whole blocks, which a format 2 volume reads as well. Off stops new format 2 volumes; it never converts one. Per-org: limits.org_overrides[orgId].volChunked = true / false.' },
+  'flags.vol_async_index_enabled': { type: 'boolean', default: false, category: 'flags', description: 'ptxp-v2 P1 (docs/internal/ptxp-v2.md, component A): a single-writer mount (a root disk; an exclusive data volume) commits without its file index (policy.asyncIndex). A commit is accepted once its blocks and image.json are durable; the host builds the index afterwards, in commit order, and reports it (POST vol/commits/:id/index). A failed or too-large index never fails a save, holds a stop or refuses a start; the files API answers 409 index_pending for a commit whose index has not landed. Only hosts that advertise vol_v >= 12. Per-org: limits.org_overrides[orgId].volAsyncIndex = true/false.' },
+  'flags.vol_rpo_enabled': { type: 'boolean', default: false, category: 'flags', description: 'ptxp-v2 P1 (docs/internal/ptxp-v2.md, component D): the enforced RPO of a single-writer mount (a root disk; an exclusive data volume). Its host reports the age of the oldest unsaved write in every heartbeat (volSave); root_disk/work_disk carry unsaved_age_s and warn past vol.rpo_warn_s; the host alerts vold.rpo_breach past vol.rpo_alert_s and slows (never fails) the device\'s writes past vol.rpo_backpressure_s or vol.rpo_backpressure_bytes until a commit lands. Only hosts that advertise vol_v >= 12. Per-org: limits.org_overrides[orgId].volRpo = true/false.' },
+  'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
+  'flags.ptxp_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PTXP, the Platinum Experience (the ptxp CLI, `pt box`, /ptxp on the web, docs/internal/ptxp.md). Off: PTXP is invisible — its API surface (POST /v1/sandboxes/:id/layout) answers 404, its web pages, installer and releases answer 404, and the CLIs refuse to start. GET /v1/auth/me features.ptxpEnabled reports it for the caller\'s org. Per-org: limits.org_overrides[orgId].ptxp = true enables one org while this is off, false disables one org while it is on. Generic sandboxes and volumes are never gated by it.' },
   'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume prewarm (P4, docs/internal/volume-node-share-plan.md): when a node replica opens, or a create or hot attach places a volume on a host, the control plane sends that host volume.prewarm, which pulls the commit\'s blocks (ext4 metadata first) into its block cache in the background, ahead of the first reads. Advisory: nothing waits on it. Only hosts that advertise volPrewarmV >= 1. Per-org: limits.org_overrides[orgId].volPrewarm = true/false.' },
   'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume blocks are read and filled through the regional L2 cache. Sent to hosts in every mount payload as policy.l2.' },
   'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'flags', description: 'A volume commit acks once its blocks sit on host L1 plus L2 NVMe and the S3 PUT follows behind. No effect unless flags.vol_l2_enabled is on.' },
@@ -873,6 +883,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_CPU ?? '2'),      min: 1,   max: 16,     category: 'limits', description: 'Default (free-tier) max vCPU per SINGLE sandbox for an unassigned org. Per-tier via limits.tiers[tier].maxCpu, per-org via limits.org_overrides[org].maxCpu.' },
   'limits.org_max_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_RAM_MB ?? '2048'), min: 128, max: 32768,  category: 'limits', description: 'Default (free-tier) max RAM (MB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxRamMb.' },
   'limits.org_max_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_DISK_GB ?? '10'),  min: 1,   max: 100,    category: 'limits', description: 'Default (free-tier) max disk (GB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxDiskGb.' },
+  'limits.root_disk_max_gb': { type: 'number', default: 500, min: 10, max: 2000, category: 'limits', description: 'Largest disk (GB) a sandbox whose root disk is a volume may have: its plan\'s per-sandbox disk cap x5, never past this. Its disk is billed by the bytes it stores, not by its size, and it boots on a device of this size so it can grow live to it (diskGrow.ts, vold VolMount.deviceBytes).' },
+  'limits.root_disk_autogrow': { type: 'boolean', default: true, category: 'limits', description: 'A running sandbox whose root disk is a volume grows its disk live by itself when it passes 90% used, up to its plan\'s root disk cap (limits.root_disk_max_gb). A sandbox can set its own limit or turn it off (/resize disk_autogrow_max_gb).' },
   'limits.disk_autogrow_max_gb': { type: 'number', default: 0, min: 0, max: 100, category: 'limits', description: 'A running sandbox whose own disk passes 90% used grows live (no restart) by half, at least 10 GB, up to this size, never past its plan\'s per-sandbox disk cap, and is billed at the new size (diskGrow.ts). 0 turns it off. A guest that cannot grow its filesystem online is left alone.' },
   // How many LIVE organizations one user may own. Counts orgs where the user is
   // `owner` and the org is not tombstoned, so deleting an org frees a slot and a
@@ -994,6 +1006,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   // from the next settlement and never reprices what was already settled.
   'pricing.egress_gib_micros': { type: 'number', default: 40000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB a sandbox sends to the internet (40000 = $0.04/GiB). Counted on the host: guest traffic to public addresses plus the egress proxy for domain-policy sandboxes. Not counted: preview/edge traffic, sandbox-to-sandbox, volumes and object storage, downloads. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
   'pricing.template_build_minute_micros': { type: 'number', default: 1800, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per build-minute'), description: 'µ$ per wall-clock minute of a template build (1800 = $0.108/hour). Billed for the final attempt when the build is ready, fails on the tenant\'s own step, is cancelled mid-build, or stalls past its visibility timeout (the CPU it burned on the shared build fleet is charged whichever way it ends); platform faults, retried attempts, builds whose command was never claimed, and global templates are free. Applies to builds completing after the change.' },
+  // PROPOSED — pending founder sign-off (docs/internal/ptxp-v2.md, open
+  // question 2): half the disk rate, because scratch is never replicated. Read
+  // by the volume meter (resource_kind 'scratch'); an epoch without this key
+  // settles at this default.
+  'pricing.scratch_gb_hour_micros': { type: 'number', default: 36, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB-hour'), description: 'PROPOSED — pending founder sign-off (docs/internal/ptxp-v2.md open question 2). µ$ per GiB-hour of a scratch disk\'s ALLOCATED bytes (st_blocks, what the sparse file really holds on host NVMe), running or stopped, from creation until it is evicted or its sandbox is deleted. Settled by the volume meter as resource_kind scratch; applies from the next settlement.' },
   'pricing.snapshot_gib_hour_micros': { type: 'number', default: 72, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB-hour'), description: 'µ$ per GiB-hour of user snapshot data (POST /v1/sandboxes/:id/snapshot), from creation until the snapshot or its sandbox is deleted. Fork snapshots and snapshots taken before metering began are free. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
   'pricing.worker_storage_gib_micros': { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB a worker-storage PUT stores through the S3 gateway (POST /v1/workers/:name/storage-credentials → /v1/worker-storage). 0 = recorded but not charged (the shipped default), so stock celld deploys are unaffected. Over its hard spend limit a worker-storage credential already refuses writes regardless of this price (apps/api/src/api/workerStorage.ts). Applies to writes completing after the change.' },
   // ── billing: rows owned by code (internal) ─────────────────────────────
@@ -1021,6 +1038,10 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.drive_log_flush_gap_min_ms': { type: 'number', default: 0, min: 0, max: 5000, category: 'volumes', description: 'A sub_path drive-log mount spaces its flush commits by this much per side commit still waiting for its merge (policy.driveLogFlushGapMinMs; 0 = the host default, 500). Whole-volume mounts keep the host default.' },
   'vol.drive_log_flush_gap_max_ms': { type: 'number', default: 0, min: 0, max: 10000, category: 'volumes', description: 'The most a sub_path drive-log mount spaces its flush commits (policy.driveLogFlushGapMaxMs; 0 = the host default, 2000).' },
   'vol.background_commit_ms': { type: 'number', default: 5000, min: 1000, max: 600000, category: 'volumes', description: 'A dirty mount commits in the background at most this often (policy.backgroundMs in every mount payload).' },
+  'vol.rpo_warn_s':           { type: 'number', default: 60, min: 10, max: 86400, category: 'volumes', description: 'ptxp-v2 work RPO (flags.vol_rpo_enabled): a single-writer mount whose oldest unsaved write is older than this shows a warning (code unsaved_age) in root_disk/work_disk, ptxp status and the box context.' },
+  'vol.rpo_alert_s':          { type: 'number', default: 300, min: 30, max: 86400, category: 'volumes', description: 'ptxp-v2 work RPO: past this many seconds unsaved the host alerts vold.rpo_breach (policy.rpoAlertS), once an hour per mount.' },
+  'vol.rpo_backpressure_s':   { type: 'number', default: 900, min: 60, max: 86400, category: 'volumes', description: 'ptxp-v2 work RPO: past this many seconds unsaved the host slows the mount\'s writes (policy.backpressureS) until a commit lands. Writes never fail. 0 is not allowed; turn the flag off instead.' },
+  'vol.rpo_backpressure_bytes': { type: 'number', default: 4294967296, min: 268435456, max: 1099511627776, category: 'volumes', description: 'ptxp-v2 work RPO: past this many dirty bytes the host slows the mount\'s writes (policy.backpressureBytes) until a commit lands.' },
   'vol.retention_commits':    { type: 'number', default: 50, min: 1, max: 100000, category: 'volumes', description: 'The newest N head-chain commits of a volume are always retained.' },
   'vol.retention_days':       { type: 'number', default: 7, min: 1, max: 3650, category: 'volumes', description: 'Head-chain commits younger than this are retained (thinned to one per 10 minutes once older than an hour); side commits younger than this are retained.' },
   'vol.temp_ttl_s':           { type: 'number', default: 600, min: 60, max: 604800, category: 'volumes', description: 'A temporary volume is deleted this long after its last heartbeat or live mount.' },
@@ -1053,6 +1074,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'placement.start_admission_wait_ms': { type: 'number', default: 30000, min: 0, max: 120000, category: 'placement', description: 'Longest a resident /start waits for a start slot before it is relocated (when eligible) or answered 503 + Retry-After. Capped by the call\'s wait_timeout_ms.' },
   'placement.start_admission_max_queue': { type: 'number', default: 64, min: 1, max: 4096, category: 'placement', description: 'Waiters per host beyond which a resident /start is answered 503 + Retry-After at once (bounded queue).' },
   'placement.prefer_polling_hosts': { type: 'boolean', default: false, category: 'placement', description: 'In new-placement, break ties toward a host that is RIGHT NOW holding an open command long-poll (commandWake waiter registry), ranked below the locality keys and above the queue-depth/RAM lottery. A create\'s post-commit wakeHost() only lands if its chosen host has an armed waiter; a host mid-execution of a heavy byte-mover (backup) is between polls, misses the wake, and the create waits a whole poll window (prod 2026-10-14: create pickup p50 0.7s but p90 10.6s / max 74s — the tail is creates whose host was not polling, NOT advisory-lock serialization, which a dev burst measures at ~10ms/tx). Steers creates to hosts that will claim them immediately. A reorder only, never a filter: no host is excluded, so it cannot empty the fleet; a no-op when all or no hosts are polling. Read per-call so it retunes live like ram_alloc_ratio; default OFF.' },
+  'placement.reserve_before_spawn_tx': { type: 'boolean', default: false, category: 'placement', description: 'PERF: reserve the create\'s host capacity in its own short statement BEFORE the spawn transaction, instead of inside it. Inside, schedule()\'s UPDATE hosts holds the chosen host\'s row lock until COMMIT, so every create placed on that host waits for the one ahead of it to finish its writes and commit; prod 2026-10-28 [create-timing]: schedule p50 519 ms / p90 3.7 s on the one-host fast pool (74-114 ms elsewhere). Reserved first, the lock lasts one statement; the reservation is released if the create does not commit, and the reconciler\'s every-cycle recompute reclaims one a crash leaks. Only the unpinned path (no worker, template not host-pinned); pinned creates are unchanged. OFF (default) = current behaviour.' },
 };
 
 // Key constants so wiring code can't typo a key (a typo would silently read the
@@ -1100,11 +1122,21 @@ export const K = {
   VOL_V1_ENABLED:   'flags.vol_v1_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
+  VOL_EXCLUSIVE_MOUNTS: 'flags.vol_exclusive_mounts_enabled',
   VOL_NODE_SHARE:   'flags.vol_node_share_enabled',
   VOL_NODE_SHARE_DRAIN: 'flags.vol_node_share_drain',
   VOL_NODE_SHARE_XNODE: 'flags.vol_node_share_xnode',
   VOL_SEQ_STREAM:   'flags.vol_seq_stream',
   VOL_PREWARM:      'flags.vol_prewarm_enabled',
+  VOL_ASYNC_INDEX:  'flags.vol_async_index_enabled',
+  VOL_RPO:          'flags.vol_rpo_enabled',
+  VOL_RPO_WARN_S:   'vol.rpo_warn_s',
+  VOL_RPO_ALERT_S:  'vol.rpo_alert_s',
+  VOL_RPO_BP_S:     'vol.rpo_backpressure_s',
+  VOL_RPO_BP_BYTES: 'vol.rpo_backpressure_bytes',
+  SCRATCH_DISK:     'flags.scratch_disk_enabled',
+  PTXP:             'flags.ptxp_enabled',
+  SCRATCH_PRICE:    'pricing.scratch_gb_hour_micros',
   TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
   VOL_CHUNKED:      'flags.vol_chunked_format',
   VOL_PREWARM_MAX_BYTES: 'vol.prewarm_max_bytes',
@@ -1169,6 +1201,8 @@ export const K = {
   ORG_MAX_RAM_MB:   'limits.org_max_ram_mb',
   ORG_MAX_DISK_GB:  'limits.org_max_disk_gb',
   DISK_AUTOGROW_MAX_GB: 'limits.disk_autogrow_max_gb',
+  ROOT_DISK_MAX_GB: 'limits.root_disk_max_gb',
+  ROOT_DISK_AUTOGROW: 'limits.root_disk_autogrow',
   MAX_ORGS_PER_USER: 'limits.max_orgs_per_user',
   ORG_MAX_TOTAL_CPU:     'limits.org_max_total_cpu',
   ORG_MAX_TOTAL_RAM_MB:  'limits.org_max_total_ram_mb',
@@ -1220,6 +1254,7 @@ export const K = {
   WARM_SPARE_HOSTS: 'placement.warm_spare_hosts',
   UNARCHIVE_HOME_SPILL_MAX: 'placement.unarchive_home_spill_max',
   PREFER_POLLING_HOSTS: 'placement.prefer_polling_hosts',
+  SPAWN_RESERVE_BEFORE_TX: 'placement.reserve_before_spawn_tx',
   START_RELOCATE_ON_CAPACITY: 'placement.start_relocate_on_capacity',
   START_ADMISSION_QUEUE: 'placement.start_admission_queue',
   START_ADMISSION_SLOTS: 'placement.start_admission_slots',
@@ -1333,7 +1368,34 @@ export function boundarySetAtMs(): number | null {
   return String(cfgString(K.COMPACT_READ_FROM) ?? '').trim() === '' ? null : boundaryWrittenAtMs;
 }
 
-export async function loadConfig(): Promise<void> {
+/**
+ * Reload the cache from app_config. Reloads run one at a time, and the promise
+ * a caller gets settles only after a reload that STARTED after the call.
+ *
+ * Without that, two concurrent reloads raced, and the one that finished last
+ * won even when it read the older snapshot. Each writer here commits and then
+ * awaits loadConfig(), so two concurrent org-override patches (the DB holds
+ * both, serialized by the advisory lock) could leave this node's cache with only
+ * the first, until the next refresh tick. A read right after the write, such
+ * as an admin grant followed by a region check, then saw the grant missing.
+ * Concurrent callers share the next reload instead of each running one.
+ */
+let loadRunning: Promise<void> | null = null;
+let loadQueued: Promise<void> | null = null;
+export function loadConfig(): Promise<void> {
+  if (!loadRunning) {
+    loadRunning = loadConfigOnce().finally(() => { loadRunning = null; });
+    return loadRunning;
+  }
+  // The running reload may have read before this caller's write committed.
+  loadQueued ??= loadRunning.catch(() => {}).then(() => {
+    loadQueued = null;
+    return loadConfig();
+  });
+  return loadQueued;
+}
+
+async function loadConfigOnce(): Promise<void> {
   try {
     const rows = await db.select().from(appConfig);
     const next = new Map<string, number | boolean | string>();
@@ -1618,6 +1680,36 @@ export function orgSpecLimits(orgId: string): { maxCpu: number; maxRamMb: number
   } catch { return def; }
 }
 
+/** How many times its plan's per-sandbox disk cap a root-volume sandbox's disk may be. */
+export const ROOT_DISK_CAP_FACTOR = 5;
+
+/**
+ * The largest disk (GB) one sandbox of this org may have when its root disk
+ * is a volume: its plan's per-sandbox disk cap x ROOT_DISK_CAP_FACTOR, never
+ * past limits.root_disk_max_gb. Such a disk lives in object storage and is
+ * billed by the bytes it stores, so its size is a ceiling, not a cost.
+ */
+export function rootDiskCapGb(orgId: string): number {
+  const max = cfgNumber(K.ROOT_DISK_MAX_GB) || 500;
+  return Math.max(1, Math.min(max, orgSpecLimits(orgId).maxDiskGb * ROOT_DISK_CAP_FACTOR));
+}
+
+/**
+ * The size a sandbox's disk may autogrow to: its own setting
+ * (metadata.diskAutogrow.maxGb, 0 = off), else for a root-volume sandbox its
+ * plan's root disk cap while limits.root_disk_autogrow is on, else
+ * limits.disk_autogrow_max_gb. Never past the plan's cap for its kind of disk.
+ */
+export function diskAutogrowMaxGb(orgId: string, metadata: unknown, root: boolean): number {
+  const cap = root ? rootDiskCapGb(orgId) : orgSpecLimits(orgId).maxDiskGb;
+  const own = (metadata as any)?.diskAutogrow?.maxGb;
+  let max: number;
+  if (own != null && Number.isFinite(Number(own))) max = Number(own);
+  else if (root) max = cfgBool(K.ROOT_DISK_AUTOGROW) ? cap : 0;
+  else max = cfgNumber(K.DISK_AUTOGROW_MAX_GB);
+  return Math.max(0, Math.min(max, cap));
+}
+
 // Max BUILT SIZE (MB) of a single template rootfs for an org. Same resolution as
 // orgSpecLimits(): explicit override > named tier > global default. Callers pass 0
 // for admins (uncapped) rather than calling this. Never throws — a malformed map or
@@ -1785,6 +1877,21 @@ export function rootVolumeEnabled(orgId: string): boolean {
 }
 
 /**
+ * Exclusive mounts (a create's volumes entry with exclusive: true, the PTXP v2
+ * work volume): volumes v1 for the org AND (the org's exclusiveMounts
+ * override, else flags.vol_exclusive_mounts_enabled).
+ */
+export function exclusiveMountsEnabled(orgId: string): boolean {
+  if (!volV1Enabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { exclusiveMounts?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.exclusiveMounts; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.VOL_EXCLUSIVE_MOUNTS);
+}
+
+/**
  * Node share (attach option share: "node"): volumes v1 for the org AND (the
  * org's volNodeShare override, else flags.vol_node_share_enabled). Only the
  * first condition of the effective-mode rule (vol/nodeShare.ts); a true here
@@ -1835,10 +1942,85 @@ export function volSeqStream(orgId: string): boolean {
   return cfgBool(K.VOL_SEQ_STREAM);
 }
 
+/** An org's boolean override of a volume flag: true/false, else the flag. */
+function volOrgFlag(orgId: string, field: string, key: string): boolean {
+  if (!volV1Enabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId]?.[field]; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(key);
+}
+
+/**
+ * ptxp-v2 P1, the index off the save path (vol/mounts.ts policy.asyncIndex):
+ * volumes v1 for the org AND (the org's volAsyncIndex override, else
+ * flags.vol_async_index_enabled).
+ */
+export function volAsyncIndexEnabled(orgId: string): boolean {
+  return volOrgFlag(orgId, 'volAsyncIndex', K.VOL_ASYNC_INDEX);
+}
+
+/**
+ * ptxp-v2 P1, the enforced work RPO (vol/mounts.ts policy.rpo*, the
+ * heartbeat's volSave, root_disk.unsaved_age_s): volumes v1 for the org AND
+ * (the org's volRpo override, else flags.vol_rpo_enabled).
+ */
+export function volRpoEnabled(orgId: string): boolean {
+  return volOrgFlag(orgId, 'volRpo', K.VOL_RPO);
+}
+
+/** The work RPO limits (seconds, bytes). */
+export function volRpoLimits(): { warnS: number; alertS: number; backpressureS: number; backpressureBytes: number } {
+  return {
+    warnS: cfgNumber(K.VOL_RPO_WARN_S), alertS: cfgNumber(K.VOL_RPO_ALERT_S),
+    backpressureS: cfgNumber(K.VOL_RPO_BP_S), backpressureBytes: cfgNumber(K.VOL_RPO_BP_BYTES),
+  };
+}
+
 /**
  * Volume prewarm (vol/prewarm.ts): volumes v1 for the org AND (the org's
  * volPrewarm override, else flags.vol_prewarm_enabled).
  */
+/**
+ * Scratch disks (create option scratch_gb, PTXP v2 P1): root volumes for the
+ * org AND (the org's scratchDisk override, else flags.scratch_disk_enabled).
+ */
+export function scratchDiskEnabled(orgId: string): boolean {
+  if (!rootVolumeEnabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { scratchDisk?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.scratchDisk; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.SCRATCH_DISK);
+}
+
+/**
+ * PTXP (the Platinum Experience) for an org: its explicit `ptxp` override, else
+ * flags.ptxp_enabled (default off). `true` enables one org while the flag is
+ * off; `false` disables one org while it is on. No admin bypass: an org that
+ * is not enabled sees no PTXP anywhere. Read by the PTXP-only API routes (which
+ * answer 404, never 403), GET /v1/auth/me features.ptxpEnabled (what the web
+ * pages, the installer/releases routes and both CLIs check), and nothing else.
+ */
+export function ptxpEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { ptxp?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.ptxp; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.PTXP);
+}
+
+/** A scratch disk's size bounds, GiB (docs/internal/ptxp-v2.md §3). */
+export const SCRATCH_MIN_GB = 1;
+export const SCRATCH_MAX_GB = 400;
+/** A stopped sandbox's scratch disk is kept on its host this long, then evicted. */
+export const SCRATCH_KEEP_STOPPED_MS = 7 * 86_400_000;
+
 export function volPrewarmEnabled(orgId: string): boolean {
   if (!volV1Enabled(orgId)) return false;
   let override: unknown;

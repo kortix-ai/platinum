@@ -32,7 +32,7 @@ import {
 import { claimCommitObjects } from '../vol/gc';
 import { scheduleDriveSync } from '../vol/driveSync';
 import { templateVolumeSupport, type MountRow } from '../vol/mounts';
-import { parseShare, requestedShare, type ShareMode } from '../vol/nodeShare';
+import { parseShare, parseShareFallback, requestedShare, type ShareMode } from '../vol/nodeShare';
 import { nodeShareColumns, releaseReplica, shareAttachPayload, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/nodeReplicas';
 import { hostVolV } from '../vol/fastack';
 import {
@@ -48,6 +48,7 @@ import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
 import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
 import { throwIfElsewhere } from '../vol/directory';
+import { volumeHealth } from '../vol/health';
 
 type Env = { Variables: { auth: AuthCtx } };
 
@@ -358,6 +359,15 @@ export const volumesRoute = new Hono<Env>()
     return c.json({ mounts: await mountsWithNames(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt))) });
   }))
 
+  // Why a volume is stuck: its gateway lock, open intents, merge queue,
+  // mounts and fast-acked blocks, with a verdict (vol/health.ts). Read-only:
+  // it writes no row and audits nothing (a GET; audit-coverage.test.ts holds
+  // it to that). ?probe=false skips asking the gateway host.
+  .get('/:v/health', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    return c.json(await volumeHealth(vol, { probe: boolQ(c.req.query('probe'), true) }));
+  }))
+
   // ── publish and wait: a handoff barrier between mounts ──
   // Commit every read/write mount attached to a running sandbox (or the one
   // named) and answer the head commit that contains all of them: a reader
@@ -482,11 +492,20 @@ export const volumesRoute = new Hono<Env>()
 
   .post('/:v/fork', wrap(async (c) => {
     const auth = c.get('auth');
-    const vol = await loadVolume(c);
+    let vol = await loadVolume(c);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const body = await jsonObjectBody(c.req);
-    const at = await pinnable(vol, await resolveOr404(vol, refField(body.at, 'at', 'head')));
+    const atRef = refField(body.at, 'at', 'head');
+    // A fork at head of a root disk (or work volume) whose box just stopped
+    // waits for that box's last save, then reads the head again; refused
+    // while it is still draining (rootVolume.ts awaitSingleWriterSettled).
+    // A named commit is what it is.
+    if (!atRef || atRef.toLowerCase() === 'head') {
+      await (await import('../vol/rootVolume')).awaitSingleWriterSettled(vol.id);
+      vol = await loadVolume(c);
+    }
+    const at = await pinnable(vol, await resolveOr404(vol, atRef));
     const fork = await forkVolume(vol, at, body.name, authorOf(auth));
     await audit(c, 'volume.fork', { resourceType: 'volume', resourceId: fork.id, metadata: { from: vol.id, at: at.id } });
     return c.json(serializeVolume(fork), 201);
@@ -882,6 +901,9 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const mountPath = validateGuestMountPath(raw.startsWith('/') ? raw : body?.mount_path);
     if (sbx.state !== 'running' || !sbx.hostId) return err(c, 409, 'sandbox_not_running', 'sandbox is not running');
     if (typeof body?.volume !== 'string' || !body.volume) return err(c, 400, 'bad_request', 'volume is required');
+    if (body?.exclusive !== undefined && body.exclusive !== false) {
+      return err(c, 400, 'bad_request', 'an exclusive mount is made by the create (volumes: {"/work": {"volume": "<name>", "exclusive": true}}), never attached to a running sandbox');
+    }
     if (!mountScopeAllowed(auth, [{ readOnly: readOnly }])) {
       const required = `volumes:${readOnly ? 'read' : 'write'}`;
       return c.json({ error: `mounting a volume needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
@@ -892,6 +914,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const ref = mountRef(body.ref, readOnly, 'ref');
     const subdir = normalizeSubdir(body.subdir);
     const share = parseShare(body.share);
+    const shareFallback = parseShareFallback(body.share_fallback);
     // A retry of an attach that already landed (its response lost to a dropped
     // connection, a timeout or a 503) answers with that mount, before
     // prepareMounts pays the departing-writer and sub_path waits again.
@@ -921,10 +944,13 @@ export const sandboxVolumesRoute = new Hono<Env>()
         return { row: clash, cmd: clash.commandId as string | null, replayed: true };
       }
       if (clash) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clash.mountPath}`, { path: clash.mountPath });
-      // The share is decided here (a node request can fall back to private),
-      // so the private cap is checked here too. A refusal rolls back the
-      // replica nodeShareColumns may have placed.
-      const shareCols = share ? await nodeShareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, vol: prepared!.vol, mountPath }, tx) : {};
+      // A volume some sandbox boots from, or mounts exclusively, has one
+      // writer: rechecked under the lock a create takes for it.
+      await (await import('../vol/rootVolume')).assertAttachBeside(tx, prepared!.vol);
+      // The share is decided here (a node request can fall back to private,
+      // or refuse to: share_fallback), so the private cap is checked here
+      // too. A refusal rolls back the replica nodeShareColumns may have placed.
+      const shareCols = share ? await nodeShareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, vol: prepared!.vol, mountPath, fallback: shareFallback }, tx) : {};
       if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) {
         throw privateMountRefusal(maxPrivate, 'shareFallbackReason' in shareCols && shareCols.shareFallbackReason ? `share "node" runs private here: ${shareCols.shareFallbackReason}` : undefined);
       }
@@ -949,11 +975,99 @@ export const sandboxVolumesRoute = new Hono<Env>()
     return answerAttach(c, out.row.id, out.cmd, false);
   }))
 
+  // ptxp-v2 P1, §9 step 6: move a STOPPED root-volume box to the v2 layout
+  // for its next start. PTXP-only: 404 (as an unknown route) for an org
+  // without flags.ptxp_enabled / its `ptxp` override. Body: { work?: { volume, path? = "/work" },
+  // scratch_gb?: 1..400 }. The work volume becomes the box's exclusive
+  // (single-writer) mount at `path`; the scratch disk is made at the next
+  // boot on whatever host it lands on. Nothing on the root disk is touched:
+  // whatever was at `path` there stays underneath the mount (the migration
+  // copies it into the work volume first and keeps the old copy). Gated by
+  // flags.vol_exclusive_mounts_enabled / flags.scratch_disk_enabled for the
+  // org. Idempotent: the same work volume or scratch size again answers 200
+  // with what is there.
+  .post('/:id/layout', wrap(async (c) => {
+    const auth = c.get('auth');
+    // PTXP-only (flags.ptxp_enabled / the org's `ptxp` override): an org
+    // without PTXP gets exactly what a route that does not exist answers
+    // (server.ts app.notFound), before the sandbox is even looked up, so the
+    // route's existence is not revealed.
+    const { ptxpEnabled } = await import('../config');
+    if (!ptxpEnabled(auth.orgId)) {
+      c.set('route_miss' as any, true);
+      return c.json({ error: 'no such route', code: 'not_found' }, 404);
+    }
+    const sbx = await loadSandbox(c);
+    const body = await jsonObjectBody(c.req);
+    const { exclusiveMountsEnabled, scratchDiskEnabled, SCRATCH_MIN_GB, SCRATCH_MAX_GB } = await import('../config');
+    const work = body.work && typeof body.work === 'object' ? body.work as Record<string, unknown> : null;
+    const scratchGb = body.scratch_gb === undefined || body.scratch_gb === null ? null : Number(body.scratch_gb);
+    if (!work && scratchGb === null) return err(c, 400, 'bad_request', 'nothing to change: give work and/or scratch_gb');
+    if (work && (typeof work.volume !== 'string' || !work.volume)) return err(c, 400, 'bad_request', 'work.volume is required');
+    const path = work ? validateGuestMountPath(typeof work.path === 'string' ? work.path : '/work') : null;
+    if (path === '/') return err(c, 400, 'bad_request', 'the work volume cannot be mounted at /');
+    if (scratchGb !== null && (!Number.isInteger(scratchGb) || scratchGb < SCRATCH_MIN_GB || scratchGb > SCRATCH_MAX_GB)) {
+      return err(c, 400, 'bad_request', `scratch_gb must be an integer from ${SCRATCH_MIN_GB} to ${SCRATCH_MAX_GB}`);
+    }
+    if (work && !exclusiveMountsEnabled(auth.orgId)) return err(c, 404, 'not_found', 'exclusive mounts are not enabled for this organization');
+    if (scratchGb !== null && !scratchDiskEnabled(auth.orgId)) return err(c, 404, 'not_found', 'scratch disks are not enabled for this organization');
+    if (work && !mountScopeAllowed(auth, [{ readOnly: false }])) {
+      return c.json({ error: 'mounting a volume needs the volumes:write scope', code: 'insufficient_scope', required: 'volumes:write' }, 403);
+    }
+    if (!SETTLED_STOPPED_STATES.has(sbx.state) || sbx.state === 'archived') {
+      return err(c, 409, 'sandbox_not_stopped', `stop the sandbox first (it is ${sbx.state}); the new layout takes effect at its next start`, { state: sbx.state });
+    }
+    // Already this box's exclusive mount at `path` (a retry): answer it as is.
+    let existing: { id: string; volumeId: string } | null = null;
+    if (work) {
+      const vol = await resolveVolume(auth.orgId, work.volume as string).catch(() => null);
+      const own = vol ? await findSandboxMount(sbx.id, path!) : null;
+      if (vol && own && own.volumeId === vol.id && (own as any).exclusive) existing = { id: own.id, volumeId: vol.id };
+    }
+    const prepared = work && !existing ? (await prepareMounts(auth.orgId, [{ mountPath: path!, volume: work.volume as string, readOnly: false, subdir: '', exclusive: true } as any], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: false }))[0]! : null;
+    const out = await withRetry(() => db.transaction(async (tx: any) => {
+      const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1).for('update');
+      if (!locked || locked.deletedAt || !SETTLED_STOPPED_STATES.has(locked.state) || locked.state === 'archived') {
+        throw new VolConflict(409, 'sandbox_not_stopped', 'stop the sandbox first; the new layout takes effect at its next start', { state: locked?.state });
+      }
+      const liveRows = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt)));
+      if (!liveRows.some((m: any) => m.mountPath === '/')) throw new VolConflict(409, 'not_a_root_volume_sandbox', 'only a sandbox that boots from a volume (root_volume) can take the v2 layout');
+      let mountId: string | null = existing?.id ?? null;
+      if (prepared) {
+        const same = liveRows.find((m: any) => m.mountPath === path && m.volumeId === prepared.vol.id && m.exclusive);
+        if (same) {
+          mountId = same.id;
+        } else {
+          const clash = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, path!) && m.mountPath !== '/');
+          if (clash) throw new VolConflict(409, 'path_exists', `mount path ${path} is used by ${clash.mountPath}`, { path: clash.mountPath });
+          const [row] = await tx.insert(volumeMounts).values({
+            id: newMountId(), volumeId: prepared.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId ?? null, mountPath: path!,
+            subPath: '', readOnly: false, generation: 1, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId,
+            state: 'parked', exclusive: true,
+          }).returning();
+          mountId = row.id;
+          // Its one writer, rechecked under the lock a create takes.
+          await (await import('../vol/rootVolume')).assertSingleWriter(tx, [{ ...prepared, exclusive: true } as any], sbx.id);
+        }
+      }
+      if (scratchGb !== null) {
+        const { insertScratchRow } = await import('../scratchDisk');
+        await tx.execute(sql`UPDATE sandbox_scratch_disks SET size_gb = GREATEST(size_gb, ${scratchGb}), updated_at = now() WHERE id = ${sbx.id} AND state <> 'deleted'`);
+        await insertScratchRow(tx, { sandboxId: sbx.id, orgId: auth.orgId, createdBy: auth.userId ?? null, sizeGb: scratchGb, hostId: locked.hostId ?? null as any });
+      }
+      return { mountId };
+    }), { alsoRetry: isTransientDbConnectionError, max: 3, baseDelayMs: 100 });
+    const workVolumeId = prepared?.vol.id ?? existing?.volumeId ?? null;
+    await audit(c, 'sandbox.layout', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { work_mount_id: out.mountId, work_volume_id: workVolumeId, work_path: path, scratch_gb: scratchGb } });
+    return c.json({ id: sbx.id, work: workVolumeId ? { mount_id: out.mountId, volume_id: workVolumeId, path, exclusive: true } : null, scratch_gb: scratchGb, applies_at: 'next_start' });
+  }))
+
   .delete('/:id/volumes/:mount', wrap(async (c) => {
     const sbx = await loadSandbox(c);
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
+    if (m.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
     const commit = !m.readOnly && boolQ(c.req.query('commit'), true);
     if (m.state === 'unflushed') {
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, status: 'error', metadata: { mount_id: m.id, unflushed: true } });
@@ -1042,6 +1156,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
+    if (m.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
     if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
     if (m.pinnedCommitId) throw new VolConflict(409, 'conflict', 'this mount is pinned to a ref; detach it and mount the new ref instead');
     if (m.shareEffective === 'node') throw new VolConflict(409, 'conflict', 'this mount is node-shared: it shows the volume\'s replica on this host, which nothing pulls');

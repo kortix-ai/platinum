@@ -224,7 +224,9 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
         // stored — except through Cloudflare, which would decode it anyway.
         decompress: viaCloudflare,
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-        ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
+        // Bun 1.4.2 can reset pooled streamed uploads during competing S3 refusals.
+        // A fresh upload connection avoids buffering or replaying a possibly committed write.
+        ...(body instanceof ReadableStream ? { duplex: 'half', keepalive: false } : {}),
       } as RequestInit);
     } catch (e: any) {
       console.warn(`[worker-storage] upstream ${req.method} ${scopedKey || '(bucket)'} failed: ${e?.message}`);

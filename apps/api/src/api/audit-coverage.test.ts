@@ -42,6 +42,8 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/commands/poll': 'machine channel — tight poll loop',
   'hosts.ts:POST:/:id/commands/ack': 'machine channel — per command',
   'hosts.ts:POST:/:id/commands/release-claims': 'machine channel — once per agent start; the CP logs what it released',
+  'hosts.ts:POST:/:id/evictable-scratch': 'machine channel — a read-only query (which stopped sandboxes\' scratch disks the host may delete under disk pressure); POST only so the host reuses its JSON client',
+  'hosts.ts:POST:/:id/scratch/evicted': 'machine channel — the host reports scratch files it deleted under disk pressure; recorded as sandbox_scratch_disks.state',
   'hosts.ts:POST:/:id/evictable-stop-snaps': 'machine channel — a read-only query (which stopped sandboxes may drop their local memory image); POST only so the host reuses its JSON client',
   'hosts.ts:POST:/:id/claimed-ips': 'machine channel — a read-only query (the guest IPs claimed on this host by resumable rows, including archived ones the host cannot see); POST only so the agent can send the hash it holds for diffing (claimedGuestIps.ts). Added with #1533 without its exemption, which failed this test and blocked deploys.',
   'hosts.ts:POST:/:id/commands/complete': 'machine channel — per command',
@@ -62,6 +64,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/vol/mounts/:mountId/report': 'machine channel — mount state reports',
   'hosts.ts:POST:/:id/vol/mounts/:mountId/log': 'machine channel: drive change log appends',
   'hosts.ts:POST:/:id/vol/merges/complete': 'machine channel — merge hand-off; recorded as a merge commit in volume_commits',
+  'hosts.ts:POST:/:id/vol/commits/:commitId/index': 'machine channel — a host reports the late file index of a commit accepted without one (ptxp-v2 P1); recorded as volume_commits.index_sha',
   'hosts.ts:POST:/:id/vol/commits/:commitId/meta-flushed': 'machine channel — a commit\'s inline metadata reached S3; recorded as volume_commits.meta_flushed',
   'hosts.ts:POST:/:id/vol/blocks/flushed': 'machine channel — fast-acked blocks reached S3; recorded by deleting their volume_pending_blocks rows',
   'hosts.ts:POST:/:id/vol/chunks/claim': 'machine channel — a format 2 commit asking the chunk catalog which of its chunks the org stores, per batch of chunks; recorded in volume_chunks',
@@ -121,6 +124,21 @@ const AUDITED_VIA_HELPER: Record<string, string> = {
   'apps.ts:POST:/:id/restart': 'appSbxOp → audit(app.restart)',
   'sandboxes.ts:POST:/:id/processes/:handle/stdin': 'auditProcIo → audit(sandbox.proc_stdin), one row per process per 60 s with calls_since_last_row (procIoAuditFold.ts)',
   'sandboxes.ts:POST:/:id/processes/:handle/resize': 'auditProcIo → audit(sandbox.proc_resize), one row per process per 60 s with calls_since_last_row (procIoAuditFold.ts)',
+  'ptxpAdmin.ts:PUT:/orgs/:ref': 'setPtxp() audits ptxp.org_enabled (sync) for every change; a no-op writes nothing and audits nothing',
+  'ptxpAdmin.ts:DELETE:/orgs/:ref': 'setPtxp() audits ptxp.org_disabled (sync) for every change; a no-op writes nothing and audits nothing',
+};
+
+/** Reads that must stay reads: GET routes whose answer is a diagnosis, kept
+ *  free of audit rows (one per poll would bury the log, like the heartbeats
+ *  above) and of writes. Each names the modules that build its answer; the
+ *  test below fails if the handler starts auditing or any of them starts
+ *  writing (a drizzle insert/update/delete, or INSERT/UPDATE/DELETE SQL).
+ *  Keyed `file:GET:path`, like EXEMPT. */
+const READ_ONLY: Record<string, { reason: string; modules: string[] }> = {
+  'volumes.ts:GET:/:v/health': {
+    reason: 'why a volume is stuck (vol/health.ts): polled by clients that watch a volume; a diagnosis must not move what it diagnoses (no gateway reassignment, no intent or mount writes)',
+    modules: ['../vol/health.ts'],
+  },
 };
 
 /** The remaining gap. EMPTY as of 2026-07-30 — every mutating route in this
@@ -237,5 +255,46 @@ test('the private-repo token never reaches the audit log', () => {
   for (const h of handlers(src)) {
     const call = h.body.match(/await audit\(c,[\s\S]*?\}\);/g) ?? [];
     for (const c of call) expect(c).not.toContain('body.token');
+  }
+});
+
+/** One GET handler's call, paren-matched like handlers() above. */
+function getHandler(src: string, path: string): string | null {
+  const at = src.indexOf(`.get('${path}',`);
+  if (at < 0) return null;
+  const open = src.indexOf('(', at);
+  let depth = 0, i = open, str: string | null = null, esc = false;
+  for (; i < src.length; i++) {
+    const ch = src[i];
+    if (str) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === str) str = null;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') { i = src.indexOf('\n', i); if (i < 0) break; continue; }
+    if (ch === '"' || ch === "'" || ch === '`') { str = ch; continue; }
+    if (ch === '(') depth++;
+    else if (ch === ')' && --depth === 0) break;
+  }
+  return src.slice(open, i + 1);
+}
+
+/** Source with comments dropped: a comment saying "no INSERT" is not a write. */
+const code = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+
+test('read-only diagnoses stay read-only: no audit in the handler, no write in what builds the answer', () => {
+  for (const [key, { modules }] of Object.entries(READ_ONLY)) {
+    const [file, method, path] = key.split(':') as [string, string, string];
+    expect(method).toBe('GET');
+    const body = getHandler(readFileSync(join(DIR, file), 'utf8'), path);
+    expect(body, `${key} no longer exists: remove it from READ_ONLY`).not.toBeNull();
+    expect(/\b(audit|auditRaw|writeAudit)\s*\(/.test(body!), `${key} audits: a polled read must not`).toBe(false);
+    for (const m of modules) {
+      const src = code(readFileSync(join(DIR, m), 'utf8'));
+      expect(/\.(insert|update|delete)\s*\(/.test(src), `${m} calls a drizzle write`).toBe(false);
+      expect(/\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b/i.test(src), `${m} runs write SQL`).toBe(false);
+      expect(/\bensureGateway\s*\(/.test(src), `${m} may reassign the gateway (ensureGateway writes)`).toBe(false);
+    }
   }
 });

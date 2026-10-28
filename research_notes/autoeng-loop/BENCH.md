@@ -1080,3 +1080,83 @@ that runtime source has remained unchanged since then.
 Input SHA256:
 `b9d5e41cfb720f75182b650b24e0ee8be1f5d4fe2b72760ed07715e9fe852463`.
 
+
+## Host-create metadata projection (2026-10-26)
+
+The create transaction needs `netPolicyV` and `snapshotTemplates`, not the
+host's unrelated heartbeat inventories. Its host lookup now projects those two
+JSON keys while retaining region, pool and the independent secret-capability
+column. Placement, locks, quotas, policy refusals and response deadlines are
+unchanged.
+
+The [governing experiment](improvement-evidence/2026-10-26-host-metadata-projection.json)
+retains preregistration, both exact source revisions, all 1,800 timed SELECTs,
+synthetic fixtures, failed setups, real HTTP/route checks and verified container/
+volume teardown in its SHA-bound archive. There are 300 alternating paired
+observations per scenario after 30 warmup pairs. These are direct, prepared,
+loopback PostgreSQL SELECT client-wall times, with empirical nearest-rank p50/p95:
+not public API latency, server-only time or an independently loaded fleet.
+
+| Unrelated fixture input bytes | Reference SELECT p95, ms | Projected SELECT p95, ms |
+|---:|---:|---:|
+| 1,024 | 0.239958 | 0.241708 |
+| 16,384 | 0.345500 | 0.284416 |
+| 65,536 | 0.529250 | 0.312083 |
+
+The smallest fixture got slightly slower within its preregistered guardrail;
+this is not an all-timings-lower claim. All paired consumer inputs and ten
+missing/null/scalar/array metadata boundaries agreed. The
+[independent replay](improvement-evidence/2026-10-26-host-metadata-replay.json)
+recomputes all six timing distributions from the archived raw samples, not a
+second experiment or an independent reconstruction of unsaved returned rows.
+The real create route preserves a requested domain policy, refuses an incapable
+host without leaked rows/commands/capacity, and still accepts ordinary creation
+on that legacy host.
+
+The same change set preserves numeric continuous-workflow gap/tail/channel
+diagnostics in saved evidence, but excludes preview URLs, bodies and raw errors.
+A deliberately stalled real HTTP sampler remains failed before and after;
+only the missing diagnostic export is repaired. Neither repair explains the
+recorded 4.936-second churn create tail, repairs the historical W6 gap, rescales
+the frozen live attempt, establishes all-load correctness or authorizes a global
+optimization score.
+
+The [release proof](improvement-evidence/2026-10-26-host-metadata-release.json)
+binds PR #1980's 25 native green checks and main's 26 successes plus one
+informational non-credit skip to `2c378152bcb9`. Development's configured node
+served that source; public TLS/health/manifest/auth-gate and authenticated list
+smoke passed. Two append-only journal events retain the component observation
+and diagnostic repair separately. No old trial, canonical run or live score was
+rewritten, and no Staging/Production promotion or host rollout is claimed.
+
+## Readiness completion during a state read (2026-10-26)
+
+A waited `/start` could deliver an old `starting` snapshot after another
+connection committed and notified `running`, then subscribe after the wake and
+run out of time. The waiter now compares a process-local notification revision
+around the awaited read and rechecks the authoritative row before sleeping.
+Same-tick notifications remain distinct; deadlines and backstop intervals are
+unchanged, and existing bounded per-key records are reused.
+
+| Identical injected real HTTP/PostgreSQL scenario | HTTP / response | Independently read row | Diagnostic client wall, ms |
+|---|---|---|---:|
+| Before `fd82b03f740f` | 202 / starting | running | 322.211 |
+| After `901141462032` | 200 / running | running | 27.448 |
+
+One observation per source is a correctness reproduction, not a p95,
+statistical speedup, guest or independent-load result. The
+[release proof](improvement-evidence/2026-10-26-readiness-read-race.json) binds
+the exact exercised sources, first failures, identical HTTP scenario, 17
+non-skipped real-PG boundaries, 15 unit contracts, compiler, flow map and
+verified zero-residue/container/volume teardown to a 26-member raw archive.
+The initial mixed unit/integration invocation's 17 skips were rejected: the
+existing unit file deliberately mocks `db/client`; genuine integration passed
+in a separate process. No skip receives validation credit.
+
+PR #1982 merged as `f82870e71678`: 25 first-attempt native PR successes, 26 main
+successes and one informational non-credit skip. The exact Development node,
+public TLS/health/manifest/auth-gate/status and authenticated list smoke passed.
+This does not assign the recorded 4.8-second churn HTTP tail's cause, change the
+frozen cohort or qualify a global score. No Staging/Production promotion,
+host rollout or credential-less dashboard recording is claimed.
+

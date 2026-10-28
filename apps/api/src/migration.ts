@@ -267,8 +267,10 @@ export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string 
       `subset check cannot be cleared in advance (src family='${src.family ?? ''}' region='${src.region ?? ''}', ` +
       `tgt family='${tgt.family ?? ''}' region='${tgt.region ?? ''}'). An empty family means "not yet ` +
       `classified", not "compatible with everything" — read as a wildcard it re-permits the Haswell→Epyc ` +
-      `restore that fails at first VCPU init. A host-agent that computes family backfills it on its next ` +
-      `heartbeat, so upgrading the agent clears this without operator action.`;
+      `restore that fails at first VCPU init. An agent too old to report a family backfills it on its ` +
+      `next heartbeat once upgraded, but a current agent reports one only for CPUs its table classifies ` +
+      `(hosts/host-agent/internal/family): a host whose CPU model is not in it cannot move sandboxes ` +
+      `to or from other hosts until the model is added there.`;
   }
   if (a !== b) {
     return `cross-microarch migration refused: source ${src.id} microarch=${a} (family=${src.family}) ` +

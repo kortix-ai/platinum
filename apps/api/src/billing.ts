@@ -358,7 +358,7 @@ import { deltaFor, deltasByPeriod, periodDeltas, periodStartMs, numLit, lit, ZER
 import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
-import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
+import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, computeSampleSecs, num,
          boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, ARCHIVED_SETTLE_SECS } from './billingMeter';
@@ -623,6 +623,9 @@ export function buildSampleRows(
   const sb = applyArrearsBound(rawStorageFromMs, sampledAtMs, maxArrearsSecs);
   const computeFromMs = cb.baseMs;
   const storageFromMs = sb.baseMs;
+  // The arrears bound above already cut the base to within maxArrearsSecs, so
+  // this cap lets one settlement retire the whole remaining debt.
+  const capSecs = catchUpCapSecs(maxArrearsSecs);
   // Reported even for a resource this cycle does not bill: the write-off is a
   // property of how far behind the watermark is, not of what was metered.
   let computeToMs = sampledAtMs, storageToMs = sampledAtMs;
@@ -635,7 +638,7 @@ export function buildSampleRows(
   // about who owns those seconds.
   if (isComputeState(c.state)) {
     forgivenSecs += cb.forgivenSecs;
-    const secs = boundedSecs(computeFromMs, sampledAtMs);
+    const secs = boundedSecs(computeFromMs, sampledAtMs, capSecs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
     computeSecs = secs;
     // The sub-millisecond correction applies only when the base is still the
@@ -663,7 +666,7 @@ export function buildSampleRows(
     // because no compute row is built then, so the compute watermark never moves.
     // Steady state was a 15x over-bill on stopped storage.
     forgivenSecs += sb.forgivenSecs;
-    const secs = boundedSecs(storageFromMs, sampledAtMs);
+    const secs = boundedSecs(storageFromMs, sampledAtMs, capSecs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
     storageSecs = secs;
     // Advanced by exactly the seconds billed, like compute: settling through the

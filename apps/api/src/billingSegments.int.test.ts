@@ -486,7 +486,10 @@ dbTest('7. a >900s gap opens AND closes its own capped segment; the prior span i
     expect(capRow.ended_at).not.toBeNull();
     expect(capRow.close_reason).toBe('cap');
     expect(capRow.settle_count).toBe(1);
-    expect(capRow.billed_secs).toBe(MAX_SAMPLE_SECS);
+    // The whole gap, in one settlement: catch-up is bounded by
+    // billing.max_arrears_secs, not by MAX_SAMPLE_SECS.
+    expect(capRow.billed_secs).toBeGreaterThan(MAX_SAMPLE_SECS);
+    expect(capRow.billed_secs).toBeLessThanOrEqual(1800 + 10);
     expect(new Date(capRow.started_at).getTime()).toBe(new Date(closedOld.ended_at!).getTime());
   }
 });

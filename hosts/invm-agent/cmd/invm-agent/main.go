@@ -44,6 +44,8 @@ type req struct {
 	Op        string   `json:"op"`
 	Cmd       []string `json:"cmd,omitempty"`
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
+	// grow_rootfs_to: the root filesystem's new size in bytes.
+	Bytes int64 `json:"bytes,omitempty"`
 	// reconfigure_net params:
 	IP      string `json:"ip,omitempty"`
 	Mask    int    `json:"mask,omitempty"`
@@ -110,6 +112,11 @@ type req struct {
 	Ops  []volApplyOp `json:"ops,omitempty"`
 	// stage_files: the temp copies, their bytes following in order.
 	Files []stagedCopy `json:"files,omitempty"`
+	// run_env (runenv.go): Env is the whole run env when RunEnvSet; the CA
+	// is installed from CACert or withdrawn by ClearCA.
+	RunEnvSet bool   `json:"run_env_set,omitempty"`
+	CACert    string `json:"ca_cert,omitempty"`
+	ClearCA   bool   `json:"clear_ca,omitempty"`
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -150,6 +157,9 @@ type resp struct {
 	Disk *diskStats `json:"disk,omitempty"`
 	// free_temp_space — bytes freed by the safe-cleanup sweep.
 	FreedBytes int64 `json:"freed_bytes,omitempty"`
+	// cpu_online (compute.go) — the guest's vCPUs and memory after a live
+	// resize. omitempty: no other verb's reply ever carries it.
+	Compute *computeStats `json:"compute,omitempty"`
 	// ping — TRUE readiness of the in-VM runtime (the Kortix opencode daemon),
 	// distinct from "this agent's HTTP surface is up". A `ping` proving the
 	// agent is alive used to be flattened by the host into agent_ready=true even
@@ -209,6 +219,8 @@ type resp struct {
 	ClockBeforeNs int64 `json:"clock_before_ns,omitempty"`
 	ClockAfterNs  int64 `json:"clock_after_ns,omitempty"`
 	ClockStepped  *bool `json:"clock_stepped,omitempty"`
+	// run_env: the keys refused because they are not POSIX names.
+	Rejected []string `json:"rejected,omitempty"`
 }
 
 // boolPtr is how a reply says false OUT LOUD. Every use of it is a field where
@@ -302,7 +314,11 @@ func main() {
 func coldListen() net.Listener {
 	// The host's module disk, if attached (modprobe.go). Beside the listen
 	// path, never in it: nothing here may delay or stop the agent.
-	go setupModuleDisk()
+	// virtio_mem rides on the module disk (compute.go), so it loads after it.
+	go func() {
+		setupModuleDisk()
+		ensureVirtioMem(loadModuleByName)
+	}()
 	// Load the vsock module chain ourselves before listening. This works for
 	// any base image (alpine, ubuntu, webtop, scratch) — no dependency on
 	// guest-side `modprobe`/`insmod`, no zstd handling at boot (modules are
@@ -504,6 +520,10 @@ func handle(c net.Conn) {
 			out = doFreeTempSpace()
 		case "grow_rootfs":
 			out = doGrowRootfs() // growfs.go
+		case "grow_rootfs_to":
+			out = doGrowRootfsTo(r.Bytes) // growfs.go
+		case "cpu_online":
+			out = doCPUOnline() // compute.go
 		// Managed processes. Unlike exec, these outlive the connection that
 		// started them — the registry owns them, not this socket. See
 		// procmgr.go and docs/internal/guest-proc-protocol.md.
@@ -527,6 +547,9 @@ func handle(c net.Conn) {
 			out = doAgentInfo()
 		case "clock_set":
 			out = doClockSet(r)
+		// A volume root's env and egress CA, kept in a tmpfs. See runenv.go.
+		case "run_env":
+			out = doRunEnv(r)
 		// Volume disks, addressed by serial. See vol.go.
 		case "vol_mount":
 			out = doVolMount(r)

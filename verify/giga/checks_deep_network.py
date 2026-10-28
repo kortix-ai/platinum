@@ -1387,7 +1387,8 @@ def cross_org(ctx):
         if not proven:
             raise Skip(f"neither direction is meaningful: org B's sandbox has no network ({b_side})")
     finally:
-        _as_b(ctx, kb, "DELETE", f"/v1/sandboxes/{c}")
+        with ctx.cleanup_phase():
+            _as_b(ctx, kb, "DELETE", f"/v1/sandboxes/{c}")
 
 
 @check("network.policy_header_rules", "network")

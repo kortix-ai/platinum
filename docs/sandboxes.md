@@ -44,7 +44,7 @@ Common create fields:
 | Field | Default | What it does |
 |---|---|---|
 | `template` | `pt-base` | Template to boot from. Or pass `image` for an inline [build](declarative-builder.md). Set one, not both. |
-| `type` | `persistent` | `persistent` never auto-stops. `ephemeral` applies the auto-lifecycle defaults. See [Retention](#retention). |
+| `auto_stop_minutes` · `auto_archive_days` · `auto_delete_days` | `0` · `7` · `0` | Lifecycle timers. `0` disables one. See [Retention](#retention). |
 | `cpu` · `ram_mb` · `disk_gb` | template defaults | Resource shape. Template minimums are enforced. |
 | `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. Changeable later with [`setEnv`](#update-environment-variables): new commands see the change at once, the boot environment on the next cold boot. |
 | `expose` | — | Ports to publish in the create call. See [Networking](networking.md). |
@@ -84,14 +84,15 @@ Only `running` bills compute. `stopped` bills local storage. `archived` bills no
 
 ### Retention
 
-`type` sets when a sandbox auto-stops, auto-archives, and auto-deletes:
+Three timers decide when a sandbox auto-stops, auto-archives, and auto-deletes:
 
-| `type` | idle → stop | stopped → archive | stopped → delete |
-|---|---|---|---|
-| `persistent` | never | 7 days | never |
-| `ephemeral` | 15 min | 7 days | 30 days |
+| Field | Default | Timer |
+|---|---|---|
+| `auto_stop_minutes` | `0` (never) | idle → stop |
+| `auto_archive_days` | `7` | stopped → archive |
+| `auto_delete_days` | `0` (never) | stopped → delete |
 
-These are defaults. Pass `auto_stop_minutes`, `auto_archive_days`, or `auto_delete_days` at create to override one. `0` disables that timer.
+Pass any of them at create to override the default. `0` disables that timer. The server ignores a `type` field (`persistent` / `ephemeral`), so for a short-lived sandbox set the timers yourself, for example `auto_stop_minutes: 15, auto_delete_days: 30`.
 
 These lifecycle timers are separate from final disposal of an already-deleted
 sandbox. A user-deleted record is eligible for hard deletion after **30 days**.
@@ -352,10 +353,15 @@ A start that must copy the snapshot to another host can take longer than one req
 
 A wait that runs out before the target state is never a `200`. `/start` or `/resume` with `?wait_for_state=running`, and `/stop` or `/pause` with `?wait_for_state=stopped`, answer `202` with `wait_timed_out: true`, `Retry-After: 5` and the state the sandbox is still in (`starting`, `stopping`). Call again, or poll `state`. A call without `wait_for_state` answers as before.
 
+When a committed readiness notification arrives during a state read, the wait rechecks the state before sleeping again, even when notifications share a wall-clock tick. Rechecks keep the original deadline; backstop polling still covers other writers and lost notifications.
+
 Starting a stopped sandbox while its host is busy. A `/start` of a box that already lives on a host re-takes the RAM its `/stop` released, so only the host's allocation limits can refuse it outright. With `placement.start_admission_queue` on, a start that arrives while the host is busy (many starts in flight, or its measured CPU over `overcommit.host_cpu_refuse_pct` during a resume storm) waits for one of the host's start slots instead of being refused at once:
 - `placement.start_admission_slots` (default 8) concurrent starts per host, or `placement.start_admission_slots_saturated` (default 2) while its CPU is over the line, so a saturated host keeps starting boxes;
 - slots go to the org with the fewest starts in flight on that host first, then in arrival order;
+- waiting requests do not consume active-start slots; the load view is refreshed when the waiter list changes;
 - the wait is bounded by `placement.start_admission_wait_ms` (default 30 s, or the call's `wait_timeout_ms` if shorter) and the queue by `placement.start_admission_max_queue` (default 64).
+  The same request does not queue on its source host a second time when the relocation anti-flap guard keeps it there.
+  Queue budgets and cached load ages use a monotonic clock: wall-clock corrections neither prolong a wait nor expire it early.
 
 A start the queue cannot admit is relocated through its S3 stop-snapshot when that is safe (`placement.start_relocate_on_capacity`). Otherwise it answers `503` with `code: "capacity"`, `Retry-After: 5`, `reason: "start_queue_timeout"` or `"start_queue_full"`, and `queued_ms`. The box stays `stopped`, so call again after `Retry-After`. Creates are not queued.
 
@@ -384,8 +390,39 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H
 
 `disk_gb` can only grow.
 
-- A `running` sandbox can grow `disk_gb` in place, without a restart: the guest sees the bigger disk within a second. Changing `cpu` or `ram_mb` needs a stopped sandbox.
+- A `running` sandbox can grow `disk_gb` in place, without a restart: the guest sees the bigger disk within a second.
+- A `running` sandbox can change `cpu` and `ram_mb` in place when its host supports live resize: processes and memory keep running. Change `disk_gb` in a separate request.
 - A `stopped` sandbox resizes by cold-booting: the disk survives, in-memory state does not.
+
+### Live CPU and memory resize
+
+A sandbox can be resized live only within the headroom it booted with. The answer says what the sandbox has afterwards, with `applies_at: "now"`:
+
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"cpu":4,"ram_mb":8192}'
+# {"id":"sbx_01K…","state":"running","cpu":4,"ram_mb":8192,"disk_gb":20,"applies_at":"now",
+#  "requested":{"cpu":4,"ram_mb":8192},"partial":false,
+#  "live":{"max_cpu":16,"max_ram_mb":16384,"guest_cpus_online":4,"guest_mem_total_mb":7962}}
+```
+
+- New vCPUs are online inside the guest when the call returns, and `nproc` counts them.
+- Added memory is online when the call returns. `MemTotal` grows by the added amount, less the kernel's own bookkeeping for it.
+- A shrink removes vCPUs and then memory. Memory can go back down to the size the sandbox booted with, and only as far as the guest can free it. When it frees less, the answer has `"partial": true` and `ram_mb` is what the sandbox still has. You are billed for what the sandbox has, not for what you asked for.
+- You are billed at the old size up to the resize and at the new size from then on.
+- `cpu` and `ram_mb` stay within your plan's per-sandbox limits and your organization's pool, as for any resize.
+
+When a sandbox cannot be resized live, `/resize` answers `409 sandbox_not_resizable` with the reason and what to do instead:
+
+```json
+{"code":"sandbox_not_resizable","error":"this running sandbox cannot change cpu or ram_mb live (cpu 32 is above this boot's maximum of 16); stop it, then resize",
+ "live_resize":{"supported":false,"reason":"cpu 32 is above this boot's maximum of 16"},
+ "hint":{"action":"stop_then_resize","applies_at":"restart","steps":["POST /v1/sandboxes/sbx_01K…/stop","POST /v1/sandboxes/sbx_01K…/resize"]}}
+```
+
+This happens when the sandbox's host does not support live resize yet, when the sandbox booted before it did, when the size is beyond what the sandbox booted with room for, or when its image has an in-VM agent older than live resize. A cold-booted resize gives the sandbox new room to grow live. For a sandbox whose root disk is a volume, `applies_at` is `next_start`: the stopped resize only records the size, and the next start boots at it.
+
+A `202` with `applies_at: "pending"` means the host has not finished yet. Read the sandbox for its size.
 
 A running sandbox whose own disk passes 90% used can also grow by itself, by half and at least 10 GB, when the platform enables it (`limits.disk_autogrow_max_gb`). It is billed at the new size. A guest that cannot grow its filesystem online keeps its size, and a live resize of it answers `409 disk_grow_unsupported`. A sandbox started before 2026-10-08 can have a root filesystem journal too small for an online grow; stopping it and resizing it cold-boots it with one that can, and it grows live from then on.
 

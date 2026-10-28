@@ -1070,6 +1070,39 @@
               "$ref": "#/components/schemas/VolumeMount"
             },
             "description": "Present when Volumes are enabled for the org."
+          },
+          "root_disk": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RootDisk"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved."
+          },
+          "scratch_disk": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ScratchDisk"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none."
+          },
+          "work_disk": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkDisk"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved."
           }
         },
         "required": [
@@ -1080,6 +1113,189 @@
           "ramMb",
           "diskGb",
           "createdAt"
+        ]
+      },
+      "RootDisk": {
+        "type": "object",
+        "description": "Whether a sandbox that boots from a volume is saving its disk.",
+        "properties": {
+          "volume_id": {
+            "type": "string"
+          },
+          "mount_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "The root mount state as-is (mounted, unflushed, parked, pending, pulling, ...)."
+          },
+          "saved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the disk was last saved (last commit), ISO 8601."
+          },
+          "unsaved_bytes": {
+            "type": "integer",
+            "description": "Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks)."
+          },
+          "warning": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RootDiskWarning"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Non-null when the disk is not being saved, or has not finished saving."
+          },
+          "unsaved_age_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org."
+          },
+          "backpressure": {
+            "type": "boolean",
+            "description": "The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org."
+          }
+        },
+        "required": [
+          "volume_id",
+          "mount_id",
+          "state",
+          "saved_at",
+          "unsaved_bytes",
+          "warning"
+        ]
+      },
+      "ScratchDisk": {
+        "type": "object",
+        "description": "A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it.",
+        "properties": {
+          "size_gb": {
+            "type": "integer",
+            "description": "Its size in GiB (the most it can hold)."
+          },
+          "allocated_bytes": {
+            "type": "integer",
+            "description": "What it is billed on: the bytes it holds on its host, rounded up to a whole GiB, refreshed at most every 15 minutes unless it moves by 10% or more."
+          },
+          "host_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host that holds it. A start prefers this host; a start elsewhere begins with an empty disk."
+          },
+          "state": {
+            "type": "string",
+            "description": "pending, present or evicted. pending: not yet reported by its host; present: on its host; evicted: gone (stopped 7 days, host disk pressure, or a start elsewhere), the next start makes a new empty one."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs."
+          }
+        },
+        "required": [
+          "size_gb",
+          "allocated_bytes",
+          "host_id",
+          "state",
+          "expires_at"
+        ]
+      },
+      "WorkDisk": {
+        "type": "object",
+        "description": "Whether a sandbox's exclusive work volume is saving (its single-writer data volume).",
+        "properties": {
+          "volume_id": {
+            "type": "string"
+          },
+          "mount_id": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "description": "Where it is mounted in the sandbox (usually /work)."
+          },
+          "state": {
+            "type": "string",
+            "description": "The mount state as-is (mounted, unflushed, parked, pending, ...)."
+          },
+          "saved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it was last saved (last commit), ISO 8601."
+          },
+          "unsaved_bytes": {
+            "type": "integer",
+            "description": "Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks)."
+          },
+          "warning": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RootDiskWarning"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Non-null when it is not being saved, or has not finished saving."
+          },
+          "unsaved_age_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the RPO is on for the org."
+          },
+          "backpressure": {
+            "type": "boolean",
+            "description": "The host is slowing its writes until a save lands. Present only where the RPO is on for the org."
+          }
+        },
+        "required": [
+          "volume_id",
+          "mount_id",
+          "path",
+          "state",
+          "saved_at",
+          "unsaved_bytes",
+          "warning"
+        ]
+      },
+      "RootDiskWarning": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet)."
+          },
+          "message": {
+            "type": "string",
+            "description": "A sentence for humans that leads with the consequence and says how to recover."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The raw error the host reported."
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "detail"
         ]
       },
       "SandboxCreated": {
@@ -1796,6 +2012,23 @@
             ],
             "description": "Why a \"node\" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise."
           },
+          "stale": {
+            "type": "boolean",
+            "description": "The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts."
+          },
+          "durability": {
+            "type": "string",
+            "enum": [
+              "commit",
+              "node",
+              "peer"
+            ],
+            "description": "When a write through the mount is safe from the loss of its host. \"commit\" (every mount today): once a commit carrying it is stored, not when fsync returns."
+          },
+          "exclusive": {
+            "type": "boolean",
+            "description": "The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward."
+          },
           "created_at": {
             "type": "string"
           }
@@ -1846,6 +2079,16 @@
             "type": "string",
             "description": "Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume."
           },
+          "exclusive": {
+            "type": "boolean",
+            "default": false,
+            "description": "Preview, off unless enabled for the organization, and only with root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of the sandbox mounts a copy of it. Read/write, the whole volume (no subdir, no ref), share \"private\" only. Map form only."
+          },
+          "delete_with_sandbox": {
+            "type": "boolean",
+            "default": false,
+            "description": "With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is."
+          },
           "share": {
             "type": "string",
             "enum": [
@@ -1853,7 +2096,15 @@
               "private"
             ],
             "default": "private",
-            "description": "Preview, off unless enabled for the organization. \"node\" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs \"private\" (its own disk, today's behaviour) whenever node share cannot serve it — see share_effective."
+            "description": "Preview, off unless enabled for the organization. \"node\" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running \"private\" (its own disk) and refusing — see share_effective."
+          },
+          "share_fallback": {
+            "type": "string",
+            "enum": [
+              "refuse",
+              "private"
+            ],
+            "description": "What a \"node\" request does when node share cannot serve it: \"refuse\" answers 409 share_unavailable (with the reason) and mounts nothing; \"private\" mounts a private copy and says why in share_fallback_reason. Default: \"refuse\" when the volume is node-shared anywhere now, otherwise \"private\"; always \"private\" while node share is switched off or draining."
           }
         },
         "required": [
@@ -3011,7 +3262,15 @@
                       "private"
                     ],
                     "default": "private",
-                    "description": "Preview, off unless enabled for the organization. \"node\" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs \"private\" (its own disk, today's behaviour) whenever node share cannot serve it — see share_effective."
+                    "description": "Preview, off unless enabled for the organization. \"node\" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running \"private\" (its own disk) and refusing — see share_effective."
+                  },
+                  "share_fallback": {
+                    "type": "string",
+                    "enum": [
+                      "refuse",
+                      "private"
+                    ],
+                    "description": "What a \"node\" request does when node share cannot serve it: \"refuse\" answers 409 share_unavailable (with the reason) and mounts nothing; \"private\" mounts a private copy and says why in share_fallback_reason. Default: \"refuse\" when the volume is node-shared anywhere now, otherwise \"private\"; always \"private\" while node share is switched off or draining."
                   }
                 },
                 "required": [
@@ -4281,12 +4540,24 @@
                   "ram_mb": {
                     "type": "integer",
                     "minimum": 128,
-                    "maximum": 32768
+                    "maximum": 65536,
+                    "description": "At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume)."
                   },
                   "disk_gb": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 100
+                    "maximum": 1000,
+                    "description": "At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume)."
+                  },
+                  "scratch_gb": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 400,
+                    "description": "A scratch disk of this many GiB at /scratch: never saved or replicated, for caches, package stores, node_modules, build output, Docker and dev databases. Only with root_volume, and only where scratch disks are enabled for the organization. Billed by the bytes it holds. 0 or omitted: none."
+                  },
+                  "scratch_from": {
+                    "type": "string",
+                    "description": "A sandbox of this organization whose scratch disk this one starts as a copy of, when it is placed on the same host (preferred); empty otherwise. Needs scratch_gb."
                   },
                   "gpus": {
                     "type": "integer",
@@ -6235,6 +6506,169 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/health": {
+      "get": {
+        "operationId": "getV1VolumesVHealth",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "probe",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "Why a volume is stuck: its gateway lock, open intents, merge queue, mounts and fast-acked blocks, with a verdict. Read-only.",
+                  "properties": {
+                    "volume_id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok",
+                        "degraded",
+                        "stuck"
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The code of the worst reason; null when ok."
+                    },
+                    "reasons": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "type": "string",
+                            "description": "gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed"
+                          },
+                          "severity": {
+                            "type": "string",
+                            "enum": [
+                              "stuck",
+                              "degraded",
+                              "notice"
+                            ]
+                          },
+                          "message": {
+                            "type": "string"
+                          },
+                          "since": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "age_seconds": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "ref": {
+                            "type": "object",
+                            "additionalProperties": true
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "severity",
+                          "message",
+                          "since",
+                          "age_seconds"
+                        ]
+                      }
+                    },
+                    "checked_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "head": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "gateway": {
+                      "type": "object",
+                      "additionalProperties": true,
+                      "description": "host_id, healthy, probe (ok|skipped|unsupported|unreachable), lock {source (gateway|inferred), held, holder, waiters}."
+                    },
+                    "intents": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "merge_queue": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "mounts": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "pending_blocks": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  },
+                  "required": [
+                    "volume_id",
+                    "status",
+                    "reason",
+                    "reasons",
+                    "checked_at",
+                    "head",
+                    "gateway",
+                    "intents",
+                    "merge_queue",
+                    "mounts",
+                    "pending_blocks"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }

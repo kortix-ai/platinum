@@ -223,9 +223,9 @@ Store the finished header value, scheme prefix and all: the proxy writes it verb
 |---|---|
 | `pt secret create <name> --allow h1,h2 --header a,b [--description d] [--on-echo block\|redact]` | Store a secret. `--allow` is exact hostnames (no wildcards); `--header` is the request headers the value is written into. |
 | `pt secret list [--limit n] [--cursor c]` | List secrets. Metadata only — no command returns a value. |
-| `pt secret get <id>` | One secret and its live bindings. |
-| `pt secret rotate <id>` | Store a new value. Bindings are unchanged, so no sandbox is recreated. |
-| `pt secret rm <id>` | Delete: revokes every binding and erases the stored value. |
+| `pt secret get <name\|id>` | One secret and its live bindings. |
+| `pt secret rotate <name\|id>` | Store a new value. Bindings are unchanged, so no sandbox is recreated. |
+| `pt secret rm <name\|id>` | Delete: revokes every binding and erases the stored value. |
 | `pt secret bind <secret> --sandbox <id> --alias <name>` | Let one sandbox spend a secret. (`--env-name` is the same flag, still accepted.) |
 | `pt secret unbind <bindingId>` | Revoke one binding. |
 | `pt sandbox create --secret <name>` | Attach a secret at create. Repeatable; the egress it needs is applied before the VM boots. |

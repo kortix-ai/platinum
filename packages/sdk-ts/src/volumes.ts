@@ -145,18 +145,76 @@ export interface VolumeMount {
   share_effective?: VolumeShareMode;
   /** Why a `'node'` request runs private; null otherwise. */
   share_fallback_reason?: string | null;
+  /**
+   * The volume's head holds a commit this mount did not write and does not
+   * show: it sees that change only after a pull. Never true for node-shared,
+   * pinned or ended mounts. Absent from an older API.
+   */
+  stale?: boolean;
+  /** When a write through the mount survives the loss of its host; `'commit'` for every mount today. Absent from an older API. */
+  durability?: VolumeDurability;
   created_at: string;
 }
 
 /**
+ * `'commit'`: a write is safe once a commit carrying it is stored, not when
+ * fsync returns. `'node'` and `'peer'` are reserved for later levels.
+ */
+export type VolumeDurability = 'commit' | 'node' | 'peer';
+
+/**
  * Preview, off unless enabled for the organization. `'node'` asks for a mount
  * served from one shared copy of the volume per compute node; `'private'`
- * (the default) is the mount's own disk. A request: the mount runs private
- * whenever node share cannot serve it (see `VolumeMount.share_effective`).
+ * (the default) is the mount's own disk. A request: when node share cannot
+ * serve it, `VolumeShareFallback` decides (see `VolumeMount.share_effective`).
  */
 export type VolumeShareMode = 'node' | 'private';
 
+/**
+ * What a `'node'` request does when node share cannot serve it. `'refuse'`:
+ * the API answers 409 `share_unavailable` and mounts nothing. `'private'`:
+ * the mount runs on its own disk and `share_fallback_reason` says why. Unset:
+ * `'refuse'` when the volume is node-shared anywhere now, else `'private'`
+ * (always `'private'` while node share is switched off or draining).
+ */
+export type VolumeShareFallback = 'refuse' | 'private';
+
 export interface VolumeTag { name: string; commit_id: string; created_at: string; }
+
+/** One finding of `Volume.health()`, worst first. */
+export interface VolumeHealthReason {
+  /** e.g. `gateway_lock_held`, `upload_intent_stale`, `mount_stuck_unmounting`, `merge_queue_stalled`, `mount_stale`. */
+  code: string;
+  severity: 'stuck' | 'degraded' | 'notice';
+  message: string;
+  since: string | null;
+  age_seconds: number | null;
+  /** What it is about: an intent, a merge job, a mount, a host command. */
+  ref?: Record<string, string | number | null>;
+}
+
+/** Why a volume is stuck (`GET /v1/volumes/{v}/health`). */
+export interface VolumeHealth {
+  volume_id: string;
+  /** `stuck`: writes, commits or detaches wait on something that will not end by itself. */
+  status: 'ok' | 'degraded' | 'stuck';
+  /** The worst reason's code; null when ok. */
+  reason: string | null;
+  reasons: VolumeHealthReason[];
+  checked_at: string;
+  head: { commit_id: string | null; seq: number; durable_seq: number; last_commit_at: string | null; sync_mode: string };
+  gateway: {
+    host_id: string | null; healthy: boolean | null; probe: 'ok' | 'skipped' | 'unsupported' | 'unreachable';
+    lock: {
+      source: 'gateway' | 'inferred'; held: boolean; waiters: number | null;
+      holder: { kind: string; id: string | null; host_id: string | null; since: string | null; age_seconds: number | null } | null;
+    };
+  };
+  intents: { open: number; oldest_age_seconds: number | null; items: Array<Record<string, unknown>> };
+  merge_queue: { depth: number; pending: number; running: number; parked: number; oldest: Record<string, unknown> | null; running_command: Record<string, unknown> | null; oldest_parked: Record<string, unknown> | null };
+  mounts: { live: number; items: Array<Record<string, unknown> & { mount_id: string; state: string; stale: boolean | null; commits_behind: number | null }> };
+  pending_blocks: { count: number; commits: number; oldest_age_seconds: number | null; hosts: string[]; lost: number; last_lost_at: string | null };
+}
 
 export interface VolumeLimits {
   /** null = unlimited. */
@@ -482,33 +540,42 @@ export class VolumeMountSpec {
     readonly isReadOnly: boolean = false,
     /** Unset = the server default (`'private'`). */
     readonly shareMode?: VolumeShareMode,
+    /** Unset = the server default (see `VolumeShareFallback`). */
+    readonly shareFallback?: VolumeShareFallback,
   ) {}
 
   /** Mount only this subdirectory (created on mount if missing). `/` is the whole volume. */
   subdir(path: string): VolumeMountSpec {
-    return new VolumeMountSpec(this.volume, absPath(path, 'subdir'), this.isReadOnly, this.shareMode);
+    return new VolumeMountSpec(this.volume, absPath(path, 'subdir'), this.isReadOnly, this.shareMode, this.shareFallback);
   }
 
   /** Mount read-only. Writes fail with EROFS; `pull()` still works. */
   readOnly(): VolumeMountSpec {
-    return new VolumeMountSpec(this.volume, this.subdirPath, true, this.shareMode);
+    return new VolumeMountSpec(this.volume, this.subdirPath, true, this.shareMode, this.shareFallback);
   }
 
-  /** Ask for a share mode (preview; see `VolumeShareMode`). */
-  share(mode: VolumeShareMode): VolumeMountSpec {
-    return new VolumeMountSpec(this.volume, this.subdirPath, this.isReadOnly, shareMode(mode));
+  /** Ask for a share mode (preview; see `VolumeShareMode`), and optionally what a node request does when it cannot be served. */
+  share(mode: VolumeShareMode, fallback?: VolumeShareFallback): VolumeMountSpec {
+    return new VolumeMountSpec(this.volume, this.subdirPath, this.isReadOnly, shareMode(mode),
+      fallback === undefined ? this.shareFallback : shareFallback(fallback));
   }
 
-  /** The `POST /v1/sandboxes` map value. `share` only when one was asked for. */
-  toJSON(): { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode } {
-    const out: { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode } = { volume: this.volume, read_only: this.isReadOnly, subdir: this.subdirPath };
+  /** The `POST /v1/sandboxes` map value. `share` and `share_fallback` only when asked for. */
+  toJSON(): { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode; share_fallback?: VolumeShareFallback } {
+    const out: { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode; share_fallback?: VolumeShareFallback } = { volume: this.volume, read_only: this.isReadOnly, subdir: this.subdirPath };
     if (this.shareMode) out.share = this.shareMode;
+    if (this.shareFallback) out.share_fallback = this.shareFallback;
     return out;
   }
 }
 
 function shareMode(mode: unknown): VolumeShareMode {
   if (mode !== 'node' && mode !== 'private') throw bad('share must be "node" or "private"', 'share');
+  return mode;
+}
+
+function shareFallback(mode: unknown): VolumeShareFallback {
+  if (mode !== 'refuse' && mode !== 'private') throw bad('share_fallback must be "refuse" or "private"', 'share_fallback');
   return mode;
 }
 
@@ -780,8 +847,8 @@ export class Volume {
   subdir(path: string): VolumeMountSpec { return new VolumeMountSpec(this.id).subdir(path); }
   /** Mount read-only. */
   readOnly(): VolumeMountSpec { return new VolumeMountSpec(this.id).readOnly(); }
-  /** Ask for a share mode (preview; see `VolumeShareMode`). */
-  share(mode: VolumeShareMode): VolumeMountSpec { return new VolumeMountSpec(this.id).share(mode); }
+  /** Ask for a share mode (preview; see `VolumeShareMode` and `VolumeShareFallback`). */
+  share(mode: VolumeShareMode, fallback?: VolumeShareFallback): VolumeMountSpec { return new VolumeMountSpec(this.id).share(mode, fallback); }
 
   // ── versions ──
   /** Commits on this volume, newest first. */
@@ -851,6 +918,13 @@ export class Volume {
   /** Live mounts of this volume across every sandbox. */
   async mounts(): Promise<VolumeMount[]> {
     return (await this.client.request<{ mounts: VolumeMount[] }>('GET', `${this.base}/mounts`)).mounts ?? [];
+  }
+
+  /** Why the volume is stuck, if it is: its gateway lock, open uploads, merge
+   *  queue, mounts and unflushed blocks, with a verdict. Read-only.
+   *  `probe: false` skips asking the volume's gateway host. */
+  async health(opts?: { probe?: boolean }): Promise<VolumeHealth> {
+    return this.client.request<VolumeHealth>('GET', `${this.base}/health${opts?.probe === false ? '?probe=false' : ''}`);
   }
 
   // ── publish and wait (handoffs between sandboxes) ──
@@ -1323,9 +1397,10 @@ export class SandboxVolumes {
   /** Mount a volume at `path`. Waits up to 30 s for the mount; a slower one
    *  comes back with `state: 'pending'`. The path travels in the body (the URL
    *  segment is a placeholder), since scoped keys are refused `%` in a path. */
-  async attach(path: string, volume: VolumeMountInput, opts?: { share?: VolumeShareMode }): Promise<VolumeMount> {
+  async attach(path: string, volume: VolumeMountInput, opts?: { share?: VolumeShareMode; shareFallback?: VolumeShareFallback }): Promise<VolumeMount> {
     let m = toMountSpec(volume);
-    if (opts?.share !== undefined) m = m.share(opts.share);
+    if (opts?.share !== undefined) m = m.share(opts.share, opts.shareFallback);
+    else if (opts?.shareFallback !== undefined) m = new VolumeMountSpec(m.volume, m.subdirPath, m.isReadOnly, m.shareMode, shareFallback(opts.shareFallback));
     const spec = m.toJSON();
     // Safe to send again: the API answers an identical attach with the mount
     // it already made (200), so a 503 or a dropped connection after the

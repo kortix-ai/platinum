@@ -209,3 +209,65 @@ export async function gatewayCall(vol: GatewayVolume, method: string, path: stri
   if (res.status === 204) return null;
   return res.json();
 }
+
+/** What the volume's gateway host says about the volume (GET /v1/vol-gw/health, volgw/health.go). */
+export type GatewayHealth = {
+  /** gateway_host_id now; null before the volume's first file call picked one. */
+  hostId: string | null;
+  /** Ready, beating, on the volume's object store, reachable: a file call would go there. */
+  healthy: boolean;
+  /** ok: answered. skipped: no healthy gateway to ask. unsupported: a host from before the route. unreachable: no answer in time. */
+  probe: 'ok' | 'skipped' | 'unsupported' | 'unreachable';
+  lock?: { held: boolean; op: string | null; since: string | null; heldMs: number; waiters: number };
+  uploads?: Array<{ uploadId: string; commitId: string; expiresAt: string; usedAt: string; ended: boolean }>;
+  error?: string;
+};
+
+/**
+ * Ask the volume's current gateway host about its lock and upload plans.
+ * Read-only on both ends: it never reassigns the gateway (ensureGateway
+ * would), never retries a refused connection (gatewayCall does, for 10 s),
+ * and gives up after timeoutMs, so a stuck volume's health still answers.
+ */
+export async function probeGatewayHealth(vol: GatewayVolume, timeoutMs = 1_500, ask = true): Promise<GatewayHealth> {
+  const hostId = vol.gatewayHostId;
+  if (!hostId) return { hostId: null, healthy: false, probe: 'skipped' };
+  const st = await hostState(hostId, vol.storageConfigFingerprint, chunkNeed(vol));
+  if (!st?.healthy) return { hostId, healthy: false, probe: 'skipped' };
+  if (!ask) return { hostId, healthy: true, probe: 'skipped' };
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const qs = new URLSearchParams({ org: vol.orgId, volume: vol.id });
+    const res = await fetch(`${st.url}/v1/vol-gw/health?${qs}`, {
+      headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN_EXPORT}`, 'x-pt-vol-grant': volGrant(hostId, vol.orgId, vol.id, false) },
+      signal: ctl.signal,
+      // @ts-ignore Bun-specific TLS options, same as every vsock-proxy dial
+      tls: await vsockProxyTLSOpts(),
+    } as any);
+    if (res.status === 404) {
+      await res.body?.cancel().catch(() => {});
+      return { hostId, healthy: true, probe: 'unsupported' };
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      return { hostId, healthy: true, probe: 'unreachable', error: `gateway ${res.status}: ${text.slice(0, 200)}` };
+    }
+    const b = await res.json() as any;
+    const l = b?.lock ?? {};
+    return {
+      hostId, healthy: true, probe: 'ok',
+      lock: {
+        held: l.held === true, op: typeof l.op === 'string' && l.op ? l.op : null, since: typeof l.since === 'string' && l.since ? l.since : null,
+        heldMs: Number(l.heldMs ?? 0) || 0, waiters: Number(l.waiters ?? 0) || 0,
+      },
+      uploads: (Array.isArray(b?.uploads) ? b.uploads : []).map((u: any) => ({
+        uploadId: String(u.uploadId ?? ''), commitId: String(u.commitId ?? ''), expiresAt: String(u.expiresAt ?? ''), usedAt: String(u.usedAt ?? ''), ended: u.ended === true,
+      })),
+    };
+  } catch (e: any) {
+    return { hostId, healthy: true, probe: 'unreachable', error: e?.name === 'AbortError' ? `no answer in ${timeoutMs} ms` : String(e?.message ?? e).slice(0, 200) };
+  } finally {
+    clearTimeout(timer);
+  }
+}

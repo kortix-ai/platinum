@@ -141,7 +141,9 @@ export default async function Home() {
       <RightPane>
         {/* ── README ───────────────────────────────────────────────────── */}
         <section id="readme" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">README</span></div>
+          <div className="pt-band">
+            <span className="pt-label">README</span>
+          </div>
 
           <h1 className="pt-hero-h1">
             <span style={{ color: 'var(--pt-100)' }}>The sandbox cloud for AI agents.</span>

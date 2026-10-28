@@ -129,6 +129,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // anywhere else. The money they become reaches the global database the same
   // way every other regional meter does — through the settlement outbox.
   'volume_billing_intervals', 'volume_billing_usage', 'volume_barriers',
+  // A sandbox's scratch disk: one host's local file, billed through the same
+  // volume meter (migration 0159), so regional with its sandbox.
+  'sandbox_scratch_disks',
   // Storage nodes are fleet hardware, like hosts and cache_nodes.
   'storage_nodes', 'storage_node_bootstrap_tokens',
   // Per-host CAS tier counters: foreign-keyed to hosts, which is regional.

@@ -19,6 +19,9 @@ name: Tests
 #   go   — host-agent / invm-agent / pt-ka static build (CGO_ENABLED=0, as
 #          shipped) + tests with -race. Host-only integration tests self-skip
 #          without their env gates (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, …).
+#   go-volfs-trixie — the vol suites (volimg, volgw, volseq, vold) inside
+#          debian:trixie amd64, against the pt-volfs and mke2fs hosts ship
+#          (libext2fs 1.47.2, built as infra/build-host-binaries.sh builds it).
 #   infra-sh — infra/test/*.test.sh: the deploy scripts, host installers and the
 #          Caddy sandbox edge. 48 suites, of which CI ran one.
 #   test-guards — focused-test ban, CI lifecycle and benchmark/evaluator evidence guards.
@@ -571,4 +574,55 @@ jobs:
         with:
           name: go-test-logs-${{ env.MODULE_SLUG }}
           path: ${{ runner.temp }}/go-tests.log
+          retention-days: 14
+
+  # The go job links the shipped helper but formats its test images with the
+  # runner's mke2fs (Ubuntu's), and the delta index has broken on what
+  # another libext2fs does: mke2fs 1.47 makes an orphan file by default, and
+  # inode reuse decides which inode-table blocks a commit dirties. This leg
+  # runs the vol suites on exactly what hosts run: debian:trixie, amd64,
+  # libext2fs and mke2fs 1.47.2, pt-volfs built as build-host-binaries.sh
+  # builds it. The runner's Go toolchain and module cache are mounted in.
+  go-volfs-trixie:
+    if: *pr_checks
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: hosts/host-agent/go.mod
+          cache-dependency-path: hosts/host-agent/go.sum
+      - name: vol suites on debian:trixie (libext2fs 1.47.2)
+        working-directory: hosts/host-agent
+        run: |
+          set -euo pipefail
+          go mod download
+          net=()
+          if [ -n "${PT_BUILD_DOCKER_NETWORK:-}" ]; then net=(--network "$PT_BUILD_DOCKER_NETWORK"); fi
+          docker run --rm "${net[@]}" --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE":/src:ro -w /src/hosts/host-agent \
+            -v "$(go env GOROOT)":/usr/local/go:ro \
+            -v "$(go env GOMODCACHE)":/gomod:ro \
+            -e GOMODCACHE=/gomod -e GOCACHE=/tmp/gocache -e HOME=/tmp \
+            -e GOPROXY=off -e GOTOOLCHAIN=local -e GOFLAGS=-buildvcs=false \
+            -e PATH=/usr/local/go/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            debian:trixie-slim sh -ec '
+              apt-get update -qq >/dev/null
+              apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev e2fsprogs >/dev/null
+              dpkg-query -W -f "libext2fs-dev \${Version}\n" libext2fs-dev
+              mke2fs -V 2>&1 | head -1
+              cp cmd/pt-volfs/main.c cmd/pt-volfs/Makefile /tmp/ && make -s -C /tmp OUT=/tmp/pt-volfs
+              # As on the runner, not root: the root-only loop-mount tests
+              # skip, and pt-volfs refuses to serve as root.
+              PT_VOLFS_TEST_HELPER=/tmp/pt-volfs setpriv --reuid=65534 --regid=65534 --clear-groups \
+                go test -count=1 -timeout 18m \
+                ./internal/volimg/ ./internal/volgw/ ./internal/volseq/ ./internal/vold/
+            ' 2>&1 | tee "$RUNNER_TEMP/go-volfs.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-volfs-trixie-logs
+          path: ${{ runner.temp }}/go-volfs.log
           retention-days: 14

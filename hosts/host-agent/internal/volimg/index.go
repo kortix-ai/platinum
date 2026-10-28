@@ -417,24 +417,28 @@ func BuildIndex(ctx context.Context, st BlockStore, org string, base *Index, ops
 	count := int64(base.Root.EntryCount)
 	pages := base.Root.Pages
 	var uploads []Upload
+	// The pages the ops land in are read ahead, in page order: a commit that
+	// touches thousands of pages of a large index waits on a few round trips
+	// at a time, not on each one in turn.
+	var touched []int
+	for pi, oi := 0, 0; pi < len(pages); pi++ {
+		if oj := pageOps(pages, ops, pi, oi); oj > oi {
+			touched = append(touched, pi)
+			oi = oj
+		}
+	}
+	nextPage, stopPages := readAhead(ctx, touched, readAheadPages, base.loadPage)
+	defer stopPages()
 	oi := 0
 	for pi := 0; pi < len(pages) || (pi == 0 && len(pages) == 0 && len(ops) > 0); pi++ {
-		hi := ""
-		last := pi+1 >= len(pages)
-		if !last {
-			hi = pages[pi+1].FirstKey
-		}
-		oj := oi
-		for oj < len(ops) && (last || ops[oj].key() < hi) {
-			oj++
-		}
+		oj := pageOps(pages, ops, pi, oi)
 		if oj == oi {
 			root.Pages = append(root.Pages, pages[pi])
 			continue
 		}
 		var old []Entry
 		if len(pages) > 0 {
-			p, err := base.loadPage(ctx, pi)
+			p, err := nextPage()
 			if err != nil {
 				return nil, nil, err
 			}
@@ -466,6 +470,117 @@ func BuildIndex(ctx context.Context, st BlockStore, org string, base *Index, ops
 	x := &Index{st: st, org: org, vol: base.vol, Root: root, Raw: raw, Sha: Sum(raw).String()}
 	rootCache.put(x.Sha, x)
 	return x, uploads, nil
+}
+
+// pageOps returns the end of the ops, from oi, that land in page pi.
+func pageOps(pages []PageRef, ops []EntryOp, pi, oi int) int {
+	last := pi+1 >= len(pages)
+	oj := oi
+	for oj < len(ops) && (last || ops[oj].key() < pages[pi+1].FirstKey) {
+		oj++
+	}
+	return oj
+}
+
+// inoOps is pageOps for the ino pages.
+func inoOps(pages []InoPageRef, ops []inoOp, pi, oi int) int {
+	last := pi+1 >= len(pages)
+	oj := oi
+	for oj < len(ops) && (last || inoLess(ops[oj].row, InoRow{Ino: pages[pi+1].FirstIno})) {
+		oj++
+	}
+	return oj
+}
+
+// readAheadPages bounds the page reads one index build has in flight, and so
+// the decoded pages it holds beyond the one it is merging.
+const readAheadPages = 16
+
+// readAhead loads the pages at idx, at most n at once, and next hands them
+// back in idx order, a load's panic as its error (the loads run outside every
+// caller's recover). stop cancels the reads still running and waits for them.
+func readAhead[T any](ctx context.Context, idx []int, n int, load func(context.Context, int) (T, error)) (next func() (T, error), stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	type res struct {
+		v   T
+		err error
+	}
+	out := make([]chan res, len(idx))
+	var wg sync.WaitGroup
+	started, taken := 0, 0
+	fill := func() {
+		for started < len(idx) && started < taken+n {
+			c := make(chan res, 1)
+			out[started] = c
+			i := idx[started]
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var v T
+				err := Safely(func() (err error) { v, err = load(ctx, i); return err })
+				c <- res{v, err}
+			}()
+			started++
+		}
+	}
+	fill()
+	next = func() (T, error) {
+		r := <-out[taken]
+		out[taken] = nil
+		taken++
+		fill()
+		return r.v, r.err
+	}
+	stop = func() {
+		cancel()
+		wg.Wait()
+	}
+	return next, stop
+}
+
+// warmAhead loads the pages at plan (ascending) into the page caches, at
+// most readAheadPages at once, ahead of a reader that still reads them
+// through the Index: it calls at(pi) before it reads page pi, which waits for
+// the planned pages up to pi and lets the next ones start. No result changes:
+// a page whose load failed here, or that left the cache before the reader
+// came to it, the reader loads itself and reports as before. stop cancels
+// the loads still running and waits for them.
+func warmAhead[T any](ctx context.Context, plan []int, load func(context.Context, int) (T, error)) (at func(pi int), stop func()) {
+	next, stop := readAhead(ctx, plan, readAheadPages, load)
+	k := 0
+	return func(pi int) {
+		for k < len(plan) && plan[k] <= pi {
+			_, _ = next() // the reader's own load reports a failure
+			k++
+		}
+	}, stop
+}
+
+// pagePlan sorts pis and drops repeats and negatives.
+func pagePlan(pis []int) []int {
+	sort.Ints(pis)
+	out := pis[:0]
+	for _, pi := range pis {
+		if pi >= 0 && (len(out) == 0 || out[len(out)-1] != pi) {
+			out = append(out, pi)
+		}
+	}
+	return out
+}
+
+// inoPageOf is the first ino page ByIno reads for ino, -1 when it reads none.
+func (x *Index) inoPageOf(ino uint64) int {
+	pages := x.Root.InoPages
+	return sort.Search(len(pages), func(i int) bool { return pages[i].FirstIno > ino }) - 1
+}
+
+// pageOf is the path page Lookup and Seek read for key, -1 when the index
+// has none.
+func (x *Index) pageOf(key string) int {
+	if len(x.Root.Pages) == 0 {
+		return -1
+	}
+	return x.pageFor(key)
 }
 
 // SaveIndex writes index.bin into dir.
@@ -542,13 +657,18 @@ func writeInoPages(ctx context.Context, base *Index, ops []inoOp) ([]InoPageRef,
 	sort.SliceStable(ops, func(i, j int) bool { return inoLess(ops[i].row, ops[j].row) })
 	var out []InoPageRef
 	var uploads []pendingPage
+	var touched []int
+	for pi, oi := 0, 0; pi < len(pages); pi++ {
+		if oj := inoOps(pages, ops, pi, oi); oj > oi {
+			touched = append(touched, pi)
+			oi = oj
+		}
+	}
+	nextPage, stopPages := readAhead(ctx, touched, readAheadPages, base.loadInoPage)
+	defer stopPages()
 	oi := 0
 	for pi := 0; pi < len(pages) || (pi == 0 && len(pages) == 0); pi++ {
-		last := pi+1 >= len(pages)
-		oj := oi
-		for oj < len(ops) && (last || inoLess(ops[oj].row, InoRow{Ino: pages[pi+1].FirstIno})) {
-			oj++
-		}
+		oj := inoOps(pages, ops, pi, oi)
 		if oj == oi {
 			if pi < len(pages) {
 				out = append(out, pages[pi])
@@ -557,7 +677,7 @@ func writeInoPages(ctx context.Context, base *Index, ops []inoOp) ([]InoPageRef,
 		}
 		var rows []InoRow
 		if len(pages) > 0 {
-			r, err := base.loadInoPage(ctx, pi)
+			r, err := nextPage()
 			if err != nil {
 				return nil, nil, err
 			}

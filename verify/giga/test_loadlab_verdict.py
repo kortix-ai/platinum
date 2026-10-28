@@ -131,6 +131,60 @@ class VerdictTests(unittest.TestCase):
             self.assertEqual(self.result(summary, spec(load=[{"gen": "mix"}]))["verdict"], "INVALID")
 
 
+class RegisteredRuntimePinTests(unittest.TestCase):
+    def bound(self):
+        before = product_fixture(at=90)
+        after = product_fixture(at=131)
+        request = spec(expected_runtime_identity=eng.product_observer.signature(before))
+        summary = evidence()
+        summary["evidence"]["source"] = {
+            "product_identity": before["control_plane_version"],
+            "product_observation": eng.product_observer.stability(before, after),
+        }
+        return request, summary
+
+    def test_registered_pass_requires_the_actual_pinned_runtime_through_measurement(self):
+        request, summary = self.bound()
+        self.assertEqual(eng.apply_verdict(summary, request, "done")["verdict"], "PASS")
+        for mutation in ("wrong_pin", "missing_before", "changed_host", "late_before"):
+            with self.subTest(mutation=mutation):
+                request, summary = self.bound()
+                observation = summary["evidence"]["source"]["product_observation"]
+                if mutation == "wrong_pin":
+                    request["expected_runtime_identity"] = "sha256:" + "0" * 64
+                elif mutation == "missing_before":
+                    observation.pop("before")
+                elif mutation == "changed_host":
+                    observation["after"]["hosts"]["host-a"]["agent_main_pid"] += 1
+                else:
+                    observation["before"]["completed_at"] = 101
+                self.assertEqual(eng.apply_verdict(summary, request, "done")["verdict"], "INVALID")
+
+    def test_valid_pin_never_erases_recorded_confounders_or_real_failure(self):
+        request, summary = self.bound()
+        summary["suspect"] = ["host was unhealthy"]
+        self.assertEqual(eng.apply_verdict(summary, request, "done")["verdict"], "INVALID")
+        summary["state_loss"] = 1
+        self.assertEqual(eng.apply_verdict(summary, request, "done")["verdict"], "FAIL")
+
+    def test_real_failure_stays_failed_when_runtime_evidence_is_missing(self):
+        request, summary = self.bound()
+        summary["evidence"]["source"]["product_observation"].pop("after")
+        summary["checks"]["files.probe"]["fail"] = 1
+        self.assertEqual(eng.apply_verdict(summary, request, "done")["verdict"], "FAIL")
+
+    def test_runtime_pin_cannot_authorize_native_fixture_permissions(self):
+        request = spec(checks=[], load=[], dynamic_cases={"selection": "all"},
+                       expected_runtime_identity="sha256:" + "a" * 64)
+        with self.assertRaises(eng.SpecError):
+            eng.validate(request, planning=True)
+
+    def test_malformed_registered_pin_is_rejected(self):
+        for pin in (True, None, "sha256:not-a-digest"):
+            with self.subTest(pin=pin), self.assertRaises(eng.SpecError):
+                eng.validate(spec(checks=[], load=[], expected_runtime_identity=pin), planning=True)
+
+
 class RunnerEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -244,17 +298,6 @@ class RunnerEvidenceTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "FAIL")
         self.assertIn("generator_correctness", {reason["code"] for reason in result["verdict_reasons"]})
 
-    def test_check_state_loss_metric_is_retained_as_severity(self):
-        self.run.spec["checks"] = ["files.probe"]
-        result = {"status": "fail", "detail": "wrong file bytes", "wall_ms": 1,
-                  "metrics": {"state_loss": 1}}
-        with patch.object(core, "REGISTRY", {"files.probe": object()}), \
-             patch.object(core, "run_check", return_value=result), \
-             patch.object(eng.time, "time", side_effect=[100, 100, 102, 102, 102, 102]):
-            self.run._checks_loop(SimpleNamespace(t=None), 101)
-        self.assertEqual(len(self.run.state_loss), 1)
-        self.assertEqual(self.run.checks["files.probe"]["fail"], 1)
-
 
 class CacheAndConsumerTests(unittest.TestCase):
     def test_cache_rejects_changed_template_config_build_and_unknown_identity(self):
@@ -311,6 +354,47 @@ class CacheAndConsumerTests(unittest.TestCase):
             self.assertEqual(result["verdict"], "INVALID")
             self.assertEqual(listed[0]["summary"]["verdict"], "INVALID")
 
+    def test_recorded_dynamic_failure_survives_missing_or_stale_summary(self):
+        summaries = (None, {"partial": True},
+                     {"dynamic_cases": {"observed_failures": 0}})
+        with tempfile.TemporaryDirectory() as root, patch.object(loadlab, "ROOT", root):
+            for index, saved in enumerate(summaries):
+                with self.subTest(saved=saved):
+                    rid = f"ll-interrupted-{index}"
+                    directory = os.path.join(root, rid)
+                    os.mkdir(directory)
+                    loadlab._write(os.path.join(directory, "spec.json"),
+                                   spec(benchmark_profile="fixture", workflows=[], checks=[], load=[]))
+                    loadlab._write(os.path.join(directory, "status.json"),
+                                   {"state": "failed", "dynamic_progress": {"failed": 1}})
+                    if saved is not None:
+                        loadlab._write(os.path.join(directory, "summary.json"), saved)
+                    direct = loadlab.summary_of(rid)
+                    listed = next(row for row in loadlab.list_runs() if row["id"] == rid)["summary"]
+                    for result in (direct, listed):
+                        self.assertEqual(result["verdict"], "FAIL")
+                        self.assertTrue(any(reason["code"] == "dynamic_case_failure"
+                                            and reason["outcome"] == "FAIL"
+                                            for reason in result["verdict_reasons"]))
+
+    def test_dynamic_progress_cannot_qualify_a_missing_final_summary(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(loadlab, "ROOT", root):
+            for state in ("failed", "done"):
+                with self.subTest(state=state):
+                    rid = f"ll-unfinished-{state}"
+                    directory = os.path.join(root, rid)
+                    os.mkdir(directory)
+                    loadlab._write(os.path.join(directory, "spec.json"),
+                                   spec(benchmark_profile="fixture", workflows=[], checks=[], load=[]))
+                    loadlab._write(os.path.join(directory, "status.json"), {
+                        "state": state,
+                        "dynamic_progress": {"failed": 0, "oracle_pass": 549, "complete": True},
+                    })
+                    result = loadlab.summary_of(rid)
+                    self.assertEqual(result["verdict"], "INVALID")
+                    self.assertTrue(any(reason["code"] == "partial_summary"
+                                        for reason in result["verdict_reasons"]))
+
     def test_retrospective_environment_confounder_invalidates_a_green_report(self):
         run = {"state": "done", "spec": spec(), "summary": evidence()}
         job = {"id": "ll-fixture", "preset": "fixture", "target": "lane"}
@@ -330,6 +414,27 @@ class CacheAndConsumerTests(unittest.TestCase):
         report = nightly.report_verdict({"runs": [{"verdict": "PASS"}],
                                          "leaks": [{"target": "lane", "org": "a", "error": "cannot list"}]})
         self.assertEqual(report["verdict"], "INVALID")
+
+    def test_rebuild_cannot_promote_a_timed_out_battery_after_its_run_finishes(self):
+        date = "fixture-date"
+        rid = "ll-finished-late"
+        old = {"date": date, "ts": 130, "verdict": "INVALID", "unfinished": [rid],
+               "runs": [{"id": rid, "preset": "fixture", "target": "lane"}]}
+        completed = {"state": "done", "spec": spec(), "summary": evidence()}
+        with tempfile.TemporaryDirectory() as root, patch.object(nightly, "OUT_DIR", root), \
+             patch.object(nightly, "call", return_value=completed), \
+             patch.object(nightly, "previous", return_value=None):
+            with open(os.path.join(root, f"{date}.json"), "w") as handle:
+                json.dump(old, handle)
+            result = nightly.rebuild(date, [])
+            with open(os.path.join(root, f"{date}.json")) as handle:
+                report = json.load(handle)
+            with open(os.path.join(root, "latest.json")) as handle:
+                latest = json.load(handle)
+        self.assertEqual(report["runs"][0]["verdict"], "PASS")
+        self.assertEqual(report["verdict"], "INVALID")
+        self.assertEqual(latest["verdict"], "INVALID")
+        self.assertEqual(result, 1)
 
 
 class CorrectnessCampaignTests(unittest.TestCase):

@@ -988,8 +988,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           + "'ephemeral' self-deletes; 'persistent' never does and is yours to delete."),
       cpu: z.number().int().min(1).max(16).default(1),
       // Default 512: the pt-base template rejects less (template minimum).
-      ram_mb: z.number().int().min(128).max(32_768).default(512),
-      disk_gb: z.number().int().min(1).max(100).default(2),
+      ram_mb: z.number().int().min(128).max(65_536).default(512).describe("RAM MB: at most 32768, or up to 65536 (within the plan) for a sandbox whose root disk is a volume"),
+      disk_gb: z.number().int().min(1).max(1000).default(2).describe("Disk GB: at most 100, or up to 1000 (within the plan) for a sandbox whose root disk is a volume"),
       env: z.record(z.string().max(128), z.string().max(4096))
         .refine((o) => Object.keys(o).length <= 64, 'at most 64 env vars')
         .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),

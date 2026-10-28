@@ -55,7 +55,14 @@ func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedRe
 		}
 		files = append(files, fe)
 	}
-	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Shas: shas,
+	var known func(volimg.SHA) (volimg.ChunkRef, bool)
+	if r.Known != nil {
+		known = func(s volimg.SHA) (volimg.ChunkRef, bool) {
+			k, ok := r.Known(Sha(s))
+			return volimg.ChunkRef{Sha: volimg.SHA(k.Sha), Pack: volimg.SHA(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}, ok
+		}
+	}
+	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Shas: shas, Known: known,
 		Plan: volimg.ChunkPlanIn{Blocks: blocks, Files: files, Dirty: r.Dirty,
 			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
 			Base: func(blk int64) (*volimg.Recipe, error) {
@@ -68,8 +75,28 @@ func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedRe
 				}
 				return rec, err
 			}}})
-	return ChunkedResult{Recipes: res.Recipes, RawBlocks: res.RawBlocks, Packs: res.Packs, NewChunks: res.NewChunks,
-		DedupChunks: res.DedupChunks, NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes}, err
+	out := ChunkedResult{Recipes: res.Recipes, RawBlocks: res.RawBlocks, Packs: res.Packs, NewChunks: res.NewChunks,
+		DedupChunks: res.DedupChunks, NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes}
+	for _, k := range res.Stored {
+		out.Stored = append(out.Stored, ChunkRef{Sha: Sha(k.Sha), Pack: Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw})
+	}
+	return out, err
+}
+
+// cutChunker fails its first write after the uploads, as a try that runs
+// out of time before its recipes does.
+type cutChunker struct {
+	testChunker
+	res []ChunkedResult
+}
+
+func (c *cutChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedResult, error) {
+	res, err := c.testChunker.WriteChunked(ctx, r)
+	c.res = append(c.res, res)
+	if err == nil && len(c.res) == 1 {
+		err = context.DeadlineExceeded
+	}
+	return res, err
 }
 
 // filesIndex reports the files the test wrote, as pt-volfs would.
@@ -190,6 +217,41 @@ func TestChunkedCommitReadsBack(t *testing.T) {
 		write(off, text(1+rng.Intn(8192)))
 	}
 	commit(2)
+}
+
+// A commit retried after a try that stored its chunks and then failed stores
+// none of them again: the epoch keeps what each try stored.
+func TestChunkedRetryReusesStoredChunks(t *testing.T) {
+	const size = 4 * BlockSize
+	ctx := context.Background()
+	m, _, _ := newFastMount(t, size, true)
+	ms := volimg.NewMemStore()
+	ch := &cutChunker{testChunker: testChunker{st: ms}}
+	m.d.cfg.Store, m.d.cfg.Chunks, m.d.cfg.Index = chunkStore{ms}, ch, &fakeIndex{pageBytes: 64}
+	m.st.Policy.Format = FormatChunked
+	data := make([]byte, 2*BlockSize)
+	rand.New(rand.NewSource(5)).Read(data)
+	if err := m.writeAt(ctx, data, BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	e := takeEpoch(t, m)
+	if _, err := m.commitEpoch(ctx, e); err == nil {
+		t.Fatal("the cut-off try committed")
+	}
+	if _, err := m.commitEpoch(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	first, second := ch.res[0], ch.res[1]
+	if first.NewChunks == 0 || len(first.Stored) != first.NewChunks {
+		t.Fatalf("first try %+v", first)
+	}
+	if second.NewChunks != 0 || second.DedupChunks < first.NewChunks {
+		t.Fatalf("retry stored %d chunks again (first stored %d)", second.NewChunks, first.NewChunks)
+	}
+	got := make([]byte, len(data))
+	if err := m.readAt(ctx, got, BlockSize); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("read back: %v", err)
+	}
 }
 
 // Without a chunk writer (a host that only reads format 2) the same mount

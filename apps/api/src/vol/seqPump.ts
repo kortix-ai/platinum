@@ -23,6 +23,7 @@
 // flag off for every org, the pump holds no connection at all.
 
 import { sequenceStream, streamReplicas, type SequenceResult, type StreamReplica } from './seqStream';
+import { recordLogHanded } from './driveLog';
 import { VSOCK_PROXY_PORT_EXPORT, VSOCK_PROXY_TOKEN_EXPORT, vsockProxyTLSOpts } from '../invmAgent';
 
 export type SeqAck = { replicaId: string; epoch: number; boot: string; upTo: number; fenced?: boolean };
@@ -96,6 +97,14 @@ export type PumpOpts = {
   transport?: Transport;
   list?: () => Promise<StreamReplica[]>;
   sequence?: (hostId: string, body: unknown) => Promise<SequenceResult>;
+  /**
+   * Record that a push hands a replica's epoch the log rows up to `last`,
+   * before it goes out (driveLog.ts recordLogHanded): a version handed to a
+   * replica is one its commit may remove a copy of (commits.ts
+   * givenRemovedCopies). A push whose record fails is not sent; the replica
+   * reads those rows from the log, which records them.
+   */
+  handed?: (replicaId: string, epoch: number, last: number) => Promise<void>;
   refreshMs?: number;
   waitMs?: number;
   log?: (msg: string) => void;
@@ -105,6 +114,7 @@ export function createSeqPump(opts: PumpOpts) {
   const transport = opts.transport ?? httpTransport;
   const list = opts.list ?? (() => streamReplicas());
   const sequence = opts.sequence ?? sequenceStream;
+  const handed = opts.handed ?? ((id: string, epoch: number, last: number) => recordLogHanded(id, last, epoch));
   const waitMs = opts.waitMs ?? PULL_WAIT_MS;
   const log = opts.log ?? ((m: string) => console.log(m));
   const stats: PumpStats = { hosts: 0, replicas: 0, pulls: 0, pullErrors: 0, batches: 0, ops: 0, pushes: 0, pushErrors: 0, gaps: 0, fenced: 0, refused: 0, lastPushMs: 0 };
@@ -157,6 +167,14 @@ export function createSeqPump(opts: PumpOpts) {
       const prev = pushed.get(t.id) ?? r.fresh[0].seq - 1;
       const t0 = Date.now();
       const started = now();
+      try {
+        await handed(t.id, t.epoch, r.last);
+      } catch (e: any) {
+        stats.pushErrors++;
+        pushed.delete(t.id);
+        if (stats.pushErrors % 50 === 1) log(`[vol-seq] push to ${t.id} on ${t.hostId}: not recorded: ${e?.message ?? e}`);
+        return;
+      }
       try {
         const resp = await transport.push(t.ip, { replicaId: t.id, epoch: t.epoch, prev, last: r.last, entries: r.fresh });
         stats.pushes++;

@@ -312,6 +312,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, res)
+	case p == "index" && r.Method == http.MethodPost:
+		// volume.index: build a commit's missing file index (asyncindex.go).
+		var req IndexCommitReq
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		n, err := s.d.IndexCommit(req)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]int{"queued": n})
 	case p == "shares" || strings.HasPrefix(p, "shares/"):
 		if s.d.shares == nil {
 			writeJSON(w, 404, rpcError{Error: "node shares are not served here"})
@@ -390,6 +403,13 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 			writeJSON(w, 200, map[string]any{"frozen": false})
 			return
 		}
+		if r.Context().Err() != nil {
+			// The caller gave up and runs on as if this volume were never
+			// frozen: nobody would end this freeze but the timer below.
+			thaw(true)
+			writeJSON(w, 200, map[string]any{"frozen": false})
+			return
+		}
 		k := m.key()
 		s.mu.Lock()
 		if old := s.thaws[k]; old != nil {
@@ -447,7 +467,17 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"flushed": m.isClean(), "dropped": m.Dropped()})
+		res := CloseResult{Flushed: m.isClean(), Dropped: m.Dropped()}
+		if m.volGone.Load() {
+			res.Code = VolumeDeletedCode
+			if res.Dropped == "" { // marked gone, its warning not yet stored
+				res.Dropped = ErrVolumeDeleted.Msg
+			}
+		}
+		if !res.Flushed {
+			res.DirtyBytes = m.Stats().DirtyBytes
+		}
+		writeJSON(w, 200, res)
 	default:
 		writeJSON(w, 404, rpcError{Error: "no such route"})
 	}
@@ -714,10 +744,24 @@ func (c *Client) close(ctx context.Context, req genReq, id string) (bool, error)
 }
 
 // CloseResult is a close's answer. Dropped is the warning of a close that
-// dropped changes no commit could save (a tree too large to index).
+// dropped changes no commit could save, and Code says why (VolumeDeletedCode).
+// DirtyBytes is what a close that is not flushed still holds, frozen epochs
+// included: the unflushed report carries it.
 type CloseResult struct {
-	Flushed bool   `json:"flushed"`
-	Dropped string `json:"dropped,omitempty"`
+	Flushed    bool   `json:"flushed"`
+	Dropped    string `json:"dropped,omitempty"`
+	Code       string `json:"code,omitempty"`
+	DirtyBytes int64  `json:"dirtyBytes,omitempty"`
+}
+
+// DroppedReport is the mount report of a close that dropped its changes. A
+// mount of a deleted volume ends as failed (it is never remounted); one
+// without a code (a daemon from before it) reports unmounted as before.
+func (r CloseResult) DroppedReport(gen int) MountReport {
+	if r.Code == VolumeDeletedCode {
+		return MountReport{State: "failed", Generation: gen, Code: r.Code, Error: r.Dropped}
+	}
+	return MountReport{State: "unmounted", Generation: gen, Code: TreeTooLargeCode, Error: r.Dropped}
 }
 
 // CloseFull is Close or, with noGuest, CloseStopped, with the full answer.
@@ -808,6 +852,15 @@ func (c *Client) CloseReplica(ctx context.Context, req ReplicaCloseReq) (Replica
 	var out ReplicaCloseResult
 	err := c.do(ctx, http.MethodPost, "replicas/close", req, &out)
 	return out, err
+}
+
+// IndexCommit queues the late index of a commit that has none (Daemon.IndexCommit).
+func (c *Client) IndexCommit(ctx context.Context, req IndexCommitReq) (int, error) {
+	var out struct {
+		Queued int `json:"queued"`
+	}
+	err := c.do(ctx, http.MethodPost, "index", req, &out)
+	return out.Queued, err
 }
 
 // Prewarm pulls a commit's blocks into the host's L1 (Daemon.Prewarm).

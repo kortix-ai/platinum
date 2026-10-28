@@ -140,6 +140,13 @@ def summary_of(rid, status=None):
     summary = _read(os.path.join(d, "summary.json")) or {
         **(st.get("summary") or {}), "partial": True,
         "id": rid, "target": spec.get("target"), "label": spec.get("label")}
+    # A runner can die before finalizing its bank. Retain observed failures,
+    # but never use progress as proof of bank completion or successful cleanup.
+    progress = st.get("dynamic_progress") or {}
+    if progress.get("failed", 0):
+        dynamic = summary.get("dynamic_cases") or {}
+        summary["dynamic_cases"] = {
+            **dynamic, "observed_failures": max(dynamic.get("observed_failures", 0), progress["failed"])}
     for key in ("cleanup", "after_exit"):
         if st.get(key):
             summary[key] = st[key]
@@ -149,6 +156,22 @@ def summary_of(rid, status=None):
 def _unit_active(rid):
     r = subprocess.run(["systemctl", "is-active", f"giga-loadlab-{rid}.service"], capture_output=True, text=True)
     return r.stdout.strip() in ("active", "activating", "deactivating")
+
+
+def _coordinator_active(unit):
+    """A missing owner cancels its queue; a failed observation must not invent cancellation."""
+    try:
+        result = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    state = result.stdout.strip()
+    if result.returncode not in (0, 3, 4):
+        return None
+    if state in ("active", "activating", "reloading"):
+        return True
+    if state in ("inactive", "failed", "deactivating", "maintenance", "unknown"):
+        return False
+    return None
 
 
 def _run_record(rid):
@@ -358,6 +381,7 @@ def launch(rid, spec):
     rt = (int(spec.get("wait_s", 1800)) + eng.MAX_BASELINE_S + int(spec.get("warmup_s", 30))
           + int(spec["duration_s"]) + int(spec.get("recovery_s", 0)) + 900)
     here = os.path.dirname(GIGA)   # the runner runs THIS checkout's code (a second instance runs its own)
+    coordinator = spec.get("coordinator_unit")
     cmd = ["systemd-run", f"--unit=giga-loadlab-{rid}", "--collect",
            "--property=EnvironmentFile=-/etc/bench-suite.env",
            f"--setenv=GIGA_TARGETS={os.environ.get('GIGA_TARGETS', '/opt/giga/targets.json')}",
@@ -366,7 +390,9 @@ def launch(rid, spec):
            *([f"--setenv=GIGA_SOURCE_SHA256={os.environ['GIGA_SOURCE_SHA256']}"] if os.environ.get("GIGA_SOURCE_SHA256") else []),
            f"--property=RuntimeMaxSec={rt}", "--property=KillSignal=SIGINT", f"--property=TimeoutStopSec={STOP_TIMEOUT_S}",
            f"--property=WorkingDirectory={here}",
+           *([f"--property=BindsTo={coordinator}", f"--property=After={coordinator}"] if coordinator else []),
            f"--property=StandardOutput=append:{d}/runner.log", f"--property=StandardError=append:{d}/runner.log",
+           *(["/usr/bin/env", f"GIGA_SDK_DIR={os.environ['GIGA_SDK_DIR']}"] if os.environ.get("GIGA_SDK_DIR") else []),
            "/usr/bin/python3", "-u", GIGA, "loadlab-run", "--spec", f"{d}/spec.json", "--id", rid]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     st = _read(os.path.join(d, "status.json"), {}) or {}
@@ -383,12 +409,30 @@ def schedule_once():
     with SCHED_LOCK:
         runs = list(reversed(list_runs(300)))  # oldest first
         active = {r["target"] for r in runs if r["state"] in ACTIVE}
+        coordinators = {}
         for r in runs:
-            if r["state"] == "queued" and r["target"] not in active:
-                spec = _read(os.path.join(ROOT, r["id"], "spec.json"))
-                if spec:
-                    launch(r["id"], spec)
-                    active.add(r["target"])
+            if r["state"] != "queued":
+                continue
+            spec = _read(os.path.join(ROOT, r["id"], "spec.json"))
+            if not spec:
+                continue
+            coordinator = spec.get("coordinator_unit")
+            if coordinator:
+                if coordinator not in coordinators:
+                    coordinators[coordinator] = _coordinator_active(coordinator)
+                if coordinators[coordinator] is False:
+                    path = os.path.join(ROOT, r["id"], "status.json")
+                    status = _read(path, {}) or {}
+                    if status.get("state") == "queued":
+                        status.update(state="stopped", ended=time.time(),
+                                      error="coordinator ended before this run started")
+                        _write(path, status)
+                    continue
+                if coordinators[coordinator] is not True:
+                    continue
+            if r["target"] not in active:
+                launch(r["id"], spec)
+                active.add(r["target"])
 
 
 # ============================================================================= recovery
@@ -504,7 +548,7 @@ def compare(a, b):
     delta = {"achieved_ops_s": _d(la.get("achieved_ops_s"), lb.get("achieved_ops_s")),
              "shed_pct": _d(la.get("shed_pct"), lb.get("shed_pct")), "err_pct": _d(la.get("err_pct"), lb.get("err_pct")),
              "host_cpu_peak": _d((sa.get("peaks") or {}).get("host_cpu"), (sb.get("peaks") or {}).get("host_cpu")),
-             "cp_loop_lag_ms_peak": _d((sa.get("peaks") or {}).get("cp_loop_lag_ms"), (sb.get("peaks") or {}).get("cp_loop_lag_ms")),
+             "cp_health_ms_peak": _d((sa.get("peaks") or {}).get("cp_health_ms"), (sb.get("peaks") or {}).get("cp_health_ms")),
              "state_loss": _d(sa.get("state_loss"), sb.get("state_loss"))}
     ops = set(la.get("p99_ms") or {}) | set(lb.get("p99_ms") or {})
     delta["p99_ms"] = {op: _d((la.get("p99_ms") or {}).get(op), (lb.get("p99_ms") or {}).get(op)) for op in sorted(ops)}
@@ -698,14 +742,18 @@ class Handler(BaseHTTPRequestHandler):
                 d = run_dir(rid)
                 if not d:
                     return self._send(404, {"error": "no such run", "code": "not_found"})
-                st = status_of(rid) or {}
-                audit(ip=self._ip(), action="stop", id=rid, state=st.get("state"))
-                if st.get("state") == "queued":
-                    st.update(state="stopped", ended=time.time(), error="stopped before it started")
-                    _write(os.path.join(d, "status.json"), st)
-                    return self._send(200, {"id": rid, "state": "stopped"})
-                if st.get("state") in FINAL:
-                    return self._send(200, {"id": rid, "state": st.get("state")})
+                # Serialize cancellation with the scheduler's queued snapshot
+                # and launch. An accepted queued stop must not launch afterward.
+                with SCHED_LOCK:
+                    st = status_of(rid) or {}
+                    state = st.get("state")
+                    audit(ip=self._ip(), action="stop", id=rid, state=state)
+                    if state == "queued":
+                        state = "stopped"
+                        st.update(state=state, ended=time.time(), error="stopped before it started")
+                        _write(os.path.join(d, "status.json"), st)
+                if state in FINAL:
+                    return self._send(200, {"id": rid, "state": state})
                 subprocess.run(["systemctl", "kill", "--signal=SIGINT", f"giga-loadlab-{rid}.service"],
                                capture_output=True, text=True, timeout=30)
                 return self._send(202, {"id": rid, "state": "stopping"})

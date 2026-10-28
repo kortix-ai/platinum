@@ -89,6 +89,11 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.expose':               { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.unexpose':             { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.grow_disk':            { visibilityTimeoutS: 120, maxAttempts: 1 }, // diskGrow.ts; re-sent by the reconciler
+  // liveResize.ts. The user IS waiting (LIVE_RESIZE_WAIT_MS), but the op is not
+  // idempotent from the control plane's side, so it is never redelivered: a
+  // retry is the caller's, with a fresh claim. 90 s clears the host's own
+  // budget (15 s settle + two 30 s ch-remote deadlines).
+  'sandbox.resize_live':          { visibilityTimeoutS: 90,  maxAttempts: 1 },
   'sandbox.ssh-keys':             { visibilityTimeoutS: 60,  maxAttempts: 2 },
 
   // ── template builds (user is NOT waiting; the HOST is the authority) ─
@@ -171,6 +176,10 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.share.detach':          { visibilityTimeoutS: 120,  maxAttempts: 1 },
   // P4 prewarm (vol/prewarm.ts): advisory; the host bounds a run at 5 minutes.
   'volume.prewarm':               { visibilityTimeoutS: 420,  maxAttempts: 1 },
+  'volume.index':                 { visibilityTimeoutS: 120,  maxAttempts: 1 },
+  // Read-only: does the host still hold a mount (vol/rootVolume.ts
+  // settleStrandedRootMount). The caller waits seconds, then decides alone.
+  'volume.status':                { visibilityTimeoutS: 60,   maxAttempts: 1 },
 };
 
 export function policyFor(op: string): OpPolicy {
@@ -374,7 +383,7 @@ export const PREFAULT_HOST_S_PER_GIB = 30;    // pause.go: 30s per GiB of guest 
 export const PREFAULT_HOST_CEILING_S = 900;   // pause.go: the cap, AND the unknown-size answer
 export const STOP_WORK_SLACK_S = 120;         // margin the CP holds on top of the host's budget
 export const STAGE_CLONE_S_PER_GIB = 4;       // 1 of 533 measured clones exceeds it; 5 and 6 exclude no more
-export const SANDBOX_MAX_DISK_GB = 100;       // api/sandboxes.ts: disk_gb is validated to <= 100
+export const SANDBOX_MAX_DISK_GB = 100;       // api/sandboxes.ts NON_ROOT_DISK_MAX_GB: a host-file disk is <= 100 (a root volume's leaves nothing on the host to clone)
 export const STAGE_CLONE_CEILING_S = STAGE_CLONE_S_PER_GIB * SANDBOX_MAX_DISK_GB;
 
 /** The host-agent's own prefault wait budget for a guest of `ramMb`, mirrored
@@ -596,6 +605,31 @@ export const S3_OFFLOAD_OPS = new Set(['sandbox.backup', 'sandbox.archive']);
 export const SPAWN_MATERIALIZE_BYTES_PER_S = 5 * 1024 * 1024;
 export const SPAWN_STARTUP_HEADROOM_S = 60;
 
+/** A merge's apply rate, from the dev rig's 2026-10-28 failures: each attempt
+ *  copied up 2 GiB (2048 blocks) in ~105 s of apply after ~55 s of loading the
+ *  side's index, ~20 blocks/s. 10 is half that: spilled blocks are PUT and the
+ *  hot ones read back. The path term covers a side of many tiny files, whose
+ *  cost is in the index walk and the plan rather than in blocks. */
+export const MERGE_BLOCKS_PER_S = 10;
+export const MERGE_PATHS_PER_S = 2000;
+/** Loading head and side indexes, publish and the completion POST. */
+export const MERGE_STARTUP_HEADROOM_S = 300;
+/** A merge holds its volume's FIFO (and every writer behind it) while it runs. */
+export const MERGE_VISIBILITY_MAX_S = 4 * 3600;
+
+/** Visibility timeout for a volume.gateway.merge batch: its side commits'
+ *  dirty_blocks and changed_paths (for a resubmission, those of the commits it
+ *  carries), never below the table's floor. Reaped at the flat 600 s, a large
+ *  side was failed while the gateway was still applying it, its late hand-off
+ *  refused, and every retry started over. The host cancels the run at the same
+ *  deadline (cmdExecDeadline), so a reaped merge does not keep the volume. */
+export function mergeVisibilityTimeoutS(dirtyBlocks: number, changedPaths: number): number {
+  const b = Number.isFinite(dirtyBlocks) && dirtyBlocks > 0 ? dirtyBlocks : 0;
+  const p = Number.isFinite(changedPaths) && changedPaths > 0 ? changedPaths : 0;
+  const est = MERGE_STARTUP_HEADROOM_S + Math.ceil(b / MERGE_BLOCKS_PER_S) + Math.ceil(p / MERGE_PATHS_PER_S);
+  return Math.min(MERGE_VISIBILITY_MAX_S, Math.max(POLICIES['volume.gateway.merge'].visibilityTimeoutS, est));
+}
+
 /** Visibility timeout for a spawn command whose template carries CAS metadata.
  *  `undefined` when the template has none — the caller then leaves the op
  *  table's flat value in place, which is what legacy host-pinned templates
@@ -716,6 +750,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'sandbox.unexpose':             'no-tap',
   'sandbox.ssh-keys':             'no-tap',
   'sandbox.grow_disk':            'no-tap',
+  'sandbox.resize_live':          'no-tap',   // resizes the live VM; its TAP is untouched
 
   // ── host-scoped ops: no sandbox at all (sandboxId is null) ──
   'template.snapshot':            'no-tap',
@@ -748,6 +783,8 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.share.attach':          'no-tap',
   'volume.share.detach':          'no-tap',
   'volume.prewarm':               'no-tap',
+  'volume.index':                 'no-tap',
+  'volume.status':                'no-tap',
 };
 
 // ── volume mounts ─────────────────────────────────────────────────────────
@@ -756,6 +793,9 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
  *  left out, the guest came back with empty directories at its mount paths
  *  while every mount still read `mounted`. */
 export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'sandbox.clone']);
+/** Boot ops that carry a scratch disk (scratchDisk.ts). A root-volume sandbox boots only by
+ *  sandbox.create (a start is a cold boot, sandbox.start is never used for it). */
+export const SCRATCH_BOOT_OPS = new Set(['sandbox.create']);
 /** Ops whose host-side run includes a final volume commit: more visibility when a read/write mount exists. */
 export const VOL_FLUSH_OPS = new Set(['sandbox.stop', 'sandbox.pause', 'sandbox.start', 'sandbox.restore', 'sandbox.delete']);
 export const VOL_FLUSH_EXTRA_S = 120;
@@ -1082,6 +1122,20 @@ export async function enqueueHostCommand<O extends string>(
     const vol = await volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true);
     if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
     volRw ??= vol.hasRw;
+  }
+  // Scratch disk (scratchDisk.ts): a boot of a sandbox that has one carries
+  // `scratch: {sizeGb}` so the host makes (or keeps) the file and attaches it,
+  // and the row moves to that host. Only sandboxes with volume mounts can have
+  // one (root volumes), so every other boot pays nothing. A caller's
+  // `scratch.from` (a fork's first boot) is kept.
+  if (args.sandboxId && replay.volMounts && SCRATCH_BOOT_OPS.has(args.op)
+      && payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+    const scratch = await (await import('./scratchDisk')).scratchForCommand(dbOrTx, args.sandboxId, args.hostId);
+    if (scratch) {
+      const given = (payload as Record<string, unknown>).scratch;
+      const from = given && typeof given === 'object' ? (given as { from?: unknown }).from : undefined;
+      payload = { ...(payload as Record<string, unknown>), scratch: { sizeGb: scratch.sizeGb, ...(typeof from === 'string' ? { from } : {}) } };
+    }
   }
   if (args.sandboxId && args.visibilityTimeoutS === undefined && VOL_FLUSH_OPS.has(args.op)) {
     if (volRw === undefined && args.op === 'sandbox.delete') {

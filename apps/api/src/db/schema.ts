@@ -1350,6 +1350,12 @@ export const volumes = pgTable('volumes', {
   storageConfigFingerprint: text('storage_config_fingerprint'),
   state: text('state').notNull(),                                      // 'pending' | 'available' | 'attached' | 'deleted'
   attachedTo: text('attached_to').references(() => sandboxes.id, { onDelete: 'set null' }),
+  // A volume a sandbox owns (a create's exclusive mount with
+  // delete_with_sandbox, or the copy a fork of a root-volume sandbox made of
+  // the source's exclusive mount): attached_to names the sandbox and the
+  // volume is deleted once that sandbox is (rootVolume.ts reapRootVolumes).
+  // Root volumes say the same with mount_path '/'.
+  deleteWithSandbox: boolean('delete_with_sandbox').notNull().default(false),
   // Guest-side device path the host-agent picked when hot-attaching (e.g.
   // /dev/vdb). Stored so /detach knows what to umount + which CH disk id
   // to remove.
@@ -1535,11 +1541,18 @@ export const volumeCommits = pgTable('volume_commits', {
   // refuse (or redirect) such a commit on this alone.
   subPath: text('sub_path').notNull().default(''),
   imageSha: text('image_sha').notNull(),
-  indexSha: text('index_sha').notNull(),
+  // NULL: the commit was accepted without its file index (ptxp-v2 P1, a
+  // single-writer mount under flags.vol_async_index_enabled) and the host
+  // has not reported it yet (vol/hostApi.ts hostCommitIndexed). The data is
+  // the image; only the files API, which reads the index, waits for it.
+  indexSha: text('index_sha'),
   sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
   logicalBytes: bigint('logical_bytes', { mode: 'number' }).notNull().default(0),
   fileCount: bigint('file_count', { mode: 'number' }).notNull().default(0),
   stats: jsonb('stats').notNull().default({}),
+  // The mount generation (a node replica's epoch) that made a mount's commit;
+  // NULL before 0156 and for commits no mount made (vol/commits.ts givenBase).
+  generation: integer('generation'),
   overwritten: jsonb('overwritten').$type<Array<{ path: string; reason: string }>>().notNull().default([]),
   overwrittenCount: integer('overwritten_count').notNull().default(0),
   s3Written: boolean('s3_written').notNull().default(false),
@@ -1556,6 +1569,11 @@ export const volumeCommits = pgTable('volume_commits', {
   // small slice of an ever-growing table; without these they seq-scan it.
   jsonPendingIdx: index('volume_commits_json_pending_idx').on(t.createdAt).where(sql`${t.s3Written} = false`),
   expiredIdx: index('volume_commits_expired_idx').on(t.expiredAt).where(sql`${t.expiredAt} is not null and ${t.purgedAt} is null`),
+  // The late-index reconciler (vol/lateIndex.ts): the few commits accepted
+  // without their index. Built CONCURRENTLY by
+  // migrations/2026-10-27-volume-commits-index-pending.sql (0157 carries the
+  // snapshot only).
+  indexPendingIdx: index('volume_commits_index_pending_idx').on(t.createdAt).where(sql`${t.indexSha} is null`),
   purgedIdx: index('volume_commits_purged_idx').on(t.purgedAt).where(sql`${t.purgedAt} is not null`),
   metaPendingIdx: index('volume_commits_meta_pending_idx').on(t.createdAt).where(sql`${t.metaFlushed} = false`),
   kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),
@@ -1649,6 +1667,11 @@ export const volumeMounts = pgTable('volume_mounts', {
   mountPath: text('mount_path').notNull(),
   subPath: text('sub_path').notNull().default(''),
   readOnly: boolean('read_only').notNull().default(false),
+  // One writer, fenced like a root disk (docs/internal/ptxp-v2.md, the work
+  // volume): while this mount is live no other mount of the volume exists,
+  // its commits only fast-forward the head on its host and generation, and a
+  // start waits for its last session's writes (vol/rootVolume.ts).
+  exclusive: boolean('exclusive').notNull().default(false),
   generation: integer('generation').notNull().default(1),
   baseCommitId: text('base_commit_id'),
   mountedCommitId: text('mounted_commit_id'),
@@ -1660,6 +1683,32 @@ export const volumeMounts = pgTable('volume_mounts', {
   // markSubCurrent). Only valid next to the mounted commit it was set beside:
   // every write of a different mounted commit clears it (clearSubCurrent).
   subCurrentCommitId: text('sub_current_commit_id'),
+  // What the generation before the last re-point was given (vol/commits.ts
+  // givenBase): a start writes the head into mounted/base before any host
+  // has it, and a memory resume runs the older generation until its mounted
+  // report lands. Kept from a re-point of a generation that was not itself a
+  // pending re-point.
+  prevGeneration: integer('prev_generation'),
+  prevMountedCommitId: text('prev_mounted_commit_id'),
+  prevBaseCommitId: text('prev_base_commit_id'),
+  // The newest head (commit seq) a head read handed this mount's host: a
+  // drive sync places copies from it even when it stops part way and
+  // mounted_commit_id stays put (vol/commits.ts removed-copy filter).
+  syncedHeadSeq: bigint('synced_head_seq', { mode: 'number' }),
+  // The newest drive change-log row (seq) a log read handed this mount's
+  // host: other mounts' versions it may hold before they reach head.
+  driveLogReadSeq: bigint('drive_log_read_seq', { mode: 'number' }),
+  // ptxp-v2 P1 work RPO (flags.vol_rpo_enabled): when the oldest write the
+  // host holds for this mount and has not committed was made (NULL: every
+  // write is saved, or the host does not report it). From the heartbeat's
+  // volSave; root_disk.unsaved_age_s is now minus this.
+  unsavedSince: timestamp('unsaved_since', { withTimezone: true }),
+  // The host is slowing this mount's writes (its RPO backpressure).
+  backpressure: boolean('backpressure').notNull().default(false),
+  // The two marks above as they stood for prev_generation: a re-point of a
+  // confirmed row moves them here and starts the new generation's empty.
+  prevSyncedHeadSeq: bigint('prev_synced_head_seq', { mode: 'number' }),
+  prevDriveLogReadSeq: bigint('prev_drive_log_read_seq', { mode: 'number' }),
   // Node share (docs/internal/volume-node-share-plan.md). share_requested is
   // what the caller asked for ('node' | 'private'; NULL = never asked, which
   // reads as 'private'). share_effective is what the control plane decided
@@ -1705,6 +1754,14 @@ export const volumeNodeReplicas = pgTable('volume_node_replicas', {
   mountedCommitId: text('mounted_commit_id'),
   lastCommitId: text('last_commit_id'),
   appliedSeq: bigint('applied_seq', { mode: 'number' }),
+  // What the current epoch was given (vol/commits.ts givenBase,
+  // givenRemovedCopies): the commit it opened at (written with the epoch at
+  // dispatch), the newest head a head read handed its host, and the newest
+  // change-log row a log read or a sequencer push handed it. A reopen
+  // replaces the first and clears the others.
+  openCommitId: text('open_commit_id'),
+  syncedHeadSeq: bigint('synced_head_seq', { mode: 'number' }),
+  driveLogReadSeq: bigint('drive_log_read_seq', { mode: 'number' }),
   hbAt: timestamp('hb_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
@@ -4720,6 +4777,39 @@ export const volumeBillingIntervals = pgTable('volume_billing_intervals', {
 }, (t) => ({
   openUq:  uniqueIndex('volume_billing_intervals_open_uq').on(t.sourceKind, t.resourceId).where(sql`${t.endedAt} is null`),
   pending: index('volume_billing_intervals_pending_idx').on(t.lastAttemptAt, t.settledThrough, t.id),
+}));
+
+/**
+ * A sandbox's scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md §2-§3): a
+ * sparse file on ONE host's data root (<data root>/scratch/<sandbox id>.img),
+ * attached as a second virtio-blk disk (serial pt-scratch) and mounted at
+ * /scratch. Never versioned, never replicated: a host loss or an eviction
+ * loses it and the sandbox rebuilds it. One row per sandbox; `id` is the
+ * sandbox id (the volume meter keys every resource by `id`).
+ *
+ * state: pending (asked for, no host has reported the file yet), present
+ * (the host that holds it last reported it), evicted (that host dropped it:
+ * 7 days stopped, disk pressure, or the sandbox started elsewhere; the next
+ * boot makes a new empty one), deleted (its sandbox is deleted).
+ *
+ * Billed by the volume meter (volume_billing_record, resource_kind 'scratch')
+ * on allocated_bytes while state = 'present'.
+ */
+export const sandboxScratchDisks = pgTable('sandbox_scratch_disks', {
+  id:             text('id').primaryKey(),             // the sandbox id
+  orgId:          text('org_id').notNull().references(() => bauthOrganization.id),
+  createdBy:      text('created_by'),
+  sizeGb:         integer('size_gb').notNull(),
+  hostId:         text('host_id'),
+  state:          text('state').notNull().default('pending'),
+  allocatedBytes: bigint('allocated_bytes', { mode: 'number' }).notNull().default(0),
+  createdAt:      timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  reportedAt:     timestamp('reported_at', { withTimezone: true }),
+  updatedAt:      timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  stateCk: check('sandbox_scratch_disks_state_ck', sql`${t.state} in ('pending','present','evicted','deleted')`),
+  sizeCk:  check('sandbox_scratch_disks_size_ck', sql`${t.sizeGb} between 1 and 400`),
+  hostIdx: index('sandbox_scratch_disks_host_idx').on(t.hostId).where(sql`${t.state} in ('pending','present')`),
 }));
 
 /** Frozen settings at a moment. Settlement reads the epoch covering the slice,

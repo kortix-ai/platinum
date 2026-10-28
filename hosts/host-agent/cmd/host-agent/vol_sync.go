@@ -192,6 +192,11 @@ func volSyncDeferred(err error) (deferred string, again bool) {
 		// read's own wait. Head will not move for it, so the host tries again
 		// itself (and the minute reconcile backs that up).
 		return "deriving", true
+	case errors.Is(err, errVolHeadBusy):
+		// The CP was stalled or shedding load past the head read's budget.
+		// Head need not move for it, so the host tries again itself, backing
+		// off (and the minute reconcile backs that up).
+		return "cp_busy", true
 	}
 	return "", false
 }

@@ -28,7 +28,7 @@ Live changes: replica → sequencer (one ordered, resolved log) → all replicas
 
 ## Phases (each flag-gated, reversible, additive migrations, own `vol_v` step)
 
-Ground rules: `share` is a request; CP records `share_effective` and silently falls back to `private` when flag/host `vol_v`/guest cap `vol1.nodefs`/mode don't allow it. Kill switch `flags.vol_node_share_enabled`; drain `flags.vol_node_share_drain` converts every node attachment back to private (built in P1d). Org canary via `limits.org_overrides[org].volNodeShare` (pattern: `volV1Enabled`, `apps/api/src/config.ts`).
+Ground rules: `share` is a request; CP records `share_effective` and falls back to `private` when flag/host `vol_v`/guest cap `vol1.nodefs`/mode don't allow it, unless the request's `share_fallback` (default `refuse` on a volume with a live replica) refuses with 409 `share_unavailable`. Kill switch `flags.vol_node_share_enabled`; drain `flags.vol_node_share_drain` converts every node attachment back to private (built in P1d). Org canary via `limits.org_overrides[org].volNodeShare` (pattern: `volV1Enabled`, `apps/api/src/config.ts`).
 
 **P0.5 — finish the measurements (1–2 days).** Fix `verify/good-volumes/e2e/fanout/depot-bars.ts` / `depot-indep.ts` to run long steps via `POST /v1/sandboxes/:id/processes` (exec kills its children — the stuck run). Measure R3 (100k-file restore warm + cold node), R5 (turn-end `pt-vol commit` time + `uploaded_bytes` from commit history), R7 (`depot-chunks.ts`: 4 KiB/64 KiB/1 MiB dedup over independent sessions, after `POST /internal/admin/vol/gc/run`). Feeds P5 scope.
 

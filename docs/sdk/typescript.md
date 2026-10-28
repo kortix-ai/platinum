@@ -53,7 +53,8 @@ Pass `template` or `image` ([declarative builder](../declarative-builder.md)), n
 const sbx = await client.sandboxes.create(
   {
     template: "pt-base",              // or image: <Template> for an inline build
-    type: "ephemeral",               // persistent (default) | ephemeral
+    auto_stop_minutes: 15,           // lifecycle timers; 0 disables one
+    auto_delete_days: 30,
     region: "fr-par",
     runtime: "microvm",              // see ../runtimes.md
     cpu: 2,
@@ -235,6 +236,7 @@ console.log(r.commit_id, r.overwritten);
 | `restore(ref)` / `fork(name, { at? })` | Make a version current again; start a new volume from one |
 | `subdir(path)` / `readOnly()` | Mount specs for `volumes` and `attach` |
 | `mounts()` / `refresh()` / `rename(name)` / `delete()` | Live mounts, re-read, rename, delete |
+| `health({ probe? })` | Why the volume is stuck: `status`, `reason`, `reasons` |
 
 | `sbx.volumes` | |
 |---|---|

@@ -370,6 +370,15 @@ func reclaimUnderDiskPressure() {
 		log.Printf("[disk-reclaim] S3 not configured — skipping casGC (chunks can't be safely GC'd without the live manifest set)")
 	}
 
+	// 3b) Stopped sandboxes' scratch disks, oldest stop first (scratch_disk.go):
+	//     rebuildable by definition, and nothing reads them until their box
+	//     starts again. Before the caches, which every sandbox on the host reads.
+	if usedPct, ok := dataDiskUsedPct(); ok && usedPct >= diskPressureHighWaterPct {
+		if n, freed := evictScratchUnderPressure(); n > 0 {
+			log.Printf("[disk-reclaim] scratch eviction freed %d MiB across %d stopped sandbox(es)", freed>>20, n)
+		}
+	}
+
 	// 4) Still over the mark? Give up cache, but only as much as it takes to
 	//    get back to diskPressureTargetPct: the volume block cache first, then
 	//    the coldest chunks, so sandbox lifecycle keeps its working set longest.

@@ -46,6 +46,8 @@ const state: any = {
   pageCalls: [] as any[],
   billingConfigured: true,
   orderBySession: {} as Record<string, any>,
+  enforced: false,
+  postpaid: false,
 };
 
 mock.module('../db/client', () => {
@@ -66,7 +68,10 @@ mock.module('../config', () => ({
   cfgJson: (k: string) => (k === 'billing.credit_packs' ? state.packs : (k === 'billing.custom_amount' ? state.custom : cfg.cfgJson(k))),
 }));
 
-mock.module('../billingGate', () => ({ billingEnforcedFor: async () => false }));
+mock.module('../billingGate', () => ({
+  billingEnforcedFor: async () => state.enforced,
+  orgIsPostpaid: async () => state.postpaid,
+}));
 
 // The real allowlist is read from PT_DASHBOARD_ORIGINS at import time, which a
 // test cannot set after the fact. Pin one dashboard origin instead.
@@ -254,6 +259,8 @@ beforeEach(() => {
   state.pageCalls = [];
   state.billingConfigured = true;
   state.orderBySession = {};
+  state.enforced = false;
+  state.postpaid = false;
 });
 
 // ── finiteInt ─────────────────────────────────────────────────────────────
@@ -548,11 +555,28 @@ test('GET /account returns the full contract the dashboard codes against', async
     negative_since: '2026-07-24T12:00:00.000Z',
     grace_minutes: 60,
     enforced: false,
+    postpaid: false,
     low_balance_warn_usd: 5,
     // Shadow by default: metered, nothing debited, no promo redemption.
     billing_live: false,
     promotions_available: false,
   });
+});
+
+// A postpaid org is debited but never refused or stopped, so the dashboard must
+// show what it owes, not threaten a stop that never comes.
+test('GET /account: a postpaid org is not "enforced" even where enforcement is live', async () => {
+  state.account = { orgId: 'org_a', balanceMicros: -465_260_000, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null, autoTopupPaymentMethodId: null, autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, negativeSince: new Date('2026-10-28T12:00:00Z') };
+  state.enforced = true;
+  state.postpaid = true;
+  const b: any = await (await get('/account')).json();
+  expect(b.balance_usd).toBe(-465.26);
+  expect(b.postpaid).toBe(true);
+  expect(b.enforced).toBe(false);
+  state.postpaid = false;
+  const prepaid: any = await (await get('/account')).json();
+  expect(prepaid.postpaid).toBe(false);
+  expect(prepaid.enforced).toBe(true);
 });
 
 test('GET /account with no card and no auto-topup returns nulls, not undefined', async () => {

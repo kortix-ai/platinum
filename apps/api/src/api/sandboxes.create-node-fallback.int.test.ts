@@ -111,3 +111,22 @@ dbTest('9 mounts that asked to be private stay a 403 — that is the caller\'s e
   expect(await res.json()).toMatchObject({ code: 'quota_exceeded', limit: 'mounts', max: 8 });
   expect((await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG}`)[0].n).toBe(before);
 });
+
+// A caller that would rather not boot than run a mount private says so with
+// share_fallback "refuse": the create answers 409 share_unavailable and
+// nothing is created, no sandbox and no mount row.
+dbTest('share_fallback "refuse" on a node mount that would run private: 409 share_unavailable, nothing is created', async () => {
+  const sbxBefore = (await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG}`)[0].n;
+  const rowsBefore = (await pg!`SELECT count(*)::int AS n FROM volume_mounts WHERE org_id = ${ORG}`)[0].n;
+  const res = await create({ ...mounts(1, 'p'), '/n0': { volume: VOL, read_only: true, share: 'node', share_fallback: 'refuse' } });
+  expect(res.status, await res.clone().text()).toBe(409);
+  expect(await res.json()).toMatchObject({ code: 'share_unavailable', reason: 'flag_off', share_fallback: 'refuse' });
+  expect((await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG}`)[0].n).toBe(sbxBefore);
+  expect((await pg!`SELECT count(*)::int AS n FROM volume_mounts WHERE org_id = ${ORG}`)[0].n).toBe(rowsBefore);
+  // The same create asking to fall back boots, the mount private with its reason.
+  const ok = await create({ '/n0': { volume: VOL, read_only: true, share: 'node', share_fallback: 'private' } });
+  expect(ok.status, await ok.clone().text()).toBe(201);
+  const body = await ok.json() as any;
+  const m = body.volume_mounts?.[0];
+  expect([m?.share_effective, m?.share_fallback_reason, m?.durability]).toEqual(['private', 'flag_off', 'commit']);
+});

@@ -185,6 +185,22 @@ func VolumeOf(ctx context.Context) string {
 	return v
 }
 
+type progressCtxKey struct{}
+
+// WithProgress has fn called each time a storage request under ctx gets its
+// answer (a PUT, GET, HEAD or copy that S3 completed, a missing key
+// included): a long job's watchdog tells a slow job from a stuck one by it.
+func WithProgress(ctx context.Context, fn func()) context.Context {
+	return context.WithValue(ctx, progressCtxKey{}, fn)
+}
+
+// Progressed reports progress to the WithProgress hook under ctx, if any.
+func Progressed(ctx context.Context) {
+	if fn, ok := ctx.Value(progressCtxKey{}).(func()); ok {
+		fn()
+	}
+}
+
 // GetFileSha reads a commit file (image.json or index.bin, kind "image" or
 // "index") whose bytes hash to sha. When S3 has no such object yet, a store
 // with a metadata fallback asks the control plane.
@@ -459,9 +475,11 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 		case r := <-ch:
 			pending--
 			if r.err == nil {
+				Progressed(ctx)
 				return r.b, nil
 			}
 			if isNoSuchKey(r.err) {
+				Progressed(ctx)
 				return nil, ErrNotFound
 			}
 			lastErr = r.err
@@ -591,6 +609,7 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall 
 		case err := <-ch:
 			pending--
 			if err == nil {
+				Progressed(ctx)
 				return nil
 			}
 			lastErr = err
@@ -661,6 +680,7 @@ func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo,
 		case r := <-ch:
 			pending--
 			if r.err == nil {
+				Progressed(ctx)
 				return r.oi, r.ok, nil
 			}
 			lastErr = r.err
@@ -684,6 +704,9 @@ func (s *S3Store) refresh(ctx context.Context, key string) error {
 		minio.CopyDestOptions{Bucket: s.bucket, Object: key, ReplaceMetadata: true,
 			UserMetadata: map[string]string{"Content-Type": "application/octet-stream"}},
 		minio.CopySrcOptions{Bucket: s.bucket, Object: key})
+	if err == nil {
+		Progressed(ctx)
+	}
 	return err
 }
 
@@ -696,6 +719,9 @@ func (s *S3Store) copyObj(ctx context.Context, from, to string) error {
 	defer cancel()
 	_, err := s.mc.CopyObject(cctx, minio.CopyDestOptions{Bucket: s.bucket, Object: to},
 		minio.CopySrcOptions{Bucket: s.bucket, Object: from})
+	if err == nil {
+		Progressed(ctx)
+	}
 	return err
 }
 
@@ -1011,6 +1037,7 @@ func (s *S3Store) headBytes(ctx context.Context, key string, n int64) ([]byte, i
 	} else if oi.Size > total {
 		total = oi.Size
 	}
+	Progressed(ctx)
 	return b, total, oi.LastModified, true, nil
 }
 

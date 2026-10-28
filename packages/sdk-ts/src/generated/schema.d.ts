@@ -612,6 +612,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVHealth"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/mounts": {
         parameters: {
             query?: never;
@@ -1491,6 +1507,69 @@ export interface components {
             autoResume?: boolean;
             /** @description Present when Volumes are enabled for the org. */
             volume_mounts?: components["schemas"]["VolumeMount"][];
+            /** @description The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved. */
+            root_disk?: components["schemas"]["RootDisk"] | null;
+            /** @description The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none. */
+            scratch_disk?: components["schemas"]["ScratchDisk"] | null;
+            /** @description The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved. */
+            work_disk?: components["schemas"]["WorkDisk"] | null;
+        };
+        /** @description Whether a sandbox that boots from a volume is saving its disk. */
+        RootDisk: {
+            volume_id: string;
+            mount_id: string;
+            /** @description The root mount state as-is (mounted, unflushed, parked, pending, pulling, ...). */
+            state: string;
+            /** @description When the disk was last saved (last commit), ISO 8601. */
+            saved_at: string | null;
+            /** @description Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks). */
+            unsaved_bytes: number;
+            /** @description Non-null when the disk is not being saved, or has not finished saving. */
+            warning: components["schemas"]["RootDiskWarning"] | null;
+            /** @description Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org. */
+            unsaved_age_s?: number | null;
+            /** @description The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org. */
+            backpressure?: boolean;
+        };
+        /** @description A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it. */
+        ScratchDisk: {
+            /** @description Its size in GiB (the most it can hold). */
+            size_gb: number;
+            /** @description What it is billed on: the bytes it holds on its host, rounded up to a whole GiB, refreshed at most every 15 minutes unless it moves by 10% or more. */
+            allocated_bytes: number;
+            /** @description The host that holds it. A start prefers this host; a start elsewhere begins with an empty disk. */
+            host_id: string | null;
+            /** @description pending, present or evicted. pending: not yet reported by its host; present: on its host; evicted: gone (stopped 7 days, host disk pressure, or a start elsewhere), the next start makes a new empty one. */
+            state: string;
+            /** @description When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs. */
+            expires_at: string | null;
+        };
+        /** @description Whether a sandbox's exclusive work volume is saving (its single-writer data volume). */
+        WorkDisk: {
+            volume_id: string;
+            mount_id: string;
+            /** @description Where it is mounted in the sandbox (usually /work). */
+            path: string;
+            /** @description The mount state as-is (mounted, unflushed, parked, pending, ...). */
+            state: string;
+            /** @description When it was last saved (last commit), ISO 8601. */
+            saved_at: string | null;
+            /** @description Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks). */
+            unsaved_bytes: number;
+            /** @description Non-null when it is not being saved, or has not finished saving. */
+            warning: components["schemas"]["RootDiskWarning"] | null;
+            /** @description Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the RPO is on for the org. */
+            unsaved_age_s?: number | null;
+            /** @description The host is slowing its writes until a save lands. Present only where the RPO is on for the org. */
+            backpressure?: boolean;
+        };
+        RootDiskWarning: {
+            /** @description Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet). */
+            code: string;
+            /** @description A sentence for humans that leads with the consequence and says how to recover. */
+            message: string;
+            /** @description The raw error the host reported. */
+            detail: string | null;
         };
         SandboxCreated: {
             id: string;
@@ -1685,6 +1764,15 @@ export interface components {
             share_effective?: "node" | "private";
             /** @description Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise. */
             share_fallback_reason?: string | null;
+            /** @description The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts. */
+            stale?: boolean;
+            /**
+             * @description When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.
+             * @enum {string}
+             */
+            durability?: "commit" | "node" | "peer";
+            /** @description The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward. */
+            exclusive?: boolean;
             created_at?: string;
         };
         VolumeTag: {
@@ -1702,11 +1790,26 @@ export interface components {
             /** @description Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume. */
             ref?: string;
             /**
-             * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs "private" (its own disk, today's behaviour) whenever node share cannot serve it — see share_effective.
+             * @description Preview, off unless enabled for the organization, and only with root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of the sandbox mounts a copy of it. Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.
+             * @default false
+             */
+            exclusive: boolean;
+            /**
+             * @description With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is.
+             * @default false
+             */
+            delete_with_sandbox: boolean;
+            /**
+             * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
              * @default private
              * @enum {string}
              */
             share: "node" | "private";
+            /**
+             * @description What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.
+             * @enum {string}
+             */
+            share_fallback?: "refuse" | "private";
         };
         ApiError: {
             error: string;
@@ -2209,11 +2312,16 @@ export interface operations {
                     /** @description The mount path, when {mount} is not one. */
                     mount_path?: string;
                     /**
-                     * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs "private" (its own disk, today's behaviour) whenever node share cannot serve it — see share_effective.
+                     * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
                      * @default private
                      * @enum {string}
                      */
                     share?: "node" | "private";
+                    /**
+                     * @description What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.
+                     * @enum {string}
+                     */
+                    share_fallback?: "refuse" | "private";
                 };
             };
         };
@@ -3082,8 +3190,14 @@ export interface operations {
                      */
                     pool_fallback?: "any" | "none";
                     cpu?: number;
+                    /** @description At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume). */
                     ram_mb?: number;
+                    /** @description At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume). */
                     disk_gb?: number;
+                    /** @description A scratch disk of this many GiB at /scratch: never saved or replicated, for caches, package stores, node_modules, build output, Docker and dev databases. Only with root_volume, and only where scratch disks are enabled for the organization. Billed by the bytes it holds. 0 or omitted: none. */
+                    scratch_gb?: number;
+                    /** @description A sandbox of this organization whose scratch disk this one starts as a copy of, when it is placed on the same host (preferred); empty otherwise. Needs scratch_gb. */
+                    scratch_from?: string;
                     gpus?: number;
                     env?: {
                         [key: string]: string;
@@ -4179,6 +4293,86 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1VolumesVHealth: {
+        parameters: {
+            query?: {
+                probe?: boolean;
+            };
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        volume_id: string;
+                        /** @enum {string} */
+                        status: "ok" | "degraded" | "stuck";
+                        /** @description The code of the worst reason; null when ok. */
+                        reason: string | null;
+                        reasons: {
+                            /** @description gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed */
+                            code: string;
+                            /** @enum {string} */
+                            severity: "stuck" | "degraded" | "notice";
+                            message: string;
+                            /** Format: date-time */
+                            since: string | null;
+                            age_seconds: number | null;
+                            ref?: {
+                                [key: string]: unknown;
+                            };
+                        }[];
+                        /** Format: date-time */
+                        checked_at: string;
+                        head: {
+                            [key: string]: unknown;
+                        };
+                        /** @description host_id, healthy, probe (ok|skipped|unsupported|unreachable), lock {source (gateway|inferred), held, holder, waiters}. */
+                        gateway: {
+                            [key: string]: unknown;
+                        };
+                        intents: {
+                            [key: string]: unknown;
+                        };
+                        merge_queue: {
+                            [key: string]: unknown;
+                        };
+                        mounts: {
+                            [key: string]: unknown;
+                        };
+                        pending_blocks: {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

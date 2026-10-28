@@ -201,33 +201,50 @@ class VolumeMountSpec:
     is_read_only: bool = False
     #: ``None`` = the server default (``"private"``).
     share_mode: Optional[str] = None
+    #: ``None`` = the server default (see :meth:`share`).
+    share_fallback: Optional[str] = None
 
     def subdir(self, path: str) -> "VolumeMountSpec":
         """Mount only this subdirectory (created on mount if missing)."""
-        return VolumeMountSpec(self.volume, _abs_path(path, "subdir"), self.is_read_only, self.share_mode)
+        return VolumeMountSpec(self.volume, _abs_path(path, "subdir"), self.is_read_only, self.share_mode, self.share_fallback)
 
     def read_only(self) -> "VolumeMountSpec":
         """Mount read-only. Writes fail with EROFS; ``pull()`` still works."""
-        return VolumeMountSpec(self.volume, self.subdir_path, True, self.share_mode)
+        return VolumeMountSpec(self.volume, self.subdir_path, True, self.share_mode, self.share_fallback)
 
-    def share(self, mode: str) -> "VolumeMountSpec":
+    def share(self, mode: str, fallback: Optional[str] = None) -> "VolumeMountSpec":
         """Ask for a share mode (preview, off unless enabled for the
         organization). ``"node"`` asks for a mount served from one shared copy
         of the volume per compute node; ``"private"`` (the default) is the
-        mount's own disk. A request: the mount runs private whenever node share
-        cannot serve it (see the mount's ``share_effective``)."""
-        return VolumeMountSpec(self.volume, self.subdir_path, self.is_read_only, _share_mode(mode))
+        mount's own disk (see the mount's ``share_effective``).
+
+        ``fallback`` is what a ``"node"`` request does when node share cannot
+        serve it: ``"refuse"`` (the API answers 409 ``share_unavailable`` and
+        mounts nothing) or ``"private"`` (a private copy, with
+        ``share_fallback_reason``). ``None``: ``"refuse"`` when the volume is
+        node-shared anywhere now, else ``"private"`` (always ``"private"``
+        while node share is switched off or draining)."""
+        fb = self.share_fallback if fallback is None else _share_fallback(fallback)
+        return VolumeMountSpec(self.volume, self.subdir_path, self.is_read_only, _share_mode(mode), fb)
 
     def to_json(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"volume": self.volume, "read_only": self.is_read_only, "subdir": self.subdir_path}
         if self.share_mode:
             out["share"] = self.share_mode
+        if self.share_fallback:
+            out["share_fallback"] = self.share_fallback
         return out
 
 
 def _share_mode(mode: Any) -> str:
     if mode not in ("node", "private"):
         raise _bad('share must be "node" or "private"', "share")
+    return str(mode)
+
+
+def _share_fallback(mode: Any) -> str:
+    if mode not in ("refuse", "private"):
+        raise _bad('share_fallback must be "refuse" or "private"', "share_fallback")
     return str(mode)
 
 
@@ -242,10 +259,12 @@ def _to_mount_spec(v: Any) -> VolumeMountSpec:
     raise _bad("a volume mount is a Volume, a vol.subdir()/read_only() spec, or a volume name", "volumes")
 
 
-def _attach_body(path: str, volume: Any, share: Optional[str] = None) -> Dict[str, Any]:
+def _attach_body(path: str, volume: Any, share: Optional[str] = None, share_fallback: Optional[str] = None) -> Dict[str, Any]:
     spec = _to_mount_spec(volume)
     if share is not None:
-        spec = spec.share(share)
+        spec = spec.share(share, share_fallback)
+    elif share_fallback is not None:
+        spec = VolumeMountSpec(spec.volume, spec.subdir_path, spec.is_read_only, spec.share_mode, _share_fallback(share_fallback))
     body = spec.to_json()
     body["mount_path"] = _abs_path(path, "mount path")
     return body
@@ -612,9 +631,9 @@ class _VolumeBase:
         """Mount read-only."""
         return VolumeMountSpec(self.id).read_only()
 
-    def share(self, mode: str) -> VolumeMountSpec:
+    def share(self, mode: str, fallback: Optional[str] = None) -> VolumeMountSpec:
         """Ask for a share mode (preview; see :meth:`VolumeMountSpec.share`)."""
-        return VolumeMountSpec(self.id).share(mode)
+        return VolumeMountSpec(self.id).share(mode, fallback)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(id={self.id!r}, name={self.name!r})"
@@ -708,6 +727,13 @@ class Volume(_VolumeBase):
     def mounts(self) -> List[Dict[str, Any]]:
         """Live mounts of this volume across every sandbox."""
         return list(self._c.request("GET", f"{self._base}/mounts").get("mounts") or [])
+
+    def health(self, *, probe: bool = True) -> Dict[str, Any]:
+        """Why the volume is stuck, if it is: ``status`` (ok, degraded, stuck),
+        ``reason`` and ``reasons``, with its gateway lock, open uploads, merge
+        queue, mounts and unflushed blocks. Read-only. ``probe=False`` skips
+        asking the volume's gateway host."""
+        return dict(self._c.request("GET", f"{self._base}/health", query=None if probe else {"probe": "false"}))
 
     # ── publish and wait (handoffs between sandboxes) ──
     def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
@@ -1203,7 +1229,7 @@ class _SandboxVolumes:
         self._c = sbx._c
         self._id = sbx.id
 
-    def attach(self, path: str, volume: Any, *, share: Optional[str] = None) -> Dict[str, Any]:
+    def attach(self, path: str, volume: Any, *, share: Optional[str] = None, share_fallback: Optional[str] = None) -> Dict[str, Any]:
         """Mount a volume at ``path``. Waits up to 30 s; a slower mount comes
         back with ``state: "pending"``. The path travels in the body (the URL
         segment is a placeholder), since scoped keys are refused ``%`` in a path.
@@ -1211,9 +1237,9 @@ class _SandboxVolumes:
         A refused (429/503) or dropped request is sent again: the API answers
         an identical attach with the mount it already made.
 
-        ``share`` (preview): ``"node"`` or ``"private"``; see
-        :meth:`VolumeMountSpec.share`."""
-        body = _attach_body(path, volume, share)
+        ``share`` (preview): ``"node"`` or ``"private"``; ``share_fallback``:
+        ``"refuse"`` or ``"private"``; see :meth:`VolumeMountSpec.share`."""
+        body = _attach_body(path, volume, share, share_fallback)
         return dict(_sync_while_refused(lambda: self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
             json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))
@@ -1335,6 +1361,9 @@ class AsyncVolume(_VolumeBase):
 
     async def mounts(self) -> List[Dict[str, Any]]:
         return list((await self._c.request("GET", f"{self._base}/mounts")).get("mounts") or [])
+
+    async def health(self, *, probe: bool = True) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"{self._base}/health", query=None if probe else {"probe": "false"}))
 
     async def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
         body: Dict[str, Any] = {"mount_id": mount_id} if mount_id else {}
@@ -1742,8 +1771,8 @@ class _AsyncSandboxVolumes:
         self._c = sbx._c
         self._id = sbx.id
 
-    async def attach(self, path: str, volume: Any, *, share: Optional[str] = None) -> Dict[str, Any]:
-        body = _attach_body(path, volume, share)
+    async def attach(self, path: str, volume: Any, *, share: Optional[str] = None, share_fallback: Optional[str] = None) -> Dict[str, Any]:
+        body = _attach_body(path, volume, share, share_fallback)
         return dict(await _async_while_refused(lambda: self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
             json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))

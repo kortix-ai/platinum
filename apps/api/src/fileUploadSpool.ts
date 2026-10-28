@@ -112,7 +112,15 @@ export const FILE_UPLOAD_SPOOL_IDLE_MS = ENV_LIMITS.idleReceiveMs;
 export const FILE_UPLOAD_SPOOL_ABSOLUTE_MS = ENV_LIMITS.absoluteReceiveMs;
 export const FILE_UPLOAD_SPOOL_MIN_FREE_BYTES = ENV_LIMITS.minFreeBytes;
 export const FILE_UPLOAD_INPUT_ENVELOPE_BYTES = ENV_LIMITS.inputEnvelopeBytes;
-export const FILE_UPLOAD_SPOOL_CHUNK_BYTES = 64 * 1024;
+// The unit the spool writes and replays in. Every replayed chunk is a fresh
+// allocation, an awaited read and two JS stream hops (the spool's pull, then
+// prefixedStream's) before Bun's native sink: a 64 MiB upload at 64 KiB was
+// 1,024 of each. Measured through this exact pipeline (Bun 1.3.14, 64 MiB
+// body into a local sink): 1,401 ms CPU per GB at 64 KiB, 846 at 256 KiB,
+// 588 at 1 MiB. On the lane, the PR benchmark's mixed-arrivals load moves
+// 64 MiB files through a CP whose single thread saturated (2026-10-28). 1 MiB
+// stays inside the 2 MiB input envelope each upload is already accounted for.
+export const FILE_UPLOAD_SPOOL_CHUNK_BYTES = 1024 * 1024;
 
 export type FileUploadSpoolRefusal =
   | 'busy'                 // no slot / capacity within the wait

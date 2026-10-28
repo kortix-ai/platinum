@@ -234,6 +234,12 @@ def validate(spec, *, planning=False):
                                                  has_load=bool(load), planning=planning)
         except ValueError as exc:
             raise SpecError(str(exc)) from exc
+    if "coordinator_unit" in spec:
+        coordinator = spec["coordinator_unit"]
+        if (not isinstance(coordinator, str) or len(coordinator) > 255
+                or not re.fullmatch(r"platinum-pr-bench-pr-[1-9][0-9]*-[0-9a-f]{40}\.service", coordinator)):
+            raise SpecError("coordinator_unit must name a PR benchmark coordinator service")
+        extra["coordinator_unit"] = coordinator
     clean = {"target": target, "duration_s": duration, "warmup_s": warmup, "wait_s": wait_s, "reps": reps,
              "label": label, "load": load, "workflows": wfs, "checks": chks, "dangerous": dangerous_ok,
              "recovery_s": recovery, **({"scenario_id": scenario_id} if scenario_id is not None else {}),
@@ -974,7 +980,7 @@ def instrument_fingerprint():
                 e.name == "benchmark_catalog.json" or (e.name.endswith(".py") and not e.name.startswith("test_"))))
         if not modules:
             return None
-        for name in modules:
+        for name in sorted([*modules, "deploy/loadlab_nightly.py"]):
             instrument.update(name.encode() + b"\0")
             with open(os.path.join(directory, name), "rb") as source:
                 instrument.update(source.read())
@@ -1193,28 +1199,29 @@ def apply_verdict(summary, spec, state, error=None):
             add("FAIL", "cleanup_leak", "cleanup", sweep["leaked"])
     if cleanup.get("leaked") != 0 or cleanup.get("error") or cleanup.get("unverified"):
         add("INVALID", "cleanup_unverified", "cleanup", cleanup.get("error") or cleanup.get("unverified") or "no clean sweep proof")
-    if "benchmark_profile" in spec:
-        dynamic = summary.get("dynamic_cases") or {}
-        if dynamic.get("observed_failures", 0):
-            add("FAIL", "dynamic_case_failure", "benchmark", "an observed dynamic oracle/platform contract failed")
-        owned_cleanup = dynamic.get("cleanup") or {}
-        if owned_cleanup.get("remaining_sandboxes", 0) or owned_cleanup.get("remaining_snapshots", 0):
-            add("FAIL", "dynamic_cleanup_residue", "benchmark", "owned dynamic resources remain after final cleanup")
-        if dynamic.get("complete") is not True:
-            add("INVALID", "dynamic_bank_unproven", "benchmark", "every pinned case must pass once inside the actual load window with verified ownership and final cleanup")
-        load_proof = summary.get("load_evidence") or {}
-        if load_proof.get("verified") is not True:
-            add("INVALID", "independent_load_unproven", "benchmark", load_proof.get("reasons") or "no generator-specific in-window work proof")
+    if "benchmark_profile" in spec or spec.get("expected_runtime_identity") is not None:
         source = ((summary.get("evidence") or {}).get("source") or {})
         window = summary.get("running_window") or [None, None]
-        import benchmark_plan
-        import loadlab_decision
-        recorded_instrument = source.get("instrument_sha256")
-        instrument_proven = isinstance(recorded_instrument, str) and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", recorded_instrument)
-        if not instrument_proven or not lm_metrics.qualified_journeys(
-                spec, summary.get("evidence") or {}, window,
-                benchmark_plan.journey_definition(instrument=recorded_instrument), loadlab_decision.JOURNEY_SCOPE):
-            add("INVALID", "journey_evidence_unproven", "benchmark", "every required homogeneous journey needs its recorded producer identity, unique passing retry-inclusive verified timing fully inside the load window")
+        if "benchmark_profile" in spec:
+            dynamic = summary.get("dynamic_cases") or {}
+            if dynamic.get("observed_failures", 0):
+                add("FAIL", "dynamic_case_failure", "benchmark", "an observed dynamic oracle/platform contract failed")
+            owned_cleanup = dynamic.get("cleanup") or {}
+            if owned_cleanup.get("remaining_sandboxes", 0) or owned_cleanup.get("remaining_snapshots", 0):
+                add("FAIL", "dynamic_cleanup_residue", "benchmark", "owned dynamic resources remain after final cleanup")
+            if dynamic.get("complete") is not True:
+                add("INVALID", "dynamic_bank_unproven", "benchmark", "every pinned case must pass once inside the actual load window with verified ownership and final cleanup")
+            load_proof = summary.get("load_evidence") or {}
+            if load_proof.get("verified") is not True:
+                add("INVALID", "independent_load_unproven", "benchmark", load_proof.get("reasons") or "no generator-specific in-window work proof")
+            import benchmark_plan
+            import loadlab_decision
+            recorded_instrument = source.get("instrument_sha256")
+            instrument_proven = isinstance(recorded_instrument, str) and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", recorded_instrument)
+            if not instrument_proven or not lm_metrics.qualified_journeys(
+                    spec, summary.get("evidence") or {}, window,
+                    benchmark_plan.journey_definition(instrument=recorded_instrument), loadlab_decision.JOURNEY_SCOPE):
+                add("INVALID", "journey_evidence_unproven", "benchmark", "every required homogeneous journey needs its recorded producer identity, unique passing retry-inclusive verified timing fully inside the load window")
         measured_end = window[1]
         recovery_window = (summary.get("recovery") or {}).get("window")
         if isinstance(recovery_window, (list, tuple)) and len(recovery_window) == 2 and lm_metrics.number(recovery_window[1]):
@@ -1234,9 +1241,11 @@ def apply_verdict(summary, spec, state, error=None):
 
 class Run:
     def __init__(self, spec, rid):
+        import dynamic_cases
         self.spec, self.id = spec, rid
         self.rd = RunDir(rid)
         self.stop = threading.Event()
+        self.case_mutation_admission = dynamic_cases.MutationAdmission(8)
         self.load_stop = threading.Event()   # set when the load phase ends (scenario generators stop)
         self.stopped_by = None
         self.tap = Tap()
@@ -1376,10 +1385,9 @@ class Run:
                                "iowait": _f(s.get("iowait_pct"), 100), "disk_busy": _f(s.get("disk_busy_pct"), 100),
                                "net_rx_mbs": s.get("net_rx_mbs"), "net_tx_mbs": s.get("net_tx_mbs"), "vms": s.get("vms_n")}
                 elif s["src"] == "cp":
-                    for k_src, k_dst in (("health_ms", "loop_lag_ms"), ("rss_mb", "rss_mb"), ("db_conns", "db_conns"),
-                                         ("cpu_pct", "cpu_pct"), ("hb_age_s", "hb_age_s")):
-                        if s.get(k_src) is not None:
-                            cp[k_dst] = s[k_src]
+                    for key in ("health_ms", "rss_mb", "db_conns", "cpu_pct", "hb_age_s"):
+                        if s.get(key) is not None:
+                            cp[key] = s[key]
         cp["req_s"] = len(allreq)
         victims = {}
         now = time.time()
@@ -1517,7 +1525,7 @@ class Run:
             import checks_continuity as cc
             base_t = core.Target.load(tname)
             ctx = cc.continuity_ctx(core.Ctx(base_t, self.id))
-            if spec.get("benchmark_profile"):
+            if spec.get("benchmark_profile") or spec.get("expected_runtime_identity") is not None:
                 self.product_start = product_observer.observe(ctx)
                 if product_observer.signature(self.product_start) != spec.get("expected_runtime_identity"):
                     self.suspect.append("configured runtime does not match the context pinned before submission")
@@ -1534,13 +1542,11 @@ class Run:
             self.host_access = has_host
             rd.set(host_access=has_host, hosts=hosts,
                    host_note=None if has_host else f"no host access: {target} has no host SSH from the bench CP")
-            drift = version_drift(ctx, target)
+            # A proven explicit context is its reference, not moving Production.
+            drift = None if spec.get("expected_runtime_identity") is not None else version_drift(ctx, target)
             if has_host:
                 self.host_health, self.suspect = host_health(ctx)
-            if drift and spec.get("benchmark_profile"):
-                rd.event("reference_parity", detail=drift, expected_runtime_identity=spec.get("expected_runtime_identity"),
-                         scope="explicit pinned benchmark context; current Production parity is informational, not its reference")
-            elif drift:
+            if drift:
                 self.suspect.append(drift)
             if has_host or drift:
                 rd.set(host_health=self.host_health, suspect=self.suspect)
@@ -1828,7 +1834,7 @@ class Run:
             started = time.time()
             try:
                 result = core.run_check(core.REGISTRY[cid], ctx.t, self.id, deadline=deadline, stop=self.stop,
-                                        prepare=lambda client: self.tap.wrap(client, "case"))
+                                        prepare=self._prepare_case)
             except Exception as exc:  # noqa: BLE001
                 result = {"status": "fail" if isinstance(exc, core.Fail) else "error",
                           "detail": f"{type(exc).__name__}: {exc}", "metrics": {},
@@ -1888,19 +1894,46 @@ class Run:
                     with self._recovery_lock:
                         self.recovery["worker_errors"].append(f"{row} teardown: {type(exc).__name__}: {exc}")
 
+    def _prepare_case(self, ctx):
+        """Only registered correctness cases use transport-level admission.
+
+        Native bank fixtures receive the same budget directly; load generators and
+        measured workflow/victim, load-category and performance clients never inherit it.
+        """
+        import dynamic_cases
+        if ctx.check.kind != "correctness" or ctx.check.category in ("load", "continuity"):
+            return self.tap.wrap(ctx, "case")
+        deadline = (time.monotonic() + max(0, ctx.deadline - time.time())
+                    if ctx.deadline is not None else float("inf"))
+        ctx._case_guard = dynamic_cases.Guard(deadline, ctx.stop, request_timeout=float("inf"))
+        ctx._case_local = threading.local()
+        ctx._case_mutation_admission = self.case_mutation_admission
+        ctx._case_cleanup_guard = lambda timeout=None: dynamic_cases.Guard(
+            time.monotonic() + (120 if timeout is None else timeout), request_timeout=float("inf"))
+        return self.tap.wrap(ctx, "case")
+
     def _checks_loop(self, ctx, end):
         ids = self.spec["checks"]
         if not ids:
             return
         i = 0
+        reserve = {}
         while time.time() < end and not self.stop.is_set():
             cid = ids[i % len(ids)]
+            check = core.REGISTRY[cid]
+            remaining = end - time.time()
+            if (check.kind == "correctness" and check.category not in ("load", "continuity")
+                    and cid in reserve and remaining < reserve[cid]):
+                self.rd.event("check_admission", check=cid, status="insufficient_repeat_budget",
+                              remaining_s=remaining, observed_headroom_s=reserve[cid])
+                return
             i += 1
             st = self.checks.setdefault(cid, {"pass": 0, "fail": 0, "skip": 0, "error": 0, "last_fail": None})
             started = time.time()
+            clock0 = time.monotonic()
             try:
                 r = core.run_check(core.REGISTRY[cid], ctx.t, self.id, deadline=end, stop=self.stop,
-                                   prepare=lambda client: self.tap.wrap(client, "case"))
+                                   prepare=self._prepare_case)
             except Exception as exc:  # noqa: BLE001
                 st["error"] += 1
                 st["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
@@ -1909,6 +1942,7 @@ class Run:
                 self.worker_errors.append(f"check {cid}: {st['last_error']}")
                 return
             ended = time.time()
+            reserve[cid] = max(reserve.get(cid, 0), 2 * (time.monotonic() - clock0))
             key = r["status"] if r["status"] in ("pass", "skip", "fail") else "error"
             st[key] += 1
             st.setdefault("observations", []).append({"status": key, "t": [started, ended],
@@ -1970,13 +2004,13 @@ class Run:
 
             def run_family(case_ids):
                 case_ctx = self.tap.wrap(core.Ctx(target, self.id), "case")
-                remaining = end - time.time()
+                remaining = self.run_clock0 + self.spec["duration_s"] - time.perf_counter()
                 if remaining <= 0:
                     raise ValueError("no remaining independent load window")
                 return dynamic_cases.run_cases(
                     case_ctx, case_ids, deadline_s=remaining, per_case_s=policy["per_case_s"],
                     cleanup_s=policy["cleanup_s"], cancel=self.stop, request_timeout=policy["request_timeout_s"],
-                    on_result=progress)
+                    on_result=progress, mutation_admission=self.case_mutation_admission)
 
             with futures.ThreadPoolExecutor(max_workers=policy["family_concurrency"]) as executor:
                 pending = [executor.submit(run_family, case_ids) for case_ids in families.values()]
@@ -2079,6 +2113,7 @@ class Run:
         if self.spec.get("benchmark_profile"):
             result["source"]["benchmark_profile"] = self.spec["benchmark_profile"]
             result["source"]["catalog_sha256"] = self.spec["benchmark_profile"]["catalog_sha256"]
+        if self.spec.get("benchmark_profile") or self.spec.get("expected_runtime_identity") is not None:
             result["source"]["source_sha256"] = os.environ.get("GIGA_SOURCE_SHA256")
             result["source"]["expected_runtime_identity"] = self.spec.get("expected_runtime_identity")
         if self.spec.get("recovery_s", 0):
@@ -2155,8 +2190,8 @@ class Run:
                         d[k] = max(d.get(k, v[k]), v[k])
         cpus = [d["cpu"] for d in hpk.values() if "cpu" in d]
         host_cpu = round(max(cpus), 3) if cpus else None
-        lags = [p["cp"].get("loop_lag_ms") for p in allpts if isinstance((p.get("cp") or {}).get("loop_lag_ms"), (int, float))]
-        lag = max(lags) if lags else None
+        health_samples = [p["cp"].get("health_ms") for p in allpts if isinstance((p.get("cp") or {}).get("health_ms"), (int, float))]
+        health_peak_ms = max(health_samples) if health_samples else None
         dur = max(1.0, t1 - t0) if t0 else 1.0
         evidence = self._evidence({r: cont_reps.get(r) or self.ep_reps.get(r) or []
                                    for r in self.spec["workflows"]},
@@ -2186,7 +2221,7 @@ class Run:
                      "generators": gstats},
             "host_access": self.host_access,
             "host_note": self.rd.status.get("host_note"),
-            "peaks": {"host_cpu": host_cpu, "cp_loop_lag_ms": lag, "hosts": hpk, "window": "whole run"},
+            "peaks": {"host_cpu": host_cpu, "cp_health_ms": health_peak_ms, "hosts": hpk, "window": "whole run"},
             "state_loss": len(self.state_loss), "state_loss_detail": self.state_loss[:10],
             "leaked": (cleanup or {}).get("leaked"),
             "cleanup": cleanup,

@@ -6,7 +6,7 @@
 // roll restarted that host's agent. See hostAgentRestartRetry.ts for the full
 // timeline and the 72-restart measurement behind the budget.
 
-import { describe, expect, it, beforeAll, beforeEach, afterAll } from 'bun:test';
+import { describe, expect, it, beforeAll, beforeEach, afterAll, spyOn } from 'bun:test';
 import { createServer, type Server, type Socket } from 'node:net';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import {
@@ -311,12 +311,17 @@ describe('the counters, so host-agent flap is a number and not a log grep', () =
   });
 
   it('counts one retry per re-dial and one recovery per ride-out', async () => {
-    let n = 0;
-    await retryWhileHostAgentRestarts(async () => { if (++n < 3) throw refused(); return 'ok'; },
-      { what: 'stat_file sbx_x', hostHeartbeating: true, ...fast });
-    expect(restartRetryStats.retries).toBe(2);      // two refusals were re-dialled
-    expect(restartRetryStats.recovered).toBe(1);
-    expect(restartRetryStats.exhausted).toBe(0);
+    const clock = spyOn(Date, 'now').mockReturnValue(0);
+    try {
+      let n = 0;
+      await retryWhileHostAgentRestarts(async () => { if (++n < 3) throw refused(); return 'ok'; },
+        { what: 'stat_file sbx_x', hostHeartbeating: true, ...fast });
+      expect(restartRetryStats.retries).toBe(2);
+      expect(restartRetryStats.recovered).toBe(1);
+      expect(restartRetryStats.exhausted).toBe(0);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('a first-attempt success moves nothing', async () => {

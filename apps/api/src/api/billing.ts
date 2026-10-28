@@ -22,7 +22,7 @@ import { billingCustomers } from '../db/schema';
 import { sql } from 'drizzle-orm';
 import { billingMode, cfgBool, cfgJson, cfgNumber } from '../config';
 import { K } from '../config';
-import { billingEnforcedFor } from '../billingGate';
+import { billingEnforcedFor, orgIsPostpaid } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
 import { getAccount, getLedger, isAutoTopupHold, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
@@ -249,7 +249,10 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // enforced + low_balance_warn_usd drive the dashboard's low-credit banner.
     // enforced is PER-ORG truth (flag + allowlist scope + internal bypass) so
     // the banner never threatens consequences that don't apply to this org.
-    const enforced = await billingEnforcedFor(auth.orgId);
+    // A postpaid org is debited but never blocked or stopped, so it is not
+    // "enforced" here: its negative balance is an amount due, not a countdown.
+    const [enforcedFor, postpaid] = await Promise.all([billingEnforcedFor(auth.orgId), orgIsPostpaid(auth.orgId)]);
+    const enforced = enforcedFor && !postpaid;
     const cards = await listPaymentMethods(auth.orgId);
     const bounds = topupBoundsUsd();
     const status = await statusFields(auth.orgId);
@@ -288,6 +291,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       negative_since: acct.negativeSince ? new Date(acct.negativeSince).toISOString() : null,
       grace_minutes: cfgNumber(K.NEGATIVE_GRACE_MINUTES),
       enforced,
+      // Debited like any customer, but a negative balance is money owed: no
+      // 402 at $0 and no stop after the grace window (billingGate.ts).
+      postpaid,
       low_balance_warn_usd: cfgNumber(K.LOW_BALANCE_WARN_USD),
       // Deployment-level: false means usage is metered but no wallet is debited,
       // so the dashboard must not present the 30-day figure as money spent.
@@ -1088,11 +1094,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // metered spend so the dashboard can render the gauge against the limit.
   .get('/limits', async (c) => {
     const auth = c.get('auth');
-    const l = await getUsageLimits(auth.orgId);
     // Also surface the CALLER's own per-user cap + spend so the Billing tab can
     // show a member their personal usage read-only. Only when we know the user
-    // (sessions / user-minted keys); null otherwise.
-    const mine = auth.userId ? await getUserLimit(auth.orgId, auth.userId) : null;
+    // (sessions / user-minted keys); null otherwise. Both read at once.
+    const [l, mine] = await Promise.all([
+      getUsageLimits(auth.orgId),
+      auth.userId ? getUserLimit(auth.orgId, auth.userId) : Promise.resolve(null),
+    ]);
     return c.json({
       usage_limit_usd: l.usageLimitMicros == null ? null : l.usageLimitMicros / 1_000_000,
       usage_alert_usd: l.usageAlertMicros == null ? null : l.usageAlertMicros / 1_000_000,

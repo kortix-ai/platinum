@@ -22,7 +22,8 @@ def webhooks(ctx):
         if code != 200 or wid not in str(lst):
             raise Fail(f"webhook list -> {code}, {wid} missing")
     finally:
-        code, b, _ = ctx.req("DELETE", f"/v1/webhooks/{wid}")
+        with ctx.cleanup_phase():
+            code, b, _ = ctx.req("DELETE", f"/v1/webhooks/{wid}")
     if code not in (200, 204):
         raise Fail(f"webhook delete -> {code}: {str(b)[:160]}")
     if wid in str(ctx.req("GET", "/v1/webhooks")[1]):

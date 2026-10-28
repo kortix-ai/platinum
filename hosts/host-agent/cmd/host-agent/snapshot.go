@@ -546,11 +546,8 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		"--seccomp", "true",
 	}
 	_ = vsockCid
-	cmd := launchCH(sandboxID, snapCpu, snapRamMb, args)
-	chLog := openLogShared(jailDir, "ch.log")
-	cmd.Stdout, cmd.Stderr = chLog, chLog
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	cmd, err := startCH(sandboxID, snapCpu, snapRamMb, args, openLogShared(jailDir, "ch.log"))
+	if err != nil {
 		if tapName != "" {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
@@ -739,6 +736,16 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 			stopVM(sandboxID)
 		}
 	}()
+	defer noteLiveResizeOptOut(sandboxID, false)
+
+	// A template snapshot is every clone's config. One taken from a boot with
+	// live-resize headroom would hand a virtio-mem device and spare vCPU slots
+	// to the whole warm pool, which restores have never been validated with.
+	// Builders boot with liveResize:false (seedBaker); this is the fence for a
+	// control plane that predates that field on a host that has the flag on.
+	if c, cerr := chComputeOf(v.apiSock); cerr == nil && (c.MaxVcpus > c.BootVcpus || c.VirtioMem) {
+		return nil, fmt.Errorf("template snapshot refused: the builder booted with live-resize headroom (max %d vCPU, virtio-mem %v); boot it with liveResize:false", c.MaxVcpus, c.VirtioMem)
+	}
 
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	if err := os.RemoveAll(snapDir); err != nil {
@@ -1082,15 +1089,12 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		"--restore", "source_url=file://" + cloneSnapDir + ",memory_restore_mode=ondemand",
 		"--seccomp", "true",
 	}
-	cmd := launchCH(sandboxID, cpu, ramMb, args)
-	chLog := openLogShared(jailDir, "ch.log")
-	cmd.Stdout, cmd.Stderr = chLog, chLog
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Provenance for the kill gate, written before the guest can fault.
 	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
 	}
-	if err := cmd.Start(); err != nil {
+	cmd, err := startCH(sandboxID, cpu, ramMb, args, openLogShared(jailDir, "ch.log"))
+	if err != nil {
 		clearUFFDSessionMarker(jailDir)
 		teardownTAP(tapName)
 		releaseIP(ipOct)
@@ -1420,6 +1424,11 @@ func prepGuestForSnapshot(sandboxID string) {
 func writeGuestEnv(sandboxID string, env map[string]string) error {
 	if len(env) == 0 {
 		return nil
+	}
+	if bootsFromVolume(sandboxID) {
+		kv, rejected := validBootEnv(env)
+		reportRejectedEnvKeys(sandboxID, "the host", rejected)
+		return runEnv(sandboxID, runEnvRequest{Env: kv, RunEnvSet: true}) // bootenv.go
 	}
 	// Multiline values (e.g. the Slack initial prompt) are base64-encoded into a
 	// single /etc/pt-env line via buildPtEnvFile so they survive intact instead of

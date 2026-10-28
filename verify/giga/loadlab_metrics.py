@@ -286,7 +286,7 @@ def load_window_evidence(spec, points, start, end, generators):
 
 
 def dynamic_case_evidence(spec, recorded, start, end):
-    """Whole-bank accounting; an explicit smoke never shrinks required coverage."""
+    """Whole-bank accounting; smoke selection or clean final sweeps cannot erase case failures."""
     import dynamic_cases
     definitions = {row["case_id"]: row for row in dynamic_cases.catalog()}
     raw = recorded if isinstance(recorded, dict) else {}
@@ -328,8 +328,8 @@ def dynamic_case_evidence(spec, recorded, start, end):
                 and row.get("oracle_outcome") == "pass"
                 and type(row.get("rep")) is int and row["rep"] == 0 and inside
                 and isinstance(row.get("evidence_sha256"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", row["evidence_sha256"])
-                and cleanup.get("status") == "pass" and not cleanup.get("pending_operations")
-                and not cleanup.get("quarantined")):
+                and cleanup.get("status") == "pass" and not cleanup.get("failure_categories")
+                and not cleanup.get("pending_operations") and not cleanup.get("quarantined")):
             passed.add(cid)
     passed.difference_update(failed | duplicate)
     cleanup = raw.get("cleanup")
@@ -400,6 +400,37 @@ def _workflow_samples(reps, grades):
                       for step, samples in sorted(steps.items())}}
 
 
+def _continuity_evidence(cont):
+    """Bounded numeric witnesses, never preview URLs, bodies or transport error text."""
+    if not isinstance(cont, dict):
+        return {}
+    result = {key: cont[key] for key in ("duration_s", "max_gap_ms", "max_gap_at", "ws_max_gap_ms", "ws_max_gap_at")
+              if number(cont.get(key))}
+    result.update({key: cont[key] for key in ("n", "n_echo", "http_errors", "ws_closes")
+                   if discrete_count(cont.get(key))})
+    channel = cont.get("ws_max_gap_socket")
+    if discrete_count(channel) and channel < 4:
+        result["ws_max_gap_socket"] = channel
+    for source, name in (("lat", "latency_ms"), ("ws_rtt", "websocket_rtt_ms")):
+        values = cont.get(source)
+        if isinstance(values, dict):
+            result[name] = {key: values[key] for key in ("p50", "p90", "p99", "max")
+                            if number(values.get(key))}
+            if discrete_count(values.get("n")):
+                result[name]["n"] = values["n"]
+    channels = cont.get("ws_samples")
+    if isinstance(channels, dict):
+        result["ws_samples"] = {}
+        for channel in range(4):
+            value = channels.get(channel, channels.get(str(channel)))
+            if discrete_count(value):
+                result["ws_samples"][str(channel)] = value
+    if isinstance(cont.get("codes"), list):
+        result["failure_statuses"] = [code for code in cont["codes"]
+                                     if discrete_count(code) and code <= 599][:5]
+    return result
+
+
 def workflow_evidence(spec, repetitions, rep_grades, kinds, start, end):
     result = {}
     for row in spec.get("workflows", []):
@@ -416,6 +447,8 @@ def workflow_evidence(spec, repetitions, rep_grades, kinds, start, end):
             **_workflow_samples(reps, grades), "window": [start, end],
             "repetitions": [{"status": rep.get("status", "unknown"),
                              "grade": grades[i] if i < len(grades) else None, "t": rep.get("t"),
+                             **({"continuity": _continuity_evidence(rep.get("cont"))}
+                                if kind == "continuous" else {}),
                              **{key: rep[key] for key in ("wall_ms", "scheduled_at", "dispatch_lag_ms", "sample_id",
                                                          "oracle_id", "definition_sha256", "oracle_verified",
                                                          "includes_retries_and_waits", "executed", "journey_id", "scope",

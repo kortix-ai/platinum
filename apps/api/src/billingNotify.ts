@@ -272,7 +272,8 @@ export async function sweepBalanceNotifications(deps: SweepDeps = {}): Promise<S
  * live, and it is the population with no other signal at all.
  *
  * Excluded, matching the gate's own exemptions: the warm pool, orgs flagged
- * internal, and soft-deleted tenants (org_tombstones). Scoped to
+ * internal or postpaid (neither is blocked or stopped at $0, so both emails
+ * would threaten what never happens), and soft-deleted tenants (org_tombstones). Scoped to
  * billing.enforce_org_allowlist when that pilot list is non-empty, which also
  * keeps this query small during a staged rollout.
  */
@@ -297,6 +298,7 @@ async function loadCandidates(warnMicros: number, only?: string[]): Promise<any[
       LEFT JOIN n ON n.org_id = o.id
      WHERE o.id <> 'org_pool_warm_internal'
        AND COALESCE(o.metadata->>'internal', '') <> 'true'
+       AND COALESCE(o.metadata->>'postpaid', '') <> 'true'
        AND NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = o.id)
        AND (
              COALESCE(ca.balance_micros, 0) <= ${warnMicros}
@@ -412,6 +414,7 @@ async function retryBalanceNotices(
             FROM billing_notifications b
             JOIN bauth_organization o ON o.id = b.org_id
            WHERE b.kind IN ('balance_low', 'credits_exhausted')
+             AND COALESCE(o.metadata->>'postpaid', '') <> 'true'
              AND b.cleared_at IS NULL AND b.delivered_at IS NULL
              AND b.delivery_attempted_at IS NOT NULL
              AND b.delivery_attempted_at < ${cutoff.toISOString()}::timestamptz

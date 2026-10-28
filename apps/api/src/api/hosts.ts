@@ -11,7 +11,7 @@ import { dbGlobal } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
-import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
+import { eq, and, or, sql, ne, isNull, inArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
@@ -38,7 +38,7 @@ import {
   sealingKidFor, verifyAdvertSignature, advertSeqAcceptable, advertSeqPlausible,
   ADVERT_MAX_SEQ_AHEAD_MS, SEALING_SOAK_MS, sealingUsableAt,
 } from '../orgSecrets/sealing';
-import { captureMessage } from '../observability';
+import { captureMessage, captureException } from '../observability';
 import { sealLeaseItems } from '../orgSecrets/seal';
 import {
   hostLeaseGate, leaseAuditMetadata, planLease, epochFeed, LEASE_MAX_IDS, LEASE_MIN_IDS,
@@ -64,8 +64,15 @@ import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent } from '../vol/hostApi';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, VOL_SAVE_MAX } from '../vol/hostApi';
+import { markUnflushedOnDelete } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
+
+// Every sandboxes column but env_vars (~17 KB a row on prod, TOASTed). The
+// command-completion path locks and reads one sandbox row per lifecycle
+// completion across the fleet and never uses the environment.
+const { envVars: _omitEnvVars, ...SANDBOX_NO_ENV } = getTableColumns(sandboxes);
+type LockedSandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
 
 // Ceiling on how long the CP will hold a command poll open. It must stay under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
@@ -301,6 +308,15 @@ const HeartbeatBody = z.object({
   // OR is state=deleted/failed-start older than 30 min. Without this, stale
   // jaildirs accumulated forever (3915 dirs / ~500 GiB on h2 at writing).
   diskJailDirs: z.array(z.string()).optional(),
+  // Scratch disks this host holds (<data root>/scratch/<sandbox id>.img),
+  // running or not, with st_blocks*512 (what the sparse file really holds):
+  // billed by that, and reconciled against sandbox_scratch_disks (scratchDisk.ts).
+  // Absent from an agent older than scratch disks; [] is a positive "none here".
+  scratchDisks: z.array(z.object({
+    sandboxId:      z.string().max(128),
+    allocatedBytes: z.number().int().nonnegative(),
+    sizeBytes:      z.number().int().nonnegative(),
+  })).max(5000).optional(),
   // Actual host CPU% over the last heartbeat interval (host-agent reads
   // /proc/stat deltas). This is the only signal that distinguishes "sold
   // a lot of tickets" (cpu_allocated) from "passengers actually flying".
@@ -582,6 +598,11 @@ const HeartbeatBody = z.object({
   // must not fail the beat (volUnflushedList drops it), and neither may a
   // null list: a 400 here stops the whole heartbeat and ages the host out.
   volUnflushed: z.array(z.unknown()).max(10_000).nullable().optional(),
+  // Every writable mount's dirty bytes, and the single-writer mounts' unsaved
+  // age (ptxp-v2 P1 work RPO); vol/hostApi.ts hostVolSave. volSaveAll: the
+  // list holds every mount of the host, so an absent one has nothing unsaved.
+  volSave: z.array(z.unknown()).max(VOL_SAVE_MAX).nullable().optional(),
+  volSaveAll: z.boolean().optional(),
   snapRepushV: z.number().int().min(0).max(1000).optional(),
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
   // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
@@ -1799,6 +1820,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       upd.dataDiskReportedAt = new Date();
     }
 
+    // The mounts' dirty bytes and the single-writer mounts' unsaved age, onto
+    // their rows (dirty_bytes, root_disk.unsaved_age_s). Off the beat's
+    // critical path: a slow update never fails or delays the heartbeat.
+    if (Array.isArray(body.volSave)) {
+      const { hostVolSave } = await import('../vol/hostApi');
+      void hostVolSave(id, body.volSave, body.volSaveAll === true).catch((e) => console.warn(`[vol] volSave ${id}: ${e?.message ?? e}`));
+    }
+
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
@@ -2386,6 +2415,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         reapSnapshots = reapDisk.filter(d => !hasSnapshotRows.has(d));
       }
     }
+    // Scratch disks (scratchDisk.ts): record what this host holds and offer it
+    // the files that are no longer any sandbox's here. Only when the agent
+    // reported (an older agent sends nothing and is offered nothing).
+    let scratchDrop: string[] | undefined;
+    if (body.scratchDisks) {
+      try {
+        const { reconcileScratchReport } = await import('../scratchDisk');
+        scratchDrop = await reconcileScratchReport(id, body.scratchDisks, new Set(body.ownedSandboxes ?? []));
+      } catch (e: any) {
+        // Not swallowed: a reconcile that keeps failing leaves billing and drops
+        // stale. No scratchDrop is sent (absent = no opinion), so nothing is
+        // deleted on a failed pass.
+        console.error(`[hosts] ${id}: scratch reconcile FAILED: ${e?.message ?? e}`);
+        captureException(e, { where: 'scratch.reconcile', hostId: id });
+      }
+    }
     // Chunk-warmer feed: which chunked templates should this host pre-fetch?
     //
     // Popularity filter: only pre-warm templates that are demonstrably USED:
@@ -2660,6 +2705,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     return c.json({
       ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests, peerGroups,
+      // Sandbox ids whose scratch file this host should delete; absent when it
+      // did not report or the reconcile failed (absent = no opinion).
+      ...(scratchDrop === undefined ? {} : { scratchDrop }),
       // Omitted entirely (not `{}`) when we could not compute it: an empty map
       // is a POSITIVE assertion that nothing on this host has a binding, and
       // the host narrows its reconcile on it. Absent means "no opinion".
@@ -2919,6 +2967,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await hostMetaFlushed(id, c.req.param('commitId'));
     return c.json(r.body, r.status as any);
   })
+  // ptxp-v2 P1: the file index of a commit accepted without one landed.
+  .post('/:id/vol/commits/:commitId/index', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { hostCommitIndexed } = await import('../vol/hostApi');
+    const r = await hostCommitIndexed(id, c.req.param('commitId'), await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
   .post('/:id/vol/blocks/flushed', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
@@ -2945,6 +3001,27 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await hostGetMeta(id, c.req.param('kind'), c.req.param('sha'), { volumeId: c.req.query('volumeId'), commitId: c.req.query('commitId') });
     if ('bytes' in r) return c.body(r.bytes as any, 200, { 'content-type': 'application/octet-stream', 'x-pt-sha256': c.req.param('sha') });
     return c.json(r.body, r.status as any);
+  })
+
+  // POST /internal/hosts/:id/evictable-scratch {limit}: stopped sandboxes'
+  // scratch files on this host, oldest stop first — what the host may delete
+  // under disk pressure (scratchDisk.ts). Never a running sandbox's.
+  .post('/:id/evictable-scratch', async (c) => {
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const body = z.object({ limit: z.number().int().min(1).max(500).default(50) }).parse(await c.req.json().catch(() => ({})));
+    const { evictableScratch } = await import('../scratchDisk');
+    return c.json({ scratch: await evictableScratch(hostId, body.limit) });
+  })
+  // POST /internal/hosts/:id/scratch/evicted {sandboxIds}: the host deleted
+  // these scratch files under disk pressure; they stop billing now rather than
+  // at its next report.
+  .post('/:id/scratch/evicted', async (c) => {
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const body = z.object({ sandboxIds: z.array(z.string().max(128)).max(500) }).parse(await c.req.json().catch(() => ({ sandboxIds: [] })));
+    const { markScratchEvicted } = await import('../scratchDisk');
+    return c.json({ evicted: await markScratchEvicted(hostId, body.sandboxIds) });
   })
 
   .post('/:id/evictable-stop-snaps', async (c) => {
@@ -3036,6 +3113,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       && body.sandboxStateUpdate?.state === 'stopped'
       && body.sandboxStateUpdate.sandboxId === origCmd.sandboxId;
     if (origCmd?.finishedAt && !lateStop) {
+      // A delete the CP timed out still closed its mounts: the ones it left
+      // unflushed are draining, and their rows must say so before a reaper
+      // ends them (guarded by host and generation, so a resend is a no-op).
+      if (origCmd.op === 'sandbox.delete' && origCmd.sandboxId && Array.isArray((body.result as any)?.volUnflushed)) {
+        await markUnflushedOnDelete(hostId, origCmd.sandboxId, (body.result as any).volUnflushed)
+          .catch((e) => console.warn(`[commands] late ${origCmd.id} volUnflushed: ${e?.message ?? e}`));
+      }
       return c.json({ ok: true, duplicate: true });
     }
     if (lateStop) {
@@ -3158,6 +3242,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // makes the retry a genuinely new delivery; a stale ack or duplicate
       // complete for the old id then matches nothing, which is the safe no-op.
       const retryId = `cmd_${ulid()}`;
+      // A build's LAST attempt runs on another host. The retry re-queues here,
+      // and this host has just freed a slot, so reconcileQueuedBuilds never moves
+      // it: a failure this host causes (egress, registry mirror, podman state)
+      // used to burn every attempt here and end as "retries exhausted". The
+      // middle attempt stays to reuse this host's layer cache. Safe to move: the
+      // host reported 'failed', so its build has exited, and the payload names no
+      // host. A failed pick keeps the retry here.
+      let movedTo: string | null = null;
+      const movedTemplateId = isBuild ? (origCmd!.payload as any)?.templateId : null;
+      if (isBuild && attemptsAfter === effMaxAttempts - 1 && typeof movedTemplateId === 'string') {
+        try {
+          const [t] = await db.execute(sql`
+            SELECT t.org_id, t.name, COALESCE(t.region, h.region) AS region
+              FROM templates t, hosts h
+             WHERE t.id = ${movedTemplateId} AND h.id = ${hostId} AND t.state = 'building'
+          `) as any[];
+          if (t) {
+            const { buildMoveTarget } = await import('../buildScheduler');
+            movedTo = await buildMoveTarget({ orgId: t.org_id, name: t.name, region: t.region }, hostId, { sourceCanRun: true });
+          }
+        } catch (e: any) {
+          console.warn(`[hosts] build retry ${body.commandId}: no other host picked (${e?.message ?? e}); retrying on ${hostId}`);
+        }
+      }
       const rotated = await db.transaction(async (tx) => {
         // Match terminal completion's command -> sandbox lock order. Two
         // contradictory completion posts can race, but neither can deadlock
@@ -3233,6 +3341,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             ? `${RESTORE_FALLBACK_MARK} ${body.errorMessage ?? ''}`.trim()
             : body.errorMessage,
           ...(restoreColdPayload ? { op: 'sandbox.create', payload: restoreColdPayload } : {}),
+          // The row now ends on the target, so lineage health (buildScheduler.ts)
+          // reads the source's failure from here. The host ignores the field.
+          ...(movedTo ? {
+            hostId: movedTo,
+            payload: sql`${hostCommands.payload} || ${JSON.stringify({
+              retryMovedFrom: { hostId, err: String(body.errorMessage ?? '').slice(0, 300) },
+            })}::jsonb`,
+          } : {}),
         }).where(and(
           eq(hostCommands.id, body.commandId),
           eq(hostCommands.hostId, hostId),
@@ -3251,8 +3367,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       } else if (!rotated) {
         console.warn(`[hosts] declined stale snapshot-start retry ${body.commandId}: sandbox lifecycle or immutable refs changed`);
       } else {
-        wakeHost(hostId);
-        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op}${restoreColdPayload ? ' → sandbox.create (cold-boot fallback)' : ''} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
+        if (movedTo) {
+          const { followMovedBuild } = await import('../buildScheduler');
+          await followMovedBuild(movedTemplateId, hostId, movedTo);
+        } else {
+          wakeHost(hostId);
+        }
+        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op}${restoreColdPayload ? ' → sandbox.create (cold-boot fallback)' : ''}${movedTo ? ` → host ${movedTo}` : ''} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
       // EVERY retried op leaves a row, not just builds.
       //
       // A retry that later succeeds used to be invisible to anything but the
@@ -3284,12 +3405,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             hostId, sandboxId: origCmd!.sandboxId,
             kind: isBuild ? 'build_retry' : restoreColdPayload ? 'restore_cold_fallback' : 'cmd_retry', severity: 'warn',
             message: isBuild
-              ? `${origCmd!.op}: transient build failure — retry ${attemptsAfter}/${effMaxAttempts}`
+              ? `${origCmd!.op}: transient build failure — retry ${attemptsAfter}/${effMaxAttempts}${movedTo ? ` on ${movedTo}` : ''}`
               : restoreColdPayload
               ? `${origCmd!.op}: failed — cold-boot fallback (sandbox.create): ${(body.errorMessage ?? 'no error message').slice(0, 200)}`
               : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
             context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op,
-              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300),
+              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300),
               ...(resumedSnapshotIdentity(body.result)?.from ? { resumedFrom: resumedSnapshotIdentity(body.result)!.from } : {}) },
           });
         }
@@ -3309,7 +3430,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Set inside the transaction, read after it: the committed transition (for
     // the waiters' event) and the row the completion locked (for the audit).
     let appliedStateRow: { state: string } | undefined;
-    let lockedSandboxRow: typeof sandboxes.$inferSelect | undefined;
+    let lockedSandboxRow: LockedSandboxRow | undefined;
     // An archive the host completed WITHOUT a tarball supersedes whatever
     // tarball an earlier archive of this sandbox left behind. Captured inside
     // the transaction, deleted after the commit (storageReclaim.ts).
@@ -3337,8 +3458,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           sql`${hostCommands.finishedAt} IS NULL`,
         )).returning({ id: hostCommands.id }),
         lockSandboxId
-          ? tx.select().from(sandboxes).where(eq(sandboxes.id, lockSandboxId)).limit(1).for('update')
-          : Promise.resolve([] as Array<typeof sandboxes.$inferSelect>),
+          ? tx.select(SANDBOX_NO_ENV).from(sandboxes).where(eq(sandboxes.id, lockSandboxId)).limit(1).for('update')
+          : Promise.resolve([] as LockedSandboxRow[]),
       ]);
       if (!finalized.length && !lateStop) { duplicateRace = true; return; }
 
@@ -3412,7 +3533,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // rows. Preserve that global order here too: completion used to update
       // create-time Local attachments first and then the sandbox, which could
       // deadlock against restore/clone admission (sandbox -> attachments).
-      let lockedSandbox: typeof sandboxes.$inferSelect | undefined;
+      let lockedSandbox: LockedSandboxRow | undefined;
       if (body.sandboxStateUpdate?.sandboxId) {
         // The whole row, not two columns: the terminal-state branch below used
         // to SELECT this same locked row again for capacity release and the
@@ -3849,9 +3970,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (appliedStateRow && lockedSandboxRow?.runtime === 'cell') resetPeerGroupCache();
     // Volume mounts follow the sandbox (parked on stop, ended on delete), and
     // volume.* commands update their rows. After the commit, never blocking it.
-    // A boot op's result may carry the guest's caps (template volume support).
+    // A boot op's result may carry the guest's caps (template volume support);
+    // a delete's, the mounts its host closed unflushed.
     if (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate) || Array.isArray((body.result as any)?.guestCaps)
-        || (body.result as any)?.code === 'template_lacks_volume_support' || (body.result as any)?.volumeMountFailed === true) {
+        || (body.result as any)?.code === 'template_lacks_volume_support' || (body.result as any)?.volumeMountFailed === true
+        || Array.isArray((body.result as any)?.volUnflushed)) {
       void onVolCommandComplete(origCmd, body,
         appliedStateRow && body.sandboxStateUpdate ? { sandboxId: body.sandboxStateUpdate.sandboxId, state: appliedStateRow.state } : null);
     }
@@ -4061,6 +4184,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const { settleDiskGrow } = await import('../diskGrow');
       await settleDiskGrow(origCmd as any, body.status, body.errorMessage, body.result)
         .catch((e: any) => console.warn(`[hosts] grow_disk settle ${origCmd.sandboxId}: ${e?.message ?? e}`));
+    }
+    // A live resize whose /resize request stopped waiting is settled here; one
+    // still waiting settles it itself, and the token makes the second a no-op.
+    if (origCmd?.op === 'sandbox.resize_live' && origCmd.sandboxId) {
+      const { settleLiveResize } = await import('../liveResize');
+      await settleLiveResize(origCmd as any, body.status, body.errorMessage, body.result)
+        .catch((e: any) => console.warn(`[hosts] resize_live settle ${origCmd.sandboxId}: ${e?.message ?? e}`));
     }
 
     if (origCmd?.op === 'sandbox.snapshot' && origCmd.sandboxId && body.status === 'done') {

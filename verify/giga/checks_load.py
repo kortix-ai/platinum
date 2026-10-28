@@ -170,9 +170,10 @@ def create_ttfc(ctx, lock, shape=SHAPE, template=None):
     """Create (wait) -> first exec, counting 429/503 sheds instead of hiding them in a retry.
     Returns {sid, ttfc, create_ms, outcome: ok|budget|error:<why>, shed}."""
     with lock:
-        if ctx.created >= ctx.t.budget_sandboxes:
+        try:
+            ctx.reserve()
+        except Skip:
             return {"sid": None, "outcome": "budget", "shed": 0}
-        ctx.created += 1
     body = {"template": template or TPL, "cpu": shape[0], "ram_mb": shape[1], "disk_gb": shape[2], "wait": True,
             "metadata": {"giga_run": ctx.run_id, "giga_load": "1"}}
     t0, shed = time.perf_counter(), 0
@@ -185,7 +186,7 @@ def create_ttfc(ctx, lock, shape=SHAPE, template=None):
     sid = b.get("id") if isinstance(b, dict) else None
     if sid:
         with lock:
-            ctx.sandboxes.append(sid)
+            ctx.adopt(sid)
     create_ms = (time.perf_counter() - t0) * 1000
     if code not in (200, 201, 202) or not sid:
         err = (b.get("error") or b.get("code") or "") if isinstance(b, dict) else ""

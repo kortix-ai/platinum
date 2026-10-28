@@ -34,6 +34,9 @@ type epochRec struct {
 	State    string `json:"state"`
 	CommitID string `json:"commitId,omitempty"`
 	Crash    bool   `json:"crash,omitempty"`
+	// FirstWrite (unix ns) is the epoch's first write, recorded when it is
+	// frozen: the age of the oldest unsaved write survives a restart.
+	FirstWrite int64 `json:"firstWrite,omitempty"`
 }
 
 // mountState is state.json, written durably on every transition.
@@ -64,6 +67,10 @@ type mountState struct {
 	// LastLogical and LastFiles are the base image's usage, sent again when
 	// the base is resubmitted.
 	LastLogical int64 `json:"lastLogical,omitempty"`
+	// DeviceBytes: the size a root disk's base was grown to when it opened
+	// (VolMount.DeviceBytes). A base rebuilt from an older image is grown to
+	// it again, so it always matches the epochs sized from it.
+	DeviceBytes int64 `json:"deviceBytes,omitempty"`
 	LastFiles   int64 `json:"lastFiles,omitempty"`
 	// PendingJobs are this mount's side commits not yet seen merged, oldest
 	// first. Kept here, not only in memory, so a pull after a daemon restart
@@ -103,6 +110,9 @@ type pendingJob struct {
 	// resubmission diffs from there, so it carries the same changes.
 	BaseID    string `json:"baseId"`
 	Resubmits int    `json:"resubmits,omitempty"`
+	// Origin is the side commit a resubmission carries ("" for one that
+	// is no resubmission): the first one that failed.
+	Origin string `json:"origin,omitempty"`
 }
 
 // MountStats is a mount's live counters.
@@ -126,6 +136,16 @@ type MountStats struct {
 	Flushes       int64     `json:"flushes"`
 	ColdReads     int64     `json:"coldReads"`
 	Device        Device    `json:"device"`
+	// UnsavedSince: the oldest write not yet in a commit (zero: none).
+	UnsavedSince time.Time `json:"unsavedSince,omitempty"`
+	// ReportSave: the policy puts this mount in the heartbeat's volSave.
+	ReportSave bool `json:"reportSave,omitempty"`
+	// Backpressure: writes are being slowed (Policy.BackpressureS/Bytes).
+	Backpressure bool `json:"backpressure,omitempty"`
+	// VolumeDeleted: the control plane deleted the volume under this open
+	// mount. Its writes can no longer be saved; it is neither unflushed nor
+	// waiting on a commit.
+	VolumeDeleted bool `json:"volumeDeleted,omitempty"`
 }
 
 // Mount is one generation of one volume mount on this host.
@@ -153,7 +173,10 @@ type Mount struct {
 	baseGen  atomic.Int64
 	baseWG   sync.WaitGroup
 	freezeMu sync.Mutex // one guest freeze sequence at a time
-	commitMu sync.Mutex // one commit in flight
+	// thawUnconfirmed: a thaw after a failed freeze timed out, and may still
+	// be queued in the guest (see freezeGuest). Guarded by freezeMu.
+	thawUnconfirmed bool
+	commitMu        sync.Mutex // one commit in flight
 	// switchMu is held by the commit in flight from its start until its
 	// epoch switch is done (the guest thawed): what a stream step's hold
 	// waits for (StreamHolderPrefix), not the rest of the commit.
@@ -210,9 +233,16 @@ type Mount struct {
 	// Mount. This one's reports are stale from then on (an "unmounted" from
 	// its drain would park the live mount the reopen just reported).
 	reopened atomic.Bool
+	// reportMu serializes report.
+	reportMu sync.Mutex
 	// fenced: the control plane refused this generation's commits for good
 	// (a root disk started elsewhere). It commits nothing more.
 	fenced atomic.Bool
+	// volGone: the control plane answered a commit of this still-open mount
+	// with volume_not_found (the volume was deleted). Like fenced, nothing
+	// it holds can ever land: it commits nothing more and is retired once
+	// its device closes.
+	volGone atomic.Bool
 	// deferSince: when cadence commits started being put off for a guest
 	// writing hard (Policy.SyncBudgetMs). Under commitMu.
 	deferSince time.Time
@@ -226,13 +256,33 @@ type Mount struct {
 	// lastAlert throttles this mount's unflushed alert (unix nanos).
 	lastAlert atomic.Int64
 	// tooLarge: the last commit failed because the folder tree is too large
-	// to index (treeTooLarge). Commits back off to every 15 minutes, and a
-	// close drops the changes no commit can save (dropped says so).
+	// to index (treeTooLarge). Commits back off to every 15 minutes; a close
+	// keeps the changes and the retries go on (stranded).
 	tooLarge atomic.Bool
-	dropped  atomic.Pointer[string]
+	// stranded: closed while tooLarge, its writes kept and retried; the
+	// alert for it went out.
+	stranded atomic.Bool
+	// noAsync: the control plane refused a commit without its index
+	// (index_required); this mount indexes inline from then on.
+	noAsync atomic.Bool
+	// bp: the mount is past its RPO backpressure limits (backpressure.go);
+	// writes are slowed until a commit lands.
+	bp    atomic.Bool
+	rpoOn atomic.Bool // the policy has an RPO (rpoCheck keeps it)
+	bpMu  sync.Mutex  // one write at a time under backpressure
+	// rpoAlert throttles the vold.rpo_breach alert (unix nanos).
+	rpoAlert atomic.Int64
+	// dropped is the warning of a close that dropped unsaveable changes: a
+	// mount whose volume was deleted (markVolumeGone). The close answers it,
+	// so the host reports the mount ended instead of unflushed.
+	dropped atomic.Pointer[string]
 
 	ra readahead
 	wb mountWB
+
+	// fdur: the dirty-since-flush set, made by the first flush under the
+	// node or peer level (flushdur.go). nil under commit.
+	fdur atomic.Pointer[flushState]
 
 	reads, writes, flushes, coldReads atomic.Int64
 }
@@ -332,13 +382,18 @@ func (m *Mount) Stats() MountStats {
 	for _, e := range ls.frozen {
 		dirty += e.bm.setUnits.Load() * UnitSize
 	}
+	var unsaved time.Time
+	if dirty > 0 {
+		unsaved = m.UnsavedSince() // before stMu: it may take it
+	}
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
 	s := MountStats{
+		UnsavedSince: unsaved, ReportSave: m.st.Policy.ReportSave, Backpressure: m.bp.Load(),
 		MountID: m.st.MountID, Generation: m.st.Generation, SandboxID: m.st.SandboxID, ReadOnly: m.st.ReadOnly,
 		DirtyBytes: dirty, Epochs: len(m.st.Epochs), PendingEpochs: len(ls.frozen),
 		BaseCommitID: m.st.BaseCommitID, LastCommitID: m.st.LastCommitID, LastCommitAt: m.st.LastCommitAt,
-		Unflushed: !m.st.UnflushedAt.IsZero(), Closed: m.st.Closed,
+		Unflushed: !m.st.UnflushedAt.IsZero(), Closed: m.st.Closed, VolumeDeleted: m.volGone.Load(),
 		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),
 		Device: m.device,
 		Clean:  len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active)),
@@ -407,20 +462,34 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		return int32(r.Len)
 	case ublk.OpWrite:
 		m.writes.Add(1)
+		// Outside the write lock, so an epoch switch never waits on it.
+		m.throttle(ctx)
 		if err := m.writeAt(ctx, r.Buf, r.Off); err != nil {
 			m.ioErr("write", r.Off, r.Len, err)
 			return -int32(syscall.EIO)
 		}
+		if r.Flags&ublk.FlagFUA != 0 {
+			if level := m.durability(); level != DurabilityCommit {
+				if err := m.durableFlush(ctx, level); err != nil {
+					m.ioErr("fua", r.Off, r.Len, err)
+					return -int32(syscall.EIO)
+				}
+			}
+		}
 		return int32(r.Len)
 	case ublk.OpFlush:
 		m.flushes.Add(1)
-		// The volume's durability is the S3 commit: a host crash loses the
-		// VM anyway, and a server crash keeps the page cache. So a flush is
-		// acknowledged at once and schedules a commit, unless it is the
-		// write-back of a commit's own freeze: that one would only schedule
-		// the next commit, and a guest writing a little all the time then
-		// committed (and uploaded its journal blocks) at the minimum interval
-		// for good.
+		if level := m.durability(); level != DurabilityCommit {
+			return m.handleDurableFlush(ctx, level)
+		}
+		// Under the commit level (the default) the volume's durability is
+		// the S3 commit: a host crash loses the VM anyway, and a server
+		// crash keeps the page cache. So a flush is acknowledged at once and
+		// schedules a commit, unless it is the write-back of a commit's own
+		// freeze: that one would only schedule the next commit, and a guest
+		// writing a little all the time then committed (and uploaded its
+		// journal blocks) at the minimum interval for good. The node and peer
+		// levels wait for their copies first (flushdur.go).
 		if m.freezing.Load() {
 			return 0
 		}
@@ -430,6 +499,7 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		}
 		return 0
 	case ublk.OpDiscard, ublk.OpWriteZeroes:
+		m.throttle(ctx)
 		if err := m.zeroRange(ctx, r.Off, int64(r.Len)); err != nil {
 			m.ioErr("discard", r.Off, r.Len, err)
 			return -int32(syscall.EIO)
@@ -504,6 +574,7 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 	if a == nil {
 		return syscall.EROFS
 	}
+	m.noteWrite(a)
 	end := off + int64(len(p))
 	u0, u1 := off/UnitSize, (end+UnitSize-1)/UnitSize
 	fast := true
@@ -516,6 +587,7 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 	if fast {
 		_, err := a.ovl.WriteAt(p, off)
 		a.bm.bump(off/BlockSize, (end-1)/BlockSize)
+		m.markFlushDirty(off/BlockSize, (end-1)/BlockSize)
 		return err
 	}
 	unlock := m.lockBlocks(off/BlockSize, (end-1)/BlockSize)
@@ -555,6 +627,7 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 	}
 	a.bm.setWritten(u0, u1)
 	a.bm.bump(off/BlockSize, (end-1)/BlockSize)
+	m.markFlushDirty(off/BlockSize, (end-1)/BlockSize)
 	return nil
 }
 
@@ -594,6 +667,7 @@ func (m *Mount) punch(u0, u1 int64) error {
 	if a == nil {
 		return syscall.EROFS
 	}
+	m.noteWrite(a)
 	unlock := m.lockBlocks(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
 	defer unlock()
 	off, n := u0*UnitSize, (u1-u0)*UnitSize
@@ -602,6 +676,7 @@ func (m *Mount) punch(u0, u1 int64) error {
 	}
 	a.bm.setZero(u0, u1)
 	a.bm.bump(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
+	m.markFlushDirty(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
 	return nil
 }
 
@@ -645,6 +720,7 @@ func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
 			m.st.Epochs[i].State = epFrozen
 			m.st.Epochs[i].CommitID = frozen.commitID
 			m.st.Epochs[i].Crash = crash
+			m.st.Epochs[i].FirstWrite = frozen.firstWrite.Load()
 		}
 	}
 	m.st.Epochs = append(m.st.Epochs, epochRec{E: next, State: epActive})

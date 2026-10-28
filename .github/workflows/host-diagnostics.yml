@@ -21,6 +21,9 @@ on:
       sandbox:
         description: 'Optional sandbox id: prints its host-agent journal (since/until window, current boot) and its CH log'
         required: false
+      mount:
+        description: 'Optional volume mount id (vm_...): prints the journal lines naming it (vold logs by mount) and what of it is on disk'
+        required: false
 
 concurrency:
   group: host-diagnostics-${{ inputs.environment }}
@@ -71,6 +74,7 @@ jobs:
           SINCE_INPUT: ${{ inputs.since }}
           UNTIL_INPUT: ${{ inputs.until }}
           SANDBOX_INPUT: ${{ inputs.sandbox }}
+          MOUNT_INPUT: ${{ inputs.mount }}
         run: |
           # The window and the sandbox id reach a remote shell, so both must be
           # plain values.
@@ -80,9 +84,11 @@ jobs:
           done
           [ -z "$SANDBOX_INPUT" ] || [[ "$SANDBOX_INPUT" =~ ^sbx_[0-9A-Za-z]{26}$ ]] || {
             echo "::error::sandbox must look like sbx_01M35FNMKP7XKAHFP9N3P6SW4S"; exit 1; }
+          [ -z "$MOUNT_INPUT" ] || [[ "$MOUNT_INPUT" =~ ^vm_[0-9A-Za-z]{26}$ ]] || {
+            echo "::error::mount must look like vm_01M5SP9BXZ38WFSJC5M2YXZN9G"; exit 1; }
           for host in $HOSTS_INPUT; do
             echo "::group::host $host"
-            ssh -o ConnectTimeout=10 "$host" "PT_SINCE='$SINCE_INPUT' PT_UNTIL='$UNTIL_INPUT' PT_SANDBOX='$SANDBOX_INPUT' bash -s" <<'REMOTE'
+            ssh -o ConnectTimeout=10 "$host" "PT_SINCE='$SINCE_INPUT' PT_UNTIL='$UNTIL_INPUT' PT_SANDBOX='$SANDBOX_INPUT' PT_MOUNT='$MOUNT_INPUT' bash -s" <<'REMOTE'
           set -uo pipefail
           window=()
           [ -n "${PT_SINCE:-}" ] && window+=(--since "$PT_SINCE")
@@ -184,6 +190,19 @@ jobs:
               echo "sandbox_$f (tail):"
               sudo tail -n 80 "$jail/$f" || true
             done
+          fi
+          # One volume mount's trail: vold names a mount, not its sandbox, and
+          # keeps its overlays under <data root>/vol/mounts/<id>/g<gen>
+          # (a retired generation is renamed *.retired.* before it goes).
+          if [ -n "${PT_MOUNT:-}" ]; then
+            echo "mount_journal $PT_MOUNT:"
+            sudo timeout 60 journalctl -u platinum-host-agent "${window[@]}" -o short-iso --no-pager 2>/dev/null \
+              | grep -F "$PT_MOUNT" | tail -n 250 || true
+            root="$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tr -d '"')"
+            root="${root:-/var/platinum/data}/vol/mounts"
+            echo "mount_on_disk $root/$PT_MOUNT:"
+            sudo timeout 30 find "$root/$PT_MOUNT" -maxdepth 2 -printf '%M %12s %TY-%Tm-%TdT%TH:%TM %p\n' 2>&1 | head -n 60 || true
+            sudo timeout 60 du -sh "$root/$PT_MOUNT" 2>&1 || true
           fi
           REMOTE
             echo "::endgroup::"

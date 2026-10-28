@@ -29,7 +29,7 @@ import { ledgerDedupReady } from './billingGuard';
 import { recordSettlementRows, shipKeys, type SettlementRow } from './billingSettlementShip';
 import { PT_REGION, PT_HOME_REGION } from './cpRegion';
 
-export type VolumeBillingKind = 'volume' | 'volume_snapshot';
+export type VolumeBillingKind = 'volume' | 'volume_snapshot' | 'scratch';
 type Settings = Record<string, unknown>;
 type Epoch = { id: string; effective_at: Date | string; settings: Settings };
 type Interval = {
@@ -72,7 +72,20 @@ const numeric = (s: Settings, key: string, fallback = 0) => {
 const RATE_KEY: Record<VolumeBillingKind, string> = {
   volume: 'billing.volume_gib_hour_micros',
   volume_snapshot: 'billing.volume_snapshot_gib_hour_micros',
+  // A scratch disk's allocated bytes (sandbox_scratch_disks, migration 0159).
+  scratch: 'pricing.scratch_gb_hour_micros',
 };
+
+/** The rate an epoch that never recorded a kind's key settles at. The volume
+ *  prices are always projected rows (PROJECTED_POLICY), so a missing one means
+ *  "not priced then" (0). The scratch price is an ordinary registry setting
+ *  with a code default (PROPOSED, pending founder sign-off): without an
+ *  operator row it settles at that default. */
+function rateFallback(kind: VolumeBillingKind): number {
+  if (kind !== 'scratch') return 0;
+  const d = Number(REGISTRY[RATE_KEY.scratch]?.default ?? 0);
+  return Number.isFinite(d) && d >= 0 ? d : 0;
+}
 
 export type VolumeBillingSlice = { from: number; to: number; bytes: string; rate: number; day: string; epoch: number };
 
@@ -92,7 +105,7 @@ export function planVolumeBillingSlices(interval: Interval, epochs: Epoch[], end
     const to = Math.min(endMs, epochs[i + 1] ? ms(epochs[i + 1]!.effective_at) : endMs);
     const bytes = interval.billable_bytes;
     if (BigInt(bytes) <= 0n) continue;
-    const rate = numeric(e.settings, RATE_KEY[interval.resource_kind]);
+    const rate = numeric(e.settings, RATE_KEY[interval.resource_kind], rateFallback(interval.resource_kind));
     if (!Number.isSafeInteger(rate)) throw new Error('Volume price must be integer microdollars');
     while (from < to) {
       const stop = Math.min(to, (Math.floor(from / DAY) + 1) * DAY);
@@ -117,6 +130,8 @@ async function enrollExisting(limit: number): Promise<void> {
     // are unreachable through the API and bill nothing (migration 0112).
     const sources: [string, string][] = [
       ['volumes', "r.driver = 'vold' AND r.state NOT IN ('pending','deleted','failed') AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL"],
+      // A scratch disk bills while its host holds it (migration 0159).
+      ['sandbox_scratch_disks', "r.state = 'present'"],
     ];
     for (const [source, filter] of sources) {
       const rows = await tx.execute(sql`
@@ -166,7 +181,8 @@ export async function sampleVolumeBilling(
     }
     const rows = await tx.execute(sql`
       SELECT i.id::text,i.org_id,i.resource_id,i.resource_kind,i.billable_bytes::text,i.started_at,i.ended_at,i.settled_through,
-             (SELECT v.created_by FROM volumes v WHERE i.source_kind = 'volumes' AND v.id = i.resource_id) AS created_by
+             COALESCE((SELECT v.created_by FROM volumes v WHERE i.source_kind = 'volumes' AND v.id = i.resource_id),
+                      (SELECT d.created_by FROM sandbox_scratch_disks d WHERE i.source_kind = 'sandbox_scratch_disks' AND d.id = i.resource_id)) AS created_by
       FROM volume_billing_intervals i WHERE i.settled_through < ${new Date(end).toISOString()}::timestamptz
       ORDER BY i.last_attempt_at,i.settled_through,i.id LIMIT ${limit} FOR UPDATE OF i
     `) as unknown as Interval[];

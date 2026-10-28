@@ -22,13 +22,13 @@ import { cfgNumber, K, VOL_SIZE_CLASSES_GIB } from '../config';
 import { volS3, commitDir, objKey, platformObjKey, trashKey, orgPrefix, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
-import { VolConflict, type CommitRecord } from './commits';
+import { VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipePacksRaw } from './format';
 import { forgetPacks, reapPendingChunks } from './chunks';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, markHostMountsLost } from './mounts';
-import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
+import { deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
@@ -99,27 +99,33 @@ export function attributeUniqueBytes(volumesByAge: Array<{ id: string; shas: Set
 
 // ── retention pass (hourly) ───────────────────────────────────────────────
 
-async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
+export async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
   const pins = new Set<string>();
   const add = (v: string | null | undefined) => { if (v) pins.add(v); };
   const [tags, mounts, jobs, subs, intents] = await Promise.all([
     db.select({ c: volumeTags.commitId }).from(volumeTags).where(eq(volumeTags.volumeId, volumeId)),
-    db.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId }).from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, volumeId), sql`${volumeMounts.state} NOT IN ('unmounted','lost','failed')`)),
+    // An ended row that still counts dirty bytes may be an orphan its host is
+    // draining (its unflushed report was lost and the delete ended the row):
+    // its commits merge against these, so they stay for a while.
+    db.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId, pb: volumeMounts.prevBaseCommitId, pm: volumeMounts.prevMountedCommitId }).from(volumeMounts)
+      .where(and(eq(volumeMounts.volumeId, volumeId), sql`(${volumeMounts.state} NOT IN ('unmounted','lost','failed')
+        OR (${volumeMounts.dirtyBytes} > 0 AND ${volumeMounts.unmountedAt} > now() - interval '14 days'))`)),
     // A parked (failed) job's side commit is committed data that is not on
-    // the head yet: it stays pinned until an admin retry merges it, its mount
-    // commits the same changes again (superseded), or the job row reaches its
-    // end of life.
+    // the head yet: it stays pinned until an admin retry merges it or the job
+    // row reaches its end of life (ROW_EOL_DAYS). Superseded included: the
+    // commit that superseded it (a resubmission) was once merged done with
+    // only part of it, and then this commit was the only whole copy left.
     db.select({ c: volumeMergeJobs.sideCommitId }).from(volumeMergeJobs)
-      .where(and(eq(volumeMergeJobs.volumeId, volumeId), sql`(${volumeMergeJobs.state} IN ('pending','running')
-        OR (${volumeMergeJobs.state} = 'failed' AND ${volumeMergeJobs.supersededAt} IS NULL))`)),
+      .where(and(eq(volumeMergeJobs.volumeId, volumeId), sql`${volumeMergeJobs.state} IN ('pending','running','failed')`)),
     db.select({ c: volumeSubimages.commitId }).from(volumeSubimages)
       .where(and(eq(volumeSubimages.volumeId, volumeId), sql`${volumeSubimages.lastUsedAt} > now() - interval '7 days'`)),
     db.select({ c: volumeCommitIntents.commitId, b: volumeCommitIntents.baseCommitId }).from(volumeCommitIntents)
       .where(and(eq(volumeCommitIntents.volumeId, volumeId), eq(volumeCommitIntents.state, 'active'))),
   ]);
   for (const t of tags) add(t.c);
-  for (const m of mounts) { add(m.b); add(m.m); }
+  // prev_*: what a generation a memory resume may still run was given; its
+  // commits are merged against them (commits.ts givenBase).
+  for (const m of mounts) { add(m.b); add(m.m); add(m.pb); add(m.pm); }
   for (const j of jobs) add(j.c);
   for (const s of subs) add(s.c);
   for (const i of intents) { add(i.c); add(i.b); }
@@ -128,32 +134,55 @@ async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
   return pins;
 }
 
+/** Ids one retention UPDATE names: a busy volume holds tens of thousands of commits, and a statement binds at most 65,535 parameters. */
+const RETENTION_UPDATE_BATCH = 5000;
+
+/** ONE volume's retention: expire what fell out of it, revive what a new pin holds. Returns how many it expired. */
+export async function retainVolume(volumeId: string, now: number, opts: { keepLast: number; days: number }): Promise<number> {
+  // volume_commits_retention_idx covers this read (index-only).
+  const rows = await db.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
+    createdAt: volumeCommits.createdAt, expiredAt: volumeCommits.expiredAt })
+    .from(volumeCommits).where(and(eq(volumeCommits.volumeId, volumeId), isNull(volumeCommits.purgedAt)));
+  const keep = computeRetained(rows.map((r) => ({ id: r.id, seq: r.seq === null ? null : Number(r.seq), onHead: r.onHead, kind: r.kind, createdAt: new Date(r.createdAt).getTime() })),
+    await pinnedCommitIds(volumeId), now, opts);
+  const toExpire = rows.filter((r) => !keep.has(r.id) && !r.expiredAt).map((r) => r.id);
+  const toRevive = rows.filter((r) => keep.has(r.id) && r.expiredAt).map((r) => r.id);
+  for (let i = 0; i < toExpire.length; i += RETENTION_UPDATE_BATCH) {
+    await db.update(volumeCommits).set({ expiredAt: new Date(now) }).where(inArray(volumeCommits.id, toExpire.slice(i, i + RETENTION_UPDATE_BATCH)));
+  }
+  for (let i = 0; i < toRevive.length; i += RETENTION_UPDATE_BATCH) {
+    await db.update(volumeCommits).set({ expiredAt: null }).where(inArray(volumeCommits.id, toRevive.slice(i, i + RETENTION_UPDATE_BATCH)));
+  }
+  return toExpire.length;
+}
+
 /** Expire what fell out of retention, revive what a new pin holds, purge what expired 48 h ago. */
-export async function runRetention(now = Date.now()): Promise<{ volumes: number; expired: number; purged: number; reaped: number }> {
+export async function runRetention(now = Date.now(), retain: typeof retainVolume = retainVolume): Promise<{ volumes: number; expired: number; purged: number; reaped: number; failed: string[] }> {
   const keepLast = cfgNumber(K.VOL_RETENTION_COMMITS) || 50;
   const days = cfgNumber(K.VOL_RETENTION_DAYS) || 7;
   const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
   const vols = await db.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.driver, 'vold'), isNull(volumes.deletedAt)));
   let expired = 0;
+  const failed: string[] = [];
+  let firstError = '';
   // Volumes are independent; eight at a time keeps an hourly pass over
-  // thousands of volumes to minutes without crowding the pool.
+  // thousands of volumes to minutes without crowding the pool. A volume that
+  // fails costs only itself: one that threw used to abort the whole pass
+  // before the purge, and on prod 2026-10-26..28 one 41k-commit volume timed
+  // out on every attempt, so nothing anywhere was purged for 2.3 days.
   await eachLimit(vols, 8, async (v) => {
-    const rows = await db.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
-      createdAt: volumeCommits.createdAt, expiredAt: volumeCommits.expiredAt })
-      .from(volumeCommits).where(and(eq(volumeCommits.volumeId, v.id), isNull(volumeCommits.purgedAt)));
-    const keep = computeRetained(rows.map((r) => ({ id: r.id, seq: r.seq === null ? null : Number(r.seq), onHead: r.onHead, kind: r.kind, createdAt: new Date(r.createdAt).getTime() })),
-      await pinnedCommitIds(v.id), now, { keepLast, days });
-    const toExpire = rows.filter((r) => !keep.has(r.id) && !r.expiredAt).map((r) => r.id);
-    const toRevive = rows.filter((r) => keep.has(r.id) && r.expiredAt).map((r) => r.id);
-    if (toExpire.length) await db.update(volumeCommits).set({ expiredAt: new Date(now) }).where(inArray(volumeCommits.id, toExpire));
-    if (toRevive.length) await db.update(volumeCommits).set({ expiredAt: null }).where(inArray(volumeCommits.id, toRevive));
-    expired += toExpire.length;
+    try { expired += await retain(v.id, now, { keepLast, days }); }
+    catch (e: any) { failed.push(v.id); firstError ||= e?.message ?? String(e); }
   });
-  const purged = await purgeExpired(now - trashMs);
+  if (failed.length) console.warn(`[vol] retention: ${failed.length} of ${vols.length} volume(s) skipped this pass, first error: ${firstError}`);
+  // A failed volume may not have revived a commit a new pin holds, and the
+  // purge does not look at pins: its expired commits wait for a pass that
+  // gets through it.
+  const purged = await purgeExpired(now - trashMs, new Set(failed));
   await reapPendingChunks(now).catch((e) => console.warn(`[vol-gc] reap pending chunk claims: ${e?.message ?? e}`));
   await dropIdleSubimages(now - (days * DAY));
   const reaped = await reapEndedRows();
-  return { volumes: vols.length, expired, purged, reaped };
+  return { volumes: vols.length, expired, purged, reaped, failed };
 }
 
 /** Days a finished row (purged commit, finished intent or merge job, ended mount) is kept for forensics. */
@@ -232,13 +261,16 @@ async function dropIdleSubimages(before: number): Promise<void> {
  * good.
  */
 const PURGE_BUDGET_MS = 20 * 60_000;
-async function purgeExpired(before: number): Promise<number> {
+async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = new Set()): Promise<number> {
   const s3 = volS3();
   if (!s3) return 0;
   const cut = `${new Date(before).toISOString()}`;
   const started = Date.now();
   let n = 0;
   const failed = new Set<string>();
+  const notSkipped = skipVolumes.size
+    ? sql`AND c.volume_id NOT IN (${sql.join([...skipVolumes].map((id) => sql`${id}`), sql`, `)})`
+    : sql``;
   while (Date.now() - started < PURGE_BUDGET_MS) {
     // Two index-driven legs (0112's expired index, and deleted volumes)
     // instead of one OR over a join, which the planner can only scan. A
@@ -246,10 +278,10 @@ async function purgeExpired(before: number): Promise<number> {
     // its dir now would race the flush writing it back.
     const rows = await db.execute(sql`
       (SELECT c.id, c.volume_id, c.org_id FROM volume_commits c
-        WHERE c.purged_at IS NULL AND c.expired_at IS NOT NULL AND c.expired_at < ${cut}::timestamptz AND c.meta_flushed LIMIT 2000)
+        WHERE c.purged_at IS NULL AND c.expired_at IS NOT NULL AND c.expired_at < ${cut}::timestamptz AND c.meta_flushed ${notSkipped} LIMIT 2000)
       UNION
       (SELECT c.id, c.volume_id, c.org_id FROM volumes v JOIN volume_commits c ON c.volume_id = v.id
-        WHERE v.deleted_at IS NOT NULL AND v.deleted_at < ${cut}::timestamptz AND c.purged_at IS NULL AND c.meta_flushed LIMIT 2000)
+        WHERE v.deleted_at IS NOT NULL AND v.deleted_at < ${cut}::timestamptz AND c.purged_at IS NULL AND c.meta_flushed ${notSkipped} LIMIT 2000)
     `) as Array<{ id: string; volume_id: string; org_id: string }>;
     const todo = rows.filter((r) => !failed.has(r.id));
     if (!todo.length) break;
@@ -332,7 +364,10 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
         .where(and(eq(volumeCommits.volumeId, v.id), isNull(volumeCommits.expiredAt), isNull(volumeCommits.purgedAt)));
       const roots: SweepRoot[] = commits.map((c) => {
         const dir = commitDir(s3.cfg, org, v.id, c.id);
-        return { imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.imageSha, indexSha: c.indexSha };
+        // A commit accepted without its index (ptxp-v2 P1) is rooted by its
+        // image alone until the index lands: its pages are only uploaded
+        // right before the host reports them.
+        return { imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.imageSha, indexSha: c.indexSha ?? undefined, indexPending: c.indexSha == null };
       });
       for (const sub of await db.select().from(volumeSubimages).where(eq(volumeSubimages.volumeId, v.id))) {
         const dir = `${orgPrefix(s3.cfg, org)}${v.id}/sub/${sub.commitId}/${createHash('sha256').update(sub.subPath).digest('hex')}/`;
@@ -346,7 +381,10 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
         r.imageSha ? readWithMetaFallback(s3, r.imageKey, org, 'image', r.imageSha, r.commitId) : getObject(s3, r.imageKey),
         r.indexSha ? readWithMetaFallback(s3, r.indexKey, org, 'index', r.indexSha, r.commitId) : getObject(s3, r.indexKey),
       ]);
-      if (!img || !idx) return null;
+      if (!img) return null;
+      // Index pending: whatever index.bin is already there keeps its pages;
+      // none yet is not a missing root.
+      if (!idx) return r.indexPending ? { segments: parseImageJson(img).segments, pages: [] } : null;
       const root = parseIndexRoot(idx);
       return { segments: parseImageJson(img).segments, pages: [...root.pages, ...root.inoPages] };
     },
@@ -612,7 +650,7 @@ async function waitHoldingLease(ms: number, alive?: () => void): Promise<boolean
 
 export const SWEEP_STATE = 'vol.gc.block_sweep';
 export const RETENTION_STATE = 'vol.gc.retention';
-export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; abortedCount?: number; abortedOrgs?: string[]; orgs?: number };
+export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; abortedCount?: number; abortedOrgs?: string[]; orgs?: number; failedCount?: number; failedVolumes?: string[] };
 
 export async function readLoop(key: string): Promise<LoopState> {
   const [row] = await db.select().from(regionState).where(eq(regionState.key, key)).limit(1);
@@ -668,16 +706,7 @@ export async function runReapers(): Promise<void> {
     `) as any[];
     for (const r of lost) await markHostMountsLost(r.host_id);
   });
-  await step('deleted-sandboxes', async () => {
-    // A sandbox deleted without a host completion (reconciler, tombstone) never
-    // told its mounts. Unflushed ones stay: the host is still draining them.
-    await db.execute(sql`
-      UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
-        FROM sandboxes s
-       WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
-         AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
-    `);
-  });
+  await step('deleted-sandboxes', reapDeletedSandboxMounts);
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
@@ -686,8 +715,30 @@ export async function runReapers(): Promise<void> {
   await step('drive-sync', reconcileDriveSync);
   await step('drive-log-compact', compactDriveLog);
   await step('commit-json', () => flushPendingCommitJson());
+  await step('late-index', async () => (await import('./lateIndex')).reconcilePendingIndexes());
   await step('fast-ack-lost-rows', reapLostPendingBlocks);
   await step('empty-images', bootstrapEmptyImages);
+}
+
+/**
+ * A sandbox deleted without a host completion (reconciler, tombstone) never
+ * told its mounts. Unflushed ones stay: the host is still draining them. So
+ * does a sandbox whose sandbox.delete is still queued or running: its
+ * completion ends the rows itself and names the mounts it left unflushed
+ * (volUnflushed), which an ended row no longer takes. A delete held behind a
+ * backup, or redelivered after a CP outage, finishes well past 10 minutes.
+ * Waited on for an hour: a delete queued to a host that never polls again
+ * must not keep the rows open for good.
+ */
+export async function reapDeletedSandboxMounts(): Promise<void> {
+  await db.execute(sql`
+    UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
+      FROM sandboxes s
+     WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
+       AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+       AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
+                         AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')
+  `);
 }
 
 /**
@@ -714,19 +765,25 @@ async function settleStuckMountCommands(): Promise<void> {
   for (const r of rows) notifyVol(mountKey(r.id));
 }
 
-async function reapTemporaryVolumes(): Promise<void> {
+/**
+ * Temporary volumes whose owner stopped heartbeating. The scan only picks
+ * candidates; each is deleted like a user delete (deleteVolume), under the
+ * lock a create or attach takes to mount it, with the mount check re-read
+ * there. Read once and updated apart, a create that mounted the volume
+ * between the two (its mount row not yet visible to the scan) committed and
+ * then had the volume deleted under its running sandbox.
+ */
+export async function reapTemporaryVolumes(): Promise<void> {
   const ttl = cfgNumber(K.VOL_TEMP_TTL_S) || 600;
-  const stale = await db.select({ id: volumes.id }).from(volumes).where(and(
+  const stale = await db.select().from(volumes).where(and(
     eq(volumes.driver, 'vold'), eq(volumes.temporary, true), isNull(volumes.deletedAt),
     sql`COALESCE(${volumes.tempHeartbeatAt}, ${volumes.createdAt}) < now() - make_interval(secs => ${ttl})`,
     sql`NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${volumes.id} AND m.unmounted_at IS NULL
-          AND m.state IN (${sql.join([...LIVE_MOUNT_STATES, 'parked'].map((s) => sql`${s}`), sql`, `)}))`,
+          AND m.state IN (${sql.join([...LIVE_MOUNT_STATES, 'parked', 'lost'].map((s) => sql`${s}`), sql`, `)}))`,
   )).limit(500);
-  if (!stale.length) return;
-  const now = new Date();
-  // DESTROY(volume-temp-reap)
-  await db.update(volumes).set({ deletedAt: now, state: 'deleted', updatedAt: now })
-    .where(and(inArray(volumes.id, stale.map((s) => s.id)), isNull(volumes.deletedAt)));
+  for (const v of stale) {
+    await deleteVolume(v as VolumeRecord).catch((e) => console.warn(`[vol] temp reap ${v.id}: ${e?.message ?? e}`));
+  }
 }
 
 /**
@@ -816,6 +873,12 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     t.unref?.();
   };
   every(60_000, 'reapers', runReapers);
+  // Scratch disks (scratchDisk.ts): rows of deleted sandboxes, and rows a lost
+  // host stopped reporting, stop billing.
+  every(60_000, 'scratch-sweep', async () => {
+    const r = await (await import('../scratchDisk')).sweepScratchDisks();
+    if (r.deleted || r.hostDown) console.log(`[scratch] sweep: deleted=${r.deleted} host_down=${r.hostDown}`);
+  });
   // Where this region's volumes live, for every other region (vol/directory.ts).
   // The first pass is the backfill; later passes repair missed best-effort writes.
   const directory = async () => {
@@ -841,8 +904,8 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     if (!loopDue(await readLoop(RETENTION_STATE), Date.now(), HOUR, 15 * 60_000)) return;
     const startedAt = Date.now();
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt });
-    await runRetention();
-    await markLoop(RETENTION_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now() });
+    const r = await runRetention();
+    await markLoop(RETENTION_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), failedCount: r.failed.length, failedVolumes: r.failed.slice(0, 50) });
   });
   every(10 * 60_000, 'block-sweep', async () => {
     if (!loopDue(await readLoop(SWEEP_STATE), Date.now(), DAY, HOUR)) return;
@@ -890,8 +953,9 @@ export async function claimCommitObjects(vol: { id: string; orgId: string }, com
       c.imageSha ? readWithMetaFallback(s3, `${dir}image.json`, vol.orgId, 'image', c.imageSha, commit.id) : getObject(s3, `${dir}image.json`),
       c.indexSha ? readWithMetaFallback(s3, `${dir}index.bin`, vol.orgId, 'index', c.indexSha, commit.id) : getObject(s3, `${dir}index.bin`),
     ]);
-    if (!img || !idx) throw new VolConflict(404, 'not_found', `commit ${commit.id} was purged`);
-    const root = parseIndexRoot(idx);
+    // A commit whose index never landed (ptxp-v2 P1) is its image alone.
+    if (!img || (!idx && c.indexSha)) throw new VolConflict(404, 'not_found', `commit ${commit.id} was purged`);
+    const root = idx ? parseIndexRoot(idx) : { pages: [] as string[], inoPages: [] as string[] };
     const segs = parseImageJson(img).segments.filter((x): x is string => !!x);
     await eachLimit([...new Set([...root.pages, ...root.inoPages])], GC_PARALLEL, (p) => claim('idx', p));
     await eachLimit([...new Set(segs)], GC_PARALLEL, (seg) => claim('maps', seg));
@@ -966,5 +1030,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...g('aec_vol_retention_last_success_age_s', 'Seconds since commit retention last completed; -1 = never', age(retention.lastSuccessAt)),
     ...counter('aec_vol_mount_departing_waits_total', 'Mounts that waited for a departing writer\'s last commit to reach the head (this process)', departingWaits.waited),
     ...counter('aec_vol_mount_departing_timeouts_total', 'Of those, mounts that went ahead at the wait bound with the writer still outstanding', departingWaits.timedOut),
+    ...counter('aec_vol_mount_departing_refused_total', 'Of those, mounts refused (409 volume_flushing) because the writer\'s last data was still being saved at the wait bound', departingWaits.refused),
+    ...counter('aec_vol_mount_departing_stuck_total', 'Mounts that went ahead past a departing writer whose save failed for good (tree_too_large, scratch image over budget)', departingWaits.stuck),
   ];
 }

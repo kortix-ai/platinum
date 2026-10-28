@@ -50,7 +50,7 @@ import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBac
 import { reapArchiveTarballs } from '../archiveTarballReap';
 import { reapArchivedBackups } from '../storageReclaim';
 import { proveBackupObject } from '../s3';
-import { POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
+import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
 // billing.trial_credit_usd) plus the egress, template build and snapshot
@@ -183,6 +183,25 @@ const HOST_COMMAND_COLS = Object.values(getTableColumns(hostCommands))
   .filter((n) => n !== 'payload' && n !== 'result');
 const HOST_COMMAND_LIST_COLS   = HOST_COMMAND_COLS.join(', ');
 const HOST_COMMAND_LIST_COLS_C = HOST_COMMAND_COLS.map((n) => `c.${n}`).join(', ');
+
+// templates.build_spec is NOT served by the list endpoints; its stored size is.
+//
+// Measured on prod (2026-10-26): overview.json had grown to 4.88 MB, 3.51 MB of
+// it the 50-row templates list, and answered in 2.5-10 s while the panel polls
+// it every 5000 ms. Nearly all of it was build_spec: image-builder templates
+// that inline copied files into their steps carry ~790 KB of spec each.
+// `buildSpec` appears ZERO times in apps/web/app/admin/admin-app.tsx — the
+// panel never rendered a byte of it.
+//
+// pg_column_size() is the stored (possibly compressed, TOASTed) size and is
+// read from the TOAST pointer, so the summary costs no detoast; a step count
+// would have to decompress every spec on every poll, which is the work this
+// removes. An operator who needs the full spec reads
+// GET /internal/admin/templates/:id/build-spec.json, which is not polled.
+//
+// Kept a plain string and wrapped in sql.raw() at the call sites for the same
+// reason as SANDBOX_LIST_COLS.
+export const TEMPLATE_SPEC_SUMMARY = 'pg_column_size(build_spec) AS build_spec_bytes';
 
 /**
  * One page of rows, plus an EXACT `has_more`.
@@ -389,17 +408,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
     const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(base_image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
-    // Excludes build_logs (multi-KB blob, list view doesn't render it).
+    // Excludes build_logs and build_spec (see TEMPLATE_SPEC_SUMMARY).
     const { rows, hasMore } = await pageRows(
       sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
                  default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
-                 image, entrypoint, ready_cmd, build_spec, created_at
+                 image, entrypoint, ready_cmd, ${sql.raw(TEMPLATE_SPEC_SUMMARY)}, created_at
             FROM templates WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
     const { total, exact } = await boundedCount(
       q ? null : sql`SELECT 1 FROM templates`,
       offset + rows.length + (hasMore ? 1 : 0),
     );
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
+  })
+
+  // One template's full build_spec — the list endpoints serve only its size.
+  .get('/templates/:id/build-spec.json', async (c) => {
+    const id = c.req.param('id');
+    const [row] = await db.execute(sql`SELECT id, build_spec FROM templates WHERE id = ${id}`) as any[];
+    if (!row) return c.json({ error: 'template not found' }, 404);
+    return c.json({ id: row.id, buildSpec: row.build_spec ?? null });
   })
 
   .get('/audit.json', async (c) => {
@@ -514,10 +541,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const orgId = c.req.param('id');
     const [org] = (await db.execute(sql`
-      SELECT id, name, COALESCE(metadata->>'internal', '') = 'true' AS internal
+      SELECT id, name, COALESCE(metadata->>'internal', '') = 'true' AS internal,
+             COALESCE(metadata->>'postpaid', '') = 'true' AS postpaid
         FROM bauth_organization WHERE id = ${orgId} LIMIT 1
     `)) as any[];
     if (!org) return c.json({ error: 'org not found', org_id: orgId }, 404);
+    const postpaid = org.postpaid === true;
     const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50'), 1), 500);
     const [acct, ledger, enforcedForOrg] = await Promise.all([
       getAccount(orgId),
@@ -527,14 +556,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const graceMinutes = cfgNumber(K.NEGATIVE_GRACE_MINUTES);
     const negSince = acct.negativeSince ? new Date(acct.negativeSince) : null;
     return c.json({
-      org: { id: org.id, name: org.name ?? null, internal: org.internal === true },
+      org: { id: org.id, name: org.name ?? null, internal: org.internal === true, postpaid },
       balance_micros: acct.balanceMicros,
       balance_usd: acct.balanceMicros / 1_000_000,
       negative_since: negSince ? negSince.toISOString() : null,
       negative_for_seconds: negSince ? Math.floor((Date.now() - negSince.getTime()) / 1000) : null,
       // When the reaper would STOP (never delete) this org's running sandboxes.
+      // Never, for a postpaid org: its negative balance is money owed.
       grace_minutes: graceMinutes,
-      grace_deadline: negSince ? new Date(negSince.getTime() + graceMinutes * 60_000).toISOString() : null,
+      grace_deadline: negSince && !postpaid ? new Date(negSince.getTime() + graceMinutes * 60_000).toISOString() : null,
       enforcement: {
         flag_on: cfgBool(K.BILLING_ENFORCED),
         live_for_org: enforcedForOrg,   // flag AND allowlist scope AND not internal
@@ -930,6 +960,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const eligible = sql`
       o.id <> 'org_pool_warm_internal'
       AND COALESCE(o.metadata->>'internal', '') <> 'true'
+      AND COALESCE(o.metadata->>'postpaid', '') <> 'true'
       AND NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = o.id)
       ${scoped ? sql`AND o.id = ANY(${'{' + allow.join(',') + '}'}::text[])` : sql``}`;
     const from = sql`
@@ -1411,7 +1442,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // when the scheduler returns no placement.
       db.execute(sql`
         SELECT created_at, org_id, resource_id, ip,
-               metadata->'excluded_hosts' AS excluded_hosts
+               metadata->'excluded_hosts' AS excluded_hosts,
+               metadata->>'pool' AS pool, metadata->>'pool_fallback' AS pool_fallback
           FROM audit_events
          WHERE action = 'sandbox.create.no_capacity'
            AND created_at > NOW() - INTERVAL '1 hour'
@@ -1468,7 +1500,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // signal that distinguishes "sold a lot of tickets" (cpu_pct above) from
     // "passengers are actually flying". Without it, the recommendation logic
     // below can't fire on real-CPU saturation, only on declared-vCPU.
-    const realCpuVals = hosts.map(h => h.cpu_used_pct).filter(v => typeof v === 'number');
+    //
+    // General-pool hosts only. A dedicated pool's host runs one tenant at its
+    // own limits (the `fast` host sits at ~95% CPU from VULCAN's CI runners all
+    // day) and says nothing about room for anyone else; its own bars still
+    // show it under the pool's tab.
+    const fleetHosts = hosts.filter(h => !h.pool || h.pool === GENERAL_POOL);
+    const realCpuVals = fleetHosts.map(h => h.cpu_used_pct).filter(v => typeof v === 'number');
     const cpu_used_pct_avg = realCpuVals.length
       ? Math.round(realCpuVals.reduce((a, v) => a + v, 0) / realCpuVals.length)
       : null;
@@ -1479,7 +1517,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is already unplaceable. Both thresholds ride along so the UI can colour
     // against the live knob instead of a hardcoded copy that drifts the first
     // time an operator retunes it.
-    const realMemVals = hosts.map(h => h.mem_used_pct).filter(v => typeof v === 'number');
+    const realMemVals = fleetHosts.map(h => h.mem_used_pct).filter(v => typeof v === 'number');
     const mem_used_pct_avg = realMemVals.length
       ? Math.round(realMemVals.reduce((a, v) => a + v, 0) / realMemVals.length)
       : null;
@@ -1792,9 +1830,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          GROUP BY state`),
       // Exclude build_logs — multi-KB blob each, ~60 KiB total wasted on a
       // 50-row list view that doesn't render it. /v1/templates does the same.
+      // build_spec is replaced by its stored size; see TEMPLATE_SPEC_SUMMARY.
       db.execute(sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
                             default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
-                            image, entrypoint, ready_cmd, build_spec, created_at
+                            image, entrypoint, ready_cmd, ${sql.raw(TEMPLATE_SPEC_SUMMARY)}, created_at
                        FROM templates ORDER BY created_at DESC LIMIT 50`),
       // Excludes payload + result — tenant env and build logs, never rendered.
       // See HOST_COMMAND_COLS.
@@ -1950,6 +1989,40 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await auditRaw({
       orgId: id, apiKeyId: auth?.apiKeyId ?? null,
       action: 'org.internal_set', resourceType: 'org', resourceId: id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ ok: true, org: camelize(row) });
+  })
+
+  // Mark an org POSTPAID: it is billed like any customer (every meter debits its
+  // balance), but a negative balance is money it owes rather than a reason to
+  // refuse or stop it — see billingGate.ts. For a customer on an arrangement,
+  // never for self-serve signups, which stay prepaid and stop at $0. Stored in
+  // bauth_organization.metadata.postpaid (jsonb merge, beside internal).
+  //   POST /internal/admin/orgs/:id/postpaid  {"enabled": true|false}
+  .post('/orgs/:id/postpaid', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const id = c.req.param('id');
+    let body: any;
+    try { body = await c.req.json(); }
+    catch { return c.json({ error: 'invalid JSON body' }, 400); }
+    if (typeof body?.enabled !== 'boolean') {
+      return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
+    }
+    const r = await db.execute(sql`
+      UPDATE bauth_organization
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('postpaid', ${body.enabled}::boolean)
+       WHERE id = ${id}
+   RETURNING id, name,
+             COALESCE((metadata->>'postpaid')::boolean, false) AS postpaid
+    `);
+    const row = (r as any[])[0];
+    if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
+    await auditRaw({
+      orgId: id, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'org.postpaid_set', resourceType: 'org', resourceId: id,
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
@@ -2523,6 +2596,35 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id: c.req.param('id'), guest_caps: null });
   })
 
+  // GET /internal/admin/vol/volumes/:id/merge-queue: where a volume's writes
+  // are stuck. API writes and mount commits queue behind the merge FIFO, and a
+  // detach waits for its final commit's merge: this names the job at the
+  // FIFO's head, its failures and backoff, the command and host running it,
+  // the open intents and the mounts in a transition (vol/commits.ts).
+  .get('/vol/volumes/:id/merge-queue', async (c) => {
+    const { mergeQueueReport } = await import('../vol/commits');
+    const r = await mergeQueueReport(c.req.param('id'));
+    if (!r) return c.json({ error: 'no such volume', code: 'not_found' }, 404);
+    return c.json(r);
+  })
+
+  // POST /internal/admin/vol/volumes/:id/merge-queue/kick: lift the backoff
+  // of every pending merge job and dispatch the next batch now. Attempts and
+  // failures are kept, so a job at fault still parks; a running batch is left
+  // to end (or time out) on its own.
+  .post('/vol/volumes/:id/merge-queue/kick', async (c) => {
+    const { kickMergeQueue } = await import('../vol/commits');
+    const res = await kickMergeQueue(c.req.param('id'));
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'volume.merge.kick', resourceType: 'volume', resourceId: c.req.param('id'),
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { actor_role: auth?.role ?? 'unknown', lifted: res.lifted, command_id: res.commandId },
+    }, { sync: true });
+    return c.json({ volume_id: c.req.param('id'), lifted: res.lifted, command_id: res.commandId });
+  })
+
   // POST /internal/admin/vol/merge-jobs/:id/retry: requeue a merge job the
   // FIFO parked as failed (aec_vol_merge_failed). Its attempts start over and
   // it keeps its place (seq): it merges ahead of the jobs still pending, onto
@@ -2534,6 +2636,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (res === 'not_found') return c.json({ error: 'no failed merge job with that id', code: 'not_found' }, 404);
     if (res === 'superseded') {
       return c.json({ error: 'the writing mount already committed these changes again; retrying would re-apply stale data', code: 'conflict' }, 409);
+    }
+    if (res === 'exclusive') {
+      return c.json({ error: 'the volume is mounted exclusively; its one writer only fast-forwards the head, so a merge cannot land until that mount ends', code: 'volume_in_use' }, 409);
     }
     const auth = c.get('auth');
     await auditRaw({

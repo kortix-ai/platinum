@@ -28,7 +28,9 @@ import (
 	"log"
 	mrand "math/rand"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -272,22 +274,47 @@ func setupTAP(tapName, mac, ip string) error {
 	// create whose cleanup didn't run), delete it first. Avoids EBUSY collisions
 	// under burst load. Anything actively using a TAP with this exact name was
 	// already broken — its CH process needs cleanup anyway.
-	exec.Command("ip", "link", "del", "dev", tapName).Run()
+	delLinkIfPresent(tapName)
 	if out, err := exec.Command("ip", "tuntap", "add", "dev", tapName, "mode", "tap").CombinedOutput(); err != nil {
 		return fmt.Errorf("ip tuntap add %s: %w: %s", tapName, err, out)
 	}
 	stageTapBindings(tapName, l2iso.Binding{IP: ip, MAC: mac})
-	cmds := [][]string{
-		{"ip", "link", "set", "dev", tapName, "master", bridgeName},
-		{"ip", "link", "set", "dev", tapName, "up"},
-	}
-	for _, c := range cmds {
-		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
-			teardownTAP(tapName)
-			return fmt.Errorf("%v: %w: %s", c, err, out)
-		}
+	// One `ip` process runs both, in order: master, then up. `ip -batch` stops at
+	// the first failing line and exits non-zero.
+	if out, err := ipBatch(
+		fmt.Sprintf("link set dev %s master %s", tapName, bridgeName),
+		fmt.Sprintf("link set dev %s up", tapName),
+	); err != nil {
+		teardownTAP(tapName)
+		return fmt.Errorf("join %s to %s: %w: %s", tapName, bridgeName, err, out)
 	}
 	return nil
+}
+
+// netClassDir lists every network interface the kernel has. A var for tests.
+var netClassDir = "/sys/class/net"
+
+// linkExists reports whether the kernel has an interface by this name.
+func linkExists(name string) bool {
+	_, err := os.Stat(filepath.Join(netClassDir, name))
+	return err == nil
+}
+
+// delLinkIfPresent deletes the link only when it exists. Every `ip` call is a
+// fork+exec, ~6 ms on a loaded 32-core host, and the TAP is absent on nearly
+// every call: a resume used to delete the same absent TAP twice (teardownTAP
+// then setupTAP) inside its network_setup phase (lane p50 77 ms, 2026-10-28).
+func delLinkIfPresent(name string) {
+	if linkExists(name) {
+		exec.Command("ip", "link", "del", "dev", name).Run()
+	}
+}
+
+// ipBatch runs `ip` commands, in order, in one process.
+func ipBatch(lines ...string) ([]byte, error) {
+	cmd := exec.Command("ip", "-batch", "-")
+	cmd.Stdin = strings.NewReader(strings.Join(lines, "\n") + "\n")
+	return cmd.CombinedOutput()
 }
 
 // setupTAPDetached creates the TAP and brings it up but does NOT attach it to
@@ -300,15 +327,12 @@ func setupTAP(tapName, mac, ip string) error {
 // Keeping the tap OFF the bridge until reconfigure_net completes removes the
 // collision entirely, so clones run fully in parallel with no lock.
 func setupTAPDetached(tapName, mac string) error {
-	exec.Command("ip", "link", "del", "dev", tapName).Run()
-	cmds := [][]string{
-		{"ip", "tuntap", "add", "dev", tapName, "mode", "tap"},
-		{"ip", "link", "set", "dev", tapName, "up"},
-	}
-	for _, c := range cmds {
-		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
-			return fmt.Errorf("%v: %w: %s", c, err, out)
-		}
+	delLinkIfPresent(tapName)
+	if out, err := ipBatch(
+		fmt.Sprintf("tuntap add dev %s mode tap", tapName),
+		fmt.Sprintf("link set dev %s up", tapName),
+	); err != nil {
+		return fmt.Errorf("create detached %s: %w: %s", tapName, err, out)
 	}
 	return nil
 }
@@ -334,7 +358,7 @@ func attachTAPBridge(tapName string, binds ...l2iso.Binding) error {
 }
 
 func teardownTAP(tapName string) {
-	exec.Command("ip", "link", "del", "dev", tapName).Run()
+	delLinkIfPresent(tapName)
 	// Final egress read for this lifecycle, AFTER the link is gone so the guest
 	// can send nothing more into it. Spooled, then the counter is deleted.
 	meterReleaseTap(tapName)
@@ -347,9 +371,21 @@ func teardownTAP(tapName string) {
 	// recycled IP inherit a dead sandbox's egress policy.
 	chain := egressChainName(tapName)
 	removeEgressJumps(chain)
-	exec.Command("nft", "delete", "chain", "inet", "platinum_filter", chain).Run()
+	// `nft delete chain` commits a ruleset transaction (~13 ms) even for an absent
+	// chain, which is every TAP without an egress policy and every resume (the
+	// stop already removed it). Listing the chain costs ~3 ms. Anything but a
+	// clear "absent" still deletes, as before.
+	if egressChainMayExist(chain) {
+		exec.Command("nft", "delete", "chain", "inet", "platinum_filter", chain).Run()
+	}
 	// And the proxy half of the policy: the nat redirect rule plus the in-memory
 	// registry entry and MITM authority. Same recycled-IP hazard as the jump
 	// rules above (see releaseEgressProxyStateByTap).
 	releaseEgressProxyStateByTap(tapName)
+}
+
+// egressChainMayExist is false only when nft says the chain is absent.
+func egressChainMayExist(chain string) bool {
+	out, err := exec.Command("nft", "list", "chain", "inet", "platinum_filter", chain).CombinedOutput()
+	return err == nil || !strings.Contains(string(out), "No such file or directory")
 }

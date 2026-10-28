@@ -82,7 +82,13 @@ type Plan struct {
 	// to the job's subPath ("" when none). A folded job (PlanOpts.SideVids)
 	// hands each report to the commit that made that change.
 	OverwrittenKeys, SkippedKeys []string
-	key                          string
+	// OwnCount is how many of the job's writes carry one of its own vids
+	// (PlanOpts.SideVid, SideVids, OwnVids); ForeignCount how many were
+	// not applied as another version's copy (PlanOpts.SideVid). A side
+	// commit with foreign writes and no own one is not a mount's commit as
+	// made: see PlanOpts.own.
+	OwnCount, ForeignCount int
+	key                    string
 }
 
 func (p *Plan) over(path, reason string) {
@@ -247,6 +253,12 @@ type PlanOpts struct {
 	// of their vids is the mount's own; any other vid is a copy. BaseVid is
 	// the first one's base, Given and Removed are the chain's.
 	SideVids [][16]byte
+	// OwnVids are more vids the side commit's own writes carry: the mount's
+	// earlier commits the side holds unmerged. A commit the mount resubmits
+	// after its merge job failed is a copy of an earlier commit's image
+	// under a new id, so its entries keep the vids they were written with.
+	// Read as copies, every file of it was dropped and the job still merged.
+	OwnVids [][16]byte
 	// KeepBoth (drive mode): a file both this job and another commit changed
 	// since the job's base keeps the newer write at its path (see
 	// writeTime), and the older version is kept beside it as one conflict
@@ -316,16 +328,29 @@ func (o *PlanOpts) own(v [16]byte) bool {
 	if len(o.SideVids) > 0 {
 		return o.isSide(v)
 	}
-	return o.SideVid == ([16]byte{}) || v == o.SideVid
+	return o.SideVid == ([16]byte{}) || v == o.SideVid || o.ownExtra(v)
 }
 
 // isSide reports whether v is exactly a side vid of the job.
 func (o *PlanOpts) isSide(v [16]byte) bool {
+	if o.ownExtra(v) {
+		return true
+	}
 	if len(o.SideVids) == 0 {
 		return o.SideVid != ([16]byte{}) && v == o.SideVid
 	}
 	for _, s := range o.SideVids {
 		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
+// ownExtra reports whether v is one of OwnVids.
+func (o *PlanOpts) ownExtra(v [16]byte) bool {
+	for _, s := range o.OwnVids {
+		if s == v && v != ([16]byte{}) {
 			return true
 		}
 	}
@@ -605,10 +630,17 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 	for _, w := range writes {
 		p := pre(w.Path)
 		plan.key = w.Path
+		if o.own(w.M.Vid) {
+			plan.OwnCount++
+		}
 		if (w.M.Type != TypeDir || o.KeepBoth) && !o.own(w.M.Vid) {
 			// A copy of someone else's version, not this job's change. In
 			// drive mode that includes a directory: the sync adopts the ones
 			// it makes, and every directory the mount changed carries SideVid.
+			// Counted: a side holding nothing but such copies is checked by
+			// the caller (it may be a commit renamed from the one that wrote
+			// them, whose versions were then never applied).
+			plan.ForeignCount++
 			continue
 		}
 		if o.KeepBoth && (w.M.Type == TypeDir || w.M.Type == TypeSymlink) {

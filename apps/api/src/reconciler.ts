@@ -147,6 +147,26 @@ async function settleTransition(args: {
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
+// The billing safety nets (3.53 close-outs, 3.54 watermark repair) run on THIS
+// cadence, not every cycle. They are nets: the delete handler finalizes its own
+// watermark and the create path writes one, and a net's window is 24 h. Each
+// reads all ~64k open watermarks or ~97k deleted sandboxes, and on prod's
+// database that is IO the cache cannot hold. Prod 2026-10-28: the stale close-out
+// alone is 61.5 s (44k blocks from disk) for ZERO matching rows; all four
+// statements hit the 30 s statement_timeout on every cycle (~40 an hour), so
+// they ran back to back, held a connection each, never completed, and starved
+// the queries behind them. Every 5 min keeps the nets with a fraction of the IO.
+// The repair adopts at now(), so an orphan's first <=5 min stay unmetered (was
+// one cycle, in practice ~2 min while every sweep ran into its timeout).
+export const BILLING_NET_EVERY_MS = 5 * 60_000;
+let billingNetLastAt = 0;
+/** True at most once per BILLING_NET_EVERY_MS; claims the slot when it is. */
+export function billingNetDue(now: number = Date.now()): boolean {
+  if (now - billingNetLastAt < BILLING_NET_EVERY_MS) return false;
+  billingNetLastAt = now;
+  return true;
+}
+export function __resetBillingNetForTest(): void { billingNetLastAt = 0; }
 const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // Host-loss grace period: a host must be state='lost' (itself gated on >5 min
 // no heartbeat, set at the top of cycle()) for a FURTHER 10 min before we treat
@@ -2245,9 +2265,13 @@ async function cycle(): Promise<void> {
   // stamped, all in one transaction), and the flush's compare-and-swap makes the
   // two paths mutually exclusive: whoever gets there second sees finalized_at set
   // and writes nothing.
-  await closeDeletedWatermarks();
-  // And the segments of live sandboxes parked where nothing settles them.
-  await closeParkedSegments();
+  // On BILLING_NET_EVERY_MS, not every cycle (see there).
+  const billingNet = billingNetDue();
+  if (billingNet) {
+    await closeDeletedWatermarks();
+    // And the segments of live sandboxes parked where nothing settles them.
+    await closeParkedSegments();
+  }
 
   // 3.54) REPAIR: adopt any live sandbox that has no watermark row.
   //
@@ -2262,7 +2286,8 @@ async function cycle(): Promise<void> {
   // Adopting at now() deliberately forfeits the un-anchored past rather than
   // guessing created_at, which would retro-bill up to MAX_SAMPLE_SECS per box on a
   // fleet that has just finished deploying. Under-bill once, then meter correctly.
-  try {
+  // Same BILLING_NET_EVERY_MS cadence as 3.53.
+  if (billingNet) try {
     const adopted = await db.execute(sql`
       INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at)
       SELECT s.id, now(), now(), now()
@@ -2292,16 +2317,17 @@ async function cycle(): Promise<void> {
   // landed (diskGrow.ts). The /tmp sweep below cannot free a tenant's own data.
   try { await (await import('./diskGrow')).autoGrowDisks(); }
   catch (e: any) { console.warn(`[reconciler] disk grow err: ${e?.message ?? e}`); }
+  const { guestDiskUsedPctSql } = await import('./diskGrow');
   const vmWarnPct = parseInt(process.env.PT_VM_DISK_WARN_PCT ?? '85');
   const vmCritPct = parseInt(process.env.PT_VM_DISK_CRIT_PCT ?? '95');
   const vmPressureRows = await db.execute(sql`
     SELECT id, host_id,
-           (metadata->'vmDisk'->>'usedPct')::int    AS used_pct,
+           ${guestDiskUsedPctSql(sql`metadata`)}    AS used_pct,
            (metadata->'vmDisk'->>'availBytes')::bigint AS avail_bytes
       FROM ${sandboxes}
      WHERE state = 'running'
        AND deleted_at IS NULL
-       AND (metadata->'vmDisk'->>'usedPct')::int >= ${vmWarnPct}
+       AND ${guestDiskUsedPctSql(sql`metadata`)} >= ${vmWarnPct}
        -- Region scope: the critical-band self-heal dials freeTempSpaceInvm on the
        -- guest (region-local); a foreign CP can't reach it. Single-region → no-op.
        AND (host_id IS NULL OR EXISTS (
@@ -3071,12 +3097,35 @@ export const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
  * `flags` is the same DI seam as reapNegativeBalances: tests drive enforcement
  * against real rows without touching the process-global config cache.
  */
+/**
+ * Open watermarks whose sandbox was ever deleted: the candidate set for both
+ * close-out sweeps below. Read from two indexes alone -- the open-watermark
+ * partial index and the deletion ledger's sandbox_id index (the ledger is
+ * append-only, so both scans are index-only) -- because every deleted_at edge
+ * and every hard delete writes a ledger row (trg_record_sandbox_deletion,
+ * trg_record_sandbox_hard_delete). Callers re-check their own predicates
+ * against the sandbox row, so this only narrows, never decides.
+ */
+const DELETED_OPEN_WATERMARKS = sql`
+  SELECT ow.sandbox_id FROM sandbox_billing_watermark ow
+   WHERE ow.finalized_at IS NULL
+     AND EXISTS (SELECT 1 FROM sandbox_deletions sd WHERE sd.sandbox_id = ow.sandbox_id)`;
+
 export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
   try {
+    // CANDIDATES FIRST, FROM TWO SMALL INDEXES. Nearly every watermark of a
+    // deleted sandbox is already finalized by the delete's own flush, so the
+    // answer is almost always empty -- and proving that by walking a day of
+    // deleted sandboxes (25k on prod, each a cold heap row plus its metadata)
+    // took longer than the 30 s statement_timeout on every 10 s cycle. See
+    // DELETED_OPEN_WATERMARKS; the sandbox rows are fetched for the survivors
+    // only, under the unchanged predicates below.
     const open = await db.execute(sql`
+      WITH cand AS MATERIALIZED (${DELETED_OPEN_WATERMARKS})
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
              s.stopped_at, s.deleted_at, s.billable_since, d.prev_state
-        FROM sandbox_billing_watermark w
+        FROM cand
+        JOIN sandbox_billing_watermark w ON w.sandbox_id = cand.sandbox_id
         JOIN ${sandboxes} s ON s.id = w.sandbox_id
         -- The state the tombstone was written FROM. The row's own state is
         -- whatever the delete moved it to ('stopping', 'deleted'), which says
@@ -3155,11 +3204,15 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
     // whether segments exist to close.
     const accWrite = billingSinks().accumulators;
     await db.transaction(async (tx) => {
+      // Same candidates as the close-out above, so the join no longer reads
+      // every deleted sandbox (97k on prod) to find none.
       const closed = await tx.execute(sql`
+        WITH cand AS MATERIALIZED (${DELETED_OPEN_WATERMARKS})
         UPDATE sandbox_billing_watermark w
            SET finalized_at = now(), updated_at = now()
           FROM ${sandboxes} s
          WHERE s.id = w.sandbox_id
+           AND w.sandbox_id IN (SELECT sandbox_id FROM cand)
            AND s.deleted_at IS NOT NULL
            AND w.finalized_at IS NULL
            AND ((s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
@@ -3201,8 +3254,17 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
     });
   } catch (e: any) { console.warn(`[reconciler] stale watermark close err: ${e.message}`); }
 
-  await closeOrphanWatermarks();
+  // Orphans are rare (a live database had four) and only arise from a hard
+  // delete, so the sweep's full pass over the open watermarks runs hourly, not
+  // every cycle.
+  if (Date.now() - lastOrphanSweepMs >= ORPHAN_SWEEP_EVERY_MS) {
+    lastOrphanSweepMs = Date.now();
+    await closeOrphanWatermarks();
+  }
 }
+
+const ORPHAN_SWEEP_EVERY_MS = 3_600_000;
+let lastOrphanSweepMs = 0;
 
 /**
  * Stamp closed every watermark whose SANDBOX ROW IS GONE.
@@ -3409,6 +3471,8 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
             AND ca.negative_since IS NOT NULL
             AND GREATEST(ca.negative_since, ${enfSinceIso}::timestamptz) < NOW() - (${graceMin} || ' minutes')::INTERVAL
             AND COALESCE(o.metadata->>'internal', '') <> 'true'
+            -- Postpaid (billingGate.ts): negative is money owed, never a stop.
+            AND COALESCE(o.metadata->>'postpaid', '') <> 'true'
             ${scoped ? sql`AND ca.org_id = ANY(${'{' + allow.join(',') + '}'}::text[])` : sql``}
        )
   `;

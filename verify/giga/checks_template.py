@@ -79,6 +79,7 @@ def from_image(ctx):
         if not ctx.exec(sid, "cat /etc/debian_version")[0].strip():
             raise Fail("the from-image sandbox has no /etc/debian_version")
     finally:
-        for sid in ctx.sandboxes:  # a live sandbox pins its template: DELETE would 409 and leak it
-            ctx.delete(sid)
-        ctx.req("DELETE", f"/v1/templates/{tid}", timeout=60)
+        with ctx.cleanup_phase():
+            for sid in ctx.sandboxes:  # a live sandbox pins its template: DELETE would 409 and leak it
+                ctx.delete(sid)
+            ctx.req("DELETE", f"/v1/templates/{tid}", timeout=60)

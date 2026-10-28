@@ -10,6 +10,8 @@ need a migrated database, and host tests need Linux capabilities.
 ## Philosophy
 
 1. Describe behavior as a user journey, not as a route inventory.
+   Assert executed outcomes and boundaries, not source fragments, alert prose or
+   incidental defaults; a string in a file does not prove its code path runs.
 2. Prove shared behavior through REST, SDK, CLI, MCP, web, edge, and host layers.
 3. Record every web journey through the same map used by automated checks.
 4. Keep known gaps explicit. A missing fixture is not a passing test.
@@ -25,6 +27,12 @@ need a migrated database, and host tests need Linux capabilities.
     completion. A client deadline does not prove the remote commit happened.
     Use a bounded commit barrier; preserve the request deadline, single-attempt
     semantics and byte-exact failure assertions.
+    Signed Worker uploads stay streamed and single-attempt: Bun 1.4.2 uses a
+    fresh upstream connection for streamed bodies to avoid pooled-upload socket
+    resets under competing S3 refusals. Reads and buffered deployment metadata
+    retain pooling. This trades per-upload TCP/TLS setup for correctness, not a
+    claimed speedup. Keep the unique byte-exact CAS winner, valid loser statuses,
+    real credential expiry/revocation and scoped-cleanup assertions unchanged.
 11. Preview correctness requires the intended app instance and a fresh challenge,
     not a marker substring or a generic WebSocket echo. Clock corrections must
     neither erase admission tokens nor mint extra burst capacity; refill resumes
@@ -70,6 +78,11 @@ need a migrated database, and host tests need Linux capabilities.
     Keep the 16/32 MiB producer bounds, full victim bytes, exact disconnect
     release and same-transport greedy negative controls. Kernel calibration
     does not repair or qualify unrelated native HTTP framing failures.
+    Start the stalled observation only after the client's first response bytes,
+    not when its request is sent. The edge greedy negative control deliberately
+    delays response startup beyond the two-second observation interval; the
+    existing subprocess watchdog still bounds readiness. Preserve all byte,
+    receive-buffer, cancellation and post-readiness observation limits.
 18. Python SDK CI creates a temporary virtual environment using the selected
     interpreter, then invokes that environment's `python -m pip` and
     `python -m pytest`. Never bypass externally managed Python protections.
@@ -103,6 +116,142 @@ need a migrated database, and host tests need Linux capabilities.
     have null percentiles. Stop on the first preregistered correctness, resource,
     dispatch or precision failure. A complete earlier window is an observation,
     not a replacement A/A pair or proof of writer nonregression.
+23. Configuration safety is a runtime boundary, not source spelling or error
+    wording. Reject invalid and immutable-key writes before either database is
+    accessed, without changing cached policy. A bad persisted row uses the
+    default only on a cold key; otherwise retain its last valid value, flag the
+    rejection, and recover when repaired. The focused config files run in
+    separate Bun processes so module mocks cannot leak across them.
+24. A guest can reject a file destination before consuming its upload body.
+    Preserve its queued negative acknowledgement after a closed network write,
+    rather than replacing the filesystem refusal with an internal proxy error.
+    An early positive acknowledgement cannot complete an unsent upload; client
+    body resets/truncation remain failures. Keep frame caps and existing
+    deadlines unchanged. Real local Unix/TLS fixtures do not certify a guest VM
+    or the live fleet.
+25. A container greeting is not a successful container run. Preserve the actual
+    command exit status instead of a trailing log filter's status, and require
+    both a successful exit and the expected output. Docker journeys respect the
+    selected template's catalogue minimums without adding a sizing retry.
+    Controlled-process oracle tests and local Docker-engine smoke do not
+    certify Platinum guest kernels, lifecycle behavior or under-load delivery.
+26. Fixture teardown joins background writers before deleting their files.
+    HTTP fixtures retain the non-daemon-worker/short-idle-poll convention rather
+    than paying the stdlib's idle polling delay for every completed request.
+    Replica fixtures cancel their daemon and join its mount commit loops before
+    `TempDir` cleanup; cancellation alone does not finish state-file writes.
+    Keep request, body, cleanup and product deadlines unchanged; verify owned-file
+    lifetime and final listener/thread cleanup, not incidental polling values.
+27. A queued lifecycle request must still fit its response and cleanup reserve
+    before consuming a shared mutation grant. Undispatched work cannot spend the
+    next healthy request's slot. Preserve FIFO order, real-grant spacing,
+    cancellation and existing deadlines; prove actual successor requests and
+    exact bytes instead of pinning an internal wait duration.
+28. Parallel creates share a per-check budget transaction: checking the cap,
+    reserving against the run and charging the check cannot race. Synchronize
+    adoption bookkeeping with that transaction, but keep HTTP and guest waits
+    outside it. A separate check retains its own allocation; failed or uncertain
+    attempts do not gain refunds. Prove real request/resource counts, and never
+    turn a budget-limited incomplete journey into a pass.
+29. Direct creation recipes use the same pre-dispatch run/check reservation as
+    managed creates. Reserve a complete fixed burst before sending any request;
+    insufficient budget leaves it unexecuted, not silently reduced. Register
+    returned owned IDs through adopt, preserve existing retry/timing boundaries
+    and distinguish budget exhaustion from API refusal. Fully funded workloads
+    and cleanup must retain their original behavior.
+    Fixed fork batches likewise reserve every child before seeding or dispatch;
+    their unchanged parent/three-fork matrix must fit both budgets. Offline
+    lifecycle fixtures preserve symlinks rather than following their targets,
+    including dangling links through snapshot, clone and restore.
+    Their acknowledged deletions release only owned backing files; metadata-only
+    deletion must not accumulate data or turn later fixture cases into ENOSPC.
+    Already-removed backing roots delete idempotently; real filesystem errors
+    retain ownership and fail instead of acknowledging or losing the resource.
+30. Benchmark lifecycle waits use one monotonic budget, including retry backoff;
+    rate-limit-adjusted measurement clocks are not deadline authority. Late ready
+    replies cannot pass. Preserve tighter parent deadlines/cancellation, isolate
+    each caller's guard per thread, and restore it on every exit. Existing retry
+    schedules remain unchanged while budget permits them. Attempt guards bound
+    socket timeouts and adjudicate observed replies; this is not a replacement
+    DNS or total-stream deadline transport.
+31. Rate-limit-adjusted benchmark clocks and `rate_limited.ms` exclude only
+    consumed retried-429 response time plus measured backoff, not its requested
+    duration. Record elapsed waits on normal completion, deadline and cancellation
+    alike; partial waits cannot produce negative elapsed measurements. Preserve
+    physical HTTP outcomes, retry schedules/flags and per-thread timing isolation.
+    Local interrupted/funded HTTP regressions are measurement proof, not faster
+    successful operations or live under-load qualification. Metadata helpers retain
+    their existing wait/transport semantics, but close consumed retry responses
+    before waiting so interruption cannot orphan them. No new deadline is added.
+32. Native family workers inherit the stress phase's original monotonic end,
+    including time spent queued behind other families. A forward wall correction
+    cannot skip still-funded recipes; a backward correction cannot admit new
+    mutations after the independent load has ended. Explicit per-case cleanup
+    failure categories remain unproven even beside a contradictory `pass` status
+    and a later clean sweep. Refreshing nightly details retains the original
+    battery's unfinished disposition; later completion cannot regrade it green.
+    Full-bank local HTTP/process/filesystem execution under independent pressure
+    proves recipe execution, not live VM lifecycle or all eight canonical loads.
+    Snapshot eviction additionally requires both CP timestamps and either a
+    nonempty matching current capture token or the legacy upload-after-stop
+    proof. A later stop-completion/reconciliation timestamp must not invalidate
+    the current capture's ACK. Missing/stale/partial evidence retains every
+    local copy; offline SQL and isolated PostgreSQL proof do not regrade a
+    previously invalid live load or certify the fleet.
+33. A subprocess matrix gives each independent CLI input/value invocation its
+    own test and normal timeout. Do not make twelve cold starts share one
+    cumulative deadline, raise the timeout, drop a mode or weaken wire assertions.
+34. CP `health_ms` measures client HTTP round-trip, including a cached or live DB
+    probe, not event-loop scheduling. Do not relabel old fields into new evidence.
+    Preserve the 50 ms excess-health and 1,000 ms WebSocket budgets. W6 records the
+    actual worst socket and client gap-start time, including window edges; these
+    witnesses locate silence but cannot distinguish server delay from client pause.
+35. Snapshot-upload cancellation discards queued cache primers within the existing
+    one-second bound, but joins already-active writers before returning. A queued
+    backlog needs a deterministic barrier, not a timer during large filesystem I/O.
+    Keep cancellation errors, no-manifest publication and active-writer ownership
+    assertions; these fixture controls are not live-storage performance evidence.
+36. Cold-image warming fixtures control the existing memory-info input rather
+    than assume other CI jobs leave enough RAM. Keep real sparse extents, exact
+    data-byte reads and measured page-cache residency. A constrained-memory
+    counterpart must leave cold data untouched; do not lower production admission
+    thresholds or count this local policy fixture as a live resume speedup.
+    Hot-image fixtures populate only the three real data extents, not sparse
+    holes that can evict those extents under a bounded cgroup. Preserve the
+    256MiB image, 24MiB data, measured hot fraction and zero-read hot skip.
+37. A one-shot fixture host must await drive-sync planning before reading its
+    command queue. `completeMerge` starts that planner asynchronously; returning
+    from the merge does not mean every sync command is visible. Use the existing
+    `syncsFor` barrier before the pending handoff and host reports. Preserve the
+    five-second handoff deadline and all applied/current assertions.
+38. Inference token rows and their settlement outbox commit before asynchronous
+    period accrual finishes. After observing the expected tokens, wait for the
+    owned inference settlements to ship before comparing monetary totals.
+    Preserve the exact prices and test deadlines; neither visible token rows
+    nor an arbitrary change in the total proves settlement completion.
+39. Cache-race integration fixtures share a controlled monotonic clock across
+    queue budgets, cache age and admission overlays. Keep the 50ms caller budget
+    and real SQL/winner/loser assertions; slow fixture coordination must not
+    silently turn the functional cache test into an unrelated latency SLO.
+40. Queued cancellation shares the scheduler's snapshot/launch lock. HTTP200
+    `stopped` must never dispatch later; if launch wins, return202 and interrupt
+    the active worker instead. Offline regressions use real HTTP, status files
+    and an owned Unix process, not a live tenant or a passing fleet claim.
+41. Heap retention needs one real snapshot publication, not four heap walks in
+    one test watchdog. Seed three historical JSON files with distinct mtimes;
+    keep the four-candidate/keep-three boundary and assert exact survivors plus
+    the new snapshot's real JSC format. Existing deadlines remain unchanged.
+42. Latest-command fixtures allocate sandboxes in joined batches of four, with
+    histories generated in deterministic order before concurrent SQL. Preserve
+    all 44 sandboxes, the 40000-command background, query/plan comparisons and
+    default five-second setup watchdog; join every producer before cleanup.
+43. Full-server host-resume checks own an instrumented child through readiness,
+    request/audit drain and physical exit before deleting SQL fixtures. Boot and
+    independent fixture roots share the unchanged setup watchdog; child LCOV
+    reports join the normal CI coverage glob. Ready fixture hosts answer a real
+    certificate-verified HTTPS proxy on an ephemeral loopback port, rather than
+    racing the real health worker with unreachable example addresses. Preserve
+    all six authentication, host-confinement, scope and resume/read consumers.
 
 ## Running everything against a region
 
@@ -163,6 +312,16 @@ bun run test:flows:offline
 bun tests/test.ts recorder sandbox-lifecycle > /tmp/flow.mjs
 bun --no-env-file tests/test.ts run host-command-claims # owned migrated PostgreSQL required
 ```
+
+PR authors can request the existing isolated-lane live/dynamic battery with
+`test-live`, or include a preregistered performance comparison with `benchmark`.
+The candidate must already be deployed to that lane at its full commit SHA.
+See [the PR gate contract](../verify/giga/LOADLAB.md#pr-live-and-benchmark-feedback)
+for exact-source results, default coverage, exclusions and one-attempt behavior.
+
+`eval-honesty` uses the caller-selected `python3` without a login-shell PATH
+reset. Select Python 3.11 or newer before running it; macOS's bundled Python 3.9
+does not implement the evaluator's `unittest.TestCase.enterContext` fixtures.
 
 ### Read-only journey inventory
 

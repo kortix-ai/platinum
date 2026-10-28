@@ -1565,6 +1565,15 @@ const takeLiftoff = () => {
 // ── login / signup ────────────────────────────────────────────────
 // `launching`: signed in, the dashboard is mounting underneath and this
 // screen is the overlay flying the liftoff (`cold`: back from OAuth, no form).
+// `?next=/ptxp/app`: where a page that sent the user here to sign in wants
+// them back. Same-origin paths only (`/x`, never `//host` or a URL).
+function safeNext() {
+  try {
+    const n = new URLSearchParams(window.location.search).get('next');
+    return n && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/\\') ? n : null;
+  } catch { return null; }
+}
+
 function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const initialMode = (() => {
     const hash = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#/, '').toLowerCase();
@@ -1672,7 +1681,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
           // Carry the invite through the redirect, or the auto-accept on the
           // dashboard never sees it and the invitee lands in their personal
           // workspace with the invite still pending.
-          callbackURL: window.location.origin + '/dashboard' + (inviteCode ? '?invite=' + encodeURIComponent(inviteCode) : ''),
+          callbackURL: window.location.origin + (safeNext() ?? ('/dashboard' + (inviteCode ? '?invite=' + encodeURIComponent(inviteCode) : ''))),
         }),
       });
       const j = await r.json();
@@ -2176,6 +2185,16 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
           h('span', { className: 'truncate' }, label),
         ),
       ),
+    ),
+    // PTXP — the cloud-first dev surface (app/ptxp/app); a page, not a tab.
+    // Only for an org with PTXP (me.features.ptxpEnabled, flags.ptxp_enabled);
+    // for every other org it does not exist (the page answers 404).
+    me?.features?.ptxpEnabled && h('a', {
+      href: '/ptxp/app',
+      className: 'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 text-zinc-400 hover:text-zinc-100 flex-shrink-0',
+    },
+      h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico.shell?.()),
+      h('span', { className: 'truncate' }, 'PTXP'),
     ),
     // Docs — a nav-item-styled external link pinned below the scrollable
     // list (it's a page link, not a tab, so it lives outside `groups`)
@@ -5797,6 +5816,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   // this org. Most orgs sit at $0 with enforcement off; painting them red was a
   // false alarm on every Billing open.
   const alarm = enforced && out;
+  // Postpaid (an arrangement, set by Platinum): usage is debited but never
+  // blocked or stopped, so a negative balance is simply what the org owes.
+  const due = !!account?.postpaid && balanceUsd != null && balanceUsd < 0;
 
   // The two fields keep themselves legal instead of explaining the rule in prose.
   // Typing a threshold defaults the target to threshold + the minimum gap, and
@@ -5858,13 +5880,17 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
         className: 'ea pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 hidden sm:block',
         style: alarm ? WALLET_TONES.alarm : WALLET_TONES.ok,
       }, EaArt.wallet()),
-      cellLabel(h(React.Fragment, null, h('span', { className: alarm ? 'text-red-300' : 'text-violet-300' }, Ico.wallet()), h('span', { className: alarm ? 'text-red-200/80' : 'text-violet-200/80' }, 'Credit balance')), alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits')),
+      cellLabel(h(React.Fragment, null, h('span', { className: alarm ? 'text-red-300' : 'text-violet-300' }, Ico.wallet()), h('span', { className: alarm ? 'text-red-200/80' : 'text-violet-200/80' }, 'Credit balance')),
+        alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits'),
+        due && h('span', { className: 'badge b-stop text-[10px] normal-case tracking-normal' }, 'amount due')),
       h('div', { className: 'relative text-3xl tabular-nums leading-none ' + (alarm ? 'text-red-300' : 'text-white') },
         balanceUsd == null
           ? (acctErr ? '—' : skel('160px'))
           : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
       // A failed read is worth saying, because the number above is then a lie.
       acctErr && h('button', { type: 'button', onClick: loadAccount, className: 'text-[12px] text-amber-400/90 underline mt-2' }, 'Unavailable, retry'),
+      due && h('div', { className: 'relative text-[12px] text-zinc-400 mt-2 max-w-[22rem]' },
+        'Your sandboxes keep running. Pay with Buy credits, or add a card and turn on auto top-up to be charged automatically.'),
     ),
     h('div', { className: 'px-5 py-4 min-w-0' },
       cellLabel(notCharged ? 'Usage, last 30 days' : 'Spent, last 30 days',
@@ -9906,12 +9932,19 @@ function App() {
     key: 'login',
     launching, cold: launchCold,
     onAuthed: (o) => {
+      // Sent here to sign in (/ptxp/app): back there, not into the dashboard.
+      const next = safeNext();
+      if (next) { window.location.replace(next); return; }
       if (o?.launch) { setLaunchCold(false); setLaunching(true); }
       setSessionAuthed(true); setAuthedAt(Date.now());
     },
     onLaunchDone: () => { setLaunching(false); setLaunchCold(false); },
   }) : null;
 
+  // Already signed in, and asked to go back: go.
+  if (sessionAuthed && !launching && safeNext()) {
+    window.location.replace(safeNext());
+  }
   if (sessionAuthed === null) {
     return h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
   }

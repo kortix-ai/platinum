@@ -49,8 +49,15 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 	logf := func(format string, a ...any) {
 		log.Printf("[vold] chunked %s/%s: "+format, append([]any{r.VolumeID, r.CommitID}, a...)...)
 	}
+	var known func(volimg.SHA) (volimg.ChunkRef, bool)
+	if r.Known != nil {
+		known = func(s volimg.SHA) (volimg.ChunkRef, bool) {
+			k, ok := r.Known(vold.Sha(s))
+			return volimg.ChunkRef{Sha: volimg.SHA(k.Sha), Pack: volimg.SHA(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}, ok
+		}
+	}
 	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{
-		Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Catalog: cat, Shas: shas, Logf: logf,
+		Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Catalog: cat, Shas: shas, Logf: logf, Known: known,
 		Plan: volimg.ChunkPlanIn{
 			Blocks: blocks, Files: files, Dirty: r.Dirty,
 			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
@@ -72,11 +79,16 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 			},
 		},
 	})
+	stored := make([]vold.ChunkRef, len(res.Stored))
+	for i, k := range res.Stored {
+		stored[i] = vold.ChunkRef{Sha: vold.Sha(k.Sha), Pack: vold.Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}
+	}
 	return vold.ChunkedResult{
 		Recipes: res.Recipes, RawBlocks: res.RawBlocks, Packs: res.Packs,
 		NewChunks: res.NewChunks, DedupChunks: res.DedupChunks, WaitedChunks: res.WaitedChunks, CatalogErrors: res.CatalogErrors,
 		NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes,
 		PlanMs: res.PlanDur.Milliseconds(), WaitMs: res.WaitDur.Milliseconds(),
+		Stored: stored,
 	}, err
 }
 
@@ -115,8 +127,14 @@ func (r volCatRef) ref() (volimg.ChunkRef, error) {
 }
 
 // volCatalogTimeout bounds one catalog call: the catalog is a hint, and a
-// commit that waits longer stores its chunks without it.
-const volCatalogTimeout = 15 * time.Second
+// commit that waits longer stores its chunks without it. A call carries at
+// most volimg's catalogClaimMax chunks (or volCatalogStoredMax refs), which a
+// healthy catalog answers in well under a second; the control plane bounds
+// its own work per call to 3 s (apps/api/src/vol/chunks.ts).
+const volCatalogTimeout = 5 * time.Second
+
+// volCatalogStoredMax: refs per Stored report (a pack holds ~500).
+const volCatalogStoredMax = 512
 
 func (c volCatalog) Claim(ctx context.Context, org, volumeID, upload string, chunks []volimg.CatalogChunk, gone []volimg.SHA) ([]volimg.CatalogEntry, error) {
 	body := struct {
@@ -163,7 +181,7 @@ func (c volCatalog) Claim(ctx context.Context, org, volumeID, upload string, chu
 
 func (c volCatalog) Stored(ctx context.Context, org, volumeID, upload string, refs []volimg.ChunkRef) error {
 	for len(refs) > 0 {
-		n := min(len(refs), 4096)
+		n := min(len(refs), volCatalogStoredMax)
 		body := struct {
 			VolumeID string      `json:"volumeId"`
 			Upload   string      `json:"upload"`

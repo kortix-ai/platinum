@@ -44,7 +44,7 @@ defined here, not yet built.
      never a result.
 5. **Telemetry with every run.** Each scenario samples once per second:
    - **Host:** CPU, memory, disk and IO.
-   - **CP:** event-loop lag, RSS, DB pool in-use/wait, request rate, shed rate.
+   - **CP:** `/health` round-trip, RSS, DB pool in-use/wait, request rate, shed rate.
    - **DB:** active connections, slow queries.
    - **S3:** ops and bytes.
 
@@ -135,6 +135,20 @@ After a failed stop/start cycle, C3 retains every stop/start result and its real
 shed/error counts in `generator_invalid.lifecycle_failed`, then stops as INVALID.
 It never dirties a guest its own failed start left stopped or labels the resulting
 expected exec 409 a product error. Failed victim operations remain failures.
+C2 requires a confirmed stop for every member before offering a resume burst.
+A failed or timed-out stop invalidates the whole burst before publication,
+eviction or start; real errors and admission sheds remain recorded separately,
+with no successful-resume credit. Remote rounds require publication for every
+member and never substitute local resumes for missing remote evidence.
+An observed partial, failed or empty-memory upload is terminal for that
+publication window: a later SID-only completion cannot authorize eviction.
+This journal proof is window-scoped, not generation attestation. Missing
+publication is invalid generator evidence, not proof of RAM/process loss;
+independently observed state loss still fails.
+Arming a RAM/process proof clears the previous probe's PID publication before
+launching its replacement. A stale PID file cannot satisfy readiness for a new
+process; a failed reset or unpublished replacement remains failed preparation.
+This does not forgive a previously observed RAM or process loss.
 C6 rotates create/delete churn independently of its every-40th-arrival selector;
 otherwise 2/8-box rounds concentrate every churn request in one tenant.
 
@@ -486,19 +500,19 @@ Each scenario lists:
   - bytes in = bytes out per stream (sha);
   - stream gap/stall count;
   - CP CPU per MB;
-  - the event-loop lag;
+  - `/health` round-trip and excess over idle;
   - other ops' latency.
 - **Pass:**
   - no lost or reordered byte;
   - no stall over 1 s;
-  - CP event-loop lag p99 under 50 ms;
+  - `/health` p99 minus idle p50 under 50 ms;
   - unrelated GET p99 ≤ 1.5× solo.
 - **As built:** one box per org, so the write limit isn't what is measured. Per box:
   - 2 output streams of 100-byte numbered lines (twin 1 MB/s each, small 256 KB/s), read over SSE (`/processes/:h/stream`). The sha is checked against the regenerated expected stream, and ring `dropped` is checked too.
   - A `sha256sum` stdin sink fed ordered random chunks (twin 8/s × 4 KiB). A 429 re-sends the same chunk, so order holds.
   - A PTY `cat` echoing the words it is sent.
   - The 50/s write budget becomes 10 writes/s per org. That is the gap a stdin-heavy agent hits on prod.
-  - Event-loop lag is `/health` p99 minus its idle p50. The CP exposes no lag metric, and `/health` is answered from the loop.
+  - `health_excess_p99_ms` is `/health` p99 minus its idle p50. It includes changes in network, request handling and the cached-or-live DB probe, not an independently measured event-loop delay.
 - **Results:**
   - Dev small, 2026-10-16, 1 box, 30 s:
     - 15.4 MB streamed, byte-exact;
@@ -507,12 +521,12 @@ Each scenario lists:
     - 47/47 PTY echoes back;
     - unrelated GET p99 258 vs 248 ms solo, across the internet.
 
-    The first run's absolute /health threshold failed on network latency, not the CP (60 ms idle from the bench to Dev). It is now lag-based.
+    The first run's absolute /health threshold failed on network latency, not the CP (60 ms idle from the bench to Dev). It now uses excess health round-trip over idle.
   - **Twin, 2026-10-17, FAIL (real):**
     - Each 1 MB/s stream arrived at 38.5 of 60 MB; the rest was `dropped` by the guest ring. The cause is a ~640 KB/s per-stream SSE ceiling: 64 KiB per poll plus a 100 ms nap (fixed on main by #1690).
-    - CP event-loop lag p99 155 ms; unrelated GET p99 15 → 43 ms.
+    - `/health` excess p99 155 ms (previously misnamed event-loop lag); unrelated GET p99 15 → 43 ms.
     - Stdin (409 chunks per box) and PTY were exact.
-  - **Load lane, 2026-10-18, 2 runs, same failure:** 613 MB moved, lag p99 246–326 ms, unrelated GET p99 2.0–2.5x.
+  - **Load lane, 2026-10-18, 2 runs, same failure:** 613 MB moved, `/health` excess p99 246–326 ms, unrelated GET p99 2.0–2.5x. Correcting the metric's name does not change these historical verdicts.
 
 **L9 `load.api_read_saturation`** (built, `checks_load_cp.py`)
 - **Why:**
@@ -524,7 +538,7 @@ Each scenario lists:
   - read and write p99;
   - DB pool wait;
   - slow queries (seq scans);
-  - CP RSS and event-loop lag.
+  - CP RSS and `/health` round-trip.
 - **Pass:**
   - write p99 ≤ 1.5× solo under the read load;
   - no seq scan on a hot table;
@@ -836,7 +850,7 @@ Each scenario lists:
 - **Load:** cut the CP for 20 s while L3 runs with SDK-like retry clients (exponential backoff, jitter), then restore.
 - **Measure:**
   - time to full service;
-  - peak CP event-loop lag;
+  - peak CP `/health` round-trip;
   - DB pool saturation;
   - shed counts;
   - reconnects per host.

@@ -20,6 +20,16 @@ const (
 
 	CommitFreezeHold = 10 * time.Second
 	PauseFreezeHold  = 30 * time.Second
+	// GuestFreezeTimeout bounds the guest's answer to a freeze: its syncfs
+	// of the volume (writers keep going) and then FIFREEZE. A guest under a
+	// sustained writer takes more than the hold for that, and the hold only
+	// starts once FIFREEZE returns, so the two are separate.
+	GuestFreezeTimeout = 30 * time.Second
+	// PauseFreezeTimeout bounds a pause freeze from its call to the guest's
+	// answer, wait for freezeMu included: the stop that asks for it gives
+	// up after 15 s and runs on as if the volume were never frozen, so one
+	// that lands later would be held by nobody.
+	PauseFreezeTimeout = 12 * time.Second
 
 	GuestCap = "vol1"
 )
@@ -76,7 +86,44 @@ type Policy struct {
 	// commit's blocks into L1 in the background (prewarm.go), ahead of the
 	// guest's first walk and full read.
 	Prewarm bool `json:"prewarm,omitempty"`
+	// Durability is what a guest flush (fsync, FUA) waits for on a
+	// read/write mount (flushdur.go): "commit" (absent: the host default,
+	// PT_VOL_FLUSH_DURABILITY, else commit) acks at once and the data is
+	// durable with the next commit; "node" acks once the overlay is on this
+	// host's disk; "peer" also once the blocks and a flush manifest are on
+	// the regional L2 (S3 without one).
+	Durability string `json:"durability,omitempty"`
+	// AsyncIndex (a single-writer mount: a root disk or an exclusive data
+	// volume, ptxp-v2 P1, behind the control plane's flag): a commit is
+	// accepted once its blocks and image.json are durable, with no file
+	// index (CommitReq.IndexPending). The index is built afterwards, in
+	// commit order, and reported on its own (asyncindex.go). A failed or
+	// too-large index never fails a save, holds a stop or refuses a start.
+	// A drive-log, chunked or sub_path mount ignores it (their commits need
+	// the index to be merged or logged).
+	AsyncIndex bool `json:"asyncIndex,omitempty"`
+	// The work RPO (ptxp-v2 section 2, "RPO for work"), for a single-writer
+	// mount. Zero turns each part off.
+	//   RpoAlertS: past this many seconds with a write not yet in a commit,
+	//   alert vold.rpo_breach (at most once an hour per mount).
+	//   BackpressureS / BackpressureBytes: past this many seconds unsaved,
+	//   or this many dirty bytes, the device's writes are slowed (never
+	//   failed) until a commit lands (backpressure.go).
+	RpoAlertS         int64 `json:"rpoAlertS,omitempty"`
+	BackpressureS     int64 `json:"backpressureS,omitempty"`
+	BackpressureBytes int64 `json:"backpressureBytes,omitempty"`
+	// ReportSave puts the mount in the heartbeat's volSave list (its dirty
+	// bytes and the age of its oldest unsaved write), so the control plane
+	// can show and enforce its RPO between commits.
+	ReportSave bool `json:"reportSave,omitempty"`
 }
+
+// Flush durability levels (Policy.Durability).
+const (
+	DurabilityCommit = "commit"
+	DurabilityNode   = "node"
+	DurabilityPeer   = "peer"
+)
 
 // VolCapability is the host's volume capability (heartbeat volV). 2 adds
 // inline commit metadata, the meta-flushed and blocks-flushed reports, GET
@@ -106,8 +153,11 @@ type Policy struct {
 // 11: node share moves (P7): a memory image records its mounted shares in
 // the S3 sidecar (vol-shares.json), and one whose share is served here from
 // another replica of the same volume resumes (its relay is mounted again at
-// once) instead of cold-booting.
-const VolCapability = 11
+// once) instead of cold-booting. 12 (ptxp-v2 P1): policy.asyncIndex (a
+// commit may arrive with indexPending and no index; the host reports the
+// index later through POST vol/commits/:id/index), the RPO policy
+// (rpoAlertS, backpressureS, backpressureBytes) and the heartbeat's volSave.
+const VolCapability = 12
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).
@@ -179,6 +229,17 @@ type VolMount struct {
 	// this device (vda) instead of a template copy, and the guest never
 	// mounts it through the volume verbs (the kernel mounts it as /).
 	Root bool `json:"root,omitempty"`
+	// Exclusive marks the volume's one writer (the PTXP v2 work volume): the
+	// control plane re-points it at head on every boot, so it is never pulled
+	// after one, and it commits on a root disk's cadence (Policy carries it).
+	Exclusive bool `json:"exclusive,omitempty"`
+	// DeviceBytes (a root disk only): the size the device is built at when
+	// the image is smaller. The new space is holes, so nothing is stored for
+	// it, and the guest's filesystem stays at its own size: it can then grow
+	// online into the space (host-agent disk_grow.go) without the device
+	// changing size, which a ublk device cannot do on the hosts' kernel 6.8
+	// (UBLK_U_CMD_UPDATE_SIZE is 6.16+). The image never shrinks.
+	DeviceBytes int64 `json:"deviceBytes,omitempty"`
 	// Drive: a read/write mount of a drive-mode volume. The control plane
 	// catches it up with head file by file (volume.sync), without unmounting
 	// it, so nothing else swaps its disk to catch it up.
@@ -248,6 +309,11 @@ type CommitStats struct {
 	// RemovedCopies (IndexResult.Removed) go to the merge job with the
 	// commit: a commit that carries any is never a noop or foreign-only.
 	RemovedCopies []RemovedCopy `json:"removed_copies,omitempty"`
+	// ResubmitOf: this commit is the mount's resubmission of a side commit
+	// whose merge job failed (the first one, through any resubmissions in
+	// between): a copy of the mount's image under a new id, whose entries
+	// keep the vids of the commits that wrote them.
+	ResubmitOf string `json:"resubmit_of,omitempty"`
 }
 
 // Holder is a guest process that keeps a mount busy.
@@ -315,6 +381,28 @@ type CommitReq struct {
 	// another mount's change brought in, and merging each of those (one per
 	// receiver per change) is merge work that changes nothing.
 	ForeignOnly bool `json:"foreignOnly,omitempty"`
+	// IndexPending (Policy.AsyncIndex): IndexSha is empty and the file index
+	// follows (IndexCP.CommitIndexed). The control plane takes such a commit
+	// only as a fast-forward of a single-writer mount; anything else is
+	// refused with index_required and the mount indexes inline again.
+	IndexPending bool `json:"indexPending,omitempty"`
+}
+
+// IndexReport is the file index of a commit accepted without one
+// (CommitReq.IndexPending): index.bin and its pages are in S3 when it is sent.
+type IndexReport struct {
+	VolumeID     string `json:"volumeId"`
+	IndexSha     string `json:"indexSha"`
+	LogicalBytes int64  `json:"logicalBytes"`
+	FileCount    int64  `json:"fileCount"`
+	ChangedPaths int    `json:"changedPaths"`
+	DeletedPaths int    `json:"deletedPaths"`
+}
+
+// IndexCP reports late indexes. A CPClient that lacks it never commits
+// without an index.
+type IndexCP interface {
+	CommitIndexed(ctx context.Context, commitID string, r IndexReport) error
 }
 
 type CommitResp struct {
@@ -651,6 +739,8 @@ type ChunkedReq struct {
 	Base   map[int64]Sha
 	// Files are the commit's changed regular files (IndexResult.Files).
 	Files []FileExtents
+	// Known looks up a chunk an earlier try of this commit stored.
+	Known func(Sha) (ChunkRef, bool)
 }
 
 // ChunkedResult describes a format 2 write.
@@ -659,6 +749,15 @@ type ChunkedResult struct {
 	NewChunks, DedupChunks, WaitedChunks, CatalogErrors int
 	NewBytes, UploadedBytes                             int64
 	PlanMs, WaitMs                                      int64
+	// Stored are the chunks the write stored, set even when it fails.
+	Stored []ChunkRef
+}
+
+// ChunkRef is where a format 2 write stored one chunk (volimg.ChunkRef).
+type ChunkRef struct {
+	Sha, Pack                 Sha
+	Off                       uint64
+	Stored, FrameRaw, At, Raw uint32
 }
 
 // IndexBuilder turns a frozen image plus its dirty ranges into the commit's
@@ -693,6 +792,7 @@ var (
 	ErrNotFound       = errors.New("vold: mount not found")
 	ErrGenerationGone = coded("generation_gone", "the unflushed generation to reopen is no longer on this host")
 	ErrFenced         = coded("mount_fenced", "this generation of the mount is no longer its writer: the sandbox was started elsewhere")
+	ErrVolumeDeleted  = &CodedError{Code: "volume_not_found", Msg: "the mount's volume was deleted; its writes can no longer be saved"}
 	ErrClosed         = errors.New("vold: mount closed")
 	ErrNoIndexer      = errors.New("vold: no index builder configured")
 	ErrStoreDisabled  = errors.New("vold: object storage is not configured")

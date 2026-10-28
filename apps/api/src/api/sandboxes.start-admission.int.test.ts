@@ -11,13 +11,13 @@
 // against real Postgres; a stand-in host agent finishes each sandbox.start after a
 // short while, which is what frees a slot.
 
-import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { K, resetConfig, setConfig } from '../config';
-import { _resetStartAdmissionForTests } from '../startAdmission';
+import { _resetStartAdmissionForTests, defaultAdmissionDeps } from '../startAdmission';
 import { sandboxesRoute } from './sandboxes';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -27,7 +27,7 @@ const hostIds: string[] = [];
 const sbxIds: string[] = [];
 const BY = 'start-admission.int';
 const KEYS = [K.START_ADMISSION_QUEUE, K.START_ADMISSION_SLOTS, K.START_ADMISSION_SLOTS_SATURATED,
-  K.START_ADMISSION_WAIT_MS, K.START_ADMISSION_MAX_QUEUE, K.START_RELOCATE_ON_CAPACITY];
+  K.START_ADMISSION_WAIT_MS, K.START_ADMISSION_MAX_QUEUE, K.START_RELOCATE_ON_CAPACITY, K.RESUME_FLAP_HOST_CAP];
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
@@ -141,6 +141,82 @@ describe('resident /start on a CPU-saturated host', () => {
     expect(await state(id)).toBe('stopped');
   });
 
+  dbTest('new waiters do not count as active starts in a cached load view', async () => {
+    await setFlags({ on: true, saturated: 1 });
+    const h = await host(98);
+    const ids = [await stopped(h), await stopped(h)];
+    const originalLoad = defaultAdmissionDeps.load;
+    const originalSleep = defaultAdmissionDeps.sleep;
+    // This is a cache/exclusion race, not a 50ms SQL latency assertion. Share
+    // one controlled clock across queue budgets, load-cache age and overlays.
+    let now = Math.floor(performance.now());
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    let signalFirst!: () => void, signalSecond!: () => void, signalRead!: () => void;
+    const firstEntered = new Promise<void>(resolve => { signalFirst = resolve; });
+    const bothQueued = new Promise<void>(resolve => { signalSecond = resolve; });
+    const firstReadDone = new Promise<void>(resolve => { signalRead = resolve; });
+    let signalWinner!: () => void;
+    const winnerReady = new Promise<void>(resolve => { signalWinner = resolve; });
+    let watchdog!: ReturnType<typeof setTimeout>;
+    const progress = new Promise<never>((_, reject) => {
+      watchdog = setTimeout(() => reject(new Error('cached-load admission made no progress')), 3000);
+    });
+    const requests: ReturnType<typeof start>[] = [];
+    const launch = (id: string) => {
+      requests.push(Promise.resolve(start(id, '?wait_timeout_ms=50')).then(response => {
+        if (response.status === 200) signalWinner();
+        return response;
+      }));
+    };
+    let initial = true;
+    try {
+      defaultAdmissionDeps.sleep = () => new Promise(resolve => setTimeout(resolve, 0));
+      // Order real database reads: the first snapshot excludes only the first
+      // caller, while the second must exclude both callers now waiting.
+      defaultAdmissionDeps.load = async (hostId, exclude) => {
+        if (hostId !== h) return originalLoad(hostId, exclude);
+        if (initial && exclude.length === 1 && exclude[0] === ids[0]) {
+          initial = false;
+          signalFirst();
+          await bothQueued;
+          try { return await originalLoad(hostId, exclude); }
+          finally { signalRead(); }
+        }
+        if (exclude.includes(ids[0]) && exclude.includes(ids[1])) {
+          signalSecond();
+          await firstReadDone;
+        }
+        return originalLoad(hostId, exclude);
+      };
+      launch(ids[0]);
+      await Promise.race([firstEntered, progress]);
+      launch(ids[1]);
+      await Promise.race([winnerReady, progress]);
+      now += 50; // The remaining caller exhausts the original, unchanged budget.
+      const responses = await Promise.all(requests);
+      expect(responses.map(response => response.status).sort()).toEqual([200, 503]);
+      expect(await responses.find(response => response.status === 503)!.json())
+        .toMatchObject({ reason: 'start_queue_timeout', queued_ms: 50 });
+      const winner = ids[responses.findIndex(response => response.status === 200)];
+      const loser = ids.find(id => id !== winner)!;
+      expect(await state(winner)).toBe('starting');
+      expect(await state(loser)).toBe('stopped');
+      const [allocation] = await pg!`SELECT cpu_allocated FROM hosts WHERE id=${h}`;
+      expect(Number(allocation.cpu_allocated)).toBe(2);
+      const commands = await pg!`SELECT sandbox_id,op FROM host_commands
+        WHERE sandbox_id IN (${ids[0]},${ids[1]}) AND status IN ('pending','in_progress')`;
+      expect([...commands]).toEqual([{ sandbox_id: winner, op: 'sandbox.start' }]);
+    } finally {
+      signalSecond();
+      signalRead();
+      defaultAdmissionDeps.load = originalLoad;
+      defaultAdmissionDeps.sleep = originalSleep;
+      clock.mockRestore();
+      clearTimeout(watchdog);
+      await Promise.allSettled(requests);
+    }
+  }, 10_000);
+
   dbTest('flag ON: a storm of 6 starts at 98% CPU is queued through 2 slots and every start is admitted — no 503', async () => {
     await setFlags({ on: true, saturated: 2 });
     const h = await host(98);
@@ -197,6 +273,50 @@ describe('resident /start on a CPU-saturated host', () => {
     expect(await res.json()).toMatchObject({ code: 'capacity', reason: 'start_queue_full' });
     expect(Date.now() - t0).toBeLessThan(1_000);
     expect((await waiter).status).toBe(503);                 // nobody freed the slot: its wait ran out
+  }, 15_000);
+
+  dbTest('the caller admission budget is not spent twice when the relocation hop cap keeps a refused source', async () => {
+    await setFlags({ on: true, saturated: 1, waitMs: 5_000 });
+    const h = await host(98);
+    const busy = await stopped(h);
+    expect((await start(busy)).status).toBe(200);
+    const id = await stopped(h);
+    const generation = '1786663000123-0123456789abcdef0123456789abcdef';
+    const prefix = `snapshots/vms/${id}/generations/${generation}`;
+    await pg!`
+      UPDATE sandboxes SET
+        snap_refs_bucket = 'platinum-test',
+        snap_refs_rootfs_key = ${`${prefix}/rootfs.manifest`}, snap_refs_rootfs_size = ${2 * 1024 ** 3},
+        snap_refs_mem_key = ${`${prefix}/memory.manifest`}, snap_refs_mem_size = ${1024 ** 3},
+        snap_refs_sidecar_key = ${`${prefix}/sidecar.tar`}, snap_refs_sidecar_size = 4096,
+        snap_refs_descriptor_key = ${`${prefix}/resume-v2.json`}, snap_refs_descriptor_etag = 'descriptor-etag',
+        snap_refs_generation = ${generation}, snap_refs_uploaded_at = now()
+      WHERE id = ${id}`;
+    for (const hostId of [h, await host(98), await host(98)]) {
+      await makeHostCommand(pg!, { hostId, sandboxId: id }, { op: 'sandbox.start', status: 'done' });
+    }
+    await setConfig(K.RESUME_FLAP_HOST_CAP, 3, BY);
+    await setConfig(K.START_RELOCATE_ON_CAPACITY, true, BY);
+    try {
+      const waitMs = 1_200;
+      const began = performance.now();
+      const res = await start(id, `?wait_timeout_ms=${waitMs}`);
+      const elapsed = performance.now() - began;
+      expect(res.status).toBe(503);
+      expect(res.headers.get('retry-after')).toBe('5');
+      expect(await res.json()).toMatchObject({ code: 'capacity', state: 'stopped', reason: 'start_queue_timeout' });
+      // Allow DB/poll scheduling overhead, but not another full caller budget.
+      expect(elapsed).toBeLessThan(waitMs + 800);
+      const [sandbox] = await pg!`SELECT state, host_id FROM sandboxes WHERE id = ${id}`;
+      expect(sandbox).toMatchObject({ state: 'stopped', host_id: h });
+      const [allocation] = await pg!`SELECT cpu_allocated AS cpu FROM hosts WHERE id = ${h}`;
+      expect(allocation.cpu).toBe(2);
+      const [pending] = await pg!`SELECT count(*)::int AS n FROM host_commands
+        WHERE sandbox_id = ${id} AND status IN ('pending', 'in_progress')`;
+      expect(pending.n).toBe(0);
+    } finally {
+      await setConfig(K.START_RELOCATE_ON_CAPACITY, false, BY);
+    }
   }, 15_000);
 
   dbTest('allocation still applies: a host with no vCPU left refuses even an admitted start', async () => {

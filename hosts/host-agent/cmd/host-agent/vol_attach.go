@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -483,15 +484,68 @@ func volAbortBootReport(sandboxID, why string) {
 	}
 }
 
+// volReportRetryDelays space the attempts of a device-close report
+// (unflushed, unmounted): nothing resends it, and lost, the row keeps what it
+// said before. A refusal (4xx) is final; a CP that is down or failing (5xx,
+// timeout, connection) is asked again, within volReportBudget. An unflushed
+// one only while the daemon still holds the mount unflushed: once its drain
+// lands the daemon reports the mount itself, and a late unflushed from here
+// would undo that report.
+var (
+	volReportRetryDelays = []time.Duration{2 * time.Second, 5 * time.Second}
+	volReportBudget      = 30 * time.Second
+)
+
 func volReport(sandboxID, mountID string, r vold.MountReport) {
 	if len(r.Error) > 1000 {
 		r.Error = r.Error[:1000]
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := volReportFn(ctx, mountID, r); err != nil {
-		log.Printf("[host-agent] %s: report mount %s %s: %v", sandboxID, mountID, r.State, err)
+	retry := r.State == "unflushed" || r.State == "unmounted"
+	end := time.Now().Add(volReportBudget)
+	for i := 0; ; i++ {
+		wait := 15 * time.Second
+		if left := time.Until(end); left < wait {
+			wait = left
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		err := volReportFn(ctx, mountID, r)
+		cancel()
+		if err == nil {
+			return
+		}
+		var se *httpStatusError
+		if !retry || i >= len(volReportRetryDelays) || (errors.As(err, &se) && se.status < 500) ||
+			time.Until(end) <= volReportRetryDelays[i] {
+			log.Printf("[host-agent] %s: report mount %s %s: %v", sandboxID, mountID, r.State, err)
+			return
+		}
+		time.Sleep(volReportRetryDelays[i])
+		if r.State == "unflushed" && !volMayStillBeUnflushed(sandboxID, mountID, r.Generation) {
+			log.Printf("[host-agent] %s: report mount %s unflushed: %v; the daemon reports it now", sandboxID, mountID, err)
+			return
+		}
 	}
+}
+
+// volMayStillBeUnflushed: the daemon has not said that this generation of the
+// mount drained (it still lists it unflushed, or could not be asked).
+func volMayStillBeUnflushed(sandboxID, mountID string, gen int) bool {
+	c := volClient()
+	if c == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), volListTimeout())
+	defer cancel()
+	ms, err := c.Mounts(ctx, sandboxID)
+	if err != nil {
+		return true
+	}
+	for _, m := range ms {
+		if m.MountID == mountID && m.Generation == gen {
+			return m.Unflushed
+		}
+	}
+	return false
 }
 
 func volParseMounts(raw json.RawMessage) []vold.VolMount {
@@ -529,6 +583,7 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.mount":    volCmdMount,
 	"volume.unmount":  volCmdUnmount,
 	"volume.commit":   volCmdCommit,
+	"volume.status":   volCmdStatus,
 	"volume.pull":     volCmdPull,
 	"volume.sync":     volCmdSync,
 	"volume.logapply": volCmdLogApply,
@@ -540,6 +595,8 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.share.detach":  volCmdShareDetach,
 
 	"volume.prewarm": volCmdPrewarm,
+	// ptxp-v2 P1: build the file index of a commit accepted without one.
+	"volume.index": volCmdIndex,
 }
 
 // volFlushL2Max bounds one volume.flush_l2 command.
@@ -822,12 +879,16 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 				log.Printf("[host-agent] %s: close mount %s: %v", p.SandboxID, p.MountID, cerr)
 			}
 			if cr.Dropped != "" {
-				// A tree too large to index: no retry saves it, so the detach
-				// goes through and the volume keeps its last commit.
-				volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unmounted", Code: vold.TreeTooLargeCode, Error: cr.Dropped})
+				// No retry saves it (the volume was deleted), so the detach
+				// goes through and the mount ends.
+				volReport(p.SandboxID, p.MountID, cr.DroppedReport(mi.Generation))
 				return map[string]any{"finalCommit": nil, "warning": cr.Dropped}, nil
 			}
-			volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unflushed", Error: "final commit failed; retrying: " + err.Error()})
+			dirty := cr.DirtyBytes
+			if dirty == 0 {
+				dirty = mi.DirtyBytes
+			}
+			volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unflushed", DirtyBytes: dirty, Error: "final commit failed; retrying: " + err.Error()})
 			return nil, &vold.CodedError{Code: "commit_failed", Msg: err.Error(), Retryable: true}
 		}
 		res.Ref, res.HeadRef = nil, nil
@@ -854,6 +915,56 @@ var errVolMountGone = &vold.CodedError{Code: "mount_gone", Msg: "the mount was d
 
 func volBusy(holders []vold.Holder) error {
 	return &vold.CodedError{Code: "volume_busy", Msg: "there are open files preventing the operation", Holders: holders}
+}
+
+// volCmdStatus answers, read-only, whether this host still holds a mount:
+// what the daemon knows of it (any generation) and what of it is on disk.
+// The control plane asks before it releases a stopped sandbox's root disk
+// whose close never reached it: only a host that holds nothing of the mount
+// lets it go (known false, onDisk empty).
+// volStatusIDRe is a mount id: it becomes a path under the data dir.
+var volStatusIDRe = regexp.MustCompile(`^vm_[0-9A-Za-z]{10,40}$`)
+
+func volCmdStatus(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		MountID string `json:"mountId"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || !volStatusIDRe.MatchString(p.MountID) {
+		return nil, fmt.Errorf("volume.status: invalid payload")
+	}
+	c := volClient()
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	out := map[string]any{"mountId": p.MountID, "known": false}
+	mi, err := c.Mount(ctx, p.MountID, 0)
+	switch {
+	case errors.Is(err, vold.ErrNotFound):
+	case err != nil:
+		return nil, err
+	default:
+		out["known"] = true
+		out["generation"] = mi.Generation
+		out["closed"] = mi.Closed
+		out["clean"] = mi.Clean
+		out["unflushed"] = mi.Unflushed
+		out["dirtyBytes"] = mi.DirtyBytes
+		out["lastCommitId"] = mi.LastCommitID
+		if mi.LastError != "" {
+			out["lastError"] = mi.LastError
+		}
+	}
+	// Generations on disk, including any the daemon has not loaded (yet).
+	var onDisk []string
+	ents, err := os.ReadDir(filepath.Join(volDataDir(), "mounts", p.MountID))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("volume.status: %w", err)
+	}
+	for _, e := range ents {
+		onDisk = append(onDisk, e.Name())
+	}
+	out["onDisk"] = onDisk
+	return out, nil
 }
 
 func volCmdCommit(ctx context.Context, payload json.RawMessage) (any, error) {
@@ -1354,15 +1465,19 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 			portable = false
 		}
 		dropped := ""
+		var cr vold.CloseResult
+		dirty := m.DirtyBytes
 		if c != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			var err error
 			if m.View {
 				_, err = c.CloseStoppedForResume(ctx, m.MountID, m.Generation)
 			} else {
-				var cr vold.CloseResult
 				cr, err = c.CloseFull(ctx, m.MountID, m.Generation, false, false, true)
 				dropped = cr.Dropped
+				if cr.DirtyBytes > 0 {
+					dirty = cr.DirtyBytes
+				}
 			}
 			cancel()
 			if err != nil {
@@ -1394,14 +1509,14 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		// vol-meta's NotFrozen says. Reported unflushed, the row stayed so
 		// for good, refusing the volume's delete and paging.
 		if dropped != "" {
-			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation, Code: vold.TreeTooLargeCode, Error: dropped})
+			volReport(s.sandboxID, m.MountID, cr.DroppedReport(m.Generation))
 		}
 		if !flushed {
 			why := "final commit at stop failed; retrying"
 			if notFrozen {
 				why = "final commit at stop failed (the guest filesystem could not be frozen either); retrying, and the sandbox resumes with a cold boot"
 			}
-			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, Error: why})
+			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, DirtyBytes: dirty, Error: why})
 		}
 	}
 	if b, err := json.MarshalIndent(metas, "", " "); err == nil {
@@ -1439,8 +1554,11 @@ func volFinalCommit(sandboxID string, guestAlive bool) map[string]bool {
 
 // volCloseAll closes every device of a sandbox whose VM is down. A mount that
 // is still dirty keeps retrying its commit; orphan marks one whose sandbox is
-// gone, so the retry goes through the merge path.
-func volCloseAll(sandboxID string, orphan bool) {
+// gone, so the retry goes through the merge path. It returns the mounts it
+// left unflushed: sandbox.delete's completion carries them (volUnflushed), so
+// the CP marks those rows unflushed before it ends the sandbox's mounts even
+// when the report below was lost.
+func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
 	// Node shares: the VM is down, so its socket goes. A stopped or paused
 	// sandbox keeps its sessions (a memory resume here resumes them); a gone
 	// one ends them and leaves the registry.
@@ -1452,8 +1570,9 @@ func volCloseAll(sandboxID string, orphan bool) {
 	c := volClient()
 	if c == nil || !volMayHaveMounts(sandboxID) {
 		volStopHelperListener(sandboxID)
-		return
+		return nil
 	}
+	var unflushed []volUnflushedMount
 	for _, m := range volSandboxMounts(sandboxID) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		cr, err := c.CloseFull(ctx, m.MountID, m.Generation, false, orphan, true)
@@ -1463,7 +1582,7 @@ func volCloseAll(sandboxID string, orphan bool) {
 			log.Printf("[host-agent] %s: close %s: %v", sandboxID, m.MountID, err)
 		}
 		if cr.Dropped != "" {
-			volReport(sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation, Code: vold.TreeTooLargeCode, Error: cr.Dropped})
+			volReport(sandboxID, m.MountID, cr.DroppedReport(m.Generation))
 			continue
 		}
 		// The generation rides along: a boot that already re-pointed the
@@ -1472,7 +1591,10 @@ func volCloseAll(sandboxID string, orphan bool) {
 		if flushed || m.ReadOnly {
 			volReport(sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation})
 		} else {
-			volReport(sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, Error: "final commit failed; retrying"})
+			u := volUnflushedMount{MountID: m.MountID, Generation: m.Generation, SandboxID: sandboxID, DirtyBytes: m.DirtyBytes,
+				Closed: true, Error: "final commit failed; retrying"}
+			unflushed = append(unflushed, u)
+			volReport(sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, DirtyBytes: u.DirtyBytes, Error: u.Error})
 		}
 	}
 	if orphan {
@@ -1492,6 +1614,7 @@ func volCloseAll(sandboxID string, orphan bool) {
 		cancel()
 	}
 	volStopHelperListener(sandboxID)
+	return unflushed
 }
 
 // volFinalCommitAndClose is volFinalCommit then volCloseAll.
@@ -1728,11 +1851,32 @@ func volPullAfterRestore(sandboxID string, metas []volMeta) {
 	}
 }
 
+// volBootPullTargets are the mounts of a cold boot that a pull brings to head
+// afterwards: git-mode mounts. A drive-mode mount (read/write, or a read-only
+// view) is caught up in place by the control plane's volume.sync (a pull
+// would unmount a read/write one in the guest until its commit merged, and
+// the guest's writes meanwhile would land in the bare directory on its root
+// disk), and a root disk or an exclusive mount (opened at head, the volume's
+// one writer) is never pulled.
+func volBootPullTargets(mounts []vold.VolMount) []vold.VolMount {
+	var out []vold.VolMount
+	for _, m := range mounts {
+		if m.Root || m.Exclusive || m.Drive || m.View {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
 // volPullToHead pulls each mount of a boot to the volume's head, for a boot
 // whose devices opened at a head read before the old guest's final commit.
 // A pull of a mount already at head is a lookup and nothing else.
 func volPullToHead(sandboxID string, mounts []vold.VolMount) {
 	for _, m := range mounts {
+		if m.Root || m.Exclusive {
+			continue // one writer, opened at head: never pulled
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		out, err := volPull(ctx, sandboxID, m.MountID, nil)
 		cancel()

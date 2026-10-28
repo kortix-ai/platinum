@@ -9,7 +9,7 @@ import { and, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommitIntents, volumeMergeJobs } from '../db/schema';
 import { newCommitId, normalizeVolPath, apiPath } from './paths';
-import { beginIntent, commitById, finishIntent, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
+import { beginIntent, commitById, finishIntent, indexPending, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
 import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
 import { headKey, waitUntil } from './events';
@@ -63,6 +63,7 @@ export async function awaitMerge(volumeId: string, jobId: string, commitId: stri
 async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecord, commitId: string) => Promise<MutationResult>, preset?: { base: CommitRecord; commitId: string; uploadIntent?: boolean }, adding = 0, onHead?: CommitRecord): Promise<CommitResultApi & { extra: MutationResult }> {
   const t0 = Date.now();
   const base = preset?.base ?? onHead ?? await headOf(vol);
+  assertIndexed(base); // the gateway applies a write to its base's index
   const commitId = preset?.commitId ?? newCommitId();
   const gw = await ensureGateway(vol);
   // An upload commit was budgeted (and its intent opened) when it was
@@ -384,7 +385,7 @@ const UPLOAD_SPREAD = 2;
  */
 export const UPLOAD_LEASE_MS = 16 * 60_000;
 const UPLOAD_LEASE_RENEW_MS = 10 * 60_000;
-const UPLOAD_MAX_LIFETIME_MS = 2 * 3_600_000 + 60_000;
+export const UPLOAD_MAX_LIFETIME_MS = 2 * 3_600_000 + 60_000;
 const BLOCK_BYTES = 1_048_576;
 
 /**
@@ -649,5 +650,20 @@ export async function refForRead(vol: VolumeRecord, at: string | undefined): Pro
   const { resolveRef } = await import('./service');
   const c = await resolveRef(vol, at);
   if (!c) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(at ?? 'head')}`, { ref: at ?? 'head' });
+  assertIndexed(c);
   return c;
+}
+
+/**
+ * The files API reads a commit's file index. A commit accepted without one
+ * (ptxp-v2 P1) is answered 409 index_pending until its host reports it
+ * (usually seconds; vold retries a failed index with a backoff): its data is
+ * saved, only this view of it waits.
+ */
+export function assertIndexed(c: CommitRecord): void {
+  if (indexPending(c)) {
+    // On demand: a read waiting on it asks a host to build it now.
+    void import('./lateIndex').then((m) => m.kickIndex(c, { onDemand: true })).catch(() => {});
+    throw new VolConflict(409, 'index_pending', `the file index of commit ${c.id} is still being built; the data is saved. Retry shortly`, { retryable: true, commit_id: c.id });
+  }
 }

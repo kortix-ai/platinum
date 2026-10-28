@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -643,4 +643,41 @@ describe('isTransientCasGcAbort', () => {
     expect(isTransientCasGcAbort('cas.gc', 'cas.gc: live set is empty after fetching 12 manifests — refusing to sweep')).toBe(false);
     expect(isTransientCasGcAbort('sandbox.backup', stall)).toBe(false);
   });
+});
+
+// A build context that is not a .tar.gz fails in `tar -xzf` before podman
+// runs (templates.go). The context object is immutable per upload, so every
+// retry downloads the same bytes and fails the same way: 3 attempts, then
+// "(retries exhausted)" paging as ours.
+describe('a corrupt build context is the tenant\'s input, and terminal', () => {
+  const CORRUPT = [
+    'extract build context: exit status 2: gzip: stdin: invalid compressed data--format violated\ntar: Child returned status 1\ntar: Error is not recoverable: exiting now',
+    'extract build context: exit status 2: gzip: stdin: not in gzip format\ntar: Child returned status 1',
+    'extract build context: exit status 2: tar: Unexpected EOF in archive\ngzip: stdin: unexpected end of file',
+    'extract build context: exit status 2: tar: This does not look like a tar archive\ntar: Exiting with failure status due to previous errors',
+  ];
+
+  test('not retried, and filed as theirs', () => {
+    for (const msg of CORRUPT) {
+      expect(isTerminalBuildFailure(msg, `[build failed] ${msg}`), msg.slice(0, 60)).toBe(true);
+      expect(isTenantBuildFault(msg, null), msg.slice(0, 60)).toBe(true);
+    }
+  });
+
+  test('a context that never arrived is still retried', () => {
+    const download = 'download build context build-contexts/01J.tar.gz: s3.download GET: connection reset by peer';
+    expect(isTerminalBuildFailure(download, null)).toBe(false);
+    expect(isTenantBuildFault(download, null)).toBe(false);
+  });
+});
+
+// Lineage health (buildScheduler.ts) holds a failure against the host it ran
+// on. A terminal failure of the input fails on every host and must not; one
+// that can be a single host's fault must.
+test('only terminal failures a host can cause count against the host', () => {
+  const hostCaused = TERMINAL_BUILD_PATTERNS.filter((p) => p.host).map((p) => p.name).sort();
+  expect(hostCaused).toEqual(['base_image_unusable', 'boot_test', 'disk_full', 'eperm_or_arch']);
+  for (const p of TERMINAL_BUILD_PATTERNS) expect(isDeterministicInputFailure(null, p.sample), p.name).toBe(!p.host);
+  // A RUN step exiting 1 is retried, and broken egress looks exactly like it.
+  expect(isDeterministicInputFailure(null, 'Error: building at STEP "RUN apt-get update": while running runtime: exit status 1')).toBe(false);
 });

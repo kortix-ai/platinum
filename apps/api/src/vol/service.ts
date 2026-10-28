@@ -6,7 +6,7 @@
 // storage_config_fingerprint. size_gb carries the tier cap in GiB so the legacy
 // NOT NULL holds; max_bytes is the real cap.
 
-import { and, desc, eq, inArray, isNull, lt, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
 import { cfgBool, cfgNumber, K, volChunkedEnabled, volLimits } from '../config';
@@ -18,7 +18,7 @@ import { volS3, volStorageFingerprint, commitDir, objKey, platformEmptyDir, tags
 import { pickGatewayHost } from './gateway';
 import { ensureMetaFlushed, readWithMetaFallback } from './meta';
 import { growImage } from './grow';
-import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
+import { appendHead, commitById, indexPending, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
 import { headKey, notifyVol } from './events';
 import { scheduleDriveSync } from './driveSync';
 import { publishVolume, unpublishVolume } from './directory';
@@ -168,11 +168,16 @@ function requireS3(): VolS3 {
   return s3;
 }
 
-/** Byte-copy a commit's image.json and index.bin into a new commit dir, in parallel. */
-export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string): Promise<void> {
+/**
+ * Byte-copy a commit's image.json and index.bin into a new commit dir, in
+ * parallel. `withIndex` false: the commit's index has not landed (ptxp-v2
+ * P1, index_sha NULL); the copy is the image alone and its own index is
+ * built by the next commit of whoever mounts it (a full one).
+ */
+export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string, withIndex = true): Promise<void> {
   await Promise.all([
     copyObject(s3, `${srcDir}image.json`, `${dstDir}image.json`),
-    copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`),
+    withIndex ? copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`) : Promise.resolve(),
   ]);
 }
 
@@ -306,8 +311,8 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
     putSegment: (sha, body) => withS3Retry(() => putObject(s3, objKey(s3.cfg, src.orgId, 'maps', sha), body)),
     putImage: (body) => withS3Retry(() => putObject(s3, `${dstDir}image.json`, body)),
   }, at.imageSha, growTo) : null;
-  if (grown) await copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`);
-  else await copyCommitFiles(s3, srcDir, dstDir);
+  if (grown) { if (!indexPending(at)) await copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`); }
+  else await copyCommitFiles(s3, srcDir, dstDir, !indexPending(at));
   const ref = { ...refOf(at), ...(grown ?? {}) };
   let head: CommitRecord | null = null;
   let row: VolumeRecord;
@@ -346,7 +351,7 @@ export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author:
   const s3 = requireS3();
   const commitId = newCommitId();
   await ensureMetaFlushed(to);
-  await copyCommitFiles(s3, commitDir(s3.cfg, vol.orgId, vol.id, to.id), commitDir(s3.cfg, vol.orgId, vol.id, commitId));
+  await copyCommitFiles(s3, commitDir(s3.cfg, vol.orgId, vol.id, to.id), commitDir(s3.cfg, vol.orgId, vol.id, commitId), !indexPending(to));
   const row = await db.transaction(async (tx: Tx) => {
     const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
     if (!locked || locked.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume not found');
@@ -394,17 +399,61 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
   }
 }
 
+/**
+ * Why an owned volume (delete_with_sandbox) must NOT be reaped after all,
+ * re-read under its lock; null when it still belongs to a sandbox that is
+ * gone. Kept when: it is no longer owned (a later mount released it); its
+ * owner still exists; or any other sandbox mounted it since its owner did
+ * (a mount from before the release existed, or one that raced it). An
+ * orphan nobody was handed (attached_to unset) is reaped only if no
+ * sandbox ever mounted it.
+ */
+async function ownershipLapsed(tx: Tx, v: VolumeRecord): Promise<string | null> {
+  if (!v.deleteWithSandbox) return 'no longer owned by a sandbox';
+  if (v.attachedTo) {
+    const [owner] = await tx.execute(sql`SELECT deleted_at FROM sandboxes WHERE id = ${v.attachedTo}`) as Array<{ deleted_at: Date | null }>;
+    if (owner && !owner.deleted_at) return `its sandbox ${v.attachedTo} still exists`;
+    const [other] = await tx.execute(sql`
+      SELECT m.sandbox_id FROM volume_mounts m
+       WHERE m.volume_id = ${v.id} AND m.sandbox_id <> ${v.attachedTo}
+         AND m.created_at >= COALESCE((SELECT min(o.created_at) FROM volume_mounts o WHERE o.volume_id = ${v.id} AND o.sandbox_id = ${v.attachedTo}), '-infinity'::timestamptz)
+       LIMIT 1`) as Array<{ sandbox_id: string }>;
+    return other ? `sandbox ${other.sandbox_id} mounted it after its owner did` : null;
+  }
+  const [any] = await tx.execute(sql`SELECT sandbox_id FROM volume_mounts WHERE volume_id = ${v.id} LIMIT 1`) as Array<{ sandbox_id: string }>;
+  return any ? `sandbox ${any.sandbox_id} mounted it and it was never handed to one` : null;
+}
+
 /** Soft delete. Refused while any mount pins the volume; blocks are reclaimed by the sweep after 48 h. */
-export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolean } = {}): Promise<{ ok: true } | { busy: Array<typeof volumeMounts.$inferSelect> }> {
+export type DeleteResult = { ok: true } | { busy: Array<typeof volumeMounts.$inferSelect> } | { kept: string };
+
+export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolean } = {}): Promise<DeleteResult> {
   const r = await deleteVolumeRow(vol, opts);
   if ('ok' in r) void unpublishVolume(vol.id);
   return r;
 }
 
-async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean }): Promise<{ ok: true } | { busy: Array<typeof volumeMounts.$inferSelect> }> {
+async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean }): Promise<DeleteResult> {
   return db.transaction(async (tx: Tx) => {
-    const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
+    // Every delete takes the lock a create or attach takes to mount the
+    // volume, first. prepareMounts reads the volume outside their
+    // transactions, so without it a delete could land between that read and
+    // the mount row's insert: a sandbox writing into a deleted volume, its
+    // commits refused forever. Under the lock, a mount committed first is
+    // seen below (busy), and a mount after it finds the volume deleted
+    // (rootVolume.ts assertVolumeLive). The reaper of an owned
+    // (delete_with_sandbox) volume relies on the same order: a mount that
+    // releases the ownership is either seen below or waits for the delete.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`}))`);
+    // NO KEY UPDATE, not UPDATE: the create inserts its mount row (whose
+    // foreign key holds KEY SHARE on this row) before it takes the lock
+    // above, and FOR UPDATE would wait on that while the create waits on us.
+    const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('no key update');
     if (!locked || locked.deletedAt) return { ok: true } as const;
+    if (opts.ownerReap && locked.mountPath !== '/') {
+      const kept = await ownershipLapsed(tx, locked);
+      if (kept) return { kept };
+    }
     if (!opts.ownerReap) {
       // A sandbox boots from it: deleting it would leave that sandbox with no
       // disk to start. The sandbox's delete takes a volume it owns with it.
@@ -413,9 +462,24 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
       if (root) {
         throw new VolConflict(409, 'root_volume_in_use', `volume ${locked.name} is the root disk of sandbox ${root.sandboxId}; delete the sandbox instead`, { sandbox_id: root.sandboxId });
       }
+      // Mounted exclusively (the work volume): a stopped sandbox's next start
+      // needs it as much as its root disk.
+      const [excl] = await tx.select({ sandboxId: volumeMounts.sandboxId }).from(volumeMounts)
+        .where(and(eq(volumeMounts.volumeId, vol.id), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt))).limit(1);
+      if (excl) {
+        throw new VolConflict(409, 'volume_in_use', `volume ${locked.name} is mounted exclusively by sandbox ${excl.sandboxId}; delete the sandbox instead`, { sandbox_id: excl.sandboxId });
+      }
     }
+    // A lost mount that was never ended pins the volume like a parked one:
+    // the sandbox's next start remounts it, and a host declared lost
+    // (markHostMountsLost) may come back with the VM still writing into it.
+    // Deleted under it, that VM's commits were refused for good. Detaching
+    // it, or deleting its sandbox, ends the row.
     const busy = await tx.select().from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, vol.id), inArray(volumeMounts.state, [...BUSY_MOUNT_STATES])));
+      .where(and(eq(volumeMounts.volumeId, vol.id), or(
+        inArray(volumeMounts.state, [...BUSY_MOUNT_STATES]),
+        and(eq(volumeMounts.state, 'lost'), isNull(volumeMounts.unmountedAt)),
+      )));
     if (busy.length) return { busy };
     const now = new Date();
     // DESTROY(volume-delete)

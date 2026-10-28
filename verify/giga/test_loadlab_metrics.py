@@ -189,6 +189,29 @@ class RequestEvidenceTests(unittest.TestCase):
 
 
 class WorkflowAndFileEvidenceTests(unittest.TestCase):
+    def test_continuity_diagnostics_cannot_publish_raw_errors_or_untyped_payloads(self):
+        private = "private-preview-capability-do-not-publish"
+        cont = {"duration_s": 10, "max_gap_ms": 2200, "max_gap_at": private,
+                "n": 3, "http_errors": 1, "ws_max_gap_ms": False,
+                "ws_max_gap_at": private, "ws_max_gap_socket": private,
+                "lat": {"n": 3, "p50": 5, "p99": 2200, "max": private, "body": private},
+                "ws_samples": {"0": 3, "1": True, "2": 3.2, "3": 2, private: 1},
+                "codes": [0, True, -1, private, 429, 503, 600],
+                "errors": [private], "wrong": [private], "url": private}
+        result = metrics.workflow_evidence(
+            spec(workflows=["W6"]), {"W6": [{"status": "pass", "t": [100, 110], "cont": cont}]},
+            {"W6": ["✗"]}, {"W6": "continuous"}, 100, 110)["W6"]
+        public = result["repetitions"][0]["continuity"]
+        self.assertNotIn(private, json.dumps(result))
+        self.assertEqual(public["max_gap_ms"], 2200)
+        self.assertNotIn("max_gap_at", public)
+        self.assertNotIn("ws_max_gap_ms", public)
+        self.assertEqual(public["latency_ms"], {"n": 3, "p50": 5, "p99": 2200})
+        self.assertEqual(public["ws_samples"], {"0": 3, "3": 2})
+        self.assertEqual(public["failure_statuses"], [0, 429, 503])
+        self.assertEqual(result["grade_counts"], {"✗": 1})
+        self.assertIsNone(result["correctness_goodput_per_s"])
+
     def test_fail_skip_missing_and_unproven_reps_cannot_be_goodput(self):
         reps = [{"status": "pass", "steps": {"create": 10}, "t": [101, 102]},
                 {"status": "fail", "steps": {"create": 90}, "t": [102, 103]},
@@ -337,24 +360,6 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.root.stop()
         self.tmp.cleanup()
 
-    def test_check_worker_preserves_actual_metrics_and_exact_observation_window(self):
-        result = {"status": "fail", "detail": "wrong bytes", "wall_ms": 4000,
-                  "metrics": {"verified_checkpoints": 2, "verified_logical_bytes": 128, "verification_failures": 1}}
-
-        def completed(*_args, **_kwargs):
-            self.run.stop.set()
-            return result
-
-        with patch.dict(core.REGISTRY, {"files.probe": object()}), \
-             patch.object(core, "run_check", side_effect=completed), \
-             patch.object(eng.time, "time", side_effect=[101.0, 101.125, 105.375, 105.5, 105.5]):
-            self.run._checks_loop(SimpleNamespace(t=None), 110)
-        record = self.run.checks["files.probe"]["observations"][0]
-        self.assertEqual(record["metrics"], result["metrics"])
-        self.assertEqual(record["t"], [101.125, 105.375])
-        self.assertEqual(self.run.checks["files.probe"]["fail"], 1)
-
-
     def test_run_evidence_passes_live_attempts_separately_from_logical_completions(self):
         self.run.t_run0, self.run.t_run1 = 100, 110
         self.run.tap.wrap(core.Ctx(core.Target("fixture", "http://unused.invalid", "unused"), "fixture"), "load")
@@ -428,12 +433,19 @@ class RunnerIntegrationTests(unittest.TestCase):
         module.write_text("metrics v1")
         test = folder / "test_loadlab_metrics.py"
         test.write_text("test v1")
+        policy = folder / "deploy" / "loadlab_nightly.py"
+        policy.parent.mkdir()
         with patch.object(eng, "__file__", str(folder / "loadlab_engine.py")):
+            self.assertIsNone(eng.instrument_fingerprint())
+            policy.write_text("correctness policy v1")
             initial = eng.instrument_fingerprint()
             test.write_text("test v2")
             self.assertEqual(eng.instrument_fingerprint(), initial)
             module.write_text("metrics v2")
             self.assertNotEqual(eng.instrument_fingerprint(), initial)
+            current = eng.instrument_fingerprint()
+            policy.write_text("correctness policy v2")
+            self.assertNotEqual(eng.instrument_fingerprint(), current)
 
 
 

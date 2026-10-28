@@ -20,11 +20,12 @@ type PG = ReturnType<typeof postgres>;
 let seq = 0;
 const uniq = (prefix: string) => `${prefix}_${process.pid}_${Date.now().toString(36)}_${seq++}`;
 
-export async function makeOrg(pg: PG, opts: { id?: string; internal?: boolean } = {}): Promise<string> {
+export async function makeOrg(pg: PG, opts: { id?: string; internal?: boolean; postpaid?: boolean } = {}): Promise<string> {
   const id = opts.id ?? uniq('org_test');
+  const md = { ...(opts.internal ? { internal: 'true' } : {}), ...(opts.postpaid ? { postpaid: 'true' } : {}) };
   await pg`INSERT INTO bauth_organization (id, name, slug, created_at, metadata)
            VALUES (${id}, ${'test org'}, ${id}, now(),
-                   ${opts.internal ? pg.json({ internal: 'true' }) : null})`;
+                   ${Object.keys(md).length ? pg.json(md) : null})`;
   return id;
 }
 

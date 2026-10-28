@@ -1,0 +1,35 @@
+import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+// placement.reserve_before_spawn_tx moves the create's capacity reservation out
+// of the spawn transaction (scheduler.reserveBeforeTx.int.test.ts measures why).
+// A reservation outside the transaction is NOT rolled back with it, so every way
+// the create can end without committing must hand it back. The handler is
+// ~1,800 lines; pin the wiring.
+
+const SBX = readFileSync(join(import.meta.dir, 'sandboxes.ts'), 'utf8');
+const handler = SBX.slice(SBX.indexOf("  .post('/', async (c) => {"), SBX.indexOf("const finalState = await maybeWait(c, sbxId, 'provisioning'"));
+
+test('only the unpinned path reserves early, and only behind the flag', () => {
+  expect(handler).toContain(
+    'const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);');
+});
+
+test('the early reservation and the in-transaction schedule() ask for the same placement', () => {
+  expect(handler).toContain('early = await reserveHost(unpinnedPlacement(undefined, null));');
+  expect(handler).toContain(': await schedule(unpinnedPlacement(deferral, roomiest), tx);');
+  // The cid is still drawn inside the collision-retried transaction.
+  expect(handler).toContain('? (early ? await placeReserved(early, tx) : null)');
+});
+
+test('a create that does not commit returns the reservation, and only once', () => {
+  // In-transaction refusals leave it to the code after the transaction...
+  expect((handler.match(/if \(early === undefined\) await releaseCapacity\(/g) ?? []).length).toBe(2);
+  // ...which returns it on any outcome but a committed cold create...
+  expect(handler).toMatch(/if \(outcome\?\.kind === 'cold'\) earlyKept = true;\s+else if \(early\) \{\s+await releaseCapacity\(early\.id,[^;]+;\s+early = undefined;/);
+  // ...and the finally returns it only for a throw before any transaction
+  // began; after one began the commit may have landed, so it is kept.
+  expect(handler).toContain('if (early && !earlyKept && !spawnTxBegan) await releaseCapacity(early.id,');
+  expect(handler).toMatch(/timing\.mark\('slot_begin'\);\s+spawnTxBegan = true;/);
+});

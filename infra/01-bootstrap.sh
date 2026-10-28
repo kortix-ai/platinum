@@ -138,6 +138,10 @@ else
   else
     warn "/proc/sys/vm/nr_hugepages absent (containerised env?) — sysctl.d entry written for next boot"
   fi
+  # The served installer reaches this script, not host-install.sh: without the
+  # pin the NVMe default `none` scheduler makes every host-agent ionice a no-op.
+  log "3b/10 NVMe I/O scheduler = mq-deadline (makes ionice load-bearing)"
+  bash "$(dirname "$0")/scripts/pin-io-scheduler.sh" || warn "could not pin the NVMe I/O scheduler"
 fi
 
 log "4/10 GRUB cmdline (SMT off, IOMMU on, lockdown, mitigations)"
