@@ -114,7 +114,7 @@ func BenchmarkReadZeroImage(b *testing.B) {
 			}
 			b.Run(name+"/"+kind, func(b *testing.B) {
 				b.ReportAllocs()
-				for b.Loop() {
+				for i := 0; i < b.N; i++ {
 					if err := g.Read(context.Background(), "org", image, entry, 0, size, io.Discard); err != nil {
 						b.Fatal(err)
 					}
