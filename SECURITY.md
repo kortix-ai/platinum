@@ -51,10 +51,11 @@ Trust levels (highest to lowest):
 - **KVM hardware isolation**. Each sandbox is a microVM with its own kernel — not a Docker namespace. The standard KVM threat model applies (CVE-history is real but bounded). Far stronger than shared-kernel containers.
 - CH runs with `--seccomp true`. Subset of allowed syscalls.
 - Host kernel: **lockdown=integrity**, **SMT off** (no hyperthread side channels), **KSPP sysctls**.
-- Host agent runs as root (needed for `ip tuntap`) but the per-VM CH process inherits no special ambient capabilities beyond what CH needs.
+- Host agent runs as root (needed for `ip tuntap`). **By default the per-VM CH process is root too, with the full capability set**: `systemd-run --scope` adds cgroup limits, not privilege limits, so a guest that escapes the VMM holds every capability on the host.
+- **Opt-in privilege drop**: `PT_CH_PRIVDROP=1` in `/etc/platinum/host.env` plus an agent restart execs every CH launch (boot, resume, restore, clone) through `setpriv --no-new-privs` with an empty capability bounding, inheritable and ambient set. A VFIO GPU launch keeps only `CAP_IPC_LOCK`. CH needs nothing more: the agent pre-creates each TAP with no owner and already up, and every device and file CH opens is root-owned with owner bits that allow the access. The readiness self-test refuses a host whose `setpriv` cannot run that drop.
 
 **Gaps**:
-- We don't run CH itself in a netns/cgroup hardening jail (it could be sandboxed further).
+- CH runs in a per-VM cgroup scope (resource limits only), in the host's mount, network and PID namespaces, with no Landlock. It stays uid 0 even with `PT_CH_PRIVDROP=1`, so an escaped VMM can still read and write root-owned files (the agent binary, `/etc/platinum/host.env`) and signal other root processes. A dedicated uid is the next step.
 - No SEV-SNP / Intel TDX yet (CH supports Intel TDX; we haven't enabled it).
 
 ### 2. Cross-tenant traffic on the bridge

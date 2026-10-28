@@ -167,6 +167,7 @@ func initLaunchMode() {
 	m := probeLaunchMode(exec.LookPath, systemctlLoadState)
 	setLaunchMode(m)
 	logLaunchMode(m)
+	logCHPrivDrop()
 }
 
 // logLaunchMode keeps the original ENABLED/DISABLED lines verbatim and adds one
@@ -224,11 +225,13 @@ func refreshLaunchMode() {
 // cpu / ramMb may be 0 — paths that don't carry the spec (recovery, older
 // snapshots) get the slice-level controls only.
 func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
+	// chBinary, or chBinary behind the PT_CH_PRIVDROP setpriv drop (ch_privdrop.go).
+	exe := chExecArgv(chArgs)
 	if !useSystemdRun() {
 		// This VM is launched with no cgroup caps and will NEVER be re-parented,
 		// so count it: the heartbeat reports how many uncapped VMs this host bears.
 		noteUncappedVM()
-		cmd := exec.Command(chBinary, chArgs...)
+		cmd := exec.Command(exe[0], append(exe[1:], chArgs...)...)
 		// Cloud Hypervisor inherits its environment by default, so leaving Env
 		// nil would make the agent's credentials readable through the guest VMM.
 		cmd.Env = sandboxChildProcessEnv()
@@ -262,7 +265,7 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	// systemd-run banner for forensics. Names are unique per process so
 	// systemd never tries to reuse one in its deactivation window.
 	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
-	wrap := append(vmScopeArgs(unitName, cpu, ramMb), "--", chBinary)
+	wrap := append(append(vmScopeArgs(unitName, cpu, ramMb), "--"), exe...)
 	args := append(wrap, chArgs...)
 	cmd := exec.Command("systemd-run", args...)
 	cmd.Env = sandboxChildProcessEnv()
@@ -328,14 +331,25 @@ func vmScopeArgs(unitName string, cpu, ramMb int) []string {
 // a non-nil return as fatal (host refuses to go ready → deploy roll aborts), so a
 // launch-breaking property can never serve live traffic.
 func verifyLaunchScopeAccepted() error {
+	// With PT_CH_PRIVDROP=1 every launch execs setpriv first: prove it runs, with
+	// the exact flags, in front of /bin/true. A missing setpriv or a capability
+	// name it rejects would otherwise fail every launch.
+	drop := chPrivDropPrefix(nil)
 	if !useSystemdRun() {
-		return nil // dev/fallback launches CH directly (no scope) — nothing to validate
+		if drop == nil {
+			return nil // dev/fallback launches CH directly (no scope) — nothing to validate
+		}
+		if out, err := exec.Command(drop[0], append(drop[1:], "/bin/true")...).CombinedOutput(); err != nil {
+			return fmt.Errorf("setpriv rejected the CH privilege drop: %v: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
 	}
 	unit := fmt.Sprintf("pt-vm-preflight-%d", time.Now().UnixNano())
 	// A representative 1 vCPU / 512 MiB spec exercises every property NAME/format the
 	// real path uses (incl. the ramMb>0 Memory* branch) — and the names/format are
 	// exactly what systemd validates, independent of the numeric values.
-	args := append(vmScopeArgs(unit, 1, 512), "--", "/bin/true")
+	args := append(vmScopeArgs(unit, 1, 512), "--")
+	args = append(append(args, drop...), "/bin/true")
 	out, err := exec.Command("systemd-run", args...).CombinedOutput()
 	msg := strings.TrimSpace(string(out))
 	if err != nil {
