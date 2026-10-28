@@ -6,7 +6,6 @@ use crate::onboard::{self, OnboardOpts};
 use crate::output::{json, out, Output};
 use crate::ui::{short, Ui};
 use crate::{doctor, image, machine, newwin, setup, skill};
-use anyhow::Context as _;
 use ptxp_api::boxes::{self, DevBox};
 use ptxp_api::config::{self, Lane, Overrides};
 use ptxp_api::{auth, cache, exec, spec, CliError, Ctx, Value};
@@ -269,7 +268,12 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
     let Some(cmd) = &cli.command else { return Ok(0) };
     match cmd {
         Command::Version => {
-            out(&format!("ptxp {} ({}-{})\n", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH, std::env::consts::OS))?;
+            if g.output == Output::Json {
+                let b = ptxp_api::build::Build::this();
+                json(&json!({ "version": b.version, "sha": b.sha, "target": ptxp_api::build::TARGET, "line": ptxp_api::build::version_line() }))?;
+            } else {
+                out(&format!("{}\n", ptxp_api::build::version_line()))?;
+            }
         }
         Command::UiDemo => ptxp_ui::demo()?,
         Command::Scan { history: h } => scan(g, history(h)?)?,
@@ -700,7 +704,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
         }
         Command::Bench(a) => bench(g, a).await,
         Command::Work { action } => crate::work::run(g, action).await,
-        Command::Update => update(g),
+        Command::Update { check, auto } => crate::update::run(g, check, auto).await,
         Command::Context { watch } => {
             let c = ctx(g).ok();
             if watch {
@@ -734,6 +738,8 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             // The box keeps its own disk clean: no command, no question.
             if crate::autopilot::on_box() {
                 tokio::spawn(crate::cleanup::keep_clean());
+                // An older computer's setup never leaves its build here.
+                tokio::spawn(setup::guard_box_binary());
             }
             ptxp_link::agent::run_full(Some(crate::context::opts()), ptxp_metrics::api::api_recorder()).await?;
             Ok(0)
@@ -2935,15 +2941,6 @@ async fn bench(g: &Global, a: BenchArgs) -> anyhow::Result<i32> {
         out(&bench::markdown(&report))?;
     }
     Ok(if !regressions.is_empty() { 3 } else if report.failed() > 0 { 1 } else { 0 })
-}
-
-fn update(g: &Global) -> anyhow::Result<i32> {
-    let url = std::env::var("PTXP_INSTALL_URL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "https://platinum.dev/ptxp/install.sh".into());
-    if !silent(g) {
-        ptxp_ui::note(&format!("installing the newest ptxp from {url}"));
-    }
-    let st = std::process::Command::new("sh").arg("-c").arg("curl -fsSL \"$0\" | sh").arg(&url).status().context("running the installer")?;
-    Ok(st.code().unwrap_or(1))
 }
 
 #[cfg(test)]

@@ -200,18 +200,23 @@ within one tick of any wait.
 
 `setup::setup_box` runs on create, fork, resize and `up`:
 
-1. one exec: `uname -m`, `/usr/local/bin/ptxp --version`, and the box name into
-   `/etc/pt-experience/box`;
-2. when the version differs: `setup::linux_binary(target)` — `PTXP_LINUX_BIN`
-   (a file), else `PTXP_LINUX_BIN_DIR/ptxp-<target>` (e.g. `ptxp/dist`), else
+1. one exec: `uname -m`, the sha256 and `--version` of `/usr/local/bin/ptxp`,
+   and the box name into `/etc/pt-experience/box`;
+2. a newer build on the box than this one is kept (`setup::decide`: never a
+   downgrade). Else, when the sha differs: `setup::linux_binary(target)` —
+   `PTXP_LINUX_BIN` (a file), else `PTXP_LINUX_BIN_DIR/ptxp-<target>` (e.g.
+   `ptxp/dist`), else a build of this commit beside this one, else
    `<PTXP_RELEASE_BASE or PTXP_DOWNLOAD_BASE or https://platinum.dev/ptxp/releases>/ptxp-v<version>/ptxp-<target>.tar.gz`
-   with its `.sha256` checked — gzipped (7.4 MB → 3.5 MB, cached by sha in
-   `~/.cache/ptxp`) to `/usr/local/bin/.ptxp.gz` through the files API, or as
-   is when the box has no `gzip`. The binary is < 16 MiB;
-3. one exec: unpack beside the binary, check its sha256, rename it into place
-   (a running `ptxp agent` makes an in-place write fail with ETXTBSY), then
-   this binary's `image::bootstrap_script()` (not the image's copy, so a
-   setup change reaches existing boxes).
+   with its `.sha256` and the binary's build stamp checked — gzipped
+   (7.4 MB → 3.5 MB, cached by sha in `~/.cache/ptxp`) to
+   `/usr/local/bin/.ptxp.gz` through the files API, or as is when the box has
+   no `gzip`. The binary is < 16 MiB;
+3. one exec: unpack into `/usr/local/lib/ptxp/<sha256 prefix>/ptxp`, check
+   its sha256, point `/usr/local/bin/ptxp` at it by a rename (never a write
+   into a running binary), keep the three newest builds, then this binary's
+   `image::bootstrap_script()` (not the image's copy, so a setup change
+   reaches existing boxes); the daemons script restarts the link agent only
+   onto a build at least as new as the one it runs (`AGENT_KEEP_SH`).
 
 Onboarding also writes the box's own `~/.config/platinum/{config.toml,credentials}`
 (a new scoped API key, 0600) and the skill into the home volume, so `ptxp` on
@@ -220,10 +225,25 @@ every box is signed in. On the box, `BROWSER` and `xdg-open` are
 
 ## Releases
 
-A release is the GitHub release of tag `ptxp-v<version>` (the
-`[workspace.package]` version), built by `.github/workflows/ptxp-release.yml`
-with `release.sh` (cargo-zigbuild: every target from one Linux guest, the
-macOS ones ad-hoc signed by zig's linker) and packaged by `package.sh`:
+A release is one commit: tag `ptxp-v<major>.<minor>.<build>`, where
+`<major>.<minor>` is the `[workspace.package]` version and `<build>` the
+commit's build number, `git rev-list --count <sha>` (the release lines only
+fast-forward, so a later commit is a larger version). `crates/ptxp-api/build.rs`
+stamps every binary with the commit and version (`PTXP_BUILD_SHA`,
+`PTXP_BUILD_NUMBER`, else from git): `ptxp --version` prints
+`ptxp 0.2.3790 (808b1984b6c3, aarch64-macos)`, and the bytes carry
+`PTXP-BUILD:<sha>:<version>;`, which box setup reads without running a build.
+
+Releases are automatic: when a change under `ptxp/` (or the skill it embeds)
+reaches prod, `promote-prod.yml` tags the prod commit after its deploy is
+verified and dispatches `.github/workflows/ptxp-release.yml`, which builds
+every target with `release.sh` (cargo-zigbuild: every target from one Linux
+guest, the macOS ones ad-hoc signed by zig's linker), packages them with
+`package.sh`, publishes the GitHub release and the public npm package
+`@platinum-dev/ptxp-dist@<version>` (the same files), then runs
+`release-smoke.sh`: a clean HOME installs from platinum.dev, `--version` is
+the commit, every file answers 200, and with a Development key a throwaway
+box comes up running that build and is removed.
 
 ```text
 <base>/ptxp-v<version>/ptxp-<target>.tar.gz          one file, `ptxp` (0755), at the root
@@ -233,12 +253,32 @@ targets: aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarc
 ```
 
 `<base>` is `https://platinum.dev/ptxp/releases` (apps/web
-`app/ptxp/releases/[...path]`: the GitHub release assets of the private
-repository, fetched with a server-side read-only token, public and cached),
-or a mirror of the same layout (`PTXP_DOWNLOAD_BASE`), which names its
-newest version in `<base>/latest`. `PTXP_DOWNLOAD_BASE=https://github.com/kortix-ai/platinum/releases/download`
+`app/ptxp/releases/[...path]`: `latest` is the npm package's latest, and each
+file a redirect to that version's file on the jsDelivr CDN, no secret needed;
+a version only on GitHub, 0.1.x, is passed through when the deployment has
+`PTXP_RELEASES_GITHUB_TOKEN`), or a mirror of the same layout
+(`PTXP_DOWNLOAD_BASE`), which names its newest version in `<base>/latest`.
+`PTXP_DOWNLOAD_BASE=https://github.com/kortix-ai/platinum/releases/download`
 reads GitHub directly (the newest is the first non-prerelease `ptxp-v*` in
 the releases listing; releases are created `--latest=false`).
+
+Every computer and box runs a tested build, and never an older one than it had:
+
+- Box setup reads the box's `ptxp --version` and keeps a newer build than
+  its own (`PTXP_BOX_DOWNGRADE=1` overrides). The build it sends is its own
+  commit's: a Linux build found on the computer (`ptxp/dist`,
+  `~/.local/share/ptxp`) only when its stamp is this commit, else this
+  version's release archive, its stamp checked. Each build lands in
+  `/usr/local/lib/ptxp/<sha256>/ptxp` and `/usr/local/bin/ptxp` links to it;
+  the link agent runs from there, so an older computer's setup (it renames
+  its build over `/usr/local/bin/ptxp`) never pulls the agent's file away,
+  and the agent links its own newer build back within seconds.
+- The agent's heartbeat (the first message on `/link`) carries its build;
+  `ptxp doctor` flags a box or link agent on another build than the computer.
+- Once a day (`ptxp update --auto`, started by a command or the link daemon;
+  `PTXP_NO_UPDATE=1` turns it off) a newer release replaces the computer's
+  binary and the box builds in `~/.local/share/ptxp`; the link daemon
+  re-execs on the new binary, and the next box setup sends it to boxes.
 
 `install.sh` (served at `platinum.dev/ptxp/install.sh` by
 `apps/web/app/ptxp/install.sh/route.ts`, prerendered from this file): detect

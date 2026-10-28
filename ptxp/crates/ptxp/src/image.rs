@@ -420,19 +420,12 @@ if command -v dockerd >/dev/null 2>&1 && ! pgrep -x dockerd >/dev/null 2>&1; the
   rm -f /var/run/docker.pid /var/run/docker.sock
   setsid dockerd >/var/log/dockerd.log 2>&1 </dev/null &
 fi
-# Running on a binary that setup replaced: stopped, so the new one takes over.
+# Running on a binary that setup replaced, or an older build than $B's:
+# stopped, so the new one takes over; a newer one is kept (ptxp_keep).
 # Only a ptxp counts: /tmp is on the root disk, so a fork or a scaled box
 # boots with the pid file of the box it was copied from, and that pid can
 # be any process here (the agent then never started on the copy).
-live() {{
-  p=$(cat "$1" 2>/dev/null || true)
-  [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
-  case "$(readlink /proc/$p/exe 2>/dev/null)" in
-    *" (deleted)") kill "$p" 2>/dev/null; sleep 0.2; return 1 ;;
-    */ptxp) return 0 ;;
-    *) return 1 ;;
-  esac
-}}
+{keep}live() {{ ptxp_keep "$(cat "$1" 2>/dev/null || true)"; }}
 if [ -x $B ] && ! live {agent_pid}; then
   install -d -m 750 -o root -g dev /run/pt-link
   # dev's log: this root shell opens it, and a later start as dev (the
@@ -455,6 +448,7 @@ setsid runuser -l dev -c 'zsh -il -c "tmux -V"' >/dev/null 2>&1 </dev/null &
 sleep 0.2
 "#,
         bin = ptxp_api::spec::BOX_BIN,
+        keep = ptxp_link::protocol::AGENT_KEEP_SH,
         agent_pid = ptxp_link::protocol::AGENT_PIDFILE,
         agent_log = ptxp_link::protocol::AGENT_LOG,
         old_ctx_pid = "/run/pt-experience/context.pid",

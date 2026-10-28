@@ -25,6 +25,10 @@ max_bytes=$((16 * 1024 * 1024))
 
 mkdir -p "$dist"
 
+# Which build this is (crates/ptxp-api/build.rs): a container has no git.
+export PTXP_BUILD_SHA="${PTXP_BUILD_SHA:-$(git -C "$here" rev-parse HEAD 2>/dev/null || true)}"
+export PTXP_BUILD_NUMBER="${PTXP_BUILD_NUMBER:-$(git -C "$here" rev-list --count HEAD 2>/dev/null || true)}"
+
 sha() { (cd "$dist" && shasum -a 256 "$1" > "$1.sha256"); }
 
 check_size() {
@@ -56,7 +60,7 @@ linux_cross_x86() {
     -v "$repo:/src:ro" \
     -v "ptxp-cargo-registry-cross:/root/.cargo/registry" \
     -v "$here/target/docker-cross-x86_64:/target" \
-    -e CARGO_TARGET_DIR=/target \
+    -e CARGO_TARGET_DIR=/target -e PTXP_BUILD_SHA -e PTXP_BUILD_NUMBER \
     -w /src/ptxp \
     "$cross_image" \
     cargo build --release --locked -p ptxp --target $triple
@@ -82,7 +86,7 @@ linux() {
     -v "$repo:/src:ro" \
     -v "ptxp-cargo-registry-$arch:/usr/local/cargo/registry" \
     -v "$here/target/docker-$arch:/target" \
-    -e CARGO_TARGET_DIR=/target \
+    -e CARGO_TARGET_DIR=/target -e PTXP_BUILD_SHA -e PTXP_BUILD_NUMBER \
     -w /src/ptxp \
     "$image" \
     sh -ec "apk add --no-cache musl-dev gcc >/dev/null && cargo build --release --locked -p ptxp --target $triple"

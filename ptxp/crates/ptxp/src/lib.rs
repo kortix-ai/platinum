@@ -23,6 +23,7 @@ pub mod setup;
 pub mod skill;
 pub mod skill_box;
 pub mod ui;
+pub mod update;
 pub mod usage;
 pub mod usage_size;
 pub mod verify;
@@ -68,6 +69,10 @@ pub fn main() -> i32 {
     }
     if g.no_input || g.output == output::Output::Json {
         ptxp_ui::prompt::disable();
+    }
+    // Once a day, in the background: a newer release replaces this binary.
+    if cli.command.as_ref().is_none_or(|c| c.checks_for_updates()) {
+        update::spawn_daily();
     }
     let code = match &cli.command {
         Some(c) if c.is_local() => commands::run_local(&cli).unwrap_or_else(|e| report_error(&e)),

@@ -870,6 +870,12 @@ fn heartbeats_round_trip_and_nothing_else_reads_as_one() {
     for other in ["[3000,5173]", "[]", r#"{"id":1,"op":"info"}"#, r#"{"hb":1}"#, "hb"] {
         assert_eq!(parse_heartbeat(other), None, "{other}");
     }
+    // The agent's heartbeat says its build; an older daemon reads it as a plain beat.
+    let hb = heartbeat_with_build("3f1c", "0.2.3790 (808b1984b6c3)");
+    assert_eq!(parse_heartbeat(&hb).as_deref(), Some("3f1c"));
+    assert_eq!(heartbeat_build(&hb).as_deref(), Some("0.2.3790 (808b1984b6c3)"));
+    assert_eq!(heartbeat_build(&heartbeat("3f1c")), None, "an older agent names no build");
+    assert_eq!(heartbeat_build(r#"{"id":1,"build":"x"}"#), None);
 }
 
 /// A port that opened while nobody watched is listed once, never followed by
@@ -950,7 +956,9 @@ async fn the_agent_beats_on_ports_and_at_once_on_link() {
     assert!(parse_heartbeat(&first_text(ports, true).await).is_some());
     let t0 = std::time::Instant::now();
     let link = s.dial(&t, "/link").await.ok().unwrap();
-    assert!(parse_heartbeat(&first_text(link, false).await).is_some());
+    let hello = first_text(link, false).await;
+    assert!(parse_heartbeat(&hello).is_some());
+    assert_eq!(heartbeat_build(&hello), Some(ptxp_api::build::Build::this().label()), "the hello says the agent's build");
     assert!(t0.elapsed() < Duration::from_millis(50), "the first /link beat is immediate");
 }
 

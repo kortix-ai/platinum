@@ -12,7 +12,7 @@
 //! re-prepare rotates it without a restart, compared in constant time.
 //! It also keeps this box's `/run/pt/context.md` current (agent_context.rs).
 use super::protocol::{
-    boot_id, heartbeat, not_forwarded, ws_config, Op, Request, Response, AGENT_PIDFILE, AGENT_PORT, HEARTBEAT_MS, PORTS_POLL_MS, SECRET_HEADER,
+    boot_id, not_forwarded, ws_config, Op, Request, Response, AGENT_PIDFILE, AGENT_PORT, HEARTBEAT_MS, PORTS_POLL_MS, SECRET_HEADER,
     SECRET_PATH, SECRET_PROTOCOL, SOCKET_PATH,
 };
 use super::{ports, tunnel};
@@ -449,7 +449,7 @@ impl Agent {
             gens: AtomicU64::new(0),
             ports: prx,
             read,
-            hb: heartbeat(&boot_id()),
+            hb: super::protocol::heartbeat_with_build(&boot_id(), &ptxp_api::build::Build::this().label()),
             kick: Arc::new(tokio::sync::Notify::new()),
             tables: Mutex::default(),
             relay_want: Mutex::default(),

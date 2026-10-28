@@ -55,32 +55,28 @@ pub const LINK_CLIENTS: &str = "Link clients";
 /// The doctor row for this computer's link daemon running this build.
 pub const LINK_BUILD: &str = "Link on this computer";
 
-/// "ptxp on the box" against this computer's own Linux builds (sha256 per
-/// arch, when this computer has them): an older build on the box fails, so
-/// box setup (its repair) brings it current. Only the version without them.
-pub fn box_binary_script(shas: &[(&str, String)]) -> String {
-    let bin = ptxp_api::spec::BOX_BIN;
-    if shas.is_empty() {
-        return format!("{bin} --version");
-    }
-    let mut s = format!("v=$({bin} --version 2>&1 | head -n1) || {{ echo ptxp is not installed on the box; exit 1; }}; s=$(sha256sum {bin} | cut -d' ' -f1); want=; case $(uname -m) in ");
-    for (arch, sha) in shas {
-        s.push_str(&format!("{arch}) want={sha} ;; "));
-    }
-    s.push_str("esac; if [ -z \"$want\" ] || [ \"$s\" = \"$want\" ]; then echo \"$v, this computer's build\"; else echo \"$v, an older build than this computer's (box setup replaces it)\"; exit 1; fi");
-    s
-}
+/// The doctor row for the box's link agent running another build than this computer.
+pub const AGENT_BUILD: &str = "Link agent build";
 
-/// This computer's Linux builds' sha256, by `uname -m`.
-fn local_box_shas() -> Vec<(&'static str, String)> {
-    use sha2::{Digest, Sha256};
-    [("x86_64", "x86_64-unknown-linux-musl"), ("aarch64", "aarch64-unknown-linux-musl")]
-        .into_iter()
-        .filter_map(|(arch, target)| {
-            let (bytes, _) = crate::setup::local_binary(target).ok().flatten()?;
-            Some((arch, Sha256::digest(&bytes).iter().map(|x| format!("{x:02x}")).collect()))
-        })
-        .collect()
+/// The fix when the box runs an older or a newer build than this computer.
+const FIX_OLDER: &str = "ptxp up   (installs this computer's build)";
+const FIX_NEWER: &str = "ptxp update   (this computer gets the newest ptxp)";
+
+/// Box vs this computer, by build: (ok, detail, fix). The same commit is
+/// ok; an older box build is replaced by box setup; a newer one stays
+/// (box setup never downgrades) and this computer should update.
+pub fn compare_builds(what: &str, theirs: Option<&ptxp_api::build::Build>, ours: &ptxp_api::build::Build) -> (bool, String, &'static str) {
+    let Some(t) = theirs else {
+        return (false, format!("{what} says no version"), FIX_OLDER);
+    };
+    if t.same_commit(ours) || (ours.sha.is_none() && t.version == ours.version) {
+        return (true, format!("{what} runs ptxp {}, this computer's build", t.label()), "");
+    }
+    if t.newer_than(ours) {
+        (false, format!("{what} runs ptxp {}, newer than this computer's {}", t.label(), ours.label()), FIX_NEWER)
+    } else {
+        (false, format!("{what} runs ptxp {}, not this computer's {}", t.label(), ours.label()), FIX_OLDER)
+    }
 }
 
 pub fn checks() -> Vec<Check> {
@@ -269,12 +265,7 @@ pub async fn run(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<CheckResult>> {
         Ok(v) => ptxp_move::manifest::read(&v).await.ok().flatten().map(|m| m.imported_kinds()).unwrap_or_default(),
         Err(_) => Vec::new(),
     };
-    let mut all = checks();
-    let shas = tokio::task::spawn_blocking(local_box_shas).await.unwrap_or_default();
-    if let Some(c) = all.iter_mut().find(|c| c.name == "ptxp on the box") {
-        c.script = box_binary_script(&shas).into();
-        c.fix = "ptxp up   (installs this computer's build)";
-    }
+    let all = checks();
     let cs: Vec<&Check> = all.iter().filter(|c| c.kind.is_none_or(|k| moved.contains(&k))).collect();
     let linked = ptxp_link::daemon::running(&b.name);
     let port = linked.then(probe_port);
@@ -300,6 +291,17 @@ pub async fn run(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<CheckResult>> {
             CheckResult { check: c.name.into(), ok, detail, fix: if ok { String::new() } else { c.fix.replace("<box>", &b.name) } }
         })
         .collect();
+    // The box's build against this computer's: by version and commit.
+    let ours = ptxp_api::build::Build::this();
+    if let Some(r) = out.iter_mut().find(|r| r.check == "ptxp on the box" && r.ok) {
+        let (ok, detail, fix) = compare_builds("the box", ptxp_api::build::Build::parse_version_line(&r.detail).as_ref(), &ours);
+        (r.ok, r.detail, r.fix) = (ok, detail, fix.to_string());
+    }
+    if let Some(a) = ptxp_link::table::read(&b.name).filter(|_| linked).and_then(|t| t.agent_build) {
+        let theirs = ptxp_api::build::Build::parse_version_line(&format!("ptxp {a}"));
+        let (ok, detail, fix) = compare_builds("its link agent", theirs.as_ref(), &ours);
+        out.push(CheckResult { check: AGENT_BUILD.into(), ok, detail, fix: fix.to_string() });
+    }
     out.extend(local_rows());
     if linked {
         let current = ptxp_link::daemon::is_current(&b.name);
@@ -520,14 +522,22 @@ mod tests {
         assert_eq!(run(), (false, "the login file is not valid JSON".into()));
     }
 
-    /// The box's ptxp against this computer's builds: shell, per arch.
+    /// The box's ptxp and its link agent against this computer's build.
     #[test]
-    fn the_box_binary_check_compares_the_build() {
-        for s in [box_binary_script(&[]), box_binary_script(&[("x86_64", "ab".repeat(32)), ("aarch64", "cd".repeat(32))])] {
-            let o = std::process::Command::new("sh").arg("-n").arg("-c").arg(&s).output().unwrap();
-            assert!(o.status.success(), "{s}");
-        }
-        assert!(box_binary_script(&[("x86_64", "ab".repeat(32))]).contains("an older build"));
+    fn the_box_build_is_compared_with_this_computers() {
+        use ptxp_api::build::Build;
+        let ours = Build { version: "0.2.3790".into(), sha: Some("808b1984b6c3aa00bb11cc22dd33ee44ff556677".into()) };
+        let line = |l: &str| Build::parse_version_line(l);
+        let (ok, d, _) = compare_builds("the box", line("ptxp 0.2.3790 (808b1984b6c3, x86_64-linux)").as_ref(), &ours);
+        assert!(ok, "{d}");
+        let (ok, d, fix) = compare_builds("the box", line("ptxp 0.1.1 (x86_64-linux)").as_ref(), &ours);
+        assert!(!ok && d.contains("not this computer's 0.2.3790") && fix.starts_with("ptxp up"), "{d}");
+        let (ok, d, fix) = compare_builds("its link agent", line("ptxp 0.2.3801 (aaaaaaaaaaaa)").as_ref(), &ours);
+        assert!(!ok && d.contains("newer than this computer's") && fix.starts_with("ptxp update"), "{d}");
+        let (ok, _, _) = compare_builds("the box", None, &ours);
+        assert!(!ok);
+        // The agent's hello reads back through the same parser.
+        assert!(line(&format!("ptxp {}", ours.label())).is_some_and(|b| b.same_commit(&ours)));
     }
 
     #[test]

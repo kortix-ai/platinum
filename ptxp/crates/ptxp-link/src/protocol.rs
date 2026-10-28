@@ -106,6 +106,44 @@ pub fn heartbeat(boot: &str) -> String {
     serde_json::json!({ "hb": boot }).to_string()
 }
 
+/// The agent's heartbeat, which also says which build it is (the first
+/// message on every `/link` and `/ports`: the link's hello). An older
+/// daemon reads only `hb`.
+pub fn heartbeat_with_build(boot: &str, build: &str) -> String {
+    // `hb` first: an older daemon knows a heartbeat by its first key.
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    format!("{{\"hb\":{},\"build\":{}}}", q(boot), q(build))
+}
+
+/// The build in a heartbeat (`0.2.3790 (808b1984b6c3)`), None from an older agent.
+pub fn heartbeat_build(text: &str) -> Option<String> {
+    if !text.starts_with("{\"hb\"") {
+        return None;
+    }
+    serde_json::from_str::<Value>(text).ok()?.get("build")?.as_str().map(|s| s.chars().filter(|c| !c.is_control()).take(80).collect())
+}
+
+/// Shell (root, on the box): `ptxp_keep <pid>` is 0 when that pid is a link
+/// agent to keep. One running a binary that was replaced (`(deleted)`) is
+/// stopped; one running another build than `$B` points at is kept only when
+/// it is newer (an older computer's setup put its build at `$B`; the agent
+/// puts its own back), else stopped so `$B`'s build takes over. Needs `B`.
+pub const AGENT_KEEP_SH: &str = r#"ptxp_ver() { "$1" --version 2>/dev/null </dev/null | sed -n '1s/^ptxp \([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2 \3/p'; }
+ptxp_newer() { a=$(ptxp_ver "$1"); c=$(ptxp_ver "$2"); [ -n "$a" ] && [ -n "$c" ] && awk -v a="$a" -v c="$c" 'BEGIN { split(a, x, " "); split(c, y, " "); for (i = 1; i <= 3; i++) { if (x[i] + 0 > y[i] + 0) exit 0; if (x[i] + 0 < y[i] + 0) exit 1 } exit 1 }'; }
+ptxp_keep() {
+  [ -n "$1" ] && kill -0 "$1" 2>/dev/null || return 1
+  e=$(readlink "/proc/$1/exe" 2>/dev/null || true)
+  case "$e" in
+    *" (deleted)") kill "$1" 2>/dev/null; sleep 0.2; return 1 ;;
+    */ptxp) ;;
+    *) return 1 ;;
+  esac
+  [ "$e" = "$(readlink -f "$B" 2>/dev/null || echo "$B")" ] && return 0
+  ptxp_newer "$e" "$B" && return 0
+  kill "$1" 2>/dev/null; sleep 0.2; return 1
+}
+"#;
+
 /// The boot id in a heartbeat, None for any other message.
 pub fn parse_heartbeat(text: &str) -> Option<String> {
     if !text.starts_with("{\"hb\"") {

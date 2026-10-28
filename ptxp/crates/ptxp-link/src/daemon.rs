@@ -170,7 +170,7 @@ pub fn build_id_of(exe: &Path) -> Option<String> {
     // The real file: the same build reached through a symlink is the same build.
     let real = std::fs::canonicalize(exe).ok()?;
     let md = std::fs::metadata(&real).ok()?;
-    Some(format!("{} {} {} {}.{}", env!("CARGO_PKG_VERSION"), real.display(), md.len(), md.mtime(), md.mtime_nsec()))
+    Some(format!("{} {} {} {}.{}", ptxp_api::build::Build::this().label(), real.display(), md.len(), md.mtime(), md.mtime_nsec()))
 }
 
 /// [`build_id_of`] this process's binary.
@@ -334,15 +334,9 @@ find {SECRETS_DIR} -type f -mtime +7 -delete 2>/dev/null || true
 chown root:dev {tmp} && chmod 640 {tmp} && cp -f {tmp} {mine}.new && mv -f {mine}.new {mine} && mv -f {tmp} {SECRET_PATH}
 pidf={AGENT_PIDFILE}
 pid=$(cat "$pidf" 2>/dev/null || true)
-alive=
-if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-  case "$(readlink "/proc/$pid/exe" 2>/dev/null || true)" in
-    *" (deleted)") kill "$pid" 2>/dev/null || true
-      for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done ;;
-    */ptxp) alive=1 ;;
-  esac
-fi
-if [ -n "$alive" ]; then exit 0; fi
+B={bin}
+{keep}if ptxp_keep "$pid"; then exit 0; fi
+if [ -n "$pid" ]; then for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done; fi
 rm -f "$pidf"
 # A log box setup's root shell opened is root's: dev could not append, and the agent never started.
 touch {AGENT_LOG} && chown dev:dev {AGENT_LOG} 2>/dev/null || true
@@ -356,6 +350,7 @@ tail -n 5 {AGENT_LOG} >&2 2>/dev/null || true
 exit 1
 "#,
         start = ptxp_api::exec::sh_quote(&start),
+        keep = super::protocol::AGENT_KEEP_SH,
     )
 }
 
@@ -515,6 +510,8 @@ pub(crate) struct Session {
     who: Mutex<super::protocol::LinkClient>,
     /// Another link client for this box, in one sentence (the table's).
     competing: Mutex<Option<String>>,
+    /// The box agent's build, from its heartbeat (the link's hello).
+    agent_build: Mutex<Option<String>>,
     /// This `/link` stands by while another computer answers the box.
     standby: std::sync::atomic::AtomicBool,
 }
@@ -601,6 +598,7 @@ impl Session {
                 machine: ptxp_api::spec::on_machine(),
             }),
             competing: Mutex::default(),
+            agent_build: Mutex::default(),
             standby: Default::default(),
         })
     }
@@ -919,6 +917,9 @@ impl Session {
                     };
                     *answered = true;
                     if let Some(boot) = parse_heartbeat(&text) {
+                        if let Some(b) = super::protocol::heartbeat_build(&text) {
+                            self.saw_build(b);
+                        }
                         beat = Some(last);
                         self.beating.store(true, Relaxed);
                         self.saw_boot(boot);
@@ -979,6 +980,19 @@ impl Session {
                 log("/link answers this machine's requests again");
             }
             self.set_competing(None);
+        }
+    }
+
+    /// The agent's build as its heartbeat says: logged when it changes, in
+    /// the table for `ptxp doctor` (a box agent older or newer than this computer's ptxp).
+    fn saw_build(&self, b: String) {
+        let mut cur = self.agent_build.lock().unwrap();
+        if cur.as_deref() != Some(b.as_str()) {
+            let me = ptxp_api::build::Build::this().label();
+            log(&format!("{} runs ptxp {b}{}", self.label, if b == me { String::new() } else { format!(" (this computer: {me})") }));
+            *cur = Some(b);
+            drop(cur);
+            self.publish();
         }
     }
 
@@ -1458,6 +1472,7 @@ impl Session {
             remembered: st.remembered.clone(),
             shares: if self.state_file.get().is_some() { super::share::for_box(&self.label).into_iter().map(|(p, s)| (p, s.url)).collect() } else { BTreeMap::new() },
             competing: self.competing.lock().unwrap().clone(),
+            agent_build: self.agent_build.lock().unwrap().clone(),
         }
     }
 
@@ -1741,6 +1756,19 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    // The daily update check (`ptxp update --auto`, its own process): a
+    // newer release replaces this binary, and `replaced` below re-execs it.
+    if let Some(e) = exe.clone() {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                if ptxp_api::build::update_due() && !e.ancestors().any(|a| a.file_name().is_some_and(|n| n == "target")) {
+                    let _ = tokio::process::Command::new(&e).args(["update", "--auto"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().await;
+                }
+                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            }
+        });
+    }
     // The binary replaced on disk (an update, a rebuild): this build's
     // checks are stale, so the new one takes over.
     let replaced = async {

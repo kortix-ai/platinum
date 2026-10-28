@@ -65,6 +65,16 @@ tools() {
   export PATH="$zig_dir:$zb_dir:$PATH"
 }
 
+# Which build this is (crates/ptxp-api/build.rs): the commit and its build
+# number, from git unless given. A shallow clone cannot count its commits.
+if [ -z "${PTXP_BUILD_SHA:-}" ] || [ -z "${PTXP_BUILD_NUMBER:-}" ]; then
+  [ "$(git -C "$here" rev-parse --is-shallow-repository)" = false ] ||
+    { echo "✗ a shallow clone: fetch the whole history (the build number counts its commits)" >&2; exit 1; }
+  export PTXP_BUILD_SHA="${PTXP_BUILD_SHA:-$(git -C "$here" rev-parse HEAD)}"
+  export PTXP_BUILD_NUMBER="${PTXP_BUILD_NUMBER:-$(git -C "$here" rev-list --count HEAD)}"
+fi
+echo "→ build $PTXP_BUILD_NUMBER of $PTXP_BUILD_SHA"
+
 command -v rustup >/dev/null || { echo "✗ needs rustup (https://rustup.rs)" >&2; exit 1; }
 rustup toolchain install "$toolchain" --profile minimal --target "$(IFS=,; echo "${targets[*]}")" >/dev/null
 tools

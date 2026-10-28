@@ -141,6 +141,9 @@ pub struct Table {
     /// one, or answers the box's requests while this one stands by).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub competing: Option<String>,
+    /// The box agent's build (`0.2.3790 (808b1984b6c3)`), as its heartbeat says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_build: Option<String>,
 }
 
 impl Table {

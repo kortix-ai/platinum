@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a refused call (429, 503 capacity) is sent again by default.
 pub const REFUSED_BUDGET: Duration = Duration::from_secs(60);
-const USER_AGENT: &str = concat!("ptxp/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("ptxp/", env!("PTXP_BUILD_VERSION"));
 
 /// The process's control pool: every [`Client`], pinned or not, shares it.
 fn http() -> reqwest::Client {
