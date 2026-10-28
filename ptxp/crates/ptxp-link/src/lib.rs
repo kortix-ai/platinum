@@ -33,6 +33,7 @@ pub mod ports;
 pub mod probe;
 pub mod scale;
 pub mod protocol;
+mod pulse;
 mod pty;
 pub mod share;
 pub mod shims;

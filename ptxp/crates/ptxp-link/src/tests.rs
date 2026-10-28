@@ -997,7 +997,7 @@ async fn a_box_gone_behind_a_live_edge_is_redialled() {
             });
         }
     });
-    let live = Liveness { ping: Duration::from_millis(50), idle: Duration::from_secs(60), heartbeat: Duration::from_millis(250) };
+    let live = Liveness { ping: Duration::from_millis(50), idle: Duration::from_secs(60), heartbeat: Duration::from_millis(250), heartbeat_min: Duration::from_millis(250) };
     let s = Session::with_liveness("test", Arc::new(LinkPolicy::default), PathBuf::from("/"), false, live);
     s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
     let ch = [tokio::spawn(s.clone().channel_for_tests("/ports"))];
@@ -1013,6 +1013,163 @@ async fn a_box_gone_behind_a_live_edge_is_redialled() {
     ch.iter().for_each(|c| c.abort());
     assert!(dials.load(std::sync::atomic::Ordering::SeqCst) >= 3, "a silent connection was never redialled: {} dials in {:?}", dials.load(std::sync::atomic::Ordering::SeqCst), t0.elapsed());
     assert!(t0.elapsed() < cap, "{:?}", t0.elapsed());
+}
+
+/// What a scripted edge does on one connection: beat `n` times every
+/// `every` with `boot`, then go silent (pings still answered, as the
+/// preview proxy does for a box that is gone); None: open and close at once
+/// with nothing from the agent (1011, the edge after a restart).
+type Plan = Option<(&'static str, Duration, usize)>;
+
+/// The connections a scripted edge took: (path, when).
+type Dials = Arc<Mutex<Vec<(String, std::time::Instant)>>>;
+
+async fn scripted_edge(plan: impl Fn(usize, &str) -> Plan + Send + Sync + 'static) -> (std::net::SocketAddr, Dials) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let dials: Dials = Arc::default();
+    let (d2, plan) = (dials.clone(), Arc::new(plan));
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = l.accept().await else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            let (d2, plan) = (d2.clone(), plan.clone());
+            tokio::spawn(async move {
+                let path = Arc::new(Mutex::new(String::new()));
+                let p2 = path.clone();
+                #[allow(clippy::result_large_err)] // tungstenite's callback type
+                let cb = move |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+                    *p2.lock().unwrap() = req.uri().path().to_string();
+                    Ok(resp)
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(sock, cb).await else { return };
+                let path = path.lock().unwrap().clone();
+                let n = {
+                    let mut d = d2.lock().unwrap();
+                    d.push((path.clone(), std::time::Instant::now()));
+                    d.iter().filter(|(p, _)| *p == path).count() - 1
+                };
+                let Some((boot, every, beats)) = plan(n, &path) else {
+                    let f = tokio_tungstenite::tungstenite::protocol::CloseFrame { code: 1011u16.into(), reason: "upstream error".into() };
+                    let _ = ws.send(Message::Close(Some(f))).await;
+                    return;
+                };
+                if path != "/link" {
+                    let _ = ws.send(Message::Text("[]".into())).await;
+                }
+                let (mut tx, mut rx) = ws.split();
+                // Reading answers pings: the edge stays "alive" forever.
+                tokio::spawn(async move { while let Some(Ok(_)) = rx.next().await {} });
+                for _ in 0..beats {
+                    if tx.send(Message::Text(heartbeat(boot).into())).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(every).await;
+                }
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            });
+        }
+    });
+    (addr, dials)
+}
+
+fn dials_of(d: &Dials, path: &str) -> Vec<std::time::Instant> {
+    d.lock().unwrap().iter().filter(|(p, _)| p == path).map(|(_, t)| *t).collect()
+}
+
+fn scripted_session(addr: std::net::SocketAddr, live: Liveness) -> Arc<Session> {
+    let s = Session::with_liveness("test", Arc::new(LinkPolicy::default), PathBuf::from("/"), false, live);
+    s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
+    s
+}
+
+/// The 45 s ceiling scaled to 3 s, the 15 s floor to 150 ms: an agent
+/// beating every 50 ms counts as gone 150 ms after its last beat.
+const SCALED: Liveness = Liveness { ping: Duration::from_millis(50), idle: Duration::from_secs(60), heartbeat: Duration::from_secs(3), heartbeat_min: Duration::from_millis(150) };
+
+/// A box that restarts silently (the edge keeps answering pings): `/ports`
+/// redials after three of its agent's beats, not after the old 45 s limit
+/// (3 s here) that every agent used to get.
+#[tokio::test]
+async fn a_quiet_agent_is_redialled_after_three_of_its_beats() {
+    let (addr, dials) = scripted_edge(|n, _| Some(("boot-1", Duration::from_millis(50), if n == 0 { 8 } else { usize::MAX }))).await;
+    let s = scripted_session(addr, SCALED);
+    let ch = tokio::spawn(s.clone().channel_for_tests("/ports"));
+    let t0 = std::time::Instant::now();
+    while dials_of(&dials, "/ports").len() < 2 && t0.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ch.abort();
+    let d = dials_of(&dials, "/ports");
+    assert!(d.len() >= 2, "never redialled");
+    // 8 beats 50 ms apart (~350 ms), then 150 ms of quiet: well inside the 3 s ceiling.
+    let took = d[1].duration_since(d[0]);
+    assert!(took >= Duration::from_millis(450) && took < Duration::from_millis(1500), "redialled after {took:?}");
+}
+
+/// Not flapping: an agent that beats slowly (an older one, every 15 s; here
+/// 300 ms against a 150 ms floor) keeps its connection, the limit being three
+/// of its own beats.
+#[tokio::test]
+async fn a_slow_agent_that_beats_keeps_its_connection() {
+    let (addr, dials) = scripted_edge(|_, _| Some(("boot-1", Duration::from_millis(300), usize::MAX))).await;
+    let s = scripted_session(addr, SCALED);
+    let ch = tokio::spawn(s.clone().channel_for_tests("/ports"));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    ch.abort();
+    assert_eq!(dials_of(&dials, "/ports").len(), 1, "a beating agent was redialled");
+}
+
+/// The box restarted and one connection of the link reached the new boot
+/// (here: the boot id heard, as a fresh `/ports` would carry it): the `/link`
+/// connection of the old boot ends at once, long before its own heartbeat
+/// limit (10 s here) could notice.
+#[tokio::test]
+async fn a_new_boot_on_one_connection_ends_the_others_of_the_old_boot_at_once() {
+    let (addr, dials) = scripted_edge(|n, path| match (path, n) {
+        // The old boot's /link: one beat, then silent behind a live edge.
+        ("/link", 0) => Some(("boot-a", Duration::from_millis(50), 1)),
+        _ => Some(("boot-b", Duration::from_millis(50), usize::MAX)),
+    })
+    .await;
+    let live = Liveness { heartbeat: Duration::from_secs(30), heartbeat_min: Duration::from_secs(10), ..SCALED };
+    let s = scripted_session(addr, live);
+    let ch = tokio::spawn(s.clone().channel_for_tests("/link"));
+    let t0 = std::time::Instant::now();
+    while dials_of(&dials, "/link").is_empty() && t0.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(dials_of(&dials, "/link").len(), 1);
+    let t1 = std::time::Instant::now();
+    s.terms.beat("boot-b", None);
+    while dials_of(&dials, "/link").len() < 2 && t1.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    ch.abort();
+    let l = dials_of(&dials, "/link");
+    assert!(l.len() >= 2, "the old boot's /link was never redialled");
+    assert!(l[1].duration_since(t1) < Duration::from_secs(2), "{:?}", l[1].duration_since(t1));
+}
+
+/// After a quiet heartbeat the box may have restarted with its agent and
+/// secret gone: the first redial the edge closes with nothing prepares the
+/// link again (before: the second).
+#[tokio::test]
+async fn after_a_quiet_heartbeat_the_first_failed_redial_prepares_again() {
+    let (addr, dials) = scripted_edge(|n, _| (n == 0).then_some(("boot-1", Duration::from_millis(50), 4))).await;
+    let s = scripted_session(addr, SCALED);
+    let ch = tokio::spawn(s.clone().channel_for_tests("/ports"));
+    let t0 = std::time::Instant::now();
+    while s.has_transport() && t0.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    ch.abort();
+    assert!(!s.has_transport(), "the link was never prepared again");
+    assert_eq!(dials_of(&dials, "/ports").len(), 2, "prepared at the first failed redial");
+    assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
 }
 
 // ── the daemon's process and the box script ──────────────────────────────────

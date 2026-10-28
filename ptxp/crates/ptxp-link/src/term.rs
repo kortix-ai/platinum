@@ -87,6 +87,17 @@ impl Lifeline {
         }
     }
 
+    /// The agent's cadence of beats, once two arrived on one connection.
+    pub fn every(&self) -> Option<Duration> {
+        Some(self.every_ms.load(Ordering::Relaxed)).filter(|ms| *ms > 0).map(Duration::from_millis)
+    }
+
+    /// The box's boot id as the link hears it (each connection ends when it
+    /// changes under it).
+    pub fn boot_rx(&self) -> watch::Receiver<Option<String>> {
+        self.boot.subscribe()
+    }
+
     /// No heartbeat for this long: the box is gone.
     fn quiet_limit(&self) -> Duration {
         let every = match self.every_ms.load(Ordering::Relaxed) {

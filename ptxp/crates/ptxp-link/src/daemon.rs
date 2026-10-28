@@ -48,14 +48,34 @@ pub(crate) struct Liveness {
     pub ping: Duration,
     /// No frame for this long (pongs included): dead.
     pub idle: Duration,
-    /// No heartbeat for this long, once the agent sent one: dead, though the
-    /// preview edge may still answer pings (it does after a box restart).
+    /// No heartbeat for three of the agent's beats, once it sent one: dead,
+    /// though the preview edge may still answer pings (it does after a box
+    /// restart). At most this long (an agent beating every 15 s)…
     pub heartbeat: Duration,
+    /// …and at least this long (one beating every 5 s): [`crate::pulse`].
+    pub heartbeat_min: Duration,
 }
 
 impl Default for Liveness {
     fn default() -> Liveness {
-        Liveness { ping: Duration::from_secs(20), idle: Duration::from_secs(50), heartbeat: Duration::from_millis(HEARTBEAT_LIMIT_MS) }
+        Liveness {
+            ping: Duration::from_secs(20),
+            idle: Duration::from_secs(50),
+            heartbeat: Duration::from_millis(HEARTBEAT_LIMIT_MS),
+            heartbeat_min: Duration::from_millis(3 * super::protocol::HEARTBEAT_MS),
+        }
+    }
+}
+
+impl Liveness {
+    /// How often a connection looks at the heartbeat (1 s in the daemon).
+    pub fn check(&self) -> Duration {
+        (self.heartbeat_min / 15).max(Duration::from_millis(10))
+    }
+
+    /// Bursts of queued beats closer than this say nothing of the cadence.
+    pub fn burst(&self) -> Duration {
+        self.heartbeat_min / 15
     }
 }
 const PREVIEW_TTL: Duration = Duration::from_secs(7 * 86_400);
@@ -754,7 +774,8 @@ impl Session {
                         log("/mux connected");
                     }
                     let live = self.live;
-                    let why = mux::drive(ws, &self.mux[i], live.ping.min(Duration::from_secs(5)), live.idle.min(Duration::from_secs(15)), live.heartbeat).await;
+                    let watch = mux::Watch { live, known: &|| self.terms.every(), boots: self.terms.boot_rx() };
+                    let why = mux::drive(ws, &self.mux[i], live.ping.min(Duration::from_secs(5)), live.idle.min(Duration::from_secs(15)), watch).await;
                     log(&format!("/mux {i} disconnected: {why}"));
                     fails = if t0.elapsed() > Duration::from_secs(10) { 0 } else { fails + 1 };
                     tokio::time::sleep(backoff(fails, 200, Duration::from_secs(5))).await;
@@ -784,6 +805,10 @@ impl Session {
         // Times in a row another client took this `/link` (an older agent
         // replaces any computer's link with the newest).
         let mut replaced = 0u32;
+        // The last connection ended on a quiet heartbeat: the box may have
+        // restarted (its agent and secret gone with it), so the first redial
+        // that fails prepares the link again, not the third.
+        let mut suspect = false;
         loop {
             let t = self.current().await;
             let link_at = format!("/link?{}", self.who.lock().unwrap().query());
@@ -849,7 +874,8 @@ impl Session {
                     log(&format!("{path} disconnected: {why}"));
                     if answered {
                         fails = 0;
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        suspect = why.starts_with(super::pulse::QUIET);
+                        tokio::time::sleep(Duration::from_millis(if suspect { 50 } else { 300 })).await;
                         continue;
                     }
                     // Opened and closed with nothing from the agent: the edge
@@ -857,13 +883,14 @@ impl Session {
                     // error" after a restart). Prepare again, which starts it,
                     // unless `/ports` proves this transport reaches the agent.
                     fails += 1;
-                    if fails >= 2 && !self.ports_live.load(Relaxed) {
+                    if (fails >= 2 || std::mem::take(&mut suspect)) && !self.ports_live.load(Relaxed) {
                         self.invalidate(&t);
                     }
                     tokio::time::sleep(backoff(fails, 300, Duration::from_secs(10))).await;
                 }
                 Err(DialError::Refused(code)) => {
                     log(&format!("{path}: {code}, preparing the link again"));
+                    suspect = false;
                     self.invalidate(&t);
                     fails += 1;
                     tokio::time::sleep(backoff(fails, 250, Duration::from_secs(5))).await;
@@ -872,8 +899,9 @@ impl Session {
                     fails += 1;
                     log(&format!("link: {e}"));
                     // An agent that died answers 502 through the preview: after
-                    // a few misses, prepare again (which restarts it).
-                    if fails.is_multiple_of(3) && !(path == "/link" && self.ports_live.load(Relaxed)) {
+                    // a few misses (one, after a quiet heartbeat), prepare again
+                    // (which restarts it).
+                    if (fails.is_multiple_of(3) || std::mem::take(&mut suspect)) && !(path == "/link" && self.ports_live.load(Relaxed)) {
                         self.invalidate(&t);
                     }
                     tokio::time::sleep(backoff(fails, 300, Duration::from_secs(10))).await;
@@ -900,15 +928,19 @@ impl Session {
         let live = self.live;
         let mut ping = tokio::time::interval(live.ping.min(live.heartbeat / 3));
         ping.tick().await;
+        // The agent's heartbeat, looked at every second: quiet for three of
+        // its beats, or a new boot heard on another connection, ends this one.
+        let mut check = tokio::time::interval(live.check());
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        check.tick().await;
+        let mut boots = self.terms.boot_rx();
         // This computer's own heartbeat on /link: the agent's /mac fails fast
         // once these stop (WebSocket pings may be answered by the edge alone).
         let mut beat_out = tokio::time::interval(super::protocol::COMPUTER_BEAT);
         let beats_out = path == "/link";
         use std::sync::atomic::Ordering::Relaxed;
         let mut last = Instant::now();
-        let mut beat = self.beating.load(Relaxed).then_some(last);
-        // The last heartbeat on this connection (its cadence, for terminals).
-        let mut prev_hb: Option<Instant> = None;
+        let mut pulse = super::pulse::Pulse::new(self.beating.load(Relaxed), live.burst());
         if path == "/ports" {
             *self.ports_out.lock().unwrap() = Some(out.clone());
             self.ports.lock().unwrap().relayed = None;
@@ -934,9 +966,9 @@ impl Session {
                         if let Some(b) = super::protocol::heartbeat_build(&text) {
                             self.saw_build(b);
                         }
-                        beat = Some(last);
+                        let gap = pulse.beat(&boot);
                         self.beating.store(true, Relaxed);
-                        self.terms.beat(&boot, prev_hb.replace(last).map(|p| last.duration_since(p)));
+                        self.terms.beat(&boot, gap);
                         self.saw_boot(boot);
                     } else if path == "/ports" {
                         if let Some(m) = PortsMsg::parse(&text) {
@@ -962,12 +994,19 @@ impl Session {
                 _ = beat_out.tick(), if beats_out => {
                     let _ = out.send(Message::Text(super::protocol::heartbeat("computer").into()));
                 }
+                r = boots.changed() => {
+                    if r.is_ok() && pulse.outlived(boots.borrow_and_update().as_deref()) {
+                        return format!("{} restarted (a new boot id on another connection)", self.label);
+                    }
+                }
+                _ = check.tick() => {
+                    if let Some(super::pulse::Gone::Quiet(q)) = pulse.check(self.terms.every(), live.heartbeat_min, live.heartbeat, live.check()) {
+                        return format!("{} for {} s", super::pulse::QUIET, q.as_secs());
+                    }
+                }
                 _ = ping.tick() => {
                     if last.elapsed() > live.idle {
                         return "no answer to pings".into();
-                    }
-                    if beat.is_some_and(|b| b.elapsed() > live.heartbeat) {
-                        return "the box stopped answering (no heartbeat)".into();
                     }
                     match tokio::time::timeout(SEND_TIMEOUT, tx.send(Message::Ping(Vec::new().into()))).await {
                         Ok(Ok(())) => {}
@@ -1732,6 +1771,7 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     let preparer = async {
         let mut rx = s.transport.subscribe();
         let mut waiting_for: Option<BoxState> = None;
+        let mut waiting_since: Option<Instant> = None;
         loop {
             let _ = rx.wait_for(Option::is_none).await;
             let mut tries = 0u32;
@@ -1767,13 +1807,18 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                         if waiting_for.as_ref() != Some(&b.state) {
                             log(&format!("{} is {}: the link resumes when it runs", b.name, b.state.as_str()));
                             waiting_for = Some(b.state.clone());
+                            waiting_since.get_or_insert_with(Instant::now);
                         }
-                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        // A restart takes seconds: looked at every 2 s for the
+                        // first 3 minutes, then every 10 s (a box left stopped).
+                        let long = waiting_since.is_some_and(|t| t.elapsed() > Duration::from_secs(180));
+                        tokio::time::sleep(Duration::from_secs(if long { 10 } else { 2 })).await;
                         continue;
                     }
                     Ok(b) => b,
                 };
                 waiting_for = None;
+                waiting_since = None;
                 let mut span = ptxp_api::metrics::Span::start("link.prepare");
                 span.attr("attempt", tries + 1);
                 match prepare(ctx, &b, &mut span).await {

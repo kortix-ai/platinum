@@ -37,7 +37,8 @@ pub const COMPUTER_BEAT: std::time::Duration = std::time::Duration::from_secs(2)
 /// every request through the box's agent fails at once.
 pub const COMPUTER_QUIET: std::time::Duration = std::time::Duration::from_secs(7);
 /// No heartbeat for this long on a connection that had one: the box is gone.
-/// Three beats of any agent, old or new.
+/// The ceiling: three beats of an agent before 5 s beats. A connection's own
+/// limit is three of the beats it sees (15 s for a 5 s agent): `pulse.rs`.
 pub const HEARTBEAT_LIMIT_MS: u64 = 3 * HEARTBEAT_OLD_MS;
 
 /// `/link` closed for a newer one from the same client (the same computer

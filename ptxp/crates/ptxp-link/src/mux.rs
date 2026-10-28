@@ -80,7 +80,6 @@ pub struct Conn {
     queued: Arc<AtomicUsize>,
     closed: AtomicBool,
     last_rx: Mutex<Instant>,
-    last_beat: Mutex<Option<Instant>>,
     pub opened: AtomicUsize,
 }
 
@@ -101,7 +100,6 @@ impl Conn {
             queued: Arc::default(),
             closed: AtomicBool::new(false),
             last_rx: Mutex::new(Instant::now()),
-            last_beat: Mutex::new(None),
             opened: AtomicUsize::new(0),
         });
         (c, Queues { hi: hrx, lo: lrx })
@@ -307,11 +305,22 @@ where
 
 // ── the daemon's side ────────────────────────────────────────────────────────
 
+/// What ends a `/mux` connection besides its own socket: the agent's
+/// heartbeat going quiet ([`crate::pulse`]) or a new boot id heard on
+/// another connection of the link.
+pub(crate) struct Watch<'a> {
+    pub live: super::daemon::Liveness,
+    /// The link's cadence of beats, as its other connections saw it.
+    pub known: &'a (dyn Fn() -> Option<Duration> + Sync),
+    pub boots: tokio::sync::watch::Receiver<Option<String>>,
+}
+
 /// Run one dialled `/mux` connection until it drops or stalls; `slot`
 /// holds it for new streams meanwhile. Pings every `ping`; dead when nothing
 /// (pongs included) arrived for `idle`, or, once the agent beats, no beat
-/// for `heartbeat` (the edge answers pings for a box that restarted).
-pub async fn drive<S>(ws: WebSocketStream<S>, slot: &Mutex<Option<Arc<Conn>>>, ping: Duration, idle: Duration, heartbeat: Duration) -> String
+/// for three of its beats, or the box restarted (`w`: the edge answers
+/// pings for a box that restarted).
+pub(crate) async fn drive<S>(ws: WebSocketStream<S>, slot: &Mutex<Option<Arc<Conn>>>, ping: Duration, idle: Duration, w: Watch<'_>) -> String
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -321,6 +330,11 @@ where
     *slot.lock().unwrap() = Some(c.clone());
     let mut tick = tokio::time::interval(ping);
     tick.tick().await;
+    let Watch { live, known, mut boots } = w;
+    let mut pulse = super::pulse::Pulse::new(false, live.burst());
+    let mut check = tokio::time::interval(live.check());
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    check.tick().await;
     let why = loop {
         tokio::select! {
             m = rx.next() => {
@@ -334,7 +348,7 @@ where
                     Message::Binary(b) => {
                         let Some((kind, id, p)) = parse(&b) else { continue };
                         if kind == BEAT {
-                            *c.last_beat.lock().unwrap() = Some(Instant::now());
+                            pulse.beat(&String::from_utf8_lossy(p));
                         } else {
                             c.dispatch(kind, id, p);
                         }
@@ -343,12 +357,19 @@ where
                     _ => {}
                 }
             }
+            r = boots.changed() => {
+                if r.is_ok() && pulse.outlived(boots.borrow_and_update().as_deref()) {
+                    break "the box restarted (a new boot id on another connection)".into();
+                }
+            }
+            _ = check.tick() => {
+                if let Some(super::pulse::Gone::Quiet(q)) = pulse.check(known(), live.heartbeat_min, live.heartbeat, live.check()) {
+                    break format!("{} for {} s", super::pulse::QUIET, q.as_secs());
+                }
+            }
             _ = tick.tick() => {
                 if c.last_rx.lock().unwrap().elapsed() > idle {
                     break "no answer to pings".into();
-                }
-                if c.last_beat.lock().unwrap().is_some_and(|b| b.elapsed() > heartbeat) {
-                    break "the box stopped answering (no heartbeat)".into();
                 }
                 if c.hi.send(Message::Ping(Vec::new().into())).is_err() {
                     break "the writer stopped".into();
