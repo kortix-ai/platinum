@@ -179,7 +179,7 @@ export async function reconcileFastAck(): Promise<{ dispatched: number }> {
   let dispatched = 0;
   for (const g of groups) {
     const [busy] = await db.execute(sql`
-      SELECT 1 FROM host_commands WHERE op = 'volume.flush_l2' AND status IN ('pending', 'in_progress')
+      SELECT 1 FROM host_commands WHERE op = 'volume.flush_l2' AND status IN ('pending', 'in_progress') AND finished_at IS NULL
          AND payload->>'volumeId' = ${g.volume_id} AND payload->>'fromHostId' = ${g.host_id}
          AND payload->>'l2Node' IS NOT DISTINCT FROM ${g.l2_node} LIMIT 1
     `) as any[];

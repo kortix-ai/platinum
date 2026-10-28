@@ -6,10 +6,15 @@
 --   hostCommandPolicy.ts    LIVE_BACKUP_CMDS, read by the backup scheduler and
 --                           the reconciler's archive/backup gate
 --   reconciler.ts           heavy ops in flight per org (archive, backup, ...)
+--   reconciler.ts           archives and auto-deletes in flight per host
 --   scheduler.ts            in-flight unarchives on one host
 --   buildScheduler.ts       busy build slots on one host
--- No index led with op or held only unfinished rows, so each was a parallel
--- seq scan of all of host_commands (237k rows, 190 MB heap on prod 2026-10-28,
+--   drainArchiveBackpressure.ts  open archives on a draining host
+--   vol/fastack.ts          a volume's flush_l2 still in flight
+-- Each says finished_at IS NULL, which the index predicate needs: a status of
+-- pending or in_progress alone does not let the planner prove it.
+-- No index led with op or held only unfinished rows, so each one not narrowed
+-- by host or volume was a parallel seq scan of all of host_commands (237k rows, 190 MB heap on prod 2026-10-28,
 -- 99.5% of them finished) to find a handful of rows: ~50k blocks read a minute.
 -- This index holds only the unfinished commands, so it stays a few pages; a
 -- command leaves it when it finishes, in the same update that already moves it
