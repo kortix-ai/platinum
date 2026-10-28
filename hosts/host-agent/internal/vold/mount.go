@@ -226,6 +226,11 @@ type Mount struct {
 	// fenced: the control plane refused this generation's commits for good
 	// (a root disk started elsewhere). It commits nothing more.
 	fenced atomic.Bool
+	// volGone: the control plane answered a commit of this still-open mount
+	// with volume_not_found (the volume was deleted). Like fenced, nothing
+	// it holds can ever land: it commits nothing more and is retired once
+	// its device closes.
+	volGone atomic.Bool
 	// deferSince: when cadence commits started being put off for a guest
 	// writing hard (Policy.SyncBudgetMs). Under commitMu.
 	deferSince time.Time

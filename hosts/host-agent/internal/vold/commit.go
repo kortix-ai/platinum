@@ -1664,7 +1664,7 @@ func (m *Mount) noteFailure(err error) {
 			m.report(ctx)
 		}()
 	}
-	if since > 15*time.Minute && !tooLarge {
+	if since > 15*time.Minute && !tooLarge && !m.volGone.Load() {
 		// One alert an hour per mount, under a message that does not change
 		// with the duration, so it groups instead of paging per retry.
 		now := time.Now().UnixNano()
@@ -1900,6 +1900,21 @@ func (m *Mount) loop() {
 			}
 			continue
 		}
+		if m.volGone.Load() {
+			// The volume was deleted under this open mount: the guest keeps
+			// its device (and the overlays behind it) until it closes, but
+			// nothing is committed, retried or resubmitted any more.
+			for _, w := range waiters {
+				w.done <- commitOutcome{err: ErrVolumeDeleted}
+			}
+			waiters = nil
+			if m.closed.Load() {
+				m.closeStop()
+				m.d.retire(m)
+				return
+			}
+			continue
+		}
 		if m.st.Policy.DriveLog && !m.closed.Load() && len(m.pendingJobs()) > 0 {
 			// A drive-log mount's flush gap follows its merges
 			// (driveLogFlushGap): its oldest one is followed as it lands.
@@ -2083,7 +2098,38 @@ func (m *Mount) loop() {
 			m.d.retire(m)
 			return
 		}
+		if err != nil && volumeDeleted(err) && m.volGone.CompareAndSwap(false, true) {
+			// The same answer for a mount whose VM still runs (a sandbox
+			// created while its volume was being deleted). The device stays
+			// open for the guest, so the closed case above never fires: it
+			// retried every 30 s and paged every hour for as long as the
+			// sandbox lived. Said once; the gate above stops the commits and
+			// retires the mount when its device closes.
+			m.markVolumeGone(err)
+		}
 	}
+}
+
+// markVolumeGone records, once, that the control plane deleted the volume of
+// this still-open mount: an alert, its queued side commits dropped (none has
+// a head to land on), and a report so the control plane's row carries why.
+func (m *Mount) markVolumeGone(cause error) {
+	st := m.snapshotState()
+	m.stMu.Lock()
+	n := len(m.st.PendingJobs)
+	m.st.PendingJobs = nil
+	_ = m.saveStateLocked()
+	m.stMu.Unlock()
+	err := fmt.Errorf("volume %s was deleted while mount %s generation %d was attached; its writes since the last commit (and %d queued side commit(s)) can no longer be saved and it stops committing: %w",
+		st.VolumeID, st.MountID, st.Generation, n, cause)
+	msg := err.Error()
+	m.lastErr.Store(&msg)
+	m.d.alert("vold.mount_volume_deleted", err, map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
+	go func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		m.report(rctx)
+	}()
 }
 
 // TreeTooLargeCode classifies a mount whose folder tree is too large to index.
@@ -2135,6 +2181,20 @@ func (m *Mount) Dropped() string {
 // longer exists (404 volume_not_found).
 func volumeGone(err error) bool {
 	return strings.Contains(err.Error(), `"volume_not_found"`)
+}
+
+// volumeDeleted is volumeGone narrowed to the answers that say the volume
+// itself is gone: its row soft-deleted ("volume was deleted": the intent and
+// the commit) or removed ("volume not found"). It leaves out the other
+// volume_not_found replies ("volume has no head", "the pinned commit of this
+// mount is gone"), which do not mean the volume was deleted; a live mount
+// stops committing for good only on this.
+func volumeDeleted(err error) bool {
+	if err == nil || !volumeGone(err) {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "volume was deleted") || strings.Contains(s, "volume not found")
 }
 
 // anyFinal: a stop or a detach is waiting. The minimum interval paces the
@@ -2314,7 +2374,8 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 		}
 		return err
 	}
-	if o.Discard || m.st.ReadOnly || m.settled() {
+	if o.Discard || m.st.ReadOnly || m.settled() || m.volGone.Load() {
+		// A mount whose volume was deleted has nothing left to save.
 		m.stopLoop()
 		m.d.retire(m)
 		return err

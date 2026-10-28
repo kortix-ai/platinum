@@ -766,6 +766,7 @@ var (
 	ErrNotFound       = errors.New("vold: mount not found")
 	ErrGenerationGone = coded("generation_gone", "the unflushed generation to reopen is no longer on this host")
 	ErrFenced         = coded("mount_fenced", "this generation of the mount is no longer its writer: the sandbox was started elsewhere")
+	ErrVolumeDeleted  = &CodedError{Code: "volume_not_found", Msg: "the mount's volume was deleted; its writes can no longer be saved"}
 	ErrClosed         = errors.New("vold: mount closed")
 	ErrNoIndexer      = errors.New("vold: no index builder configured")
 	ErrStoreDisabled  = errors.New("vold: object storage is not configured")
