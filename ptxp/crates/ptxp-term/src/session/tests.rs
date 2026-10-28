@@ -375,7 +375,8 @@ async fn a_drop_reconnects_to_the_same_session() {
     let t = r.out.text();
     assert!(!t.contains("reconnecting"), "{t:?}");
     assert_eq!(t.replace("drawn0", "").replace("drawn1", ""), "", "nothing between the two sessions' bytes");
-    assert!(r.fake.lookups.load(Ordering::SeqCst) >= 1, "a box that went to sleep is woken");
+    assert_eq!(r.fake.lookups.load(Ordering::SeqCst), 0, "a reconnect to a running box wakes nothing");
+    assert!(r.fake.peeks.load(Ordering::SeqCst) >= 1, "it looks, it does not wake");
     // A cut (no close frame) too.
     r.ctl(1, Ctl::Cut).await;
     let Ev::Init(2, _) = r.next().await else { panic!() };

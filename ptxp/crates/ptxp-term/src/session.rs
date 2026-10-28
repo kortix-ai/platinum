@@ -685,7 +685,11 @@ impl<R: Remote> Session<'_, R> {
                 };
                 guard!(self, async { tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = back => {} } }, ever_ready);
                 // A box that went to sleep meanwhile (its idle timer) stays
-                // asleep until the user is back: a key wakes it.
+                // asleep until the user is back: a key wakes it. A ready
+                // window wakes nothing otherwise: a box seen running here may
+                // be stopped a moment later, and a wake then undid the idle
+                // stop (prod 2026-10-28, 16:10: stopped, started 1 s later).
+                let mut wake = !ever_ready;
                 if ever_ready {
                     let b = self.b.clone();
                     if let Ok(nb) = guard!(self, remote.peek(&b), ever_ready) {
@@ -695,14 +699,17 @@ impl<R: Remote> Session<'_, R> {
                             if let Err(r) = self.asleep(ever_ready).await {
                                 return r;
                             }
+                            wake = !self.b.is_running();
                         }
                     }
                 }
                 self.went_down = false;
-                self.times.lookups += 1;
-                let b = self.b.clone();
-                if let Ok(nb) = guard!(self, remote.lookup(&b), ever_ready) {
-                    self.b = nb;
+                if wake {
+                    self.times.lookups += 1;
+                    let b = self.b.clone();
+                    if let Ok(nb) = guard!(self, remote.lookup(&b), ever_ready) {
+                        self.b = nb;
+                    }
                 }
             }
             let size = (self.term.size)();

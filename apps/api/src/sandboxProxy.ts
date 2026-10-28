@@ -605,7 +605,11 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
 
   // Pre-resolved route hint (same shape the HTTP path uses; host edge
   // verifies sig with shared EDGE_HINT_SECRET).
-  const hint = await buildRouteHint(route);
+  // A plumbing connection never wakes a stopped sandbox: the ptxp link redials
+  // within seconds of its box stopping, and the edge's auto-resume woke the box
+  // the idle timer had just stopped (prod 2026-10-28, 16:10: stopped, then
+  // started again 1 s later with nobody there).
+  const hint = await buildRouteHint(isPlumbing(req) ? { ...route, autoResume: false } : route);
   if (hint) {
     fwd['x-pt-route']     = hint.payload;
     fwd['x-pt-route-sig'] = hint.sig;

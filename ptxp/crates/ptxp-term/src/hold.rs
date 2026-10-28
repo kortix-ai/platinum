@@ -1161,7 +1161,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("tab-f.act");
         let mut r = activity::Recorder::new(p.clone(), T0);
-        assert_eq!(activity::read_act(&p), Some((T0, 0)));
+        assert_eq!(activity::read_act(&p), Some((0, 0)), "a session nobody opened has no input");
+        r.input(T0);
         // A status line redrawn: 200 bytes a minute.
         for i in 0..5 {
             r.output(200, T0 + 60 * i + 30);

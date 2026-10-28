@@ -66,9 +66,11 @@ pub(crate) struct Recorder {
 }
 
 impl Recorder {
-    /// A new session: started now counts as input (someone opened it).
+    /// A new session: no input yet. A window opened on it is (its HELLO);
+    /// a session the box restored after a restart, with nobody there, is not
+    /// (it kept a restarted box awake for the whole window).
     pub(crate) fn new(path: PathBuf, now: u64) -> Recorder {
-        let mut r = Recorder { path, input: now, output: 0, written: (0, 0), minute: now, bytes: 0 };
+        let mut r = Recorder { path, input: 0, output: 0, written: (0, 0), minute: now, bytes: 0 };
         r.write();
         r
     }
