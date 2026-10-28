@@ -110,6 +110,9 @@ type pendingJob struct {
 	// resubmission diffs from there, so it carries the same changes.
 	BaseID    string `json:"baseId"`
 	Resubmits int    `json:"resubmits,omitempty"`
+	// Origin is the side commit a resubmission carries ("" for one that
+	// is no resubmission): the first one that failed.
+	Origin string `json:"origin,omitempty"`
 }
 
 // MountStats is a mount's live counters.

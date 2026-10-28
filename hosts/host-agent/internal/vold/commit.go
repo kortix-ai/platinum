@@ -1477,7 +1477,15 @@ func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool, onl
 // based where the failed one was, so the merge carries the failed commit's
 // changes (and everything the mount committed after it) to head. Entries
 // keep their vids, so whatever a later job already landed is not applied
-// twice. It returns the new job ("" when the commit landed at once).
+// twice; the control plane names those commits to the merge as the new
+// one's own (ownCommits), or every file of it reads as a copy and is
+// dropped. The commit says which it resubmits (stats.resubmit_of). It
+// returns the new job ("" when the commit landed at once).
+//
+// Only an image that holds the failed commit is sent: the base must be the
+// failed commit or a later commit of the mount. A resubmission supersedes
+// the parked job, so one that held less (an image the mount was given
+// before that commit) would replace the side commit with part of it.
 func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (string, error) {
 	st := m.snapshotState()
 	tags := map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "jobId": failed.JobID, "commitId": failed.CommitID}
@@ -1488,6 +1496,11 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 	if ref.SubPath != "" || ref.ImageSha == "" {
 		m.dropJob(failed.JobID)
 		return "", nil // the base is not a commit of this mount: nothing of it to resend
+	}
+	if !holdsCommit(ref.CommitID, failed.CommitID) {
+		// Left parked (and alerting) on the control plane, whole: an admin
+		// retry can still land it.
+		return "", m.abandonJob(failed, fmt.Sprintf("%s; the mount's image %s predates side commit %s, so a resubmission would carry part of it", why, ref.CommitID, failed.CommitID))
 	}
 	cp := m.d.cfg.CP
 	newID := NewID("vc")
@@ -1530,9 +1543,13 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 		}
 		return "", fmt.Errorf("resubmit %s: begin intent: %w", failed.CommitID, err)
 	}
+	origin := failed.Origin
+	if origin == "" {
+		origin = failed.CommitID
+	}
 	resp, err := cp.SubmitCommit(ctx, CommitReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: newID, IntentID: in.IntentID,
 		BaseCommitID: failed.BaseID, SubPath: st.SubPath, ImageSha: ref.ImageSha, IndexSha: ref.IndexSha, SizeBytes: ref.SizeBytes,
-		LogicalBytes: st.LastLogical, FileCount: st.LastFiles, Generation: st.Generation})
+		LogicalBytes: st.LastLogical, FileCount: st.LastFiles, Generation: st.Generation, Stats: CommitStats{ResubmitOf: origin}})
 	if err != nil {
 		if volumeGone(err) {
 			return "", m.dropVolumeGoneJobs(err)
@@ -1555,12 +1572,27 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 		m.st.LastCommitID = newID
 	}
 	if resp.Outcome == "queued" && resp.MergeJobID != "" {
-		m.st.PendingJobs = append([]pendingJob{{JobID: resp.MergeJobID, CommitID: newID, BaseID: failed.BaseID, Resubmits: failed.Resubmits + 1}}, m.st.PendingJobs...)
+		m.st.PendingJobs = append([]pendingJob{{JobID: resp.MergeJobID, CommitID: newID, BaseID: failed.BaseID, Resubmits: failed.Resubmits + 1, Origin: origin}}, m.st.PendingJobs...)
 	}
 	_ = m.saveStateLocked()
 	m.stMu.Unlock()
 	// The head CAS finished the intent: nothing to release.
 	return resp.MergeJobID, nil
+}
+
+// holdsCommit reports whether the mount's image at commit ref holds what its
+// commit side wrote: ref is side, or a commit made after it (commit ids are
+// ULIDs, whose text sorts in the order they were made).
+func holdsCommit(ref, side string) bool {
+	if ref == side {
+		return true
+	}
+	a, okA := strings.CutPrefix(ref, "vc_")
+	b, okB := strings.CutPrefix(side, "vc_")
+	if !okA || !okB || len(a) != 26 || len(b) != 26 {
+		return true // not ids this can order: as before
+	}
+	return strings.ToUpper(a) > strings.ToUpper(b)
 }
 
 // abandonJob gives up on a side commit that cannot be merged: it stays in

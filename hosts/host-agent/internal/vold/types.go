@@ -299,6 +299,11 @@ type CommitStats struct {
 	// RemovedCopies (IndexResult.Removed) go to the merge job with the
 	// commit: a commit that carries any is never a noop or foreign-only.
 	RemovedCopies []RemovedCopy `json:"removed_copies,omitempty"`
+	// ResubmitOf: this commit is the mount's resubmission of a side commit
+	// whose merge job failed (the first one, through any resubmissions in
+	// between): a copy of the mount's image under a new id, whose entries
+	// keep the vids of the commits that wrote them.
+	ResubmitOf string `json:"resubmit_of,omitempty"`
 }
 
 // Holder is a guest process that keeps a mount busy.

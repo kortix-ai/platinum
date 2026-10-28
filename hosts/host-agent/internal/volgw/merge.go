@@ -45,7 +45,31 @@ type MergeJob struct {
 	// removed before indexing them (vold RemovedCopy, from the commit's
 	// stats): see volimg.PlanOpts.Removed.
 	Removed []RemovedCopyJSON `json:"removed,omitempty"`
+	// OwnCommits are the side's mount's other commits whose versions the
+	// side holds as its own: a commit the mount resubmitted after its merge
+	// job failed is a copy of an earlier commit's image under a new id, and
+	// its entries keep the vids of the commits that wrote them.
+	OwnCommits []string `json:"ownCommits,omitempty"`
 }
+
+// ownVids are the vids of a job's OwnCommits.
+func ownVids(job MergeJob) [][16]byte {
+	var out [][16]byte
+	for _, id := range job.OwnCommits {
+		if v := volimg.VidOf(id); v != ([16]byte{}) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// errNoOwnVersions: a side commit none of whose changes carries a version
+// of its own (its vid, or one of its OwnCommits'), while it writes versions
+// it would drop as copies. That is a mount's commit under another id (a
+// resubmission the control plane named no original for), not a commit of
+// copies: merged, every file of it was dropped and the job still reported
+// done, so it fails instead and its side commit stays whole in history.
+var errNoOwnVersions = errors.New("volgw: the side commit carries none of its own versions")
 
 // RemovedCopyJSON is a MergeJob.Removed entry on the wire.
 type RemovedCopyJSON struct {
@@ -91,6 +115,10 @@ type JobResult struct {
 	Skipped          []volimg.Report `json:"skipped"`
 	OverwrittenCount int             `json:"overwrittenCount"`
 	SkippedCount     int             `json:"skippedCount"`
+	// ForeignSkipped is how many of the side's writes were not applied as
+	// copies of another commit's version (a drive sync's, or what a base the
+	// control plane clamped holds from head).
+	ForeignSkipped int `json:"foreignSkipped,omitempty"`
 	// actions is how many steps the job's plan took on head.
 	actions int
 	// overKeys and skipKeys: volimg.Plan's OverwrittenKeys and SkippedKeys.
@@ -143,6 +171,11 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 		return nil, batchFailed(err)
 	}
 	defer s.abort()
+	// A side commit's apply copies up as many blocks as it writes into, and
+	// its inputs never change: over the scratch budget, it failed the same
+	// way on every retry. Past the budget the copied-up blocks are stored
+	// early instead (they are uploaded at publish anyway).
+	s.img.SpillToStore()
 	// The apply reads head blocks one at a time, each a store round trip
 	// when cold: the directories and inode tables it walks, the blocks its
 	// small files land in. A volume's merges keep touching the same ones,
@@ -234,6 +267,12 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 			out.Stats["index_diverged"] = s.diverged
 		}
 	}
+	if n := s.img.Spilled.Load(); n > 0 {
+		out.Stats["spilled_blocks"] = n
+	}
+	if n := foreignSkipped(out.Jobs); n > 0 {
+		out.Stats["foreign_skipped"] = n
+	}
 	out.Stats["duration_ms"] = time.Since(start).Milliseconds()
 	if g.cfg.CP != nil {
 		if _, err := g.cfg.CP.CompleteMerge(ctx, *out); err != nil {
@@ -241,6 +280,14 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 		}
 	}
 	return out, nil
+}
+
+func foreignSkipped(jobs []JobResult) int {
+	n := 0
+	for _, j := range jobs {
+		n += j.ForeignSkipped
+	}
+	return n
 }
 
 // jobFailed blames one job of a batch, so the CP retries (and, if it keeps
@@ -254,6 +301,9 @@ func jobFailed(jobID string, err error) error {
 	extra := map[string]any{"failedJobId": jobID, "retryable": false}
 	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, volimg.ErrScratchFull) {
 		extra["reason"] = "no_space"
+	}
+	if errors.Is(err, errNoOwnVersions) {
+		extra["reason"] = "no_own_versions"
 	}
 	return apiErr(500, "merge_job_failed", fmt.Sprintf("merge job %s: %v", jobID, err), extra)
 }
@@ -639,13 +689,16 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		removed = removedCopies(job.Removed)
 	}
 	opts := volimg.PlanOpts{
-		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID),
+		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID), OwnVids: ownVids(job),
 		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, SameSQLiteHead: sameSQLiteHead, SameBytes: sameBytesOpt, Given: givenTree, Removed: removed}
 	if in.fold != nil {
 		opts.SideVids, opts.Removed = in.fold.vids, in.fold.removed
 	}
 	plan, err := volimg.PlanJobOpts(ctx, view, b, m, in.changes, sub, opts)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkOwnVersions(job, sub, in, plan); err != nil {
 		return nil, err
 	}
 	blockSHA := func(i int64) (volimg.SHA, bool) {
@@ -680,14 +733,49 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		}
 	}
 	return &JobResult{JobID: job.JobID, actions: len(plan.Actions), Overwritten: nonNil(plan.Overwritten), Skipped: nonNil(plan.Skipped),
-		OverwrittenCount: plan.OverwrittenCount, SkippedCount: plan.SkippedCount, overKeys: plan.OverwrittenKeys, skipKeys: plan.SkippedKeys}, nil
+		OverwrittenCount: plan.OverwrittenCount, SkippedCount: plan.SkippedCount, ForeignSkipped: plan.ForeignCount,
+		overKeys: plan.OverwrittenKeys, skipKeys: plan.SkippedKeys}, nil
 }
 
-// ownCommit reports whether id is the side commit of the job, or of any
-// job of the chain it folds.
+// checkOwnVersions is the merge's check that what it applies is the side
+// commit's change: a side with writes it drops as copies of other versions
+// and not one change of its own (no entry with its vid or an OwnCommits
+// vid) fails the job (errNoOwnVersions). A mount's commit stamps its own
+// vid on every entry it changed, a directory whose children changed
+// included, so only a copy of a commit made under another id looks so.
+//
+// In drive mode a commit can legitimately hold nothing but copies and
+// removals (a sub_path mount's, or one carrying removed copies, is merged
+// rather than settled as foreign-only), so there a removal counts as a
+// change of its own and those commits are not judged.
+func checkOwnVersions(job MergeJob, sub string, in jobInput, plan *volimg.Plan) error {
+	if plan.ForeignCount == 0 || plan.OwnCount > 0 {
+		return nil
+	}
+	if job.KeepBoth {
+		if sub != "" || len(job.Removed) > 0 || in.fold != nil {
+			return nil
+		}
+		for _, c := range in.changes {
+			if c.Del {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: side commit %s writes %d version(s) of other commits and none of its own; not merged, so none of them is dropped",
+		errNoOwnVersions, job.Side.CommitID, plan.ForeignCount)
+}
+
+// ownCommit reports whether id is the side commit of the job, one of its
+// OwnCommits, or the side commit of any job of the chain it folds.
 func ownCommit(job MergeJob, in jobInput, id string) bool {
 	if id == job.Side.CommitID {
 		return true
+	}
+	for _, x := range job.OwnCommits {
+		if x == id {
+			return true
+		}
 	}
 	if in.fold != nil {
 		v := volimg.VidOf(id)

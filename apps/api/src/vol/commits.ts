@@ -6,7 +6,7 @@
 // so every writer — a mount commit from vold, a gateway mutation, a merge, a
 // restore — is serialized per volume by Postgres and nothing else.
 
-import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, gte, inArray, isNull, lte, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { cfgNumber, K } from '../config';
@@ -903,6 +903,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
         if (c?.imageSha && c.indexSha) givenByMount.set(m.id, c);
       }
     }
+    const own = await ownCommitsOf(tx, volumeId, sides as CommitRecord[], baseById);
     const payloadJobs: any[] = [];
     for (const j of jobs) {
       const side = byId.get(j.sideCommitId);
@@ -922,8 +923,10 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
       const given = side.mountId ? givenByMount.get(side.mountId) : undefined;
       const removed = vol.syncMode === 'drive' && !j.subPath ? removedCopiesOf(side.stats) : [];
+      const ownCommits = own.get(side.id) ?? [];
       payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive',
-        ...(given && given.id !== base.id ? { given: refOf(given) } : {}), ...(removed.length ? { removed } : {}) });
+        ...(given && given.id !== base.id ? { given: refOf(given) } : {}), ...(removed.length ? { removed } : {}),
+        ...(ownCommits.length ? { ownCommits } : {}) });
     }
     if (!payloadJobs.length) return null;
     const newId = newCommitId();
@@ -942,6 +945,51 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
   if (retryAt !== null) scheduleRedispatch(volumeId, retryAt);
   if (hostToWake) wakeHost(hostToWake);
   return commandId;
+}
+
+/** Most commits one merge job names as its side's own (ownCommitsOf). */
+export const MAX_OWN_COMMITS = 5000;
+
+/**
+ * The commits of each side's mount made after the side's base and before
+ * the side: versions the side holds as its own, though they carry those
+ * commits' vids. A mount whose merge job failed resubmits its image under a
+ * new commit id (vold resubmit, stats.resubmit_of); its entries keep the
+ * vids of the commits that wrote them, and a merge that knew only the new
+ * id read every file of it as another commit's copy and dropped it, while
+ * the job reported done. For any other side the list is empty: each commit
+ * of a mount is based on the one before it. Oldest first, at most
+ * MAX_OWN_COMMITS per side (the failed commit a resubmission carries is the
+ * oldest).
+ */
+export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord[],
+  baseById: Map<string, CommitRecord>): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  const spans = sides.flatMap((s) => {
+    const base = s.baseId ? baseById.get(s.baseId) : undefined;
+    return s.mountId && base ? [{ side: s, baseId: base.id, mountId: s.mountId, lo: new Date(base.createdAt), hi: new Date(s.createdAt) }] : [];
+  }).filter((x) => x.lo <= x.hi);
+  if (!spans.length) return out;
+  const lo = new Date(Math.min(...spans.map((x) => x.lo.getTime())));
+  const hi = new Date(Math.max(...spans.map((x) => x.hi.getTime())));
+  const rows = await tx.select({ id: volumeCommits.id, mountId: volumeCommits.mountId, createdAt: volumeCommits.createdAt })
+    .from(volumeCommits)
+    .where(and(eq(volumeCommits.volumeId, volumeId), inArray(volumeCommits.mountId, [...new Set(spans.map((x) => x.mountId))]),
+      gte(volumeCommits.createdAt, lo), lte(volumeCommits.createdAt, hi)))
+    .orderBy(asc(volumeCommits.createdAt), asc(volumeCommits.id))
+    .limit(MAX_OWN_COMMITS * spans.length);
+  for (const x of spans) {
+    const ids: string[] = [];
+    for (const r of rows as Array<{ id: string; mountId: string | null; createdAt: Date | string }>) {
+      if (ids.length >= MAX_OWN_COMMITS) break;
+      const at = new Date(r.createdAt);
+      // Bounds inclusive (a Date keeps milliseconds, the column micro-
+      // seconds); the base and the side themselves are never listed.
+      if (r.mountId === x.mountId && r.id !== x.side.id && r.id !== x.baseId && at >= x.lo && at <= x.hi) ids.push(r.id);
+    }
+    if (ids.length) out.set(x.side.id, ids);
+  }
+  return out;
 }
 
 /** The stats a commit is stored with: the host's, plus what submitCommit decided against its word. */

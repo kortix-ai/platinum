@@ -184,6 +184,34 @@ dbTest('a merge job whose base is the same mount\'s side commit is sent with bas
   expect(flag.get(other)).toBe(false); // base is ANOTHER writer's side commit
 });
 
+dbTest('a resubmitted side commit is sent with the commits of its mount it carries as its own', async () => {
+  const { dispatchMerge } = await import('./commits');
+  const v = await volume();
+  const mount = newMountId();
+  // The mount's side commit parked; its resubmission (a copy of its image
+  // under a new id, on the same base) is the job to merge. Its entries carry
+  // the original's vid. Another mount's commit in between is not its own.
+  const orig = newCommitId(), other = newCommitId(), resub = newCommitId();
+  await commit(v.id, { id: orig, baseId: v.head, mountId: mount });
+  await commit(v.id, { id: other, baseId: v.head, mountId: newMountId() });
+  await commit(v.id, { id: resub, baseId: v.head, mountId: mount });
+  // A chain of another mount: each commit based on the one before names none.
+  const m2 = newMountId(), c1 = newCommitId(), c2 = newCommitId();
+  await commit(v.id, { id: c1, baseId: v.head, mountId: m2 });
+  await commit(v.id, { id: c2, baseId: c1, mountId: m2 });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, attempts, error, finished_at, superseded_at)
+           VALUES (${newMergeJobId()}, ${v.id}, ${orig}, 'failed', 5, 'put x: volimg: scratch image over budget', now(), now())`;
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id)
+           VALUES (${newMergeJobId()}, ${v.id}, ${resub}), (${newMergeJobId()}, ${v.id}, ${c2})`;
+  const cmd = await dispatchMerge(v.id);
+  expect(cmd).toBeTruthy();
+  const [row] = await pg`SELECT payload FROM host_commands WHERE id = ${cmd}`;
+  const jobs = (row!.payload as any).jobs as Array<{ side: { commitId: string }; ownCommits?: string[] }>;
+  const own = new Map(jobs.map((j) => [j.side.commitId, j.ownCommits]));
+  expect(own.get(resub)).toEqual([orig]);
+  expect(own.get(c2)).toBeUndefined();
+});
+
 dbTest('guest caps: only a template\'s own boot counts, and a negative expires', async () => {
   const { capsEvidenceTemplate, recordGuestCaps, templateVolumeSupport, GUEST_CAPS_NEGATIVE_TTL_MS } = await import('./mounts');
   const tpl = await makeTemplate(pg);
