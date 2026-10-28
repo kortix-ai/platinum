@@ -78,3 +78,29 @@ dbTest('one volume that throws is skipped: the others expire and purge, its own 
   expect(deleted.some((k) => k.includes(oldCommit.good!))).toBe(true);
   expect(deleted.some((k) => k.includes(oldCommit.bad!) || k.includes(badVol))).toBe(false);
 });
+
+// A deleted volume's commits are purged by the second leg of the purge query,
+// which probes each deleted volume (LATERAL). As a plain join it walked every
+// unpurged commit in the fleet and passed the 30 s statement_timeout on prod.
+dbTest('a volume deleted past the trash window has its commits purged', async () => {
+  const { newCommitId, newVolumeId } = await import('./paths');
+  const { runRetention } = await import('./gc');
+  const goneVol = newVolumeId();
+  const goneCommit = newCommitId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq, deleted_at)
+           VALUES (${goneVol}, ${orgId}, ${goneVol.toLowerCase()}, 'vol', 'vold', 'volume', 'deleted', 1, 1073741824, ${'d'.repeat(64)}, 1, 1, now() - interval '3 days')`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${goneCommit}, ${goneVol}, ${orgId}, 1, true, 'init', 'system', ${sha('3')}, ${sha('e')}, 1073741824, true)`;
+  try {
+    // Only this file's live volumes reach the per-volume pass; the deleted one
+    // is not in it at all, so only the purge's second leg can find its commit.
+    const r = await runRetention(Date.now(), async () => 0);
+    expect(r.failed).toEqual([]);
+    const [row] = await pg<{ purged: boolean }[]>`SELECT purged_at IS NOT NULL AS purged FROM volume_commits WHERE id = ${goneCommit}`;
+    expect(row!.purged).toBe(true);
+    expect(deleted.some((k) => k.includes(goneCommit))).toBe(true);
+  } finally {
+    await pg`DELETE FROM volume_commits WHERE volume_id = ${goneVol}`;
+    await pg`DELETE FROM volumes WHERE id = ${goneVol}`;
+  }
+});

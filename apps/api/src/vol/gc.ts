@@ -276,12 +276,22 @@ async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = n
     // instead of one OR over a join, which the planner can only scan. A
     // commit whose inline metadata is still on its way to S3 waits: deleting
     // its dir now would race the flush writing it back.
+    //
+    // The deleted-volume leg probes each deleted volume's unpurged commits
+    // (LATERAL, volume_commits_retention_idx). As a plain join under LIMIT the
+    // planner chose a merge join that walked every unpurged commit in the
+    // fleet, fetching each heap row for meta_flushed: past the 30 s
+    // statement_timeout on prod (2026-10-28, 260k unpurged commits), so the
+    // pass failed after its expiry work and never recorded a success. Probed
+    // per volume it is 514 ms for the same 2000 rows.
     const rows = await db.execute(sql`
       (SELECT c.id, c.volume_id, c.org_id FROM volume_commits c
         WHERE c.purged_at IS NULL AND c.expired_at IS NOT NULL AND c.expired_at < ${cut}::timestamptz AND c.meta_flushed ${notSkipped} LIMIT 2000)
       UNION
-      (SELECT c.id, c.volume_id, c.org_id FROM volumes v JOIN volume_commits c ON c.volume_id = v.id
-        WHERE v.deleted_at IS NOT NULL AND v.deleted_at < ${cut}::timestamptz AND c.purged_at IS NULL AND c.meta_flushed ${notSkipped} LIMIT 2000)
+      (SELECT c.id, c.volume_id, c.org_id FROM volumes v
+        CROSS JOIN LATERAL (SELECT c.id, c.volume_id, c.org_id FROM volume_commits c
+          WHERE c.volume_id = v.id AND c.purged_at IS NULL AND c.meta_flushed ${notSkipped} LIMIT 2000) c
+        WHERE v.deleted_at IS NOT NULL AND v.deleted_at < ${cut}::timestamptz LIMIT 2000)
     `) as Array<{ id: string; volume_id: string; org_id: string }>;
     const todo = rows.filter((r) => !failed.has(r.id));
     if (!todo.length) break;
