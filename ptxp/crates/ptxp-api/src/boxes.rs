@@ -548,6 +548,64 @@ pub async fn create(ctx: &Ctx, name: &str, size: Size) -> anyhow::Result<DevBox>
 
 /// [`create`] as `kind` ([`Kind`]).
 pub async fn create_as(ctx: &Ctx, name: &str, size: Size, kind: &Kind) -> anyhow::Result<DevBox> {
+    create_within(ctx, name, size, kind, CREATE_REFUSED_BUDGET).await
+}
+
+/// How long a create waits out capacity and in-flight refusals (429/503).
+const CREATE_REFUSED_BUDGET: Duration = Duration::from_secs(120);
+/// How long a create of a box with a smaller one to fall back to waits for
+/// room before it asks for that smaller box.
+const CAPACITY_TRY: Duration = Duration::from_secs(20);
+
+/// The API refused a create because no host has room for its size right now
+/// (`503 capacity`; an API from before the code: `503 "no capacity…"`). Not
+/// the org's in-flight cap (429), which a smaller box would not help.
+pub fn is_capacity_refusal(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(|c| c.downcast_ref::<super::ApiError>()).any(|a| {
+        a.status() == Some(503)
+            && match a.code() {
+                Some(c) => c == "capacity",
+                None => matches!(a, super::ApiError::Http { message, .. } if message.contains("no capacity")),
+            }
+    })
+}
+
+/// The sizes a create of `size` tries, in order: `size`, then each of
+/// [`spec::CAPACITY_FALLBACK`] that is smaller in CPU or RAM, its disk never
+/// past `size`'s (a disk grows by itself; it never needs to start bigger).
+pub fn capacity_ladder(size: Size) -> Vec<Size> {
+    let mut out = vec![size];
+    for f in spec::CAPACITY_FALLBACK {
+        let last = *out.last().unwrap();
+        if f.cpu < last.cpu || f.ram_mb < last.ram_mb {
+            out.push(Size { cpu: f.cpu.min(last.cpu), ram_mb: f.ram_mb.min(last.ram_mb), disk_gb: f.disk_gb.min(size.disk_gb) });
+        }
+    }
+    out
+}
+
+/// [`create_as`], and when no host has room for `size` right now, a
+/// smaller box ([`capacity_ladder`]) instead of a failure two minutes later:
+/// each size but the last waits [`CAPACITY_TRY`] for room. `smaller` hears
+/// each smaller size before it is asked for. A box made smaller can grow
+/// later (`ptxp resize`).
+pub async fn create_fitting(ctx: &Ctx, name: &str, size: Size, kind: &Kind, smaller: impl Fn(Size)) -> anyhow::Result<DevBox> {
+    let ladder = capacity_ladder(size);
+    let mut last_err = None;
+    for (i, s) in ladder.iter().enumerate() {
+        let final_try = i + 1 == ladder.len();
+        if i > 0 {
+            smaller(*s);
+        }
+        match create_within(ctx, name, *s, kind, if final_try { CREATE_REFUSED_BUDGET } else { CAPACITY_TRY }).await {
+            Err(e) if !final_try && is_capacity_refusal(&e) => last_err = Some(e),
+            r => return r,
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no size to create")))
+}
+
+async fn create_within(ctx: &Ctx, name: &str, size: Size, kind: &Kind, refused: Duration) -> anyhow::Result<DevBox> {
     let mut span = Span::start("box.create");
     span.attr("cpu", size.cpu).attr("ram_mb", size.ram_mb).attr("disk_gb", size.disk_gb);
     let r = async {
@@ -572,7 +630,7 @@ pub async fn create_as(ctx: &Ctx, name: &str, size: Size, kind: &Kind) -> anyhow
             .query("wait_timeout_ms", BOOT_TIMEOUT.as_millis())
             .timeout(BOOT_TIMEOUT + Duration::from_secs(30))
             // Capacity and the org's in-flight cap answer 429/503: nothing was made.
-            .retry_refused(Duration::from_secs(120))
+            .retry_refused(refused)
             .send()
             .await?;
         span.phase("accept");
@@ -1160,6 +1218,42 @@ pub async fn settle_work(ctx: &Ctx, b: &DevBox) -> WorkMount {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_create_with_no_room_steps_down_to_a_smaller_box() {
+        let d = spec::DEFAULT_SIZE;
+        assert_eq!(
+            capacity_ladder(d),
+            vec![d, Size { cpu: 8, ram_mb: 32768, disk_gb: 100 }, spec::FALLBACK_SIZE],
+            "16c/64g, then 8c/32g, then 4c/8g"
+        );
+        let mid = Size { cpu: 8, ram_mb: 16384, disk_gb: 60 };
+        assert_eq!(capacity_ladder(mid), vec![mid, Size { cpu: 4, ram_mb: 8192, disk_gb: 40 }], "only the sizes that are smaller");
+        let tiny_disk = Size { cpu: 16, ram_mb: 65536, disk_gb: 20 };
+        assert!(capacity_ladder(tiny_disk).iter().all(|s| s.disk_gb == 20), "a fallback never starts with a bigger disk than asked");
+        assert_eq!(capacity_ladder(spec::FALLBACK_SIZE), vec![spec::FALLBACK_SIZE], "the smallest box has nothing to fall back to");
+    }
+
+    #[test]
+    fn only_a_capacity_503_is_a_reason_to_ask_for_less() {
+        let http = |status: u16, code: Option<&str>, message: &str| -> anyhow::Error {
+            super::super::ApiError::Http {
+                method: "POST".into(),
+                path: "/v1/sandboxes".into(),
+                status,
+                code: code.map(str::to_string),
+                message: message.to_string(),
+                body: json!({}),
+                retry_after: None,
+            }
+            .into()
+        };
+        assert!(is_capacity_refusal(&http(503, Some("capacity"), "no capacity")));
+        assert!(is_capacity_refusal(&http(503, None, "no capacity")), "an API from before the code");
+        assert!(!is_capacity_refusal(&http(429, Some("too_many_inflight"), "slow down")), "the in-flight cap: a smaller box would not help");
+        assert!(!is_capacity_refusal(&http(503, Some("creation_disabled"), "sandbox creation is temporarily disabled")));
+        assert!(!is_capacity_refusal(&http(400, Some("spec_over_tier_cap"), "over the cap")));
+    }
 
     #[test]
     fn a_disk_grow_answer_says_when_it_lands() {

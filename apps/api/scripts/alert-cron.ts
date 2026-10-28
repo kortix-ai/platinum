@@ -50,7 +50,10 @@ export interface Config {
   denialWindowMin: number;
   denialCountThreshold: number;
   ramAllocRatio: number;
-  ramTightFreeMb: number;
+  /** The box the fleet-capacity check counts in: a new PTXP box (ptxp-api spec::DEFAULT_SIZE). */
+  boxCpu: number;
+  boxRamMb: number;
+  boxDiskGb: number;
   fleetSlotsWarn: number;
   fleetSlotsCrit: number;
   fleetBreachTicks: number;
@@ -79,6 +82,9 @@ export interface Config {
   volUnflushedMin: number;
   volMergeBacklogMin: number;
   volSweepStaleHours: number;
+  /** A running guest at or past this % of its own disk for guestDiskFullMin pages guest_disk_full. */
+  guestDiskFullPct: number;
+  guestDiskFullMin: number;
   webhookUrl: string;
 }
 
@@ -125,16 +131,20 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // constraint that justified the mirror still holds -- and this number is
     // used only when that row is absent.
     ramAllocRatio: Number(env.PT_ALERT_RAM_ALLOC_RATIO ?? 0.8) || 0.8,
-    // One typical sandbox (4096m is 472 of the last 521 creates). The SLOT the
-    // fleet-capacity check counts in.
-    ramTightFreeMb: num('PT_ALERT_RAM_TIGHT_FREE_MB', 4096),
-    // Fleet-wide placeable-slot thresholds. Sized against reality: normal
-    // operation shows ~39 slots; the 2026-07-28 exhaustion (71 refusals)
-    // walked through 12 well before the first refusal. Warning leaves time to
-    // add a host (the 1-command install takes ~15 min); critical means the
-    // next real burst is refusals.
-    fleetSlotsWarn: num('PT_ALERT_FLEET_SLOTS_WARN', 12),
-    fleetSlotsCrit: num('PT_ALERT_FLEET_SLOTS_CRIT', 4),
+    // The SLOT the fleet-capacity check counts in: the box a new PTXP window
+    // asks for (16 vCPU, 64 GB, a 100 GB root disk that grows by itself;
+    // ptxp-api spec::DEFAULT_SIZE). It used to be a 4 GiB RAM slot, so a fleet
+    // with room for forty 4 GiB sandboxes and for no workstation at all (CPU
+    // or disk short on every host) read as healthy while every new window got
+    // a capacity 503.
+    boxCpu:    num('PT_ALERT_BOX_CPU', 16),
+    boxRamMb:  num('PT_ALERT_BOX_RAM_MB', 65536),
+    boxDiskGb: num('PT_ALERT_BOX_DISK_GB', 100),
+    // Fleet-wide placeable-box thresholds, in those boxes. Warning leaves time
+    // to add a host (the 1-command install takes ~15 min); critical means the
+    // next new window is refused.
+    fleetSlotsWarn: num('PT_ALERT_FLEET_SLOTS_WARN', 3),
+    fleetSlotsCrit: num('PT_ALERT_FLEET_SLOTS_CRIT', 1),
     // The workload is a create/delete SAWTOOTH (ephemeral sandboxes): headroom
     // legitimately dips for a couple of minutes and recovers (2026-07-29: 35 →
     // 11 → 31 slots inside twenty minutes; the dip paged and was noise). A real
@@ -192,6 +202,11 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     volUnflushedMin:      num('PT_ALERT_VOL_UNFLUSHED_MIN', 15),
     volMergeBacklogMin:   num('PT_ALERT_VOL_MERGE_BACKLOG_MIN', 30),
     volSweepStaleHours:   num('PT_ALERT_VOL_SWEEP_STALE_HOURS', 36),
+    // 95: past the autogrow line (diskGrow.ts AUTOGROW_AT_PCT, 90), so a box
+    // that is here for ten minutes is one autogrow could not help: at its
+    // cap, its host out of disk, autogrow off, or a grow that does not land.
+    guestDiskFullPct:     num('PT_ALERT_GUEST_DISK_FULL_PCT', 95),
+    guestDiskFullMin:     num('PT_ALERT_GUEST_DISK_FULL_MIN', 10),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -399,6 +414,8 @@ export interface Metrics {
   walSlotRetainedMb: number;
   /** Minutes the longest-inactive logical slot has had no consumer (PG 17+ inactive_since; 0 before 17 or when all are active). */
   walSlotInactiveMin: number;
+  /** Running guests at or past guestDiskFullPct of their own disk for guestDiskFullMin (trackGuestDiskFull). */
+  guestDiskFull?: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -692,14 +709,26 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // so its headroom cannot absorb a general create; counting it would let a
     // packed dedicated host (more so with overcommit.ram_alloc_ratio_by_pool)
     // hide a general fleet that is refusing creates, and no page would fire.
-    ['fleetSlots', sql`SELECT COALESCE(SUM(FLOOR(
-            GREATEST(ram_total_mb::float8 * (SELECT COALESCE(
+    //
+    // Counted in whole BOXES (cfg.boxCpu / boxRamMb / boxDiskGb): a host's
+    // room is the fewest boxes any one of its CPU, RAM and disk allocations
+    // can still take, the three clauses scheduler.ts places with. The CPU
+    // ratio comes from app_config the same way (overcommit.cpu_alloc_ratio,
+    // 1.0 when absent, its registry default).
+    ['fleetSlots', sql`SELECT COALESCE(SUM(FLOOR(GREATEST(LEAST(
+            (ram_total_mb::float8 * (SELECT COALESCE(
                 (SELECT (value #>> '{}')::float8 FROM app_config
                   WHERE key = 'overcommit.ram_alloc_ratio'
                     AND jsonb_typeof(value) = 'number'),
                 ${cfg.ramAllocRatio}::float8))
-            - ram_allocated_mb::float8, 0)
-            / ${cfg.ramTightFreeMb}::float8)), 0)::int AS n
+              - ram_allocated_mb::float8) / ${cfg.boxRamMb}::float8,
+            (cpu_total::float8 * (SELECT COALESCE(
+                (SELECT (value #>> '{}')::float8 FROM app_config
+                  WHERE key = 'overcommit.cpu_alloc_ratio'
+                    AND jsonb_typeof(value) = 'number'),
+                1.0::float8))
+              - cpu_allocated::float8) / ${cfg.boxCpu}::float8,
+            (disk_total_gb - disk_allocated_gb)::float8 / ${cfg.boxDiskGb}::float8), 0))), 0)::int AS n
         FROM hosts
         WHERE state = 'ready' AND ram_total_mb > 0 AND pool = 'general'
           AND (metadata->>'cordoned') IS DISTINCT FROM 'true'
@@ -1643,7 +1672,60 @@ export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg:
 export const WAL_SLOT_WARN_MB = 2048, WAL_SLOT_CRIT_MB = 5120;
 export const WAL_SLOT_INACTIVE_WARN_MIN = 10, WAL_SLOT_INACTIVE_CRIT_MIN = 60;
 
-export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = ''): Alert[] {
+/** The fleet-capacity box, as a person reads it: '16 vCPU/64 GB/100 GB'. */
+export function boxShape(cfg: Pick<Config, 'boxCpu' | 'boxRamMb' | 'boxDiskGb'>): string {
+  return `${cfg.boxCpu} vCPU/${Math.round(cfg.boxRamMb / 1024)} GB/${cfg.boxDiskGb} GB`;
+}
+
+/**
+ * Running guests that have sat at or past cfg.guestDiskFullPct of their own
+ * disk for cfg.guestDiskFullMin. The cron is stateless between runs, so the
+ * first run that sees a box full records when (region_state
+ * 'alert.guest_disk_full_since', { sandboxId: iso }); a box that drops below
+ * the line, stops or is deleted leaves the map on the next run. Used % is
+ * diskGrow.ts guestDiskUsedPct: the bytes the guest reports (total minus
+ * available) or its own usedPct, whichever is fuller. A sample older than 5
+ * minutes is no evidence either way and keeps the box's earlier entry.
+ * Never throws: a failure is no alert, logged.
+ */
+export async function trackGuestDiskFull(sql: postgres.Sql, cfg: Config, nowMs: number = Date.now()): Promise<{ count: number; detail: string; ids: string[] }> {
+  try {
+    // A box below the line is listed too while it is in the map, so the map
+    // can drop it; every other box below the line is left out.
+    const rows = await sql`
+      SELECT id, disk_gb, used_pct, fresh FROM (
+        SELECT s.id, s.disk_gb,
+               GREATEST((s.metadata->'vmDisk'->>'usedPct')::int,
+                 CASE WHEN (s.metadata->'vmDisk'->>'totalBytes')::bigint > 0 AND (s.metadata->'vmDisk'->>'availBytes')::bigint >= 0
+                      THEN floor(((s.metadata->'vmDisk'->>'totalBytes')::bigint - (s.metadata->'vmDisk'->>'availBytes')::bigint) * 100.0
+                                 / (s.metadata->'vmDisk'->>'totalBytes')::bigint)::int END) AS used_pct,
+               COALESCE((s.metadata->'vmDisk'->>'at')::timestamptz > now() - interval '5 minutes', false) AS fresh
+          FROM sandboxes s
+         WHERE s.state = 'running' AND s.deleted_at IS NULL AND s.metadata ? 'vmDisk') g
+       WHERE used_pct >= ${cfg.guestDiskFullPct}
+          OR id IN (SELECT jsonb_object_keys(value) FROM region_state WHERE key = 'alert.guest_disk_full_since')` as unknown as Array<{ id: string; disk_gb: number; used_pct: number | null; fresh: boolean }>;
+    const prevRows = await sql`SELECT value FROM region_state WHERE key = 'alert.guest_disk_full_since'` as unknown as Array<{ value: unknown }>;
+    const prev = (prevRows[0]?.value && typeof prevRows[0].value === 'object' ? prevRows[0].value : {}) as Record<string, string>;
+    const next: Record<string, string> = {};
+    const nowIso = new Date(nowMs).toISOString();
+    for (const r of rows) {
+      const full = Number(r.used_pct) >= cfg.guestDiskFullPct;
+      if (r.fresh ? full : !!prev[r.id]) next[r.id] = prev[r.id] ?? nowIso;
+    }
+    await sql`INSERT INTO region_state (key, value, updated_by)
+      VALUES ('alert.guest_disk_full_since', ${sql.json(next)}, 'alert-cron')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'`;
+    const over = rows.filter((r) => next[r.id] && nowMs - Date.parse(next[r.id]) >= cfg.guestDiskFullMin * 60_000);
+    const detail = over.slice(0, 5).map((r) => `${r.id} ${r.used_pct}% of ${r.disk_gb} GB`).join(', ')
+      + (over.length > 5 ? `, +${over.length - 5} more` : '');
+    return { count: over.length, detail, ids: over.map((r) => r.id) };
+  } catch (e) {
+    console.error('[alert-cron] guest disk check failed:', (e as any)?.message ?? e);
+    return { count: 0, detail: '', ids: [] };
+  }
+}
+
+export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
@@ -1794,10 +1876,15 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   const fleetDeficit = Math.max(0, cfg.fleetSlotsWarn - m.fleetSlots);
   if (cfg.fleetCheckEnabled && m.fleetSlots < cfg.fleetSlotsCrit && fleetStreak >= cfg.fleetBreachTicks)
     alerts.push({ key: 'fleet_capacity_low', severity: 'critical', count: fleetDeficit,
-      message: `fleet can place only ${m.fleetSlots} more ${cfg.ramTightFreeMb} MiB sandbox(es) (ready+uncordoned hosts, ${cfg.ramAllocRatio} RAM reserve) — the next burst gets refused; add a host NOW (infra/host-install.sh)` });
+      message: `fleet can place only ${m.fleetSlots} more ${boxShape(cfg)} box(es) (ready+uncordoned general hosts, by CPU, RAM and disk allocation) — the next new window gets refused; add a host NOW (infra/host-install.sh)` });
   else if (cfg.fleetCheckEnabled && m.fleetSlots < cfg.fleetSlotsWarn && fleetStreak >= cfg.fleetBreachTicks)
     alerts.push({ key: 'fleet_capacity_low', severity: 'warning', count: fleetDeficit,
-      message: `fleet placement headroom is down to ${m.fleetSlots} × ${cfg.ramTightFreeMb} MiB sandboxes (warn <${cfg.fleetSlotsWarn}) — capacity is thinning; plan a host add before the next burst` });
+      message: `fleet placement headroom is down to ${m.fleetSlots} × ${boxShape(cfg)} boxes (warn <${cfg.fleetSlotsWarn}) — capacity is thinning; plan a host add before the next burst` });
+  if ((m.guestDiskFull ?? 0) > 0)
+    alerts.push({ key: 'guest_disk_full', severity: 'warning', count: m.guestDiskFull!,
+      message: `${m.guestDiskFull} running box(es) at >=${cfg.guestDiskFullPct}% of their own disk for over ${cfg.guestDiskFullMin}m`
+        + `${guestDiskDetail ? ` (${guestDiskDetail})` : ''}: autogrow did not help (at its cap, its host short of disk, autogrow off, or a grow that does not land); `
+        + `the guest is about to ENOSPC. Check the box's host_events (vm_disk_grown, vm_disk_pressure) and metadata.diskGrow` });
   // DISK EQUILIBRIUM. Every other disk check is a level; this is the slope.
   // On 2026-08-17 the fleet sat at 63/62/52% — every level check green — while
   // filling at a measured ~1.3 TiB/day, which was 4 days of headroom. Nobody was
@@ -2391,7 +2478,9 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       alerts = [dbUnreachableAlert(`${failed.length}/${total} checks rejected and the DB is no longer answering`)];
     } else {
       const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
-      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail);
+      const guestDisk = await trackGuestDiskFull(sql, cfg, (deps.now ?? (() => new Date()))().getTime());
+      metrics.guestDiskFull = guestDisk.count;
+      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail);
     }
   }
   // The node's own disk, whatever the database said.

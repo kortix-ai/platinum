@@ -1411,7 +1411,10 @@ pub async fn boot(ctx: &Ctx, name: &str, size: spec::Size, tk: &Tk) -> anyhow::R
 }
 
 async fn create_sized(ctx: &Ctx, name: &str, size: spec::Size, tk: &Tk) -> anyhow::Result<DevBox> {
-    match boxes::create(ctx, name, size).await {
+    // No host with room for this size right now: a smaller box at once, not
+    // a failure after two minutes of 503s (boxes::create_fitting).
+    let smaller = |s: spec::Size| tk.set(&format!("no room for {} right now: {} (`ptxp resize` grows it later)", size_label(size), size_label(s)));
+    match boxes::create_fitting(ctx, name, size, &boxes::Kind::Line, smaller).await {
         // Over this org's per-box cap: the default size fits every paid tier.
         Err(e) if size != spec::FALLBACK_SIZE && is_size_refusal(&e) => {
             tk.set(&format!("{} is over your plan's limit: {}", size_label(size), spec::size_text(spec::FALLBACK_SIZE.cpu, spec::FALLBACK_SIZE.ram_mb)));

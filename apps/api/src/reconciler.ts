@@ -2292,16 +2292,17 @@ async function cycle(): Promise<void> {
   // landed (diskGrow.ts). The /tmp sweep below cannot free a tenant's own data.
   try { await (await import('./diskGrow')).autoGrowDisks(); }
   catch (e: any) { console.warn(`[reconciler] disk grow err: ${e?.message ?? e}`); }
+  const { guestDiskUsedPctSql } = await import('./diskGrow');
   const vmWarnPct = parseInt(process.env.PT_VM_DISK_WARN_PCT ?? '85');
   const vmCritPct = parseInt(process.env.PT_VM_DISK_CRIT_PCT ?? '95');
   const vmPressureRows = await db.execute(sql`
     SELECT id, host_id,
-           (metadata->'vmDisk'->>'usedPct')::int    AS used_pct,
+           ${guestDiskUsedPctSql(sql`metadata`)}    AS used_pct,
            (metadata->'vmDisk'->>'availBytes')::bigint AS avail_bytes
       FROM ${sandboxes}
      WHERE state = 'running'
        AND deleted_at IS NULL
-       AND (metadata->'vmDisk'->>'usedPct')::int >= ${vmWarnPct}
+       AND ${guestDiskUsedPctSql(sql`metadata`)} >= ${vmWarnPct}
        -- Region scope: the critical-band self-heal dials freeTempSpaceInvm on the
        -- guest (region-local); a foreign CP can't reach it. Single-region → no-op.
        AND (host_id IS NULL OR EXISTS (

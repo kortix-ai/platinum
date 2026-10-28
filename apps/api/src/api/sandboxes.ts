@@ -4754,6 +4754,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({
         error: outcome.workerHost ? `no capacity on the host Worker ${worker}'s cells run on: a Worker's cells must reach each other, so they share one host`
           : mountNeeds.minVolV ? 'no capacity on a host that can mount these volumes' : 'no capacity',
+        // The same code a start's capacity refusal carries: a client can tell
+        // "no host has room for this size" from the org's in-flight cap (429)
+        // and ask for a smaller box instead of waiting it out.
+        code: 'capacity',
         region: effectiveRegion, pinned_host: outcome.pinnedHostId,
         // Which pools were tried, so a strict pooled refusal reads as "the
         // pool is full", not as "the fleet is full".

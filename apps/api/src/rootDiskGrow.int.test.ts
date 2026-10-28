@@ -231,6 +231,51 @@ dbTest('a nearly full root disk autogrows by default; its own limit wins', async
   expect((await growCmds(off)).length).toBe(0);
 });
 
+dbTest('a box at its cap does not grow; one below it grows by itself to the cap, step by step', async () => {
+  const cap = rootDiskCapGb(ORG);
+  const atCap = await freshBox();
+  await pg`UPDATE sandboxes SET disk_gb = ${cap},
+             metadata = jsonb_build_object('vmDisk', jsonb_build_object('usedPct', 97, 'totalBytes', ${cap * GIB}::bigint, 'availBytes', ${3 * GIB}::bigint))
+           WHERE id = ${atCap}`;
+  await autoGrowDisks();
+  expect((await growCmds(atCap)).length, 'a disk at its root cap has nowhere to grow (alert-cron guest_disk_full pages it)').toBe(0);
+
+  // A new PTXP box starts below the cap (ptxp-api spec::DEFAULT_SIZE, 100 GB) and grows into it.
+  const small = await freshBox();
+  await pg`UPDATE sandboxes SET disk_gb = 100,
+             metadata = jsonb_build_object('vmDisk', jsonb_build_object('usedPct', 91, 'totalBytes', ${100 * GIB}::bigint, 'availBytes', ${9 * GIB}::bigint))
+           WHERE id = ${small}`;
+  await autoGrowDisks();
+  const cmds = await growCmds(small);
+  expect(cmds.length).toBe(1);
+  expect(cmds[0].payload).toMatchObject({ diskGb: Math.min(150, cap) });
+  expect((await row(small)).disk_gb).toBe(Math.min(150, cap));
+});
+
+dbTest('autogrow reads how full the disk is from its bytes when the reported percent is behind', async () => {
+  const id = await freshBox();
+  // usedPct says 63 while total minus available says 95: the bytes are what ENOSPC is judged on.
+  await pg`UPDATE sandboxes SET metadata = jsonb_build_object('vmDisk', jsonb_build_object(
+             'usedPct', 63, 'totalBytes', ${80 * GIB}::bigint, 'availBytes', ${4 * GIB}::bigint))
+           WHERE id = ${id}`;
+  await autoGrowDisks();
+  const cmds = await growCmds(id);
+  expect(cmds.length).toBe(1);
+  expect(cmds[0].payload).toMatchObject({ diskGb: Math.min(120, rootDiskCapGb(ORG)) });
+});
+
+dbTest('a box booted on a filesystem bigger than its disk_gb grows past that filesystem, not to it', async () => {
+  const id = await freshBox();
+  // A fork of a box that had grown to 225 GB, booted asking for 100.
+  await pg`UPDATE sandboxes SET disk_gb = 100,
+             metadata = jsonb_build_object('vmDisk', jsonb_build_object('usedPct', 92, 'totalBytes', ${225 * GIB}::bigint, 'availBytes', ${18 * GIB}::bigint))
+           WHERE id = ${id}`;
+  await autoGrowDisks();
+  const cmds = await growCmds(id);
+  expect(cmds.length).toBe(1);
+  expect(cmds[0].payload).toMatchObject({ diskGb: Math.min(338, rootDiskCapGb(ORG)) });
+});
+
 dbTest("a root disk's boot asks for a device that holds its plan's root disk cap", async () => {
   const id = await freshBox('starting');
   const { volMounts } = await volMountsForCommand(db, id, HOST, 'sandbox.create', true);

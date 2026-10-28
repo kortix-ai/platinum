@@ -1202,7 +1202,10 @@ async fn up(g: &Global, a: UpArgs) -> anyhow::Result<i32> {
                 let from_ref = if a.fresh || kind == boxes::Kind::Extra { None } else { machine::create_from_reference(&c, &name, size).await? };
                 match from_ref {
                     Some(b) => b,
-                    None => boxes::create_as(&c, &name, size, &kind).await?,
+                    None => {
+                        let smaller = |s: spec::Size| tk.set(&format!("no room for {} right now: {}", spec::size_text(size.cpu, size.ram_mb), spec::size_text(s.cpu, s.ram_mb)));
+                        boxes::create_fitting(&c, &name, size, &kind, smaller).await?
+                    }
                 }
             }
         };

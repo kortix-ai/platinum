@@ -1,9 +1,10 @@
 //! How big a new box is (R28 "Fat machines"): the flags, else your personal
 //! default in `~/.config/platinum/ptxp.toml`, else the largest box the org's
-//! plan allows (the per-box cap, up to 16 vCPU / 64 GB and its root disk cap),
-//! else 16c/64g/500g when the API cannot say (a create the plan refuses falls
-//! back to 4c/8g). Reading the cap never
-//! fails anything: a slow or forbidden answer is the fallback size.
+//! plan allows (the per-box cap, up to 16 vCPU / 64 GB) with a 100 GB disk
+//! that grows by itself up to the plan's root disk cap, else 16c/64g/100g
+//! when the API cannot say (a create the plan refuses falls back to 4c/8g).
+//! Reading the cap never fails anything: a slow or forbidden answer is the
+//! fallback size.
 //!
 //! ```toml
 //! # ~/.config/platinum/ptxp.toml
@@ -63,8 +64,10 @@ pub fn parse(text: &str) -> Personal {
 pub fn default_size(cap: Option<spec::Size>, monorepo: bool, me: &Personal) -> spec::Size {
     let fallback = if monorepo { MONOREPO } else { spec::DEFAULT_SIZE };
     let base = match cap {
-        // The disk: the plan's root disk cap. Thin, billed by what it stores.
-        Some(c) => spec::Size { cpu: c.cpu.min(CEILING.cpu), ram_mb: c.ram_mb.min(CEILING.ram_mb), disk_gb: c.disk_gb.min(CEILING.disk_gb) },
+        // The disk starts at DEFAULT_SIZE's (within the plan's root disk cap)
+        // and grows by itself, live, up to that cap when it fills (the API's
+        // autogrow). Made at the cap it could never grow.
+        Some(c) => spec::Size { cpu: c.cpu.min(CEILING.cpu), ram_mb: c.ram_mb.min(CEILING.ram_mb), disk_gb: spec::DEFAULT_SIZE.disk_gb.min(c.disk_gb).min(CEILING.disk_gb) },
         None => fallback,
     };
     let want = spec::Size { cpu: me.cpu.unwrap_or(base.cpu), ram_mb: me.ram_mb.unwrap_or(base.ram_mb), disk_gb: me.disk_gb.unwrap_or(base.disk_gb) };
@@ -94,9 +97,13 @@ mod tests {
         assert_eq!(default_size(Some(T2), true, &none), spec::Size { cpu: 8, ram_mb: 16384, disk_gb: 50 }, "a monorepo's disk within the cap");
         assert_eq!(default_size(Some(FREE), false, &none), spec::Size { cpu: 2, ram_mb: 2048, disk_gb: 10 });
         let ultra = spec::Size { cpu: 64, ram_mb: 262144, disk_gb: 2000 };
-        assert_eq!(default_size(Some(ultra), false, &none), spec::Size { cpu: 16, ram_mb: 65536, disk_gb: 1000 }, "never past the ceiling");
+        assert_eq!(default_size(Some(ultra), false, &none), spec::Size { cpu: 16, ram_mb: 65536, disk_gb: 100 }, "never past the ceiling; the disk starts small and grows");
         let kortix = spec::Size { cpu: 16, ram_mb: 65536, disk_gb: 500 };
-        assert_eq!(default_size(Some(kortix), false, &none), kortix, "a workstation: the whole per-box cap, disk at the root disk cap");
+        assert_eq!(
+            default_size(Some(kortix), false, &none),
+            spec::Size { cpu: 16, ram_mb: 65536, disk_gb: 100 },
+            "a workstation: the whole per-box CPU and RAM, a disk below its 500 GB cap so autogrow can grow it"
+        );
         assert_eq!(default_size(None, false, &none), spec::DEFAULT_SIZE, "the API could not say");
         assert_eq!(default_size(None, true, &none), MONOREPO);
     }

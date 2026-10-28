@@ -30,7 +30,7 @@
 // root disk cap (rootDiskCapGb). Any sandbox can set its own autogrow limit
 // (metadata.diskAutogrow.maxGb, /resize disk_autogrow_max_gb; 0 = off).
 
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { dbControl as db } from './db/client';
 import { sandboxes } from './db/schema';
 import { reserveCapacity, releaseCapacity } from './scheduler';
@@ -75,6 +75,44 @@ const GROW_MAX_TRIES = 3;
 export function autoGrowTargetGb(diskGb: number, maxGb: number): number | null {
   if (!(maxGb > diskGb)) return null;
   return Math.min(maxGb, Math.max(diskGb + 10, Math.ceil(diskGb * 1.5)));
+}
+
+/**
+ * The size an auto-grow starts from: disk_gb, or the filesystem the guest
+ * reports when that is bigger. A box booted from an existing root volume
+ * (a fork, a saved machine) can carry a filesystem an earlier box grew past
+ * the disk_gb this box asked for; growing to +50% of disk_gb would then be a
+ * no-op the host answers "already there", one cooldown at a time.
+ */
+export function autoGrowBaseGb(diskGb: number, fsTotalBytes: number | null | undefined): number {
+  const fsGb = fsTotalBytes != null && fsTotalBytes > 0 ? Math.floor(fsTotalBytes / GIB) : 0;
+  return Math.max(diskGb, fsGb);
+}
+
+/**
+ * How full a guest's disk is, in percent: from the bytes it reports (total
+ * minus available, what ENOSPC is measured against), or its own usedPct,
+ * whichever says fuller. The two agree for a current guest agent; the bytes
+ * are the truth whenever they do not, and a row with only usedPct (an agent
+ * that sent no bytes) still counts.
+ */
+export function guestDiskUsedPct(vmDisk: unknown): number | null {
+  const d = vmDisk as { totalBytes?: unknown; availBytes?: unknown; usedPct?: unknown } | null | undefined;
+  if (!d) return null;
+  const total = Number(d.totalBytes), avail = Number(d.availBytes);
+  const fromBytes = d.totalBytes != null && d.availBytes != null && total > 0 && avail >= 0
+    ? Math.floor(((total - avail) * 100) / total) : null;
+  const reported = d.usedPct != null && Number.isFinite(Number(d.usedPct)) ? Number(d.usedPct) : null;
+  if (fromBytes == null) return reported;
+  return reported == null ? fromBytes : Math.max(fromBytes, reported);
+}
+
+/** guestDiskUsedPct in SQL, for a sandboxes row's metadata column (NULL when it has no sample). */
+export function guestDiskUsedPctSql(metadata: SQL): SQL {
+  return sql`GREATEST((${metadata}->'vmDisk'->>'usedPct')::int,
+    CASE WHEN (${metadata}->'vmDisk'->>'totalBytes')::bigint > 0 AND (${metadata}->'vmDisk'->>'availBytes')::bigint >= 0
+         THEN floor(((${metadata}->'vmDisk'->>'totalBytes')::bigint - (${metadata}->'vmDisk'->>'availBytes')::bigint) * 100.0
+                    / (${metadata}->'vmDisk'->>'totalBytes')::bigint)::int END)`;
 }
 
 /** Whether the guest still reports a filesystem well short of the disk it is billed for. */
@@ -239,7 +277,7 @@ export async function autoGrowDisks(): Promise<void> {
   const rootOn = cfgBool(K.ROOT_DISK_AUTOGROW);
   const rows = await db.execute(sql`
     SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.created_by, s.metadata,
-           (s.metadata->'vmDisk'->>'usedPct')::int     AS used_pct,
+           ${guestDiskUsedPctSql(sql`s.metadata`)}     AS used_pct,
            (s.metadata->'vmDisk'->>'totalBytes')::bigint AS fs_bytes,
            COALESCE((s.metadata->'diskGrow'->>'tries')::int, 0) AS tries,
            (s.metadata->'diskGrow') IS NOT NULL AS grown_before,
@@ -256,7 +294,7 @@ export async function autoGrowDisks(): Promise<void> {
        AND (NOT r.root OR COALESCE((h.metadata->>${ROOT_DISK_GROW_CAP_KEY})::int, 0) >= 1)
        AND (((s.metadata->'diskGrow') IS NOT NULL
              AND (s.metadata->'vmDisk'->>'totalBytes')::bigint < s.disk_gb::bigint * ${GIB}::bigint * 9 / 10)
-         OR ((s.metadata->'vmDisk'->>'usedPct')::int >= ${AUTOGROW_AT_PCT}
+         OR (${guestDiskUsedPctSql(sql`s.metadata`)} >= ${AUTOGROW_AT_PCT}
              AND (${maxGb}::int > 0 OR (r.root AND ${rootOn}::boolean)
                   OR COALESCE((s.metadata->'diskAutogrow'->>'maxGb')::int, 0) > 0)))
        AND NOT EXISTS (SELECT 1 FROM host_commands hc
@@ -279,7 +317,7 @@ export async function autoGrowDisks(): Promise<void> {
         continue;
       }
       if (!(Number(r.used_pct) >= AUTOGROW_AT_PCT)) continue;
-      const target = autoGrowTargetGb(r.disk_gb, autogrowMaxGb(r.org_id, r.metadata, !!r.root));
+      const target = autoGrowTargetGb(autoGrowBaseGb(r.disk_gb, Number(r.fs_bytes)), autogrowMaxGb(r.org_id, r.metadata, !!r.root));
       if (target == null) continue;
       if (await creditGateBlockReason(r.org_id)) continue;
       // A root-volume disk lives in object storage, not in the org's running pool.

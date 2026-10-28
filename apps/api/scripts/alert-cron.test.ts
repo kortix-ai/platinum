@@ -12,7 +12,7 @@ const cfg: Config = {
   stuckProvisioningMin: 3, stuckStoppingMin: 2, hostSilentMin: 3, queueBacklogMin: 2,
   failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
   denialWindowMin: 10, denialCountThreshold: 1,
-  ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
+  ramAllocRatio: 0.8, boxCpu: 16, boxRamMb: 65536, boxDiskGb: 100, guestDiskFullPct: 95, guestDiskFullMin: 10, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
   billingCeilingWarnPct: 80, billingCeilingCritPct: 100,
   billingUnsettledWarnSec: 900,
@@ -121,6 +121,43 @@ describe('evaluate', () => {
     // And it must still degrade to the cfg value when the row is absent, rather
     // than multiplying by NULL and reporting 0 slots on every host.
     expect(q).toContain('COALESCE');
+  });
+
+  // 2026-10-28: fleetSlots counted 4 GiB RAM slots, so a fleet with room for
+  // forty 4 GiB sandboxes and for no 16 vCPU / 64 GB / 100 GB box at all read
+  // healthy while every new PTXP window got a capacity 503. It counts whole
+  // boxes now: the fewest any of CPU (at the scheduler's own CPU ratio), RAM
+  // and disk allocation can still take.
+  test('fleetSlots counts whole boxes by CPU, RAM and disk, at the scheduler\'s ratios', () => {
+    const src = readFileSync(new URL('./alert-cron.ts', import.meta.url), 'utf8')
+      .replace(/^\s*\/\/.*$/gm, '');
+    const q = src.slice(src.indexOf("['fleetSlots'"), src.indexOf("['hostErrorSpike'"));
+    expect(q).toContain('LEAST(');
+    expect(q).toContain('overcommit.cpu_alloc_ratio');
+    expect(q).toContain('cfg.boxCpu');
+    expect(q).toContain('cfg.boxRamMb');
+    expect(q).toContain('disk_total_gb - disk_allocated_gb');
+    expect(q).toContain('cfg.boxDiskGb');
+    const d = readConfig({});
+    expect([d.boxCpu, d.boxRamMb, d.boxDiskGb]).toEqual([16, 65536, 100]);
+    expect(d.fleetSlotsCrit).toBeLessThan(d.fleetSlotsWarn);
+  });
+
+  test('the fleet-capacity page names the box it counts in', () => {
+    const a = evaluate({ ...zero, fleetSlots: 0 } as any, { ...cfg, fleetSlotsWarn: 3, fleetSlotsCrit: 1 });
+    expect(a[0].key).toBe('fleet_capacity_low');
+    expect(a[0].severity).toBe('critical');
+    expect(a[0].message).toContain('16 vCPU/64 GB/100 GB');
+  });
+
+  test('guest_disk_full warns once a box has stayed full past the window, and names it', () => {
+    expect(evaluate({ ...zero, guestDiskFull: 0 } as any, cfg)).toHaveLength(0);
+    const a = evaluate({ ...zero, guestDiskFull: 2 } as any, cfg, Number.MAX_SAFE_INTEGER, '', '', '', '', 'sbx_a 97% of 500 GB, sbx_b 96% of 100 GB');
+    expect(a).toHaveLength(1);
+    expect(a[0]).toMatchObject({ key: 'guest_disk_full', severity: 'warning', count: 2 });
+    expect(a[0].message).toContain('sbx_a 97% of 500 GB');
+    expect(a[0].message).toContain('>=95%');
+    expect(a[0].message).toContain('10m');
   });
 
   // us-east, 2026-10-02: app_config is a GLOBAL table, read-only on a regional

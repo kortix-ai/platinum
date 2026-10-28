@@ -95,3 +95,25 @@ test('autogrow: a root-volume sandbox is on by default up to its root cap; its o
   // An ordinary sandbox keeps the global default (off).
   expect(autogrowMaxGb(org, {}, false)).toBe(0);
 });
+
+test('how full a guest disk is: its bytes, or its own percent, whichever is fuller', async () => {
+  const { guestDiskUsedPct } = await import('./diskGrow');
+  const GIB = 2 ** 30;
+  // A percent that ran behind its bytes (2026-10-28: main2 reported 63% with ~20% free).
+  expect(guestDiskUsedPct({ usedPct: 63, totalBytes: 500 * GIB, availBytes: 100 * GIB })).toBe(80);
+  expect(guestDiskUsedPct({ usedPct: 91, totalBytes: 100 * GIB, availBytes: 50 * GIB })).toBe(91);
+  // Only one of the two.
+  expect(guestDiskUsedPct({ usedPct: 95, totalBytes: 80 * GIB })).toBe(95);
+  expect(guestDiskUsedPct({ totalBytes: 100 * GIB, availBytes: 5 * GIB })).toBe(95);
+  expect(guestDiskUsedPct({ totalBytes: 0, availBytes: 0 })).toBeNull();
+  expect(guestDiskUsedPct(null)).toBeNull();
+});
+
+test('an auto-grow starts from the bigger of disk_gb and the filesystem the guest has', async () => {
+  const { autoGrowBaseGb } = await import('./diskGrow');
+  const GIB = 2 ** 30;
+  expect(autoGrowBaseGb(100, 225 * GIB)).toBe(225);
+  expect(autoGrowBaseGb(100, 98 * GIB)).toBe(100);
+  expect(autoGrowBaseGb(100, null)).toBe(100);
+  expect(autoGrowTargetGb(autoGrowBaseGb(100, 225 * GIB), 500)).toBe(338);
+});

@@ -129,9 +129,17 @@ pub mod spec {
         pub disk_gb: u32,
     }
     /// A new box when the plan does not say otherwise: a workstation, not a
-    /// sandbox (16 vCPU, 64 GB, a 500 GB disk). Its disk is a root volume:
-    /// thin, billed by the bytes it stores, and it grows live past this.
-    pub const DEFAULT_SIZE: Size = Size { cpu: 16, ram_mb: 65536, disk_gb: 500 };
+    /// sandbox (16 vCPU, 64 GB, a 100 GB disk). Its disk is a root volume:
+    /// thin, billed by the bytes it stores, and it grows by itself, live,
+    /// when it is 90% full, up to the plan's root disk cap (500 GB on the
+    /// largest plans; the API's diskGrow.ts). It starts below the cap so the
+    /// autogrow has room to work: a box made at the cap could never grow,
+    /// and a running box holds its whole disk_gb on its host, so a 500 GB
+    /// start also kept new windows off hosts with room for the box itself.
+    pub const DEFAULT_SIZE: Size = Size { cpu: 16, ram_mb: 65536, disk_gb: 100 };
+    /// What a create falls back to when no host has room for the default
+    /// box right now (a capacity 503): half of it, then [`FALLBACK_SIZE`].
+    pub const CAPACITY_FALLBACK: [Size; 2] = [Size { cpu: 8, ram_mb: 32768, disk_gb: 100 }, FALLBACK_SIZE];
     /// What a create falls back to when the plan refuses a bigger box: fits
     /// every paid tier.
     pub const FALLBACK_SIZE: Size = Size { cpu: 4, ram_mb: 8192, disk_gb: 40 };
