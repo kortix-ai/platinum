@@ -297,6 +297,9 @@ async function runExperience(): Promise<void> {
       await performLogin(ctx, {});
       ctx = resolveCtx({}, true);
     }
+    // Before onboarding reads or creates anything: PTXP is only for an org that has it.
+    const { requirePtxp } = await import('./commands/box/gate');
+    await requirePtxp(ctx);
     await interactiveOnboarding(ctx);
   } catch (e) { fail(e); }
 }

@@ -2187,7 +2187,9 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
       ),
     ),
     // PTXP — the cloud-first dev surface (app/ptxp/app); a page, not a tab.
-    h('a', {
+    // Only for an org with PTXP (me.features.ptxpEnabled, flags.ptxp_enabled);
+    // for every other org it does not exist (the page answers 404).
+    me?.features?.ptxpEnabled && h('a', {
       href: '/ptxp/app',
       className: 'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 text-zinc-400 hover:text-zinc-100 flex-shrink-0',
     },

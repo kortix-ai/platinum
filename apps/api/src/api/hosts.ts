@@ -65,6 +65,7 @@ import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerRepl
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, VOL_SAVE_MAX } from '../vol/hostApi';
+import { markUnflushedOnDelete } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 
 // Ceiling on how long the CP will hold a command poll open. It must stay under the common
@@ -3106,6 +3107,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       && body.sandboxStateUpdate?.state === 'stopped'
       && body.sandboxStateUpdate.sandboxId === origCmd.sandboxId;
     if (origCmd?.finishedAt && !lateStop) {
+      // A delete the CP timed out still closed its mounts: the ones it left
+      // unflushed are draining, and their rows must say so before a reaper
+      // ends them (guarded by host and generation, so a resend is a no-op).
+      if (origCmd.op === 'sandbox.delete' && origCmd.sandboxId && Array.isArray((body.result as any)?.volUnflushed)) {
+        await markUnflushedOnDelete(hostId, origCmd.sandboxId, (body.result as any).volUnflushed)
+          .catch((e) => console.warn(`[commands] late ${origCmd.id} volUnflushed: ${e?.message ?? e}`));
+      }
       return c.json({ ok: true, duplicate: true });
     }
     if (lateStop) {
@@ -3228,6 +3236,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // makes the retry a genuinely new delivery; a stale ack or duplicate
       // complete for the old id then matches nothing, which is the safe no-op.
       const retryId = `cmd_${ulid()}`;
+      // A build's LAST attempt runs on another host. The retry re-queues here,
+      // and this host has just freed a slot, so reconcileQueuedBuilds never moves
+      // it: a failure this host causes (egress, registry mirror, podman state)
+      // used to burn every attempt here and end as "retries exhausted". The
+      // middle attempt stays to reuse this host's layer cache. Safe to move: the
+      // host reported 'failed', so its build has exited, and the payload names no
+      // host. A failed pick keeps the retry here.
+      let movedTo: string | null = null;
+      const movedTemplateId = isBuild ? (origCmd!.payload as any)?.templateId : null;
+      if (isBuild && attemptsAfter === effMaxAttempts - 1 && typeof movedTemplateId === 'string') {
+        try {
+          const [t] = await db.execute(sql`
+            SELECT t.org_id, t.name, COALESCE(t.region, h.region) AS region
+              FROM templates t, hosts h
+             WHERE t.id = ${movedTemplateId} AND h.id = ${hostId} AND t.state = 'building'
+          `) as any[];
+          if (t) {
+            const { buildMoveTarget } = await import('../buildScheduler');
+            movedTo = await buildMoveTarget({ orgId: t.org_id, name: t.name, region: t.region }, hostId, { sourceCanRun: true });
+          }
+        } catch (e: any) {
+          console.warn(`[hosts] build retry ${body.commandId}: no other host picked (${e?.message ?? e}); retrying on ${hostId}`);
+        }
+      }
       const rotated = await db.transaction(async (tx) => {
         // Match terminal completion's command -> sandbox lock order. Two
         // contradictory completion posts can race, but neither can deadlock
@@ -3303,6 +3335,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             ? `${RESTORE_FALLBACK_MARK} ${body.errorMessage ?? ''}`.trim()
             : body.errorMessage,
           ...(restoreColdPayload ? { op: 'sandbox.create', payload: restoreColdPayload } : {}),
+          // The row now ends on the target, so lineage health (buildScheduler.ts)
+          // reads the source's failure from here. The host ignores the field.
+          ...(movedTo ? {
+            hostId: movedTo,
+            payload: sql`${hostCommands.payload} || ${JSON.stringify({
+              retryMovedFrom: { hostId, err: String(body.errorMessage ?? '').slice(0, 300) },
+            })}::jsonb`,
+          } : {}),
         }).where(and(
           eq(hostCommands.id, body.commandId),
           eq(hostCommands.hostId, hostId),
@@ -3321,8 +3361,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       } else if (!rotated) {
         console.warn(`[hosts] declined stale snapshot-start retry ${body.commandId}: sandbox lifecycle or immutable refs changed`);
       } else {
-        wakeHost(hostId);
-        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op}${restoreColdPayload ? ' → sandbox.create (cold-boot fallback)' : ''} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
+        if (movedTo) {
+          const { followMovedBuild } = await import('../buildScheduler');
+          await followMovedBuild(movedTemplateId, hostId, movedTo);
+        } else {
+          wakeHost(hostId);
+        }
+        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op}${restoreColdPayload ? ' → sandbox.create (cold-boot fallback)' : ''}${movedTo ? ` → host ${movedTo}` : ''} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
       // EVERY retried op leaves a row, not just builds.
       //
       // A retry that later succeeds used to be invisible to anything but the
@@ -3354,12 +3399,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             hostId, sandboxId: origCmd!.sandboxId,
             kind: isBuild ? 'build_retry' : restoreColdPayload ? 'restore_cold_fallback' : 'cmd_retry', severity: 'warn',
             message: isBuild
-              ? `${origCmd!.op}: transient build failure — retry ${attemptsAfter}/${effMaxAttempts}`
+              ? `${origCmd!.op}: transient build failure — retry ${attemptsAfter}/${effMaxAttempts}${movedTo ? ` on ${movedTo}` : ''}`
               : restoreColdPayload
               ? `${origCmd!.op}: failed — cold-boot fallback (sandbox.create): ${(body.errorMessage ?? 'no error message').slice(0, 200)}`
               : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
             context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op,
-              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300),
+              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300),
               ...(resumedSnapshotIdentity(body.result)?.from ? { resumedFrom: resumedSnapshotIdentity(body.result)!.from } : {}) },
           });
         }
@@ -3919,9 +3964,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (appliedStateRow && lockedSandboxRow?.runtime === 'cell') resetPeerGroupCache();
     // Volume mounts follow the sandbox (parked on stop, ended on delete), and
     // volume.* commands update their rows. After the commit, never blocking it.
-    // A boot op's result may carry the guest's caps (template volume support).
+    // A boot op's result may carry the guest's caps (template volume support);
+    // a delete's, the mounts its host closed unflushed.
     if (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate) || Array.isArray((body.result as any)?.guestCaps)
-        || (body.result as any)?.code === 'template_lacks_volume_support' || (body.result as any)?.volumeMountFailed === true) {
+        || (body.result as any)?.code === 'template_lacks_volume_support' || (body.result as any)?.volumeMountFailed === true
+        || Array.isArray((body.result as any)?.volUnflushed)) {
       void onVolCommandComplete(origCmd, body,
         appliedStateRow && body.sandboxStateUpdate ? { sandboxId: body.sandboxStateUpdate.sandboxId, state: appliedStateRow.state } : null);
     }

@@ -271,17 +271,28 @@ export async function uncoveredMeteredRows(
   const scope = opts.sandboxIds && opts.sandboxIds.length > 0
     ? sql` AND be.sandbox_id IN (${sql.raw(opts.sandboxIds.map(lit).join(','))})`
     : sql``;
-  // A floor of '-infinity' rather than a branch: the bound is one GREATEST
-  // either way, so the plan an operator reads in EXPLAIN is the same plan the
-  // sentinel runs, and there is no second SQL shape to keep in step.
+  // A floor of '-infinity' rather than a branch, so the plan an operator reads
+  // in EXPLAIN is the same plan the sentinel runs, and there is no second SQL
+  // shape to keep in step.
   const floor = opts.notBefore ? opts.notBefore.toISOString() : '-infinity';
+  // THREE BOUNDS, NOT ONE GREATEST. They select the same rows (a NULL dual start
+  // -- no segment yet -- bounds nothing, as GREATEST would have ignored it), but
+  // the planner cannot see through a GREATEST over the CTE's column: it
+  // estimated ~1M rows for a 30-minute window and chose a merge anti join that
+  // seq-scanned and SORTED all of billing_usage_segments, on every 60 s tick
+  // (prod 2026-10-28: 6.4M rows, 6 GB, cancelled at the 30 s statement timeout
+  // every time, so the sentinel had not completed a scan in days). Separate,
+  // the window is an index range on ts with one segment probe per row.
+  // min(created_at) is served by billing_usage_segments_created_at_idx
+  // (migrations/2026-10-28-billing-usage-segments-time-indexes.sql).
   const [r] = await ex.execute(sql`
     WITH dual_start AS (SELECT min(created_at) AS t FROM billing_usage_segments)
     SELECT count(*)::int AS n, max(be.ts)::text AS newest
       FROM billing_events be, dual_start d
      WHERE be.event_type = 'sandbox.uptime'
-       AND be.ts > GREATEST(now() - ${sql.raw(`interval '${Math.round(FLEET_READY_WINDOW_MS / 60000)} minutes'`)}, d.t,
-                            ${floor}::timestamptz)${scope}
+       AND be.ts > now() - ${sql.raw(`interval '${Math.round(FLEET_READY_WINDOW_MS / 60000)} minutes'`)}
+       AND be.ts > COALESCE(d.t, '-infinity')
+       AND be.ts > ${floor}::timestamptz${scope}
        AND NOT EXISTS (
          SELECT 1 FROM billing_usage_segments g
           WHERE g.sandbox_id = be.sandbox_id

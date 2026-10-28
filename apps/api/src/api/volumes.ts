@@ -976,7 +976,8 @@ export const sandboxVolumesRoute = new Hono<Env>()
   }))
 
   // ptxp-v2 P1, §9 step 6: move a STOPPED root-volume box to the v2 layout
-  // for its next start. Body: { work?: { volume, path? = "/work" },
+  // for its next start. PTXP-only: 404 (as an unknown route) for an org
+  // without flags.ptxp_enabled / its `ptxp` override. Body: { work?: { volume, path? = "/work" },
   // scratch_gb?: 1..400 }. The work volume becomes the box's exclusive
   // (single-writer) mount at `path`; the scratch disk is made at the next
   // boot on whatever host it lands on. Nothing on the root disk is touched:
@@ -987,6 +988,15 @@ export const sandboxVolumesRoute = new Hono<Env>()
   // with what is there.
   .post('/:id/layout', wrap(async (c) => {
     const auth = c.get('auth');
+    // PTXP-only (flags.ptxp_enabled / the org's `ptxp` override): an org
+    // without PTXP gets exactly what a route that does not exist answers
+    // (server.ts app.notFound), before the sandbox is even looked up, so the
+    // route's existence is not revealed.
+    const { ptxpEnabled } = await import('../config');
+    if (!ptxpEnabled(auth.orgId)) {
+      c.set('route_miss' as any, true);
+      return c.json({ error: 'no such route', code: 'not_found' }, 404);
+    }
     const sbx = await loadSandbox(c);
     const body = await jsonObjectBody(c.req);
     const { exclusiveMountsEnabled, scratchDiskEnabled, SCRATCH_MIN_GB, SCRATCH_MAX_GB } = await import('../config');

@@ -60,6 +60,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!DB_READY) return pg.end();
   await setConfig(K.ORG_OVERRIDES, {}, 'int-test');
+  await setConfig(K.PTXP, false, 'int-test');
   for (const v of vols) {
     await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
     await pg`UPDATE volumes SET head_commit_id = NULL WHERE id = ${v}`;
@@ -74,8 +75,28 @@ afterAll(async () => {
   await pg.end();
 });
 
+dbTest('PTXP-only: an org without PTXP gets the unknown-route 404, whatever else it has', async () => {
+  await setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true, exclusiveMounts: true, scratchDisk: true } }, 'int-test');
+  const R = await rootBox('stopped');
+  const w = await volume(false);
+  for (const body of [{ work: { volume: w.name } }, { scratch_gb: 10 }, {}]) {
+    const r = await post(`/v1/sandboxes/${R}/layout`, body);
+    expect(r.status).toBe(404);
+    expect(r.body).toEqual({ error: 'no such route', code: 'not_found' });
+  }
+  // Not even whether the sandbox exists leaks through.
+  const missing = await post('/v1/sandboxes/sbx_DOESNOTEXIST000000000000/layout', { scratch_gb: 10 });
+  expect(missing.status).toBe(404);
+  expect(missing.body).toEqual({ error: 'no such route', code: 'not_found' });
+  // The org's explicit `ptxp: false` wins over the flag being on.
+  await setConfig(K.PTXP, true, 'int-test');
+  await setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true, exclusiveMounts: true, scratchDisk: true, ptxp: false } }, 'int-test');
+  expect((await post(`/v1/sandboxes/${R}/layout`, { scratch_gb: 10 })).status).toBe(404);
+  await setConfig(K.PTXP, false, 'int-test');
+});
+
 dbTest('off unless the org has the flags', async () => {
-  await setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true } }, 'int-test');
+  await setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true, ptxp: true } }, 'int-test');
   const R = await rootBox('stopped');
   const w = await volume(false);
   expect((await post(`/v1/sandboxes/${R}/layout`, { work: { volume: w.name } })).status).toBe(404);
@@ -83,7 +104,7 @@ dbTest('off unless the org has the flags', async () => {
 });
 
 dbTest('a stopped root-volume box takes an exclusive /work and a scratch disk for its next start; again is the same', async () => {
-  await setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true, exclusiveMounts: true, scratchDisk: true } }, 'int-test');
+  await setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true, exclusiveMounts: true, scratchDisk: true, ptxp: true } }, 'int-test');
   const R = await rootBox('stopped');
   const w = await volume(false);
   const r = await post(`/v1/sandboxes/${R}/layout`, { work: { volume: w.name }, scratch_gb: 100 });
@@ -104,7 +125,7 @@ dbTest('a stopped root-volume box takes an exclusive /work and a scratch disk fo
 });
 
 dbTest('refused while the box runs, for a box without a root volume, and for a volume another sandbox mounts', async () => {
-  await setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true, exclusiveMounts: true, scratchDisk: true } }, 'int-test');
+  await setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true, exclusiveMounts: true, scratchDisk: true, ptxp: true } }, 'int-test');
   const running = await rootBox('running');
   const w = await volume(false);
   const r1 = await post(`/v1/sandboxes/${running}/layout`, { work: { volume: w.name } });
