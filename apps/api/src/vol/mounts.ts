@@ -433,10 +433,11 @@ const DEPARTING_MAX_AGE_S = 120;
 const SAVING_HOST_SILENT_S = 300;
 /**
  * Mounts that waited for a departing writer, those that went ahead at the
- * bound with one still outstanding, and those refused because the writer's
- * last data was still being saved (the /metrics scrape).
+ * bound with one still outstanding, those refused because the writer's last
+ * data was still being saved, and those that went ahead past a writer whose
+ * save failed for good (the /metrics scrape).
  */
-export const departingWaits = { waited: 0, timedOut: 0, refused: 0 };
+export const departingWaits = { waited: 0, timedOut: 0, refused: 0, stuck: 0 };
 
 /**
  * Read/write writers leaving this volume whose last data is not on the head
@@ -452,8 +453,21 @@ export async function departingWriters(volumeId: string): Promise<{ mounts: numb
   return { mounts: d.mounts.length, merges: d.merges.length };
 }
 
-/** The departing mounts (and closing replicas) and merge jobs of departingWriters, by id. */
-type Departing = { mounts: string[]; merges: string[] };
+/**
+ * The departing mounts (and closing replicas) and merge jobs of
+ * departingWriters, by id, and apart from them the departing mounts whose
+ * save failed for good (SAVE_STUCK), which no wait lands.
+ */
+type Departing = { mounts: string[]; merges: string[]; stuck?: string[] };
+
+/**
+ * Mount errors no retry fixes on its own (vold noteFailure): a tree too large
+ * to index (the error's leading token, commit.go treeTooLargeMsg) and a single
+ * mutation larger than the scratch image (volimg.ErrScratchFull). A head mount
+ * goes ahead past such a writer, logged and counted: refused, it would wait
+ * until an operator fenced the writer's whole host.
+ */
+const SAVE_STUCK = ['tree_too_large', 'scratch image over budget'] as const;
 
 /**
  * departingWriters by id, narrowed for one new mount:
@@ -470,7 +484,10 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
   // which ANY() cannot take and an empty list turns into a syntax error.
   const ids = (xs: string[]) => sql`string_to_array(${xs.join(',')}::text, ',')`;
   const amongMounts = opts.among ? sql`AND m.id = ANY(${ids(opts.among.mounts)})` : sql``;
-  const amongMerges = opts.among ? sql`AND j.id = ANY(${ids(opts.among.merges)})` : sql``;
+  // A departing mount whose final commit lands off the head turns into a
+  // merge job of its side commit while the wait runs: the same departure.
+  const amongMerges = opts.among
+    ? sql`AND (j.id = ANY(${ids(opts.among.merges)}) OR c.mount_id = ANY(${ids(opts.among.mounts)}))` : sql``;
   const amongReplicas = opts.among ? sql`AND r.id = ANY(${ids(opts.among.mounts)})` : sql``;
   // A departing mount and a departed writer's merge are waited on for as long
   // as they take: a final commit of millions of files runs for minutes, and a
@@ -478,18 +495,35 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
   // it (rig 2026-10-28: 418,935 of 3.2M files). What ends the wait is the
   // writer landing, or its host going silent (SAVING_HOST_SILENT_S), never
   // the clock alone. A merge job's own retries are bounded: it lands or parks.
-  const [r] = await db.execute(sql`
-    SELECT
-      (SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
-         JOIN hosts h ON h.id = m.host_id
-        WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.read_only = false
+  //
+  // A mount still open on a deleted, stopping or archiving sandbox is saving
+  // only while that teardown's host command is live (the visibility window
+  // the reaper uses); past it, a wedged stop holds nothing up, and a deleted
+  // sandbox's mount counts for DEPARTING_MAX_AGE_S as before. A mount whose
+  // save failed for good (SAVE_STUCK) is listed apart: waiting cannot land it.
+  const departing = sql`m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.read_only = false
           AND m.share_effective IS DISTINCT FROM 'node'
           AND ${overlaps(sql.raw('m.sub_path'))} ${amongMounts}
           AND h.state NOT IN ('lost', 'gone')
           AND h.last_heartbeat > now() - make_interval(secs => ${SAVING_HOST_SILENT_S})
           AND (m.state IN ('unmounting', 'unflushed')
             OR (m.state IN ('pending', 'mounted', 'pulling')
-              AND (s.deleted_at IS NOT NULL OR s.state IN ('stopping', 'archiving'))))) AS mounts,
+              AND (s.deleted_at IS NOT NULL OR s.state IN ('stopping', 'archiving'))
+              AND (s.deleted_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S})
+                OR EXISTS (SELECT 1 FROM host_commands hc
+                  WHERE hc.sandbox_id = m.sandbox_id AND hc.host_id = m.host_id
+                    AND hc.op IN ('sandbox.delete', 'sandbox.stop', 'sandbox.archive')
+                    AND hc.status IN ('pending', 'in_progress')
+                    AND COALESCE(hc.picked_at, hc.created_at) > now() - make_interval(secs => hc.visibility_timeout_s)))))`;
+  const stuck = sql`(m.error LIKE ${SAVE_STUCK[0] + '%'} OR m.error LIKE ${'%' + SAVE_STUCK[1] + '%'})`;
+  const [r] = await db.execute(sql`
+    SELECT
+      (SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+         JOIN hosts h ON h.id = m.host_id
+        WHERE ${departing} AND NOT COALESCE(${stuck}, false)) AS mounts,
+      (SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+         JOIN hosts h ON h.id = m.host_id
+        WHERE ${departing} AND COALESCE(${stuck}, false)) AS stuck,
       -- A node replica closing (its last attachment left): its final commit
       -- is a whole-volume writer's last data.
       (SELECT COALESCE(array_agg(r.id), '{}') FROM volume_node_replicas r
@@ -507,7 +541,10 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
           AND NOT EXISTS (SELECT 1 FROM volume_node_replicas lr
             WHERE lr.id = c.mount_id AND lr.closed_at IS NULL AND lr.state IN ('opening', 'open'))) AS merges
   `) as any[];
-  return { mounts: [...((r?.mounts ?? []) as string[]), ...((r?.replicas ?? []) as string[])], merges: (r?.merges ?? []) as string[] };
+  return {
+    mounts: [...((r?.mounts ?? []) as string[]), ...((r?.replicas ?? []) as string[])],
+    merges: (r?.merges ?? []) as string[], stuck: (r?.stuck ?? []) as string[],
+  };
 }
 
 /**
@@ -534,6 +571,10 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
  */
 export async function waitForDepartingWriters(vol: { id: string; name: string }, timeoutMs: number, subdir = '', opts: { refuse?: boolean } = {}): Promise<boolean> {
   const first = await departingWriterIds(vol.id, { subdir });
+  if (first.stuck?.length) {
+    departingWaits.stuck++;
+    console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead past ${first.stuck.length} departing mount(s) whose save failed for good: ${first.stuck.join(',')}`);
+  }
   if (!first.mounts.length && !first.merges.length) return false;
   departingWaits.waited++;
   const started = Date.now();
