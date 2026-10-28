@@ -6,9 +6,12 @@
 
 import { useEffect, useRef, useState } from 'react';
 
-export const INSTALL = 'curl -fsSL https://platinum.dev/ptxp/install.sh | sh && ptxp';
+// PTXP is private (lib/ptxp-access.ts): the installer, the releases and the
+// migration prompt answer only a key of an org with PTXP, so the install sends
+// PLATINUM_API_KEY (exported) and the agent reads the prompt from the binary.
+export const INSTALL = 'curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://platinum.dev/ptxp/install.sh | sh && ptxp';
 /** The whole onboarding, as the spec has it: one sentence to your coding agent. */
-export const AGENT = 'Set me up on PTXP: follow https://platinum.dev/ptxp/migrate.md';
+export const AGENT = 'Set me up on PTXP: run `ptxp migrate --print` and follow it';
 
 /** `lead`: the hero's first command (the agent sentence), framed in the accent. */
 export default function CopyCommand({ command = INSTALL, label = 'Install', prompt = '$', lead = false }: { command?: string; label?: string; prompt?: string; lead?: boolean }) {

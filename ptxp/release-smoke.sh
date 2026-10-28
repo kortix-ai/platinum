@@ -4,7 +4,7 @@
 #
 #   release-smoke.sh <version> <commit sha>
 #
-# 0. without a key, platinum.dev refuses (401),
+# 0. without a key, platinum.dev does not know it (404, as any unknown path),
 # 1. with the key (PTXP_SMOKE_TOKEN), it names this the latest release,
 # 2. a clean HOME installs it with `curl …/install.sh | PLATINUM_API_KEY=… sh`,
 # 3. `ptxp --version` names exactly this commit,
@@ -53,8 +53,8 @@ get() { curl -H @"$work/auth.h" "$@"; }
 
 # 0. Not public.
 code="$(curl -sS -o /dev/null -w '%{http_code}' "$base/latest")"
-[ "$code" = 401 ] || die "$base/latest answers $code without a key (want 401: releases are not public)"
-pass "no key: $base/latest 401"
+[ "$code" = 404 ] || die "$base/latest answers $code without a key (want 404: PTXP is private, apps/web proxy.ts)"
+pass "no key: $base/latest 404"
 
 # 1. The newest release, as the installer asks for it.
 deadline=$((SECONDS + wait_s))
