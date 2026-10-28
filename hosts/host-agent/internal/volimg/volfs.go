@@ -155,7 +155,6 @@ type Volfs struct {
 	settle bool
 	Info   FSOpenInfo
 	Replay uint32 // journal blocks replayed at start
-	opts   VolfsOptions
 }
 
 const (
@@ -253,7 +252,7 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		_ = unix.Prlimit(cmd.Process.Pid, unix.RLIMIT_CPU, &unix.Rlimit{Cur: opts.CPUSeconds, Max: opts.CPUSeconds + 1}, nil)
 	}
 	v := &Volfs{cmd: cmd, in: stdin, out: bufio.NewReaderSize(stdout, 256<<10), sock: mine, img: img, done: make(chan struct{}),
-		settle: opts.RW && helperVersion(helper) < helperAcksWrites, opts: opts}
+		settle: opts.RW && helperVersion(helper) < helperAcksWrites}
 	go v.serveImage()
 	go func() {
 		select {
@@ -298,15 +297,6 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 // guest-written filesystem, so a frame can name any offset: one outside the
 // image is refused with EIO, and a failure below (a bug the frame reached)
 // fails this helper's work, never the process serving it.
-// cloneRO starts another read-only helper over v's image, for reads that
-// go in parallel. A read-write helper has none: its image changes under it.
-func (v *Volfs) cloneRO(ctx context.Context) (*Volfs, error) {
-	if v.opts.RW {
-		return nil, errors.New("volfs: a read-write helper is not cloned")
-	}
-	return StartVolfs(ctx, VolfsOptions{Helper: v.opts.Helper, CPUSeconds: v.opts.CPUSeconds}, v.img)
-}
-
 func (v *Volfs) serveImage() {
 	defer close(v.done)
 	defer func() {

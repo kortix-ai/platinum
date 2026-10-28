@@ -37,9 +37,8 @@ type deltaRig struct {
 	// raw, when a change sets it, changes the image after the helper that
 	// made the change has closed it (debugfs, e2fsck).
 	raw func()
-	// checkFullDiff also diffs every commit's image in full, with one
-	// helper and with several, and requires the same ops from both and an
-	// index equal to a full walk.
+	// checkFullDiff also diffs every commit's image in full and requires
+	// an index equal to a full walk.
 	checkFullDiff bool
 }
 

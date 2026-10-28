@@ -12,43 +12,18 @@ import (
 	"testing"
 )
 
-// checkFull diffs the image in full against the base, with one helper and
-// with several: the ops must be the same, in the same order, and give an
+// checkFull diffs the image in full against the base: the ops must give an
 // index equal to a full walk.
 func (r *deltaRig) checkFull(name string, fs *Volfs, id string, full []EntryOp) {
 	r.t.Helper()
-	run := func(helpers int) []EntryOp {
-		old := fullDiffHelpers
-		fullDiffHelpers = helpers
-		defer func() { fullDiffHelpers = old }()
-		d := &deltaRun{ctx: r.ctx, fs: fs, base: r.base, vid: VidOf(id), now: map[uint32]*Entry{}, emitted: map[string]bool{},
-			paths: NewPathBudget(), walked: map[uint32]string{}, rescannedAt: map[string]bool{}}
-		r.must(d.fullDiff())
-		return d.ops
-	}
-	one, many := run(1), run(8)
-	if a, b := describeAllOps(one), describeAllOps(many); a != b {
-		r.t.Fatalf("%s: a full diff with 8 helpers differs from one helper's\n--- one:\n%s--- eight:\n%s", name, a, b)
-	}
-	x, err := WriteIndex(r.ctx, r.st, "org", r.base, one)
+	d := &deltaRun{ctx: r.ctx, fs: fs, base: r.base, vid: VidOf(id), now: map[uint32]*Entry{}, emitted: map[string]bool{},
+		paths: NewPathBudget(), walked: map[uint32]string{}, rescannedAt: map[string]bool{}}
+	r.must(d.fullDiff())
+	x, err := WriteIndex(r.ctx, r.st, "org", r.base, d.ops)
 	r.must(err)
 	if err := DiffFullIndex(r.ctx, x, full, nil); err != nil {
 		r.t.Fatalf("%s: full diff: %v", name, err)
 	}
-}
-
-// describeAllOps lists ops in their order with every field an entry has.
-func describeAllOps(ops []EntryOp) string {
-	var sb strings.Builder
-	for _, op := range ops {
-		if op.Del {
-			fmt.Fprintf(&sb, "del %s\n", op.Path)
-			continue
-		}
-		sb.WriteString("put ")
-		describeEntry(&sb, op.Entry)
-	}
-	return sb.String()
 }
 
 // debugfs runs requests against the image once the helper is closed: the
@@ -226,8 +201,8 @@ func TestBuildDeltaHugeDirectory(t *testing.T) {
 	}
 }
 
-// Random churn: every commit's delta, and a full diff of it with one helper
-// and with several, index what a full walk does.
+// Random churn: every commit's delta, and a full diff of it, index what a
+// full walk does.
 func TestBuildDeltaRandomChurn(t *testing.T) {
 	seeds := []int64{1, 2, 3, 4}
 	commits := 25
