@@ -9062,33 +9062,49 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             invalidateSbx(id);
             try {
               await migrateSandbox(id, { targetHostId: target, keepStopped: true });
-              await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
+              // 'starting' and the start commit together, and only onto a live
+              // row: a DELETE after the migrate returned must not be answered by
+              // booting the box on the target (migration.ts, the same race).
+              const queued = await db.transaction(async (tx) => {
+                const r = await tx.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` })
+                  .where(and(eq(sandboxes.id, id), sqlExpr`deleted_at IS NULL`)).returning({ id: sandboxes.id });
+                if (!r.length) return false;
+                // No egress payload spread here: `sandbox.start` is classified
+                // fresh-TAP, so enqueueHostCommand replays the policy itself. The
+                // branch this merged with still spread it by hand, which is now
+                // the one way to get a policy that is one read out of date.
+                // Same fields as the in-place start above — this is the
+                // CROSS-HOST arm, which is precisely where they matter.
+                // Refs only when they are complete and describe the current stop
+                // (moveHasOffHostSnapshot); otherwise the migrated local capture is
+                // the only copy the target may resume.
+                await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
+                  payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
+                    ...(moveHasOffHostSnapshot ? { snapRefs: {
+                      rootfsManifestKey: moveRow.snapRefsRootfsKey, rootfsSizeBytes: moveRow.snapRefsRootfsSize ?? 0,
+                      memManifestKey: moveRow.snapRefsMemKey, memSizeBytes: moveRow.snapRefsMemSize ?? 0,
+                      sidecarS3Key: moveRow.snapRefsSidecarKey ?? '', sidecarSizeBytes: moveRow.snapRefsSidecarSize ?? 0,
+                      s3Bucket: moveRow.snapRefsBucket ?? '', descriptorKey: moveRow.snapRefsDescriptorKey ?? '',
+                      descriptorETag: moveRow.snapRefsDescriptorEtag ?? '', generation: moveRow.snapRefsGeneration ?? '',
+                      captureToken: moveRow.snapCaptureToken ?? '',
+                    } } : {}) } }, tx);
+                return true;
+              });
               invalidateSbx(id);
-              // No egress payload spread here: `sandbox.start` is classified
-              // fresh-TAP, so enqueueHostCommand replays the policy itself. The
-              // branch this merged with still spread it by hand, which is now
-              // the one way to get a policy that is one read out of date.
-              // Same fields as the in-place start above — this is the
-              // CROSS-HOST arm, which is precisely where they matter.
-              // Refs only when they are complete and describe the current stop
-              // (moveHasOffHostSnapshot); otherwise the migrated local capture is
-              // the only copy the target may resume.
-              await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
-                payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
-                  ...(moveHasOffHostSnapshot ? { snapRefs: {
-                    rootfsManifestKey: moveRow.snapRefsRootfsKey, rootfsSizeBytes: moveRow.snapRefsRootfsSize ?? 0,
-                    memManifestKey: moveRow.snapRefsMemKey, memSizeBytes: moveRow.snapRefsMemSize ?? 0,
-                    sidecarS3Key: moveRow.snapRefsSidecarKey ?? '', sidecarSizeBytes: moveRow.snapRefsSidecarSize ?? 0,
-                    s3Bucket: moveRow.snapRefsBucket ?? '', descriptorKey: moveRow.snapRefsDescriptorKey ?? '',
-                    descriptorETag: moveRow.snapRefsDescriptorEtag ?? '', generation: moveRow.snapRefsGeneration ?? '',
-                    captureToken: moveRow.snapCaptureToken ?? '',
-                  } } : {}) } });
+              if (!queued) {
+                console.warn(`[resume] ${id}: deleted after the migrate, start not queued; releasing capacity on ${target}`);
+                await unbookTarget();
+                return;
+              }
+              wakeHost(target);
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               // migrateSandbox's rollback is non-destructive — the box is back on
               // (or never left) the source, stopped and startable there — so the
               // target is holding a reservation for a VM it will never run.
-              await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
+              // Never over a tombstone: a delete mid-migrate owns the row.
+              await db.update(sandboxes).set({ state: 'stopped' })
+                .where(and(eq(sandboxes.id, id), sqlExpr`deleted_at IS NULL`)).catch(() => {});
               invalidateSbx(id);
               await unbookTarget();
             }
