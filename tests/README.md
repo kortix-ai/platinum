@@ -218,6 +218,11 @@ need a migrated database, and host tests need Linux capabilities.
     from the merge does not mean every sync command is visible. Use the existing
     `syncsFor` barrier before the pending handoff and host reports. Preserve the
     five-second handoff deadline and all applied/current assertions.
+38. Inference token rows and their settlement outbox commit before asynchronous
+    period accrual finishes. After observing the expected tokens, wait for the
+    owned inference settlements to ship before comparing monetary totals.
+    Preserve the exact prices and test deadlines; neither visible token rows
+    nor an arbitrary change in the total proves settlement completion.
 
 ## Running everything against a region
 
