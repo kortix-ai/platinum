@@ -796,6 +796,33 @@ async fn the_holder_s_end_closes_the_window() {
     assert!(r.out.text().ends_with("drawn0bye"), "the marker never shows: {:?}", r.out.text());
 }
 
+/// The box's idle timer stops it: its shells are killed, so the holder sends
+/// its end. That is the machine going down, not the user's exit: the window
+/// waits over the sleeping box (prod 2026-10-28: it closed with no word).
+#[tokio::test]
+async fn the_holder_s_end_while_the_machine_stops_waits_instead_of_closing() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend([Mode::Held(0), Mode::Held(0)]);
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.fake.asleep.store(true, Ordering::SeqCst);
+    r.ctl(0, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    r.until_out("your computer stopped").await;
+    assert!(!h.is_finished(), "the window stays");
+    let fake = r.fake.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        fake.asleep.store(false, Ordering::SeqCst);
+    });
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    r.until_out("drawn1").await;
+    r.ctl(1, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
+    r.ctl(1, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0, "a running box's end is the user's exit");
+}
+
 #[tokio::test]
 async fn a_hooked_window_whose_shell_ends_at_once_stays_local() {
     let mut r = rig(true).await;
