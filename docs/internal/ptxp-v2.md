@@ -806,6 +806,38 @@ first-class forks of the whole computer. The framing: **Neon, for whole
 computers.** Not a new compute primitive; a new combination, and the hard
 parts are the storage and metadata plane and live resize/migration.
 
+### Future ideas (not planned; recorded so they are not lost)
+
+Ideas from the 2026-10-28 discussion with the founder. None is committed;
+each needs its own design when its time comes.
+
+- **Compute as a function on the Desktop.** `ptxp run [--cpu N] <cmd>` and an
+  agent API ("run the test suite", "give this agent its own machine"): a
+  scheduler packs tasks onto warm capacity, learns each task's size from
+  history, scales to zero, stays within a budget. The user asks for work, not
+  machines.
+- **Workers from the Desktop as it is now.** Throwaway VMs boot from the setup
+  image warm (about a second), mount home, get `work` forked at now (metadata
+  only), run one task, and return results as data: code as a branch or patch,
+  test and build output as artifacts, new cache entries into the shared
+  cache. Never by syncing a live disk back.
+- **Fan-out inside tools.** Test sharding and remote build execution as opt-in
+  acceleration on workers, for jobs a single machine cannot finish fast.
+- **A shared content-addressed cache volume** (package stores, build caches)
+  so a cold worker is as fast as a warm one.
+- **Defragmentation.** Live-migrate small neighbours off a host so a machine
+  can grow in place; rebalance hosts continuously.
+- **Durability tiers per volume.** A synchronous "zero loss" tier (journal on a
+  second host before an fsync returns) beside the async default.
+- **A premium workstation tier.** High-clock hosts (EPYC 9004F / 4004 class),
+  dedicated pinned vCPUs, hugepage RAM, and possibly QEMU for mature live
+  migration, NVMe/NIC/GPU passthrough and virtiofs DAX.
+- **Two-way local sync of `work`.** A low-latency, conflict-safe mirror of the
+  code on the developer's own disk, so local editors and tools work on it
+  directly (excluding `node_modules`, caches, build output).
+- **Many machines on one Desktop** (Phase B) once the shared filesystem passes
+  its benchmark: sessions placed anywhere, one `localhost`, one process view.
+
 ### Pricing intent
 
 The founder wants PTXP compute priced at a 60% margin over Platinum's real

@@ -45,6 +45,10 @@ very good DX/UX.
      (multi-host single-system-image is too slow for dev work); beyond that
      is horizontal.
 
+Ideas beyond the roadmap (compute as a function, workers forked at now, a
+shared cache, defrag, durability tiers, a premium workstation tier, two-way
+local sync) are kept under "Future ideas" in §12: recorded, not planned.
+
 The full design is [`docs/internal/ptxp-v2.md` §12](../docs/internal/ptxp-v2.md#12-north-star-the-elastic-desktop).
 
 ## The bar
