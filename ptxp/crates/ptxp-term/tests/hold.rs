@@ -232,8 +232,10 @@ fn a_session_is_forgotten_only_when_it_ends_on_purpose() {
         let mut c = ensure(d.path(), &o).unwrap();
         frame(&mut c, HELLO, &hello(None)).unwrap();
         frame(&mut c, DATA, format!("echo hi-{name}\n").as_bytes()).unwrap();
-        let _ = read_until(&mut c, |o| o.contains(&format!("\nhi-{name}\r\n")));
-        wait_for("recorded once it had output", || record::load(recs.path(), name).is_some_and(|(_, t)| String::from_utf8_lossy(&t).contains(&format!("\nhi-{name}"))));
+        // Its echo and its output (a prompt may land in front of the output).
+        let twice = |o: &str| o.matches(&format!("hi-{name}\r\n")).count() >= 2;
+        let _ = read_until(&mut c, twice);
+        wait_for("recorded once it had output", || record::load(recs.path(), name).is_some_and(|(_, t)| twice(&String::from_utf8_lossy(&t))));
         c
     };
     let mut a = start("tab-exit");
