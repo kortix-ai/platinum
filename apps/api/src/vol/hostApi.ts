@@ -476,31 +476,66 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
     rows.push({ id: r.mountId, gen, dirty: typeof r.dirtyBytes === 'number' && r.dirtyBytes >= 0 ? Math.floor(r.dirtyBytes) : 0,
       since: ts(r.unsavedSince), last: ts(r.lastCommitAt), bp: r.backpressure === true });
   }
+  // Every UPDATE below locks its rows first, in id order, and skips a row
+  // another transaction holds: the host lists its mounts in no set order,
+  // and two beats overlapping on a slow database (or one on each CP) took
+  // the same rows in different orders and deadlocked, while holding mount
+  // rows a commit's last write waits on. The figures are advisory and every
+  // beat sends them again, so a row skipped now is refreshed on the next.
   // A single-writer mount this host no longer lists (closed, moved, or the
   // flag turned off) has no unsaved age to show: never a stale one.
   if (whole) {
     await db.execute(sql`
-      UPDATE volume_mounts SET unsaved_since = NULL, backpressure = false
-       WHERE host_id = ${hostId} AND (unsaved_since IS NOT NULL OR backpressure)
-         AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`);
+      WITH l AS MATERIALIZED (
+        SELECT id FROM volume_mounts
+         WHERE host_id = ${hostId} AND (unsaved_since IS NOT NULL OR backpressure)
+           AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))
+         ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)
+      UPDATE volume_mounts m SET unsaved_since = NULL, backpressure = false FROM l WHERE m.id = l.id`);
   }
   if (complete && whole) {
     await db.execute(sql`
-      UPDATE volume_mounts SET dirty_bytes = 0
-       WHERE host_id = ${hostId} AND unmounted_at IS NULL AND dirty_bytes > 0 AND state <> 'unflushed'
-         AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`);
+      WITH l AS MATERIALIZED (
+        SELECT id FROM volume_mounts
+         WHERE host_id = ${hostId} AND unmounted_at IS NULL AND dirty_bytes > 0 AND state <> 'unflushed'
+           AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))
+         ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)
+      UPDATE volume_mounts m SET dirty_bytes = 0 FROM l WHERE m.id = l.id`);
   }
   if (!rows.length) return 0;
   const res = await db.execute(sql`
+    WITH x AS MATERIALIZED (
+      SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
+        AS x(id text, gen int, dirty bigint, since timestamptz, last timestamptz, bp boolean)),
+    l AS MATERIALIZED (
+      SELECT m.id FROM volume_mounts m JOIN x ON x.id = m.id
+       WHERE m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL
+         AND (m.dirty_bytes IS DISTINCT FROM x.dirty OR m.unsaved_since IS DISTINCT FROM x.since OR m.backpressure IS DISTINCT FROM x.bp
+              OR x.last > m.last_commit_at OR (m.last_commit_at IS NULL AND x.last IS NOT NULL))
+       ORDER BY m.id FOR NO KEY UPDATE OF m SKIP LOCKED)
     UPDATE volume_mounts m SET
       dirty_bytes = x.dirty, unsaved_since = x.since, backpressure = x.bp,
       last_commit_at = GREATEST(m.last_commit_at, x.last)
-    FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
-      AS x(id text, gen int, dirty bigint, since timestamptz, last timestamptz, bp boolean)
-    WHERE m.id = x.id AND m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL
-      AND (m.dirty_bytes IS DISTINCT FROM x.dirty OR m.unsaved_since IS DISTINCT FROM x.since OR m.backpressure IS DISTINCT FROM x.bp
-           OR x.last > m.last_commit_at OR (m.last_commit_at IS NULL AND x.last IS NOT NULL))`);
+    FROM x, l
+    WHERE m.id = x.id AND m.id = l.id AND m.generation = x.gen`);
   return Number((res as any)?.count ?? (res as any)?.rowCount ?? 0);
+}
+
+/** Hosts with a volSave running in this process: a beat never starts a second one. */
+const volSaveRunning = new Set<string>();
+
+/**
+ * The heartbeat's volSave, off the beat's critical path: at most one at a time
+ * per host here, so beats arriving faster than the database answers do not
+ * pile up writes to the same rows. A beat that finds one running sends its
+ * figures again on the next beat; null means this one was skipped.
+ */
+export function startHostVolSave(hostId: string, raw: unknown[], complete = false): Promise<number> | null {
+  if (volSaveRunning.has(hostId)) return null;
+  volSaveRunning.add(hostId);
+  return hostVolSave(hostId, raw, complete)
+    .catch((e) => { console.warn(`[vol] volSave ${hostId}: ${e?.message ?? e}`); return 0; })
+    .finally(() => { volSaveRunning.delete(hostId); });
 }
 
 const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCKS_MAX), commitId: z.string().max(64).nullish() });
