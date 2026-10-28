@@ -243,6 +243,13 @@ need a migrated database, and host tests need Linux capabilities.
     histories generated in deterministic order before concurrent SQL. Preserve
     all 44 sandboxes, the 40000-command background, query/plan comparisons and
     default five-second setup watchdog; join every producer before cleanup.
+43. Full-server host-resume checks own an instrumented child through readiness,
+    request/audit drain and physical exit before deleting SQL fixtures. Boot and
+    independent fixture roots share the unchanged setup watchdog; child LCOV
+    reports join the normal CI coverage glob. Ready fixture hosts answer a real
+    certificate-verified HTTPS proxy on an ephemeral loopback port, rather than
+    racing the real health worker with unreachable example addresses. Preserve
+    all six authentication, host-confinement, scope and resume/read consumers.
 
 ## Running everything against a region
 
