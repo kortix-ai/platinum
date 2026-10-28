@@ -18,7 +18,7 @@ use ptxp_api::primary::{cmd, label};
 use crate::reveal::Reveal;
 use crate::{has_session_script, init_line_via, kill_script, raw, resize_script, AttachOpts, ENDED_AT_ONCE, EXIT_SHELL_ENDED, MAX_RECONNECTS, RESIZE_DEBOUNCE_MS};
 use futures_util::{SinkExt, StreamExt};
-use ptxp_api::boxes::DevBox;
+use ptxp_api::boxes::{BoxState, DevBox};
 use ptxp_api::ws::{Message, Ws};
 use ptxp_api::{ApiError, Bytes, CliError};
 use std::future::Future;
@@ -36,6 +36,17 @@ pub(crate) trait Remote: Sync {
     fn exec(&self, b: &DevBox, script: String) -> impl Future<Output = Option<String>> + Send;
     /// The box as it is now, woken when it is not running.
     fn lookup(&self, b: &DevBox) -> impl Future<Output = anyhow::Result<DevBox>> + Send;
+    /// The box as it is now, never woken: a window must not wake a box that
+    /// went to sleep under it (that kept idle boxes up for days).
+    fn peek(&self, b: &DevBox) -> impl Future<Output = anyhow::Result<DevBox>> + Send {
+        let b = b.clone();
+        async move { Ok(b) }
+    }
+    /// What `b` cost today, now and every few minutes after, for the window
+    /// title. None: no title.
+    fn cost_feed(&self, _b: &DevBox) -> Option<mpsc::UnboundedReceiver<f64>> {
+        None
+    }
     /// The last [`Remote::connect`] went over the link (its shell is dev's already).
     fn via_link(&self) -> bool {
         false
@@ -397,9 +408,12 @@ pub(crate) async fn run_timed_gated<R: Remote>(
         titled: false,
         down_since: None,
         ctrl_c_at: None,
+        cost: None,
+        cost_shown: None,
     };
     let r = s.run().await;
     s.untitle();
+    s.uncost();
     // Raw mode off before the caller prints anything (the error, the shell).
     drop(s.term.guard.take());
     (r, s.times)
@@ -412,6 +426,8 @@ const RECONNECT_FOR: Duration = Duration::from_secs(30 * 60);
 const LINK_POLL: Duration = Duration::from_millis(200);
 /// A reconnect this long shows in the window title.
 const TITLE_AFTER: Duration = Duration::from_secs(1);
+/// How often a window over a sleeping box looks whether it runs again.
+const ASLEEP_CHECK: Duration = Duration::from_secs(30);
 /// Two Ctrl-C this close during a reconnect leave the window.
 const CTRL_C_TWICE: Duration = Duration::from_secs(2);
 /// Plain terminal state: main screen, cursor shown, no mouse/focus/paste modes, attributes reset.
@@ -462,6 +478,10 @@ struct Session<'a, R: Remote> {
     down_since: Option<Instant>,
     /// A Ctrl-C held during a reconnect: a second one leaves.
     ctrl_c_at: Option<Instant>,
+    /// What the box cost today ([`Remote::cost_feed`]), once a session is ready.
+    cost: Option<mpsc::UnboundedReceiver<f64>>,
+    /// The cost title shown (pushed once on the title stack, popped at the end).
+    cost_shown: Option<String>,
 }
 
 impl<R: Remote> Session<'_, R> {
@@ -495,6 +515,65 @@ impl<R: Remote> Session<'_, R> {
         if std::mem::take(&mut self.titled) {
             self.term.out.write(b"\x1b[23;0t");
         }
+    }
+
+    /// `⬡ main · $3.20 today` in the window title (pushed on the title stack
+    /// the first time, so the window gets its own title back at the end).
+    /// Only when it changed, and never over the reconnect title.
+    fn cost_title(&mut self, usd: f64) {
+        if !self.term.tty || self.titled {
+            return;
+        }
+        let t = format!("⬡ {} · ${usd:.2} today", label(&self.b.name));
+        if self.cost_shown.as_deref() == Some(t.as_str()) {
+            return;
+        }
+        if self.cost_shown.is_none() {
+            self.term.out.write(b"\x1b[22;0t");
+        }
+        self.term.out.write(format!("\x1b]2;{t}\x07").as_bytes());
+        self.cost_shown = Some(t);
+    }
+
+    fn uncost(&mut self) {
+        self.cost = None;
+        if self.cost_shown.take().is_some() {
+            self.term.out.write(b"\x1b[23;0t");
+        }
+    }
+
+    /// The box went to sleep under a ready window: say so and wait for a key
+    /// (that key wakes it and is not typed), the window closing, or the box
+    /// running again (another window woke it). Never wakes it by itself.
+    async fn asleep(&mut self, ever_ready: bool) -> Result<(), anyhow::Result<i32>> {
+        self.untitle();
+        self.title(&format!("⬡ {} · asleep, a key wakes it", label(&self.b.name)));
+        self.note(&format!("{} went to sleep: nothing happened on it for a while (it is not billed now). Press a key to wake it; Ctrl-C leaves.", label(&self.b.name)));
+        let mut check = tokio::time::interval_at(tokio::time::Instant::now() + ASLEEP_CHECK, ASLEEP_CHECK);
+        loop {
+            tokio::select! {
+                i = self.term.input.recv(), if !self.stdin_ended => match i {
+                    Some(Input::Data(d)) if self.term.tty && d.contains(&CTRL_C) => return Err(self.give_up(ever_ready)),
+                    Some(Input::Data(_)) => break,
+                    Some(Input::Eof) | None if self.term.tty => return Err(self.hangup(ever_ready).await),
+                    Some(Input::Eof) | None => self.stdin_ended = true,
+                },
+                Some(ev) = self.term.events.recv() => if let Event::Hangup = ev { return Err(self.hangup(ever_ready).await) },
+                _ = check.tick() => {
+                    let b = self.b.clone();
+                    if let Ok(nb) = self.remote.peek(&b).await {
+                        if nb.is_running() {
+                            self.b = nb;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.note(&format!("waking {}…", label(&self.b.name)));
+        // The time it slept is not time spent reconnecting.
+        self.down_since = Some(Instant::now());
+        Ok(())
     }
 
     fn note(&mut self, s: &str) {
@@ -579,7 +658,20 @@ impl<R: Remote> Session<'_, R> {
                     }
                 };
                 guard!(self, async { tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = back => {} } }, ever_ready);
-                // A box that went to sleep meanwhile is woken first.
+                // A box that went to sleep meanwhile (its idle timer) stays
+                // asleep until the user is back: a key wakes it.
+                if ever_ready {
+                    let b = self.b.clone();
+                    if let Ok(nb) = guard!(self, remote.peek(&b), ever_ready) {
+                        let asleep = matches!(nb.state, BoxState::Stopped | BoxState::Stopping | BoxState::Archived | BoxState::Paused);
+                        self.b = nb;
+                        if asleep {
+                            if let Err(r) = self.asleep(ever_ready).await {
+                                return r;
+                            }
+                        }
+                    }
+                }
                 self.times.lookups += 1;
                 let b = self.b.clone();
                 if let Ok(nb) = guard!(self, remote.lookup(&b), ever_ready) {
@@ -843,6 +935,9 @@ impl<R: Remote> Session<'_, R> {
                 $self.down_since = None;
                 $self.ctrl_c_at = None;
                 $self.untitle();
+                if $self.cost.is_none() {
+                    $self.cost = remote.cost_feed(&b);
+                }
                 let seen = $self.size_seen.replace((b.cpu, b.ram_mb));
                 // Asked to resume, got a new session: the box restarted under us.
                 if let (Some(a), Some(got)) = (asked, $self.stream) {
@@ -984,6 +1079,7 @@ impl<R: Remote> Session<'_, R> {
                     }
                 },
                 _ = sleep_until(self.slow_at) => self.slow(),
+                Some(usd) = next_cost(&mut self.cost) => self.cost_title(usd),
                 _ = &mut reveal_at, if !reveal.is_open() => {
                     let o = reveal.flush();
                     ready!(self);
@@ -1071,6 +1167,14 @@ async fn send(ws: &mut Ws, m: Message, dead: Duration) -> bool {
 /// A close frame, never waiting long on a dead connection.
 async fn close(ws: &mut Ws) {
     let _ = tokio::time::timeout(Duration::from_millis(300), ws.close(None)).await;
+}
+
+/// The next cost reading, or never.
+async fn next_cost(c: &mut Option<mpsc::UnboundedReceiver<f64>>) -> Option<f64> {
+    match c {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn sleep_until(at: Option<tokio::time::Instant>) {

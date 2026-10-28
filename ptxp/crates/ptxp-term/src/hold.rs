@@ -132,32 +132,24 @@ pub fn main(a: Action) -> i32 {
     })
 }
 
+pub mod activity;
+
+/// Something real happened in the held sessions lately (input, output, or
+/// their processes working: [`activity`]): the box is in use. An open window
+/// or a program idle at its prompt is not. Read from files and /proc only
+/// (no connection: that would count).
+pub fn busy(d: &Path) -> activity::Verdict {
+    // SAFETY: sysconf cannot fail for _SC_CLK_TCK.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    activity::assess(d, Path::new("/proc"), activity::now(), hz)
+}
+
+#[cfg(test)]
+fn busy_in(d: &Path, proc_: &Path, now: u64) -> bool {
+    activity::assess(d, proc_, now, 100).busy
+}
+
 /// Running sessions and the cwd of each one's shell.
-/// Something in the held sessions is live: a window attached to one, or a
-/// shell running a command (an agent, a dev server, a build), not idle at its
-/// prompt. Read from files and /proc only (no connection: that would count).
-pub fn busy(d: &Path) -> bool {
-    busy_in(d, Path::new("/proc"))
-}
-
-fn busy_in(d: &Path, proc_: &Path) -> bool {
-    let Ok(rd) = std::fs::read_dir(d) else { return false };
-    for e in rd.flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        let Some(s) = n.strip_suffix(".pid") else { continue };
-        let Some(pid) = std::fs::read_to_string(e.path()).ok().and_then(|p| p.trim().parse::<u32>().ok()) else { continue };
-        if !proc_.join(pid.to_string()).exists() {
-            continue; // the shell (and its server) is gone
-        }
-        let attached = std::fs::read_to_string(d.join(format!("{s}.clients"))).ok().and_then(|c| c.trim().parse::<usize>().ok()).unwrap_or(0) > 0;
-        let running = std::fs::read_to_string(proc_.join(format!("{pid}/task/{pid}/children"))).is_ok_and(|c| !c.trim().is_empty());
-        if attached || running {
-            return true;
-        }
-    }
-    false
-}
-
 pub fn list(d: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(d) else { return out };
@@ -233,6 +225,7 @@ pub fn ensure(d: &Path, o: &HoldOpts) -> io::Result<UnixStream> {
                     };
                     let _ = std::fs::remove_file(&path);
                     let _ = std::fs::remove_file(d.join(format!("{}.pid", o.session)));
+                    let _ = std::fs::remove_file(activity::act_path(d, &o.session));
                     unsafe { libc::_exit(code) }
                 }
                 _ => unsafe { libc::_exit(0) },
@@ -311,6 +304,8 @@ struct Server {
     /// `<session>.clients`: how many windows are attached, for [`busy`].
     count_file: PathBuf,
     counted: Option<usize>,
+    /// Input and output as they happen, for [`busy`].
+    act: activity::Recorder,
 }
 
 impl Server {
@@ -363,7 +358,8 @@ impl Server {
             }
         }
         let count_file = d.join(format!("{}.clients", o.session));
-        Ok(Server { listener, master: m, pid, ring: Default::default(), total: 0, clients: Vec::new(), count_file, counted: None })
+        let act = activity::Recorder::new(activity::act_path(d, &o.session), activity::now());
+        Ok(Server { listener, master: m, pid, ring: Default::default(), total: 0, clients: Vec::new(), count_file, counted: None, act })
     }
 
     fn oldest(&self) -> u64 {
@@ -446,6 +442,7 @@ impl Server {
                     let r = unsafe { libc::read(self.master, buf.as_mut_ptr().cast(), buf.len()) };
                     if r > 0 {
                         let d = buf[..r as usize].to_vec();
+                        self.act.output(d.len(), activity::now());
                         self.broadcast(&d);
                         if self.clients.iter().any(|c| c.out.len() >= PAUSE_AT) {
                             break;
@@ -482,8 +479,17 @@ impl Server {
                             let fs = frames(&mut self.clients[i].inbuf);
                             for (kind, p) in fs {
                                 match kind {
-                                    HELLO => self.welcome(i, &p),
-                                    DATA => write_all_fd(self.master, &p),
+                                    HELLO => {
+                                        // A window opened on it is someone there; a reconnect (`--from`) is not.
+                                        if p.get(4) != Some(&1) {
+                                            self.act.input(activity::now());
+                                        }
+                                        self.welcome(i, &p)
+                                    }
+                                    DATA => {
+                                        self.act.input(activity::now());
+                                        write_all_fd(self.master, &p)
+                                    }
                                     RESIZE if p.len() >= 4 => set_size(self.master, u16::from_be_bytes([p[0], p[1]]), u16::from_be_bytes([p[2], p[3]])),
                                     // SAFETY: signalling our child's process group.
                                     KILL => unsafe {
@@ -684,23 +690,123 @@ mod tests {
         assert!(b.is_empty());
     }
 
-    #[test]
-    fn busy_is_an_attached_window_or_a_running_command() {
-        let d = tempfile::tempdir().unwrap();
-        let p = tempfile::tempdir().unwrap();
-        let (hold, proc_) = (d.path(), p.path());
-        assert!(!busy_in(hold, proc_), "no sessions");
-        std::fs::write(hold.join("tab-a.pid"), "41").unwrap();
+    /// A fake /proc: the shell `41` with `claude` (77) under it, each with
+    /// its CPU ticks and I/O bytes.
+    fn fake_proc(proc_: &Path, shell_ticks: u64, child: Option<(u64, u64)>) {
+        let stat = |t: u64| format!("41 (zsh) S 1 41 41 0 -1 4194560 100 0 0 0 {t} 0 0 0 20 0 1 0 100 0 0\n");
         std::fs::create_dir_all(proc_.join("41/task/41")).unwrap();
-        std::fs::write(proc_.join("41/task/41/children"), "").unwrap();
-        assert!(!busy_in(hold, proc_), "a shell idle at its prompt, nobody attached");
+        std::fs::write(proc_.join("41/stat"), stat(shell_ticks)).unwrap();
+        match child {
+            Some((t, io)) => {
+                std::fs::write(proc_.join("41/task/41/children"), "77 ").unwrap();
+                std::fs::create_dir_all(proc_.join("77/task/77")).unwrap();
+                std::fs::write(proc_.join("77/task/77/children"), "").unwrap();
+                // A command name with spaces and parens must not shift the fields.
+                std::fs::write(proc_.join("77/stat"), format!("77 (claude (node) x) S 41 77 41 0 -1 0 0 0 0 0 {t} 0 0 0 20 0 1 0 100 0 0\n")).unwrap();
+                std::fs::write(proc_.join("77/io"), format!("rchar: {io}\nwchar: 0\nsyscr: 1\n")).unwrap();
+            }
+            None => std::fs::write(proc_.join("41/task/41/children"), "").unwrap(),
+        }
+    }
+
+    const T0: u64 = 1_800_000_000;
+
+    #[test]
+    fn an_idle_agent_at_its_prompt_does_not_keep_the_box_awake() {
+        let (d, p) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (hold, proc_) = (d.path(), p.path());
+        assert!(!busy_in(hold, proc_, T0), "no sessions");
+        std::fs::write(hold.join("tab-a.pid"), "41").unwrap();
+        // Typed into an hour ago, last real output 50 min ago, a window still attached.
+        std::fs::write(hold.join("tab-a.act"), format!("{} {}", T0 - 3600, T0 - 3000)).unwrap();
         std::fs::write(hold.join("tab-a.clients"), "1").unwrap();
-        assert!(busy_in(hold, proc_), "a window attached");
-        std::fs::write(hold.join("tab-a.clients"), "0").unwrap();
-        std::fs::write(proc_.join("41/task/41/children"), "77 ").unwrap();
-        assert!(busy_in(hold, proc_), "claude running in it");
+        fake_proc(proc_, 5, Some((1000, 4096)));
+        assert!(!busy_in(hold, proc_, T0), "first sample: nothing to compare with yet");
+        // Four minutes later: claude used 0.2 s of CPU (0.08% of a core) and read 2 KB.
+        fake_proc(proc_, 5, Some((1002, 6144)));
+        assert!(!busy_in(hold, proc_, T0 + 240), "an idle child with no CPU and stale output, a window open");
         std::fs::remove_dir_all(proc_.join("41")).unwrap();
-        assert!(!busy_in(hold, proc_), "the shell is gone");
+        assert!(!busy_in(hold, proc_, T0 + 480), "the shell is gone");
+    }
+
+    #[test]
+    fn a_running_build_keeps_the_box_awake_until_it_ends() {
+        let (d, p) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (hold, proc_) = (d.path(), p.path());
+        std::fs::write(hold.join("tab-b.pid"), "41").unwrap();
+        // Started an hour ago, no keystroke since, its log quiet (output buffered).
+        std::fs::write(hold.join("tab-b.act"), format!("{} 0", T0 - 3600)).unwrap();
+        fake_proc(proc_, 5, Some((10_000, 0)));
+        assert!(!busy_in(hold, proc_, T0));
+        // 4 min later: 3.5 cores' worth of CPU (cc's reaped into make's cutime count too).
+        fake_proc(proc_, 5, Some((10_000 + 84_000, 0)));
+        assert!(busy_in(hold, proc_, T0 + 240), "an active build");
+        // The build finished: no more CPU. It stays awake for the window, then sleeps.
+        fake_proc(proc_, 5, Some((94_000, 0)));
+        assert!(busy_in(hold, proc_, T0 + 480), "worked 4 min ago");
+        assert!(busy_in(hold, proc_, T0 + 240 + activity::WINDOW_SECS), "inside the window");
+        assert!(!busy_in(hold, proc_, T0 + 240 + activity::WINDOW_SECS + 240), "quiet past the window");
+    }
+
+    #[test]
+    fn an_agent_streaming_from_its_model_counts_by_its_network_reads() {
+        let (d, p) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (hold, proc_) = (d.path(), p.path());
+        std::fs::write(hold.join("tab-c.pid"), "41").unwrap();
+        std::fs::write(hold.join("tab-c.act"), format!("{} 0", T0 - 3600)).unwrap();
+        fake_proc(proc_, 5, Some((500, 1 << 20)));
+        busy_in(hold, proc_, T0);
+        // 1% CPU, but 10 MB read in 4 min (~43 KB/s).
+        fake_proc(proc_, 5, Some((500 + 240, (1 << 20) + 10_000_000)));
+        assert!(busy_in(hold, proc_, T0 + 240));
+    }
+
+    #[test]
+    fn input_and_output_count_for_the_window() {
+        let (d, p) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (hold, proc_) = (d.path(), p.path());
+        std::fs::write(hold.join("tab-d.pid"), "41").unwrap();
+        fake_proc(proc_, 5, None);
+        std::fs::write(hold.join("tab-d.act"), format!("{} 0", T0 - 60)).unwrap();
+        assert!(busy_in(hold, proc_, T0), "typed a minute ago");
+        std::fs::write(hold.join("tab-d.act"), format!("{} {}", T0 - 7200, T0 - 120)).unwrap();
+        assert!(busy_in(hold, proc_, T0), "a log scrolling two minutes ago");
+        std::fs::write(hold.join("tab-d.act"), format!("{} {}", T0 - 7200, T0 - activity::WINDOW_SECS - 1)).unwrap();
+        assert!(!busy_in(hold, proc_, T0));
+    }
+
+    #[test]
+    fn eight_hours_without_input_lets_the_box_stop_whatever_runs() {
+        let (d, p) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (hold, proc_) = (d.path(), p.path());
+        std::fs::write(hold.join("tab-e.pid"), "41").unwrap();
+        std::fs::write(hold.join("tab-e.act"), format!("{} {}", T0 - activity::BACKSTOP_SECS - 60, T0 - 10)).unwrap();
+        fake_proc(proc_, 5, Some((0, 0)));
+        busy_in(hold, proc_, T0 - 240);
+        fake_proc(proc_, 5, Some((96_000, 0)));
+        let v = activity::assess(hold, proc_, T0, 100);
+        assert!(!v.busy && v.why.contains("no input"), "{v:?}");
+        // A keystroke in any session lifts it.
+        std::fs::write(hold.join("tab-e.act"), format!("{} {}", T0 - 5, T0 - 10)).unwrap();
+        assert!(busy_in(hold, proc_, T0));
+    }
+
+    #[test]
+    fn output_counts_above_its_floor_only() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("tab-f.act");
+        let mut r = activity::Recorder::new(p.clone(), T0);
+        assert_eq!(activity::read_act(&p), Some((T0, 0)));
+        // A status line redrawn: 200 bytes a minute.
+        for i in 0..5 {
+            r.output(200, T0 + 60 * i + 30);
+        }
+        assert_eq!(activity::read_act(&p), Some((T0, 0)), "a redraw is not activity");
+        r.output(800, T0 + 300);
+        r.output(800, T0 + 310);
+        assert_eq!(activity::read_act(&p), Some((T0, T0 + 310)), "1.6 KB within a minute is");
+        r.input(T0 + 320);
+        assert_eq!(activity::read_act(&p).map(|a| a.0), Some(T0 + 320));
     }
 
     #[test]

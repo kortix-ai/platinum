@@ -22,7 +22,8 @@ import { volumeUserPeriodSpend, volumeUserPeriodSql } from './volumeMeteringUsag
 import { usagePeriod, usageMicros } from './usageSource';
 import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
-import { GATE_MAX_AGE_MS, staleGatePolicy, warnStaleGate } from './spendGatePolicy';
+import { GATE_MAX_AGE_MS, staleGatePolicy, warnStaleGate, verdictWithoutRead, type GateVerdict } from './spendGatePolicy';
+import { cachedLocal, localIsGuardOnly } from './spendLocalCache';
 import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
 
@@ -36,7 +37,7 @@ const LIMIT_THRESHOLDS: { pct: number; bit: number }[] = [
 // Gate cache: "orgId:userId" → over-limit flag. Only capped users ever land here
 // (the sweep + setUserLimit populate it), so a missing key == "no cap, never
 // block". Same fail-open contract as spendLimits.overLimitCache.
-type GateEntry = { over: boolean; periodStart: number; at: number };
+type GateEntry = GateVerdict;
 const userOverLimitCache = new Map<string, GateEntry>();
 const ck = (orgId: string, userId: string) => `${orgId}:${userId}`;
 
@@ -54,6 +55,9 @@ export function userSpendGateDiagnostics(now = Date.now()) {
 }
 
 const gateCounters = { staleAge: 0, stalePeriod: 0 };
+
+/** Test seam: a member's gate entry as it is. */
+export function __userGateEntry(orgId: string, userId: string): GateEntry | undefined { return userOverLimitCache.get(ck(orgId, userId)); }
 
 /** Test seam. Nothing in production may clear the gate. */
 export function __resetUserSpendGate(): void {
@@ -105,13 +109,20 @@ export function isUserOverLimit(orgId: string, userId: string, now = Date.now())
 // against volume_accrued_micros, each the larger on its own. The global side
 // includes this region's 'user' accruals still waiting in the settlement
 // outbox, exactly as the org figure does (pendingUserAccrualSql).
-export async function userPeriodSpendMicros(
-  orgId: string, userId: string, periodStartMs: number, ex: Executor = db,
-): Promise<number> {
-  const [local, localVolume, rows] = await Promise.all([
+type UserSides = { sandbox: number; volume: number };
+
+/** This region's own rows for the member: the month-long aggregate. */
+async function localUserSpend(orgId: string, userId: string, periodStartMs: number, ex: Executor): Promise<UserSides> {
+  const [local, localVolume] = await Promise.all([
     getUserSpendMicros(orgId, userId, periodStartMs, ex),
     volumeUserPeriodSpend(orgId, periodStartMs, ex, userId),
-    ex.execute(sql`
+  ]);
+  return { sandbox: Number(local ?? 0), volume: localVolume.get(userId) ?? 0 };
+}
+
+/** The global member row plus this region's unshipped 'user' accruals. */
+async function shippedUserSpend(orgId: string, userId: string, periodStartMs: number, ex: Executor): Promise<UserSides> {
+  const rows = await ex.execute(sql`
       WITH pend AS (${pendingUserAccrualSql(orgId, periodStartMs, userId)})
       SELECT COALESCE(g.accrued_micros, 0) + COALESCE(p.micros, 0)            AS accrued_micros,
              COALESCE(g.volume_accrued_micros, 0) + COALESCE(p.vol_micros, 0) AS volume_accrued_micros
@@ -120,11 +131,54 @@ export async function userPeriodSpendMicros(
           ON g.org_id = ${orgId} AND g.user_id = ${userId}
          AND g.period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
         LEFT JOIN pend p ON p.user_id = ${userId}
-    `) as Promise<any[]>,
-  ]);
+    `) as any[];
   const g = rows[0];
-  return Math.round(Math.max(Number(local ?? 0), Number(g?.accrued_micros ?? 0))
-    + Math.max(localVolume.get(userId) ?? 0, Number(g?.volume_accrued_micros ?? 0)));
+  return { sandbox: Number(g?.accrued_micros ?? 0), volume: Number(g?.volume_accrued_micros ?? 0) };
+}
+
+const combineUser = (local: UserSides, shipped: UserSides) =>
+  Math.round(Math.max(local.sandbox, shipped.sandbox) + Math.max(local.volume, shipped.volume));
+
+export async function userPeriodSpendMicros(
+  orgId: string, userId: string, periodStartMs: number, ex: Executor = db,
+): Promise<number> {
+  const [local, shipped] = await Promise.all([
+    localUserSpend(orgId, userId, periodStartMs, ex),
+    shippedUserSpend(orgId, userId, periodStartMs, ex),
+  ]);
+  return combineUser(local, shipped);
+}
+
+/**
+ * userPeriodSpendMicros, fast: the member's global row + pending at once, the
+ * month-long local aggregate off the request path where it is only a guard
+ * (spendLocalCache.ts, and spendLimits.orgPeriodSpendFast for the reasoning).
+ */
+export async function userPeriodSpendFast(
+  orgId: string, userId: string, periodStartMs: number, opts: { budgetMs?: number; ex?: Executor } = {},
+): Promise<number> {
+  const ex = opts.ex ?? db;
+  if (!localIsGuardOnly()) return userPeriodSpendMicros(orgId, userId, periodStartMs, ex);
+  const [shipped, local] = await Promise.all([
+    shippedUserSpend(orgId, userId, periodStartMs, ex),
+    cachedLocal(`user:${orgId}:${userId}:${periodStartMs}`, () => localUserSpend(orgId, userId, periodStartMs, ex), opts.budgetMs ?? 1_500),
+  ]);
+  return combineUser(local ?? { sandbox: 0, volume: 0 }, shipped);
+}
+
+async function userLowerBound(orgId: string, userId: string, periodStartMs: number): Promise<number | null> {
+  try {
+    const s = await shippedUserSpend(orgId, userId, periodStartMs, db);
+    return Math.round(s.sandbox + s.volume);
+  } catch {
+    return null;
+  }
+}
+
+/** On a failed spend read: keep what is known (spendGatePolicy.verdictWithoutRead), never spend = 0. */
+async function keepUserVerdict(orgId: string, userId: string, limit: number, periodStartMs: number): Promise<void> {
+  const next = verdictWithoutRead(userOverLimitCache.get(ck(orgId, userId)), limit, periodStartMs, await userLowerBound(orgId, userId, periodStartMs));
+  if (next) userOverLimitCache.set(ck(orgId, userId), next);
 }
 
 // This region's 'user' accruals not yet applied to billing_usage_period_user,
@@ -151,7 +205,7 @@ export async function getUserLimit(orgId: string, userId: string): Promise<UserL
      WHERE org_id = ${orgId} AND user_id = ${userId} LIMIT 1
   `)) as any[];
   const startMs = monthStartMs();
-  const spend = await userPeriodSpendMicros(orgId, userId, startMs);
+  const spend = await userPeriodSpendFast(orgId, userId, startMs);
   const lim = rows[0]?.usage_limit_micros;
   return {
     usageLimitMicros: lim == null ? null : Number(lim),
@@ -217,8 +271,15 @@ export async function refreshUserOverLimit(
   }
   if (limit == null) { userOverLimitCache.delete(ck(orgId, userId)); return; }
   const startMs = monthStartMs();
-  const spend = await userPeriodSpendMicros(orgId, userId, startMs).catch(() => 0);
-  userOverLimitCache.set(ck(orgId, userId), { over: spend >= limit, periodStart: startMs, at: Date.now() });
+  let spend: number;
+  try {
+    spend = await userPeriodSpendFast(orgId, userId, startMs);
+  } catch (e: any) {
+    await keepUserVerdict(orgId, userId, limit, startMs);
+    console.warn(`[user-spend-limits] ${orgId}/${userId}: spend not read (${e?.message ?? e}); last verdict kept`);
+    return;
+  }
+  userOverLimitCache.set(ck(orgId, userId), { over: spend >= limit, periodStart: startMs, at: Date.now(), limit, spend });
 }
 
 /**
@@ -396,10 +457,16 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
     }
   }
 
-  const spend = await userPeriodSpendMicros(orgId, userId, periodStartMs, ex);
+  let spend: number;
+  try {
+    spend = await userPeriodSpendFast(orgId, userId, periodStartMs, { budgetMs: 0, ex });
+  } catch (e) {
+    await keepUserVerdict(orgId, userId, limit, periodStartMs);
+    throw e;
+  }
   // Stamped with the period it was computed for, so it cannot be served against
   // a different one.
-  userOverLimitCache.set(ck(orgId, userId), { over: spend >= limit, periodStart: periodStartMs, at: Date.now() });
+  userOverLimitCache.set(ck(orgId, userId), { over: spend >= limit, periodStart: periodStartMs, at: Date.now(), limit, spend });
 
   // The gate cache above is what every process needs; the emails below are
   // once-per-fleet side effects.

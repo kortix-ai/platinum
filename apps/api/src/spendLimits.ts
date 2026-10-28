@@ -25,9 +25,10 @@ import { volumeUsageKey } from './volumeMeteringUsage';
 import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
 import { fireWebhook } from './webhookEmitter';
-import { GATE_MAX_AGE_MS, staleGatePolicy, setStaleGatePolicy, warnStaleGate } from './spendGatePolicy';
+import { GATE_MAX_AGE_MS, staleGatePolicy, setStaleGatePolicy, warnStaleGate, verdictWithoutRead, type GateVerdict } from './spendGatePolicy';
 import { cfgString, K } from './config';
 import { capabilityLost } from './capabilityLoss';
+import { cachedLocal, localIsGuardOnly } from './spendLocalCache';
 
 // Limit-alert thresholds (percent of the hard limit) and their alertedMask bits.
 // Order matters only for which subject line is chosen when several cross at once.
@@ -47,13 +48,8 @@ const LIMIT_THRESHOLDS: { pct: number; bit: number }[] = [
 // tenant delete that removed the account) the sweep simply stops seeing the org,
 // and before the eviction below the stale `true` sat in this map for the life of
 // the process — permanently 402-ing an org that no longer has a limit at all.
-type GateEntry = {
-  over: boolean;
-  /** The period this verdict was computed FOR. */
-  periodStart: number;
-  /** When it was computed. */
-  at: number;
-};
+/** over, the period it was computed FOR, when, and the limit and spend behind it (spendGatePolicy.ts). */
+type GateEntry = GateVerdict;
 const overLimitCache = new Map<string, GateEntry>();
 
 export { GATE_MAX_AGE_MS } from './spendGatePolicy';
@@ -82,6 +78,9 @@ export function spendGateDiagnostics(now = Date.now()) {
     staleOpenedByPeriod: gateCounters.stalePeriod,
   };
 }
+
+/** Test seam: the org's gate entry as it is. */
+export function __gateEntry(orgId: string): GateEntry | undefined { return overLimitCache.get(orgId); }
 
 /** Test seam. Nothing in production may clear the gate. */
 export function __resetSpendGate(): void {
@@ -288,30 +287,85 @@ export async function pendingOrgAccruals(
   return { sandbox: Number(r?.sandbox ?? 0), volume: Number(r?.volume ?? 0) };
 }
 
-/** orgPeriodSpendMicros with this region's own share of it (`local`) alongside. */
-async function orgPeriodSpendParts(
-  orgId: string, periodStartMs: number, ex: Executor,
-): Promise<{ total: number; local: number }> {
-  const [usage, rows, pending] = await Promise.all([
-    getOrgPeriodUsage(orgId, periodStartMs, ex),
+type SpendSides = { sandbox: number; volume: number };
+
+/** This region's own usage rows for the period: the month-long aggregate. */
+async function localOrgSpend(orgId: string, periodStartMs: number, ex: Executor): Promise<SpendSides> {
+  const usage = await getOrgPeriodUsage(orgId, periodStartMs, ex);
+  const volumePrefix = volumeUsageKey('');
+  let volume = 0;
+  for (const [k, v] of Object.entries(usage.by_event ?? {}) as [string, any][]) {
+    if (k.startsWith(volumePrefix)) volume += Number(v?.micros ?? 0);
+  }
+  return { sandbox: Number(usage.total_micros ?? 0) - volume, volume };
+}
+
+/** The global period row plus this region's unshipped accruals: one row and the pending index. */
+async function shippedOrgSpend(orgId: string, periodStartMs: number, ex: Executor): Promise<SpendSides> {
+  const [rows, pending] = await Promise.all([
     ex.execute(sql`
       SELECT accrued_micros, volume_accrued_micros FROM billing_usage_period_org
        WHERE org_id = ${orgId} AND period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
     `) as Promise<any[]>,
     pendingOrgAccruals(orgId, periodStartMs, ex),
   ]);
-  const volumePrefix = volumeUsageKey('');
-  let localVolume = 0;
-  for (const [k, v] of Object.entries(usage.by_event ?? {}) as [string, any][]) {
-    if (k.startsWith(volumePrefix)) localVolume += Number(v?.micros ?? 0);
-  }
-  const localSandbox = Number(usage.total_micros ?? 0) - localVolume;
   const g = rows[0];
-  return {
-    total: Math.round(Math.max(localSandbox, Number(g?.accrued_micros ?? 0) + pending.sandbox)
-      + Math.max(localVolume, Number(g?.volume_accrued_micros ?? 0) + pending.volume)),
-    local: Math.round(localSandbox + localVolume),
-  };
+  return { sandbox: Number(g?.accrued_micros ?? 0) + pending.sandbox, volume: Number(g?.volume_accrued_micros ?? 0) + pending.volume };
+}
+
+const combine = (local: SpendSides, shipped: SpendSides) =>
+  Math.round(Math.max(local.sandbox, shipped.sandbox) + Math.max(local.volume, shipped.volume));
+
+/** orgPeriodSpendMicros with this region's own share of it (`local`) alongside. */
+async function orgPeriodSpendParts(
+  orgId: string, periodStartMs: number, ex: Executor,
+): Promise<{ total: number; local: number }> {
+  const [local, shipped] = await Promise.all([localOrgSpend(orgId, periodStartMs, ex), shippedOrgSpend(orgId, periodStartMs, ex)]);
+  return { total: combine(local, shipped), local: Math.round(local.sandbox + local.volume) };
+}
+
+/** How long GET /limits waits for the local guard before answering without it. */
+export const LIMITS_LOCAL_BUDGET_MS = 1_500;
+
+/**
+ * THE SAME FIGURE AS orgPeriodSpendMicros, FAST: what the request path and the
+ * gate read. Where the global row is the record ('accumulators', 'dual'), the
+ * month-long local aggregate is read off the request path (spendLocalCache.ts)
+ * and this waits for it at most `budgetMs`; the answer is then never below
+ * global + pending, and never above the true spend. Under 'events' it is
+ * orgPeriodSpendMicros exactly.
+ */
+export async function orgPeriodSpendFast(
+  orgId: string, periodStartMs: number, opts: { budgetMs?: number; ex?: Executor } = {},
+): Promise<number> {
+  const ex = opts.ex ?? db;
+  if (!localIsGuardOnly()) return orgPeriodSpendMicros(orgId, periodStartMs, ex);
+  const [shipped, local] = await Promise.all([
+    shippedOrgSpend(orgId, periodStartMs, ex),
+    cachedLocal(`org:${orgId}:${periodStartMs}`, () => localOrgSpend(orgId, periodStartMs, ex), opts.budgetMs ?? LIMITS_LOCAL_BUDGET_MS),
+  ]);
+  return combine(local ?? { sandbox: 0, volume: 0 }, shipped);
+}
+
+async function lowerBoundSpend(orgId: string, periodStartMs: number): Promise<number | null> {
+  try {
+    const s = await shippedOrgSpend(orgId, periodStartMs, db);
+    return Math.round(s.sandbox + s.volume);
+  } catch {
+    return null;
+  }
+}
+
+/** Read the spend and set the org's gate entry; on a failed read, keep what is known. */
+async function refreshGate(orgId: string, limit: number, periodStartMs: number, read: () => Promise<number>): Promise<void> {
+  try {
+    const spend = await read();
+    overLimitCache.set(orgId, { over: spend >= limit, periodStart: periodStartMs, at: Date.now(), limit, spend });
+  } catch (e: any) {
+    const next = verdictWithoutRead(overLimitCache.get(orgId), limit, periodStartMs, await lowerBoundSpend(orgId, periodStartMs));
+    if (next) overLimitCache.set(orgId, next);
+    console.warn(`[spend-limits] ${orgId}: spend not read (${e?.message ?? e}); verdict kept: ${next?.over ? 'over' : 'unknown, unchanged'}`);
+  }
 }
 
 /**
@@ -349,7 +403,7 @@ export async function getUsageLimits(orgId: string): Promise<UsageLimits> {
     .where(sql`${creditAccounts.orgId} = ${orgId}`)
     .limit(1);
   const startMs = monthStartMs();
-  const spend = await orgPeriodSpendMicros(orgId, startMs);
+  const spend = await orgPeriodSpendFast(orgId, startMs);
   return {
     // A stored 0 reads back as null (see effectiveHardLimit): reporting it as a
     // real $0 cap would show a bricked org a "$0.00 limit" in the UI, and would
@@ -406,8 +460,7 @@ export async function setUsageLimits(
     overLimitCache.delete(orgId);
   } else {
     const startMs = monthStartMs();
-    const spend = await orgPeriodSpendMicros(orgId, startMs).catch(() => 0);
-    overLimitCache.set(orgId, { over: spend >= effective, periodStart: startMs, at: Date.now() });
+    await refreshGate(orgId, effective, startMs, () => orgPeriodSpendFast(orgId, startMs));
   }
 }
 
@@ -560,12 +613,24 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
     }
   }
 
-  const spend = await orgPeriodSpendMicros(orgId, periodStartMs, ex);
+  // The sweep never waits on the local aggregate (budget 0): one slow org must
+  // not hold every other org's verdict back.
+  let spend: number;
+  try {
+    spend = await orgPeriodSpendFast(orgId, periodStartMs, { budgetMs: 0, ex });
+  } catch (e) {
+    // Keep what is known (verdictWithoutRead), then let the sweep log it.
+    if (limit != null) {
+      const next = verdictWithoutRead(overLimitCache.get(orgId), limit, periodStartMs, await lowerBoundSpend(orgId, periodStartMs));
+      if (next) overLimitCache.set(orgId, next);
+    }
+    throw e;
+  }
 
   // Refresh the gate cache (only meaningful when a hard limit exists). The
   // verdict is stamped with the period it was computed for, so it cannot be
   // served against a different one.
-  if (limit != null) overLimitCache.set(orgId, { over: spend >= limit, periodStart: periodStartMs, at: Date.now() });
+  if (limit != null) overLimitCache.set(orgId, { over: spend >= limit, periodStart: periodStartMs, at: Date.now(), limit, spend });
   else overLimitCache.delete(orgId);
 
   // Everything past this point is a side effect that must happen exactly once
@@ -735,6 +800,5 @@ export async function refreshOrgOverLimit(orgId: string): Promise<void> {
   const effective = effectiveHardLimit(rows[0]?.usage_limit_micros);
   if (effective == null) { overLimitCache.delete(orgId); return; }
   const startMs = monthStartMs();
-  const spend = await orgPeriodSpendMicros(orgId, startMs).catch(() => 0);
-  overLimitCache.set(orgId, { over: spend >= effective, periodStart: startMs, at: Date.now() });
+  await refreshGate(orgId, effective, startMs, () => orgPeriodSpendFast(orgId, startMs));
 }

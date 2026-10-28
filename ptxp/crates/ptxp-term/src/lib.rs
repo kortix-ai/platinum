@@ -247,6 +247,8 @@ struct ApiRemote<'a> {
     size: fn() -> (u16, u16),
 }
 
+/// How often a window reads what its box cost today (its title).
+const COST_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How long the link's terminal may take at all.
 const LINK_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
 /// The lead's head start over the other path (the link opens in ~150 ms
@@ -307,6 +309,28 @@ impl session::Remote for ApiRemote<'_> {
             return Ok(cur);
         }
         boxes::wake(self.ctx, cur).await
+    }
+    async fn peek(&self, b: &DevBox) -> anyhow::Result<DevBox> {
+        Ok(boxes::get(self.ctx, &b.id).await?)
+    }
+    fn cost_feed(&self, b: &DevBox) -> Option<tokio::sync::mpsc::UnboundedReceiver<f64>> {
+        if std::env::var("PTXP_COST_TITLE").as_deref() == Ok("0") {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctx, b) = (self.ctx.clone(), b.clone());
+        tokio::spawn(async move {
+            while !tx.is_closed() {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                if let Some(usd) = ptxp_api::billing::box_cost_since(&ctx, &b, ptxp_api::billing::midnight_ms(now)).await {
+                    if tx.send(usd).is_err() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(COST_EVERY).await;
+            }
+        });
+        Some(rx)
     }
     fn via_link(&self) -> bool {
         self.via_link.load(std::sync::atomic::Ordering::Relaxed)

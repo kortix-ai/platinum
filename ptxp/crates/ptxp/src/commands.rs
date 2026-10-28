@@ -179,6 +179,8 @@ pub struct Computer {
     pub usd_per_hour: f64,
     /// The primary machine's name (a handle; not shown by default).
     pub primary: Option<String>,
+    /// What the machines cost since midnight, as Platinum metered it (None: not read).
+    pub today_usd: Option<f64>,
 }
 
 pub fn computer(list: &[DevBox], primary: Option<&DevBox>, rates: &ptxp_api::billing::Rates) -> Computer {
@@ -197,12 +199,14 @@ pub fn computer(list: &[DevBox], primary: Option<&DevBox>, rates: &ptxp_api::bil
         machines: running.len(),
         usd_per_hour: running.iter().map(|b| rates.hourly(b.cpu, b.ram_mb)).sum(),
         primary: primary.map(|b| b.name.clone()),
+        today_usd: None,
     }
 }
 
 /// `running · 16 CPU · 64 GB · 2 machines · $0.90/h`, or `asleep · your next window wakes it`.
 pub fn computer_line(c: &Computer) -> String {
-    match c.state {
+    let today = c.today_usd.map(|u| format!(" · {} today", crate::usage::usd(u))).unwrap_or_default();
+    let line = match c.state {
         "running" => format!(
             "running · {} CPU · {} · {} machine{} · {}/h",
             c.cpu,
@@ -212,8 +216,18 @@ pub fn computer_line(c: &Computer) -> String {
             crate::usage::usd(c.usd_per_hour)
         ),
         "asleep" => "asleep · your next window wakes it · $0.00/h".into(),
-        _ => "not set up yet".into(),
-    }
+        _ => return "not set up yet".into(),
+    };
+    format!("{line}{today}")
+}
+
+/// What `list`'s machines cost since local midnight (each box's own metered
+/// usage, read at once; None when Platinum did not answer in time).
+pub async fn cost_today(c: &ptxp_api::Ctx, list: &[DevBox]) -> Option<f64> {
+    let since = ptxp_api::billing::midnight_ms(ptxp_metrics::time::now_ms());
+    let reads = list.iter().filter(|b| !b.is_retired()).map(|b| ptxp_api::billing::box_cost_since(c, b, since));
+    let got = tokio::time::timeout(Duration::from_secs(3), futures_util::future::join_all(reads)).await.ok()?;
+    got.iter().any(|u| u.is_some()).then(|| got.iter().flatten().sum())
 }
 
 /// The disk and save warnings, the primary's as "your computer".
@@ -1048,7 +1062,8 @@ async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Re
     let list = list?;
     let rates = usage.ok().and_then(|u| u.ok()).map(|u| ptxp_api::billing::rates_in(&u)).unwrap_or(ptxp_api::billing::FALLBACK);
     let primary = ptxp_api::primary::resolve(&list);
-    let pc = computer(&list, primary, &rates);
+    let mut pc = computer(&list, primary, &rates);
+    pc.today_usd = cost_today(&c, &list).await;
     for b in &list {
         cache::refresh(b);
     }
@@ -2978,6 +2993,16 @@ mod tests {
         let old = DevBox::from_sandbox(&json!({"id":"sbx_2","name":"box-old","state":"running"})).unwrap();
         assert_eq!(super::disk_line(&old, None), None, "an older API and nothing cleaned: no line");
         assert_eq!(super::disk_line(&old, cleaned).unwrap(), "disk  old  cleaned 12 finished worktrees, 9.6 GB, 2 h ago");
+    }
+
+    #[test]
+    fn the_computer_line_says_what_it_cost_today() {
+        let mut c = Computer { state: "running", cpu: 16, ram_mb: 65536, machines: 1, usd_per_hour: 1.21, primary: None, today_usd: Some(14.5) };
+        assert_eq!(computer_line(&c), "running · 16 CPU · 64 GB · 1 machine · $1.21/h · $14.50 today");
+        c.state = "asleep";
+        assert_eq!(computer_line(&c), "asleep · your next window wakes it · $0.00/h · $14.50 today");
+        c.today_usd = None;
+        assert_eq!(computer_line(&c), "asleep · your next window wakes it · $0.00/h");
     }
 
     #[test]
