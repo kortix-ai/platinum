@@ -107,9 +107,17 @@ func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Dur
 	if base == nil {
 		stage = "full"
 	}
-	log.Printf("[vold] index %s/%s: %s %s (candidates=%d full_rescan=%t rescanned_dirs=%d dirent_blocks=%d changed=%d deleted=%d) build %s err=%v",
-		r.VolumeID, r.CommitID, stage, diff.Round(time.Millisecond), st.CandidateInodes, st.FullRescan, st.RescannedDirs, st.DirentBlocks,
+	log.Printf("[vold] index %s/%s: %s %s (candidates=%d full_rescan=%t%s rescanned_dirs=%d dirent_blocks=%d changed=%d deleted=%d) build %s err=%v",
+		r.VolumeID, r.CommitID, stage, diff.Round(time.Millisecond), st.CandidateInodes, st.FullRescan, volRescanWhy(st), st.RescannedDirs, st.DirentBlocks,
 		st.ChangedPaths, st.DeletedPaths, build.Round(time.Millisecond), err)
+}
+
+// volRescanWhy is the full_rescan reason for the stage line.
+func volRescanWhy(st volimg.DeltaStats) string {
+	if st.Why == "" {
+		return ""
+	}
+	return " why=" + st.Why
 }
 
 // volIndexer builds a commit's file index: pt-volfs reads the changed inodes

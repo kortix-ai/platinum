@@ -22,6 +22,10 @@ type DeltaStats struct {
 	// FullRescan is set when the delta could not place every changed inode
 	// and diffed a full walk of the image against the base instead.
 	FullRescan bool
+	// Why names what sent the delta to the full walk: "dirent_cap" (more
+	// dirty blocks to read for directory entries than maxDirentScan) or
+	// "unplaced:N" (a changed inode in use that no rescan put at a path).
+	Why string
 }
 
 // maxDirentScan bounds how many dirty blocks outside inode tables and the
@@ -103,6 +107,7 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	}
 	st.DirentBlocks = scanned
 	if !complete {
+		st.Why = "dirent_cap"
 		return d.finishFull(st)
 	}
 
@@ -193,11 +198,12 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 		}
 	}
 
-	ok, err := d.placed(cands)
+	miss, err := d.placed(cands)
 	if err != nil {
 		return nil, st, err
 	}
-	if !ok {
+	if miss != 0 {
+		st.Why = fmt.Sprintf("unplaced:%d", miss)
 		return d.finishFull(st)
 	}
 	return d.finish(st)
@@ -440,10 +446,10 @@ func (d *deltaRun) addNew(dir string, des []DirEnt) error {
 	return nil
 }
 
-// placed reports whether every changed inode still in use is at some path in
-// the base with the ops applied. A miss means a directory changed that no
-// rescan found.
-func (d *deltaRun) placed(cands []uint32) (bool, error) {
+// placed returns the first changed inode still in use that is at no path in
+// the base with the ops applied, 0 when there is none. A miss means a
+// directory changed that no rescan found.
+func (d *deltaRun) placed(cands []uint32) (uint32, error) {
 	final := make(map[string]*EntryOp, len(d.ops))
 	for i := range d.ops {
 		final[d.ops[i].key()] = &d.ops[i]
@@ -458,7 +464,7 @@ func (d *deltaRun) placed(cands []uint32) (bool, error) {
 	}
 	sfs, err := d.fs.StatFS()
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	var check []uint32
 	for _, ino := range cands {
@@ -475,7 +481,7 @@ func (d *deltaRun) placed(cands []uint32) (bool, error) {
 		atIno(ino)
 		rows, err := d.base.ByIno(d.ctx, uint64(ino))
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		kept := false
 		for _, r := range rows {
@@ -485,10 +491,10 @@ func (d *deltaRun) placed(cands []uint32) (bool, error) {
 			}
 		}
 		if !kept {
-			return false, nil
+			return ino, nil
 		}
 	}
-	return true, nil
+	return 0, nil
 }
 
 const rootIno = 2
@@ -647,8 +653,8 @@ func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
 	return nil
 }
 
-// direntOwners reads the dirty blocks that are neither inode tables nor the
-// changed files' data, and adds to dirs the base path of each directory one
+// direntOwners reads the dirty blocks in use that are neither inode tables
+// nor the changed files' data, and adds to dirs the base path of each directory one
 // of them is a directory block of. pt-volfs and some guests change a
 // directory's entries without its inode; this is how such a directory is
 // found. The owner is read off the block's own entries: "." in a first
@@ -696,9 +702,14 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		}
 	}
 	skip.sort()
+	// A block free in the image's bitmap is in no directory: a directory
+	// whose blocks were freed changed its own inode, which is a candidate.
+	// The guest mounts with discard, so a commit that deletes files dirties
+	// every block they held; those are most of what is left here.
+	bm := newBlockMap(d.fs.img, g.BlockSize)
 	var todo []uint64
 	for _, b := range dirty {
-		if !skip.has(b) {
+		if !skip.has(b) && bm.used(b) {
 			todo = append(todo, b)
 		}
 	}

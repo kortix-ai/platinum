@@ -36,7 +36,11 @@ type deltaRig struct {
 	deltaErr error
 }
 
-func newDeltaRig(t *testing.T) *deltaRig {
+func newDeltaRig(t *testing.T) *deltaRig { return newDeltaRigSized(t, 64<<20, 0) }
+
+// newDeltaRigSized makes the image size bytes, with inodes inodes when that
+// is not 0 (more than pt-volfs mkfs gives an image that small).
+func newDeltaRigSized(t *testing.T, size int64, inodes int) *deltaRig {
 	t.Helper()
 	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
 	if helper == "" {
@@ -46,8 +50,22 @@ func newDeltaRig(t *testing.T) *deltaRig {
 		t.Skip("mke2fs is not installed")
 	}
 	img := filepath.Join(t.TempDir(), "img")
-	if out, err := exec.Command(helper, "mkfs", "--size", "67108864", "--out", img).CombinedOutput(); err != nil {
-		t.Fatalf("mkfs: %v %s", err, out)
+	if inodes == 0 {
+		if out, err := exec.Command(helper, "mkfs", "--size", fmt.Sprint(size), "--out", img).CombinedOutput(); err != nil {
+			t.Fatalf("mkfs: %v %s", err, out)
+		}
+	} else {
+		// pt-volfs mkfs's options, with the inode count.
+		if err := os.WriteFile(img, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(img, size); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0", "-N", fmt.Sprint(inodes),
+			"-E", "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0", img, fmt.Sprintf("%dk", size/1024)).CombinedOutput(); err != nil {
+			t.Fatalf("mke2fs: %v %s", err, out)
+		}
 	}
 	f, err := os.OpenFile(img, os.O_RDWR, 0)
 	if err != nil {
