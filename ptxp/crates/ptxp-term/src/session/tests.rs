@@ -874,6 +874,36 @@ async fn a_stream_the_link_ends_1012_reconnects_to_the_held_session_or_a_fresh_o
     assert_eq!(done(h).await.unwrap(), 0);
 }
 
+/// The machine stopped under the window (a restart's stop: its shells are
+/// stopped, close 1000 without the holder's end): the window is kept, waits
+/// for the machine to run again without waking it, then reconnects to a
+/// fresh session with the note. A box that is running and says the session
+/// is gone still ends the window.
+#[tokio::test]
+async fn a_machine_that_stops_under_the_window_is_waited_for_not_exited() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend([Mode::Held(100), Mode::Held(0)]);
+    let h = r.start(AttachOpts::default());
+    let Ev::Init(0, _) = r.next().await else { panic!() };
+    r.until_out("drawn0").await;
+    r.fake.asleep.store(true, Ordering::SeqCst);
+    r.ctl(0, Ctl::Close(1000)).await;
+    // It runs again by itself (a restart): nobody typed anything.
+    let fake = r.fake.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        fake.asleep.store(false, Ordering::SeqCst);
+    });
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    r.until_out("drawn1").await;
+    let text = r.out.text();
+    assert!(text.contains("your computer stopped: this window reconnects when it runs again") && !text.contains("waking"), "{text:?}");
+    assert!(text.contains("main restarted: running processes stopped; your files are kept"), "{text:?}");
+    // Running, and the session is gone: the shell ended, the window closes.
+    r.ctl(1, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
 // ── the new-window gate ──────────────────────────────────────────────────────
 
 mod gate {

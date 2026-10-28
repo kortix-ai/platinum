@@ -410,6 +410,7 @@ pub(crate) async fn run_timed_gated<R: Remote>(
         ctrl_c_at: None,
         cost: None,
         cost_shown: None,
+        went_down: false,
     };
     let r = s.run().await;
     s.untitle();
@@ -428,6 +429,11 @@ const LINK_POLL: Duration = Duration::from_millis(200);
 const TITLE_AFTER: Duration = Duration::from_secs(1);
 /// How often a window over a sleeping box looks whether it runs again.
 const ASLEEP_CHECK: Duration = Duration::from_secs(30);
+/// A machine that stopped under a live shell (a restart, a resize) is
+/// looked at this often for its first [`WENT_DOWN_FAST`], so the window is
+/// back within seconds of it running again.
+const WENT_DOWN_CHECK: Duration = Duration::from_secs(2);
+const WENT_DOWN_FAST: Duration = Duration::from_secs(180);
 /// Two Ctrl-C this close during a reconnect leave the window.
 const CTRL_C_TWICE: Duration = Duration::from_secs(2);
 /// Plain terminal state: main screen, cursor shown, no mouse/focus/paste modes, attributes reset.
@@ -480,6 +486,9 @@ struct Session<'a, R: Remote> {
     ctrl_c_at: Option<Instant>,
     /// What the box cost today ([`Remote::cost_feed`]), once a session is ready.
     cost: Option<mpsc::UnboundedReceiver<f64>>,
+    /// The machine stopped under a live shell (a stop, a restart, a resize):
+    /// its shell was stopped, it did not exit.
+    went_down: bool,
     /// The cost title shown (pushed once on the title stack, popped at the end).
     cost_shown: Option<String>,
 }
@@ -547,10 +556,25 @@ impl<R: Remote> Session<'_, R> {
     /// running again (another window woke it). Never wakes it by itself.
     async fn asleep(&mut self, ever_ready: bool) -> Result<(), anyhow::Result<i32>> {
         self.untitle();
-        self.title(&format!("⬡ {} · asleep, a key wakes it", label(&self.b.name)));
-        self.note(&format!("{} went to sleep: nothing happened on it for a while (it is not billed now). Press a key to wake it; Ctrl-C leaves.", label(&self.b.name)));
-        let mut check = tokio::time::interval_at(tokio::time::Instant::now() + ASLEEP_CHECK, ASLEEP_CHECK);
+        let went_down = std::mem::take(&mut self.went_down);
+        if went_down {
+            // Under a live shell: a restart or a resize brings it back by itself.
+            self.title(&format!("⬡ {} · stopped, reconnects when it runs", label(&self.b.name)));
+            self.note(&format!("{} stopped: this window reconnects when it runs again. Press a key to start it; Ctrl-C leaves.", label(&self.b.name)));
+        } else {
+            self.title(&format!("⬡ {} · asleep, a key wakes it", label(&self.b.name)));
+            self.note(&format!("{} went to sleep: nothing happened on it for a while (it is not billed now). Press a key to wake it; Ctrl-C leaves.", label(&self.b.name)));
+        }
+        let every = if went_down { WENT_DOWN_CHECK } else { ASLEEP_CHECK };
+        let mut check = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        let since = Instant::now();
+        let mut fast = went_down;
         loop {
+            if fast && since.elapsed() > WENT_DOWN_FAST {
+                fast = false;
+                check = tokio::time::interval(ASLEEP_CHECK);
+                check.tick().await;
+            }
             tokio::select! {
                 i = self.term.input.recv(), if !self.stdin_ended => match i {
                     Some(Input::Data(d)) if self.term.tty && d.contains(&CTRL_C) => return Err(self.give_up(ever_ready)),
@@ -570,7 +594,9 @@ impl<R: Remote> Session<'_, R> {
                 }
             }
         }
-        self.note(&format!("waking {}…", label(&self.b.name)));
+        if !went_down {
+            self.note(&format!("waking {}…", label(&self.b.name)));
+        }
         // The time it slept is not time spent reconnecting.
         self.down_since = Some(Instant::now());
         Ok(())
@@ -672,6 +698,7 @@ impl<R: Remote> Session<'_, R> {
                         }
                     }
                 }
+                self.went_down = false;
                 self.times.lookups += 1;
                 let b = self.b.clone();
                 if let Ok(nb) = guard!(self, remote.lookup(&b), ever_ready) {
@@ -1134,11 +1161,27 @@ impl<R: Remote> Session<'_, R> {
                 if said(b"[exited]") || said(b"[detached") || said(b"[server exited]") || said(b"[terminated]") {
                     return End::Done(self.shell_ended());
                 }
-                // 1000 without the holder's end: the API lost the box, or the
-                // shell really ended. One exec tells.
-                match self.remote.exec(&self.b, has_session_script(self.session)).await {
-                    Some(o) if o.trim() == "yes" => End::Dropped,
-                    _ => End::Done(self.shell_ended()),
+                // 1000 without the holder's end: the API lost the box, the
+                // machine is going down (a stop, a restart, a resize: its
+                // shells are stopped, they did not exit), or the shell really
+                // ended. One exec and the box's state tell.
+                let has = self.remote.exec(&self.b, has_session_script(self.session)).await;
+                if has.as_deref().map(str::trim) == Some("yes") {
+                    return End::Dropped;
+                }
+                match self.remote.peek(&self.b).await {
+                    Ok(nb) if nb.state.is_dead() => End::Done(self.shell_ended()),
+                    // Running, and it says the session is gone: it ended.
+                    Ok(nb) if nb.is_running() && has.is_some() => End::Done(self.shell_ended()),
+                    // Running, but it could not be asked: come back and see.
+                    Ok(nb) if nb.is_running() => End::Dropped,
+                    // Going down or down: wait for it (never woken by this window).
+                    Ok(_) => {
+                        self.went_down = true;
+                        End::Dropped
+                    }
+                    Err(_) if has.is_none() => End::Dropped,
+                    Err(_) => End::Done(self.shell_ended()),
                 }
             }
             // Policy (forbidden, no terminal for this runtime): retrying will not help.

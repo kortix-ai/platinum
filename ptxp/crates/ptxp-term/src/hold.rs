@@ -379,6 +379,11 @@ impl Server {
         set_size(self.master, cols, rows);
         let from = (p.get(4) == Some(&1) && p.len() >= 13).then(|| u64::from_be_bytes(p[5..13].try_into().unwrap_or_default()));
         let from = match from {
+            // Further than this session ever got: a new one under the old name
+            // (the box restarted). All of it, from its start: the client sees
+            // an offset below the one it asked for, says the machine
+            // restarted, and the new shell's prompt is there.
+            Some(f) if f > self.total => self.oldest(),
             Some(f) => f.max(self.oldest()),
             None => {
                 // A fresh attach: the recent screenful or so, from a line start.
@@ -807,6 +812,41 @@ mod tests {
         assert_eq!(activity::read_act(&p), Some((T0, T0 + 310)), "1.6 KB within a minute is");
         r.input(T0 + 320);
         assert_eq!(activity::read_act(&p).map(|a| a.0), Some(T0 + 320));
+    }
+
+    /// What a client asking to resume at `from` is told: (START offset, bytes).
+    fn resumed(total_out: &[u8], from: Option<u64>) -> (u64, Vec<u8>) {
+        let d = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(d.path().join("s")).unwrap();
+        let (c, _) = UnixStream::pair().unwrap();
+        let mut sv = Server { listener, master: -1, pid: 0, ring: Default::default(), total: 0, clients: Vec::new(), count_file: d.path().join("c"), counted: None, act: activity::Recorder::new(d.path().join("a"), activity::now()) };
+        sv.broadcast(total_out);
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now() });
+        let mut hello = vec![0, 80, 0, 24];
+        match from {
+            Some(f) => {
+                hello.push(1);
+                hello.extend_from_slice(&f.to_be_bytes());
+            }
+            None => hello.push(0),
+        }
+        sv.welcome(0, &hello);
+        let mut out = std::mem::take(&mut sv.clients[0].out);
+        let f = frames(&mut out);
+        let start = u64::from_be_bytes(f[0].1[..8].try_into().unwrap());
+        (start, f.get(1).map(|x| x.1.clone()).unwrap_or_default())
+    }
+
+    #[test]
+    fn a_reconnect_resumes_at_its_byte_and_a_new_session_under_the_old_name_starts_over() {
+        // The session the window had: it resumes where it stopped.
+        assert_eq!(resumed(b"0123456789", Some(4)), (4, b"456789".to_vec()));
+        assert_eq!(resumed(b"0123456789", Some(10)), (10, Vec::new()));
+        // The box restarted: a new shell under the same name that never got
+        // to 2000. Its whole output from 0, so the window sees 0 < 2000 (the
+        // machine restarted) and the new prompt (live, 2026-10-28: it was
+        // told 2000, said nothing and showed a blank line).
+        assert_eq!(resumed(b"new prompt $ ", Some(2000)), (0, b"new prompt $ ".to_vec()));
     }
 
     #[test]
