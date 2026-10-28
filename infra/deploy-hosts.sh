@@ -307,6 +307,9 @@ for H in "${HOSTS[@]}"; do
     # Direct tcp exposures (apps/edge/src/directTcp.ts) are accepted by this
     # edge on PT_TCP_PORT_RANGE; the host input chain drops that range until opened.
     sudo bash /opt/platinum/infra/scripts/ensure-direct-tcp-firewall.sh
+    # mq-deadline on NVMe, so the host-agent ionice is honored. Hosts from the
+    # served installer ran the none scheduler before 01-bootstrap.sh pinned it.
+    { sudo sh /opt/platinum/infra/scripts/pin-io-scheduler.sh 2>&1 || echo 'io scheduler pin skipped on this host (see above)'; } | sed 's/^/    /'
     sudo systemctl reset-failed platinum-edge-proxy || true
     sudo systemctl restart platinum-edge-proxy
     for i in \$(seq 1 20); do
