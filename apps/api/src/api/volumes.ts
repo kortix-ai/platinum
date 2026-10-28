@@ -492,11 +492,20 @@ export const volumesRoute = new Hono<Env>()
 
   .post('/:v/fork', wrap(async (c) => {
     const auth = c.get('auth');
-    const vol = await loadVolume(c);
+    let vol = await loadVolume(c);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const body = await jsonObjectBody(c.req);
-    const at = await pinnable(vol, await resolveOr404(vol, refField(body.at, 'at', 'head')));
+    const atRef = refField(body.at, 'at', 'head');
+    // A fork at head of a root disk (or work volume) whose box just stopped
+    // waits for that box's last save, then reads the head again; refused
+    // while it is still draining (rootVolume.ts awaitSingleWriterSettled).
+    // A named commit is what it is.
+    if (!atRef || atRef.toLowerCase() === 'head') {
+      await (await import('../vol/rootVolume')).awaitSingleWriterSettled(vol.id);
+      vol = await loadVolume(c);
+    }
+    const at = await pinnable(vol, await resolveOr404(vol, atRef));
     const fork = await forkVolume(vol, at, body.name, authorOf(auth));
     await audit(c, 'volume.fork', { resourceType: 'volume', resourceId: fork.id, metadata: { from: vol.id, at: at.id } });
     return c.json(serializeVolume(fork), 201);

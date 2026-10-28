@@ -116,6 +116,64 @@ pub async fn root_volume(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Option<String>
     }))
 }
 
+/// How long a save waits for a stopped box's last writes to be saved.
+const SETTLE_WAIT: Duration = Duration::from_secs(120);
+
+/// Where a stopped box's root disk stands, from its mount row.
+#[derive(Debug, PartialEq, Eq)]
+enum RootSettle {
+    /// Closed and saved (`parked`, or no root mount): the volume's head is
+    /// everything the box wrote.
+    Saved,
+    /// The close has not reached the control plane yet.
+    Closing,
+    /// Closed with writes still being saved (`unflushed`).
+    Unsaved { dirty_bytes: u64, error: Option<String> },
+}
+
+fn root_settle(mounts: &Value) -> RootSettle {
+    let rows = mounts.get("mounts").or_else(|| mounts.get("rows")).or_else(|| mounts.get("data")).and_then(|r| r.as_array()).cloned().or_else(|| mounts.as_array().cloned()).unwrap_or_default();
+    let Some(m) = rows.iter().find(|m| m.get("mount_path").and_then(|p| p.as_str()) == Some("/")) else { return RootSettle::Saved };
+    let state = m.get("state").and_then(|s| s.as_str()).unwrap_or("");
+    let dirty_bytes = m.get("dirty_bytes").and_then(|d| d.as_u64()).unwrap_or(0);
+    let error = m.get("error").and_then(|e| e.as_str()).map(String::from);
+    match state {
+        "parked" | "unmounted" => RootSettle::Saved,
+        "unflushed" => RootSettle::Unsaved { dirty_bytes, error },
+        _ if m.get("unflushed").and_then(|u| u.as_bool()) == Some(true) => RootSettle::Unsaved { dirty_bytes, error },
+        _ => RootSettle::Closing,
+    }
+}
+
+/// Wait until a stopped box's root disk is closed with nothing unsaved: a
+/// stop answers once the VM is down, and its last save reaches the control
+/// plane with the close. A fork taken before it copied the save before the
+/// last one (and the save then deleted the box whose writes were draining).
+/// Refused while the writes are still being saved after [`SETTLE_WAIT`].
+pub async fn await_root_saved(ctx: &Ctx, b: &DevBox) -> anyhow::Result<()> {
+    let by = std::time::Instant::now() + SETTLE_WAIT;
+    loop {
+        let v: Value = ctx.client.for_origin(b.api_url.as_deref()).get(format!("/v1/sandboxes/{}/volumes", b.id)).send().await?;
+        let st = root_settle(&v);
+        if st == RootSettle::Saved {
+            return Ok(());
+        }
+        if let RootSettle::Unsaved { dirty_bytes, error: Some(e) } = &st {
+            if e.starts_with("tree_too_large") {
+                return Err(CliError::new(format!("{}'s last {:.1} GB of changes cannot be saved yet: {e}", b.name, *dirty_bytes as f64 / 1e9)).hint("nothing was changed; ptxp save again once they are saved").into());
+            }
+        }
+        if std::time::Instant::now() >= by {
+            let what = match st {
+                RootSettle::Unsaved { dirty_bytes, .. } => format!("{}'s last {:.1} GB of writes are still being saved", b.name, dirty_bytes as f64 / 1e9),
+                _ => format!("{} is still closing its disk", b.name),
+            };
+            return Err(CliError::new(format!("{what}; saving now would lose them")).hint("nothing was changed: ptxp save again in a minute").into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Saved {
     pub version: String,
@@ -173,6 +231,13 @@ async fn save_inner(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, t0: std::time::Insta
             let was_running = b.is_running();
             if was_running {
                 boxes::stop(ctx, b).await?;
+            }
+            // The fork is the box's disk only once its last save has landed.
+            if let Err(e) = await_root_saved(ctx, b).await {
+                if was_running {
+                    let _ = boxes::wake(ctx, b.clone()).await;
+                }
+                return Err(e);
             }
             span.phase("stop");
             sink.status("copying the disk into your saved setup");
@@ -355,6 +420,7 @@ pub async fn restore(ctx: &Ctx, version: &str, b: Option<DevBox>, sink: &dyn Sin
         }
         sink.status(&format!("stopping {}", target.name));
         boxes::stop(ctx, &target).await?;
+        await_root_saved(ctx, &target).await?;
         sink.status(&format!("restoring {} to {}", target.name, v.version));
         ctx.client.post(format!("/v1/volumes/{seg}/restore")).json(&json!({ "to": v.commit_id })).timeout(Duration::from_secs(120)).send::<Value>().await?;
         sink.status(&format!("starting {}", target.name));
@@ -568,6 +634,22 @@ pub async fn remove_box(ctx: &Ctx, b: &DevBox) -> anyhow::Result<(Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_disk_is_saved_only_once_parked() {
+        let at = |state: &str, extra: Value| {
+            let mut m = json!({ "mount_path": "/", "state": state, "dirty_bytes": 1_000_000_000u64 });
+            if let (Some(o), Some(x)) = (m.as_object_mut(), extra.as_object()) {
+                o.extend(x.clone());
+            }
+            root_settle(&json!({ "mounts": [{ "mount_path": "/home/dev", "state": "mounted" }, m] }))
+        };
+        assert_eq!(at("parked", json!({})), RootSettle::Saved);
+        assert_eq!(at("mounted", json!({})), RootSettle::Closing, "a stop answered, the close has not landed");
+        assert_eq!(at("unmounting", json!({})), RootSettle::Closing);
+        assert_eq!(at("unflushed", json!({})), RootSettle::Unsaved { dirty_bytes: 1_000_000_000, error: None });
+        assert_eq!(root_settle(&json!({ "mounts": [] })), RootSettle::Saved, "no root disk: nothing to wait for");
+    }
 
     #[test]
     fn versions() {

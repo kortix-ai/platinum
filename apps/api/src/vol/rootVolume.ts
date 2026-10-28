@@ -516,6 +516,72 @@ export async function repointExclusiveMounts(tx: Tx, sandboxId: string, hostId: 
   return pre.length;
 }
 
+// ── a fork behind a stop ──────────────────────────────────────────────────
+//
+// A stop answers once the VM is down; the final commit of its root disk (or
+// work volume) reaches the control plane with the device's close, and one
+// that fails keeps retrying on the host (`unflushed`). A fork at `head`
+// taken in that window copies the save before the last one, and `ptxp save`
+// then deleted the box whose writes were still draining: they were gone.
+// So a fork at head of a single-writer volume whose writer is going away
+// waits for its close, like a start does (sandboxes.ts closeBy), and is
+// refused while the writes are still being saved.
+
+/** Sandbox states in which a single-writer mount's writer is leaving or gone. */
+const WRITER_LEAVING_STATES = ['stopping', 'stopped', 'paused', 'archiving', 'archived', 'failed-start', 'deleting', 'deleted'];
+
+export type WriterSettle = 'settled' | 'closing' | 'flushing';
+
+/**
+ * Where the single writer (root disk or exclusive mount) of a volume stands
+ * for a fork at head: 'settled' when the head is everything it wrote (no
+ * writer, a parked one, or a live one whose caller commits first), 'closing'
+ * while a stopped writer's close has not reached the control plane,
+ * 'flushing' while its last writes are still being saved. A tree too large
+ * to index throws its root_volume_unsaved refusal at once.
+ */
+export async function singleWriterState(volumeId: string): Promise<WriterSettle> {
+  const rows = await db.execute(sql`
+    SELECT m.state, m.error, m.host_id, m.dirty_bytes, m.last_commit_at, m.last_commit_id,
+           CASE WHEN s.id IS NULL OR s.deleted_at IS NOT NULL THEN 'deleted' ELSE s.state END AS sbx_state
+      FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+     WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL
+       AND (m.mount_path = ${ROOT_MOUNT_PATH} OR m.exclusive)
+     ORDER BY m.created_at DESC LIMIT 1
+  `) as Array<{ state: string; error: string | null; host_id: string | null; dirty_bytes: string | number | null;
+    last_commit_at: Date | string | null; last_commit_id: string | null; sbx_state: string }>;
+  const m = rows[0];
+  if (!m) return 'settled';
+  const unsaved = unsavedRootRefusal({ state: m.state, error: m.error, hostId: m.host_id, dirtyBytes: Number(m.dirty_bytes ?? 0),
+    lastCommitAt: m.last_commit_at ? new Date(m.last_commit_at) : null, lastCommitId: m.last_commit_id });
+  if (unsaved) throw unsaved;
+  if (m.state === 'unflushed') return 'flushing';
+  if (['mounted', 'unmounting', 'pulling'].includes(m.state) && WRITER_LEAVING_STATES.includes(m.sbx_state)) return 'closing';
+  return 'settled';
+}
+
+/** How long a fork at head waits for a stopped writer's last save (a start waits as long). */
+export const FORK_SETTLE_WAIT_MS = 15_000;
+
+/**
+ * Wait until a fork at `head` of this volume sees everything its single
+ * writer wrote; refused (409, retry_after) when it does not settle in time.
+ */
+export async function awaitSingleWriterSettled(volumeId: string, opts: { waitMs?: number; pollMs?: number } = {}): Promise<void> {
+  const by = Date.now() + (opts.waitMs ?? FORK_SETTLE_WAIT_MS);
+  for (;;) {
+    const st = await singleWriterState(volumeId);
+    if (st === 'settled') return;
+    if (Date.now() >= by) {
+      if (st === 'flushing') {
+        throw new VolConflict(409, 'root_volume_flushing', 'the last session of this volume\'s sandbox is still being saved; a fork now would miss its last writes. Retry shortly', { retry_after: 5 });
+      }
+      throw new VolConflict(409, 'root_volume_busy', 'the sandbox that wrote this volume is still closing it; a fork now would miss its last writes. Retry shortly', { retry_after: 5 });
+    }
+    await new Promise((r) => setTimeout(r, opts.pollMs ?? 500));
+  }
+}
+
 /**
  * The volume restore of a root volume is only for a stopped sandbox: the
  * next start boots the restored head. While it runs the head belongs to it.
@@ -539,6 +605,8 @@ export async function assertRootRestorable(tx: Tx, volumeId: string): Promise<vo
 export async function forkRootVolume(sandboxId: string, author: Author): Promise<VolumeRecord> {
   const m = await sandboxRootMount(sandboxId);
   if (!m) throw new VolConflict(409, 'conflict', 'sandbox has no root volume');
+  // A stopped source's last save lands with its close: the copy waits for it.
+  await awaitSingleWriterSettled(m.volumeId);
   const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
   if (!vol || vol.deletedAt) throw new VolConflict(409, 'root_volume_deleted', 'the root volume of this sandbox was deleted');
   const head: CommitRecord | null = vol.headCommitId ? await commitById(vol.headCommitId) : null;
@@ -560,6 +628,7 @@ export async function forkExclusiveMounts(sandboxId: string, author: Author): Pr
     .where(and(eq(volumeMounts.sandboxId, sandboxId), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt)));
   const out: Array<{ mountPath: string; volume: VolumeRecord }> = [];
   for (const m of rows) {
+    await awaitSingleWriterSettled(m.volumeId);
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
     if (!vol || vol.deletedAt) throw new VolConflict(409, 'volume_deleted', `the volume mounted at ${m.mountPath} was deleted`);
     const head: CommitRecord | null = vol.headCommitId ? await commitById(vol.headCommitId) : null;
