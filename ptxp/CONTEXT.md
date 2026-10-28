@@ -10,6 +10,40 @@ continues the same product instead of re-deriving it.
 
 Recorded 2026-10-28.
 
+## North star
+
+**A seamless, autoscaling cloud dev computer with a local developer
+experience.** You keep developing exactly as on your laptop: your editor,
+`localhost`, your files, your agents. The computer behind it is a (micro)VM on
+Platinum that grows and shrinks with the work, never runs out and never loses
+anything. At the end of the day it is one VM that autoscales dynamically, with
+very good DX/UX.
+
+- **Your Desktop is a volume.** Everything is volume-first: the setup (OS,
+  tools), home (logins, agent sessions), work (code) and caches are volumes;
+  compute is a function applied to them, attached anywhere and replaced at
+  will. There is one Desktop per user, one main config.
+- **Local DX.** The Desktop shows up on your computer while you develop:
+  every port on `localhost`, your computer's files at the same paths on the
+  machine (`/mac`, screenshots, clipboard), terminals that never drop, and the
+  code synced to your computer so local tools and editors see it.
+- **Compute is implicit and elastic.** You never pick a size or a machine.
+  You use exactly what the work needs and pay for exactly that.
+- **Roadmap, in order** (founder, 2026-10-28):
+  1. **Vertical first**: live CPU/RAM resize of the running machine up to a
+     per-machine cap, plus live migration to move it to a bigger or emptier
+     host when it outgrows its node. "Dynamically upgrade your compute if you
+     need more."
+  2. **Horizontal later**: more machines on the same Desktop, placed per
+     session (window, agent, service), behind three illusions: one live
+     filesystem (shared `/work`), one network (`localhost` is the Desktop),
+     one process view. Copies of `work` only when isolation is asked for.
+  3. A single machine never spans hosts: one VM tops out at one host
+     (multi-host single-system-image is too slow for dev work); beyond that
+     is horizontal.
+
+The full design is [`docs/internal/ptxp-v2.md` §12](../docs/internal/ptxp-v2.md#12-north-star-the-elastic-desktop).
+
 ## The bar
 
 PTXP is an **S-tier cloud dev experience**: one durable computer on Platinum
@@ -60,7 +94,7 @@ Making PTXP public is the founder's decision alone.
 | Identity | One identity: *your computer on Platinum* (home + work). The laptop is *this computer*. Boxes are *machines*, the saved OS is the *saved setup*. The system picks the **primary** machine; it moves by itself after a rescue. `--box` is hidden, for scripts. |
 | Storage | Split by what each byte is worth: **work** volume (repos, uncommitted changes; RPO ≤ 60 s), **machine** root (OS, tools), **home** (logins, sessions), **scratch** (caches, package stores, build output; never saved or replicated: "node modules caches … being replicated is ofc useless"). Databases and Docker volumes stay on a saved disk. |
 | Size | Default machine is laptop-class: 16 vCPU, 64 GB RAM, 100 GB disk growing live by itself at 90% up to 500 GB (root disks are billed by bytes stored). Capacity shortage steps down to a smaller machine instead of failing. |
-| Scaling | Grow the current machine before adding one. A second machine is a fork of the current one as it is now, for an explicit task or agent. |
+| Scaling | Vertical first: live CPU/RAM resize up to a per-machine cap, live migration to a bigger or emptier host. Horizontal (more machines on one Desktop, placed per session) comes after. Until then a second machine is a fork of the current one as it is now, for an explicit task or agent. |
 | Housekeeping | The machine cleans itself (finished pushed worktrees, unused caches, Docker build cache) daily and from 80% full, before any disk grow. No `gc` command for users. |
 | Work safety | On a box, `git` goes through a safety net that saves what a destructive command would remove to `/work/.recovered/` first; `ptxp recover` restores it. |
 | Sessions | Every window, its folder and its agent session are recorded on a saved volume and reopen after a restart; agent resume commands are pre-typed, never run. |
@@ -106,3 +140,11 @@ Each is a rule now; the PR that encodes it is the source of truth.
    orgs off it.
 6. The founder's machine `main2` keeps a 7.7 GB safety copy of `/work` at
    `/var/lib/pt/work-mirror/`; delete it once confirmed unneeded.
+7. Pricing: the founder wants PTXP compute priced at a 60% margin over what
+   Platinum actually pays (today's list price is 9 µ$/vCPU-s, 3 µ$/GiB-s,
+   72 µ$/GB-h for all of Platinum; a 16 CPU / 64 GB machine is $1.21/h).
+   Before deciding: confirm the real host cost (the config's
+   `pricing.infra_cost_per_host_hour_usd` = $1.0 is an estimate for an
+   EM-I520E) and measure real fleet utilization; at $1/h and ~50% sold, 60%
+   margin is ~$0.026/vCPU-h and ~$0.0065/GB-h (~$0.83/h for 16/64). Platform-
+   wide price changes are a separate, customer-facing decision.

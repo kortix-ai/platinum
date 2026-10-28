@@ -8,7 +8,8 @@ machine to you. It runs on platinum.dev as a private internal beta: off and
 invisible (404) for every org but the internal ones an admin enables. The
 founder's intent, the gate and the decisions behind this spec are in
 [`ptxp/CONTEXT.md`](../../ptxp/CONTEXT.md); the v2 design is
-[`ptxp-v2.md`](ptxp-v2.md).
+[`ptxp-v2.md`](ptxp-v2.md), whose §12 is the north star: a volume-first,
+autoscaling cloud dev computer with a local developer experience.
 
 This page is the spec. `ptxp` (a Rust workspace in `ptxp/`, one static
 binary), the web app and gated pages (`apps/web/app/ptxp/`), the skill
