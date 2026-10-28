@@ -2050,3 +2050,20 @@ async fn links_from_one_host_are_told_apart() {
     }
     assert_eq!(status(&rig).await["competing"], json!("2 computers are linked: mac (bbbbbb) answers, mac (aaaaaa) on standby"));
 }
+
+/// A computer that beat and went silent is dropped after a while, not
+/// listed for ever (an edge may keep a killed daemon's socket open).
+#[tokio::test]
+async fn a_silent_computer_is_dropped_from_the_list() {
+    let rig = agent_rig_beating(Duration::from_millis(200)).await;
+    let mut ws = raw_link(rig.addr, "client=gone1&host=old&since=1", SECRET).await;
+    ws.send(Message::Text(heartbeat("computer").into())).await.unwrap();
+    let hold = tokio::spawn(async move { while let Some(Ok(_)) = ws.next().await {} });
+    let t = std::time::Instant::now();
+    while status(&rig).await["computers"].as_array().map(Vec::len) != Some(0) {
+        assert!(t.elapsed() < 3 * COMPUTER_QUIET + Duration::from_secs(3), "still listed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(t.elapsed() >= 3 * COMPUTER_QUIET - Duration::from_millis(500));
+    hold.abort();
+}

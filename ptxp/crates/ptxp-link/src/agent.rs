@@ -928,6 +928,12 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>, who: super::
             if hb_out.send(Message::Text(st.hb.clone().into())).is_err() {
                 break;
             }
+            // A computer silent this long is gone (killed, asleep behind an
+            // edge that keeps its socket open): its link goes, so it is not
+            // listed (or counted as competing) for ever.
+            if st.hub.lock().unwrap().conn(id).is_some_and(|c| c.beating && c.seen.elapsed() > 3 * super::protocol::COMPUTER_QUIET) {
+                break;
+            }
             if touched.elapsed() > SECRET_TOUCH {
                 touched = std::time::Instant::now();
                 if let Some(p) = &secret {
