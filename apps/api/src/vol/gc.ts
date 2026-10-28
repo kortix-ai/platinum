@@ -134,32 +134,55 @@ export async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
   return pins;
 }
 
+/** Ids one retention UPDATE names: a busy volume holds tens of thousands of commits, and a statement binds at most 65,535 parameters. */
+const RETENTION_UPDATE_BATCH = 5000;
+
+/** ONE volume's retention: expire what fell out of it, revive what a new pin holds. Returns how many it expired. */
+export async function retainVolume(volumeId: string, now: number, opts: { keepLast: number; days: number }): Promise<number> {
+  // volume_commits_retention_idx covers this read (index-only).
+  const rows = await db.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
+    createdAt: volumeCommits.createdAt, expiredAt: volumeCommits.expiredAt })
+    .from(volumeCommits).where(and(eq(volumeCommits.volumeId, volumeId), isNull(volumeCommits.purgedAt)));
+  const keep = computeRetained(rows.map((r) => ({ id: r.id, seq: r.seq === null ? null : Number(r.seq), onHead: r.onHead, kind: r.kind, createdAt: new Date(r.createdAt).getTime() })),
+    await pinnedCommitIds(volumeId), now, opts);
+  const toExpire = rows.filter((r) => !keep.has(r.id) && !r.expiredAt).map((r) => r.id);
+  const toRevive = rows.filter((r) => keep.has(r.id) && r.expiredAt).map((r) => r.id);
+  for (let i = 0; i < toExpire.length; i += RETENTION_UPDATE_BATCH) {
+    await db.update(volumeCommits).set({ expiredAt: new Date(now) }).where(inArray(volumeCommits.id, toExpire.slice(i, i + RETENTION_UPDATE_BATCH)));
+  }
+  for (let i = 0; i < toRevive.length; i += RETENTION_UPDATE_BATCH) {
+    await db.update(volumeCommits).set({ expiredAt: null }).where(inArray(volumeCommits.id, toRevive.slice(i, i + RETENTION_UPDATE_BATCH)));
+  }
+  return toExpire.length;
+}
+
 /** Expire what fell out of retention, revive what a new pin holds, purge what expired 48 h ago. */
-export async function runRetention(now = Date.now()): Promise<{ volumes: number; expired: number; purged: number; reaped: number }> {
+export async function runRetention(now = Date.now(), retain: typeof retainVolume = retainVolume): Promise<{ volumes: number; expired: number; purged: number; reaped: number; failed: string[] }> {
   const keepLast = cfgNumber(K.VOL_RETENTION_COMMITS) || 50;
   const days = cfgNumber(K.VOL_RETENTION_DAYS) || 7;
   const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
   const vols = await db.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.driver, 'vold'), isNull(volumes.deletedAt)));
   let expired = 0;
+  const failed: string[] = [];
+  let firstError = '';
   // Volumes are independent; eight at a time keeps an hourly pass over
-  // thousands of volumes to minutes without crowding the pool.
+  // thousands of volumes to minutes without crowding the pool. A volume that
+  // fails costs only itself: one that threw used to abort the whole pass
+  // before the purge, and on prod 2026-10-26..28 one 41k-commit volume timed
+  // out on every attempt, so nothing anywhere was purged for 2.3 days.
   await eachLimit(vols, 8, async (v) => {
-    const rows = await db.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
-      createdAt: volumeCommits.createdAt, expiredAt: volumeCommits.expiredAt })
-      .from(volumeCommits).where(and(eq(volumeCommits.volumeId, v.id), isNull(volumeCommits.purgedAt)));
-    const keep = computeRetained(rows.map((r) => ({ id: r.id, seq: r.seq === null ? null : Number(r.seq), onHead: r.onHead, kind: r.kind, createdAt: new Date(r.createdAt).getTime() })),
-      await pinnedCommitIds(v.id), now, { keepLast, days });
-    const toExpire = rows.filter((r) => !keep.has(r.id) && !r.expiredAt).map((r) => r.id);
-    const toRevive = rows.filter((r) => keep.has(r.id) && r.expiredAt).map((r) => r.id);
-    if (toExpire.length) await db.update(volumeCommits).set({ expiredAt: new Date(now) }).where(inArray(volumeCommits.id, toExpire));
-    if (toRevive.length) await db.update(volumeCommits).set({ expiredAt: null }).where(inArray(volumeCommits.id, toRevive));
-    expired += toExpire.length;
+    try { expired += await retain(v.id, now, { keepLast, days }); }
+    catch (e: any) { failed.push(v.id); firstError ||= e?.message ?? String(e); }
   });
-  const purged = await purgeExpired(now - trashMs);
+  if (failed.length) console.warn(`[vol] retention: ${failed.length} of ${vols.length} volume(s) skipped this pass, first error: ${firstError}`);
+  // A failed volume may not have revived a commit a new pin holds, and the
+  // purge does not look at pins: its expired commits wait for a pass that
+  // gets through it.
+  const purged = await purgeExpired(now - trashMs, new Set(failed));
   await reapPendingChunks(now).catch((e) => console.warn(`[vol-gc] reap pending chunk claims: ${e?.message ?? e}`));
   await dropIdleSubimages(now - (days * DAY));
   const reaped = await reapEndedRows();
-  return { volumes: vols.length, expired, purged, reaped };
+  return { volumes: vols.length, expired, purged, reaped, failed };
 }
 
 /** Days a finished row (purged commit, finished intent or merge job, ended mount) is kept for forensics. */
@@ -238,13 +261,16 @@ async function dropIdleSubimages(before: number): Promise<void> {
  * good.
  */
 const PURGE_BUDGET_MS = 20 * 60_000;
-async function purgeExpired(before: number): Promise<number> {
+async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = new Set()): Promise<number> {
   const s3 = volS3();
   if (!s3) return 0;
   const cut = `${new Date(before).toISOString()}`;
   const started = Date.now();
   let n = 0;
   const failed = new Set<string>();
+  const notSkipped = skipVolumes.size
+    ? sql`AND c.volume_id NOT IN (${sql.join([...skipVolumes].map((id) => sql`${id}`), sql`, `)})`
+    : sql``;
   while (Date.now() - started < PURGE_BUDGET_MS) {
     // Two index-driven legs (0112's expired index, and deleted volumes)
     // instead of one OR over a join, which the planner can only scan. A
@@ -252,10 +278,10 @@ async function purgeExpired(before: number): Promise<number> {
     // its dir now would race the flush writing it back.
     const rows = await db.execute(sql`
       (SELECT c.id, c.volume_id, c.org_id FROM volume_commits c
-        WHERE c.purged_at IS NULL AND c.expired_at IS NOT NULL AND c.expired_at < ${cut}::timestamptz AND c.meta_flushed LIMIT 2000)
+        WHERE c.purged_at IS NULL AND c.expired_at IS NOT NULL AND c.expired_at < ${cut}::timestamptz AND c.meta_flushed ${notSkipped} LIMIT 2000)
       UNION
       (SELECT c.id, c.volume_id, c.org_id FROM volumes v JOIN volume_commits c ON c.volume_id = v.id
-        WHERE v.deleted_at IS NOT NULL AND v.deleted_at < ${cut}::timestamptz AND c.purged_at IS NULL AND c.meta_flushed LIMIT 2000)
+        WHERE v.deleted_at IS NOT NULL AND v.deleted_at < ${cut}::timestamptz AND c.purged_at IS NULL AND c.meta_flushed ${notSkipped} LIMIT 2000)
     `) as Array<{ id: string; volume_id: string; org_id: string }>;
     const todo = rows.filter((r) => !failed.has(r.id));
     if (!todo.length) break;
@@ -624,7 +650,7 @@ async function waitHoldingLease(ms: number, alive?: () => void): Promise<boolean
 
 export const SWEEP_STATE = 'vol.gc.block_sweep';
 export const RETENTION_STATE = 'vol.gc.retention';
-export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; abortedCount?: number; abortedOrgs?: string[]; orgs?: number };
+export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; abortedCount?: number; abortedOrgs?: string[]; orgs?: number; failedCount?: number; failedVolumes?: string[] };
 
 export async function readLoop(key: string): Promise<LoopState> {
   const [row] = await db.select().from(regionState).where(eq(regionState.key, key)).limit(1);
@@ -878,8 +904,8 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     if (!loopDue(await readLoop(RETENTION_STATE), Date.now(), HOUR, 15 * 60_000)) return;
     const startedAt = Date.now();
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt });
-    await runRetention();
-    await markLoop(RETENTION_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now() });
+    const r = await runRetention();
+    await markLoop(RETENTION_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), failedCount: r.failed.length, failedVolumes: r.failed.slice(0, 50) });
   });
   every(10 * 60_000, 'block-sweep', async () => {
     if (!loopDue(await readLoop(SWEEP_STATE), Date.now(), DAY, HOUR)) return;
