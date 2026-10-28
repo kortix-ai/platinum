@@ -74,6 +74,12 @@ function stripEchoedDockerfile(logs: string): string {
     .join('\n');
 }
 
+// A build context that is not a .tar.gz: tar -xzf fails before podman runs
+// (host-agent templates.go). Terminal (bad_build_context) and the tenant's
+// input (isTenantBuildFault).
+const BAD_BUILD_CONTEXT =
+  /extract build context:[\s\S]{0,400}?(invalid compressed data|not in gzip format|unexpected end of file|unexpected eof in archive|does not look like a tar archive)/i;
+
 /**
  * The denylist, as DATA rather than a wall of `||`.
  *
@@ -94,16 +100,16 @@ function stripEchoedDockerfile(logs: string): string {
  * Adding an entry without a sample fails to compile; adding one whose sample is
  * matchable from echoed source fails the test. Neither can be forgotten.
  */
-export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; sample: string }> = [
-  { name: 'boot_test', re: /failed boot test|\[boot-test\] failed/, sample: 'failed boot test' },
+export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; sample: string; host?: true }> = [
+  { name: 'boot_test', re: /failed boot test|\[boot-test\] failed/, sample: 'failed boot test', host: true },
   { name: 'bad_image_ref', re: /invalid reference format|manifest unknown|name unknown|unauthorized: authentication required|requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|repository name must be lowercase/, sample: 'invalid reference format' },
-  { name: 'eperm_or_arch', re: /operation not permitted|unsupported architecture|unsupported .* arch/, sample: 'operation not permitted' },
-  { name: 'disk_full', re: /no space left on device|enospc/, sample: 'no space left on device' },
+  { name: 'eperm_or_arch', re: /operation not permitted|unsupported architecture|unsupported .* arch/, sample: 'operation not permitted', host: true },
+  { name: 'disk_full', re: /no space left on device|enospc/, sample: 'no space left on device', host: true },
   { name: 'rootfs_size_cap', re: /built image needs \d+ mb[^\n]*template size cap is \d+ mb/, sample: 'ERROR: built image needs 27620 MB (image 19546 MB + headroom) but the template size cap is 20480 MB. Shrink the image or raise the cap.' },
   { name: 'git_auth', re: /repository not found|could not read username|authentication failed|access denied|permission denied \(publickey\)|invalid username or password/, sample: 'repository not found' },
   { name: 'missing_copy_source', re: /copier: stat:[^\n]*no such file or directory/, sample: 'copier: stat: /x/y: no such file or directory' },
   { name: 'dockerfile_syntax', re: /dockerfile parse error|unknown instruction|unknown flag:/, sample: 'dockerfile parse error' },
-  { name: 'base_image_unusable', re: /did not resolve to an alias|unsupported image-specific operation on artifact/, sample: 'did not resolve to an alias' },
+  { name: 'base_image_unusable', re: /did not resolve to an alias|unsupported image-specific operation on artifact/, sample: 'did not resolve to an alias', host: true },
   { name: 'esm_missing_export', re: /does not provide an export named/, sample: "does not provide an export named 'getOAuthApiKey'" },
   { name: 'pip_no_record', re: /record file not found/, sample: 'record file not found' },
   // A RUN step in the TENANT'S Dockerfile exiting 127/126 is command-not-found /
@@ -117,6 +123,10 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // Matched on the BUILDER'S OWN error line, never on bare "not found", which
   // appears constantly in ordinary package-manager chatter.
   { name: 'run_step_not_found', re: /while running runtime: exit status 12[67]\b/, sample: 'while running runtime: exit status 127' },
+  // The context object is immutable per upload, so every retry downloads the
+  // same bytes and fails the same way. gzip and tar print in either order,
+  // hence the bounded window rather than one line.
+  { name: 'bad_build_context', re: BAD_BUILD_CONTEXT, sample: 'extract build context: exit status 2: gzip: stdin: invalid compressed data' },
 ];
 
 /**
@@ -256,13 +266,25 @@ const TENANT_INPUT_UNUSABLE =
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');
   const both = `${errorMessage ?? ''}\n${logs}`;
-  // Their RUN step exited non-zero, or their image/repo reference was unusable.
-  return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both);
+  // Their RUN step exited non-zero, their image/repo reference was unusable, or
+  // the build context they uploaded is not a .tar.gz.
+  return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both);
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const s = `${errorMessage ?? ''}\n${stripEchoedDockerfile(buildLogs ?? '')}`.toLowerCase();
   return TERMINAL_BUILD_PATTERNS.some((p) => p.re.test(s));
+}
+
+/**
+ * Terminal because of what was built, not where: it fails the same on every
+ * host. Lineage health (buildScheduler.ts) must not hold these against a host.
+ * The `host` entries (a failed boot, EPERM, a full disk, our registry config)
+ * can be one host's fault and still count.
+ */
+export function isDeterministicInputFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
+  const s = `${errorMessage ?? ''}\n${stripEchoedDockerfile(buildLogs ?? '')}`.toLowerCase();
+  return TERMINAL_BUILD_PATTERNS.some((p) => !p.host && p.re.test(s));
 }
 
 /**
