@@ -22,13 +22,13 @@ import { cfgNumber, K, VOL_SIZE_CLASSES_GIB } from '../config';
 import { volS3, commitDir, objKey, platformObjKey, trashKey, orgPrefix, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
-import { VolConflict, type CommitRecord } from './commits';
+import { VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipePacksRaw } from './format';
 import { forgetPacks, reapPendingChunks } from './chunks';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, markHostMountsLost } from './mounts';
-import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
+import { deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
@@ -723,19 +723,25 @@ async function settleStuckMountCommands(): Promise<void> {
   for (const r of rows) notifyVol(mountKey(r.id));
 }
 
-async function reapTemporaryVolumes(): Promise<void> {
+/**
+ * Temporary volumes whose owner stopped heartbeating. The scan only picks
+ * candidates; each is deleted like a user delete (deleteVolume), under the
+ * lock a create or attach takes to mount it, with the mount check re-read
+ * there. Read once and updated apart, a create that mounted the volume
+ * between the two (its mount row not yet visible to the scan) committed and
+ * then had the volume deleted under its running sandbox.
+ */
+export async function reapTemporaryVolumes(): Promise<void> {
   const ttl = cfgNumber(K.VOL_TEMP_TTL_S) || 600;
-  const stale = await db.select({ id: volumes.id }).from(volumes).where(and(
+  const stale = await db.select().from(volumes).where(and(
     eq(volumes.driver, 'vold'), eq(volumes.temporary, true), isNull(volumes.deletedAt),
     sql`COALESCE(${volumes.tempHeartbeatAt}, ${volumes.createdAt}) < now() - make_interval(secs => ${ttl})`,
     sql`NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${volumes.id} AND m.unmounted_at IS NULL
-          AND m.state IN (${sql.join([...LIVE_MOUNT_STATES, 'parked'].map((s) => sql`${s}`), sql`, `)}))`,
+          AND m.state IN (${sql.join([...LIVE_MOUNT_STATES, 'parked', 'lost'].map((s) => sql`${s}`), sql`, `)}))`,
   )).limit(500);
-  if (!stale.length) return;
-  const now = new Date();
-  // DESTROY(volume-temp-reap)
-  await db.update(volumes).set({ deletedAt: now, state: 'deleted', updatedAt: now })
-    .where(and(inArray(volumes.id, stale.map((s) => s.id)), isNull(volumes.deletedAt)));
+  for (const v of stale) {
+    await deleteVolume(v as VolumeRecord).catch((e) => console.warn(`[vol] temp reap ${v.id}: ${e?.message ?? e}`));
+  }
 }
 
 /**

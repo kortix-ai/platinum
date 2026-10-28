@@ -134,3 +134,43 @@ dbTest('a delete that starts while the create holds the lock waits for it and se
   expect(await liveMountsOnDeleted(vol.id)).toBe(0);
   expect((await pg`SELECT deleted_at FROM volumes WHERE id = ${vol.id}`)[0]!.deleted_at).toBeNull();
 });
+
+dbTest('a mount left lost (its host declared lost, never ended) refuses the delete until it is ended', async () => {
+  const { deleteVolume } = await import('./service');
+  const vol = await volume();
+  const sbx = await sandbox();
+  const mountId = newMountId();
+  // markHostMountsLost: a host that stopped heartbeating while its VM wrote
+  // into the volume. It may come back with that VM still running.
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, dirty_bytes)
+           VALUES (${mountId}, ${vol.id}, ${orgId}, ${sbx}, ${hostId}, '/data', 1, ${vol.head}, ${vol.head}, 'lost', 65536)`;
+  expect(await code(deleteVolume(vol))).toBe('busy');
+  expect((await pg`SELECT deleted_at FROM volumes WHERE id = ${vol.id}`)[0]!.deleted_at).toBeNull();
+  // Detached (or its sandbox deleted): the row ends and the delete goes through.
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${mountId}`;
+  expect(await code(deleteVolume(vol))).toBe('ok');
+});
+
+dbTest('the temporary-volume reaper waits for a create that is mounting the volume, and keeps it', async () => {
+  const { reapTemporaryVolumes } = await import('./gc');
+  const { assertSingleWriter } = await import('./rootVolume');
+  const { db } = await import('../db/client');
+  const vol = await volume();
+  // Its owner stopped heartbeating a day ago: a candidate for the reaper.
+  await pg`UPDATE volumes SET temporary = true, temp_heartbeat_at = now() - interval '1 day' WHERE id = ${vol.id}`;
+  const sbx = await sandbox();
+  let reaped: Promise<unknown> | null = null;
+  // The create's mount row is in (not yet visible to the reaper's scan) and
+  // it holds the volume's lock when the reaper runs.
+  const created = code(db.transaction(async (tx: any) => {
+    await tx.execute(sql`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+      VALUES (${newMountId()}, ${vol.id}, ${orgId}, ${sbx}, ${hostId}, '/data', 1, ${vol.head}, ${vol.head}, 'pending')`);
+    await assertSingleWriter(tx, [{ vol, mountPath: '/data', readOnly: false, subPath: '', commit: {} as any, baseCommitId: vol.head }], sbx);
+    reaped = reapTemporaryVolumes();
+    await sleep(300);
+  }));
+  expect(await created).toBe('ok');
+  await reaped;
+  expect(await liveMountsOnDeleted(vol.id)).toBe(0);
+  expect((await pg`SELECT deleted_at FROM volumes WHERE id = ${vol.id}`)[0]!.deleted_at).toBeNull();
+});

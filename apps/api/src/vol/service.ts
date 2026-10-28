@@ -6,7 +6,7 @@
 // storage_config_fingerprint. size_gb carries the tier cap in GiB so the legacy
 // NOT NULL holds; max_bytes is the real cap.
 
-import { and, desc, eq, inArray, isNull, lt, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
 import { cfgBool, cfgNumber, K, volChunkedEnabled, volLimits } from '../config';
@@ -470,8 +470,16 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
         throw new VolConflict(409, 'volume_in_use', `volume ${locked.name} is mounted exclusively by sandbox ${excl.sandboxId}; delete the sandbox instead`, { sandbox_id: excl.sandboxId });
       }
     }
+    // A lost mount that was never ended pins the volume like a parked one:
+    // the sandbox's next start remounts it, and a host declared lost
+    // (markHostMountsLost) may come back with the VM still writing into it.
+    // Deleted under it, that VM's commits were refused for good. Detaching
+    // it, or deleting its sandbox, ends the row.
     const busy = await tx.select().from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, vol.id), inArray(volumeMounts.state, [...BUSY_MOUNT_STATES])));
+      .where(and(eq(volumeMounts.volumeId, vol.id), or(
+        inArray(volumeMounts.state, [...BUSY_MOUNT_STATES]),
+        and(eq(volumeMounts.state, 'lost'), isNull(volumeMounts.unmountedAt)),
+      )));
     if (busy.length) return { busy };
     const now = new Date();
     // DESTROY(volume-delete)
