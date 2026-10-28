@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // The format 2 commit planner: which chunks make up each changed block.
@@ -123,7 +124,9 @@ type ChunkPlan struct {
 // lays out spans. So the plan, and the New calls, are those of reading the
 // commit front to back on one goroutine; only the reading and hashing
 // overlap, with each other and with New (which waits on the catalog and on
-// uploads).
+// uploads). Every goroutine the plan starts turns a panic into the plan's
+// error, as the serial planner's caller (vold's runCommit) did for it: a
+// guest-written image fails its commit, never the process.
 
 const (
 	// planSegBytes: a job hands its chunks back in segments of about this
@@ -142,11 +145,35 @@ const (
 	planWorkersMax = 8
 )
 
-// planWorkers is how many jobs and hashers a plan runs at once. Each of
-// the (workers+2) jobs in flight holds up to planSegsAhead+2 segments and
-// streamAhead+1 pieces, about 8 MiB: 80 MiB at the bound, about what the
-// writer's batch and pack uploads hold.
-func planWorkers() int { return min(max(runtime.GOMAXPROCS(0), 1), planWorkersMax) }
+// planExtra counts, host-wide, the workers plans run past their first.
+// Every plan gets one, as the serial planner had; the rest come out of a
+// budget of GOMAXPROCS, so many mounts committing at once (a mass stop)
+// share the cores and buffers instead of each taking planWorkersMax.
+var planExtra atomic.Int64
+
+// planWorkers is how many hashers a plan runs, and so how many jobs (each
+// reading and cutting on its own goroutine) it keeps in flight: workers+2.
+// Each job holds up to planSegsAhead+2 segments and streamAhead+1 pieces,
+// about 8 MiB: 80 MiB at the bound, about what the writer's batch and pack
+// uploads hold, and 24 MiB for a plan that got no extra worker. release
+// gives the extra workers back.
+func planWorkers() (workers int, release func()) {
+	procs := int64(max(runtime.GOMAXPROCS(0), 1))
+	want := min(procs, planWorkersMax) - 1
+	var got int64
+	for want > 0 {
+		cur := planExtra.Load()
+		got = min(want, procs-cur)
+		if got <= 0 {
+			got = 0
+			break
+		}
+		if planExtra.CompareAndSwap(cur, cur+got) {
+			break
+		}
+	}
+	return 1 + int(got), func() { planExtra.Add(-got) }
+}
 
 type planner struct {
 	in       ChunkPlanIn
@@ -240,9 +267,12 @@ func PlanChunks(in ChunkPlanIn) (*ChunkPlan, error) {
 	for _, b := range in.Blocks {
 		p.blocks[b] = &planBlock{}
 	}
-	workers := planWorkers()
+	workers, release := planWorkers()
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
+	// Deferred: a panic in lay (New, inherit) still stops and waits for
+	// every goroutine, so none outlives the plan with its buffers.
+	defer func() { cancel(); wg.Wait(); release() }()
 	p.hashq = make(chan *planSeg, workers)
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
@@ -253,7 +283,9 @@ func PlanChunks(in ChunkPlanIn) (*ChunkPlan, error) {
 				case <-ctx.Done():
 					return
 				case s := <-p.hashq:
-					s.hash()
+					if err := Safely(func() error { s.hash(); return nil }); err != nil {
+						s.items, s.err = nil, err
+					}
 					close(s.done)
 				}
 			}
@@ -264,11 +296,14 @@ func PlanChunks(in ChunkPlanIn) (*ChunkPlan, error) {
 	go func() {
 		defer wg.Done()
 		defer close(jobs)
-		p.produce(ctx, &wg, jobs)
+		if err := Safely(func() error { p.produce(ctx, &wg, jobs); return nil }); err != nil {
+			select {
+			case jobs <- &planJob{err: err}:
+			case <-ctx.Done():
+			}
+		}
 	}()
 	err := p.lay(jobs)
-	cancel()
-	wg.Wait()
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +370,11 @@ func (p *planner) produce(ctx context.Context, wg *sync.WaitGroup, jobs chan<- *
 			go func() {
 				defer wg.Done()
 				defer close(j.segs)
-				run(j)
+				if err := Safely(func() error { run(j); return nil }); err != nil {
+					s := p.newSeg()
+					s.err = err
+					p.emit(ctx, j, s)
+				}
 			}()
 		}
 		select {

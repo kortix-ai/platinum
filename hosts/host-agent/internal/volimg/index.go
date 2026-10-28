@@ -497,7 +497,8 @@ func inoOps(pages []InoPageRef, ops []inoOp, pi, oi int) int {
 const readAheadPages = 16
 
 // readAhead loads the pages at idx, at most n at once, and next hands them
-// back in idx order. stop cancels the reads still running and waits for them.
+// back in idx order, a load's panic as its error (the loads run outside every
+// caller's recover). stop cancels the reads still running and waits for them.
 func readAhead[T any](ctx context.Context, idx []int, n int, load func(context.Context, int) (T, error)) (next func() (T, error), stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	type res struct {
@@ -515,7 +516,8 @@ func readAhead[T any](ctx context.Context, idx []int, n int, load func(context.C
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				v, err := load(ctx, i)
+				var v T
+				err := Safely(func() (err error) { v, err = load(ctx, i); return err })
 				c <- res{v, err}
 			}()
 			started++

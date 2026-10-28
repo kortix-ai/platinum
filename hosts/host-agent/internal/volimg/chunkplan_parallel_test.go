@@ -269,3 +269,124 @@ func TestPlanParallelStopsOnError(t *testing.T) {
 		goroutinesSettle(t, before)
 	})
 }
+
+// A panic on any goroutine the plan starts (a read in a file stream's read
+// ahead or in a block's pieces, Dirty on the producer, a base recipe fetch)
+// is the plan's *PanicError, not the process's; one in New, on PlanChunks'
+// own goroutine, still unwinds to the caller, and either way no goroutine
+// and no worker budget is left behind.
+func TestPlanParallelPanics(t *testing.T) {
+	img := newBenchImage(64, 3, true)
+	read := func(off int64, p []byte) error { copy(p, img.img[off:]); return nil }
+	cases := map[string]func(in *ChunkPlanIn){
+		"stream read": func(in *ChunkPlanIn) {
+			in.Read = func(off int64, p []byte) error {
+				if off <= 40<<20 && off+int64(len(p)) > 40<<20 {
+					panic("overlay index out of range")
+				}
+				return read(off, p)
+			}
+		},
+		"piece read": func(in *ChunkPlanIn) {
+			in.Files = nil
+			in.Read = func(off int64, p []byte) error {
+				if off/BlockSize == 9 {
+					panic("overlay index out of range")
+				}
+				return read(off, p)
+			}
+		},
+		"dirty": func(in *ChunkPlanIn) {
+			dirty := in.Dirty
+			in.Dirty = func(u int64) bool {
+				if u >= 30*unitsPerBlock {
+					panic("bitmap index out of range")
+				}
+				return dirty(u)
+			}
+		},
+		"base": func(in *ChunkPlanIn) {
+			in.Files = nil
+			in.Dirty = func(u int64) bool { return u%2 == 0 }
+			in.Base = func(blk int64) (*Recipe, error) {
+				if blk == 9 {
+					panic("recipe decode")
+				}
+				return nil, nil
+			}
+		},
+	}
+	for name, mod := range cases {
+		t.Run(name, func(t *testing.T) {
+			before := runtime.NumGoroutine()
+			in := img.in(read)
+			mod(&in)
+			_, err := PlanChunks(in)
+			var pe *PanicError
+			if !errors.As(err, &pe) {
+				t.Fatalf("err = %v, want a *PanicError", err)
+			}
+			goroutinesSettle(t, before)
+			if n := planExtra.Load(); n != 0 {
+				t.Fatalf("%d extra workers still taken", n)
+			}
+		})
+	}
+
+	t.Run("new", func(t *testing.T) {
+		before := runtime.NumGoroutine()
+		in := img.in(func(off int64, p []byte) error {
+			time.Sleep(100 * time.Microsecond)
+			return read(off, p)
+		})
+		var calls atomic.Int64
+		in.New = func(int, SHA, []byte) error {
+			if calls.Add(1) == 5 {
+				panic("writer bug")
+			}
+			return nil
+		}
+		func() {
+			defer func() {
+				if p := recover(); p != "writer bug" {
+					t.Fatalf("recovered %v", p)
+				}
+			}()
+			_, _ = PlanChunks(in)
+			t.Fatal("PlanChunks returned")
+		}()
+		goroutinesSettle(t, before)
+		if n := planExtra.Load(); n != 0 {
+			t.Fatalf("%d extra workers still taken", n)
+		}
+	})
+}
+
+// Plans at once share one host-wide budget of extra workers: each gets one
+// worker of its own, and the extras never pass GOMAXPROCS together.
+func TestPlanWorkersHostBudget(t *testing.T) {
+	old := runtime.GOMAXPROCS(6)
+	defer runtime.GOMAXPROCS(old)
+	var got []int
+	var releases []func()
+	for i := 0; i < 5; i++ {
+		n, release := planWorkers()
+		got = append(got, n)
+		releases = append(releases, release)
+	}
+	if want := []int{6, 2, 1, 1, 1}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("workers = %v, want %v", got, want)
+	}
+	releases[0]()
+	if n, release := planWorkers(); n != 6 {
+		t.Fatalf("after a release: workers = %d, want 6", n)
+	} else {
+		release()
+	}
+	for _, r := range releases[1:] {
+		r()
+	}
+	if n := planExtra.Load(); n != 0 {
+		t.Fatalf("%d extra workers still taken", n)
+	}
+}
