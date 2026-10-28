@@ -174,3 +174,33 @@ dbTest('through the completion endpoint: a delete in flight and one the CP alrea
   expect(res2.status).toBe(200);
   expect(await row(m2)).toMatchObject({ state: 'unflushed', dirty: 8192, unmounted_at: null });
 });
+
+dbTest('the deleted-sandboxes reaper waits for a delete still queued or running', async () => {
+  const { reapDeletedSandboxMounts } = await import('./gc');
+  const v = await volume();
+  const gone = async () => {
+    const s = await sandbox();
+    await pg`UPDATE sandboxes SET deleted_at = now() - interval '20 minutes' WHERE id = ${s}`;
+    return s;
+  };
+  // Held behind a backup: the delete has not run yet, its completion will
+  // name the mount it leaves unflushed.
+  const held = await gone();
+  const heldMount = await mount(v.id, v.head, held, { dirty: 3 });
+  await makeHostCommand(pg, { hostId: hostA, sandboxId: held }, { op: 'sandbox.delete', status: 'in_progress' });
+  // Nothing will complete these: a finished delete, and one queued to a host
+  // that never polled again.
+  const done = await gone();
+  const doneMount = await mount(v.id, v.head, done);
+  await makeHostCommand(pg, { hostId: hostA, sandboxId: done }, { op: 'sandbox.delete', status: 'failed', finishedAt: new Date() });
+  const stale = await gone();
+  const staleMount = await mount(v.id, v.head, stale);
+  await makeHostCommand(pg, { hostId: hostA, sandboxId: stale }, { op: 'sandbox.delete', status: 'pending', createdAt: new Date(Date.now() - 2 * 3600_000) });
+
+  await reapDeletedSandboxMounts();
+  expect(await row(heldMount)).toMatchObject({ state: 'mounted', unmounted_at: null });
+  for (const id of [doneMount, staleMount]) expect((await row(id)).state).toBe('unmounted');
+
+  await deleteCompletes(held, { volUnflushed: [{ mountId: heldMount, generation: 2, dirtyBytes: 4096, closed: true }] });
+  expect(await row(heldMount)).toMatchObject({ state: 'unflushed', dirty: 4096, unmounted_at: null });
+});
