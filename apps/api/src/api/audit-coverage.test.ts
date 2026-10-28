@@ -124,6 +124,8 @@ const AUDITED_VIA_HELPER: Record<string, string> = {
   'apps.ts:POST:/:id/restart': 'appSbxOp → audit(app.restart)',
   'sandboxes.ts:POST:/:id/processes/:handle/stdin': 'auditProcIo → audit(sandbox.proc_stdin), one row per process per 60 s with calls_since_last_row (procIoAuditFold.ts)',
   'sandboxes.ts:POST:/:id/processes/:handle/resize': 'auditProcIo → audit(sandbox.proc_resize), one row per process per 60 s with calls_since_last_row (procIoAuditFold.ts)',
+  'ptxpAdmin.ts:PUT:/orgs/:ref': 'setPtxp() audits ptxp.org_enabled (sync) for every change; a no-op writes nothing and audits nothing',
+  'ptxpAdmin.ts:DELETE:/orgs/:ref': 'setPtxp() audits ptxp.org_disabled (sync) for every change; a no-op writes nothing and audits nothing',
 };
 
 /** Reads that must stay reads: GET routes whose answer is a diagnosis, kept
