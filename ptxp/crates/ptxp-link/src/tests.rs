@@ -2035,3 +2035,18 @@ fn a_link_daemon_on_the_machine_itself_is_found() {
     put("self", &["ptxp", "link", "x", "--daemon"]);
     assert_eq!(super::daemon::daemons_here(p.path()), vec![(4242, "main2".to_string())]);
 }
+
+/// Two configs on one computer (the same host) are told apart by client id.
+#[tokio::test]
+async fn links_from_one_host_are_told_apart() {
+    let rig = agent_rig().await;
+    let _a = raw_link(rig.addr, "client=aaaaaa11&host=mac&since=1", SECRET).await;
+    let _b = raw_link(rig.addr, "client=bbbbbb22&host=mac&since=2", SECRET).await;
+    for _ in 0..100 {
+        if status(&rig).await["computers"].as_array().map(Vec::len) == Some(2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(status(&rig).await["competing"], json!("2 computers are linked: mac (bbbbbb) answers, mac (aaaaaa) on standby"));
+}

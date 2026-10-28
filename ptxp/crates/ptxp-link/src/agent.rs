@@ -164,9 +164,19 @@ impl Hub {
     fn conn(&mut self, gen: u64) -> Option<&mut Conn> {
         self.links.iter_mut().find(|c| c.gen == gen)
     }
+    /// How a link is named to people: its host, and its client id's start
+    /// when another link has the same host (two configs on one computer).
+    fn label(&self, c: &Conn) -> String {
+        let n = c.who.name();
+        if self.links.iter().any(|o| o.gen != c.gen && o.who.name() == n) && !c.who.client.is_empty() {
+            format!("{n} ({})", &c.who.client[..c.who.client.len().min(6)])
+        } else {
+            n
+        }
+    }
     /// Tell every named client whether it answers now (only on a change).
     fn announce(&mut self) {
-        let Some((pgen, pname)) = self.primary().map(|c| (c.gen, c.who.name())) else { return };
+        let Some((pgen, pname)) = self.primary().map(|c| (c.gen, self.label(c))) else { return };
         for c in &self.links {
             if c.who.client.is_empty() || self.told.get(&c.gen) == Some(&pgen) {
                 continue;
@@ -198,8 +208,8 @@ impl Hub {
             return None;
         }
         let p = self.primary()?;
-        let others: Vec<String> = up.iter().filter(|c| c.gen != p.gen).map(|c| c.who.name()).collect();
-        Some(format!("{} computers are linked: {} answers, {} on standby", up.len(), p.who.name(), others.join(", ")))
+        let others: Vec<String> = up.iter().filter(|c| c.gen != p.gen).map(|c| self.label(c)).collect();
+        Some(format!("{} computers are linked: {} answers, {} on standby", up.len(), self.label(p), others.join(", ")))
     }
 }
 
@@ -985,7 +995,7 @@ async fn handle_local(st: &State, line: &str) -> Response {
         let computers: Vec<serde_json::Value> = {
             let hub = st.hub.lock().unwrap();
             let p = hub.primary().map(|c| c.gen);
-            hub.links.iter().map(|c| json!({ "name": c.who.name(), "answers": Some(c.gen) == p, "up": c.up() })).collect()
+            hub.links.iter().map(|c| json!({ "name": hub.label(c), "answers": Some(c.gen) == p, "up": c.up() })).collect()
         };
         let mut v = json!({ "connected": connected, "ports": ports, "tables": tables, "mac_fs": mac_fs, "computers": computers });
         if let Some(c) = st.competing() {
