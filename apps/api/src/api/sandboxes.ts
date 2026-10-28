@@ -145,6 +145,7 @@ import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
+import { createPhaseClock } from '../createPhaseClock';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
 // JS/Py clients work against our endpoint by swapping E2B_API_URL alone. E2B sends:
@@ -3061,6 +3062,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .post('/', async (c) => {
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
+    // One [create-timing] line per cold create; see createPhaseClock.ts.
+    const timing = createPhaseClock();
     // Operator kill-switch (admin config flags.sandbox_creation_enabled).
     // When off, refuse new customer creation fleet-wide — admins still pass,
     // so warm-pool refills / recovery / testing keep working. Lets an operator
@@ -3941,6 +3944,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       inflightGated = adm.gated;
     }
 
+    timing.mark('pre');
     try {
     while (true) {
     // Bounded concurrency for the spawn transaction — see spawnAdmission.ts.
@@ -3949,6 +3953,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // BEGIN. Deliberately inside the retry loop so a deferred-recompute retry
     // re-admits rather than holding its slot across the recompute.
     await withSpawnSlot(() => withRetry(() => db.transaction(async (tx) => {
+      timing.mark('slot_begin');
       // Per-org, PER-REGION spawn serialization. Released automatically on
       // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
       // collisions cost one extra tx of wait — harmless.
@@ -3987,6 +3992,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (!skipSpawnLock) {
           const spawnLockKey = `sbx-spawn:${auth.orgId}:${effectiveRegion ?? 'any'}`;
           await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${spawnLockKey}))`);
+          timing.mark('lock');
         }
 
         // Concurrent-duplicate resolution. The advisory lock serializes us
@@ -4140,6 +4146,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // 2026-10-20: a 93-99%-allocated host beside a 250 GB empty one).
             ...(worker !== null ? { preferTemplateDir: null, preferTemplateId: null, preferHostIds: roomiest ? [roomiest] : null } : {}),
           }, tx);
+      timing.mark('schedule');
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId, workerHost }; return; }
 
       // The placed host's row and the name-collision check are independent, so
@@ -4565,9 +4572,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // just the enqueue. An error on any of them rejects here and rolls the
       // whole transaction back exactly as the sequential form did.
       await (pendingSpawnWrites ? Promise.all([pendingSpawnWrites, enqueueWrite]) : enqueueWrite);
+      timing.mark('writes');
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };
     }), { alsoRetry: isVsockCidCollision }));
+    timing.mark('commit');
     // Committed with the sandbox INSERT, so the admission was deleted with it.
     // Any other outcome committed nothing that holds the slot.
     if (outcome?.kind === 'cold') inflightAdmissionConsumed = true;
@@ -4797,6 +4806,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
         via: useRestore ? 'restore' : 'cold-boot',
       })));
+    timing.mark('post');
+    console.log(`[create-timing] ${sbxId} org=${auth.orgId} host=${placement.hostId} ${timing.line()}`);
     const finalState = await maybeWait(c, sbxId, 'provisioning', body.wait, { since: waitSince });
     // Env delivery splits by path:
     //  - TRUE cold-boot (useRestore=false): the pre-boot overlay file carries it
