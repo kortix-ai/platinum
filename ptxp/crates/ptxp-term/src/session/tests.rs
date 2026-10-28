@@ -195,6 +195,8 @@ fn dev_box() -> DevBox {
         home: Some("home".into()),
         error: None,
         root_disk: None,
+        work_disk: None,
+        scratch_disk: None,
             created_at: None,
             last_active_at: None,
             role: None,

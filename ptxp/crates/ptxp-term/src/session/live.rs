@@ -218,6 +218,8 @@ async fn live_attach() {
             home: None,
             error: None,
             root_disk: None,
+            work_disk: None,
+            scratch_disk: None,
             created_at: None,
             last_active_at: None,
             role: None,
