@@ -460,7 +460,11 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"flushed": m.isClean(), "dropped": m.Dropped()})
+		res := CloseResult{Flushed: m.isClean(), Dropped: m.Dropped()}
+		if !res.Flushed {
+			res.DirtyBytes = m.Stats().DirtyBytes
+		}
+		writeJSON(w, 200, res)
 	default:
 		writeJSON(w, 404, rpcError{Error: "no such route"})
 	}
@@ -728,9 +732,12 @@ func (c *Client) close(ctx context.Context, req genReq, id string) (bool, error)
 
 // CloseResult is a close's answer. Dropped is the warning of a close that
 // dropped changes no commit could save (a tree too large to index).
+// DirtyBytes is what a close that is not flushed still holds, frozen epochs
+// included: the unflushed report carries it.
 type CloseResult struct {
-	Flushed bool   `json:"flushed"`
-	Dropped string `json:"dropped,omitempty"`
+	Flushed    bool   `json:"flushed"`
+	Dropped    string `json:"dropped,omitempty"`
+	DirtyBytes int64  `json:"dirtyBytes,omitempty"`
 }
 
 // CloseFull is Close or, with noGuest, CloseStopped, with the full answer.
