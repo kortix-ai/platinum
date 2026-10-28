@@ -1,19 +1,17 @@
 name: ptxp release
 
-# Builds ptxp for every release target and publishes the archives (the
-# layout ptxp/install.sh reads, ptxp/DESIGN.md "Releases"):
+# Builds ptxp for every release target and publishes the archives on the
+# GitHub release of the tag (ptxp/DESIGN.md "Releases"):
 #
 #   ptxp-aarch64-apple-darwin.tar.gz        ptxp-x86_64-apple-darwin.tar.gz
 #   ptxp-x86_64-unknown-linux-musl.tar.gz   ptxp-aarch64-unknown-linux-musl.tar.gz
 #   each with .sha256, and SHA256SUMS over all four
 #
-# to two places:
-#   - the GitHub release of the tag (private: the record, and the source
-#     platinum.dev reads when it has a GitHub token),
-#   - the public npm package @platinum-dev/ptxp-dist at the same version,
-#     which https://platinum.dev/ptxp/releases serves without any secret
-#     (apps/web app/ptxp/releases: `latest` from the registry, each file a
-#     redirect to the package's file on the jsDelivr CDN).
+# Nothing is public: PTXP is a per-org feature flag. The repository and its
+# releases are private, and https://platinum.dev/ptxp/releases passes them
+# only to a signed-in caller whose org has PTXP (apps/web
+# app/ptxp/releases: the caller's key checked by the API, the assets read
+# with the deployment's PTXP_RELEASES_GITHUB_TOKEN).
 #
 # A release is ONE commit: tag ptxp-v<major>.<minor>.<build> where
 # <major>.<minor> is ptxp/Cargo.toml's and <build> is the commit's build
@@ -25,12 +23,14 @@ name: ptxp release
 # change under ptxp/ (or the skill it embeds) reached prod, and dispatches
 # this workflow. By hand: `git tag ptxp-v0.2.$(git rev-list --count <sha>) <sha>`
 # and push the tag. Re-running a tag replaces its GitHub assets (--clobber);
-# a version already on npm is left as it is.
+# a retry is safe.
 #
-# Then the release is proven from the outside (ptxp/release-smoke.sh):
-# a clean HOME installs it from platinum.dev, `ptxp --version` names this
-# commit, every box build answers 200, and, when PTXP_SMOKE_DEV_TOKEN is set,
-# `ptxp up` brings a throwaway box up on Development and removes it.
+# Then the release is proven from the outside (ptxp/release-smoke.sh), when
+# PTXP_SMOKE_TOKEN (a Platinum key of an org with PTXP) is set: a clean HOME
+# installs it from platinum.dev with that key, `ptxp --version` names this
+# commit, every file answers 200 (and 401 without a key), and, with
+# PTXP_SMOKE_DEV_TOKEN, `ptxp up` brings a throwaway box up on Development
+# and removes it.
 #
 # Dry run: dispatch with publish=false (the default) to build, package and
 # smoke-test the installer without publishing.
@@ -46,7 +46,7 @@ on:
         required: true
         type: string
       publish:
-        description: Publish the archives (GitHub release and npm)
+        description: Publish the archives on the (private) GitHub release
         type: boolean
         default: false
 
@@ -165,51 +165,6 @@ jobs:
           fi
           echo "→ published $TAG: $(printf '%s ' "${files[@]##*/}")"
 
-      - uses: actions/setup-node@v4
-        if: env.PUBLISH == 'true'
-        with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
-
-      - name: Publish to npm (@platinum-dev/ptxp-dist, public)
-        if: env.PUBLISH == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          VERSION: ${{ steps.v.outputs.version }}
-          SHA: ${{ steps.v.outputs.sha }}
-          DIR: ${{ steps.v.outputs.stage }}/ptxp-v${{ steps.v.outputs.version }}
-        run: |
-          set -euo pipefail
-          name=@platinum-dev/ptxp-dist
-          if npm view "$name@$VERSION" version >/dev/null 2>&1; then
-            echo "→ $name@$VERSION is on npm already"; exit 0
-          fi
-          [ -n "${NODE_AUTH_TOKEN:-}" ] || { echo "::error::no NPM_TOKEN: the release is not public (platinum.dev serves it from npm)"; exit 1; }
-          pkg="$RUNNER_TEMP/npm-ptxp-dist"
-          rm -rf "$pkg" && mkdir -p "$pkg"
-          cp "$DIR"/ptxp-*.tar.gz "$DIR"/ptxp-*.tar.gz.sha256 "$DIR/SHA256SUMS" "$pkg/"
-          cat > "$pkg/package.json" <<JSON
-          {
-            "name": "@platinum-dev/ptxp-dist",
-            "version": "$VERSION",
-            "description": "ptxp release archives (${SHA:0:12}). Install ptxp with: curl -fsSL https://platinum.dev/ptxp/install.sh | sh",
-            "homepage": "https://platinum.dev/ptxp",
-            "license": "UNLICENSED",
-            "files": ["*.tar.gz", "*.tar.gz.sha256", "SHA256SUMS", "README.md"],
-            "ptxp": { "commit": "$SHA" }
-          }
-          JSON
-          cat > "$pkg/README.md" <<MD
-          # ptxp $VERSION
-
-          The release archives of ptxp (commit $SHA): the files
-          https://platinum.dev/ptxp/releases serves. Install ptxp with
-
-              curl -fsSL https://platinum.dev/ptxp/install.sh | sh
-          MD
-          (cd "$pkg" && npm publish --access public)
-          echo "→ published $name@$VERSION"
-
       - name: Dry-run summary
         if: env.PUBLISH != 'true'
         run: echo "DRY RUN — built, packaged and smoke-tested $TAG; nothing was published."
@@ -226,5 +181,6 @@ jobs:
           ref: ${{ github.event.inputs.tag || github.ref }}
       - name: Install from platinum.dev, version, box builds (and a box on Development)
         env:
+          PTXP_SMOKE_TOKEN: ${{ secrets.PTXP_SMOKE_TOKEN }}
           PTXP_SMOKE_DEV_TOKEN: ${{ secrets.PTXP_SMOKE_DEV_TOKEN }}
         run: ptxp/release-smoke.sh "${{ needs.release.outputs.version }}" "${{ needs.release.outputs.sha }}"

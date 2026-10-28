@@ -225,7 +225,7 @@ pub async fn setup_box_with(ctx: &Ctx, b: &DevBox, sink: &dyn Sink, hold_home: b
             Some((sha, bytes)) => (bytes, sha),
             None => {
                 sink.status(&format!("fetching ptxp {} for {arch}", ours.label()));
-                let bytes = linux_binary(target).await?;
+                let bytes = linux_binary(target, Some(ctx.client.token())).await?;
                 let sha = sha_hex(&bytes);
                 (bytes, sha)
             }
@@ -462,12 +462,12 @@ pub async fn pull_home_until_current(c: &Ctx, b: &DevBox, tries: u32) -> bool {
 /// this one (this binary itself on a box of that arch; `ptxp/dist` in a
 /// checkout; install.sh's ~/.local/share/ptxp), else this build's release
 /// archive (SHA256 and the build's stamp checked). Must stay < 16 MiB.
-pub async fn linux_binary(target: &str) -> anyhow::Result<Vec<u8>> {
+pub async fn linux_binary(target: &str, auth: Option<&ptxp_api::Secret>) -> anyhow::Result<Vec<u8>> {
     let t = target.to_string();
     if let Some((bytes, _)) = tokio::task::spawn_blocking(move || local_binary(&t)).await?? {
         return Ok(bytes);
     }
-    let bytes = download(target).await?;
+    let bytes = download(target, auth).await?;
     check_size(&bytes, target)?;
     Ok(bytes)
 }
@@ -544,7 +544,7 @@ fn release_base() -> String {
 
 /// This build's release archive for `target` (cached in ~/.cache/ptxp by
 /// commit), refused unless the binary in it is this build.
-async fn download(target: &str) -> anyhow::Result<Vec<u8>> {
+async fn download(target: &str, auth: Option<&ptxp_api::Secret>) -> anyhow::Result<Vec<u8>> {
     let me = Build::this();
     let ver = me.version.clone();
     let Some(sha) = me.sha.clone() else {
@@ -557,7 +557,7 @@ async fn download(target: &str) -> anyhow::Result<Vec<u8>> {
             return Ok(b);
         }
     }
-    let bin = fetch_release(&ver, target).await?;
+    let bin = fetch_release(&ver, target, auth).await?;
     if !is_this_build(&bin) {
         let got = Build::of_binary(&bin).map(|b| b.label()).unwrap_or_else(|| "a build without a stamp".into());
         anyhow::bail!(CliError::new(format!("the release ptxp-v{ver} for {target} is {got}, not this build {}", me.label()))
@@ -576,15 +576,22 @@ pub fn releases() -> String {
 }
 
 /// Release `ver`'s binary for `target`: its archive, the `.sha256` beside
-/// it checked, `ptxp` taken out with tar.
-pub async fn fetch_release(ver: &str, target: &str) -> anyhow::Result<Vec<u8>> {
+/// it checked, `ptxp` taken out with tar. Releases are not public (PTXP is
+/// a per-org feature): the request carries the user's Platinum key.
+pub async fn fetch_release(ver: &str, target: &str, auth: Option<&ptxp_api::Secret>) -> anyhow::Result<Vec<u8>> {
     let base = release_base();
     let url = format!("{base}/ptxp-v{ver}/ptxp-{target}.tar.gz");
     let http = reqwest::Client::builder().timeout(Duration::from_secs(300)).user_agent(concat!("ptxp/", env!("CARGO_PKG_VERSION"))).build()?;
+    let bearer = auth.map(|s| format!("Bearer {}", s.expose()));
     let get = |u: String| {
         let http = http.clone();
+        let bearer = bearer.clone();
         async move {
-            let r = http.get(&u).send().await?.error_for_status()?;
+            let mut rq = http.get(&u);
+            if let Some(b) = bearer {
+                rq = rq.header(reqwest::header::AUTHORIZATION, b);
+            }
+            let r = rq.send().await?.error_for_status()?;
             anyhow::Ok(r.bytes().await?)
         }
     };

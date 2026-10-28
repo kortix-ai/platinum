@@ -239,11 +239,12 @@ reaches prod, `promote-prod.yml` tags the prod commit after its deploy is
 verified and dispatches `.github/workflows/ptxp-release.yml`, which builds
 every target with `release.sh` (cargo-zigbuild: every target from one Linux
 guest, the macOS ones ad-hoc signed by zig's linker), packages them with
-`package.sh`, publishes the GitHub release and the public npm package
-`@platinum-dev/ptxp-dist@<version>` (the same files), then runs
-`release-smoke.sh`: a clean HOME installs from platinum.dev, `--version` is
-the commit, every file answers 200, and with a Development key a throwaway
-box comes up running that build and is removed.
+`package.sh`, publishes the (private) GitHub release, then runs
+`release-smoke.sh` when it has a key of an org with PTXP: without a key
+platinum.dev answers 401, with it a clean HOME installs, `--version` is the
+commit, every file answers 200, and with a Development key a throwaway box
+comes up running that build and is removed. Nothing is public: PTXP is a
+per-org feature flag.
 
 ```text
 <base>/ptxp-v<version>/ptxp-<target>.tar.gz          one file, `ptxp` (0755), at the root
@@ -253,10 +254,12 @@ targets: aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarc
 ```
 
 `<base>` is `https://platinum.dev/ptxp/releases` (apps/web
-`app/ptxp/releases/[...path]`: `latest` is the npm package's latest, and each
-file a redirect to that version's file on the jsDelivr CDN, no secret needed;
-a version only on GitHub, 0.1.x, is passed through when the deployment has
-`PTXP_RELEASES_GITHUB_TOKEN`), or a mirror of the same layout
+`app/ptxp/releases/[...path]`: only for a request with a Platinum key
+(`authorization: Bearer`) that the API accepts and whose org has PTXP
+(`/v1/auth/me` `features.ptxpEnabled`); the GitHub release assets of the
+private repository, read with the deployment's `PTXP_RELEASES_GITHUB_TOKEN`
+and never cached publicly). `ptxp update`, box setup and `install.sh` (with
+`PLATINUM_API_KEY`) send the user's key. Or a mirror of the same layout
 (`PTXP_DOWNLOAD_BASE`), which names its newest version in `<base>/latest`.
 `PTXP_DOWNLOAD_BASE=https://github.com/kortix-ai/platinum/releases/download`
 reads GitHub directly (the newest is the first non-prerelease `ptxp-v*` in

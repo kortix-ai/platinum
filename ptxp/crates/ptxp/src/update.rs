@@ -4,7 +4,8 @@
 //! Once a day a command (and the link daemon) asks in the background
 //! (`ptxp update --auto`, [`spawn_daily`]): a newer release is downloaded,
 //! checked against its `.sha256` and its own build stamp, and renamed over
-//! this binary. A running link daemon sees its binary change and re-execs
+//! this binary. Releases are not public: every request carries the user's
+//! Platinum key, and platinum.dev serves them only to orgs with PTXP. A running link daemon sees its binary change and re-execs
 //! (ptxp-link daemon.rs); the next box setup sends the new build to boxes.
 
 use crate::cli::Global;
@@ -19,10 +20,10 @@ use std::time::Duration;
 const BOX_TARGETS: [&str; 2] = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
 
 /// The newest release's version (`<base>/latest`).
-pub async fn latest() -> anyhow::Result<String> {
+pub async fn latest(auth: &ptxp_api::Secret) -> anyhow::Result<String> {
     let base = crate::setup::releases();
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent(concat!("ptxp/", env!("CARGO_PKG_VERSION"))).build()?;
-    let r = http.get(format!("{base}/latest")).send().await?.error_for_status().with_context(|| format!("{base}/latest"))?;
+    let r = http.get(format!("{base}/latest")).bearer_auth(auth.expose()).send().await?.error_for_status().with_context(|| format!("{base}/latest"))?;
     let v = r.text().await?.trim().trim_start_matches("ptxp-v").trim_start_matches('v').to_string();
     anyhow::ensure!(Build::parse_version_line(&format!("ptxp {v}")).is_some(), "{base}/latest is not a version: {v:?}");
     Ok(v)
@@ -64,9 +65,9 @@ pub struct Outcome {
 
 /// Install release `ver` over this binary, and over the box builds kept
 /// in ~/.local/share/ptxp (those present).
-pub async fn install(ver: &str) -> anyhow::Result<Vec<String>> {
+pub async fn install(ver: &str, auth: &ptxp_api::Secret) -> anyhow::Result<Vec<String>> {
     let exe = installed_exe()?;
-    let bin = crate::setup::fetch_release(ver, build::TARGET).await?;
+    let bin = crate::setup::fetch_release(ver, build::TARGET, Some(auth)).await?;
     let got = Build::of_binary(&bin).map(|b| b.version);
     anyhow::ensure!(got.as_deref() == Some(ver), "the release ptxp-v{ver} for {} says it is {}", build::TARGET, got.unwrap_or_else(|| "no build".into()));
     replace(&exe, &bin)?;
@@ -77,7 +78,7 @@ pub async fn install(ver: &str) -> anyhow::Result<Vec<String>> {
         if !p.is_file() {
             continue;
         }
-        let b = crate::setup::fetch_release(ver, t).await?;
+        let b = crate::setup::fetch_release(ver, t, Some(auth)).await?;
         anyhow::ensure!(Build::of_binary(&b).is_some_and(|x| x.version == ver), "the release ptxp-v{ver} for {t} is not {ver}");
         replace(&p, &b)?;
         boxes.push(t.to_string());
@@ -94,11 +95,18 @@ pub async fn run(g: &Global, check: bool, auto: bool) -> anyhow::Result<i32> {
         }
         build::mark_update_checked();
     }
-    let latest = latest().await?;
+    // Releases go to signed-in users of orgs with PTXP: the user's key asks.
+    let c = match crate::commands::ctx(g) {
+        Ok(c) => c,
+        Err(_) if auto => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let auth = c.client.token().clone();
+    let latest = latest(&auth).await?;
     let newer = Build { version: latest.clone(), sha: None }.newer_than(&me);
     let mut o = Outcome { from: me.label(), latest: latest.clone(), updated: false, box_builds: Vec::new() };
     if newer && !check {
-        o.box_builds = install(&latest).await?;
+        o.box_builds = install(&latest, &auth).await?;
         o.updated = true;
         ptxp_metrics::record(ptxp_metrics::Event::new("update", 0, true).attr("from", me.version.clone()).attr("to", latest.clone()).attr("auto", auto));
     }

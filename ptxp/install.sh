@@ -19,6 +19,8 @@
 #                        base is looked up in the releases listing.
 #   PTXP_RELEASES_API    a GitHub releases listing to find the latest in
 #   PTXP_INSTALL_DIR     default ~/.local/bin
+#   PLATINUM_API_KEY     your Platinum key: platinum.dev serves releases only
+#                        to signed-in users of orgs with PTXP
 #   NO_COLOR, PTXP_NO_ANIM, CI, TERM=dumb   plain output (DESIGN.md "Plain mode")
 #
 # Output goes to stderr. On a terminal one renderer owns it: an awk loop that
@@ -648,15 +650,28 @@ detect_target() {
 
 # fetch <url> <file> [headers-file]: curl or wget into a file. Children never
 # read stdin: under curl | sh, stdin is the rest of this script.
+# PTXP is a per-org feature: platinum.dev serves releases only with the
+# user's Platinum key (PLATINUM_API_KEY), sent as a header from a 0600 file
+# (never a command-line argument).
+auth_header() {
+  [ -n "${PLATINUM_API_KEY:-}" ] || return 1
+  case "$1" in https://*) ;; *) return 1 ;; esac
+  if [ ! -f "$tmp/auth.h" ]; then
+    (umask 077 && printf 'Authorization: Bearer %s\n' "$PLATINUM_API_KEY" > "$tmp/auth.h")
+  fi
+}
+
 fetch() {
   rm -f "$2" "$2.err"
   if command -v curl >/dev/null 2>&1; then
-    if [ -n "${3:-}" ]; then
+    set -- "$1" "$2" "${3:-}"
+    if auth_header "$1"; then hdr="$tmp/auth.h"; else hdr=/dev/null; fi
+    if [ -n "$3" ]; then
       curl -fsSL --proto-redir =https --connect-timeout 15 --retry 2 --retry-delay 1 \
-        -D "$3" -o "$2" "$1" 2>"$2.err" </dev/null
+        -H @"$hdr" -D "$3" -o "$2" "$1" 2>"$2.err" </dev/null
     else
       curl -fsSL --proto-redir =https --connect-timeout 15 --retry 2 --retry-delay 1 \
-        -o "$2" "$1" 2>"$2.err" </dev/null
+        -H @"$hdr" -o "$2" "$1" 2>"$2.err" </dev/null
     fi
   elif command -v wget >/dev/null 2>&1; then
     case "$1" in
