@@ -54,7 +54,7 @@ import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
-import { ptxpAdminRoute } from './api/ptxpAdmin';
+import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
@@ -2858,7 +2858,7 @@ app.route('/internal/admin', providersRoute);
 app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
-app.route('/internal/admin/ptxp', ptxpAdminRoute);
+app.route(PTXP_ADMIN_PATH, ptxpAdminRoute);
 // Payments + operator-issued refunds. Mounted at the same prefix as adminRoute
 // (Hono falls through to the next router when the first does not match), so the
 // org-scoped levers here read as /internal/admin/orgs/:id/… alongside the
@@ -2911,6 +2911,9 @@ const hiddenApiPrefixes = (): string[] => [
   // answer 404): out of the public spec, the docs and the SDKs unless PTXP is
   // on for everyone.
   ...(cfgBool(K.PTXP) ? [] : ['/v1/sandboxes/{id}/layout']),
+  // The PTXP internal-beta switch (api/ptxpAdmin.ts): an operator surface that
+  // names PTXP, so never in the public spec, whatever the flag says.
+  PTXP_ADMIN_PATH,
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',

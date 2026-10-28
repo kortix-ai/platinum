@@ -1,7 +1,8 @@
 // PTXP internal beta: which organizations have it, and the one switch per org.
 // Platform-admin only (mounted under /internal/admin/*, which the server gates
 // on auth.role === 'admin'; every handler re-checks). Never in the public
-// OpenAPI: these are plain Hono routes, like every /internal/admin route.
+// OpenAPI: the generated spec lists /internal/admin routes, so server.ts hides
+// PTXP_ADMIN_PATH from it unconditionally (ptxpAdmin.openapi.test.ts).
 //
 //   GET    /internal/admin/ptxp/orgs              the orgs with PTXP on
 //   GET    /internal/admin/ptxp/orgs/search?q=    find an org (id, slug, name, member email)
@@ -25,6 +26,9 @@ import { db } from '../db/client';
 import { auditRaw } from '../audit';
 import { cfgBool, cfgJson, K, patchOrgOverride, ptxpEnabled } from '../config';
 import type { AuthCtx } from '../auth';
+
+/** Where server.ts mounts this route, and the prefix it hides from /openapi.json. */
+export const PTXP_ADMIN_PATH = '/internal/admin/ptxp';
 
 export type PtxpOrg = {
   id: string;
