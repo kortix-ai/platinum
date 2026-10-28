@@ -1511,6 +1511,8 @@ export interface components {
             root_disk?: components["schemas"]["RootDisk"] | null;
             /** @description The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none. */
             scratch_disk?: components["schemas"]["ScratchDisk"] | null;
+            /** @description The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved. */
+            work_disk?: components["schemas"]["WorkDisk"] | null;
         };
         /** @description Whether a sandbox that boots from a volume is saving its disk. */
         RootDisk: {
@@ -1541,6 +1543,25 @@ export interface components {
             state: string;
             /** @description When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs. */
             expires_at: string | null;
+        };
+        /** @description Whether a sandbox's exclusive work volume is saving (ptxp-v2: the precious /work). */
+        WorkDisk: {
+            volume_id: string;
+            mount_id: string;
+            /** @description Where it is mounted in the sandbox (usually /work). */
+            path: string;
+            /** @description The mount state as-is (mounted, unflushed, parked, pending, ...). */
+            state: string;
+            /** @description When it was last saved (last commit), ISO 8601. */
+            saved_at: string | null;
+            /** @description Bytes changed since the last save. */
+            unsaved_bytes: number;
+            /** @description Non-null when it is not being saved, or has not finished saving. */
+            warning: components["schemas"]["RootDiskWarning"] | null;
+            /** @description Seconds since the oldest change that is not saved yet; 0 when everything is saved. Present only where the RPO is on for the org. */
+            unsaved_age_s?: number | null;
+            /** @description The host is slowing its writes until a save lands. Present only where the RPO is on for the org. */
+            backpressure?: boolean;
         };
         RootDiskWarning: {
             /** @description Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet). */

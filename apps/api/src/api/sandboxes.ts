@@ -118,7 +118,7 @@ import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
-import { rootDiskFor, withRootDisks } from '../vol/rootDisk';
+import { rootDiskFor, withRootDisks, workDiskFor } from '../vol/rootDisk';
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
 import { hostMeetsVol, insertMountRows, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHosts, type MountSpec, type PreparedMount } from '../vol/mounts';
@@ -394,6 +394,14 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
 async function safeRootDisk(sandboxId: string) {
   try { return await rootDiskFor(sandboxId); } catch (e) {
     console.warn('[root_disk] lookup failed', (e as Error)?.message);
+    return null;
+  }
+}
+
+/** `work_disk` of one sandbox (ptxp-v2 P1: its exclusive work volume), null when it has none. */
+async function safeWorkDisk(sandboxId: string) {
+  try { return await workDiskFor(sandboxId); } catch (e) {
+    console.warn('[work_disk] lookup failed', (e as Error)?.message);
     return null;
   }
 }
@@ -5051,7 +5059,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       // No readiness freshen and no guest RPC: the VM this row described is
       // gone — that is the whole reason the row is recoverable rather than live.
-      return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(sbx.id), recoverable: true });
+      return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(sbx.id), work_disk: await safeWorkDisk(sbx.id), recoverable: true });
     }
     if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Surface templateName (same field the list endpoint adds) so SDK
@@ -5071,15 +5079,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     //   - root_disk: whether a box booting from a volume is saving its disk
     //     (vol/rootDisk.ts) — a disk that stopped saving must be loud here
     //   - scratch_disk: the never-saved local disk at /scratch, if any (scratchDisk.ts)
-    const [tpl, fresh, mounts, rootDisk, scratchDisk] = await Promise.all([
+    const [tpl, fresh, mounts, rootDisk, scratchDisk, workDisk] = await Promise.all([
       sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
       freshenReadinessIfPending(sbx as any),
       volV1Enabled(sbx.orgId) ? sandboxMounts(sbx.id) : Promise.resolve(null),
       safeRootDisk(sbx.id),
       scratchDiskFor(sbx as any),
+      safeWorkDisk(sbx.id),
     ]);
     if (tpl !== null) (fresh as any).templateName = tpl;
-    const body = { ...withPublicRegion(fresh), root_disk: rootDisk, scratch_disk: scratchDisk };
+    const body = { ...withPublicRegion(fresh), root_disk: rootDisk, scratch_disk: scratchDisk, work_disk: workDisk };
     return c.json(mounts ? { ...body, volume_mounts: mounts } : body);
   })
 
@@ -5251,7 +5260,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const nameChanges = renames && newName !== (sbx.name ?? null);
     const autoResumeChanges = autoResume !== undefined && autoResume !== sbx.autoResume;
     // Nothing to change — return the current row unchanged (idempotent PATCH).
-    if (!nameChanges && !autoResumeChanges) return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(id) });
+    if (!nameChanges && !autoResumeChanges) return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
     if (nameChanges && newName) {
       const [dupe] = await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
         eq(sandboxes.orgId, sbx.orgId),
@@ -5278,7 +5287,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     invalidateSbx(id);
     if (nameChanges) fireForget('audit', audit(auth, 'sandbox.rename', id, c));
     if (autoResumeChanges) fireForget('audit', audit(auth, 'sandbox.auto_resume.update', id, c, { auto_resume: autoResume }));
-    return c.json({ ...withPublicRegion({ ...sbx, ...patch } as any), root_disk: await safeRootDisk(id) });
+    return c.json({ ...withPublicRegion({ ...sbx, ...patch } as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
   })
 
   // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──

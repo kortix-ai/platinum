@@ -140,7 +140,7 @@ function reasonOf(error: string): string {
  * Non-null when the row carries an error while the disk is live or still
  * being saved, or when it is unflushed (changes that have not reached storage).
  */
-export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' | 'dirtyBytes' | 'error'>): RootDiskWarning | null {
+export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' | 'dirtyBytes' | 'error'>, what = 'disk'): RootDiskWarning | null {
   const error = (m.error ?? '').trim();
   const hasError = error.length > 0 && LIVE_STATES.has(m.state);
   if (!hasError && m.state !== 'unflushed') return null;
@@ -151,7 +151,7 @@ export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' 
   if (!hasError) {
     return {
       code: 'unflushed',
-      message: `This box's disk has not finished saving: ${since}${size} have not reached storage yet and are kept on its host until they do.`,
+      message: `This box's ${what} has not finished saving: ${since}${size} have not reached storage yet and are kept on its host until they do.`,
       detail: null,
     };
   }
@@ -161,7 +161,7 @@ export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' 
   const remedy = known?.remedy ?? GENERIC_REMEDY;
   return {
     code,
-    message: `This box's disk is not being saved: ${reason}; ${since}${size} are not saved — ${remedy}.`,
+    message: `This box's ${what} is not being saved: ${reason}; ${since}${size} are not saved — ${remedy}.`,
     detail: error,
   };
 }
@@ -182,31 +182,31 @@ function humanAge(s: number): string {
 }
 
 /** The RPO warning: the oldest unsaved write is older than the limit. */
-export function unsavedAgeWarning(age: number | null, warnS: number, backpressure: boolean): RootDiskWarning | null {
+export function unsavedAgeWarning(age: number | null, warnS: number, backpressure: boolean, what = 'disk'): RootDiskWarning | null {
   if (age == null || age <= warnS) return null;
   const slowed = backpressure ? ' Its writes are slowed until a save lands.' : '';
   return {
     code: 'unsaved_age',
-    message: `This box's disk has changes from ${humanAge(age)} ago that are not saved yet (the limit is ${humanAge(warnS)}); a host failure now would lose them.${slowed}`,
+    message: `This box's ${what} has changes from ${humanAge(age)} ago that are not saved yet (the limit is ${humanAge(warnS)}); a host failure now would lose them.${slowed}`,
     detail: null,
   };
 }
 
 /** The `root_disk` view of a root mount row. */
-export function rootDiskView(m: RootMountLike, rpo: RpoView = null): RootDisk {
+export function rootDiskView(m: RootMountLike, rpo: RpoView = null, what = 'disk'): RootDisk {
   const view: RootDisk = {
     volume_id: m.volumeId,
     mount_id: m.id,
     state: m.state,
     saved_at: iso(m.lastCommitAt),
     unsaved_bytes: Math.max(0, Number(m.dirtyBytes ?? 0) || 0),
-    warning: rootDiskWarning(m),
+    warning: rootDiskWarning(m, what),
   };
   if (rpo) {
     const age = unsavedAgeS(m, rpo.now);
     view.unsaved_age_s = age;
     view.backpressure = m.backpressure === true;
-    view.warning ??= unsavedAgeWarning(age, rpo.warnS, view.backpressure);
+    view.warning ??= unsavedAgeWarning(age, rpo.warnS, view.backpressure, what);
   }
   return view;
 }
@@ -254,10 +254,47 @@ export async function rootDiskFor(sandboxId: string): Promise<RootDisk | null> {
  * A failed lookup answers null rather than failing the listing: the field is
  * an annotation, and a list that 500s hides every box, not just the warning.
  */
-export async function withRootDisks<T extends { id: string }>(rows: T[]): Promise<Array<T & { root_disk: RootDisk | null }>> {
+export async function withRootDisks<T extends { id: string }>(rows: T[]): Promise<Array<T & { root_disk: RootDisk | null; work_disk: WorkDisk | null }>> {
   let disks = new Map<string, RootDisk>();
-  try { disks = await rootDisksFor(rows.map((r) => r.id)); } catch (e) {
-    console.warn('[root_disk] lookup failed', (e as Error)?.message);
+  let work = new Map<string, WorkDisk>();
+  const ids = rows.map((r) => r.id);
+  const [d, w] = await Promise.allSettled([rootDisksFor(ids), workDisksFor(ids)]);
+  if (d.status === 'fulfilled') disks = d.value; else console.warn('[root_disk] lookup failed', (d.reason as Error)?.message);
+  if (w.status === 'fulfilled') work = w.value; else console.warn('[work_disk] lookup failed', (w.reason as Error)?.message);
+  return rows.map((r) => ({ ...r, root_disk: disks.get(r.id) ?? null, work_disk: work.get(r.id) ?? null }));
+}
+
+// ── work_disk (ptxp-v2 P1) ────────────────────────────────────────────────
+//
+// The sandbox response's `work_disk`: the box's exclusive (single-writer)
+// data volume, the precious /work of the v2 layout. Shaped like root_disk
+// without the size half, plus its mount path:
+//
+//   work_disk: null | { volume_id, mount_id, path, state, saved_at,
+//                       unsaved_bytes, warning, unsaved_age_s?, backpressure? }
+
+export type WorkDisk = Omit<RootDisk, 'size_gb' | 'max_gb' | 'autogrow_max_gb' | 'used_pct' | 'free_bytes'> & { path: string };
+
+/** `work_disk` for a page of sandboxes, in one query: each one's exclusive non-root mount (at most one per path; /work first). */
+export async function workDisksFor(sandboxIds: readonly string[]): Promise<Map<string, WorkDisk>> {
+  const out = new Map<string, WorkDisk>();
+  const ids = [...new Set(sandboxIds.filter(Boolean))];
+  if (!ids.length) return out;
+  const rows = await db.select({ ...ROOT_COLUMNS, path: volumeMounts.mountPath, orgId: sandboxes.orgId })
+    .from(volumeMounts)
+    .innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+    .where(and(inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt)));
+  rows.sort((a: any, b: any) => (a.path === '/work' ? -1 : b.path === '/work' ? 1 : String(a.path).localeCompare(String(b.path))));
+  const warnS = volRpoLimits().warnS;
+  for (const r of rows) {
+    if (r.path === '/' || out.has(r.sandboxId!)) continue;
+    const rpo: RpoView = volRpoEnabled(r.orgId) ? { warnS } : null;
+    out.set(r.sandboxId!, { ...rootDiskView(r, rpo, 'work volume'), path: r.path });
   }
-  return rows.map((r) => ({ ...r, root_disk: disks.get(r.id) ?? null }));
+  return out;
+}
+
+/** `work_disk` for one sandbox. */
+export async function workDiskFor(sandboxId: string): Promise<WorkDisk | null> {
+  return (await workDisksFor([sandboxId])).get(sandboxId) ?? null;
 }

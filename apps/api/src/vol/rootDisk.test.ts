@@ -110,3 +110,12 @@ describe('root_disk RPO half', () => {
     expect(v.unsaved_age_s).toBe(3600);
   });
 });
+
+describe('work_disk', () => {
+  test('names the work volume in its warnings', () => {
+    const v = rootDiskView({ id: 'vm_1', volumeId: 'vol_1', state: 'unflushed', lastCommitAt: null, dirtyBytes: 10, error: null }, null, 'work volume');
+    expect(v.warning?.message).toContain("This box's work volume has not finished saving");
+    const w = unsavedAgeWarning(120, 60, false, 'work volume');
+    expect(w?.message).toContain("This box's work volume has changes from 2 min ago");
+  });
+});

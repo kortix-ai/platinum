@@ -853,6 +853,21 @@ class RootDisk(BaseModel):
     backpressure: bool | None = Field(None, description="The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org.")
 
 
+class WorkDisk(BaseModel):
+    """
+    Whether a sandbox's exclusive work volume is saving (ptxp-v2: the precious /work).
+    """
+    volume_id: str
+    mount_id: str
+    path: str = Field(..., description='Where it is mounted in the sandbox (usually /work).')
+    state: str = Field(..., description='The mount state as-is (mounted, unflushed, parked, pending, ...).')
+    saved_at: str | None = Field(..., description='When it was last saved (last commit), ISO 8601.')
+    unsaved_bytes: int = Field(..., description='Bytes changed since the last save.')
+    warning: RootDiskWarning | None = Field(..., description='Non-null when it is not being saved, or has not finished saving.')
+    unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved. Present only where the RPO is on for the org.')
+    backpressure: bool | None = Field(None, description='The host is slowing its writes until a save lands. Present only where the RPO is on for the org.')
+
+
 class SandboxCreated(BaseModel):
     id: str
     name: str | None = None
@@ -901,3 +916,4 @@ class SandboxState(BaseModel):
     volume_mounts: list[VolumeMount] | None = Field(None, description='Present when Volumes are enabled for the org.')
     root_disk: RootDisk | None = Field(None, description="The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved.")
     scratch_disk: ScratchDisk | None = Field(None, description="The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none.")
+    work_disk: WorkDisk | None = Field(None, description="The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved.")

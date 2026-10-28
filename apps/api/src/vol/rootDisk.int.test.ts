@@ -126,3 +126,40 @@ dbTest('the list carries root_disk for every row of the page', async () => {
   const paged = await get('/v1/sandboxes?paginated=true');
   expect(paged.body.rows.find((s: any) => s.id === ROOT).root_disk.mount_id).toBe(rootIds.mountId);
 });
+
+// ptxp-v2 P1: the box's exclusive work volume is reported as work_disk, in
+// GET and in the list, beside root_disk.
+dbTest('work_disk: a box\'s exclusive /work mount, in GET and in the list; null without one', async () => {
+  const volumeId = newVolumeId();
+  const head = newCommitId();
+  const mountId = newMountId();
+  vols.push(volumeId);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+             gateway_host_id, vol_format, commit_seq)
+           VALUES (${volumeId}, ${ORG}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${HOST}, 1, 1)`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${head}, ${volumeId}, ${ORG}, 1, true, 'init', 'system', ${sha('3')}, ${sha('4')}, 1073741824, true)`;
+  await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volumeId}`;
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, state, dirty_bytes,
+             last_commit_id, last_commit_at, base_commit_id, mounted_commit_id, exclusive)
+           VALUES (${mountId}, ${volumeId}, ${ORG}, ${ROOT}, ${HOST}, '/work', 'unflushed', 2048,
+             ${head}, '2026-10-27T00:43:00Z', ${head}, ${head}, true)`;
+  const r = await get(`/v1/sandboxes/${ROOT}`);
+  expect(r.status).toBe(200);
+  expect(r.body.work_disk).toEqual({
+    volume_id: volumeId, mount_id: mountId, path: '/work', state: 'unflushed',
+    saved_at: '2026-10-27T00:43:00.000Z', unsaved_bytes: 2048,
+    warning: {
+      code: 'unflushed',
+      message: "This box's work volume has not finished saving: changes since 2026-10-27 00:43 UTC (2.0 KB) have not reached storage yet and are kept on its host until they do.",
+      detail: null,
+    },
+  });
+  expect(r.body.root_disk?.mount_id).toBe(rootIds.mountId);
+  const plain = await get(`/v1/sandboxes/${PLAIN}`);
+  expect(plain.body).toHaveProperty('work_disk', null);
+  const list = await get('/v1/sandboxes?limit=50');
+  const rows = (list.body.data ?? list.body.sandboxes ?? list.body) as any[];
+  const mine = rows.find((x: any) => x.id === ROOT);
+  expect(mine?.work_disk?.mount_id).toBe(mountId);
+});
