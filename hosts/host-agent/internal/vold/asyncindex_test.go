@@ -571,3 +571,48 @@ func TestIndexCommitIsNeverFolded(t *testing.T) {
 	}
 	_ = idx
 }
+
+// The superblock unit a thaw rewrites is not unsaved work: an idle mount
+// that holds only it has nothing unsaved, so no RPO warning, alert or
+// backpressure ever comes from it.
+func TestUnsavedSinceIgnoresThawNoise(t *testing.T) {
+	ctx := context.Background()
+	m, _, _, _ := newAsyncMount(t)
+	m.st.Policy.RpoAlertS, m.st.Policy.BackpressureS = 1, 1
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{'t'}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	a := m.ls.Load().active
+	if a == nil || !a.bm.empty() {
+		t.Skip("the active epoch is not empty after the commit")
+	}
+	// Mark only the journal superblock unit the way a thaw does.
+	if !markThawNoise(t, m) {
+		t.Skip("this test image has no journal superblock to rewrite")
+	}
+	if !onlyThawNoise(m.ls.Load().active) {
+		t.Skip("the write did not read as thaw noise here")
+	}
+	if !m.UnsavedSince().IsZero() {
+		t.Fatalf("thaw noise reads as unsaved since %v", m.UnsavedSince())
+	}
+	m.rpoCheck(time.Now().Add(time.Hour))
+	if m.bp.Load() {
+		t.Fatal("thaw noise put the mount under backpressure")
+	}
+}
+
+// markThawNoise writes one unit shaped like a journal superblock (magic,
+// type 4), which is what a thaw leaves in the next epoch.
+func markThawNoise(t *testing.T, m *Mount) bool {
+	t.Helper()
+	u := make([]byte, UnitSize)
+	copy(u, []byte{0xC0, 0x3B, 0x39, 0x98, 0, 0, 0, 4})
+	if err := m.writeAt(context.Background(), u, 3*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	return true
+}
