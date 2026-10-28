@@ -948,7 +948,7 @@ impl<R: Remote> Session<'_, R> {
                         // before the new shell draws, so nothing is left half-drawn.
                         $self.term.out.write(TERMINAL_SANE);
                         $self.modes.observe(TERMINAL_SANE);
-                        $self.note(&format!("{} restarted{why}: running processes stopped; /work and your home are kept", b.name));
+                        $self.note(&format!("{} restarted{why}: running processes stopped; your files are kept", b.name));
                     }
                 }
                 if !$self.held.is_empty() {

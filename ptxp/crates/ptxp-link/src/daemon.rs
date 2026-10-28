@@ -514,6 +514,8 @@ pub(crate) struct Session {
     agent_build: Mutex<Option<String>>,
     /// This `/link` stands by while another computer answers the box.
     standby: std::sync::atomic::AtomicBool,
+    /// The box as the open terminals need it (term.rs).
+    pub(crate) terms: super::term::Lifeline,
 }
 
 /// The API client's recorder and the box an event is about.
@@ -575,6 +577,7 @@ impl Session {
             notify,
             live,
             boot: Mutex::default(),
+            terms: Default::default(),
             beating: Default::default(),
             ports_live: Default::default(),
             metrics: OnceLock::new(),
@@ -668,6 +671,11 @@ impl Session {
     /// A transport is in place now (not being prepared).
     pub fn has_transport(&self) -> bool {
         self.transport.borrow().is_some()
+    }
+
+    /// The transport as it changes (an open terminal ends when it does).
+    pub(crate) fn transport_rx(&self) -> watch::Receiver<Option<Transport>> {
+        self.transport.subscribe()
     }
 
     pub async fn current(&self) -> Transport {
@@ -895,6 +903,8 @@ impl Session {
         use std::sync::atomic::Ordering::Relaxed;
         let mut last = Instant::now();
         let mut beat = self.beating.load(Relaxed).then_some(last);
+        // The last heartbeat on this connection (its cadence, for terminals).
+        let mut prev_hb: Option<Instant> = None;
         if path == "/ports" {
             *self.ports_out.lock().unwrap() = Some(out.clone());
             self.ports.lock().unwrap().relayed = None;
@@ -922,6 +932,7 @@ impl Session {
                         }
                         beat = Some(last);
                         self.beating.store(true, Relaxed);
+                        self.terms.beat(&boot, prev_hb.replace(last).map(|p| last.duration_since(p)));
                         self.saw_boot(boot);
                     } else if path == "/ports" {
                         if let Some(m) = PortsMsg::parse(&text) {
@@ -1627,6 +1638,30 @@ pub(crate) async fn bind_local(box_port: u16) -> Option<(u16, Vec<TcpListener>)>
 
 // ── run ──────────────────────────────────────────────────────────────────────
 
+/// Every descriptor past stdio closes on exec (sockets made without
+/// CLOEXEC, a library's own): the open ones as `/dev/fd` lists them, else
+/// every number up to the limit.
+pub(crate) fn close_on_exec_all() {
+    let set = |fd: i32| {
+        // SAFETY: fcntl on a descriptor number; a closed one fails harmlessly.
+        unsafe {
+            let fl = libc::fcntl(fd, libc::F_GETFD);
+            if fl >= 0 && fl & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+            }
+        }
+    };
+    let listed: Option<Vec<i32>> = std::fs::read_dir("/dev/fd").ok().map(|rd| rd.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect());
+    match listed {
+        Some(fds) if !fds.is_empty() => fds.into_iter().filter(|fd| *fd > 2).for_each(set),
+        _ => {
+            // SAFETY: plain query.
+            let max = unsafe { libc::getdtablesize() }.clamp(3, 1 << 20);
+            (3..max).for_each(set);
+        }
+    }
+}
+
 /// Run until killed: write the pidfile, keep /ports and /link connected
 /// (each reconnects on its own with backoff; a 401/403/404 re-prepares),
 /// bind every box port on 127.0.0.1 and ::1 (same port, else the next
@@ -1791,6 +1826,13 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     if gone {
         log(&format!("{} is gone: the link stops", b.name));
     }
+    // Open terminals first, each told why (attach reconnects at once, to the
+    // new build's endpoint): nothing is left to an exec to tear down.
+    let why = if reexec { format!("the link to {} restarts as a new build", b.name) } else { format!("the link to {} stopped", b.name) };
+    if s.terms.open() > 0 {
+        log(&format!("ending {} open terminal(s): {why}", s.terms.open()));
+    }
+    s.terms.close_all(&why, Duration::from_secs(2)).await;
     channels.iter().for_each(JoinHandle::abort);
     s.stop_all();
     if reexec {
@@ -1799,6 +1841,9 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(build_file(&b.name));
         if let Some(e) = &exe {
             use std::os::unix::process::CommandExt;
+            // No socket of this process survives into the new build, where
+            // nothing would read it (a window on it would wait forever).
+            close_on_exec_all();
             let err = std::process::Command::new(e).args(std::env::args_os().skip(1)).exec();
             log(&format!("restarting as the new build failed: {err}"));
         }

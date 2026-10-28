@@ -24,8 +24,12 @@ pub const PORTS_POLL_MS: u64 = 100;
 /// The agent's app-level heartbeat on /ports and /link (`{"hb":"<boot id>"}`).
 /// WebSocket pings alone never see a box behind the preview edge restart:
 /// live, after a cold resize, the computer's leg stayed up with its pings
-/// answered for minutes, and the link never redialled.
-pub const HEARTBEAT_MS: u64 = 15_000;
+/// answered for minutes, and the link never redialled. Every 5 s, so an open
+/// terminal learns its box is gone within 15 s (term.rs); agents before
+/// this beat every 15 s.
+pub const HEARTBEAT_MS: u64 = 5_000;
+/// What agents before 5 s beats send at (a limit must allow for them).
+pub const HEARTBEAT_OLD_MS: u64 = 15_000;
 /// The daemon's heartbeat on /link (`{"hb":"computer"}`): /mac on the box
 /// fails at once after [`crate::macfs::Opts::quiet_limit`] without one.
 pub const COMPUTER_BEAT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -33,7 +37,8 @@ pub const COMPUTER_BEAT: std::time::Duration = std::time::Duration::from_secs(2)
 /// every request through the box's agent fails at once.
 pub const COMPUTER_QUIET: std::time::Duration = std::time::Duration::from_secs(7);
 /// No heartbeat for this long on a connection that had one: the box is gone.
-pub const HEARTBEAT_LIMIT_MS: u64 = 3 * HEARTBEAT_MS;
+/// Three beats of any agent, old or new.
+pub const HEARTBEAT_LIMIT_MS: u64 = 3 * HEARTBEAT_OLD_MS;
 
 /// `/link` closed for a newer one from the same client (the same computer
 /// and config: its pidfile lock allows one daemon, so the older connection is

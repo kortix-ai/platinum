@@ -848,6 +848,32 @@ async fn a_reconnect_resumes_at_the_byte_and_says_when_the_box_restarted() {
     assert_eq!(done(h).await.unwrap(), 0);
 }
 
+/// The link daemon ends a window's stream when the machine restarts or the
+/// link is prepared again (close 1012): the window reconnects on its own,
+/// to its held session when it survived, else to a fresh one with a note.
+#[tokio::test]
+async fn a_stream_the_link_ends_1012_reconnects_to_the_held_session_or_a_fresh_one() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend([Mode::Held(100), Mode::Held(106), Mode::Held(0)]);
+    let h = r.start(AttachOpts::default());
+    let Ev::Init(0, _) = r.next().await else { panic!() };
+    r.until_out("drawn0").await;
+    // The link was prepared again; the session survived.
+    r.ctl(0, Ctl::Close(1012)).await;
+    let Ev::Init(1, init) = r.next().await else { panic!() };
+    assert!(init.contains("--from 106"), "{init}");
+    r.until_out("drawn1").await;
+    assert!(!r.out.text().contains("restarted"));
+    // The machine restarted: its session is gone.
+    r.ctl(1, Ctl::Close(1012)).await;
+    let Ev::Init(2, _) = r.next().await else { panic!() };
+    r.until_out("drawn2").await;
+    assert!(r.out.text().contains("main restarted: running processes stopped; your files are kept"), "{:?}", r.out.text());
+    r.ctl(2, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
+    r.ctl(2, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
 // ── the new-window gate ──────────────────────────────────────────────────────
 
 mod gate {

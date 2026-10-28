@@ -1221,6 +1221,190 @@ async fn a_dropped_terminal_hangs_up_its_shell() {
     h.abort();
 }
 
+/// Output until the close frame: (output, code, reason).
+async fn until_closed(ws: &mut ptxp_api::ws::Ws, within: Duration) -> (String, u16, String) {
+    let mut out = Vec::new();
+    let end = tokio::time::Instant::now() + within;
+    loop {
+        match tokio::time::timeout_at(end, ws.next()).await.expect("the terminal ended in time") {
+            Some(Ok(Message::Binary(b))) => out.extend_from_slice(&b),
+            Some(Ok(Message::Text(t))) => out.extend_from_slice(t.as_bytes()),
+            Some(Ok(Message::Close(f))) => {
+                let (code, reason) = f.map(|f| (u16::from(f.code), f.reason.to_string())).unwrap_or((1005, String::new()));
+                return (String::from_utf8_lossy(&out).into_owned(), code, reason);
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(_)) | None => return (String::from_utf8_lossy(&out).into_owned(), 1006, String::new()),
+        }
+    }
+}
+
+/// Output until `want` shows (the shell is there).
+async fn until_out(ws: &mut ptxp_api::ws::Ws, want: &str) {
+    let mut out = String::new();
+    while !out.contains(want) {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await.expect("the shell answers") {
+            Some(Ok(Message::Binary(b))) => out.push_str(&String::from_utf8_lossy(&b)),
+            Some(Ok(Message::Text(t))) => out.push_str(&t),
+            Some(Ok(_)) => {}
+            other => panic!("the terminal ended early: {other:?} after {out:?}"),
+        }
+    }
+}
+
+/// The preview proxy after the box behind it went away without a close: it
+/// answered the upgrade (and the shell's first bytes, before), answers every
+/// ping itself, and never sends or closes again (prod 2026-10-28, main2).
+async fn ponging_edge() -> std::net::SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else { return };
+                let _ = ws.send(Message::Binary(b"$ ".to_vec().into())).await;
+                // Reading answers pings; nothing else ever comes.
+                while let Some(Ok(_)) = ws.next().await {}
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            });
+        }
+    });
+    addr
+}
+
+fn edge_session(addr: std::net::SocketAddr) -> Arc<Session> {
+    let s = session(Path::new("/"), LinkPolicy::default());
+    s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
+    s
+}
+
+async fn edge_term(s: &Arc<Session>) -> (ptxp_api::ws::LinkTerm, tempfile::TempDir, tokio::task::JoinHandle<()>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (l, token, ep) = super::term::bind(&dir.path().join("link-main.term")).await.unwrap();
+    let t = ptxp_api::ws::LinkTerm { port: l.local_addr().unwrap().port(), token: token.clone() };
+    let s2 = s.clone();
+    let h = tokio::spawn(async move {
+        let _ep = ep;
+        super::term::serve(s2, l, token).await
+    });
+    (t, dir, h)
+}
+
+/// The link prepared again under an open terminal (a restarted box answers a
+/// new secret only): the terminal ends at once, 1012 with the reason, so the
+/// window reconnects instead of waiting on a stream nothing serves.
+#[tokio::test]
+async fn a_terminal_ends_when_the_link_transport_is_replaced_mid_stream() {
+    let rig = agent_rig().await;
+    let (s, t, _dir, h) = term_rig(&rig, true).await;
+    let mut ws = open_term(&t, &t.token, "").await.unwrap();
+    ws.send(Message::Text("echo up-$((40+2))\n".into())).await.unwrap();
+    until_out(&mut ws, "up-42").await;
+    assert_eq!(s.terms.open(), 1);
+    let t0 = std::time::Instant::now();
+    s.set_transport(Some(transport(rig.addr, "a-new-secret")));
+    let (_, code, reason) = until_closed(&mut ws, Duration::from_secs(3)).await;
+    assert_eq!(code, 1012, "{reason}");
+    assert!(reason.contains("prepared again"), "{reason}");
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    // Dropped (being prepared) ends it just the same.
+    let rig2 = agent_rig().await;
+    let (s2, t2, _dir2, h2) = term_rig(&rig2, true).await;
+    let mut ws2 = open_term(&t2, &t2.token, "").await.unwrap();
+    ws2.send(Message::Text("echo two\n".into())).await.unwrap();
+    until_out(&mut ws2, "two").await;
+    s2.invalidate(&transport(rig2.addr, SECRET));
+    let (_, code, _) = until_closed(&mut ws2, Duration::from_secs(3)).await;
+    assert_eq!(code, 1012);
+    for _ in 0..100 {
+        if s.terms.open() == 0 && s2.terms.open() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!((s.terms.open(), s2.terms.open()), (0, 0));
+    h.abort();
+    h2.abort();
+}
+
+/// A box that died without closing, behind a proxy that still answers the
+/// relay's pings: the agent's heartbeat going quiet ends the terminal; while
+/// it beats, the terminal stays.
+#[tokio::test]
+async fn a_box_side_that_dies_without_closing_ends_its_terminal_on_the_quiet_heartbeat() {
+    let edge = ponging_edge().await;
+    let s = edge_session(edge);
+    let (t, _dir, h) = edge_term(&s).await;
+    s.terms.beat("boot-a", Some(Duration::from_millis(100)));
+    let mut ws = open_term(&t, &t.token, "").await.unwrap();
+    // Beating: kept well past the quiet limit (300 ms here).
+    for _ in 0..12 {
+        s.terms.beat("boot-a", Some(Duration::from_millis(100)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(1), ws.next()).await.map_or(true, |m| matches!(m, Some(Ok(Message::Binary(_))))), "a beating box keeps its terminal");
+    let t0 = std::time::Instant::now();
+    let (_, code, reason) = until_closed(&mut ws, Duration::from_secs(5)).await;
+    assert_eq!(code, 1012, "{reason}");
+    assert!(reason.contains("stopped answering"), "{reason}");
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    h.abort();
+}
+
+/// The box restarted (a new boot id on the link): every terminal of the old
+/// boot ends at once, whatever its own connection still looks like.
+#[tokio::test]
+async fn a_new_boot_id_ends_the_terminals_of_the_old_boot() {
+    let edge = ponging_edge().await;
+    let s = edge_session(edge);
+    let (t, _dir, h) = edge_term(&s).await;
+    s.terms.beat("boot-a", None);
+    let mut a = open_term(&t, &t.token, "").await.unwrap();
+    let mut b = open_term(&t, &t.token, "").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    s.terms.beat("boot-b", None);
+    for ws in [&mut a, &mut b] {
+        let (_, code, reason) = until_closed(ws, Duration::from_secs(2)).await;
+        assert_eq!(code, 1012);
+        assert_eq!(reason, "test restarted");
+    }
+    h.abort();
+}
+
+/// A re-exec (a new build) or a stop: every open terminal is told first (1012,
+/// why), and no descriptor of this process survives the exec.
+#[tokio::test]
+async fn a_reexec_ends_every_open_terminal_and_keeps_no_socket() {
+    let rig = agent_rig().await;
+    let (s, t, _dir, h) = term_rig(&rig, true).await;
+    let mut wss = Vec::new();
+    for i in 0..3 {
+        let mut ws = open_term(&t, &t.token, "").await.unwrap();
+        ws.send(Message::Text(format!("echo win-{i}-$((1+1))\n").into())).await.unwrap();
+        until_out(&mut ws, &format!("win-{i}-2")).await;
+        wss.push(ws);
+    }
+    assert_eq!(s.terms.open(), 3);
+    let t0 = std::time::Instant::now();
+    s.terms.close_all("the link to test restarts as a new build", Duration::from_secs(2)).await;
+    assert_eq!(s.terms.open(), 0, "close_all waits for the closes to go out");
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    for ws in &mut wss {
+        let (_, code, reason) = until_closed(ws, Duration::from_secs(2)).await;
+        assert_eq!((code, reason.as_str()), (1012, "the link to test restarts as a new build"));
+    }
+    // A socket made without CLOEXEC (dup clears it) closes on exec too.
+    let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // SAFETY: dup and fcntl on our own descriptor.
+    let fd = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(&sock)) };
+    assert!(fd > 2 && unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC == 0);
+    super::daemon::close_on_exec_all();
+    assert!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC != 0);
+    unsafe { libc::close(fd) };
+    h.abort();
+}
+
 /// After a box restart the edge answers the upgrade itself and closes with
 /// 1011: those connections are failures, and the link is prepared again.
 #[tokio::test]
