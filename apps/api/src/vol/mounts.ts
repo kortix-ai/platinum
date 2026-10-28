@@ -19,6 +19,7 @@ import { VOL_V_ASYNC_INDEX, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_INLIN
 import { hostVolV } from './fastack';
 import { boolField } from './validate';
 import { directoryMatters, throwIfElsewhere, volumeElsewhere } from './directory';
+import { newsToMount, shownJoins, shownSeq } from './staleSql';
 import { parseShare, parseShareFallback, requestedShare, type ShareFallback, type ShareMode } from './nodeShare';
 import { nodeBootEntry, nodeShareColumns, releaseReplicasOf, type VolShareMount } from './nodeReplicas';
 
@@ -1254,44 +1255,22 @@ export const mountDurability = (_m: Pick<MountRow, 'readOnly' | 'shareEffective'
  * a merge of only its own side commits are not news to it (the platform
  * leaves mounted_commit_id on the attach commit across fast commits, and a
  * merge brings the mount to the merged head in place). What it shows is the
- * later of mounted_commit_id and sub_current_commit_id (a sub_path mount
- * whose subtree no later change reached). A mount pinned to a ref, a
+ * latest of mounted_commit_id, sub_current_commit_id (a sub_path mount whose
+ * subtree no later change reached) and the head commit its own last commit
+ * shows (staleSql.ts ownShownJoin), which keeps the walk short for a busy
+ * writer that never moves mounted_commit_id. A mount pinned to a ref, a
  * node-shared mount (it shows the host's live replica) and an ended mount are
  * never stale. A mounted commit the head chain does not hold is not provably
- * current, so it reads as stale. One query for the whole set.
+ * current, so it reads as stale.
  *
- * The mount's newest fast commit on the head (last_commit_id, in its current
- * generation) is also a point it shows: a fast commit only lands when the
- * writer's base is the head, so the head at that seq is the mount's own tree.
- * Only commits after it are looked at, which keeps the walk short for a busy
- * writer that never moves mounted_commit_id. A side commit as last_commit_id
- * gives no such point, and the walk starts from what the mount shows.
+ * One query looks at the first STALE_PROBE head commits after what each
+ * mount shows, which settles nearly every mount; only a mount with that many
+ * of its own commits there and no news among them is walked to the head.
  */
 export async function staleMountIds(rows: MountRow[], ex: Tx = db): Promise<Set<string>> {
-  const ids = staleCandidates(rows);
-  if (!ids.length) return new Set();
-  const found = await ex.execute(sql`
-    SELECT m.id FROM volume_mounts m
-      JOIN volumes v ON v.id = m.volume_id
-      LEFT JOIN volume_commits mc ON mc.id = m.mounted_commit_id AND mc.volume_id = m.volume_id AND mc.on_head
-      LEFT JOIN volume_commits sc ON sc.id = m.sub_current_commit_id AND sc.volume_id = m.volume_id AND sc.on_head
-      LEFT JOIN volume_commits lc ON lc.id = m.last_commit_id AND lc.volume_id = m.volume_id AND lc.on_head
-                                 AND lc.mount_id = m.id AND lc.kind = 'fast' AND lc.generation = m.generation
-     WHERE m.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
-       AND v.head_commit_id IS DISTINCT FROM m.mounted_commit_id
-       AND v.head_commit_id IS DISTINCT FROM m.sub_current_commit_id
-       AND v.head_commit_id IS DISTINCT FROM lc.id
-       AND (mc.seq IS NULL OR EXISTS (
-         SELECT 1 FROM volume_commits c
-          WHERE c.volume_id = m.volume_id AND c.on_head
-            AND c.seq > GREATEST(mc.seq, COALESCE(sc.seq, 0), COALESCE(lc.seq, 0))
-            AND c.mount_id IS DISTINCT FROM m.id
-            AND NOT (c.kind = 'merge' AND jsonb_array_length(c.merged_from) > 0 AND NOT EXISTS (
-              SELECT 1 FROM jsonb_array_elements_text(c.merged_from) AS f(id)
-                LEFT JOIN volume_commits s ON s.id = f.id
-               WHERE s.mount_id IS DISTINCT FROM m.id))))
-  `) as Array<{ id: string }>;
-  return new Set(found.map((r) => r.id));
+  const probe = await staleProbe(staleCandidates(rows), ex);
+  if (probe.open.length) for (const id of await staleWalk(probe.open, ex)) probe.stale.add(id);
+  return probe.stale;
 }
 
 /** The mounts staleMountIds asks the database about; the rest are never stale. */
@@ -1299,25 +1278,82 @@ function staleCandidates(rows: MountRow[]): string[] {
   return rows.filter((m) => !m.unmountedAt && !m.pinnedCommitId && m.shareEffective !== 'node' && m.mountedCommitId).map((m) => m.id);
 }
 
+/** How many head commits after what a mount shows staleProbe looks at. */
+const STALE_PROBE = 64;
+
 /**
- * staleMountIds for a mount read, capped at 2 s. Every sandbox and volume read
- * carries it (GET /v1/sandboxes/:id, fork and clone among them), so a slow
- * lookup must not hold the read, or its pool connection, for the whole
- * statement_timeout. A lookup that fails or runs past the cap reads as not
- * stale, with a warning, instead of failing the read: nothing acts on
+ * The first STALE_PROBE head commits after what each mount shows: news among
+ * them is stale, fewer than that and none is not stale, and a full window of
+ * the mount's own commits leaves it open for staleWalk.
+ */
+async function staleProbe(ids: string[], ex: Tx): Promise<{ stale: Set<string>; open: string[] }> {
+  const stale = new Set<string>();
+  const open: string[] = [];
+  if (!ids.length) return { stale, open };
+  const found = await ex.execute(sql`
+    SELECT m.id, mc.seq IS NULL AS lost, p.n, p.news FROM volume_mounts m
+      JOIN volumes v ON v.id = m.volume_id
+      ${shownJoins}
+      LEFT JOIN LATERAL (
+        SELECT count(*)::int AS n, COALESCE(bool_or(w.news), false) AS news FROM (
+          SELECT ${newsToMount} AS news FROM volume_commits c
+           WHERE c.volume_id = m.volume_id AND c.on_head AND c.seq > ${shownSeq}
+           ORDER BY c.seq LIMIT ${sql.raw(String(STALE_PROBE))}) w
+      ) p ON true
+     WHERE m.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
+       AND v.head_commit_id IS DISTINCT FROM m.mounted_commit_id
+       AND v.head_commit_id IS DISTINCT FROM m.sub_current_commit_id
+  `) as Array<{ id: string; lost: boolean; n: number; news: boolean }>;
+  for (const r of found) {
+    if (r.lost || r.news) stale.add(r.id);
+    else if (Number(r.n) >= STALE_PROBE) open.push(r.id);
+  }
+  return { stale, open };
+}
+
+/** The mounts (left open by staleProbe) with news anywhere after what they show. */
+async function staleWalk(ids: string[], ex: Tx): Promise<string[]> {
+  const found = await ex.execute(sql`
+    SELECT m.id FROM volume_mounts m
+      ${shownJoins}
+     WHERE m.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
+       AND EXISTS (
+         SELECT 1 FROM volume_commits c
+          WHERE c.volume_id = m.volume_id AND c.on_head AND c.seq > ${shownSeq} AND ${newsToMount})
+  `) as Array<{ id: string }>;
+  return found.map((r) => r.id);
+}
+
+/**
+ * staleMountIds for a mount read. Every sandbox and volume read carries it
+ * (GET /v1/sandboxes/:id, fork and clone among them). The probe is one
+ * bounded statement; the walk a mount left open can run long, so it runs
+ * capped at 2 s and must not hold the read, or its pool connection, for the
+ * whole statement_timeout. A lookup that fails or runs past the cap reads as
+ * not stale, with a warning, instead of failing the read: nothing acts on
  * `stale`, it only tells a caller a pull would bring news.
  */
 async function staleForRead(rows: MountRow[]): Promise<Set<string>> {
-  if (!staleCandidates(rows).length) return new Set();
+  const ids = staleCandidates(rows);
+  if (!ids.length) return new Set();
+  let probe: { stale: Set<string>; open: string[] };
   try {
-    return await db.transaction(async (tx) => {
-      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
-      return staleMountIds(rows, tx);
-    });
+    probe = await staleProbe(ids, db);
   } catch (e) {
-    console.warn(`[vol] stale lookup failed, mounts read as not stale (${rows.length} mount(s), first ${rows[0]?.id}): ${(e as Error)?.message ?? e}`);
+    console.warn(`[vol] stale lookup failed, mounts read as not stale (${ids.length} mount(s), first ${ids[0]}): ${(e as Error)?.message ?? e}`);
     return new Set();
   }
+  if (!probe.open.length) return probe.stale;
+  try {
+    const walked = await db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
+      return staleWalk(probe.open, tx);
+    });
+    for (const id of walked) probe.stale.add(id);
+  } catch (e) {
+    console.warn(`[vol] stale walk failed, mounts read as not stale (${probe.open.length} mount(s), first ${probe.open[0]}): ${(e as Error)?.message ?? e}`);
+  }
+  return probe.stale;
 }
 
 export function serializeMount(m: MountRow, volumeName: string | null, stale = false) {

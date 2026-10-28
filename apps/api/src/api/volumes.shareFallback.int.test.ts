@@ -7,7 +7,7 @@
 // Drives the real attach and read routes and the real commit path against real
 // Postgres; a stand-in host agent completes every command.
 
-import { afterAll, beforeAll, expect } from 'bun:test';
+import { afterAll, beforeAll, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
@@ -316,10 +316,11 @@ async function onHead(volumeId: string, c: { kind: string; mountId?: string | nu
   if (c.mountId && c.kind === 'fast') await pg`UPDATE volume_mounts SET last_commit_id = ${id} WHERE id = ${c.mountId}`;
   return id;
 }
-async function sideOf(volumeId: string, mountId: string | null): Promise<string> {
+async function sideOf(volumeId: string, mountId: string | null, o: { base?: string; generation?: number } = {}): Promise<string> {
   const id = newCommitId();
-  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, mount_id, image_sha, index_sha, size_bytes)
-           VALUES (${id}, ${volumeId}, ${ORG}, NULL, false, 'side', ${mountId ? 'sandbox' : 'system'}, ${mountId}, ${sha('8')}, ${sha('9')}, 1)`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, mount_id, generation, base_id, image_sha, index_sha, size_bytes)
+           VALUES (${id}, ${volumeId}, ${ORG}, NULL, false, 'side', ${mountId ? 'sandbox' : 'system'}, ${mountId}, ${o.generation ?? null}, ${o.base ?? null},
+                   ${sha('8')}, ${sha('9')}, 1)`;
   return id;
 }
 
@@ -353,8 +354,9 @@ dbTest('stale counts only commits after the mount\'s newest fast commit on the h
   await onHead(v.id, { kind: 'fast', mountId: m.id, generation: gen });
   expect(await stale()).toBe(false);
 
-  // A fast commit from an earlier generation of the mount is not a point it
-  // shows now: the walk starts from mounted_commit_id and finds the foreign commits.
+  // A fast commit from an earlier generation of the mount (not the one a
+  // memory resume still runs) is not a point it shows now: the walk starts
+  // from mounted_commit_id and finds the foreign commits.
   await pg`UPDATE volume_mounts SET generation = ${gen + 1} WHERE id = ${m.id}`;
   await onHead(v.id, { kind: 'fast', mountId: m.id, generation: gen });
   expect(await stale()).toBe(true);
@@ -376,30 +378,112 @@ dbTest('stale with a side commit as the mount\'s last commit falls back to the w
   expect((await readMount(s, '/home')).stale).toBe(true);
 }, 30_000);
 
-dbTest('a stale lookup that cannot finish in 2 s reads as not stale instead of holding or failing the read', async () => {
+dbTest('stale for an own side commit is judged from its base: what the mount shows is that base and its own changes', async () => {
   const v = await makeVolume('git');
   const s = await sandbox(hostA);
   const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
+  const gen = m.generation as number;
+  const stale = async () => (await readMount(s, '/home')).stale;
+  // A drive sync handed it a foreign commit; it committed on top of it.
+  await onHead(v.id, { kind: 'api' });
+  const fast = await onHead(v.id, { kind: 'fast', mountId: m.id, generation: gen });
+  expect(await stale()).toBe(false);
+  // Its next commit met a busy volume and was queued; a merge of it is the
+  // newest head commit and last_commit_id names the side commit.
+  const side = await sideOf(v.id, m.id, { base: fast, generation: gen });
+  await pg`UPDATE volume_mounts SET last_commit_id = ${side} WHERE id = ${m.id}`;
+  await onHead(v.id, { kind: 'merge', mergedFrom: [side] });
+  expect(await stale()).toBe(false);
+  // The next one is based on that side commit: followed to the head commit its chain started from.
+  const side2 = await sideOf(v.id, m.id, { base: side, generation: gen });
+  await pg`UPDATE volume_mounts SET last_commit_id = ${side2} WHERE id = ${m.id}`;
+  await onHead(v.id, { kind: 'merge', mergedFrom: [side2] });
+  expect(await stale()).toBe(false);
+  // Another writer's commit after its base is news.
+  await onHead(v.id, { kind: 'api' });
+  expect(await stale()).toBe(true);
+}, 30_000);
+
+dbTest('stale counts a memory-resumed mount\'s commits of the generation it still runs', async () => {
+  const v = await makeVolume('git');
+  const s = await sandbox(hostA);
+  const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
+  const gen = m.generation as number;
+  await onHead(v.id, { kind: 'api' });
+  // The start re-pointed the row to gen + 1 (prev_generation = gen) and the
+  // resumed guest still commits as gen until its mounted report lands.
+  await pg`UPDATE volume_mounts SET generation = ${gen + 1}, prev_generation = ${gen} WHERE id = ${m.id}`;
+  await onHead(v.id, { kind: 'fast', mountId: m.id, generation: gen });
+  expect((await readMount(s, '/home')).stale).toBe(false);
+  await onHead(v.id, { kind: 'api' });
+  expect((await readMount(s, '/home')).stale).toBe(true);
+}, 30_000);
+
+dbTest('volume health counts a mount behind from the same point as its stale', async () => {
+  const v = await makeVolume('git');
+  const s = await sandbox(hostA);
+  const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
+  const health = async () => {
+    const h = await (await app.request(`/v1/volumes/${v.id}/health?probe=false`)).json() as any;
+    const it = h.mounts.items.find((i: any) => i.mount_id === m.id);
+    return [it.stale, it.commits_behind, (await readMount(s, '/home')).stale];
+  };
+  await onHead(v.id, { kind: 'api' });
+  expect(await health()).toEqual([true, 1, true]);
+  await onHead(v.id, { kind: 'fast', mountId: m.id, generation: m.generation });
+  expect(await health()).toEqual([false, 0, false]);
+  await onHead(v.id, { kind: 'api' });
+  await onHead(v.id, { kind: 'api' });
+  expect(await health()).toEqual([true, 2, true]);
+}, 30_000);
+
+// Own commits that give no point the mount shows (no generation: a host from
+// before generations), more of them than the probe looks at.
+async function ownWithoutPoint(volumeId: string, mountId: string, n: number) {
+  for (let i = 0; i < n; i++) await onHead(volumeId, { kind: 'fast', mountId, generation: null });
+}
+
+dbTest('stale past the probe window: news after many own commits is found, and none reads as not stale', async () => {
+  const v = await makeVolume('git');
+  const s = await sandbox(hostA);
+  const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
+  await ownWithoutPoint(v.id, m.id, 70);
+  expect((await readMount(s, '/home')).stale).toBe(false);
+  await onHead(v.id, { kind: 'api' });
+  await ownWithoutPoint(v.id, m.id, 3);
+  expect((await readMount(s, '/home')).stale).toBe(true);
+  const { staleMountIds } = await import('../vol/mounts');
+  const [row] = await pg`SELECT * FROM volume_mounts WHERE id = ${m.id}`;
+  expect([...await staleMountIds([{ ...row, unmountedAt: null, pinnedCommitId: null, shareEffective: row!.share_effective, mountedCommitId: row!.mounted_commit_id } as any])]).toEqual([m.id]);
+}, 60_000);
+
+dbTest('a stale walk that cannot finish in 2 s reads as not stale instead of holding or failing the read', async () => {
+  const v = await makeVolume('git');
+  const s = await sandbox(hostA);
+  const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
+  await ownWithoutPoint(v.id, m.id, 70);
   await onHead(v.id, { kind: 'api' });
   expect((await readMount(s, '/home')).stale).toBe(true);
 
-  // Another session holds volume_commits for 8 s: the lookup cannot read it.
-  let locked!: () => void;
-  const held = new Promise<void>((r) => { locked = r; });
-  const holder = pg.begin(async (tx) => {
-    await tx`LOCK TABLE volume_commits IN ACCESS EXCLUSIVE MODE`;
-    locked();
-    await Bun.sleep(8_000);
-  });
-  await held;
+  // The walk past the probe window runs 4 s inside its transaction.
+  const { db } = await import('../db/client');
+  const { sql } = await import('drizzle-orm');
+  const real = db.transaction.bind(db);
+  const spy = spyOn(db, 'transaction').mockImplementation(((fn: (tx: any) => Promise<unknown>) => real(async (tx: any) => {
+    let calls = 0;
+    return fn(new Proxy(tx, {
+      get: (t, p, r) => p !== 'execute' ? Reflect.get(t, p, r) : async (q: any) => {
+        const out = await t.execute(q);
+        if (calls++ === 0) await t.execute(sql`SELECT pg_sleep(4)`);
+        return out;
+      },
+    }));
+  })) as any);
   try {
-    const { mountsWithNames } = await import('../vol/mounts');
-    const { eq } = await import('drizzle-orm');
-    const { volumeMounts } = await import('../db/schema');
     const t0 = Date.now();
-    const [row] = await mountsWithNames(eq(volumeMounts.id, m.id));
-    expect(Date.now() - t0).toBeLessThan(5_000);
-    expect([row!.id, row!.stale]).toEqual([m.id, false]);
-  } finally { await holder; }
+    expect((await readMount(s, '/home')).stale).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(3_500);
+    expect(spy).toHaveBeenCalledTimes(1);
+  } finally { spy.mockRestore(); }
   expect((await readMount(s, '/home')).stale).toBe(true);
 }, 30_000);
