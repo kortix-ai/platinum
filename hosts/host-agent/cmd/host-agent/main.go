@@ -5882,11 +5882,8 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		vmGpuAssignments[sandboxID] = assigned
 		vmGpuAssignmentsMu.Unlock()
 	}
-	cmd := launchCH(sandboxID, cpu, ramMb, args)
-	chLog := openLogShared(jailDir, "ch.log")
-	cmd.Stdout, cmd.Stderr = chLog, chLog
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	cmd, err := startCH(sandboxID, cpu, ramMb, args, openLogShared(jailDir, "ch.log"))
+	if err != nil {
 		// The vmEntry isn't tracked until below, so watchCHExit() won't run to
 		// reap these — release everything startVM acquired above, or a failed CH
 		// start leaks the GPU BDF forever.

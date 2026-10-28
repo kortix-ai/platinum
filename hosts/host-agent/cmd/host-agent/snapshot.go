@@ -546,11 +546,8 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		"--seccomp", "true",
 	}
 	_ = vsockCid
-	cmd := launchCH(sandboxID, snapCpu, snapRamMb, args)
-	chLog := openLogShared(jailDir, "ch.log")
-	cmd.Stdout, cmd.Stderr = chLog, chLog
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	cmd, err := startCH(sandboxID, snapCpu, snapRamMb, args, openLogShared(jailDir, "ch.log"))
+	if err != nil {
 		if tapName != "" {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
@@ -1092,15 +1089,12 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		"--restore", "source_url=file://" + cloneSnapDir + ",memory_restore_mode=ondemand",
 		"--seccomp", "true",
 	}
-	cmd := launchCH(sandboxID, cpu, ramMb, args)
-	chLog := openLogShared(jailDir, "ch.log")
-	cmd.Stdout, cmd.Stderr = chLog, chLog
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Provenance for the kill gate, written before the guest can fault.
 	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
 	}
-	if err := cmd.Start(); err != nil {
+	cmd, err := startCH(sandboxID, cpu, ramMb, args, openLogShared(jailDir, "ch.log"))
+	if err != nil {
 		clearUFFDSessionMarker(jailDir)
 		teardownTAP(tapName)
 		releaseIP(ipOct)

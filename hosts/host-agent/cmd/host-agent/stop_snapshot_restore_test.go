@@ -1259,19 +1259,19 @@ func TestResumedMemoryImageIsNeverRestoredAgain(t *testing.T) {
 
 // The resume must consume the image before cloud-hypervisor exists (resume=true
 // runs the vCPUs without waiting for our ch-remote call), and may undo it only
-// when the process never started.
+// when CH never ran: startCH's error means the exec failed or systemd refused the
+// scope on every attempt, and both happen before CH could read the image.
 func TestResumeConsumesTheMemoryImageBeforeTheHypervisorStarts(t *testing.T) {
 	body := funcBody(t, readSource(t, "pause.go"), "func loadAndResumeLocked(")
 	diskOnly := strings.Index(body, "if meta.DiskOnly {")
 	consume := strings.Index(body, "consumeStopSnapMemoryImage(snapDir)")
-	launch := strings.Index(body, "launchCH(")
-	start := strings.Index(body, "cmd.Start()")
+	launch := strings.Index(body, "startCH(")
 	undo := strings.Index(body, "undoConsume()")
-	if diskOnly < 0 || consume < 0 || launch < 0 || start < 0 || undo < 0 {
-		t.Fatalf("anchors moved: diskOnly=%d consume=%d launch=%d start=%d undo=%d", diskOnly, consume, launch, start, undo)
+	if diskOnly < 0 || consume < 0 || launch < 0 || undo < 0 {
+		t.Fatalf("anchors moved: diskOnly=%d consume=%d launch=%d undo=%d", diskOnly, consume, launch, undo)
 	}
-	if !(diskOnly < consume && consume < launch && launch < start && start < undo) {
-		t.Fatalf("memory image is not consumed before CH starts: diskOnly=%d consume=%d launch=%d start=%d undo=%d", diskOnly, consume, launch, start, undo)
+	if !(diskOnly < consume && consume < launch && launch < undo) {
+		t.Fatalf("memory image is not consumed before CH starts: diskOnly=%d consume=%d launch=%d undo=%d", diskOnly, consume, launch, undo)
 	}
 	if strings.Count(body, "undoConsume()") != 1 {
 		t.Fatal("the consumed image may only be restored on the exec-failure branch")
