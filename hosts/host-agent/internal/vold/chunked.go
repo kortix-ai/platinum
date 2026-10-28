@@ -8,9 +8,15 @@ import "context"
 // (volimg.FormatChunked, Policy.Format).
 const FormatChunked = 2
 
+// epochChunksMax bounds the chunks an epoch remembers across commit tries
+// (about 100 B each): some 32 GiB of new data at the average chunk.
+const epochChunksMax = 1 << 20
+
 // writeChunked stores a format 2 commit's changed blocks through the chunk
 // writer. A changed block that composed back to its base's sha is already
 // stored (its base reaches it, recipe or whole), and a hole needs nothing.
+// A retry reuses the chunks earlier tries stored: the epoch keeps its commit
+// id, and the writer claims each one's pack again before it reuses it.
 func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap, dirty []int64, files []FileExtents) (ChunkedResult, error) {
 	blocks := map[int64]Sha{}
 	bases := map[int64]Sha{}
@@ -26,10 +32,24 @@ func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap
 		return ChunkedResult{}, nil
 	}
 	pin := &layerSet{frozen: []*epoch{e}, base: base}
-	return m.d.cfg.Chunks.WriteChunked(m.d.format(ctx, FormatChunked), ChunkedReq{
+	res, err := m.d.cfg.Chunks.WriteChunked(m.d.format(ctx, FormatChunked), ChunkedReq{
 		Org: m.org(), VolumeID: m.st.VolumeID, CommitID: e.commitID,
 		Image:  view{ls: pin, br: m},
 		Dirty:  func(u int64) bool { return e.bm.state(u) != unitNone || e.replay.Has(u) },
 		Blocks: blocks, Base: bases, Files: files,
+		Known: func(s Sha) (ChunkRef, bool) {
+			r, ok := e.chunks[s]
+			return r, ok
+		},
 	})
+	if len(res.Stored) > 0 && e.chunks == nil {
+		e.chunks = make(map[Sha]ChunkRef, len(res.Stored))
+	}
+	for _, r := range res.Stored {
+		if len(e.chunks) >= epochChunksMax {
+			break
+		}
+		e.chunks[r.Sha] = r
+	}
+	return res, err
 }

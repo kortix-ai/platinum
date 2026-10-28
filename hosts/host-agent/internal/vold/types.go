@@ -724,6 +724,8 @@ type ChunkedReq struct {
 	Base   map[int64]Sha
 	// Files are the commit's changed regular files (IndexResult.Files).
 	Files []FileExtents
+	// Known looks up a chunk an earlier try of this commit stored.
+	Known func(Sha) (ChunkRef, bool)
 }
 
 // ChunkedResult describes a format 2 write.
@@ -732,6 +734,15 @@ type ChunkedResult struct {
 	NewChunks, DedupChunks, WaitedChunks, CatalogErrors int
 	NewBytes, UploadedBytes                             int64
 	PlanMs, WaitMs                                      int64
+	// Stored are the chunks the write stored, set even when it fails.
+	Stored []ChunkRef
+}
+
+// ChunkRef is where a format 2 write stored one chunk (volimg.ChunkRef).
+type ChunkRef struct {
+	Sha, Pack                 Sha
+	Off                       uint64
+	Stored, FrameRaw, At, Raw uint32
 }
 
 // IndexBuilder turns a frozen image plus its dirty ranges into the commit's
