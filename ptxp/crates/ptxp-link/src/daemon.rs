@@ -701,6 +701,10 @@ impl Session {
                 h.insert(k, HeaderValue::from_str(v.expose()).map_err(|_| DialError::Other("a header that is not text".into()))?);
             }
         }
+        // The link's own connections are not use of the box: redialling them
+        // after a platform restart must not reset its idle clock (the box's
+        // agent judges what really happens on it).
+        h.insert("x-pt-activity", HeaderValue::from_static("none"));
         if !t.secret.expose().is_empty() {
             let p = format!("{SECRET_PROTOCOL}{}", t.secret.expose());
             h.insert("sec-websocket-protocol", HeaderValue::from_str(&p).map_err(|_| DialError::Other("a secret that is not a token".into()))?);
