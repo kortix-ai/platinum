@@ -1,0 +1,108 @@
+# PTXP: the founder's intent and the decisions behind it
+
+Read this before changing PTXP's product behaviour, its rollout or its
+visibility. It records what the founder asked for and why, so a later session
+continues the same product instead of re-deriving it.
+
+- The contract (requirements, objects, wire behaviour): [`docs/internal/ptxp.md`](../docs/internal/ptxp.md).
+- The v2 design (durability classes, elastic box, implicit compute, phases): [`docs/internal/ptxp-v2.md`](../docs/internal/ptxp-v2.md).
+- How the Rust code meets the contract: [`DESIGN.md`](DESIGN.md).
+
+Recorded 2026-10-28.
+
+## The bar
+
+PTXP is an **S-tier cloud dev experience**: one durable computer on Platinum
+that a developer and their coding agents live in.
+
+- **Stateful**: work, sessions and agents survive restarts, host loss and
+  sleep. Losing a byte of a user's work is the worst outcome PTXP can have.
+- **Implicit compute**: the user has *your computer*, never boxes. Machines,
+  sizes, names and housekeeping are the system's job. A housekeeping chore
+  that needs a user command is a design gap: the box does it by itself and
+  says so in one quiet line.
+- **General**: every rule works for every user, repo layout, package manager
+  and coding agent (Claude Code, Codex, opencode). Nothing is shaped around
+  one person's setup.
+- **Calm**: no question, timeout or prompt ever creates, stops or renames a
+  machine. Windows reconnect by themselves; nothing freezes or sits in
+  "reconnecting".
+
+## Visibility: internal beta
+
+PTXP is **private, internal only**. The founder: "I basically only want to
+use PTXP internally right now as beta … entirely".
+
+- Gate: `flags.ptxp_enabled` (default false) plus the per-org override
+  `limits.org_overrides[orgId].ptxp`. `GET /v1/auth/me` reports
+  `features.ptxpEnabled`; the CLI, web routes, release downloads and
+  `ptxp update` all check it.
+- Orgs without it see 404 everywhere: `/ptxp/**`, `/experience/**`,
+  installer, releases, the layout API, docs, sitemap, OpenAPI.
+- Admin control: Admin › orgs › *internal beta · ptxp*, or
+  `pt admin ptxp list|enable|disable <org-id|slug|email>` (internal builds
+  only). Only orgs marked internal (`metadata.internal`) can be enabled; an
+  outside org needs the explicit `--external` override.
+- Enabled on 2026-10-28: Production **Kortix** (`org_01KVE121TXMT2H3JW4RAETZ3FV`)
+  and **Kortix Dev** (`org_01KVJSRFEQQQK4G1XGXT9SXKPT`); Development
+  **Kortix Inc** (`org_01KRKAYHARJC30GEH77PRQNXK7`).
+- Releases are private GitHub releases, served only to signed-in members of
+  enabled orgs. The public `@platinum-dev/cli` npm build carries no PTXP code
+  (`bun run build`); `bun run build:internal` builds the full CLI. A test and
+  the release workflow fail if PTXP code reaches the public build.
+
+Making PTXP public is the founder's decision alone.
+
+## Product decisions
+
+| Topic | Decision |
+|---|---|
+| Identity | One identity: *your computer on Platinum* (home + work). The laptop is *this computer*. Boxes are *machines*, the saved OS is the *saved setup*. The system picks the **primary** machine; it moves by itself after a rescue. `--box` is hidden, for scripts. |
+| Storage | Split by what each byte is worth: **work** volume (repos, uncommitted changes; RPO ≤ 60 s), **machine** root (OS, tools), **home** (logins, sessions), **scratch** (caches, package stores, build output; never saved or replicated: "node modules caches … being replicated is ofc useless"). Databases and Docker volumes stay on a saved disk. |
+| Size | Default machine is laptop-class: 16 vCPU, 64 GB RAM, 100 GB disk growing live by itself at 90% up to 500 GB (root disks are billed by bytes stored). Capacity shortage steps down to a smaller machine instead of failing. |
+| Scaling | Grow the current machine before adding one. A second machine is a fork of the current one as it is now, for an explicit task or agent. |
+| Housekeeping | The machine cleans itself (finished pushed worktrees, unused caches, Docker build cache) daily and from 80% full, before any disk grow. No `gc` command for users. |
+| Work safety | On a box, `git` goes through a safety net that saves what a destructive command would remove to `/work/.recovered/` first; `ptxp recover` restores it. |
+| Sessions | Every window, its folder and its agent session are recorded on a saved volume and reopen after a restart; agent resume commands are pre-typed, never run. |
+| Idle | Only real activity keeps a machine awake; it sleeps when idle and a window waits for it. Spend caps never fail open. |
+| Releases | Every build is stamped with its commit (`ptxp --version`), never downgrades a box, and is released automatically when ptxp changes reach prod. |
+
+## Lessons the incidents taught
+
+Each is a rule now; the PR that encodes it is the source of truth.
+
+- **A save that fails is an emergency, not a retry loop.** A root disk failed
+  to save for 4 h and lost 14.6 GB at stop (2026-10-27, #2028/#2034); a work
+  volume's 85 GB backlog stalled for 5 h on one oversized chunk-claim request
+  (2026-10-28, #2118). Stops never discard unsaved data, saves batch large
+  backlogs, and `vol_live_save_stalled` pages within 10–15 min (#2083).
+- **Prove a page reaches a human.** No alert webhook is configured; delivery
+  through Better Stack is unverified (open below).
+- **A fork or save waits for the last write** (#2080).
+- **Migrations survive the 30 s statement timeout, and every region migrates
+  before any region swaps** (#2064, #2081). Merged migrations are append-only.
+- **One link per computer, never machine-to-machine**: two link daemons
+  replacing each other froze every terminal (#2068). A machine restart or
+  link change ends every terminal stream within ~15 s so windows reconnect
+  (#2086).
+- **Tests never read the developer's real config**: CI runs with an empty
+  `XDG_CONFIG_HOME`.
+- **The control plane's disk is production**: crashed sweep spill filled it
+  and refused every upload (#2056); deploys clean first.
+
+## Open items (2026-10-28)
+
+1. Alert delivery: confirm Better Stack pages a person for critical
+   `[alert:*]` events, or set `PT_ALERT_WEBHOOK_URL` as an environment secret.
+2. Private downloads: set `PTXP_RELEASES_GITHUB_TOKEN` (read-only contents of
+   `kortix-ai/platinum`) on the production Vercel project; until then the
+   installer and `ptxp update` cannot download.
+3. Ordinary (non-root-volume) sandboxes: autogrow is off by default
+   (`limits.disk_autogrow_max_gb = 0`) because their disks bill by size.
+   Recommendation: opt-in plus a "disk almost full" warning; founder to decide.
+4. Unfinished: idle-stop live E2E and `/v1/billing/limits` latency; a
+   session-restore follow-up.
+5. Host `45.81.254.124` cannot be rolled (refuses the CI key); keep internal
+   orgs off it.
+6. The founder's machine `main2` keeps a 7.7 GB safety copy of `/work` at
+   `/var/lib/pt/work-mirror/`; delete it once confirmed unneeded.

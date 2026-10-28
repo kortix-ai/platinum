@@ -4,10 +4,14 @@ Status: building, October 2026. Owner: Marko. PTXP is the consumer/developer
 product on Platinum for cloud-first development: run `ptxp`, get onboarded by
 your own coding agent, and from then on every terminal you open is on your box,
 your box's ports are on your `localhost`, and 1 box or 30 boxes are the same
-machine to you. It is advertised on platinum.dev and runs on platinum.dev.
+machine to you. It runs on platinum.dev as a private internal beta: off and
+invisible (404) for every org but the internal ones an admin enables. The
+founder's intent, the gate and the decisions behind this spec are in
+[`ptxp/CONTEXT.md`](../../ptxp/CONTEXT.md); the v2 design is
+[`ptxp-v2.md`](ptxp-v2.md).
 
 This page is the spec. `ptxp` (a Rust workspace in `ptxp/`, one static
-binary), the web app and public page (`apps/web/app/ptxp/`), the skill
+binary), the web app and gated pages (`apps/web/app/ptxp/`), the skill
 (`skills/platinum-experience/`, installed as `ptxp`) and the end-to-end suite
 (`verify/experience/`) all build against it. The TypeScript prototype in
 `packages/cli/src/commands/box/` (`pt box …`) is **superseded** by the Rust
