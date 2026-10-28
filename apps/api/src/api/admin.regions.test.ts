@@ -142,5 +142,5 @@ test('recent rejections retain their reasons and capped counts without claiming 
   expect(body.hosts[0].ramLimitMb).toBe(307200);
   expect(body.recent_no_capacity).toHaveLength(50);
   expect(body.recent_no_capacity[0].excludedHosts).toEqual(excluded_hosts);
-  expect(body.rejection_summary).toEqual({ last_hour: 50, last_hour_exact: false, last_5_min: 50, last_5_min_exact: false });
+  expect(body.rejection_summary).toEqual({ last_hour: 50, last_hour_exact: false, last_5_min: 50, last_5_min_exact: false, last_5_min_opted_out: 0 });
 });
