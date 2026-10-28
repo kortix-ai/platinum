@@ -112,7 +112,7 @@ pub fn main(a: Action) -> i32 {
         Action::Attach(o) => attach(&d, &HoldOpts { records: recs, ..o }),
         Action::Spawn(o) => ensure(&d, &HoldOpts { records: recs, ..o }).map(|_| 0),
         Action::Restore => {
-            let n = recs.map(|r| restore_all(&d, &r)).unwrap_or(0);
+            let n = recs.map(|r| restore_settling(&d, &r)).unwrap_or(0);
             println!("{n} session(s) restored");
             Ok(0)
         }
@@ -150,6 +150,37 @@ pub fn main(a: Action) -> i32 {
 pub mod activity;
 pub mod agents;
 pub mod record;
+
+/// A machine up for less than this may still be receiving its home
+/// volume's last writes from before the restart: they are merged in after
+/// it starts (prod 2026-10-28: records written in the last ~10 s before a
+/// stop arrived 6–9 s after the start).
+pub const SETTLE: Duration = Duration::from_secs(120);
+/// How long a window coming back to its session waits for the session's
+/// record to arrive, on a machine that is settling.
+pub const RECORD_WAIT: Duration = Duration::from_secs(30);
+
+/// Seconds since this machine booted (None off Linux).
+fn uptime() -> Option<Duration> {
+    let s = std::fs::read_to_string("/proc/uptime").ok()?;
+    Some(Duration::from_secs_f64(s.split_whitespace().next()?.parse().ok()?))
+}
+
+fn settling() -> bool {
+    std::env::var_os("PTXP_HOLD_SETTLING").is_some() || uptime().is_some_and(|u| u < SETTLE)
+}
+
+/// [`restore_all`], and on a machine that is settling ([`SETTLE`]) again
+/// every second until it has settled: records that arrive late come back too.
+pub fn restore_settling(d: &Path, recs: &Path) -> usize {
+    let mut n = restore_all(d, recs);
+    let t0 = Instant::now();
+    while settling() && t0.elapsed() < SETTLE {
+        std::thread::sleep(Duration::from_secs(1));
+        n += restore_all(d, recs);
+    }
+    n
+}
 
 /// Start every session recorded in `recs` that is not running (each in its
 /// directory, with its tail, its agent's resume command typed): how many.
@@ -237,6 +268,10 @@ pub fn ensure(d: &Path, o: &HoldOpts) -> io::Result<UnixStream> {
     Ok(c)
 }
 
+fn record_wait() -> Duration {
+    std::env::var("PTXP_HOLD_RECORD_WAIT_MS").ok().and_then(|v| v.parse().ok()).map_or(RECORD_WAIT, Duration::from_millis)
+}
+
 fn ensure_one(d: &Path, o: &HoldOpts) -> io::Result<(UnixStream, bool)> {
     if !valid(&o.session) {
         return Err(io::Error::other("a session name is [A-Za-z0-9_-]"));
@@ -254,6 +289,26 @@ fn ensure_one(d: &Path, o: &HoldOpts) -> io::Result<(UnixStream, bool)> {
         return Ok((c, false));
     }
     let rec = o.records.as_deref().and_then(|r| record::load(r, &o.session));
+    // A window coming back (`--from`) to a session that is gone, on a machine
+    // that just started: its record may still be on its way (see [`SETTLE`]).
+    // Waited for, unlocked, rather than starting over and writing a new
+    // record over the old one's arrival.
+    if rec.is_none() && o.from.is_some() && settling() {
+        if let Some(r) = o.records.as_deref() {
+            drop(lock);
+            let t0 = Instant::now();
+            while t0.elapsed() < record_wait() {
+                if let Some(c) = connect(d, &o.session) {
+                    return Ok((c, false));
+                }
+                if record::load(r, &o.session).is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            return ensure_one(d, &HoldOpts { from: None, ..o.clone() });
+        }
+    }
     let restored = rec.is_some();
     let path = sock(d, &o.session);
     let _ = std::fs::remove_file(&path); // a dead server's socket
