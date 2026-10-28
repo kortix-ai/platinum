@@ -931,6 +931,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	tWave := time.Since(t0)
 	for err := range errs {
 		if err != nil {
+			// Where a failed wave spent its time: a commit that keeps
+			// running into its deadline says which stage ate it.
+			log.Printf("[vold] %s commit %s wave failed: dirty=%d index=%s blocks=%s meta=%s wave=%s",
+				m.key(), e.commitID, len(dirty), tIndex.Round(time.Millisecond), tBlocks.Round(time.Millisecond),
+				tMeta.Round(time.Millisecond), tWave.Round(time.Millisecond))
 			return failIntent(err)
 		}
 	}
