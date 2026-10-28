@@ -823,8 +823,10 @@ export async function segmentInvariants(
   // ended_at = settled_through, which leaves all four invariants with the value
   // they had while it was open. So a breach is born in an open segment, and an
   // open segment, or one closed within the window, is where a new one can be.
-  // Both arms are served by the ended_at index. The unwindowed form still runs,
-  // on the sentinel's slow summary cadence, so a breach anywhere is still found.
+  // Both arms are served by the ended_at index. The sentinel's summary cadence
+  // uses a 24 h window too (SENTINEL_SUMMARY_INVARIANT_HOURS): the unwindowed form
+  // reads the whole table and never finished inside prod's statement_timeout. It
+  // remains for operator pre-flights, which run it with their own budget.
   const scope = opts.recentHours === undefined
     ? sql``
     : sql` WHERE ended_at IS NULL OR ended_at >= now() - make_interval(hours => ${opts.recentHours})`;

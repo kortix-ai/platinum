@@ -706,7 +706,7 @@ export async function boundarySentinelScan(
     // Recent segments only on the 60 s tick; every segment on the summary
     // cadence. The narrow form finds every NEW breach (see segmentInvariants),
     // the full one keeps the guarantee that one anywhere is found.
-    opts.summary ? segmentInvariants(ex) : segmentInvariants(ex, undefined, { recentHours: SENTINEL_INVARIANT_RECENT_HOURS }),
+    segmentInvariants(ex, undefined, { recentHours: opts.summary ? SENTINEL_SUMMARY_INVARIANT_HOURS : SENTINEL_INVARIANT_RECENT_HOURS }),
     // Bounded by the same 30-minute window and driven by an index on refused_at,
     // over a table that is EMPTY on a healthy fleet. It is the cheapest of the
     // four by a wide margin and the only one that can see an 'accumulators'-mode
@@ -811,6 +811,22 @@ export const SENTINEL_SUMMARY_EVERY_MS = 30 * 60_000;
  * a settlement's lag with room to spare.
  */
 export const SENTINEL_INVARIANT_RECENT_HOURS = 2;
+
+/**
+ * How far back the summary cadence looks: a day, not the whole table.
+ *
+ * It used to read every segment ever written, on the theory that a breach
+ * anywhere must be found. On prod that is 6.4M rows / 6 GB, and the pass hit the
+ * 30 s statement_timeout every time it ran (every 30 min, and on every process
+ * start: 2026-10-28 16:27, 16:29, 16:45, 17:15, 17:41, 18:11, 18:41, 18:49), so
+ * it found nothing anywhere and read 6 GB to do it. A closed segment is never
+ * written again (segmentInvariants: every writer updates only WHERE ended_at IS
+ * NULL), so a breach is born in an open segment and the 60 s tick sees it there
+ * and for SENTINEL_INVARIANT_RECENT_HOURS after it closes; the summary's day
+ * covers a sentinel that was down for most of one. Both arms are served by the
+ * ended_at index, and it completes.
+ */
+export const SENTINEL_SUMMARY_INVARIANT_HOURS = 24;
 
 let running = false;
 
