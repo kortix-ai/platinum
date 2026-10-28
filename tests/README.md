@@ -10,6 +10,8 @@ need a migrated database, and host tests need Linux capabilities.
 ## Philosophy
 
 1. Describe behavior as a user journey, not as a route inventory.
+   Assert executed outcomes and boundaries, not source fragments, alert prose or
+   incidental defaults; a string in a file does not prove its code path runs.
 2. Prove shared behavior through REST, SDK, CLI, MCP, web, edge, and host layers.
 3. Record every web journey through the same map used by automated checks.
 4. Keep known gaps explicit. A missing fixture is not a passing test.
