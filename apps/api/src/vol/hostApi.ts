@@ -7,6 +7,7 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
+import { withRetry } from '../db/retry';
 import { hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
@@ -52,6 +53,15 @@ const fail = (e: unknown): HostReply => {
   if (e instanceof z.ZodError) return { status: 400, body: { error: e.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' } };
   throw e;
 };
+
+/**
+ * A head move that lost a deadlock (40P01) or a serialization check (40001)
+ * runs again here, a few tens of ms later, instead of answering the host 500
+ * and waiting for vold's next retry. Each attempt is a whole call: submitCommit
+ * and completeMerge start their per-call state fresh, and both answer a commit
+ * id they already recorded with its stored outcome.
+ */
+const SUBMIT_RETRY = { max: 3, baseDelayMs: 25 };
 
 const sha = z.string().regex(/^[0-9a-f]{64}$/);
 const IntentBody = z.object({
@@ -166,7 +176,7 @@ async function replicaSubmitCommit(hostId: string, b: z.infer<typeof CommitBody>
   const a = await replicaAuthority(hostId, b.volumeId, b.mountId!, b.generation);
   if (!a.ok) return a.reply;
   const meta = verifyInlineMeta(b.meta, b);
-  const r = await submitCommit({
+  const r = await withRetry(() => submitCommit({
     volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
     mountId: a.replica.id, sandboxId: null, subPath: '',
     imageSha: b.imageSha, indexSha: b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
@@ -174,7 +184,7 @@ async function replicaSubmitCommit(hostId: string, b: z.infer<typeof CommitBody>
     meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
     pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
     generation: b.generation ?? null, foreignOnly: b.foreignOnly === true,
-  });
+  }), SUBMIT_RETRY);
   await db.update(volumeNodeReplicas).set({ lastCommitId: b.commitId, hbAt: new Date(), updatedAt: new Date() })
     .where(and(eq(volumeNodeReplicas.id, a.replica.id), eq(volumeNodeReplicas.epoch, a.replica.epoch)));
   const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
@@ -322,7 +332,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       return { status: 409, body: { error: 'this commit must carry its file index', code: 'index_required' } };
     }
     const meta = verifyInlineMeta(b.meta, b);
-    const r = await submitCommit({
+    const r = await withRetry(() => submitCommit({
       volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
       mountId: b.mountId ?? null, sandboxId: auth.kind === 'mount' ? auth.mount.sandboxId : null, subPath,
       imageSha: b.imageSha, indexSha: noIndex ? null : b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
@@ -331,7 +341,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
       pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
       generation: b.generation ?? null, foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
-    });
+    }), SUBMIT_RETRY);
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
     if (r.mergeJobId) body.mergeJobId = r.mergeJobId;
@@ -689,7 +699,7 @@ export async function hostReportMount(hostId: string, mountId: string, raw: unkn
 export async function hostCompleteMerge(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = MergeBody.parse(raw);
-    return ok(await completeMerge(hostId, b));
+    return ok(await withRetry(() => completeMerge(hostId, b), SUBMIT_RETRY));
   } catch (e) { return fail(e); }
 }
 
