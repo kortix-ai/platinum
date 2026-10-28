@@ -38,16 +38,23 @@ fn here() -> Option<String> {
 }
 
 /// As dev on the machine after a rename (HOME is dev's): the session
-/// records move to the new name, the old one left as a link (running
-/// sessions keep writing there), and the report under the old name leaves
-/// the shared home. A tmux there takes the new name for its titles.
+/// records move to the new name (running sessions follow it by themselves:
+/// ptxp-term `record::current`), and the report under the old name leaves
+/// the shared home. A tmux there takes the new name for its titles. No
+/// link is left under the old name: the home volume merges a path that
+/// changed from a folder to a link into a `(conflict …)` copy.
 pub fn dev_script(from: &str, to: &str) -> String {
     let (f, t) = (exec::sh_quote(from), exec::sh_quote(to));
     format!(
         r#"d=$HOME/.pt/sessions; o={f}; n={t}
+[ -L "$d/$n" ] && rm -f "$d/$n"
 if [ -d "$d/$o" ] && [ ! -L "$d/$o" ]; then
-  [ -L "$d/$n" ] && rm -f "$d/$n"
-  [ -e "$d/$n" ] || {{ mv "$d/$o" "$d/$n" && ln -s "$n" "$d/$o"; }}
+  if [ -e "$d/$n" ]; then
+    for x in "$d/$o"/*; do [ -e "$x" ] && mv -n "$x" "$d/$n"/; done
+    rm -rf "$d/$o"
+  else
+    mv "$d/$o" "$d/$n"
+  fi
 fi
 rm -f "$HOME/.pt/boxes/$o.json"
 command -v tmux >/dev/null 2>&1 && tmux set-environment -g PT_BOX "$n" 2>/dev/null
@@ -259,16 +266,22 @@ mod tests {
         std::fs::write(home.join(".pt/boxes/other.json"), "{}").unwrap();
         assert!(sh(&dev_script("main2", "marko"), home).status.success());
         assert!(sessions.join("marko/tab-a.json").is_file(), "the records moved");
-        assert_eq!(std::fs::read_link(sessions.join("main2")).unwrap(), std::path::Path::new("marko"), "the old name links there");
-        assert!(sessions.join("main2/tab-a.json").is_file(), "a running session keeps writing through it");
+        assert!(!sessions.join("main2").exists(), "nothing left under the old name (no link: the home would merge it into a conflict copy)");
         assert!(!home.join(".pt/boxes/main2.json").exists() && home.join(".pt/boxes/other.json").exists());
         // Again: nothing moves twice.
         assert!(sh(&dev_script("main2", "marko"), home).status.success());
         assert!(sessions.join("marko/tab-a.json").is_file());
-        // And back: the link under the new name goes, the records come home.
+        // An older holder wrote under the old name meanwhile: merged in, never over a newer record.
+        std::fs::create_dir_all(sessions.join("main2")).unwrap();
+        std::fs::write(sessions.join("main2/tab-b.json"), "{}").unwrap();
+        std::fs::write(sessions.join("main2/tab-a.json"), "old").unwrap();
+        assert!(sh(&dev_script("main2", "marko"), home).status.success());
+        assert!(sessions.join("marko/tab-b.json").is_file());
+        assert_eq!(std::fs::read_to_string(sessions.join("marko/tab-a.json")).unwrap(), "{}", "the newer record stays");
+        assert!(!sessions.join("main2").exists());
+        // And back.
         assert!(sh(&dev_script("marko", "main2"), home).status.success());
-        assert!(sessions.join("main2").is_dir() && !sessions.join("main2").is_symlink() && sessions.join("main2/tab-a.json").is_file());
-        assert_eq!(std::fs::read_link(sessions.join("marko")).unwrap(), std::path::Path::new("main2"));
+        assert!(sessions.join("main2/tab-a.json").is_file() && !sessions.join("marko").exists());
         // A machine with no records yet: nothing to do.
         assert!(sh(&dev_script("fresh", "new"), home).status.success());
         assert!(!sessions.join("new").exists());
