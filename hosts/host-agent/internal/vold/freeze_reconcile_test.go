@@ -273,6 +273,14 @@ func (g *cancelOnFreeze) Freeze(ctx context.Context, sb, serial string, hold tim
 type writebackGuest struct {
 	lateGuest
 	refreezes int
+	mute      bool // the agent answers nothing, not even its caps
+}
+
+func (g *writebackGuest) Caps(context.Context, string) ([]string, error) {
+	if g.mute {
+		return nil, vsockTimeout()
+	}
+	return g.caps, nil
 }
 
 func (g *writebackGuest) Refreeze(ctx context.Context, _, _ string, _ time.Duration) error {
@@ -359,4 +367,65 @@ type cancelOnRefreeze struct {
 func (g *cancelOnRefreeze) Refreeze(ctx context.Context, sb, serial string, hold time.Duration) error {
 	defer g.cancel()
 	return g.writebackGuest.Refreeze(ctx, sb, serial, hold)
+}
+
+// A freeze that timed out with the agent not answering at all (a stalled
+// guest, not write-back) is not waited for a second time: the commit thaws
+// at once, as before the refreeze, instead of holding freezeMu and commitMu
+// for another GuestFreezeTimeout.
+func TestSlowFreezeNotWaitedForAStalledAgent(t *testing.T) {
+	m, g := newWritebackMount(t, 1)
+	ctx := context.Background()
+	if !m.hasCap(ctx, g) {
+		t.Fatal("caps")
+	}
+	g.mute = true
+	if err := m.freezeGuest(ctx, g, CommitFreezeHold); err == nil {
+		t.Fatal("want the freeze's timeout")
+	}
+	if g.refreezes != 1 || g.thaws != 1 || g.frozen {
+		t.Fatalf("refreezes=%d thaws=%d frozen=%v calls=%v, want no second refreeze and a thaw", g.refreezes, g.thaws, g.frozen, g.order)
+	}
+}
+
+// The thaw that ends a commit's freeze (or a pause's) may time out and still
+// be queued in the guest, which keeps the freeze meanwhile. The next commit's
+// refreeze would keep that freeze and answer at once, and the queued thaw
+// would then end it while that commit switches its epoch. A thaw that
+// answers comes first.
+func TestTimedOutThawAfterSwitchGatesRefreeze(t *testing.T) {
+	m, g := newWritebackMount(t, 0)
+	g.lateThaws = 1
+	ctx := context.Background()
+	if e, _, err := m.freezeSwitch(ctx, CommitOpts{Reason: "api"}); err != nil || e == nil {
+		t.Fatalf("first commit: epoch=%v err=%v", e, err)
+	}
+	if !g.frozen {
+		t.Fatal("the fake guest should still hold the freeze its late thaw left")
+	}
+	if err := m.writeAt(ctx, []byte("next"), 5*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	g.order = nil
+	if e, _, err := m.freezeSwitch(ctx, CommitOpts{Reason: "background"}); err != nil || e == nil {
+		t.Fatalf("second commit: epoch=%v err=%v", e, err)
+	}
+	if len(g.order) != 3 || g.order[0] != "thaw" || g.order[1] != "refreeze" || g.order[2] != "thaw" {
+		t.Fatalf("calls=%v, want a thaw answered before the refreeze", g.order)
+	}
+	// A pause's thaw the same way.
+	m2, g2 := newWritebackMount(t, 0)
+	g2.lateThaws = 1
+	thaw, frozen, err := m2.FreezeForPause(ctx, g2)
+	if err != nil || !frozen {
+		t.Fatalf("pause: frozen=%v err=%v", frozen, err)
+	}
+	thaw(true)
+	g2.order = nil
+	if err := m2.freezeGuest(ctx, g2, CommitFreezeHold); err != nil {
+		t.Fatal(err)
+	}
+	if len(g2.order) != 2 || g2.order[0] != "thaw" || g2.order[1] != "refreeze" {
+		t.Fatalf("after a pause's late thaw: calls=%v, want thaw then refreeze", g2.order)
+	}
 }

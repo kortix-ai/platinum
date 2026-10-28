@@ -173,7 +173,7 @@ type Mount struct {
 	baseGen  atomic.Int64
 	baseWG   sync.WaitGroup
 	freezeMu sync.Mutex // one guest freeze sequence at a time
-	// thawUnconfirmed: a thaw after a failed freeze timed out, and may still
+	// thawUnconfirmed: a thaw that ended a freeze timed out, and may still
 	// be queued in the guest (see freezeGuest). Guarded by freezeMu.
 	thawUnconfirmed bool
 	commitMu        sync.Mutex // one commit in flight

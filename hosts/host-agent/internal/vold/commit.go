@@ -139,6 +139,7 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 			tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if terr := g.Thaw(tctx, m.st.SandboxID, m.device.Serial); terr != nil {
+				m.thawTimedOut(terr)
 				log.Printf("[vold] %s thaw after pause: %v (the guest watchdog thaws it)", m.key(), terr)
 			}
 			m.lastThaw.Store(time.Now().UnixNano())
@@ -321,6 +322,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 			tFrozen.Round(time.Millisecond), (tSwitched - tFrozen).Round(time.Millisecond), (pause - tSwitched).Round(time.Millisecond))
 	}
 	if terr != nil {
+		m.thawTimedOut(terr)
 		log.Printf("[vold] %s thaw: %v (the guest watchdog thaws it)", m.key(), terr)
 	}
 	if e != nil {
@@ -342,9 +344,12 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 // leftover: it is thawed and, while the caller still waits, frozen again.
 //
 // That thaw may time out too, and then it can still be queued in the guest,
-// where it would end the next freeze while its epoch is switched. Until a
-// thaw has answered (thawUnconfirmed), every freeze first sends one more and
-// is not sent unless that thaw answers: the guest took the queued one first.
+// where it would end the next freeze while its epoch is switched. So may the
+// thaw that ends a commit's or a pause's freeze, and a refreeze (below) would
+// keep that freeze for the next commit and answer at once, with the old thaw
+// still to come. Until a thaw has answered (thawUnconfirmed), every freeze
+// first sends one more and is not sent unless that thaw answers: the guest
+// took the queued one first.
 //
 // A guest with the refreeze op (GuestRefreezer) is asked to keep a freeze it
 // holds instead: a leftover answers at once. A freeze that runs out of time
@@ -353,7 +358,8 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 // again, and timed out the same way). A refreeze is sent instead, once: it
 // waits in the guest behind that freeze and answers when it has frozen, and
 // the commit goes on with it. Only when that fails too, or the caller has
-// gone, is the guest thawed.
+// gone, or the agent does not answer at all (guestAnswers), is the guest
+// thawed.
 //
 // A replica's freeze is the host's FIFREEZE. hostFreezer bounds it and thaws
 // a late one itself, and a FITHAW waits on a stuck FIFREEZE with no limit,
@@ -377,7 +383,7 @@ func (m *Mount) freezeGuest(ctx context.Context, g Guest, hold time.Duration) er
 	if err == nil {
 		return nil
 	}
-	if refreeze && isTimeout(err) && ctx.Err() == nil {
+	if refreeze && isTimeout(err) && ctx.Err() == nil && m.guestAnswers(ctx, g) {
 		log.Printf("[vold] %s freeze: no answer in %s (%v); waiting for the guest's write-back to end", m.key(), time.Since(t0).Round(time.Millisecond), err)
 		if err = rf.Refreeze(ctx, m.st.SandboxID, m.device.Serial, hold); err == nil {
 			log.Printf("[vold] %s freeze: frozen after %s", m.key(), time.Since(t0).Round(time.Millisecond))
@@ -392,6 +398,30 @@ func (m *Mount) freezeGuest(ctx context.Context, g Guest, hold time.Duration) er
 		_ = m.thawAfterFailedFreeze(g, err)
 	}
 	return err
+}
+
+// guestAnswers reports whether the guest's agent answers a call that waits
+// on no freeze (its caps). A freeze that timed out behind write-back leaves
+// the agent answering; one that timed out because the agent is stalled (a
+// guest still resuming, starved of CPU) does not, and a refreeze would only
+// wait out GuestFreezeTimeout again before the thaw, with freezeMu and
+// commitMu held all the while.
+func (m *Mount) guestAnswers(ctx context.Context, g Guest) bool {
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if _, err := g.Caps(cctx, m.st.SandboxID); err != nil {
+		log.Printf("[vold] %s freeze: the guest agent does not answer (%v); thawing instead of waiting", m.key(), err)
+		return false
+	}
+	return true
+}
+
+// thawTimedOut notes a thaw that ended a freeze and timed out: it may still
+// be queued in the guest (see freezeGuest). Callers hold freezeMu.
+func (m *Mount) thawTimedOut(err error) {
+	if isTimeout(err) && !m.replica() {
+		m.thawUnconfirmed = true
+	}
 }
 
 // thawAfterFailedFreeze ends whatever a failed freeze may have left frozen in
