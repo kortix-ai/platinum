@@ -847,7 +847,7 @@ class RootDisk(BaseModel):
     mount_id: str
     state: str = Field(..., description='The root mount state as-is (mounted, unflushed, parked, pending, pulling, ...).')
     saved_at: str | None = Field(..., description='When the disk was last saved (last commit), ISO 8601.')
-    unsaved_bytes: int = Field(..., description='Bytes changed since the last save.')
+    unsaved_bytes: int = Field(..., description='Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks).')
     warning: RootDiskWarning | None = Field(..., description='Non-null when the disk is not being saved, or has not finished saving.')
     unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org.')
     backpressure: bool | None = Field(None, description="The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org.")
@@ -862,9 +862,9 @@ class WorkDisk(BaseModel):
     path: str = Field(..., description='Where it is mounted in the sandbox (usually /work).')
     state: str = Field(..., description='The mount state as-is (mounted, unflushed, parked, pending, ...).')
     saved_at: str | None = Field(..., description='When it was last saved (last commit), ISO 8601.')
-    unsaved_bytes: int = Field(..., description='Bytes changed since the last save.')
+    unsaved_bytes: int = Field(..., description='Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks).')
     warning: RootDiskWarning | None = Field(..., description='Non-null when it is not being saved, or has not finished saving.')
-    unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved. Present only where the RPO is on for the org.')
+    unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the RPO is on for the org.')
     backpressure: bool | None = Field(None, description='The host is slowing its writes until a save lands. Present only where the RPO is on for the org.')
 
 

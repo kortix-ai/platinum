@@ -1522,7 +1522,7 @@ export interface components {
             state: string;
             /** @description When the disk was last saved (last commit), ISO 8601. */
             saved_at: string | null;
-            /** @description Bytes changed since the last save. */
+            /** @description Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks). */
             unsaved_bytes: number;
             /** @description Non-null when the disk is not being saved, or has not finished saving. */
             warning: components["schemas"]["RootDiskWarning"] | null;
@@ -1554,11 +1554,11 @@ export interface components {
             state: string;
             /** @description When it was last saved (last commit), ISO 8601. */
             saved_at: string | null;
-            /** @description Bytes changed since the last save. */
+            /** @description Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks). */
             unsaved_bytes: number;
             /** @description Non-null when it is not being saved, or has not finished saving. */
             warning: components["schemas"]["RootDiskWarning"] | null;
-            /** @description Seconds since the oldest change that is not saved yet; 0 when everything is saved. Present only where the RPO is on for the org. */
+            /** @description Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the RPO is on for the org. */
             unsaved_age_s?: number | null;
             /** @description The host is slowing its writes until a save lands. Present only where the RPO is on for the org. */
             backpressure?: boolean;
