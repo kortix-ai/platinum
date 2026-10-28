@@ -966,6 +966,83 @@ export const sandboxVolumesRoute = new Hono<Env>()
     return answerAttach(c, out.row.id, out.cmd, false);
   }))
 
+  // ptxp-v2 P1, §9 step 6: move a STOPPED root-volume box to the v2 layout
+  // for its next start. Body: { work?: { volume, path? = "/work" },
+  // scratch_gb?: 1..400 }. The work volume becomes the box's exclusive
+  // (single-writer) mount at `path`; the scratch disk is made at the next
+  // boot on whatever host it lands on. Nothing on the root disk is touched:
+  // whatever was at `path` there stays underneath the mount (the migration
+  // copies it into the work volume first and keeps the old copy). Gated by
+  // flags.vol_exclusive_mounts_enabled / flags.scratch_disk_enabled for the
+  // org. Idempotent: the same work volume or scratch size again answers 200
+  // with what is there.
+  .post('/:id/layout', wrap(async (c) => {
+    const auth = c.get('auth');
+    const sbx = await loadSandbox(c);
+    const body = await jsonObjectBody(c.req);
+    const { exclusiveMountsEnabled, scratchDiskEnabled, SCRATCH_MIN_GB, SCRATCH_MAX_GB } = await import('../config');
+    const work = body.work && typeof body.work === 'object' ? body.work as Record<string, unknown> : null;
+    const scratchGb = body.scratch_gb === undefined || body.scratch_gb === null ? null : Number(body.scratch_gb);
+    if (!work && scratchGb === null) return err(c, 400, 'bad_request', 'nothing to change: give work and/or scratch_gb');
+    if (work && (typeof work.volume !== 'string' || !work.volume)) return err(c, 400, 'bad_request', 'work.volume is required');
+    const path = work ? validateGuestMountPath(typeof work.path === 'string' ? work.path : '/work') : null;
+    if (path === '/') return err(c, 400, 'bad_request', 'the work volume cannot be mounted at /');
+    if (scratchGb !== null && (!Number.isInteger(scratchGb) || scratchGb < SCRATCH_MIN_GB || scratchGb > SCRATCH_MAX_GB)) {
+      return err(c, 400, 'bad_request', `scratch_gb must be an integer from ${SCRATCH_MIN_GB} to ${SCRATCH_MAX_GB}`);
+    }
+    if (work && !exclusiveMountsEnabled(auth.orgId)) return err(c, 404, 'not_found', 'exclusive mounts are not enabled for this organization');
+    if (scratchGb !== null && !scratchDiskEnabled(auth.orgId)) return err(c, 404, 'not_found', 'scratch disks are not enabled for this organization');
+    if (work && !mountScopeAllowed(auth, [{ readOnly: false }])) {
+      return c.json({ error: 'mounting a volume needs the volumes:write scope', code: 'insufficient_scope', required: 'volumes:write' }, 403);
+    }
+    if (!SETTLED_STOPPED_STATES.has(sbx.state) || sbx.state === 'archived') {
+      return err(c, 409, 'sandbox_not_stopped', `stop the sandbox first (it is ${sbx.state}); the new layout takes effect at its next start`, { state: sbx.state });
+    }
+    // Already this box's exclusive mount at `path` (a retry): answer it as is.
+    let existing: { id: string; volumeId: string } | null = null;
+    if (work) {
+      const vol = await resolveVolume(auth.orgId, work.volume as string).catch(() => null);
+      const own = vol ? await findSandboxMount(sbx.id, path!) : null;
+      if (vol && own && own.volumeId === vol.id && (own as any).exclusive) existing = { id: own.id, volumeId: vol.id };
+    }
+    const prepared = work && !existing ? (await prepareMounts(auth.orgId, [{ mountPath: path!, volume: work.volume as string, readOnly: false, subdir: '', exclusive: true } as any], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: false }))[0]! : null;
+    const out = await withRetry(() => db.transaction(async (tx: any) => {
+      const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1).for('update');
+      if (!locked || locked.deletedAt || !SETTLED_STOPPED_STATES.has(locked.state) || locked.state === 'archived') {
+        throw new VolConflict(409, 'sandbox_not_stopped', 'stop the sandbox first; the new layout takes effect at its next start', { state: locked?.state });
+      }
+      const liveRows = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt)));
+      if (!liveRows.some((m: any) => m.mountPath === '/')) throw new VolConflict(409, 'not_a_root_volume_sandbox', 'only a sandbox that boots from a volume (root_volume) can take the v2 layout');
+      let mountId: string | null = existing?.id ?? null;
+      if (prepared) {
+        const same = liveRows.find((m: any) => m.mountPath === path && m.volumeId === prepared.vol.id && m.exclusive);
+        if (same) {
+          mountId = same.id;
+        } else {
+          const clash = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, path!) && m.mountPath !== '/');
+          if (clash) throw new VolConflict(409, 'path_exists', `mount path ${path} is used by ${clash.mountPath}`, { path: clash.mountPath });
+          const [row] = await tx.insert(volumeMounts).values({
+            id: newMountId(), volumeId: prepared.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId ?? null, mountPath: path!,
+            subPath: '', readOnly: false, generation: 1, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId,
+            state: 'parked', exclusive: true,
+          }).returning();
+          mountId = row.id;
+          // Its one writer, rechecked under the lock a create takes.
+          await (await import('../vol/rootVolume')).assertSingleWriter(tx, [{ ...prepared, exclusive: true } as any], sbx.id);
+        }
+      }
+      if (scratchGb !== null) {
+        const { insertScratchRow } = await import('../scratchDisk');
+        await tx.execute(sql`UPDATE sandbox_scratch_disks SET size_gb = GREATEST(size_gb, ${scratchGb}), updated_at = now() WHERE id = ${sbx.id} AND state <> 'deleted'`);
+        await insertScratchRow(tx, { sandboxId: sbx.id, orgId: auth.orgId, createdBy: auth.userId ?? null, sizeGb: scratchGb, hostId: locked.hostId ?? null as any });
+      }
+      return { mountId };
+    }), { alsoRetry: isTransientDbConnectionError, max: 3, baseDelayMs: 100 });
+    const workVolumeId = prepared?.vol.id ?? existing?.volumeId ?? null;
+    await audit(c, 'sandbox.layout', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { work_mount_id: out.mountId, work_volume_id: workVolumeId, work_path: path, scratch_gb: scratchGb } });
+    return c.json({ id: sbx.id, work: workVolumeId ? { mount_id: out.mountId, volume_id: workVolumeId, path, exclusive: true } : null, scratch_gb: scratchGb, applies_at: 'next_start' });
+  }))
+
   .delete('/:id/volumes/:mount', wrap(async (c) => {
     const sbx = await loadSandbox(c);
     const m = await findSandboxMount(sbx.id, mountParam(c));
