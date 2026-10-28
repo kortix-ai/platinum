@@ -20,6 +20,11 @@ const (
 
 	CommitFreezeHold = 10 * time.Second
 	PauseFreezeHold  = 30 * time.Second
+	// GuestFreezeTimeout bounds the guest's answer to a freeze: its syncfs
+	// of the volume (writers keep going) and then FIFREEZE. A guest under a
+	// sustained writer takes more than the hold for that, and the hold only
+	// starts once FIFREEZE returns, so the two are separate.
+	GuestFreezeTimeout = 30 * time.Second
 
 	GuestCap = "vol1"
 )

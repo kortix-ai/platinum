@@ -3792,6 +3792,9 @@ func handle(ctx context.Context, c hostCommand) {
 		t0 := time.Now()
 		var tFreeze time.Time
 		froze := false
+		// The answer timed out: the guest may still have frozen after that,
+		// and nobody would thaw it before its watchdog.
+		mayBeFrozen := false
 		cpOut, _, _, cpErr := runReflinkAdmitted("backup "+p.SandboxID, true, func() {
 			// Measured from BEFORE the request goes out: the guest's own deadline
 			// starts later than this, so held < freezeHoldMs proves the watchdog
@@ -3813,6 +3816,7 @@ func handle(ctx context.Context, c hostCommand) {
 				log.Printf("[backup] %s: fs_freeze FAILED (%v) — cloning without a freeze; this image "+
 					"is only as consistent as the moment it happens to be taken at, and may need an "+
 					"fsck repair on restore", p.SandboxID, ferr)
+				mayBeFrozen = errors.Is(ferr, os.ErrDeadlineExceeded)
 			} else {
 				froze = true
 			}
@@ -3831,6 +3835,13 @@ func handle(ctx context.Context, c hostCommand) {
 			if freezeExpired {
 				log.Printf("[backup] %s: the clone outran the %dms freeze (held %dms) — the guest thawed "+
 					"itself part-way through, so this image is NOT known-consistent", p.SandboxID, freezeHoldMs, freezeHeldMs)
+			}
+		} else if mayBeFrozen {
+			// The guest serialises freeze and thaw, so this waits for a
+			// freeze still in progress there and then ends it.
+			if terr := guestFsFreezeOp(p.SandboxID, map[string]any{"op": "fs_thaw"}, freezeHoldMs*time.Millisecond); terr != nil {
+				log.Printf("[backup] %s: fs_thaw after the timed-out fs_freeze FAILED (%v) — the guest's own "+
+					"%dms watchdog thaws it", p.SandboxID, terr, freezeHoldMs)
 			}
 		}
 		var ferr error
