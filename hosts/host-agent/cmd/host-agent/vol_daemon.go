@@ -276,7 +276,8 @@ func runVoldChild() {
 		},
 		Lane: volimg.WithLane,
 		// Format 2 volumes read recipes first (volimg/chunkstore.go).
-		Format: volimg.WithFormat,
+		Format:   volimg.WithFormat,
+		Progress: volimg.WithProgress,
 		// The block cache yields to running guests and core lifecycle before
 		// any core cache does (disk_reserve.go).
 		CacheAdmit: volumeCacheWriteAllowed,
