@@ -142,6 +142,10 @@ type MountStats struct {
 	ReportSave bool `json:"reportSave,omitempty"`
 	// Backpressure: writes are being slowed (Policy.BackpressureS/Bytes).
 	Backpressure bool `json:"backpressure,omitempty"`
+	// VolumeDeleted: the control plane deleted the volume under this open
+	// mount. Its writes can no longer be saved; it is neither unflushed nor
+	// waiting on a commit.
+	VolumeDeleted bool `json:"volumeDeleted,omitempty"`
 }
 
 // Mount is one generation of one volume mount on this host.
@@ -169,7 +173,10 @@ type Mount struct {
 	baseGen  atomic.Int64
 	baseWG   sync.WaitGroup
 	freezeMu sync.Mutex // one guest freeze sequence at a time
-	commitMu sync.Mutex // one commit in flight
+	// thawUnconfirmed: a thaw after a failed freeze timed out, and may still
+	// be queued in the guest (see freezeGuest). Guarded by freezeMu.
+	thawUnconfirmed bool
+	commitMu        sync.Mutex // one commit in flight
 	// switchMu is held by the commit in flight from its start until its
 	// epoch switch is done (the guest thawed): what a stream step's hold
 	// waits for (StreamHolderPrefix), not the rest of the commit.
@@ -226,9 +233,16 @@ type Mount struct {
 	// Mount. This one's reports are stale from then on (an "unmounted" from
 	// its drain would park the live mount the reopen just reported).
 	reopened atomic.Bool
+	// reportMu serializes report.
+	reportMu sync.Mutex
 	// fenced: the control plane refused this generation's commits for good
 	// (a root disk started elsewhere). It commits nothing more.
 	fenced atomic.Bool
+	// volGone: the control plane answered a commit of this still-open mount
+	// with volume_not_found (the volume was deleted). Like fenced, nothing
+	// it holds can ever land: it commits nothing more and is retired once
+	// its device closes.
+	volGone atomic.Bool
 	// deferSince: when cadence commits started being put off for a guest
 	// writing hard (Policy.SyncBudgetMs). Under commitMu.
 	deferSince time.Time
@@ -258,8 +272,9 @@ type Mount struct {
 	bpMu  sync.Mutex  // one write at a time under backpressure
 	// rpoAlert throttles the vold.rpo_breach alert (unix nanos).
 	rpoAlert atomic.Int64
-	// dropped is the warning of a close that dropped unsaveable changes. No
-	// path drops them any more; kept for the close answer's wire shape.
+	// dropped is the warning of a close that dropped unsaveable changes: a
+	// mount whose volume was deleted (markVolumeGone). The close answers it,
+	// so the host reports the mount ended instead of unflushed.
 	dropped atomic.Pointer[string]
 
 	ra readahead
@@ -378,7 +393,7 @@ func (m *Mount) Stats() MountStats {
 		MountID: m.st.MountID, Generation: m.st.Generation, SandboxID: m.st.SandboxID, ReadOnly: m.st.ReadOnly,
 		DirtyBytes: dirty, Epochs: len(m.st.Epochs), PendingEpochs: len(ls.frozen),
 		BaseCommitID: m.st.BaseCommitID, LastCommitID: m.st.LastCommitID, LastCommitAt: m.st.LastCommitAt,
-		Unflushed: !m.st.UnflushedAt.IsZero(), Closed: m.st.Closed,
+		Unflushed: !m.st.UnflushedAt.IsZero(), Closed: m.st.Closed, VolumeDeleted: m.volGone.Load(),
 		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),
 		Device: m.device,
 		Clean:  len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active)),

@@ -78,6 +78,10 @@ type ChunkedWrite struct {
 	// (default 30 s); past it the writer stores them itself.
 	PendingWait time.Duration
 	Logf        func(format string, a ...any)
+	// Known looks up a chunk an earlier try of this commit stored
+	// (ChunkedResult.Stored), so a retry does not store it again. Its pack
+	// is claimed before the chunk is reused, as a catalog answer's is.
+	Known func(SHA) (ChunkRef, bool)
 }
 
 // ChunkedResult describes one format 2 write.
@@ -95,12 +99,21 @@ type ChunkedResult struct {
 	PlanDur       time.Duration
 	WaitDur       time.Duration
 	TotalDur      time.Duration
+	// Stored are the chunks this write stored, set even when it fails: the
+	// next try of the commit passes them back as Known.
+	Stored []ChunkRef
 }
 
 const (
 	chunkBatchBytes  = 32 << 20
 	catalogClaimMax  = 4096
 	pendingPollEvery = 300 * time.Millisecond
+	// claimFailMax: catalog calls (claims, or Stored reports) that fail in a
+	// row before a write stops making them. A catalog that times out costs
+	// each call its full timeout, a claim on the planner's path and a report
+	// in an upload slot, and a commit of many batches or packs would spend
+	// its deadline waiting on it. Known carries stored chunks to the retry.
+	claimFailMax = 2
 )
 
 type chunkWriter struct {
@@ -113,7 +126,10 @@ type chunkWriter struct {
 	pending []int
 	gone    map[SHA]bool
 	claimed map[SHA]error // packs claimed for this write
+	stored  []ChunkRef
 	plan    *ChunkPlan
+	// claimFails: claims failed in a row (the planner's goroutine only).
+	claimFails int
 
 	batch      []batchChunk
 	batchBytes int
@@ -124,6 +140,8 @@ type chunkWriter struct {
 	upSem   chan struct{}
 	upErr   atomic.Pointer[error]
 	catErrs atomic.Int64
+	// storedFails: Stored reports failed in a row, across uploads.
+	storedFails atomic.Int64
 	// uploadedBytes: pack bytes, counted as the uploads seal them.
 	uploadedBytes atomic.Int64
 }
@@ -148,7 +166,14 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	}
 	cw := &chunkWriter{w: &w, ctx: ctx, refs: map[int]ChunkRef{}, gone: map[SHA]bool{}, claimed: map[SHA]error{},
 		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, upSem: make(chan struct{}, w.Parallel)}
-	in := w.Plan
+	err := cw.write(t0)
+	cw.uploads.Wait()
+	cw.res.Stored = cw.stored
+	return cw.res, err
+}
+
+func (cw *chunkWriter) write(t0 time.Time) error {
+	in := cw.w.Plan
 	in.New = func(idx int, sha SHA, raw []byte) error {
 		cw.batch = append(cw.batch, batchChunk{idx: idx, sha: sha, raw: append([]byte(nil), raw...)})
 		cw.batchBytes += len(raw)
@@ -160,8 +185,7 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	plan, err := PlanChunks(in)
 	cw.res.PlanDur = time.Since(t0)
 	if err != nil {
-		cw.uploads.Wait()
-		return cw.res, err
+		return err
 	}
 	cw.plan = plan
 	cw.res.Plan = plan.Stats
@@ -172,27 +196,25 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 		}
 	}
 	if err := cw.flushBatch(); err != nil {
-		cw.uploads.Wait()
-		return cw.res, err
+		return err
 	}
 	cw.finishPack()
 	cw.uploads.Wait()
 	if err := cw.upErrNow(); err != nil {
-		return cw.res, err
+		return err
 	}
 	tw := time.Now()
 	if err := cw.resolvePending(); err != nil {
-		cw.uploads.Wait()
-		return cw.res, err
+		return err
 	}
 	cw.res.WaitDur = time.Since(tw)
 	if err := cw.writeRecipes(); err != nil {
-		return cw.res, err
+		return err
 	}
 	cw.res.TotalDur = time.Since(t0)
 	cw.res.CatalogErrors = int(cw.catErrs.Load())
 	cw.res.UploadedBytes += cw.uploadedBytes.Load()
-	return cw.res, nil
+	return nil
 }
 
 func (cw *chunkWriter) upErrNow() error {
@@ -202,13 +224,25 @@ func (cw *chunkWriter) upErrNow() error {
 	return cw.ctx.Err()
 }
 
-// flushBatch asks the catalog about the batch and packs what is this
-// write's to store.
+// flushBatch reuses what an earlier try stored, asks the catalog about the
+// rest of the batch, and packs what is this write's to store.
 func (cw *chunkWriter) flushBatch() error {
 	batch := cw.batch
 	cw.batch, cw.batchBytes = nil, 0
 	if len(batch) == 0 {
 		return cw.upErrNow()
+	}
+	if cw.w.Known != nil {
+		rest := batch[:0]
+		for _, c := range batch {
+			if r, ok := cw.w.Known(c.sha); ok && r.Sha == c.sha && r.Raw == uint32(len(c.raw)) && r.validate() == nil && cw.claimPack(r.Pack) == nil {
+				cw.setRef(c.idx, r)
+				cw.res.DedupChunks++
+				continue
+			}
+			rest = append(rest, c)
+		}
+		batch = rest
 	}
 	req := make([]CatalogChunk, len(batch))
 	for i, c := range batch {
@@ -237,12 +271,19 @@ func (cw *chunkWriter) claim(req []CatalogChunk) map[SHA]CatalogEntry {
 	if cw.w.Catalog == nil {
 		return out
 	}
-	for len(req) > 0 {
+	for len(req) > 0 && cw.claimFails < claimFailMax {
 		n := min(len(req), catalogClaimMax)
 		got, err := cw.w.Catalog.Claim(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, req[:n], cw.goneList())
 		if err != nil {
 			cw.catErrs.Add(1)
+			cw.claimFails++
 			cw.w.Logf("chunk catalog claim of %d chunks: %v; storing them without it", n, err)
+			if cw.claimFails == claimFailMax {
+				// Stored still reports where chunks go, for later commits.
+				cw.w.Logf("chunk catalog: %d claims failed in a row; storing the rest of this write without asking it", claimFailMax)
+			}
+		} else {
+			cw.claimFails = 0
 		}
 		for _, e := range got {
 			out[e.Sha] = e
@@ -325,10 +366,18 @@ func (cw *chunkWriter) finishPack() {
 				cw.setRef(i, r)
 			}
 		}
-		if cw.w.Catalog != nil {
+		cw.mu.Lock()
+		cw.stored = append(cw.stored, refs...)
+		cw.mu.Unlock()
+		if cw.w.Catalog != nil && cw.storedFails.Load() < claimFailMax {
 			if err := cw.w.Catalog.Stored(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, refs); err != nil {
 				cw.catErrs.Add(1)
 				cw.w.Logf("chunk catalog: record pack %s: %v", sha, err)
+				if cw.storedFails.Add(1) == claimFailMax {
+					cw.w.Logf("chunk catalog: %d reports failed in a row; storing the rest of this write without reporting it", claimFailMax)
+				}
+			} else {
+				cw.storedFails.Store(0)
 			}
 		}
 	}()

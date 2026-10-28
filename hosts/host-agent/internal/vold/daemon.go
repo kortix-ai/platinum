@@ -55,6 +55,10 @@ type Config struct {
 	// (volimg.WithFormat), so a format 2 volume's look for recipes first.
 	// Optional.
 	Format func(ctx context.Context, format int) context.Context
+	// Progress has fn called for each storage request under ctx that gets
+	// its answer (volimg.WithProgress): a commit's deadline follows it.
+	// Optional.
+	Progress func(ctx context.Context, fn func()) context.Context
 	// CacheAdmit is asked before a block enters the block cache (L1); a
 	// refusal serves the block without keeping it. Optional.
 	CacheAdmit func() bool

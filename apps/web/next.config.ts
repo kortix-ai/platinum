@@ -44,15 +44,6 @@ const nextConfig: NextConfig = {
     }];
   },
 
-  async redirects() {
-    return [
-      // The cloud-first dev surface moved to PTXP (docs/internal/ptxp.md); the
-      // browser keeps the #section fragment across the redirect.
-      { source: "/experience", destination: "/ptxp/app", permanent: false },
-      { source: "/experience/:path*", destination: "/ptxp/app", permanent: false },
-    ];
-  },
-
   async rewrites() {
     return [
       // /_admin/* → /admin/* — Next's filesystem router treats _-prefixed

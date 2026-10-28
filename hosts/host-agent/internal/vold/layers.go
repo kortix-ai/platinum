@@ -45,6 +45,10 @@ type epoch struct {
 	// firstWrite (unix ns): the epoch's first write (noteWrite), the age of
 	// its oldest unsaved byte. 0: none yet, or unknown (see UnsavedSince).
 	firstWrite atomic.Int64
+	// chunks: what earlier tries to commit the epoch stored (format 2), so
+	// a try that fails part way leaves the next less to upload. In memory
+	// only, under commitMu.
+	chunks map[Sha]ChunkRef
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {

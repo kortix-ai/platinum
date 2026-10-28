@@ -57,9 +57,10 @@ var (
 	// supervisor: every generation on this host that holds data not yet on
 	// the volume.
 	volUnflushedWire atomic.Pointer[[]volUnflushedMount]
-	// volSaveWire is the heartbeat's volSave list: the single-writer mounts
-	// (root disks, exclusive work volumes) whose policy asks for it, with
-	// the age of their oldest unsaved write (ptxp-v2 P1, the work RPO).
+	// volSaveWire is the heartbeat's volSave list (volSaveList): every
+	// writable mount's dirty bytes, and for the single-writer mounts whose
+	// policy asks for it the age of their oldest unsaved write (ptxp-v2 P1,
+	// the work RPO).
 	volSaveWire atomic.Pointer[[]volSaveMount]
 )
 
@@ -72,6 +73,45 @@ type volSaveMount struct {
 	LastCommitAt string `json:"lastCommitAt,omitempty"`
 	Backpressure bool   `json:"backpressure,omitempty"`
 	Error        string `json:"error,omitempty"`
+}
+
+// volSaveList is the heartbeat's volSave: every writable mount the daemon
+// holds, closed and unflushed ones included, with its dirty bytes. Those
+// count the frozen epochs a commit is still uploading, so the control plane
+// shows a big commit as unsaved until it lands; without them a non-RPO mount
+// read dirty 0 for the whole upload. The unsaved age, backpressure and error
+// stay with the mounts whose policy asks for them (ReportSave, the work RPO).
+func volSaveList(mounts []vold.MountInfo) []volSaveMount {
+	save := []volSaveMount{}
+	for _, m := range mounts {
+		if m.ReadOnly || m.VolumeDeleted {
+			continue // a deleted volume has nothing left to save
+		}
+		e := volSaveMount{MountID: m.MountID, Generation: m.Generation, DirtyBytes: m.DirtyBytes}
+		if !m.LastCommitAt.IsZero() {
+			e.LastCommitAt = m.LastCommitAt.UTC().Format(time.RFC3339Nano)
+		}
+		if !m.ReportSave {
+			// A clean mount's thaw noise (the superblocks a freeze rewrites)
+			// is never committed: it is nothing to save.
+			if m.Clean {
+				e.DirtyBytes = 0
+			}
+			save = append(save, e)
+			continue
+		}
+		e.Backpressure = m.Backpressure
+		if !m.UnsavedSince.IsZero() && !m.Clean {
+			e.UnsavedSince = m.UnsavedSince.UTC().Format(time.RFC3339Nano)
+		}
+		if len(m.LastError) > 500 {
+			e.Error = m.LastError[:500]
+		} else if !m.Clean {
+			e.Error = m.LastError
+		}
+		save = append(save, e)
+	}
+	return save
 }
 
 // volUnflushedMount is one entry of the heartbeat's volUnflushed: a mount
@@ -276,7 +316,8 @@ func runVoldChild() {
 		},
 		Lane: volimg.WithLane,
 		// Format 2 volumes read recipes first (volimg/chunkstore.go).
-		Format: volimg.WithFormat,
+		Format:   volimg.WithFormat,
+		Progress: volimg.WithProgress,
 		// The block cache yields to running guests and core lifecycle before
 		// any core cache does (disk_reserve.go).
 		CacheAdmit: volumeCacheWriteAllowed,
@@ -463,22 +504,10 @@ func startVolSupervisor(ctx context.Context) {
 			volL1MaxBytes.Store(st.L1MaxBytes)
 			volOverlay.Store(st.OverlayBytes)
 			var unflushed []volUnflushedMount
-			save := []volSaveMount{}
+			save := volSaveList(st.Mounts)
 			for _, m := range st.Mounts {
-				if m.ReportSave && !m.ReadOnly {
-					e := volSaveMount{MountID: m.MountID, Generation: m.Generation, DirtyBytes: m.DirtyBytes, Backpressure: m.Backpressure}
-					if !m.UnsavedSince.IsZero() && !m.Clean {
-						e.UnsavedSince = m.UnsavedSince.UTC().Format(time.RFC3339Nano)
-					}
-					if !m.LastCommitAt.IsZero() {
-						e.LastCommitAt = m.LastCommitAt.UTC().Format(time.RFC3339Nano)
-					}
-					if len(m.LastError) > 500 {
-						e.Error = m.LastError[:500]
-					} else if !m.Clean {
-						e.Error = m.LastError
-					}
-					save = append(save, e)
+				if m.VolumeDeleted {
+					continue // nothing left to save: its volume was deleted
 				}
 				if m.ReadOnly || (m.Clean && len(m.PendingJobIDs) == 0) {
 					continue
@@ -835,6 +864,9 @@ func volBeatFields(body map[string]any) {
 	// it had rather than reading every mount as saved.
 	if v := volSaveWire.Load(); v != nil {
 		body["volSave"] = *v
+		// The list holds every writable mount: one the control plane does
+		// not find in it has nothing unsaved here.
+		body["volSaveAll"] = true
 	}
 }
 

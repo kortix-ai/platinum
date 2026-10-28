@@ -57,6 +57,82 @@ pub fn org_label(me: &Value) -> String {
     }
 }
 
+/// Whether PTXP is on for the key's org: `/v1/auth/me` `features.ptxpEnabled`
+/// (the control plane's flags.ptxp_enabled / the org's `ptxp` override).
+/// Only `true` is a yes; a missing field is a no.
+pub fn ptxp_enabled(me: &Value) -> bool {
+    me.pointer("/features/ptxpEnabled").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// The refusal for an org without PTXP; `done` says what did not happen.
+pub fn ptxp_unavailable(me: &Value, done: &str) -> CliError {
+    CliError::new(format!("PTXP isn't available for {}; {done}", org_label(me))).hint("PTXP is invite-only: ask Platinum to enable it for your organization")
+}
+
+/// How long a yes is remembered on this computer, so an enabled user's
+/// commands (and every new terminal) do not each wait on `/v1/auth/me`.
+pub const PTXP_ACCESS_TTL: Duration = Duration::from_secs(24 * 3600);
+const PTXP_ACCESS_FILE: &str = "ptxp-access";
+
+/// The remembered yes's key: the API and the key, hashed (no key is stored).
+fn access_key(ctx: &Ctx) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(ctx.client.api_url().as_bytes());
+    h.update([0u8]);
+    h.update(ctx.client.token().expose().as_bytes());
+    h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// `<key> <until>` lines still valid, without `drop`.
+fn access_lines(drop: &str) -> Vec<String> {
+    let now = now_s();
+    std::fs::read_to_string(super::paths::state_dir().join(PTXP_ACCESS_FILE))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| {
+            let mut it = l.split_whitespace();
+            matches!((it.next(), it.next().and_then(|u| u.parse::<u64>().ok())), (Some(k), Some(u)) if k != drop && u > now)
+        })
+        .map(String::from)
+        .collect()
+}
+
+fn write_access(lines: &[String]) {
+    let dir = super::paths::state_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let body = if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) };
+    let _ = std::fs::write(dir.join(PTXP_ACCESS_FILE), body);
+}
+
+/// PTXP is only for an org that has it: before a command reads or creates
+/// anything, the key's org must have `features.ptxpEnabled`. A yes is
+/// remembered for [`PTXP_ACCESS_TTL`]; a no is never remembered and is the
+/// [`ptxp_unavailable`] refusal (exit 1).
+pub async fn require_ptxp(ctx: &Ctx) -> anyhow::Result<()> {
+    let key = access_key(ctx);
+    let now = now_s();
+    if access_lines("").iter().any(|l| l.split_whitespace().next() == Some(key.as_str())) {
+        return Ok(());
+    }
+    let me: Value = ctx.client.get("/v1/auth/me").send().await.map_err(|e| match e.status() {
+        Some(401) => anyhow::Error::from(CliError::new("your Platinum key was rejected").hint("ptxp login")),
+        _ => e.into(),
+    })?;
+    let mut lines = access_lines(&key);
+    if !ptxp_enabled(&me) {
+        write_access(&lines);
+        return Err(ptxp_unavailable(&me, "nothing was created").into());
+    }
+    lines.push(format!("{key} {}", now + PTXP_ACCESS_TTL.as_secs()));
+    write_access(&lines);
+    Ok(())
+}
+
 /// Open `url` in this computer's browser. Best effort, detached, no output.
 pub fn open_browser(url: &str) -> bool {
     let (cmd, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") { ("open", vec![url]) } else { ("xdg-open", vec![url]) };
@@ -188,6 +264,11 @@ async fn login_inner(settings: &Settings, o: &LoginOpts, sink: &dyn Sink, paste:
                 .hint("pick the org on the authorize page (or switch to it in the dashboard), then run ptxp login --org again")
                 .into());
         }
+    }
+    // PTXP is only for an org that has it: any other org's key is refused,
+    // and nothing is stored.
+    if !ptxp_enabled(&me) {
+        return Err(ptxp_unavailable(&me, "nothing was saved").into());
     }
     let credentials = config::store_token(&settings.profile, &token)?;
     if o.remember_urls {

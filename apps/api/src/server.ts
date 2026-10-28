@@ -2905,6 +2905,10 @@ const hiddenApiPrefixes = (): string[] => [
   // Volumes: per-org gated at runtime; the spec hides the namespace unless the
   // switch and the v1 implementation are on globally.
   ...(cfgBool(K.VOLUMES_ENABLED) && cfgBool(K.VOL_V1_ENABLED) ? [] : ['/v1/volumes']),
+  // PTXP-only operations (flags.ptxp_enabled; per org at runtime, where they
+  // answer 404): out of the public spec, the docs and the SDKs unless PTXP is
+  // on for everyone.
+  ...(cfgBool(K.PTXP) ? [] : ['/v1/sandboxes/{id}/layout']),
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',

@@ -109,7 +109,14 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 	if m.st.ReadOnly && !m.st.LocalWrites {
 		return func(bool) {}, true, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, PauseFreezeTimeout)
+	defer cancel()
 	m.freezeMu.Lock()
+	if ctx.Err() != nil {
+		m.freezeMu.Unlock()
+		log.Printf("[vold] %s pause: gave up waiting for the freeze in flight (%v); no epoch taken", m.key(), ctx.Err())
+		return func(bool) {}, false, nil
+	}
 	if m.replica() {
 		g = m.guest() // a replica's "guest" is the host filesystem
 	}
@@ -118,7 +125,7 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 		log.Printf("[vold] %s pause: the guest cannot freeze this volume; no epoch taken", m.key())
 		return func(bool) {}, false, nil
 	}
-	if ferr := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, PauseFreezeHold); ferr != nil {
+	if ferr := m.freezeGuest(ctx, g, PauseFreezeHold); ferr != nil {
 		m.freezeMu.Unlock()
 		log.Printf("[vold] %s pause freeze: %v; no epoch taken", m.key(), ferr)
 		return func(bool) {}, false, nil
@@ -268,18 +275,24 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		serr := gs.Sync(ctx, m.st.SandboxID, m.device.Serial)
 		tSync = time.Since(ts)
 		if serr != nil {
+			// A sync that ran out of time is the guest writing faster than
+			// its device takes it: a freeze now would write all of that back
+			// with the guest's writers held, and outrun its own deadline.
+			if isTimeout(serr) && m.deferCommit(o, tSync, true) {
+				return nil, 0, nil
+			}
 			log.Printf("[vold] %s guest sync: %v; freezing without it", m.key(), serr)
 		} else if m.activeClean(true) {
 			m.deferSince = time.Time{}
 			m.cleanCut.Store(ts.UnixNano())
 			return nil, 0, nil
-		} else if m.deferCommit(o, tSync) {
+		} else if m.deferCommit(o, tSync, false) {
 			return nil, 0, nil
 		}
 	}
 	m.deferSince = time.Time{}
 	t0 := time.Now()
-	if err := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, CommitFreezeHold); err != nil {
+	if err := m.freezeGuest(ctx, g, CommitFreezeHold); err != nil {
 		if m.activeClean(true) {
 			return nil, 0, nil
 		}
@@ -316,15 +329,94 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	return e, pause, err
 }
 
+// freezeGuest freezes the guest's filesystem for hold. Callers hold freezeMu:
+// no other freeze of this volume is in flight, so a freeze the guest still
+// holds is one of ours that the host gave up on.
+//
+// A freeze that fails is always followed by a thaw. A freeze whose answer
+// timed out goes on in the guest (its syncfs and FIFREEZE cannot be called
+// off) and is then held by nobody until the guest's watchdog, every writer
+// stalled and every retry refused "already frozen". The guest serialises
+// its freezes and thaws, so the thaw waits there for that freeze to finish
+// and then ends it. A guest that answers "already frozen" holds such a
+// leftover: it is thawed and, while the caller still waits, frozen again.
+//
+// That thaw may time out too, and then it can still be queued in the guest,
+// where it would end the next freeze while its epoch is switched. Until a
+// thaw has answered (thawUnconfirmed), every freeze first sends one more and
+// is not sent unless that thaw answers: the guest took the queued one first.
+//
+// A replica's freeze is the host's FIFREEZE. hostFreezer bounds it and thaws
+// a late one itself, and a FITHAW waits on a stuck FIFREEZE with no limit,
+// so it gets none of this.
+func (m *Mount) freezeGuest(ctx context.Context, g Guest, hold time.Duration) error {
+	if m.replica() {
+		return g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
+	}
+	if m.thawUnconfirmed {
+		if terr := m.thawAfterFailedFreeze(g, errors.New("an earlier thaw never answered")); terr != nil {
+			return fmt.Errorf("an earlier thaw of this volume may still be queued in the guest: %w", terr)
+		}
+	}
+	err := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
+	if err == nil {
+		return nil
+	}
+	if terr := m.thawAfterFailedFreeze(g, err); terr != nil || !strings.Contains(err.Error(), "already frozen") || ctx.Err() != nil {
+		return err
+	}
+	log.Printf("[vold] %s freeze: thawed a freeze left from an earlier attempt; freezing again", m.key())
+	if err = g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold); err != nil {
+		_ = m.thawAfterFailedFreeze(g, err)
+	}
+	return err
+}
+
+// thawAfterFailedFreeze ends whatever a failed freeze may have left frozen in
+// the guest. It waits as long again as the freeze did: in the guest it
+// queues behind that freeze's syncfs and FIFREEZE. A thaw that times out
+// sets thawUnconfirmed; one that answers clears it. Callers hold freezeMu.
+func (m *Mount) thawAfterFailedFreeze(g Guest, ferr error) error {
+	tctx, cancel := context.WithTimeout(context.Background(), GuestFreezeTimeout)
+	defer cancel()
+	t0 := time.Now()
+	err := g.Thaw(tctx, m.st.SandboxID, m.device.Serial)
+	if err != nil {
+		if isTimeout(err) {
+			m.thawUnconfirmed = true
+		}
+		log.Printf("[vold] %s thaw after a failed freeze (%v): %v (the guest watchdog thaws it)", m.key(), ferr, err)
+		return err
+	}
+	m.thawUnconfirmed = false
+	if d := time.Since(t0); d > time.Second {
+		log.Printf("[vold] %s thawed %s after a failed freeze (%v)", m.key(), d.Round(time.Millisecond), ferr)
+	}
+	return nil
+}
+
+// isTimeout reports whether err is a deadline running out (the guest's
+// answer did not come in time), not a refusal.
+func isTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var te interface{ Timeout() bool }
+	return errors.As(err, &te) && te.Timeout()
+}
+
 // deferCommit decides whether a cadence commit is put off because the guest
-// is writing hard: its sync took longer than the policy's budget. A freeze
-// now would hold every writer while the filesystem writes back what the sync
-// could not keep up with. The data stays in the active epoch and the next
+// is writing hard: its sync took longer than the policy's budget, or ran out
+// of time altogether (timedOut, whatever the budget). A freeze now would
+// hold every writer while the filesystem writes back what the sync could not
+// keep up with. The data stays in the active epoch and the next
 // cadence tries again; after MaxDeferMs of this the commit goes ahead anyway,
 // which bounds how much a crash of the host can lose. Callers hold commitMu.
-func (m *Mount) deferCommit(o CommitOpts, tSync time.Duration) bool {
+func (m *Mount) deferCommit(o CommitOpts, tSync time.Duration, timedOut bool) bool {
 	budget := time.Duration(m.st.Policy.SyncBudgetMs) * time.Millisecond
-	if budget <= 0 || o.explicit() || tSync <= budget {
+	// A timed-out sync puts off only a cadence commit: a drive sync diffs
+	// from its commit and must hold what the guest wrote up to now.
+	if o.explicit() || (timedOut && !o.cadenceCommit()) || (!timedOut && (budget <= 0 || tSync <= budget)) {
 		return false
 	}
 	now := time.Now()
@@ -339,7 +431,11 @@ func (m *Mount) deferCommit(o CommitOpts, tSync time.Duration) bool {
 		log.Printf("[vold] %s guest still writing hard (sync %s); committed %s late", m.key(), tSync.Round(time.Millisecond), now.Sub(m.deferSince).Round(time.Second))
 		return false
 	}
-	log.Printf("[vold] %s guest writing hard (sync %s > %s); commit put off", m.key(), tSync.Round(time.Millisecond), budget)
+	if timedOut {
+		log.Printf("[vold] %s guest writing hard (sync timed out after %s); commit put off", m.key(), tSync.Round(time.Millisecond))
+	} else {
+		log.Printf("[vold] %s guest writing hard (sync %s > %s); commit put off", m.key(), tSync.Round(time.Millisecond), budget)
+	}
 	return true
 }
 
@@ -604,6 +700,144 @@ func (ci *commitIntent) wait() (string, error) {
 	return ci.in.IntentID, ci.err
 }
 
+// keep renews the intent while the commit runs, once half of what is left of
+// its lease has passed: re-opening the same commit's intent renews it
+// (beginIntent in the control plane). A try can outlast a lease configured
+// shorter than commitCap. The returned func stops it.
+func (ci *commitIntent) keep(ctx context.Context, cp CPClient, r IntentReq) func() {
+	stop, floor := make(chan struct{}), intentRenewFloor
+	go func() {
+		select {
+		case <-ci.done:
+		case <-stop:
+			return
+		case <-ctx.Done():
+			return
+		}
+		if ci.err != nil || ci.in.IntentID == "" {
+			return
+		}
+		lease := ci.in.LeaseExpiresAt
+		for {
+			exp, err := time.Parse(time.RFC3339Nano, lease)
+			if err != nil {
+				return
+			}
+			t := time.NewTimer(max(time.Until(exp)/2, floor))
+			select {
+			case <-stop:
+				t.Stop()
+				return
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			in, err := cp.BeginIntent(ctx, r)
+			if err != nil {
+				log.Printf("[vold] commit %s: renew intent: %v", r.CommitID, err)
+				continue
+			}
+			if in.LeaseExpiresAt == lease {
+				return // no longer active (submitted or abandoned): nothing renews it
+			}
+			lease = in.LeaseExpiresAt
+		}
+	}()
+	return sync.OnceFunc(func() { close(stop) })
+}
+
+// intentRenewFloor spaces intent renewals (and their retries) at least this far apart.
+var intentRenewFloor = 30 * time.Second
+
+// A commit try ends once it stops making progress, not at a fixed time: a
+// large format 2 commit behind a slow catalog needed more than the flat 10
+// minutes it was given, failed at the same point on every try and started
+// over. Progress is storage work done: an S3 request answered
+// (Config.Progress) or a block composed or uploaded (parallel). A control
+// plane round trip is not, so a try stuck on one still ends at commitStall.
+//
+// commitCap bounds a try that keeps progressing. Nothing that waits for a
+// commit counted on the old 10 minutes: every caller of Commit and Flush
+// waits under a deadline of its own (90 s for a stop's final commit, the
+// request's for a detach, a sync, a pull or an API commit) and, past it,
+// leaves the mount unflushed with the loop retrying. What does wait out the
+// try in flight is commitMu (a hold, a pause's flush, a side commit's
+// resubmit, a discarding close), and only while that try progresses: a
+// stuck one still frees them at commitStall. The intent lease (2 h unless
+// configured) outlasts the cap, and keep renews a shorter one.
+var (
+	commitStall = 10 * time.Minute
+	commitCap   = 90 * time.Minute
+)
+
+var (
+	errCommitStalled = errors.New("vold: commit stalled")
+	errCommitCap     = errors.New("vold: commit ran out of time")
+)
+
+type progressKey struct{}
+
+// progressed reports progress to the commit deadline under ctx, if any.
+func progressed(ctx context.Context) {
+	if fn, ok := ctx.Value(progressKey{}).(func()); ok {
+		fn()
+	}
+}
+
+// commitCtx is one commit try's context: cancelled with errCommitStalled
+// once commitStall passes without progress, and with errCommitCap at
+// commitCap. The returned func releases it.
+func (d *Daemon) commitCtx(parent context.Context) (context.Context, func()) {
+	stall, limit := commitStall, commitCap
+	ctx, cancel := context.WithCancelCause(parent)
+	ctx, cancelCap := context.WithTimeoutCause(ctx, limit, fmt.Errorf("%w: still running after %s", errCommitCap, limit))
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
+	note := func() { last.Store(time.Now().UnixNano()) }
+	ctx = context.WithValue(ctx, progressKey{}, note)
+	if d.cfg.Progress != nil {
+		ctx = d.cfg.Progress(ctx, note)
+	}
+	stop := make(chan struct{})
+	go func() {
+		t := time.NewTimer(stall)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			idle := time.Since(time.Unix(0, last.Load()))
+			if idle >= stall {
+				cancel(fmt.Errorf("%w: no storage progress in %s", errCommitStalled, stall))
+				return
+			}
+			t.Reset(stall - idle)
+		}
+	}()
+	return ctx, func() {
+		close(stop)
+		cancelCap()
+		cancel(nil)
+	}
+}
+
+// commitCause names why a failed try's context ended, when its deadline
+// ended it: the retry line then says whether the commit stalled or ran out
+// of time, not just "context canceled".
+func commitCause(ctx context.Context, err error) error {
+	cause := context.Cause(ctx)
+	if err == nil || cause == nil || errors.Is(err, cause) ||
+		!errors.Is(cause, errCommitStalled) && !errors.Is(cause, errCommitCap) {
+		return err
+	}
+	return fmt.Errorf("%w (%w)", err, cause)
+}
+
 // commitEpoch uploads one frozen epoch and swaps the head. Retrying it after
 // a failure repeats the same work under the same commit id.
 func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error) {
@@ -662,6 +896,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		lazy := time.AfterFunc(lazyIntentAfter, func() { intent.begin(ctx, cp, intentReq) })
 		defer lazy.Stop()
 	}
+	defer intent.keep(ctx, cp, intentReq)()
 	failIntent := func(err error) (CommitResult, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			// The base's files are in neither S3 nor the control plane: the
@@ -1064,7 +1299,9 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// rebuilds it from the image (see load).
 	m.persistBase(newMap, baseImage)
 	m.lastErr.Store(nil)
-	if wasUnflushed || m.closed.Load() {
+	if m.closed.Load() {
+		go m.reportClosed()
+	} else if wasUnflushed {
 		go func() {
 			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -1293,6 +1530,8 @@ func (m *Mount) parallel(ctx context.Context, n int, fn func(i int, buf []byte) 
 					case errc <- err:
 					default:
 					}
+				} else {
+					progressed(ctx)
 				}
 			}
 		}()
@@ -1668,8 +1907,8 @@ func (m *Mount) setEpochState(id int, state string) {
 	}
 }
 
-// noteFailure records a failed commit; after 60 s the mount is reported
-// unflushed, and after 15 min it alerts.
+// noteFailure records a failed commit; after unflushedReportAfter the mount
+// is reported unflushed, and after unflushedAlertAfter it alerts.
 func (m *Mount) noteFailure(err error) {
 	s := err.Error()
 	m.lastErr.Store(&s)
@@ -1690,14 +1929,50 @@ func (m *Mount) noteFailure(err error) {
 		m.d.alert("vold.mount_tree_too_large", fmt.Errorf("a volume mount's folder tree is too large to save; its changes are not saved until the tree shrinks: %w", err),
 			map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation), "lastCommitId": st.LastCommitID})
 	}
-	if since > time.Minute || first {
+	m.noteUnflushed(since, err, first, tooLarge)
+}
+
+// noteRunning records a commit try that started at start and has not ended:
+// the mount is unflushed since then. A try runs until commitCap now, so
+// waiting for it to fail held off the unflushed report and the alert by up
+// to that long; this keeps them on the schedule a failed try sets.
+func (m *Mount) noteRunning(start time.Time) {
+	m.stMu.Lock()
+	if m.st.LastCommitAt.After(start) {
+		m.stMu.Unlock()
+		return // it landed while this was due
+	}
+	if m.st.UnflushedAt.IsZero() || m.st.UnflushedAt.After(start) {
+		m.st.UnflushedAt = start
+		_ = m.saveStateLocked()
+	}
+	since := time.Since(m.st.UnflushedAt)
+	m.stMu.Unlock()
+	err := fmt.Errorf("vold: commit still running after %s", time.Since(start).Round(time.Second))
+	if m.lastErr.Load() == nil {
+		s := err.Error()
+		m.lastErr.Store(&s)
+	}
+	log.Printf("[vold] %s %v (%s unflushed)", m.key(), err, since.Round(time.Second))
+	m.noteUnflushed(since, err, false, false)
+}
+
+// Past unflushedReportAfter an unflushed mount is reported to the control
+// plane; past unflushedAlertAfter it alerts.
+var (
+	unflushedReportAfter = time.Minute
+	unflushedAlertAfter  = 15 * time.Minute
+)
+
+func (m *Mount) noteUnflushed(since time.Duration, err error, first, tooLarge bool) {
+	if since > unflushedReportAfter || first {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			m.report(ctx)
 		}()
 	}
-	if since > 15*time.Minute && !tooLarge {
+	if since > unflushedAlertAfter && !tooLarge && !m.volGone.Load() {
 		// One alert an hour per mount, under a message that does not change
 		// with the duration, so it groups instead of paging per retry.
 		now := time.Now().UnixNano()
@@ -1706,6 +1981,29 @@ func (m *Mount) noteFailure(err error) {
 				map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID, "generation": fmt.Sprint(m.st.Generation),
 					"unflushedFor": since.Round(time.Minute).String()})
 		}
+	}
+}
+
+// watchTry calls noteRunning every commitStall while the try that started at
+// start runs. The returned func stops it and waits for a note in progress.
+func (m *Mount) watchTry(start time.Time) func() {
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(commitStall)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				m.noteRunning(start)
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-done
 	}
 }
 
@@ -1746,16 +2044,59 @@ func (d *Daemon) reportLost(mountID string, gen int) {
 	log.Printf("[vold] %s/g%d: could not report the mount lost", mountID, gen)
 }
 
-// report tells the control plane where the mount stands.
-func (m *Mount) report(ctx context.Context) {
+// closedReportRetry spaces the attempts of reportClosed, within
+// closedReportBudget. (Variables for tests.)
+var (
+	closedReportRetry  = []time.Duration{2 * time.Second, 5 * time.Second}
+	closedReportBudget = 30 * time.Second
+)
+
+// reportClosed is report for a closed mount whose commit landed. Nothing else
+// tells the control plane that its drain is done (the host-agent closed it
+// and moved on), and lost, the row stays unflushed for good: the volume's
+// delete refuses it and the next start waits on it. So a control plane that
+// is down or failing (5xx, timeout, connection) is asked again; a refusal
+// (4xx) is final. Each attempt reports the mount as it stands then.
+func (m *Mount) reportClosed() {
+	delays, end := closedReportRetry, time.Now().Add(closedReportBudget)
+	for i := 0; ; i++ {
+		dl := time.Now().Add(10 * time.Second)
+		if dl.After(end) {
+			dl = end
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), dl)
+		err := m.report(ctx)
+		cancel()
+		if err == nil || i >= len(delays) || (httpStatus(err) > 0 && httpStatus(err) < 500) ||
+			time.Until(end) <= delays[i] {
+			return
+		}
+		time.Sleep(delays[i])
+	}
+}
+
+// report tells the control plane where the mount stands. Reports go one at a
+// time, each reading the mount when it is sent, so the last to land is never
+// older than one before it.
+func (m *Mount) report(ctx context.Context) error {
 	if m.d.cfg.CP == nil || m.reopened.Load() {
-		return
+		return nil
+	}
+	m.reportMu.Lock()
+	defer m.reportMu.Unlock()
+	if m.reopened.Load() {
+		return nil
 	}
 	s := m.Stats()
 	r := MountReport{DirtyBytes: s.DirtyBytes, LastCommitID: s.LastCommitID, Error: s.LastError, Generation: s.Generation}
 	if m.tooLarge.Load() {
 		r.Code = TreeTooLargeCode
 		r.Error = treeTooLargeMsg + ": " + r.Error
+	}
+	if m.volGone.Load() {
+		// Nothing it holds can land: the row ends (failed), so the control
+		// plane neither counts it unflushed nor remounts it at a start.
+		r.State, r.Code = "failed", VolumeDeletedCode
 	}
 	if len(r.Error) > 1000 {
 		r.Error = r.Error[:1000]
@@ -1764,6 +2105,7 @@ func (m *Mount) report(ctx context.Context) {
 		r.LastCommitAt = s.LastCommitAt.UTC().Format(time.RFC3339Nano)
 	}
 	switch {
+	case r.State != "":
 	case s.Unflushed && m.tooLarge.Load() && !s.Closed:
 		// Degraded, still attached: the error says so, and the mount stays
 		// one an API commit (the way out once the guest shrank the tree)
@@ -1776,9 +2118,11 @@ func (m *Mount) report(ctx context.Context) {
 	default:
 		r.State = "mounted"
 	}
-	if err := m.d.cfg.CP.ReportMount(ctx, m.st.MountID, r); err != nil {
+	err := m.d.cfg.CP.ReportMount(ctx, m.st.MountID, r)
+	if err != nil {
 		log.Printf("[vold] %s report %s: %v", m.key(), r.State, err)
 	}
+	return err
 }
 
 // ---- cadence ----
@@ -1933,6 +2277,21 @@ func (m *Mount) loop() {
 			}
 			continue
 		}
+		if m.volGone.Load() {
+			// The volume was deleted under this open mount: the guest keeps
+			// its device (and the overlays behind it) until it closes, but
+			// nothing is committed, retried or resubmitted any more.
+			for _, w := range waiters {
+				w.done <- commitOutcome{err: ErrVolumeDeleted}
+			}
+			waiters = nil
+			if m.closed.Load() {
+				m.closeStop()
+				m.d.retire(m)
+				return
+			}
+			continue
+		}
 		if m.st.Policy.DriveLog && !m.closed.Load() && len(m.pendingJobs()) > 0 {
 			// A drive-log mount's flush gap follows its merges
 			// (driveLogFlushGap): its oldest one is followed as it lands.
@@ -2031,8 +2390,11 @@ func (m *Mount) loop() {
 		flushAt = time.Time{}
 		batch := waiters
 		waiters = nil
-		ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "c/"+m.key()), 10*time.Minute)
+		ctx, cancel := m.d.commitCtx(m.d.lane(m.d.ctx, "c/"+m.key()))
+		unwatch := m.watchTry(now)
 		res, err := m.runCommit(ctx, o)
+		unwatch()
+		err = commitCause(ctx, err)
 		cancel()
 		if !waitFrom.IsZero() && m.st.Drive {
 			log.Printf("[perf] vold %s cadence %s: dirty=%s held=%s behind=%s commit=%s %s", m.key(), reason,
@@ -2116,11 +2478,47 @@ func (m *Mount) loop() {
 			m.d.retire(m)
 			return
 		}
+		if err != nil && volumeDeleted(err) && m.volGone.CompareAndSwap(false, true) {
+			// The same answer for a mount whose VM still runs (a sandbox
+			// created while its volume was being deleted). The device stays
+			// open for the guest, so the closed case above never fires: it
+			// retried every 30 s and paged every hour for as long as the
+			// sandbox lived. Said once; the gate above stops the commits and
+			// retires the mount when its device closes.
+			m.markVolumeGone(err)
+		}
 	}
+}
+
+// markVolumeGone records, once, that the control plane deleted the volume of
+// this still-open mount: an alert, its queued side commits dropped (none has
+// a head to land on), and a report so the control plane's row carries why.
+func (m *Mount) markVolumeGone(cause error) {
+	st := m.snapshotState()
+	m.stMu.Lock()
+	n := len(m.st.PendingJobs)
+	m.st.PendingJobs = nil
+	_ = m.saveStateLocked()
+	m.stMu.Unlock()
+	err := fmt.Errorf("volume %s was deleted while mount %s generation %d was attached; its writes since the last commit (and %d queued side commit(s)) can no longer be saved and it stops committing: %w",
+		st.VolumeID, st.MountID, st.Generation, n, cause)
+	msg := err.Error()
+	m.lastErr.Store(&msg)
+	m.dropped.Store(&msg)
+	m.d.alert("vold.mount_volume_deleted", err, map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
+	go func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		m.report(rctx)
+	}()
 }
 
 // TreeTooLargeCode classifies a mount whose folder tree is too large to index.
 const TreeTooLargeCode = "tree_too_large"
+
+// VolumeDeletedCode classifies a mount whose volume was deleted while it was
+// attached: its writes since the last commit can no longer be saved.
+const VolumeDeletedCode = "volume_deleted"
 
 const treeTooLargeMsg = "tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover)"
 
@@ -2168,6 +2566,20 @@ func (m *Mount) Dropped() string {
 // longer exists (404 volume_not_found).
 func volumeGone(err error) bool {
 	return strings.Contains(err.Error(), `"volume_not_found"`)
+}
+
+// volumeDeleted is volumeGone narrowed to the answers that say the volume
+// itself is gone: its row soft-deleted ("volume was deleted": the intent and
+// the commit) or removed ("volume not found"). It leaves out the other
+// volume_not_found replies ("volume has no head", "the pinned commit of this
+// mount is gone"), which do not mean the volume was deleted; a live mount
+// stops committing for good only on this.
+func volumeDeleted(err error) bool {
+	if err == nil || !volumeGone(err) {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "volume was deleted") || strings.Contains(s, "volume not found")
 }
 
 // anyFinal: a stop or a detach is waiting. The minimum interval paces the
@@ -2347,7 +2759,8 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 		}
 		return err
 	}
-	if o.Discard || m.st.ReadOnly || m.settled() {
+	if o.Discard || m.st.ReadOnly || m.settled() || m.volGone.Load() {
+		// A mount whose volume was deleted has nothing left to save.
 		m.stopLoop()
 		m.d.retire(m)
 		return err

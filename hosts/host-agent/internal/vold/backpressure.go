@@ -121,7 +121,9 @@ func (m *Mount) rpoCheck(now time.Time) {
 	// Only a mount with an RPO persists its epochs' first writes as they
 	// happen (no extra state write with the flag off).
 	m.rpoOn.Store(p.RpoAlertS > 0 || p.BackpressureS > 0 || p.BackpressureBytes > 0 || p.ReportSave)
-	if p.RpoAlertS <= 0 && p.BackpressureS <= 0 && p.BackpressureBytes <= 0 {
+	if (p.RpoAlertS <= 0 && p.BackpressureS <= 0 && p.BackpressureBytes <= 0) || m.volGone.Load() {
+		// A mount whose volume was deleted never commits again: no commit
+		// would ever lift its backpressure.
 		m.bp.Store(false)
 		return
 	}

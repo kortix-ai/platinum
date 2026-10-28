@@ -1,6 +1,7 @@
 #!/bin/sh
 # shellcheck disable=SC2088  # a ~ in a message is for reading, not expanding
-# ptxp installer: curl -fsSL https://platinum.dev/ptxp/install.sh | sh
+# ptxp installer (private: only for a key of an org with PTXP, PLATINUM_API_KEY):
+#   curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://platinum.dev/ptxp/install.sh | sh
 #
 # Downloads the release archive for this computer, checks it against the
 # release's SHA256SUMS, and installs ptxp to ~/.local/bin/ptxp. Served

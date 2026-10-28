@@ -1,5 +1,5 @@
 // /ptxp/install.sh (app/ptxp/install.sh/route.ts) serves ptxp/install.sh
-// byte for byte, as text a shell pipe takes, with cache headers.
+// byte for byte, as text a shell pipe takes, never shared-cached (it is private).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -10,7 +10,7 @@ test('serves the repo installer verbatim as text/plain', async () => {
   const res = GET();
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('content-type'), 'text/plain; charset=utf-8');
-  assert.match(res.headers.get('cache-control') ?? '', /max-age=\d+/);
+  assert.equal(res.headers.get('cache-control'), 'private, no-store');
   const body = await res.text();
   assert.equal(body, readFileSync(join(__dirname, '..', '..', '..', 'ptxp', 'install.sh'), 'utf8'));
   assert.ok(body.startsWith('#!/bin/sh\n'));

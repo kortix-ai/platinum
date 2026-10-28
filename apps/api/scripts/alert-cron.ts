@@ -1303,7 +1303,15 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
          -- Bounded by the 30-minute window, not by the age of the boundary: this
          -- must page on a bleed that is happening NOW, and re-counting every
          -- orphaned row since the cutover would make one bad hour alert forever.
-         AND be.ts > GREATEST(b.c, now() - interval '30 minutes')
+         --
+         -- Two bounds, not one GREATEST(b.c, now() - 30m). The planner cannot see
+         -- through a GREATEST over a CTE column: it estimated ~1M rows for this
+         -- 30-minute window and answered with a merge anti join that sorted all
+         -- 6.4M billing_usage_segments rows (prod 2026-10-28: 29 s on every run,
+         -- cancelled by the check budget). Same rows; now an index range on ts
+         -- and one segment probe per row: 685 ms on the same database.
+         AND be.ts > now() - interval '30 minutes'
+         AND be.ts > COALESCE(b.c, '-infinity')
          AND NOT EXISTS (
            SELECT 1 FROM billing_usage_segments g
             WHERE g.sandbox_id = be.sandbox_id

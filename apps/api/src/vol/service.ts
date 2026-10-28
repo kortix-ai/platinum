@@ -6,7 +6,7 @@
 // storage_config_fingerprint. size_gb carries the tier cap in GiB so the legacy
 // NOT NULL holds; max_bytes is the real cap.
 
-import { and, desc, eq, inArray, isNull, lt, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
 import { cfgBool, cfgNumber, K, volChunkedEnabled, volLimits } from '../config';
@@ -435,11 +435,20 @@ export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolea
 
 async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean }): Promise<DeleteResult> {
   return db.transaction(async (tx: Tx) => {
-    // The reaper of an owned (delete_with_sandbox) volume takes the lock a
-    // create or attach takes to mount it, first: a mount that releases the
-    // ownership is either seen below or waits for the delete.
-    if (opts.ownerReap && vol.mountPath !== '/') await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`}))`);
-    const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
+    // Every delete takes the lock a create or attach takes to mount the
+    // volume, first. prepareMounts reads the volume outside their
+    // transactions, so without it a delete could land between that read and
+    // the mount row's insert: a sandbox writing into a deleted volume, its
+    // commits refused forever. Under the lock, a mount committed first is
+    // seen below (busy), and a mount after it finds the volume deleted
+    // (rootVolume.ts assertVolumeLive). The reaper of an owned
+    // (delete_with_sandbox) volume relies on the same order: a mount that
+    // releases the ownership is either seen below or waits for the delete.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`}))`);
+    // NO KEY UPDATE, not UPDATE: the create inserts its mount row (whose
+    // foreign key holds KEY SHARE on this row) before it takes the lock
+    // above, and FOR UPDATE would wait on that while the create waits on us.
+    const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('no key update');
     if (!locked || locked.deletedAt) return { ok: true } as const;
     if (opts.ownerReap && locked.mountPath !== '/') {
       const kept = await ownershipLapsed(tx, locked);
@@ -461,8 +470,16 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
         throw new VolConflict(409, 'volume_in_use', `volume ${locked.name} is mounted exclusively by sandbox ${excl.sandboxId}; delete the sandbox instead`, { sandbox_id: excl.sandboxId });
       }
     }
+    // A lost mount that was never ended pins the volume like a parked one:
+    // the sandbox's next start remounts it, and a host declared lost
+    // (markHostMountsLost) may come back with the VM still writing into it.
+    // Deleted under it, that VM's commits were refused for good. Detaching
+    // it, or deleting its sandbox, ends the row.
     const busy = await tx.select().from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, vol.id), inArray(volumeMounts.state, [...BUSY_MOUNT_STATES])));
+      .where(and(eq(volumeMounts.volumeId, vol.id), or(
+        inArray(volumeMounts.state, [...BUSY_MOUNT_STATES]),
+        and(eq(volumeMounts.state, 'lost'), isNull(volumeMounts.unmountedAt)),
+      )));
     if (busy.length) return { busy };
     const now = new Date();
     // DESTROY(volume-delete)

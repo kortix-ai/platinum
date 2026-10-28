@@ -20,6 +20,16 @@ const (
 
 	CommitFreezeHold = 10 * time.Second
 	PauseFreezeHold  = 30 * time.Second
+	// GuestFreezeTimeout bounds the guest's answer to a freeze: its syncfs
+	// of the volume (writers keep going) and then FIFREEZE. A guest under a
+	// sustained writer takes more than the hold for that, and the hold only
+	// starts once FIFREEZE returns, so the two are separate.
+	GuestFreezeTimeout = 30 * time.Second
+	// PauseFreezeTimeout bounds a pause freeze from its call to the guest's
+	// answer, wait for freezeMu included: the stop that asks for it gives
+	// up after 15 s and runs on as if the volume were never frozen, so one
+	// that lands later would be held by nobody.
+	PauseFreezeTimeout = 12 * time.Second
 
 	GuestCap = "vol1"
 )
@@ -729,6 +739,8 @@ type ChunkedReq struct {
 	Base   map[int64]Sha
 	// Files are the commit's changed regular files (IndexResult.Files).
 	Files []FileExtents
+	// Known looks up a chunk an earlier try of this commit stored.
+	Known func(Sha) (ChunkRef, bool)
 }
 
 // ChunkedResult describes a format 2 write.
@@ -737,6 +749,15 @@ type ChunkedResult struct {
 	NewChunks, DedupChunks, WaitedChunks, CatalogErrors int
 	NewBytes, UploadedBytes                             int64
 	PlanMs, WaitMs                                      int64
+	// Stored are the chunks the write stored, set even when it fails.
+	Stored []ChunkRef
+}
+
+// ChunkRef is where a format 2 write stored one chunk (volimg.ChunkRef).
+type ChunkRef struct {
+	Sha, Pack                 Sha
+	Off                       uint64
+	Stored, FrameRaw, At, Raw uint32
 }
 
 // IndexBuilder turns a frozen image plus its dirty ranges into the commit's
@@ -771,6 +792,7 @@ var (
 	ErrNotFound       = errors.New("vold: mount not found")
 	ErrGenerationGone = coded("generation_gone", "the unflushed generation to reopen is no longer on this host")
 	ErrFenced         = coded("mount_fenced", "this generation of the mount is no longer its writer: the sandbox was started elsewhere")
+	ErrVolumeDeleted  = &CodedError{Code: "volume_not_found", Msg: "the mount's volume was deleted; its writes can no longer be saved"}
 	ErrClosed         = errors.New("vold: mount closed")
 	ErrNoIndexer      = errors.New("vold: no index builder configured")
 	ErrStoreDisabled  = errors.New("vold: object storage is not configured")

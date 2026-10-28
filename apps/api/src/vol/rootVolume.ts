@@ -243,6 +243,7 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   // One lock order for every create: by volume id, each volume once.
   const ids = [...new Set(prepared.map((p) => p.vol.id))].sort();
   for (const id of ids) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`);
+  for (const p of prepared) await assertVolumeLive(tx, p.vol);
   for (const p of prepared) {
     const rows = await tx.execute(sql`
       SELECT mount_path, exclusive FROM volume_mounts WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL
@@ -273,6 +274,20 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
 }
 
 /**
+ * Under the volume's rootvol lock, which every delete takes first
+ * (service.ts deleteVolumeRow): the volume prepareMounts read outside this
+ * transaction may have been deleted since. Refused, so the create or attach
+ * rolls back instead of handing a host a mount whose commits the CP answers
+ * with volume_not_found forever.
+ */
+async function assertVolumeLive(tx: Tx, vol: { id: string; name: string }): Promise<void> {
+  const [row] = await tx.execute(sql`SELECT deleted_at FROM volumes WHERE id = ${vol.id}`) as Array<{ deleted_at: Date | null }>;
+  if (!row || row.deleted_at) {
+    throw new VolConflict(404, 'volume_not_found', `volume ${vol.name} was deleted`, { volume: vol.name });
+  }
+}
+
+/**
  * A mount that did not ask for the volume to go with its sandbox takes it
  * out of any earlier sandbox's ownership (delete_with_sandbox): sandbox A
  * owned it, A was deleted, and before the reaper ran the user mounted it in
@@ -295,6 +310,7 @@ async function releaseOwnership(tx: Tx, volumeId: string): Promise<void> {
  */
 export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; deleteWithSandbox?: boolean }): Promise<void> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`}))`);
+  await assertVolumeLive(tx, vol);
   const rows = await tx.execute(sql`
     SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1
   `) as unknown[];

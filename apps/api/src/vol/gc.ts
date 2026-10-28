@@ -22,13 +22,13 @@ import { cfgNumber, K, VOL_SIZE_CLASSES_GIB } from '../config';
 import { volS3, commitDir, objKey, platformObjKey, trashKey, orgPrefix, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
-import { VolConflict, type CommitRecord } from './commits';
+import { VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipePacksRaw } from './format';
 import { forgetPacks, reapPendingChunks } from './chunks';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, markHostMountsLost } from './mounts';
-import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
+import { deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
@@ -99,13 +99,17 @@ export function attributeUniqueBytes(volumesByAge: Array<{ id: string; shas: Set
 
 // ── retention pass (hourly) ───────────────────────────────────────────────
 
-async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
+export async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
   const pins = new Set<string>();
   const add = (v: string | null | undefined) => { if (v) pins.add(v); };
   const [tags, mounts, jobs, subs, intents] = await Promise.all([
     db.select({ c: volumeTags.commitId }).from(volumeTags).where(eq(volumeTags.volumeId, volumeId)),
+    // An ended row that still counts dirty bytes may be an orphan its host is
+    // draining (its unflushed report was lost and the delete ended the row):
+    // its commits merge against these, so they stay for a while.
     db.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId, pb: volumeMounts.prevBaseCommitId, pm: volumeMounts.prevMountedCommitId }).from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, volumeId), sql`${volumeMounts.state} NOT IN ('unmounted','lost','failed')`)),
+      .where(and(eq(volumeMounts.volumeId, volumeId), sql`(${volumeMounts.state} NOT IN ('unmounted','lost','failed')
+        OR (${volumeMounts.dirtyBytes} > 0 AND ${volumeMounts.unmountedAt} > now() - interval '14 days'))`)),
     // A parked (failed) job's side commit is committed data that is not on
     // the head yet: it stays pinned until an admin retry merges it or the job
     // row reaches its end of life (ROW_EOL_DAYS). Superseded included: the
@@ -676,16 +680,7 @@ export async function runReapers(): Promise<void> {
     `) as any[];
     for (const r of lost) await markHostMountsLost(r.host_id);
   });
-  await step('deleted-sandboxes', async () => {
-    // A sandbox deleted without a host completion (reconciler, tombstone) never
-    // told its mounts. Unflushed ones stay: the host is still draining them.
-    await db.execute(sql`
-      UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
-        FROM sandboxes s
-       WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
-         AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
-    `);
-  });
+  await step('deleted-sandboxes', reapDeletedSandboxMounts);
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
@@ -697,6 +692,27 @@ export async function runReapers(): Promise<void> {
   await step('late-index', async () => (await import('./lateIndex')).reconcilePendingIndexes());
   await step('fast-ack-lost-rows', reapLostPendingBlocks);
   await step('empty-images', bootstrapEmptyImages);
+}
+
+/**
+ * A sandbox deleted without a host completion (reconciler, tombstone) never
+ * told its mounts. Unflushed ones stay: the host is still draining them. So
+ * does a sandbox whose sandbox.delete is still queued or running: its
+ * completion ends the rows itself and names the mounts it left unflushed
+ * (volUnflushed), which an ended row no longer takes. A delete held behind a
+ * backup, or redelivered after a CP outage, finishes well past 10 minutes.
+ * Waited on for an hour: a delete queued to a host that never polls again
+ * must not keep the rows open for good.
+ */
+export async function reapDeletedSandboxMounts(): Promise<void> {
+  await db.execute(sql`
+    UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
+      FROM sandboxes s
+     WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
+       AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+       AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
+                         AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')
+  `);
 }
 
 /**
@@ -723,19 +739,25 @@ async function settleStuckMountCommands(): Promise<void> {
   for (const r of rows) notifyVol(mountKey(r.id));
 }
 
-async function reapTemporaryVolumes(): Promise<void> {
+/**
+ * Temporary volumes whose owner stopped heartbeating. The scan only picks
+ * candidates; each is deleted like a user delete (deleteVolume), under the
+ * lock a create or attach takes to mount it, with the mount check re-read
+ * there. Read once and updated apart, a create that mounted the volume
+ * between the two (its mount row not yet visible to the scan) committed and
+ * then had the volume deleted under its running sandbox.
+ */
+export async function reapTemporaryVolumes(): Promise<void> {
   const ttl = cfgNumber(K.VOL_TEMP_TTL_S) || 600;
-  const stale = await db.select({ id: volumes.id }).from(volumes).where(and(
+  const stale = await db.select().from(volumes).where(and(
     eq(volumes.driver, 'vold'), eq(volumes.temporary, true), isNull(volumes.deletedAt),
     sql`COALESCE(${volumes.tempHeartbeatAt}, ${volumes.createdAt}) < now() - make_interval(secs => ${ttl})`,
     sql`NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = ${volumes.id} AND m.unmounted_at IS NULL
-          AND m.state IN (${sql.join([...LIVE_MOUNT_STATES, 'parked'].map((s) => sql`${s}`), sql`, `)}))`,
+          AND m.state IN (${sql.join([...LIVE_MOUNT_STATES, 'parked', 'lost'].map((s) => sql`${s}`), sql`, `)}))`,
   )).limit(500);
-  if (!stale.length) return;
-  const now = new Date();
-  // DESTROY(volume-temp-reap)
-  await db.update(volumes).set({ deletedAt: now, state: 'deleted', updatedAt: now })
-    .where(and(inArray(volumes.id, stale.map((s) => s.id)), isNull(volumes.deletedAt)));
+  for (const v of stale) {
+    await deleteVolume(v as VolumeRecord).catch((e) => console.warn(`[vol] temp reap ${v.id}: ${e?.message ?? e}`));
+  }
 }
 
 /**
@@ -982,5 +1004,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...g('aec_vol_retention_last_success_age_s', 'Seconds since commit retention last completed; -1 = never', age(retention.lastSuccessAt)),
     ...counter('aec_vol_mount_departing_waits_total', 'Mounts that waited for a departing writer\'s last commit to reach the head (this process)', departingWaits.waited),
     ...counter('aec_vol_mount_departing_timeouts_total', 'Of those, mounts that went ahead at the wait bound with the writer still outstanding', departingWaits.timedOut),
+    ...counter('aec_vol_mount_departing_refused_total', 'Of those, mounts refused (409 volume_flushing) because the writer\'s last data was still being saved at the wait bound', departingWaits.refused),
+    ...counter('aec_vol_mount_departing_stuck_total', 'Mounts that went ahead past a departing writer whose save failed for good (tree_too_large, scratch image over budget)', departingWaits.stuck),
   ];
 }

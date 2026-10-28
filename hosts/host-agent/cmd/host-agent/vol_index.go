@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"syscall"
 	"time"
@@ -97,6 +98,20 @@ func (v volScratchIO) WriteAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
+// volLogIndexStages logs how long a commit's index spent on the diff (the
+// delta, or a full index without a base) and on writing the pages, and what
+// the delta did: a commit that runs out its deadline shows which stage spent
+// it.
+func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Duration, st volimg.DeltaStats, err error) {
+	stage := "delta"
+	if base == nil {
+		stage = "full"
+	}
+	log.Printf("[vold] index %s/%s: %s %s (candidates=%d full_rescan=%t rescanned_dirs=%d dirent_blocks=%d changed=%d deleted=%d) build %s err=%v",
+		r.VolumeID, r.CommitID, stage, diff.Round(time.Millisecond), st.CandidateInodes, st.FullRescan, st.RescannedDirs, st.DirentBlocks,
+		st.ChangedPaths, st.DeletedPaths, build.Round(time.Millisecond), err)
+}
+
 // volIndexer builds a commit's file index: pt-volfs reads the changed inodes
 // of the frozen image in userspace, and the index writer rewrites only the
 // pages they touch.
@@ -125,6 +140,7 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	}
 	var ops []volimg.EntryOp
 	var stats volimg.DeltaStats
+	t0 := time.Now()
 	if base == nil {
 		if ops, err = volimg.FullIndex(fs, volimg.VidOf(r.CommitID)); err != nil {
 			return vold.IndexResult{}, fmt.Errorf("full index: %w", err)
@@ -143,16 +159,20 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 		}
 		sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
 		if ops, stats, err = volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID); err != nil {
+			volLogIndexStages(r, base, time.Since(t0), 0, stats, err)
 			return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
 		}
 	}
+	tDiff := time.Since(t0)
 	ops = volDropTransient(ops)
 	adopted := volAdoptOps(ops, r.Adopt)
 	sfs, err := fs.StatFS()
 	if err != nil {
 		return vold.IndexResult{}, err
 	}
+	t1 := time.Now()
 	idx, ups, err := volimg.BuildIndex(ctx, x.st, r.Org, base, ops)
+	volLogIndexStages(r, base, tDiff, time.Since(t1), stats, err)
 	if err != nil {
 		return vold.IndexResult{}, fmt.Errorf("build index: %w", err)
 	}

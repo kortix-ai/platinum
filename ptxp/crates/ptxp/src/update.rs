@@ -35,7 +35,7 @@ fn installed_exe() -> anyhow::Result<PathBuf> {
     let exe = std::env::current_exe().and_then(|p| p.canonicalize()).context("this ptxp's path")?;
     if exe.ancestors().any(|a| a.file_name().is_some_and(|n| n == "target")) {
         anyhow::bail!(CliError::new(format!("{} is a build in a checkout: update installs over an installed ptxp", exe.display()))
-            .hint("curl -fsSL https://platinum.dev/ptxp/install.sh | sh"));
+            .hint("curl -fsSL -H \"Authorization: Bearer $PLATINUM_API_KEY\" https://platinum.dev/ptxp/install.sh | sh"));
     }
     Ok(exe)
 }
