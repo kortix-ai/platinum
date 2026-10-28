@@ -403,6 +403,13 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 			writeJSON(w, 200, map[string]any{"frozen": false})
 			return
 		}
+		if r.Context().Err() != nil {
+			// The caller gave up and runs on as if this volume were never
+			// frozen: nobody would end this freeze but the timer below.
+			thaw(true)
+			writeJSON(w, 200, map[string]any{"frozen": false})
+			return
+		}
 		k := m.key()
 		s.mu.Lock()
 		if old := s.thaws[k]; old != nil {

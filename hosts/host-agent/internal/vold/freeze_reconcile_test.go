@@ -19,12 +19,22 @@ type lateGuest struct {
 	frozen      bool
 	lateFreezes int   // freezes that answer with a timeout and freeze anyway
 	syncErr     error // what vol_sync answers
+	lateThaws   int   // thaws whose answer times out (the guest never got to them)
 	thaws       int
 	syncs       int
+	order       []string
+	deadline    time.Duration // time left on the freeze's ctx, last freeze
+	freezeCtx   error         // the freeze ctx's Err, last freeze
 }
 
-func (g *lateGuest) Freeze(context.Context, string, string, time.Duration) error {
+func (g *lateGuest) Freeze(ctx context.Context, _, _ string, _ time.Duration) error {
 	g.freezes++
+	g.order = append(g.order, "freeze")
+	g.deadline = 0
+	if dl, ok := ctx.Deadline(); ok {
+		g.deadline = time.Until(dl)
+	}
+	g.freezeCtx = ctx.Err()
 	if g.frozen {
 		return errors.New("guest vol_freeze: freeze_failed already frozen")
 	}
@@ -38,6 +48,11 @@ func (g *lateGuest) Freeze(context.Context, string, string, time.Duration) error
 
 func (g *lateGuest) Thaw(context.Context, string, string) error {
 	g.thaws++
+	g.order = append(g.order, "thaw")
+	if g.lateThaws > 0 {
+		g.lateThaws--
+		return vsockTimeout()
+	}
 	g.frozen = false
 	return nil
 }
@@ -143,4 +158,110 @@ func TestSyncTimeoutPutsOffCadenceCommit(t *testing.T) {
 	if e, _, err := m2.freezeSwitch(context.Background(), CommitOpts{Reason: "background"}); err != nil || e == nil || g2.freezes != 1 {
 		t.Fatalf("sync refused: epoch=%v err=%v freezes=%d, want frozen", e, err, g2.freezes)
 	}
+}
+
+// A drive sync must hold what the guest wrote up to now (syncsGuest): a
+// guest sync that timed out does not put it off, the commit freezes.
+func TestSyncTimeoutStillFreezesDriveSync(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	g := &lateGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, GuestSyncCap}}, syncErr: vsockTimeout()}
+	m.d.cfg.Guest = g
+	if err := m.writeAt(context.Background(), []byte("drive sync"), 9*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	e, _, err := m.freezeSwitch(context.Background(), CommitOpts{Reason: "sync"})
+	if err != nil || e == nil || g.freezes != 1 {
+		t.Fatalf("drive sync after a sync timeout: epoch=%v err=%v freezes=%d, want frozen", e, err, g.freezes)
+	}
+}
+
+// A replica's freeze is the host's FIFREEZE: hostFreezer bounds it and thaws
+// a late one itself, and a FITHAW behind a stuck FIFREEZE never returns. No
+// thaw follows a failed replica freeze.
+func TestReplicaFailedFreezeIsNotThawed(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.st.SandboxID = ReplicaOwnerPrefix + "node"
+	g := &lateGuest{fakeGuest: fakeGuest{caps: []string{GuestCap}}, lateFreezes: 1}
+	if err := m.freezeGuest(context.Background(), g, CommitFreezeHold); err == nil {
+		t.Fatal("want the freeze's error")
+	}
+	if g.thaws != 0 {
+		t.Fatalf("thaws=%d, want none for a replica", g.thaws)
+	}
+}
+
+// A thaw after a timed-out freeze that does not answer either may still be
+// queued in the guest, where it would end the next freeze mid-switch. The
+// next freeze is only sent once a thaw has answered; until then none is.
+func TestUnansweredThawGatesNextFreeze(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	g := &lateGuest{fakeGuest: fakeGuest{caps: []string{GuestCap}}, lateFreezes: 1, lateThaws: 2}
+	ctx := context.Background()
+	if err := m.freezeGuest(ctx, g, CommitFreezeHold); err == nil {
+		t.Fatal("first freeze: want its timeout")
+	}
+	// The next attempt's thaw does not answer either: no freeze is sent.
+	if err := m.freezeGuest(ctx, g, CommitFreezeHold); err == nil || g.freezes != 1 {
+		t.Fatalf("second attempt: err=%v freezes=%d, want refused without a freeze", err, g.freezes)
+	}
+	// This one's thaw answers: then, and only then, the freeze goes out.
+	g.order = nil
+	if err := m.freezeGuest(ctx, g, CommitFreezeHold); err != nil {
+		t.Fatalf("third attempt: %v", err)
+	}
+	if len(g.order) != 2 || g.order[0] != "thaw" || g.order[1] != "freeze" {
+		t.Fatalf("calls=%v, want a thaw answered before the freeze", g.order)
+	}
+	// Confirmed: the one after goes straight to its freeze.
+	_ = g.Thaw(ctx, "", "")
+	g.order = nil
+	if err := m.freezeGuest(ctx, g, CommitFreezeHold); err != nil || len(g.order) != 1 {
+		t.Fatalf("after a confirmed thaw: err=%v calls=%v", err, g.order)
+	}
+}
+
+// A pause freeze stays inside the stop's budget for it: the guest's answer
+// is bounded by PauseFreezeTimeout, and a caller that has given up gets no
+// freeze at all.
+func TestPauseFreezeBoundedByCaller(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	g := &lateGuest{fakeGuest: fakeGuest{caps: []string{GuestCap}}}
+	thaw, frozen, err := m.FreezeForPause(context.Background(), g)
+	if err != nil || !frozen {
+		t.Fatalf("pause: frozen=%v err=%v", frozen, err)
+	}
+	thaw(true)
+	if g.deadline <= 0 || g.deadline > PauseFreezeTimeout {
+		t.Fatalf("pause freeze deadline %s, want within %s", g.deadline, PauseFreezeTimeout)
+	}
+	// A caller gone by the time freezeMu is had: nothing is frozen.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	m2 := newTestMount(t, 4*BlockSize)
+	g2 := &lateGuest{fakeGuest: fakeGuest{caps: []string{GuestCap}}}
+	thaw, frozen, _ = m2.FreezeForPause(ctx, g2)
+	thaw(true)
+	if frozen || g2.freezes != 0 {
+		t.Fatalf("cancelled pause: frozen=%v freezes=%d, want no freeze", frozen, g2.freezes)
+	}
+	// A leftover freeze is thawed, but not frozen again for a caller gone.
+	m3 := newTestMount(t, 4*BlockSize)
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	g3 := &cancelOnFreeze{lateGuest: lateGuest{fakeGuest: fakeGuest{caps: []string{GuestCap}}, frozen: true}, cancel: cancel3}
+	thaw, frozen, _ = m3.FreezeForPause(ctx3, g3)
+	thaw(true)
+	if frozen || g3.freezes != 1 || g3.frozen {
+		t.Fatalf("pause given up mid-freeze: frozen=%v freezes=%d guest frozen=%v, want one freeze, thawed", frozen, g3.freezes, g3.frozen)
+	}
+}
+
+// cancelOnFreeze is a caller that gives up while its freeze is in the guest.
+type cancelOnFreeze struct {
+	lateGuest
+	cancel func()
+}
+
+func (g *cancelOnFreeze) Freeze(ctx context.Context, sb, serial string, hold time.Duration) error {
+	defer g.cancel()
+	return g.lateGuest.Freeze(ctx, sb, serial, hold)
 }
