@@ -54,6 +54,7 @@ import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
+import { ptxpAdminRoute } from './api/ptxpAdmin';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
@@ -2857,6 +2858,7 @@ app.route('/internal/admin', providersRoute);
 app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
+app.route('/internal/admin/ptxp', ptxpAdminRoute);
 // Payments + operator-issued refunds. Mounted at the same prefix as adminRoute
 // (Hono falls through to the next router when the first does not match), so the
 // org-scoped levers here read as /internal/admin/orgs/:id/… alongside the

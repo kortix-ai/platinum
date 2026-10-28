@@ -8,8 +8,7 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "pt": "./dist/pt.js",
-    "ptxp": "./dist/ptxp.js"
+    "pt": "./dist/pt.js"
   },
   "files": [
     "dist",
@@ -35,6 +34,7 @@
   "scripts": {
     "dev": "bun src/main.ts",
     "build": "tsup",
+    "build:internal": "PT_CLI_BUILD=internal tsup",
     "build:bin": "bun build --compile --target=bun-linux-x64 src/main.ts --outfile=dist/pt-linux-x64 && bun build --compile --target=bun-darwin-arm64 src/main.ts --outfile=dist/pt-darwin-arm64",
     "typecheck": "tsc --noEmit",
     "test": "bun test"

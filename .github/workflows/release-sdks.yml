@@ -159,6 +159,22 @@ jobs:
             console.log("README.md present in tarball ✓");
           '
 
+      - name: Guard — the public CLI carries no PTXP
+        if: needs.resolve.outputs.dir == 'packages/cli'
+        working-directory: packages/cli
+        run: |
+          # PTXP is an internal beta (src/internal.ts; test/public-build.test.ts).
+          # The tarball holds dist/pt.js alone, and nothing in it names PTXP.
+          npm pack --dry-run --json > /tmp/pack.json
+          node -e '
+            const files = require("/tmp/pack.json")[0].files.map(f => f.path).filter(p => p.startsWith("dist/"));
+            if (files.join() !== "dist/pt.js") { console.error("::error::unexpected dist files: " + files.join(", ")); process.exit(1); }
+          '
+          if grep -inE 'ptxp|platinum experience|commands/box|internal/admin' dist/pt.js >/dev/null; then
+            echo "::error::dist/pt.js contains PTXP code"; exit 1
+          fi
+          echo "no PTXP in the public CLI ✓"
+
       - name: Skip if version already published
         id: pub
         working-directory: ${{ needs.resolve.outputs.dir }}

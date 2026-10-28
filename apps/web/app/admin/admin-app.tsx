@@ -47,6 +47,7 @@ import {
 import { casTierShares, formatCasTierPct } from '@/lib/cas-tier-stats';
 import { bucketLabels, classRows, fmtDuration, fmtPct, histogram, HIT_LABELS, nodeHeadline } from '@/lib/l2-insight';
 import { patchOrgOverride } from './org-override-client';
+import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
 
 // Re-publish xterm as globals so the original `new window.Terminal({...})` and
 // `new window.FitAddon.FitAddon()` code paths in TerminalModal still resolve.
@@ -7064,6 +7065,112 @@ const InferenceAdminView = ({ token }) => {
     </div>`;
 };
 
+// ── orgs · internal beta: PTXP ─────────────────────────────────────────────
+// PTXP is an internal beta, on per org (limits.org_overrides[org].ptxp, written
+// field-by-field by /internal/admin/ptxp — apps/api src/api/ptxpAdmin.ts, which
+// audits every change). An org that is not marked internal (orgs · flags) is
+// enabled only after a second, explicit "external beta" confirmation.
+const PtxpBetaView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/ptxp/orgs', token, 30000);
+  const [q, setQ] = useState('');
+  const dq = useDebounced(q, 300);
+  const [found, setFound] = useState({ q: '', orgs: [], err: null });
+  const [busy, setBusy] = useState('');
+  const [started, setStarted] = useState(null);
+  const searchSeq = useRef(0);
+  const search = useCallback(async (text) => {
+    const seq = ++searchSeq.current;
+    try {
+      const orgs = await searchPtxpOrgs(apiFetch, token, text);
+      if (seq === searchSeq.current) setFound({ q: text, orgs, err: null });
+    } catch (e) {
+      if (seq === searchSeq.current) setFound({ q: text, orgs: [], err: e.message });
+    }
+  }, [token]);
+  useEffect(() => { search(dq); }, [dq, search]);
+
+  const label = (o) => o.name || o.slug || o.id;
+  const toggle = async (o, enable) => {
+    if (!(await uiConfirm({
+      title: enable ? 'Enable PTXP (internal beta)?' : 'Disable PTXP?',
+      subtitle: `${label(o)} · ${o.id}`,
+      body: enable
+        ? `Every member of this org (${o.members}) will see PTXP: /ptxp, the installer and the ptxp CLI. Nothing else about the org changes.`
+        : 'PTXP disappears for every member of this org: /ptxp and the installer answer 404 and the ptxp CLI refuses to start. Their boxes and volumes are kept.',
+      confirmLabel: enable ? 'Enable' : 'Disable',
+      tone: enable ? 'success' : 'danger',
+    }))) return;
+    setBusy(o.id);
+    try {
+      let r = await setPtxpOrg(apiFetch, token, o.id, enable);
+      if (r.needsExternal) {
+        if (!(await uiConfirm({
+          title: 'Enable as an EXTERNAL beta?',
+          subtitle: `${label(r.org)} · ${r.org.id}`,
+          body: 'This org is not marked internal (orgs · flags). PTXP is an internal beta: enabling it here shows PTXP to people outside Kortix. The audit log records it as an external beta.',
+          confirmLabel: 'Enable external beta',
+          tone: 'danger',
+          requireType: 'external',
+        }))) return;
+        r = await setPtxpOrg(apiFetch, token, o.id, true, { external: true });
+      }
+      setStarted(enable && !r.needsExternal && r.org.ptxp ? r.org : null);
+      reload();
+      search(dq);
+    } catch (e) {
+      await uiAlert({ title: 'PTXP change failed', subtitle: o.id, body: e.message, tone: 'danger' });
+    } finally { setBusy(''); }
+  };
+
+  const kind = (o) => html`<span class=${'badge ' + (o.internal ? 'b-run' : 'b-err')}
+    title=${o.internal ? 'marked internal (orgs · flags)' : 'not marked internal: an external beta'}>${o.internal ? 'internal' : 'external'}</span>`;
+  const row = (o) => html`<tr key=${o.id}>
+    <td class="font-mono text-zinc-300">${o.id}</td>
+    <td class="text-zinc-200">${o.name || '—'}</td>
+    <td class="font-mono text-zinc-500">${o.slug || '—'}</td>
+    <td class="tabular-nums text-zinc-400">${o.members}</td>
+    <td class="text-zinc-500">${o.created_at ? new Date(o.created_at).toLocaleDateString() : 'org not found'}</td>
+    <td>${kind(o)}</td>
+    <td class="text-right pr-3">
+      <button class=${'badge ' + (o.ptxp ? 'b-run' : 'b-mut')} style=${{ cursor: 'pointer', opacity: busy === o.id ? 0.5 : 1 }}
+        disabled=${!!busy} aria-pressed=${o.ptxp} onClick=${() => toggle(o, !o.ptxp)}
+      >${busy === o.id ? '…' : o.ptxp ? 'on · disable' : 'off · enable'}</button>
+    </td>
+  </tr>`;
+  const table = (orgs, empty) => orgs.length ? html`<div class="table-scroll"><table class="w-full text-xs data-table">
+      <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+        <th>org</th><th>name</th><th>slug</th><th>members</th><th>created</th><th>beta</th><th class="text-right pr-3">ptxp</th>
+      </tr></thead>
+      <tbody class="divide-y divide-zinc-900">${orgs.map(row)}</tbody>
+    </table></div>` : html`<div class="p-4 text-xs text-zinc-500">${empty}</div>`;
+  const how = started && ptxpStartInstructions(window.location.origin);
+
+  return html`<div>
+    <div class="p-3 border-b border-zinc-800 text-xs text-zinc-500">
+      Internal beta. PTXP is ${data?.default_enabled ? html`<span class="text-amber-400">ON for every org by default</span>` : 'off for every org'} except the ones enabled here.
+      Every change is in the audit log (ptxp.org_enabled / ptxp.org_disabled).
+    </div>
+    ${how && html`<div role="status" class="m-3 border border-emerald-700 p-3 text-xs text-zinc-300 space-y-1.5">
+      <div><span class="text-emerald-400">PTXP is on for ${label(started)}.</span> Tell its members how to start: sign in and open <span class="font-mono">${how.page}</span>, or run, with their own API key in PLATINUM_API_KEY:</div>
+      <div class="flex items-center gap-2"><code class="font-mono text-zinc-200 break-all">${how.install}</code>
+        <${Btn} size="sm" onClick=${() => navigator.clipboard?.writeText(how.install)}><${Copy} className="w-3 h-3 inline-block" strokeWidth=${1.5} /><//></div>
+    </div>`}
+    <div class="px-3 pt-3 text-[11px] uppercase tracking-wide text-zinc-500">enabled</div>
+    ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>`
+      : loading && !data ? html`<div class="p-4 text-xs text-zinc-500">loading…</div>`
+      : table(data?.orgs || [], 'no org has PTXP')}
+    <div class="p-3 border-t border-zinc-800 mt-3">
+      <div class="search-wrap max-w-md">
+        <${Search} />
+        <input value=${q} onChange=${(e) => setQ(e.target.value)} class="input"
+          placeholder="find an org: id, slug, name or member email…" aria-label="find an org" />
+      </div>
+    </div>
+    ${found.err ? html`<div class="p-4 text-red-400 text-xs">${found.err}</div>`
+      : dq.trim() ? table(found.orgs, 'no org matches') : null}
+  </div>`;
+};
+
 const SETTINGS_SUBS = [
   { id: 'runtime', label: 'runtime config', hint: 'flags · limits · pricing' },
 ];
@@ -7088,6 +7195,7 @@ const NAV = [
     { id: 'credits',     label: 'credits · enforcement' },
     { id: 'payments',    label: 'payments · refunds' },
     { id: 'promotions',  label: 'promotions' },
+    { id: 'ptxp',        label: 'internal beta · ptxp' },
     // NOTE: id is 'tier-grants', not 'tiers' — 'tiers' is already taken by the
     // manual per-org tier/limits editor above (OrgTiersView, label 'tiers ·
     // limits'). This tab is the read-only AUTOMATIC tier-upgrade grant log.
@@ -7230,6 +7338,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'credits') return html`<${Card} title="credits · enforcement blast radius + per-org adjustments"><${BillingCreditsView} token=${token} /><//>`;
         if (activeSub === 'payments') return html`<${Card} title="payments · every inbound charge, refundable in place"><${PaymentsView} token=${token} /><//>`;
         if (activeSub === 'promotions') return html`<${Card} title="promotions · campaign codes"><${PromotionsView} token=${token} /><//>`;
+        if (activeSub === 'ptxp') return html`<${Card} title="internal beta · PTXP"><${PtxpBetaView} token=${token} /><//>`;
         if (activeSub === 'tier-grants') return html`<${Card} title="orgs · automatic tier upgrade grants"><${TiersView} token=${token} /><//>`;
         return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
       case 'observability':
