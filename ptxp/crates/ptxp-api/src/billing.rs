@@ -43,10 +43,11 @@ pub async fn box_cost_since(ctx: &Ctx, b: &super::boxes::DevBox, since_ms: u64) 
 /// The last midnight at or before `now_ms` in this computer's time zone
 /// ("today" in `$X today`). A box runs in UTC, so on a box it is UTC's.
 pub fn midnight_ms(now_ms: u64) -> u64 {
-    let secs = (now_ms / 1000) as libc::time_t;
     // SAFETY: localtime_r and mktime on a zeroed tm we own.
     let local = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
+        // `as _`: time_t is the platform's (and changes width on musl).
+        let secs = (now_ms / 1000) as _;
         if libc::localtime_r(&secs, &mut tm).is_null() {
             return now_ms - now_ms % 86_400_000;
         }
