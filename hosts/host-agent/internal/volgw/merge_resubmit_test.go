@@ -10,15 +10,20 @@ import (
 )
 
 // resubmitCase is a head with a folder, and a mount's side commit over it
-// that writes a few hundred small files in new folders under it.
-func resubmitCase(r *mergeRig) (head, side volimg.CommitRef, files map[string][]byte) {
+// that writes a few hundred small files in new folders under it (and, with
+// del, deletes a file head had).
+func resubmitCase(r *mergeRig, del ...bool) (head, side volimg.CommitRef, files map[string][]byte) {
 	head = r.genesis(128<<20, func(fs *volimg.Volfs, img *volimg.Layered) {
 		_, err := fs.Mkdir("ws", volimg.Attrs{Mode: 0o755})
 		r.must(err)
 		writeBench(r, fs, img, "ws/README", benchBytes(1, 500))
+		writeBench(r, fs, img, "ws/old.tmp", benchBytes(2, 500))
 	})
 	files = map[string][]byte{}
 	side = r.side(head, func(fs *volimg.Volfs, img *volimg.Layered) {
+		if len(del) > 0 && del[0] {
+			r.must(fs.Remove("ws/old.tmp", false))
+		}
 		for d := 0; d < 4; d++ {
 			dir := fmt.Sprintf("ws/repo-%03d", d)
 			_, err := fs.Mkdir(dir, volimg.Attrs{Mode: 0o755})
@@ -68,24 +73,51 @@ func missingFiles(r *mergeRig, out *MergeComplete, want map[string][]byte) []str
 // report done with part of it.
 func TestMergeOfAResubmittedSideNeverAppliesPart(t *testing.T) {
 	for _, drive := range []bool{false, true} {
+		// del: the side also deletes a file. A drive side with a deletion was
+		// not judged at all, and merged done with only the deletion.
+		for _, del := range []bool{false, true} {
+			t.Run(fmt.Sprintf("drive=%v/del=%v", drive, del), func(t *testing.T) {
+				r := newMergeRig(t, 0)
+				head, side, files := resubmitCase(r, del)
+				resub := r.resubmit(side)
+				g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
+				r.must(err)
+				out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(),
+					Jobs: []MergeJob{{JobID: "vj_resub", Side: resub, Base: head, KeepBoth: drive}}})
+				if err != nil {
+					var ae *Error
+					if !errors.As(err, &ae) || ae.Code != "merge_job_failed" {
+						t.Fatalf("merge failed, but not as the job's failure: %v", err)
+					}
+					return // failed, not merged in part: the side commit stays whole
+				}
+				if miss := missingFiles(r, out, files); len(miss) > 0 {
+					t.Fatalf("the merge reported done but head lacks %d of the side's %d files (e.g. %s); stats %v",
+						len(miss), len(files), miss[0], out.Stats)
+				}
+			})
+		}
+	}
+}
+
+// A resubmission the control plane names an origin for (ResubmitOf) fails
+// unless that origin is among its own commits, whatever else it carries: a
+// later commit of the mount among them would let it pass the count check
+// with the origin's files all dropped as copies.
+func TestMergeOfAResubmissionWithoutItsOriginFails(t *testing.T) {
+	for _, drive := range []bool{false, true} {
 		t.Run(fmt.Sprintf("drive=%v", drive), func(t *testing.T) {
 			r := newMergeRig(t, 0)
-			head, side, files := resubmitCase(r)
+			head, side, _ := resubmitCase(r, true)
 			resub := r.resubmit(side)
 			g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
 			r.must(err)
-			out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(),
-				Jobs: []MergeJob{{JobID: "vj_resub", Side: resub, Base: head, KeepBoth: drive}}})
-			if err != nil {
-				var ae *Error
-				if !errors.As(err, &ae) || ae.Code != "merge_job_failed" {
-					t.Fatalf("merge failed, but not as the job's failure: %v", err)
-				}
-				return // failed, not merged in part: the side commit stays whole
-			}
-			if miss := missingFiles(r, out, files); len(miss) > 0 {
-				t.Fatalf("the merge reported done but head lacks %d of the side's %d files (e.g. %s); stats %v",
-					len(miss), len(files), miss[0], out.Stats)
+			_, err = g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(),
+				Jobs: []MergeJob{{JobID: "vj_resub", Side: resub, Base: head, KeepBoth: drive,
+					ResubmitOf: side.CommitID, OwnCommits: []string{r.commitID()}}}})
+			var ae *Error
+			if err == nil || !errors.As(err, &ae) || ae.Code != "merge_job_failed" || ae.Extra["reason"] != "no_own_versions" {
+				t.Fatalf("a resubmission without its origin merged (or failed otherwise): %v", err)
 			}
 		})
 	}
@@ -102,7 +134,7 @@ func TestMergeOfAResubmittedSideAppliesEveryFile(t *testing.T) {
 			g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
 			r.must(err)
 			out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(),
-				Jobs: []MergeJob{{JobID: "vj_resub", Side: resub, Base: head, KeepBoth: drive, OwnCommits: []string{side.CommitID}}}})
+				Jobs: []MergeJob{{JobID: "vj_resub", Side: resub, Base: head, KeepBoth: drive, OwnCommits: []string{side.CommitID}, ResubmitOf: side.CommitID}}})
 			r.must(err)
 			if miss := missingFiles(r, out, files); len(miss) > 0 {
 				t.Fatalf("head lacks %d of the side's %d files (e.g. %s)", len(miss), len(files), miss[0])

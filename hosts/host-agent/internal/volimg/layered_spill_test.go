@@ -108,3 +108,39 @@ func TestLayeredSpillsPastItsBudget(t *testing.T) {
 		t.Fatal("the published image differs from what was written")
 	}
 }
+
+// A spilling image stores the blocks written least recently, not the ones
+// copied up first: a merge copies up the superblock, bitmaps and the
+// directories it keeps writing before anything else, and storing those had
+// every next write read them back (and store them again).
+func TestLayeredSpillKeepsTheBlocksItKeepsWriting(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemStore()
+	const blocks = 40
+	size := int64(blocks * BlockSize)
+	l := NewLayered(ctx, st, "org", NewEmptyMap(size, FSInfo{Type: "ext4", BlockSize: 4096}), 4*BlockSize)
+	l.SpillToStore()
+	hot := []int64{0, 1}
+	p := make([]byte, 4096)
+	for i := int64(2); i < blocks; i++ {
+		rand.New(rand.NewSource(i)).Read(p)
+		if _, err := l.WriteAt(p, i*BlockSize); err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range hot {
+			if _, err := l.WriteAt(p[:512], h*BlockSize+(i%8)*512); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if l.Spilled.Load() == 0 {
+		t.Fatal("nothing was spilled")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, h := range hot {
+		if _, ok := l.dirty[h]; !ok {
+			t.Fatalf("block %d, written after every other block, was stored and dropped (%d spilled)", h, l.Spilled.Load())
+		}
+	}
+}

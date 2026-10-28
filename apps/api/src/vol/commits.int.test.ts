@@ -47,12 +47,14 @@ afterAll(async () => {
   await pg.end();
 });
 
-type C = { id: string; onHead?: boolean; seq?: number | null; baseId?: string | null; mountId?: string | null; subPath?: string; kind?: string };
+type C = { id: string; onHead?: boolean; seq?: number | null; baseId?: string | null; mountId?: string | null; subPath?: string; kind?: string;
+  stats?: Record<string, unknown> };
 async function commit(volumeId: string, c: C) {
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, base_id, author_kind, mount_id, sub_path,
-             image_sha, index_sha, size_bytes, s3_written)
+             image_sha, index_sha, size_bytes, s3_written, stats)
            VALUES (${c.id}, ${volumeId}, ${orgId}, ${c.seq ?? null}, ${c.onHead ?? false}, ${c.kind ?? (c.onHead ? 'init' : 'side')},
-             ${c.baseId ?? null}, 'system', ${c.mountId ?? null}, ${c.subPath ?? ''}, ${sha(c.id.slice(-1))}, ${sha('e')}, 1073741824, true)`;
+             ${c.baseId ?? null}, 'system', ${c.mountId ?? null}, ${c.subPath ?? ''}, ${sha(c.id.slice(-1))}, ${sha('e')}, 1073741824, true,
+             ${pg.json((c.stats ?? {}) as any)})`;
 }
 /** A volume whose head is one init commit. */
 async function volume(): Promise<{ id: string; head: string }> {
@@ -184,32 +186,64 @@ dbTest('a merge job whose base is the same mount\'s side commit is sent with bas
   expect(flag.get(other)).toBe(false); // base is ANOTHER writer's side commit
 });
 
-dbTest('a resubmitted side commit is sent with the commits of its mount it carries as its own', async () => {
+dbTest('a resubmitted side commit is sent with its origin and the unmerged commits of its mount, never merged ones', async () => {
+  const { dispatchMerge } = await import('./commits');
+  const { mergeVisibilityTimeoutS } = await import('../hostCommandPolicy');
+  const v = await volume();
+  const mount = newMountId();
+  // The mount's side commit A parked (scratch over budget). The mount went
+  // on committing: B (based on A) merged done, C (based on B) parked too.
+  // Then it resubmitted its image under R, naming A. Another mount's commit
+  // in between is not R's own; B's versions are on head already and stay
+  // copies (re-applied against R's old base they would overwrite newer writes).
+  const a = newCommitId(), other = newCommitId(), b = newCommitId(), c = newCommitId(), r = newCommitId();
+  await commit(v.id, { id: a, baseId: v.head, mountId: mount, stats: { dirty_blocks: 12100, changed_paths: 2780000 } });
+  await commit(v.id, { id: other, baseId: v.head, mountId: newMountId() });
+  await commit(v.id, { id: b, baseId: a, mountId: mount, stats: { dirty_blocks: 40, changed_paths: 10 } });
+  await commit(v.id, { id: c, baseId: b, mountId: mount, stats: { dirty_blocks: 7, changed_paths: 3 } });
+  await commit(v.id, { id: r, baseId: v.head, mountId: mount, stats: { resubmit_of: a } });
+  // A side of another mount that is no resubmission: its base clamped back
+  // past that mount's merged commit m1. m1 is not its own either.
+  const m2 = newMountId(), m1 = newCommitId(), s2 = newCommitId();
+  await commit(v.id, { id: m1, baseId: v.head, mountId: m2 });
+  await commit(v.id, { id: s2, baseId: v.head, mountId: m2 });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, attempts, error, finished_at, superseded_at)
+           VALUES (${newMergeJobId()}, ${v.id}, ${a}, 'failed', 5, 'put x: volimg: scratch image over budget', now(), now()),
+                  (${newMergeJobId()}, ${v.id}, ${c}, 'failed', 5, 'put y: volimg: scratch image over budget', now(), null)`;
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, result_commit_id, finished_at)
+           VALUES (${newMergeJobId()}, ${v.id}, ${b}, 'done', ${v.head}, now()), (${newMergeJobId()}, ${v.id}, ${m1}, 'done', ${v.head}, now())`;
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id)
+           VALUES (${newMergeJobId()}, ${v.id}, ${r}), (${newMergeJobId()}, ${v.id}, ${s2})`;
+  const cmd = await dispatchMerge(v.id);
+  expect(cmd).toBeTruthy();
+  const [row] = await pg`SELECT payload, visibility_timeout_s FROM host_commands WHERE id = ${cmd}`;
+  const jobs = (row!.payload as any).jobs as Array<{ side: { commitId: string }; ownCommits?: string[]; resubmitOf?: string }>;
+  const by = new Map(jobs.map((j) => [j.side.commitId, j]));
+  expect(by.get(r)?.ownCommits).toEqual([a, c]);
+  expect(by.get(r)?.resubmitOf).toBe(a);
+  expect(by.get(s2)?.ownCommits).toBeUndefined();
+  expect(by.get(s2)?.resubmitOf).toBeUndefined();
+  // Sized from what R carries (A and C), not R's own empty stats.
+  expect(Number(row!.visibility_timeout_s)).toBe(mergeVisibilityTimeoutS(12107, 2780003));
+  expect(Number(row!.visibility_timeout_s)).toBeGreaterThan(600);
+});
+
+dbTest('a resubmission whose origin already merged names no origin', async () => {
   const { dispatchMerge } = await import('./commits');
   const v = await volume();
   const mount = newMountId();
-  // The mount's side commit parked; its resubmission (a copy of its image
-  // under a new id, on the same base) is the job to merge. Its entries carry
-  // the original's vid. Another mount's commit in between is not its own.
-  const orig = newCommitId(), other = newCommitId(), resub = newCommitId();
-  await commit(v.id, { id: orig, baseId: v.head, mountId: mount });
-  await commit(v.id, { id: other, baseId: v.head, mountId: newMountId() });
-  await commit(v.id, { id: resub, baseId: v.head, mountId: mount });
-  // A chain of another mount: each commit based on the one before names none.
-  const m2 = newMountId(), c1 = newCommitId(), c2 = newCommitId();
-  await commit(v.id, { id: c1, baseId: v.head, mountId: m2 });
-  await commit(v.id, { id: c2, baseId: c1, mountId: m2 });
-  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, attempts, error, finished_at, superseded_at)
-           VALUES (${newMergeJobId()}, ${v.id}, ${orig}, 'failed', 5, 'put x: volimg: scratch image over budget', now(), now())`;
-  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id)
-           VALUES (${newMergeJobId()}, ${v.id}, ${resub}), (${newMergeJobId()}, ${v.id}, ${c2})`;
+  const a = newCommitId(), r = newCommitId();
+  await commit(v.id, { id: a, baseId: v.head, mountId: mount });
+  await commit(v.id, { id: r, baseId: v.head, mountId: mount, stats: { resubmit_of: a } });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, result_commit_id, finished_at)
+           VALUES (${newMergeJobId()}, ${v.id}, ${a}, 'done', ${v.head}, now())`;
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id) VALUES (${newMergeJobId()}, ${v.id}, ${r})`;
   const cmd = await dispatchMerge(v.id);
-  expect(cmd).toBeTruthy();
-  const [row] = await pg`SELECT payload FROM host_commands WHERE id = ${cmd}`;
-  const jobs = (row!.payload as any).jobs as Array<{ side: { commitId: string }; ownCommits?: string[] }>;
-  const own = new Map(jobs.map((j) => [j.side.commitId, j.ownCommits]));
-  expect(own.get(resub)).toEqual([orig]);
-  expect(own.get(c2)).toBeUndefined();
+  const [row] = await pg`SELECT payload, visibility_timeout_s FROM host_commands WHERE id = ${cmd}`;
+  const [job] = (row!.payload as any).jobs;
+  expect(job.ownCommits).toBeUndefined();
+  expect(job.resubmitOf).toBeUndefined();
+  expect(Number(row!.visibility_timeout_s)).toBe(600);
 });
 
 dbTest('guest caps: only a template\'s own boot counts, and a negative expires', async () => {

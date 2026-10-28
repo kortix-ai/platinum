@@ -6,11 +6,11 @@
 // so every writer — a mount commit from vold, a gateway mutation, a merge, a
 // restore — is serialized per volume by Postgres and nothing else.
 
-import { and, asc, eq, gte, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { cfgNumber, K } from '../config';
-import { enqueueHostCommand } from '../hostCommandPolicy';
+import { enqueueHostCommand, mergeVisibilityTimeoutS } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { newCommitId, newIntentId, newMergeJobId } from './paths';
 import { commitJson, type CommitRef, type CommitRow } from './format';
@@ -903,7 +903,8 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
         if (c?.imageSha && c.indexSha) givenByMount.set(m.id, c);
       }
     }
-    const own = await ownCommitsOf(tx, volumeId, sides as CommitRecord[], baseById);
+    const own = await ownCommitsOf(tx, volumeId, sides as CommitRecord[]);
+    let dirtyBlocks = 0, changedPaths = 0;
     const payloadJobs: any[] = [];
     for (const j of jobs) {
       const side = byId.get(j.sideCommitId);
@@ -916,6 +917,16 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
         parked.push({ jobId: j.id, error: 'side commit or its base is missing' });
         continue;
       }
+      const mine = own.get(side.id);
+      if (mine?.overflow) {
+        // Truncated, the commits left out would read as copies and be dropped.
+        const error = `resubmitted side commit carries more than ${MAX_OWN_COMMITS} unmerged commits of its mount`;
+        await tx.update(volumeMergeJobs).set({ state: 'failed', error, finishedAt: new Date() }).where(eq(volumeMergeJobs.id, j.id));
+        parked.push({ jobId: j.id, error });
+        continue;
+      }
+      dirtyBlocks += mine ? mine.dirtyBlocks : statNum(side.stats, 'dirty_blocks');
+      changedPaths += mine ? mine.changedPaths : statNum(side.stats, 'changed_paths');
       const author: JobAuthor = { kind: side.authorKind, id: side.authorId ?? side.sandboxId, mountId: side.mountId };
       // The base is this writer's own earlier side commit (a sub_path mount's
       // second and later commits): its image is the derived subtree, not the
@@ -923,16 +934,17 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
       const given = side.mountId ? givenByMount.get(side.mountId) : undefined;
       const removed = vol.syncMode === 'drive' && !j.subPath ? removedCopiesOf(side.stats) : [];
-      const ownCommits = own.get(side.id) ?? [];
+      const ownCommits = mine?.ids ?? [];
       payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive',
         ...(given && given.id !== base.id ? { given: refOf(given) } : {}), ...(removed.length ? { removed } : {}),
-        ...(ownCommits.length ? { ownCommits } : {}) });
+        ...(ownCommits.length ? { ownCommits } : {}), ...(mine?.resubmitOf ? { resubmitOf: mine.resubmitOf } : {}) });
     }
     if (!payloadJobs.length) return null;
     const newId = newCommitId();
     const cmd = await enqueueHostCommand({
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.merge',
       payload: { volumeId, orgId: vol.orgId, head: refOf(head), newCommitId: newId, jobs: payloadJobs, allowUnchanged: true },
+      visibilityTimeoutS: mergeVisibilityTimeoutS(dirtyBlocks, changedPaths),
     }, tx);
     // Attempts are charged on failure, and only to the job at fault
     // (onMergeCommandFailed), never to every job that rode along.
@@ -950,46 +962,101 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
 /** Most commits one merge job names as its side's own (ownCommitsOf). */
 export const MAX_OWN_COMMITS = 5000;
 
+/** What ownCommitsOf found for one resubmitted side commit. */
+export type OwnCommits = {
+  /** The side's own commits: its resubmit_of origin first, when not merged. */
+  ids: string[];
+  /** The origin, when it is in ids: the gateway fails the job without it. */
+  resubmitOf?: string;
+  /** More unmerged commits than MAX_OWN_COMMITS: the job is parked instead. */
+  overflow?: boolean;
+  /** The changes the side carries, summed over itself and ids (the merge's size). */
+  dirtyBlocks: number; changedPaths: number;
+};
+
+/** A commit's stats.resubmit_of, when it is a commit id. */
+export function resubmitOf(stats: unknown): string | null {
+  const v = stats && typeof stats === 'object' ? (stats as Record<string, unknown>).resubmit_of : undefined;
+  return typeof v === 'string' && /^vc_[0-9A-Za-z]{26}$/.test(v) ? v : null;
+}
+
+function statNum(stats: unknown, k: string): number {
+  const v = stats && typeof stats === 'object' ? Number((stats as Record<string, unknown>)[k]) : 0;
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+
 /**
- * The commits of each side's mount made after the side's base and before
- * the side: versions the side holds as its own, though they carry those
- * commits' vids. A mount whose merge job failed resubmits its image under a
- * new commit id (vold resubmit, stats.resubmit_of); its entries keep the
- * vids of the commits that wrote them, and a merge that knew only the new
- * id read every file of it as another commit's copy and dropped it, while
- * the job reported done. For any other side the list is empty: each commit
- * of a mount is based on the one before it. Oldest first, at most
- * MAX_OWN_COMMITS per side (the failed commit a resubmission carries is the
- * oldest).
+ * The commits whose versions a resubmitted side commit holds as its own. A
+ * mount whose merge job failed resubmits its image under a new id (vold
+ * resubmit, stats.resubmit_of naming the first commit that failed); the
+ * entries keep the vids of the commits that wrote them, and a merge that knew
+ * only the new id read every file as another commit's copy and dropped it,
+ * while the job reported done.
+ *
+ * Own are: the origin, and every commit of the side's mount made from the
+ * origin to the side whose versions never reached head (not on head, no merge
+ * job done). A commit of the mount that did merge is left out on purpose: its
+ * versions are on head already, and taken as the side's own again they would
+ * be re-applied against the side's old base, over whatever another writer
+ * changed since. Only sides that carry resubmit_of are looked at; any other
+ * side's own vid is its commit id. One bounded query per resubmission, oldest
+ * first; more than MAX_OWN_COMMITS is reported (overflow), never truncated.
  */
-export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord[],
-  baseById: Map<string, CommitRecord>): Promise<Map<string, string[]>> {
-  const out = new Map<string, string[]>();
-  const spans = sides.flatMap((s) => {
-    const base = s.baseId ? baseById.get(s.baseId) : undefined;
-    return s.mountId && base ? [{ side: s, baseId: base.id, mountId: s.mountId, lo: new Date(base.createdAt), hi: new Date(s.createdAt) }] : [];
-  }).filter((x) => x.lo <= x.hi);
-  if (!spans.length) return out;
-  const lo = new Date(Math.min(...spans.map((x) => x.lo.getTime())));
-  const hi = new Date(Math.max(...spans.map((x) => x.hi.getTime())));
-  const rows = await tx.select({ id: volumeCommits.id, mountId: volumeCommits.mountId, createdAt: volumeCommits.createdAt })
-    .from(volumeCommits)
-    .where(and(eq(volumeCommits.volumeId, volumeId), inArray(volumeCommits.mountId, [...new Set(spans.map((x) => x.mountId))]),
-      gte(volumeCommits.createdAt, lo), lte(volumeCommits.createdAt, hi)))
-    .orderBy(asc(volumeCommits.createdAt), asc(volumeCommits.id))
-    .limit(MAX_OWN_COMMITS * spans.length);
-  for (const x of spans) {
-    const ids: string[] = [];
-    for (const r of rows as Array<{ id: string; mountId: string | null; createdAt: Date | string }>) {
-      if (ids.length >= MAX_OWN_COMMITS) break;
-      const at = new Date(r.createdAt);
-      // Bounds inclusive (a Date keeps milliseconds, the column micro-
-      // seconds); the base and the side themselves are never listed.
-      if (r.mountId === x.mountId && r.id !== x.side.id && r.id !== x.baseId && at >= x.lo && at <= x.hi) ids.push(r.id);
+export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord[]): Promise<Map<string, OwnCommits>> {
+  const out = new Map<string, OwnCommits>();
+  for (const side of sides) {
+    const origin = resubmitOf(side.stats);
+    if (!origin || !side.mountId || origin === side.id) continue;
+    const [o] = await tx.select({ id: volumeCommits.id, volumeId: volumeCommits.volumeId, mountId: volumeCommits.mountId,
+      createdAt: volumeCommits.createdAt }).from(volumeCommits).where(eq(volumeCommits.id, origin)).limit(1);
+    const res: OwnCommits = { ids: [], dirtyBlocks: statNum(side.stats, 'dirty_blocks'), changedPaths: statNum(side.stats, 'changed_paths') };
+    out.set(side.id, res);
+    // An origin that is no commit of this mount on this volume names nothing:
+    // the side is judged on its own vid alone (and fails if it has none).
+    if (!o || o.volumeId !== volumeId || o.mountId !== side.mountId) continue;
+    const rows = await tx.execute(sql`
+      SELECT c.id, c.stats FROM volume_commits c
+       WHERE c.volume_id = ${volumeId} AND c.mount_id = ${side.mountId} AND c.id <> ${side.id}
+         AND c.created_at >= ${new Date(o.createdAt).toISOString()}::timestamptz
+         AND c.created_at < ${new Date(new Date(side.createdAt).getTime() + 1).toISOString()}::timestamptz
+         AND NOT c.on_head
+         AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.side_commit_id = c.id AND j.state = 'done')
+       ORDER BY (c.id = ${origin}) DESC, c.created_at, c.id
+       LIMIT ${MAX_OWN_COMMITS + 1}`) as Array<{ id: string; stats: unknown }>;
+    if (rows.length > MAX_OWN_COMMITS) { res.overflow = true; continue; }
+    for (const r of rows) {
+      res.ids.push(r.id);
+      res.dirtyBlocks += statNum(r.stats, 'dirty_blocks');
+      res.changedPaths += statNum(r.stats, 'changed_paths');
     }
-    if (ids.length) out.set(x.side.id, ids);
+    if (res.ids[0] === origin) res.resubmitOf = origin;
   }
   return out;
+}
+
+/**
+ * A merge reported done a resubmitted side commit while skipping some of its
+ * writes as other commits' copies. That is right for versions a later merge
+ * of the mount already landed, and the exact signature of a resubmission
+ * merged without its own versions: alert, so it is looked at.
+ */
+async function alertForeignSkipped(body: MergeCompleteBody): Promise<void> {
+  const hit = body.jobs.filter((j) => Number(j.foreignSkipped) > 0);
+  if (!hit.length) return;
+  const rows = await db.select({ jobId: volumeMergeJobs.id, volumeId: volumeMergeJobs.volumeId, sideCommitId: volumeMergeJobs.sideCommitId,
+    stats: volumeCommits.stats }).from(volumeMergeJobs)
+    .innerJoin(volumeCommits, eq(volumeCommits.id, volumeMergeJobs.sideCommitId))
+    .where(inArray(volumeMergeJobs.id, hit.map((j) => j.jobId)));
+  for (const r of rows) {
+    const origin = resubmitOf(r.stats);
+    if (!origin) continue;
+    const n = Number(hit.find((j) => j.jobId === r.jobId)?.foreignSkipped ?? 0);
+    console.error(`[vol] ALERT merge job ${r.jobId} of ${r.volumeId} merged resubmission ${r.sideCommitId} (of ${origin}) `
+      + `skipping ${n} of its writes as other commits' copies; check head holds them`);
+    captureMessage('volume merge skipped writes of a resubmitted side commit', 'warning', {
+      alertKey: 'vol_merge_resubmit_foreign_skipped', volumeId: r.volumeId, jobId: r.jobId, commitId: r.sideCommitId, resubmitOf: origin, foreignSkipped: n,
+    });
+  }
 }
 
 /** The stats a commit is stored with: the host's, plus what submitCommit decided against its word. */
@@ -1057,7 +1124,9 @@ function scheduleRedispatch(volumeId: string, at: number): void {
 export type MergeCompleteBody = {
   commandId: string; headCommitId: string; commitId: string;
   imageSha: string; indexSha: string; sizeBytes: number; logicalBytes: number; fileCount: number;
-  jobs: Array<{ jobId: string; overwritten?: Array<{ path: string; reason: string }>; skipped?: Array<{ path: string; reason: string }> }>;
+  jobs: Array<{ jobId: string; overwritten?: Array<{ path: string; reason: string }>; skipped?: Array<{ path: string; reason: string }>;
+    /** Writes not applied as other commits' copies (gateway JobResult.ForeignSkipped). */
+    foreignSkipped?: number }>;
   stats?: Record<string, unknown>;
   /** No job changed head: the refs are head's and no commit was written. */
   unchanged?: boolean;
@@ -1151,6 +1220,7 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
     return { headCommitId: body.commitId, seq, moved: false, current };
   });
   if (written) void writeCommitJson(written);
+  if (!res.moved) void alertForeignSkipped(body).catch((e) => console.warn(`[vol] merge foreign-skipped check ${volumeId}: ${e?.message ?? e}`));
   notifyVol(headKey(volumeId));
   // A mount marked current shows the new head now: a handoff wait on it ends.
   if ('current' in res && res.current) notifyVol(appliedKey(volumeId));

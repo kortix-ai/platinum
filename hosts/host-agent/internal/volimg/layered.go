@@ -32,14 +32,17 @@ type Layered struct {
 	assigned map[int64]SHA // zero sha: hole
 	pending  map[int64]*pendingBlock
 	used     int64
-	// spill (SpillToStore): past the budget, the blocks copied up first are
-	// stored and referenced by sha instead of held. order is the copied-up
-	// blocks in the order they were first copied up (entries may be stale);
-	// wgen[i] moves on every change to block i's bytes, so a spill keeps a
-	// block only as its bytes were when they were stored.
+	// spill (SpillToStore): past the budget, the blocks written least
+	// recently are stored and referenced by sha instead of held. order is
+	// the copied-up blocks by their last write, oldest first: an entry whose
+	// seq is not last[i] was written again since (it is further back) and is
+	// skipped. wgen[i] moves on every change to block i's bytes, so a spill
+	// keeps a block only as its bytes were when they were stored.
 	spill   bool
 	spillMu sync.Mutex
-	order   []int64
+	order   []spillEnt
+	last    map[int64]uint64
+	oseq    uint64
 	wgen    map[int64]uint64
 	gen     uint64
 	// reads are the stored blocks read on demand, in first-read order (see
@@ -65,38 +68,73 @@ func NewLayered(ctx context.Context, st BlockStore, org string, base *ImageMap, 
 	}
 	return &Layered{ctx: ctx, st: st, org: org, base: base, limit: limit,
 		dirty: map[int64][]byte{}, assigned: map[int64]SHA{}, pending: map[int64]*pendingBlock{},
-		readSet: map[int64]bool{}, warm: map[SHA]*warmBlock{}, wgen: map[int64]uint64{}}
+		readSet: map[int64]bool{}, warm: map[SHA]*warmBlock{}, wgen: map[int64]uint64{}, last: map[int64]uint64{}}
 }
 
 // SpillToStore lets the image hold more copied-up bytes than its budget:
-// once the budget is reached, the blocks copied up first are stored (a PUT
-// with claim-on-dedup, as Publish does) and referenced by sha, and their
-// memory is freed. A block written again is read back. Without it, a write
-// past the budget fails with ErrScratchFull, and a merge whose side commit
-// touched more blocks than that failed on every attempt, whatever its retries:
-// its inputs never change.
+// once it holds spillResident (or its budget, if lower), the blocks written
+// least recently are stored (a PUT with claim-on-dedup, as Publish does) and
+// referenced by sha, and their memory is freed. A block written again is
+// read back. Without it, a write past the budget fails with ErrScratchFull,
+// and a merge whose side commit touched more blocks than that failed on
+// every attempt, whatever its retries: its inputs never change.
 func (l *Layered) SpillToStore() {
 	l.mu.Lock()
 	l.spill = true
 	l.mu.Unlock()
 }
 
-// touched records a change to block i's bytes; isNew: it was just copied
-// up. Callers hold l.mu.
-func (l *Layered) touched(i int64, isNew bool) {
+// spillResident is the most a spilling image holds in memory. Past it,
+// memory buys no correctness, only fewer round trips, and a gateway may run
+// several large merges at once inside host-agent.
+const spillResident = 512 << 20
+
+// budget is the copied-up bytes the image may hold. Callers hold l.mu.
+func (l *Layered) budget() int64 {
+	if l.spill {
+		return min(l.limit, spillResident)
+	}
+	return l.limit
+}
+
+// spillEnt is an order entry: block i as of its seq'th write.
+type spillEnt struct {
+	i   int64
+	seq uint64
+}
+
+// touched records a change to block i's bytes; written: by a write (not a
+// settle reading its stored bytes), which makes it the most recently
+// written block. Callers hold l.mu.
+func (l *Layered) touched(i int64, written bool) {
 	l.gen++
 	l.wgen[i] = l.gen
-	if isNew && l.spill {
-		l.order = append(l.order, i)
+	if !written || !l.spill {
+		return
+	}
+	l.oseq++
+	l.last[i] = l.oseq
+	l.order = append(l.order, spillEnt{i, l.oseq})
+	if len(l.order) > 2*len(l.last)+1024 {
+		kept := l.order[:0]
+		for _, e := range l.order {
+			if l.last[e.i] == e.seq {
+				kept = append(kept, e)
+			}
+		}
+		l.order = kept
 	}
 }
 
 // spillBatch is how many copied-up blocks one spill round stores.
 const spillBatch = 64
 
-// makeRoom stores copied-up blocks, oldest first, until the image holds at
-// most three quarters of its budget in memory (SpillToStore). freed: any
-// memory was freed.
+// makeRoom stores the blocks written least recently until the image holds at
+// most three quarters of its budget in memory (SpillToStore). The order is
+// by last write, not first copy-up: the blocks a merge copies up first are
+// the superblock, group descriptors, bitmaps and the directories it keeps
+// writing, and storing those only had the next write read them back. freed:
+// any memory was freed.
 func (l *Layered) makeRoom() (freed bool, err error) {
 	l.mu.Lock()
 	on := l.spill
@@ -107,60 +145,79 @@ func (l *Layered) makeRoom() (freed bool, err error) {
 	l.spillMu.Lock()
 	defer l.spillMu.Unlock()
 	type victim struct {
-		i   int64
+		spillEnt
 		b   []byte
 		gen uint64
 		sha SHA
 	}
+	// requeue puts entries back at the front, in line for the next round.
+	requeue := func(es []spillEnt) {
+		l.mu.Lock()
+		l.order = append(append(make([]spillEnt, 0, len(es)+len(l.order)), es...), l.order...)
+		l.mu.Unlock()
+	}
 	for {
 		l.mu.Lock()
-		if l.used <= l.limit-l.limit/4 && freed {
+		target := l.budget() - l.budget()/4
+		if l.used <= target && freed {
 			l.mu.Unlock()
 			return freed, nil
 		}
+		// No more than it takes to get there: the rest are written more
+		// recently than these, so storing them too only reads them back.
+		want := int((l.used - target + BlockSize - 1) / BlockSize)
+		want = min(max(want, 1), spillBatch)
+		var cand []spillEnt
 		var pend []int64
-		n := 0
-		for k := 0; k < len(l.order) && n < spillBatch; k++ {
-			i := l.order[k]
-			if _, ok := l.pending[i]; ok {
-				pend = append(pend, i)
-				n++
-			} else if _, ok := l.dirty[i]; ok {
-				n++
+		k := 0
+		for ; k < len(l.order) && len(cand) < want; k++ {
+			e := l.order[k]
+			if l.last[e.i] != e.seq {
+				continue // written again since: further back
 			}
+			if _, ok := l.pending[e.i]; ok {
+				pend = append(pend, e.i)
+			} else if _, ok := l.dirty[e.i]; !ok {
+				delete(l.last, e.i) // stored or assigned since
+				continue
+			}
+			cand = append(cand, e)
 		}
+		l.order = l.order[k:]
 		l.mu.Unlock()
-		if n == 0 {
+		if len(cand) == 0 {
 			return freed, nil
 		}
-		// A partly written block is completed with its stored bytes first.
-		for _, i := range pend {
-			if err := l.settle(i); err != nil {
+		// A partly written block is completed with its stored bytes first,
+		// all of them at once (each is a store read).
+		if len(pend) > 0 {
+			g, _ := newGroup(l.ctx, 16)
+			for _, i := range pend {
+				g.Go(func() error { return l.settle(i) })
+			}
+			if err := g.Wait(); err != nil {
+				requeue(cand)
 				return freed, err
 			}
 		}
 		l.mu.Lock()
 		var vs []victim
-		rest := l.order[:0:0]
-		for k, i := range l.order {
-			if len(vs) >= spillBatch {
-				rest = append(rest, l.order[k:]...)
-				break
+		for _, e := range cand {
+			if l.last[e.i] != e.seq {
+				continue // written again meanwhile: further back
 			}
-			if _, ok := l.pending[i]; ok {
-				rest = append(rest, i) // written partly again meanwhile
+			b, ok := l.dirty[e.i]
+			if !ok {
+				if _, ok := l.pending[e.i]; ok {
+					l.order = append(l.order, e) // written partly again meanwhile
+				}
 				continue
 			}
-			b, ok := l.dirty[i]
-			if !ok {
-				continue // assigned or spilled since: stale
-			}
-			vs = append(vs, victim{i: i, b: append([]byte(nil), b...), gen: l.wgen[i]})
+			vs = append(vs, victim{spillEnt: e, b: append([]byte(nil), b...), gen: l.wgen[e.i]})
 		}
-		l.order = rest
 		l.mu.Unlock()
 		if len(vs) == 0 {
-			return freed, nil
+			continue
 		}
 		g, gctx := newGroup(l.ctx, 16)
 		for k := range vs {
@@ -178,28 +235,21 @@ func (l *Layered) makeRoom() (freed bool, err error) {
 			})
 		}
 		if err := g.Wait(); err != nil {
-			// Nothing was assigned: every victim is still held, and kept
-			// in line for the next round.
-			l.mu.Lock()
-			back := make([]int64, 0, len(vs)+len(l.order))
+			// Nothing was assigned: every victim is still held.
+			back := make([]spillEnt, 0, len(vs))
 			for _, v := range vs {
-				back = append(back, v.i)
+				back = append(back, v.spillEnt)
 			}
-			l.order = append(back, l.order...)
-			l.mu.Unlock()
+			requeue(back)
 			return freed, fmt.Errorf("volimg: storing copied-up blocks: %w", err)
 		}
 		l.mu.Lock()
 		for _, v := range vs {
-			if _, ok := l.dirty[v.i]; !ok {
-				continue
-			}
-			if l.wgen[v.i] != v.gen {
-				// Written while it was stored: held, as written.
-				l.order = append(l.order, v.i)
-				continue
+			if _, ok := l.dirty[v.i]; !ok || l.wgen[v.i] != v.gen {
+				continue // written while it was stored: held, as written (further back)
 			}
 			delete(l.dirty, v.i)
+			delete(l.last, v.i)
 			l.used -= BlockSize
 			l.assigned[v.i] = v.sha
 			l.Spilled.Add(1)
@@ -533,7 +583,7 @@ func (l *Layered) WriteAt(p []byte, off int64) (int, error) {
 			continue
 		}
 		copy(buf[bo:bo+want], p[n:n+int(want)])
-		l.touched(i, false)
+		l.touched(i, true)
 		l.mu.Unlock()
 		n += int(want)
 	}
@@ -555,17 +605,16 @@ func (l *Layered) writePending(i, bo int64, p []byte) (bool, error) {
 		if b != nil || s.IsZero() {
 			return false, nil
 		}
-		if l.used+BlockSize > l.limit {
+		if l.used+BlockSize > l.budget() {
 			return false, ErrScratchFull
 		}
 		pb = &pendingBlock{buf: make([]byte, BlockSize), sha: s}
 		l.pending[i] = pb
 		l.used += BlockSize
-		l.touched(i, true)
 	}
 	copy(pb.buf[bo:], p)
 	pb.add(bo, bo+int64(len(p)))
-	l.touched(i, false)
+	l.touched(i, true)
 	if len(pb.spans) == 1 && pb.spans[0] == (span{0, BlockSize}) {
 		// Written whole after all: nothing stored is left to read.
 		l.dirty[i] = pb.buf
@@ -589,7 +638,7 @@ func (l *Layered) writable(i int64, whole bool) ([]byte, error) {
 		return b, nil
 	}
 	_, s := l.blockSource(i)
-	if l.used+BlockSize > l.limit {
+	if l.used+BlockSize > l.budget() {
 		l.mu.Unlock()
 		return nil, ErrScratchFull
 	}
@@ -663,7 +712,7 @@ func (l *Layered) Zero(off, n int64) error {
 				continue
 			}
 			clear(buf[bo : bo+want])
-			l.touched(i, false)
+			l.touched(i, true)
 			l.mu.Unlock()
 		}
 		off += want

@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -50,6 +51,10 @@ type MergeJob struct {
 	// job failed is a copy of an earlier commit's image under a new id, and
 	// its entries keep the vids of the commits that wrote them.
 	OwnCommits []string `json:"ownCommits,omitempty"`
+	// ResubmitOf is the side commit a resubmitted side carries (its
+	// stats.resubmit_of), sent when it is unmerged: the job fails unless it
+	// is one of OwnCommits, so a resubmission is never judged without it.
+	ResubmitOf string `json:"resubmitOf,omitempty"`
 }
 
 // ownVids are the vids of a job's OwnCommits.
@@ -739,28 +744,28 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 
 // checkOwnVersions is the merge's check that what it applies is the side
 // commit's change: a side with writes it drops as copies of other versions
-// and not one change of its own (no entry with its vid or an OwnCommits
-// vid) fails the job (errNoOwnVersions). A mount's commit stamps its own
-// vid on every entry it changed, a directory whose children changed
-// included, so only a copy of a commit made under another id looks so.
+// and not one write of its own (no entry with its vid or an OwnCommits vid)
+// fails the job (errNoOwnVersions). A mount's commit stamps its own vid on
+// every entry it changed, the directory a deletion was made in included, so
+// only a copy of a commit made under another id looks so. Deletions do not
+// excuse it: a resubmission whose files all read as copies still applies
+// its deletions, and was merged done with nothing else.
 //
 // In drive mode a commit can legitimately hold nothing but copies and
-// removals (a sub_path mount's, or one carrying removed copies, is merged
-// rather than settled as foreign-only), so there a removal counts as a
-// change of its own and those commits are not judged.
+// removed copies (a sub_path mount's, one carrying removed copies, a fold),
+// so those are not judged on it. A resubmission is judged whatever its
+// shape: the control plane names its origin (ResubmitOf), and the job fails
+// unless that origin's versions are taken as its own.
 func checkOwnVersions(job MergeJob, sub string, in jobInput, plan *volimg.Plan) error {
+	if job.ResubmitOf != "" && !slices.Contains(job.OwnCommits, job.ResubmitOf) {
+		return fmt.Errorf("%w: side commit %s resubmits %s, which is not among its own commits; not merged, so none of it is dropped",
+			errNoOwnVersions, job.Side.CommitID, job.ResubmitOf)
+	}
 	if plan.ForeignCount == 0 || plan.OwnCount > 0 {
 		return nil
 	}
-	if job.KeepBoth {
-		if sub != "" || len(job.Removed) > 0 || in.fold != nil {
-			return nil
-		}
-		for _, c := range in.changes {
-			if c.Del {
-				return nil
-			}
-		}
+	if job.KeepBoth && (sub != "" || len(job.Removed) > 0 || in.fold != nil) {
+		return nil
 	}
 	return fmt.Errorf("%w: side commit %s writes %d version(s) of other commits and none of its own; not merged, so none of them is dropped",
 		errNoOwnVersions, job.Side.CommitID, plan.ForeignCount)

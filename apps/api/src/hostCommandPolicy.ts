@@ -605,6 +605,31 @@ export const S3_OFFLOAD_OPS = new Set(['sandbox.backup', 'sandbox.archive']);
 export const SPAWN_MATERIALIZE_BYTES_PER_S = 5 * 1024 * 1024;
 export const SPAWN_STARTUP_HEADROOM_S = 60;
 
+/** A merge's apply rate, from the dev rig's 2026-10-28 failures: each attempt
+ *  copied up 2 GiB (2048 blocks) in ~105 s of apply after ~55 s of loading the
+ *  side's index, ~20 blocks/s. 10 is half that: spilled blocks are PUT and the
+ *  hot ones read back. The path term covers a side of many tiny files, whose
+ *  cost is in the index walk and the plan rather than in blocks. */
+export const MERGE_BLOCKS_PER_S = 10;
+export const MERGE_PATHS_PER_S = 2000;
+/** Loading head and side indexes, publish and the completion POST. */
+export const MERGE_STARTUP_HEADROOM_S = 300;
+/** A merge holds its volume's FIFO (and every writer behind it) while it runs. */
+export const MERGE_VISIBILITY_MAX_S = 4 * 3600;
+
+/** Visibility timeout for a volume.gateway.merge batch: its side commits'
+ *  dirty_blocks and changed_paths (for a resubmission, those of the commits it
+ *  carries), never below the table's floor. Reaped at the flat 600 s, a large
+ *  side was failed while the gateway was still applying it, its late hand-off
+ *  refused, and every retry started over. The host cancels the run at the same
+ *  deadline (cmdExecDeadline), so a reaped merge does not keep the volume. */
+export function mergeVisibilityTimeoutS(dirtyBlocks: number, changedPaths: number): number {
+  const b = Number.isFinite(dirtyBlocks) && dirtyBlocks > 0 ? dirtyBlocks : 0;
+  const p = Number.isFinite(changedPaths) && changedPaths > 0 ? changedPaths : 0;
+  const est = MERGE_STARTUP_HEADROOM_S + Math.ceil(b / MERGE_BLOCKS_PER_S) + Math.ceil(p / MERGE_PATHS_PER_S);
+  return Math.min(MERGE_VISIBILITY_MAX_S, Math.max(POLICIES['volume.gateway.merge'].visibilityTimeoutS, est));
+}
+
 /** Visibility timeout for a spawn command whose template carries CAS metadata.
  *  `undefined` when the template has none — the caller then leaves the op
  *  table's flat value in place, which is what legacy host-pinned templates

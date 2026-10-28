@@ -215,7 +215,17 @@ func volGatewayCommand(ctx context.Context, c hostCommand) (res any, msg string,
 			break
 		}
 		req.CommandID = c.ID
-		res, err = gw.Merge(ctx, req)
+		// The control plane sizes the merge's deadline to its side commits
+		// (mergeVisibilityTimeoutS) and fails it there; its hand-off is then
+		// refused. Running on would only hold the volume's lock against the
+		// retry, so the run ends at the same instant.
+		mctx := ctx
+		if dl, ok := cmdExecDeadline(c); ok {
+			var cancel context.CancelFunc
+			mctx, cancel = context.WithDeadline(ctx, dl)
+			defer cancel()
+		}
+		res, err = gw.Merge(mctx, req)
 	case "volume.gateway.subimage":
 		var req volgw.SubImageReq
 		if err = json.Unmarshal(c.Payload, &req); err != nil {

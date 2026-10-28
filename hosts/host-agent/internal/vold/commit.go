@@ -1477,9 +1477,10 @@ func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool, onl
 // based where the failed one was, so the merge carries the failed commit's
 // changes (and everything the mount committed after it) to head. Entries
 // keep their vids, so whatever a later job already landed is not applied
-// twice; the control plane names those commits to the merge as the new
-// one's own (ownCommits), or every file of it reads as a copy and is
-// dropped. The commit says which it resubmits (stats.resubmit_of). It
+// twice. The commit says which it resubmits (stats.resubmit_of); the control
+// plane names that commit and the mount's other unmerged ones to the merge
+// as the new one's own (ownCommits), or every file of it would read as a
+// copy, and the gateway fails the job if the origin is not among them. It
 // returns the new job ("" when the commit landed at once).
 //
 // Only an image that holds the failed commit is sent: the base must be the

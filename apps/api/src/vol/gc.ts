@@ -107,12 +107,12 @@ async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
     db.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId, pb: volumeMounts.prevBaseCommitId, pm: volumeMounts.prevMountedCommitId }).from(volumeMounts)
       .where(and(eq(volumeMounts.volumeId, volumeId), sql`${volumeMounts.state} NOT IN ('unmounted','lost','failed')`)),
     // A parked (failed) job's side commit is committed data that is not on
-    // the head yet: it stays pinned until an admin retry merges it, its mount
-    // commits the same changes again (superseded), or the job row reaches its
-    // end of life.
+    // the head yet: it stays pinned until an admin retry merges it or the job
+    // row reaches its end of life (ROW_EOL_DAYS). Superseded included: the
+    // commit that superseded it (a resubmission) was once merged done with
+    // only part of it, and then this commit was the only whole copy left.
     db.select({ c: volumeMergeJobs.sideCommitId }).from(volumeMergeJobs)
-      .where(and(eq(volumeMergeJobs.volumeId, volumeId), sql`(${volumeMergeJobs.state} IN ('pending','running')
-        OR (${volumeMergeJobs.state} = 'failed' AND ${volumeMergeJobs.supersededAt} IS NULL))`)),
+      .where(and(eq(volumeMergeJobs.volumeId, volumeId), sql`${volumeMergeJobs.state} IN ('pending','running','failed')`)),
     db.select({ c: volumeSubimages.commitId }).from(volumeSubimages)
       .where(and(eq(volumeSubimages.volumeId, volumeId), sql`${volumeSubimages.lastUsedAt} > now() - interval '7 days'`)),
     db.select({ c: volumeCommitIntents.commitId, b: volumeCommitIntents.baseCommitId }).from(volumeCommitIntents)
