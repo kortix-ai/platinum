@@ -1271,11 +1271,48 @@ pub fn write(mut d: Draft, root: &Path, common: &Git, label: &str) -> Option<Sav
 
 // ── the guard ───────────────────────────────────────────────────────────────
 
+/// The `git …` commands of a `!` alias's shell line, best effort: git runs
+/// it with its own exec path first on PATH, so those never reach the wrapper.
+pub fn shell_gits(line: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for seg in line.split(['\n', ';', '|', '&', '(', ')', '{', '}']) {
+        let w = split_words(seg);
+        let Some(i) = w.iter().position(|x| x == "git" || x.ends_with("/git")) else { continue };
+        // `git` as the command, maybe after `cd x` was split off or `exec`/`command`.
+        if w[..i].iter().all(|x| matches!(x.as_str(), "exec" | "command" | "env" | "sudo") || x.contains('=')) {
+            out.push(w[i + 1..].to_vec());
+        }
+    }
+    out
+}
+
+/// What `git <argv>` in `cwd` would destroy, saved under `root` (a `!`
+/// alias can be several commands: several saves).
+pub fn save_all(argv: &[String], cwd: &Path, real: &Path, root: &Path) -> Vec<Saved> {
+    save_depth(argv, cwd, real, root, 0)
+}
+
+fn save_depth(argv: &[String], cwd: &Path, real: &Path, root: &Path, depth: u8) -> Vec<Saved> {
+    if depth < 3 {
+        if let Some(inv) = parse(argv, cwd) {
+            let base = Git { bin: real.to_path_buf(), cwd: inv.cwd.clone(), pre: inv.pre.clone(), clean_env: false };
+            if !GUARDED.contains(&inv.sub.as_str()) && inv.sub != "rm" {
+                if let Some(sh) = base.line(&["config", "--get", &format!("alias.{}", inv.sub)]).and_then(|a| a.strip_prefix('!').map(str::to_string)) {
+                    // git runs a `!` alias at the worktree's root.
+                    let at = base.toplevel().unwrap_or_else(|| inv.cwd.clone());
+                    return shell_gits(&sh).iter().flat_map(|a| save_depth(a, &at, real, root, depth + 1)).collect();
+                }
+            }
+        }
+    }
+    save(argv, cwd, real, root).into_iter().collect()
+}
+
 /// What `git <argv>` in `cwd` would destroy, saved under `root`.
 pub fn save(argv: &[String], cwd: &Path, real: &Path, root: &Path) -> Option<Saved> {
     let mut inv = parse(argv, cwd)?;
     let base = Git { bin: real.to_path_buf(), cwd: inv.cwd.clone(), pre: inv.pre.clone(), clean_env: false };
-    // An alias: what it stands for (a `!` alias runs git again, through the wrapper).
+    // An alias: what it stands for (`!` aliases: [`save_all`]).
     for _ in 0..5 {
         if GUARDED.contains(&inv.sub.as_str()) || inv.sub == "rm" {
             break;
@@ -1354,7 +1391,7 @@ pub fn guard(argv: &[String]) -> i32 {
     }
     let Ok(cwd) = std::env::current_dir() else { return 0 };
     let real = std::env::var_os(REAL_ENV).map(PathBuf::from).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(REAL_GIT));
-    if let Some(s) = save(argv, &cwd, &real, &root()) {
+    for s in save_all(argv, &cwd, &real, &root()) {
         eprintln!("{}", line(&s));
     }
     0
@@ -1397,6 +1434,14 @@ mod tests {
         assert_eq!(split_words("checkout -f"), v("checkout -f"));
         assert_eq!(split_words(r#"commit -m "a b" 'c d' e\ f"#), vec!["commit", "-m", "a b", "c d", "e f"]);
         assert_eq!(split_words("  "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_gits_of_a_shell_alias() {
+        assert_eq!(shell_gits("git reset --hard && git clean -fdx"), vec![v("reset --hard"), v("clean -fdx")]);
+        assert_eq!(shell_gits("f() { git worktree remove --force \"$1\"; }; f"), vec![vec!["worktree".to_string(), "remove".into(), "--force".into(), "$1".into()]]);
+        assert_eq!(shell_gits("cd sub && GIT_TRACE=0 git checkout -- . | cat"), vec![v("checkout -- .")]);
+        assert_eq!(shell_gits("echo git is great; gitk"), Vec::<Vec<String>>::new());
     }
 
     #[test]

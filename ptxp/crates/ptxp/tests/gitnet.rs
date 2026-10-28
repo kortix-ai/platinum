@@ -395,19 +395,29 @@ fn aliases_switches_and_the_off_switch() {
     let o = fx.git(&fx.repo, &["nuke"]);
     ok(&o);
     assert!(stderr(&o).contains("saved 1 changed file before git reset --hard"), "{}", stderr(&o));
+    // A `!` alias runs git with git's own exec path first on PATH (not the
+    // wrapper): its git commands are guarded from the alias line.
+    fx.real(&fx.repo, &["config", "alias.wipe", "!git reset --hard && git clean -fd"]);
+    fx.write("src/a.txt", "via shell alias\n");
+    fx.write("scratch.txt", "untracked\n");
+    let o = fx.git(&fx.repo.join("src"), &["wipe"]);
+    ok(&o);
+    let e = stderr(&o);
+    assert!(e.contains("saved 1 changed file before git reset --hard") && e.contains("saved 1 untracked file before git clean -fd"), "{e}");
+    assert_eq!(fx.saves().len(), 3);
     fx.write("src/a.txt", "y\n");
     let mut c = Command::new(fx.bin.join("git"));
     fx.env(&mut c);
     let o = c.current_dir(&fx.repo).args(["reset", "--hard"]).env("PTXP_GIT_GUARD", "0").output().unwrap();
     ok(&o);
     assert_eq!(stderr(&o), "");
-    assert_eq!(fx.saves().len(), 1);
+    assert_eq!(fx.saves().len(), 3);
     // switch --discard-changes and rm -f.
     fx.write("src/a.txt", "z\n");
     ok(&fx.git(&fx.repo, &["switch", "--discard-changes", "main"]));
     fx.write("src/a.txt", "w\n");
     ok(&fx.git(&fx.repo, &["rm", "-qf", "src/a.txt"]));
-    assert_eq!(fx.saves().len(), 3);
+    assert_eq!(fx.saves().len(), 5);
 }
 
 #[test]
