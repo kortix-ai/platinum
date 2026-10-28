@@ -281,6 +281,7 @@ mock.module('./_helpers', () => ({
 }));
 mock.module('../billingGate', () => ({
   creditGateBlockReason: async () => null, creditGateBlocked: async () => false, billingEnforcedFor: async () => false,
+  orgIsPostpaid: async () => false,
 }));
 const actualBilling = await import('../billing');
 mock.module('../billing', () => ({ ...actualBilling, emitCreate: async () => undefined }));

@@ -140,6 +140,9 @@ async function resolveSignOutActor(hdrs: Headers | undefined): Promise<{ userId:
 //                (billingGate.ts, reconciler.ts, sandboxProxy.ts, directTcp.ts,
 //                tierUpgrade.ts, autoTopup.ts, billingNotify.ts, api/admin.ts).
 //   gpuEnabled — admits gpus>0 on sandbox create (api/sandboxes.ts).
+//   postpaid   — 'true' lets the balance go negative without the credit gate
+//                refusing or the reaper stopping anything (billingGate.ts,
+//                reconciler.ts, billingNotify.ts). Self-set, it is free compute.
 // Only `system` used to be refused (security review H3), so `internal` and
 // `gpuEnabled` were held back only by better-auth + drizzle double-encoding the
 // value into a jsonb STRING, where metadata->>'internal' reads NULL — measured,
@@ -155,7 +158,7 @@ async function resolveSignOutActor(hdrs: Headers | undefined): Promise<{ userId:
 //
 // better-auth 1.6.11 types metadata as record | string, hence the string branch:
 // an unparseable string carries no readable key, so it is left alone.
-const RESERVED_ORG_METADATA_KEYS = ['system', 'internal', 'gpuEnabled'] as const;
+const RESERVED_ORG_METADATA_KEYS = ['system', 'internal', 'gpuEnabled', 'postpaid'] as const;
 function assertNoReservedOrgMetadata(md: unknown): void {
   let o: any = md;
   if (typeof o === 'string') {
@@ -972,7 +975,7 @@ export const auth = betterAuth({
       // only opens an invite link whose code matches /^inv_[A-Za-z0-9]+$/, and
       // a better-auth default id (32 random chars, no prefix) never would.
       invitationExpiresIn: INVITE_TTL_MS / 1000,
-      // metadata.system / .internal / .gpuEnabled carry platform authority
+      // metadata.system / .internal / .gpuEnabled / .postpaid carry platform authority
       // (see RESERVED_ORG_METADATA_KEYS above). Refuse them on any user-driven
       // org create/update. Defence in depth: metadata coming through these
       // routes is double-encoded before it reaches jsonb, so metadata->>'…'

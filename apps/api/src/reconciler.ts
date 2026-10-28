@@ -3410,6 +3410,8 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
             AND ca.negative_since IS NOT NULL
             AND GREATEST(ca.negative_since, ${enfSinceIso}::timestamptz) < NOW() - (${graceMin} || ' minutes')::INTERVAL
             AND COALESCE(o.metadata->>'internal', '') <> 'true'
+            -- Postpaid (billingGate.ts): negative is money owed, never a stop.
+            AND COALESCE(o.metadata->>'postpaid', '') <> 'true'
             ${scoped ? sql`AND ca.org_id = ANY(${'{' + allow.join(',') + '}'}::text[])` : sql``}
        )
   `;
