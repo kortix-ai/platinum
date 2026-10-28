@@ -55,6 +55,14 @@ export const CATALOG_CALL_MS = 3_000;
 /** Catalog time one upload may spend per CATALOG_BUDGET_WINDOW_MS on this process; past it the catalog answers without the database. */
 export const CATALOG_UPLOAD_BUDGET_MS = 20_000;
 export const CATALOG_BUDGET_WINDOW_MS = 3_600_000;
+let uploadBudgetMs = CATALOG_UPLOAD_BUDGET_MS;
+
+/** Tests: the per-upload budget (ms); returns a restore function. */
+export function setCatalogUploadBudget(ms: number): () => void {
+  const prev = uploadBudgetMs;
+  uploadBudgetMs = ms;
+  return () => { uploadBudgetMs = prev; };
+}
 
 type Spend = { ms: number; since: number };
 const spent = new Map<string, Spend>();
@@ -73,7 +81,7 @@ function spendOf(upload: string, now: number): Spend {
 
 /** What is left of an upload's catalog budget (ms); 0: answer without the database. */
 export function catalogBudgetLeft(upload: string, now = Date.now()): number {
-  return Math.max(0, CATALOG_UPLOAD_BUDGET_MS - spendOf(upload, now).ms);
+  return Math.max(0, uploadBudgetMs - spendOf(upload, now).ms);
 }
 
 /** Tests: forget every upload's spend. */
@@ -111,14 +119,14 @@ async function withinBudget<T>(upload: string, fallback: T, run: (tx: any) => Pr
   try {
     const r = await Promise.race([work, late]);
     if (r === 'late') {
-      s.ms = CATALOG_UPLOAD_BUDGET_MS;
+      s.ms = uploadBudgetMs;
       return fallback;
     }
     s.ms += Date.now() - t0;
     return r as T;
   } catch (e) {
     if (!isTimeout(e)) throw e;
-    s.ms = CATALOG_UPLOAD_BUDGET_MS;
+    s.ms = uploadBudgetMs;
     return fallback;
   } finally {
     clearTimeout(timer);

@@ -173,13 +173,17 @@ dbTest('a catalog call that runs past its time answers nothing, and the upload i
   resetCatalogBudgets();
   const up = 'vc_budget_slow';
   const c = sha('budget-slow');
-  // Another transaction holds the table: every write of the claim waits.
+  // Another upload's stale claim of the chunk, held by an open transaction:
+  // the claim's takeover waits on its row lock (one row, so suites running
+  // beside this one are not held up).
+  await pg`INSERT INTO volume_chunks (org_id, sha, state, owner, raw_len, updated_at)
+           VALUES (${orgId}, ${c}, 'pending', 'vc_budget_holder', 100, now() - interval '1 hour')`;
   let release!: () => void;
   const held = new Promise<void>((r) => { release = r; });
   let locked!: () => void;
   const isLocked = new Promise<void>((r) => { locked = r; });
   const holder = pg.begin(async (tx) => {
-    await tx`LOCK TABLE volume_chunks IN EXCLUSIVE MODE`;
+    await tx`SELECT 1 FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c} FOR UPDATE`;
     locked();
     await held;
   });
@@ -195,16 +199,22 @@ dbTest('a catalog call that runs past its time answers nothing, and the upload i
   expect(await claimChunks(orgId, up, [{ sha: c, raw: 100 }], [])).toEqual([]);
   expect(await chunksStored(orgId, up, [ref(c, sha('budget-p'), 100)])).toBe(0);
   expect(Date.now() - t1).toBeLessThan(50);
-  const rows = await pg`SELECT 1 FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c}`;
-  expect(rows.length).toBe(0);
-  // Another upload is not charged for it.
+  // Nothing of the timed-out claim landed: the row is still the holder's.
+  const [row] = await pg`SELECT owner FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${c}`;
+  expect(row!.owner).toBe('vc_budget_holder');
+  // Another upload is not charged for it: it takes the stale claim over.
   expect((await claimChunks(orgId, 'vc_budget_other', [{ sha: c, raw: 100 }], []))[0]!.state).toBe('mine');
   resetCatalogBudgets();
 });
 
 dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-sized batches, stored, then found stored by a retry', async () => {
-  const { claimChunks, chunksStored, resetCatalogBudgets } = await import('./chunks');
+  const { claimChunks, chunksStored, resetCatalogBudgets, setCatalogUploadBudget } = await import('./chunks');
   resetCatalogBudgets();
+  // This test is about batching, not about how fast the CI database is: a
+  // budget the shared CI Postgres can outrun under parallel suites made it
+  // flaky (2026-10-28). The budget's own behaviour is the test above.
+  const restore = setCatalogUploadBudget(10 * 60_000);
+  const slow = { callMs: 30_000 };
   const up = 'vc_backlog';
   const N = 20_000; // ~300 MB at the 15 KB average chunk main2's commits cut; the shape, not the bytes
   const BATCH = 256; // volimg.catalogClaimMax
@@ -212,7 +222,7 @@ dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-siz
   let mine = 0;
   const t0 = Date.now();
   for (let i = 0; i < N; i += BATCH) {
-    const got = await claimChunks(orgId, up, all.slice(i, i + BATCH), []);
+    const got = await claimChunks(orgId, up, all.slice(i, i + BATCH), [], slow);
     mine += got.filter((g) => g.state === 'mine').length;
   }
   const claimMs = Date.now() - t0;
@@ -225,7 +235,7 @@ dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-siz
   let recorded = 0;
   for (let i = 0; i < N; i += PACK) {
     const p = sha(`backlog-pack-${i}`);
-    recorded += await chunksStored(orgId, up, all.slice(i, i + PACK).map((c, j) => ({ sha: c.sha, pack: p, off: j * 64, stored: 64, frameRaw: c.raw, at: 0, raw: c.raw })));
+    recorded += await chunksStored(orgId, up, all.slice(i, i + PACK).map((c, j) => ({ sha: c.sha, pack: p, off: j * 64, stored: 64, frameRaw: c.raw, at: 0, raw: c.raw })), slow);
   }
   expect(recorded).toBe(N);
   // The retry (same upload id) and a later commit both find every chunk stored.
@@ -233,10 +243,11 @@ dbTest('an 83 GB-shaped backlog: tens of thousands of chunks claimed in host-siz
     resetCatalogBudgets();
     let stored = 0;
     for (let i = 0; i < N; i += BATCH) {
-      stored += (await claimChunks(orgId, who, all.slice(i, i + BATCH), [])).filter((g) => g.state === 'stored').length;
+      stored += (await claimChunks(orgId, who, all.slice(i, i + BATCH), [], slow)).filter((g) => g.state === 'stored').length;
     }
     expect(stored).toBe(N);
   }
   console.log(`[backlog] ${N} chunks claimed in ${claimMs} ms (${Math.ceil(N / BATCH)} claims)`);
+  restore();
   resetCatalogBudgets();
-}, 120_000);
+}, 300_000);
