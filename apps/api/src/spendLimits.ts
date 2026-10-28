@@ -324,8 +324,13 @@ async function orgPeriodSpendParts(
   return { total: combine(local, shipped), local: Math.round(local.sandbox + local.volume) };
 }
 
-/** How long GET /limits waits for the local guard before answering without it. */
-export const LIMITS_LOCAL_BUDGET_MS = 1_500;
+/**
+ * How long GET /limits waits for the local guard before answering without it.
+ * Small: the route reads the org and the member figure at once, and for a heavy
+ * org the guard takes minutes (it is read in the background either way). Prod
+ * 2026-10-28 at 1.5 s (org then member, one after the other): 3.2 s a call.
+ */
+export const LIMITS_LOCAL_BUDGET_MS = 400;
 
 /**
  * THE SAME FIGURE AS orgPeriodSpendMicros, FAST: what the request path and the

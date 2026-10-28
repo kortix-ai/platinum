@@ -161,7 +161,7 @@ export async function userPeriodSpendFast(
   if (!localIsGuardOnly()) return userPeriodSpendMicros(orgId, userId, periodStartMs, ex);
   const [shipped, local] = await Promise.all([
     shippedUserSpend(orgId, userId, periodStartMs, ex),
-    cachedLocal(`user:${orgId}:${userId}:${periodStartMs}`, () => localUserSpend(orgId, userId, periodStartMs, ex), opts.budgetMs ?? 1_500),
+    cachedLocal(`user:${orgId}:${userId}:${periodStartMs}`, () => localUserSpend(orgId, userId, periodStartMs, ex), opts.budgetMs ?? 400),
   ]);
   return combineUser(local ?? { sandbox: 0, volume: 0 }, shipped);
 }
