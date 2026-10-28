@@ -1259,22 +1259,32 @@ export const mountDurability = (_m: Pick<MountRow, 'readOnly' | 'shareEffective'
  * node-shared mount (it shows the host's live replica) and an ended mount are
  * never stale. A mounted commit the head chain does not hold is not provably
  * current, so it reads as stale. One query for the whole set.
+ *
+ * The mount's newest fast commit on the head (last_commit_id, in its current
+ * generation) is also a point it shows: a fast commit only lands when the
+ * writer's base is the head, so the head at that seq is the mount's own tree.
+ * Only commits after it are looked at, which keeps the walk short for a busy
+ * writer that never moves mounted_commit_id. A side commit as last_commit_id
+ * gives no such point, and the walk starts from what the mount shows.
  */
 export async function staleMountIds(rows: MountRow[], ex: Tx = db): Promise<Set<string>> {
-  const ids = rows.filter((m) => !m.unmountedAt && !m.pinnedCommitId && m.shareEffective !== 'node' && m.mountedCommitId).map((m) => m.id);
+  const ids = staleCandidates(rows);
   if (!ids.length) return new Set();
   const found = await ex.execute(sql`
     SELECT m.id FROM volume_mounts m
       JOIN volumes v ON v.id = m.volume_id
       LEFT JOIN volume_commits mc ON mc.id = m.mounted_commit_id AND mc.volume_id = m.volume_id AND mc.on_head
       LEFT JOIN volume_commits sc ON sc.id = m.sub_current_commit_id AND sc.volume_id = m.volume_id AND sc.on_head
+      LEFT JOIN volume_commits lc ON lc.id = m.last_commit_id AND lc.volume_id = m.volume_id AND lc.on_head
+                                 AND lc.mount_id = m.id AND lc.kind = 'fast' AND lc.generation = m.generation
      WHERE m.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
        AND v.head_commit_id IS DISTINCT FROM m.mounted_commit_id
        AND v.head_commit_id IS DISTINCT FROM m.sub_current_commit_id
+       AND v.head_commit_id IS DISTINCT FROM lc.id
        AND (mc.seq IS NULL OR EXISTS (
          SELECT 1 FROM volume_commits c
           WHERE c.volume_id = m.volume_id AND c.on_head
-            AND c.seq > GREATEST(mc.seq, COALESCE(sc.seq, 0))
+            AND c.seq > GREATEST(mc.seq, COALESCE(sc.seq, 0), COALESCE(lc.seq, 0))
             AND c.mount_id IS DISTINCT FROM m.id
             AND NOT (c.kind = 'merge' AND jsonb_array_length(c.merged_from) > 0 AND NOT EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(c.merged_from) AS f(id)
@@ -1282,6 +1292,32 @@ export async function staleMountIds(rows: MountRow[], ex: Tx = db): Promise<Set<
                WHERE s.mount_id IS DISTINCT FROM m.id))))
   `) as Array<{ id: string }>;
   return new Set(found.map((r) => r.id));
+}
+
+/** The mounts staleMountIds asks the database about; the rest are never stale. */
+function staleCandidates(rows: MountRow[]): string[] {
+  return rows.filter((m) => !m.unmountedAt && !m.pinnedCommitId && m.shareEffective !== 'node' && m.mountedCommitId).map((m) => m.id);
+}
+
+/**
+ * staleMountIds for a mount read, capped at 2 s. Every sandbox and volume read
+ * carries it (GET /v1/sandboxes/:id, fork and clone among them), so a slow
+ * lookup must not hold the read, or its pool connection, for the whole
+ * statement_timeout. A lookup that fails or runs past the cap reads as not
+ * stale, with a warning, instead of failing the read: nothing acts on
+ * `stale`, it only tells a caller a pull would bring news.
+ */
+async function staleForRead(rows: MountRow[]): Promise<Set<string>> {
+  if (!staleCandidates(rows).length) return new Set();
+  try {
+    return await db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
+      return staleMountIds(rows, tx);
+    });
+  } catch (e) {
+    console.warn(`[vol] stale lookup failed, mounts read as not stale (${rows.length} mount(s), first ${rows[0]?.id}): ${(e as Error)?.message ?? e}`);
+    return new Set();
+  }
 }
 
 export function serializeMount(m: MountRow, volumeName: string | null, stale = false) {
@@ -1301,7 +1337,7 @@ export function serializeMount(m: MountRow, volumeName: string | null, stale = f
 export async function mountsWithNames(where: any): Promise<Array<ReturnType<typeof serializeMount>>> {
   const rows = await db.select({ m: volumeMounts, name: volumes.name }).from(volumeMounts)
     .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId)).where(where).orderBy(volumeMounts.createdAt);
-  const stale = await staleMountIds(rows.map((r: { m: MountRow }) => r.m));
+  const stale = await staleForRead(rows.map((r: { m: MountRow }) => r.m));
   return rows.map((r) => serializeMount(r.m, r.name, stale.has(r.m.id)));
 }
 

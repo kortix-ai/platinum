@@ -302,3 +302,104 @@ dbTest('stale is never claimed for a mount that cannot be: node-shared, read-onl
   });
   expect((await readMount(sn, '/w')).stale).toBe(false);
 }, 30_000);
+
+// A commit put straight on the head (seq next), the way submitCommit's fast
+// path and the merge gateway leave one, so a test controls who wrote it.
+async function onHead(volumeId: string, c: { kind: string; mountId?: string | null; generation?: number | null; mergedFrom?: string[] }): Promise<string> {
+  const id = newCommitId();
+  const [v] = await pg`SELECT head_commit_id, commit_seq FROM volumes WHERE id = ${volumeId}`;
+  const seq = Number(v!.commit_seq) + 1;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, mount_id, generation, parent_id, base_id, merged_from, image_sha, index_sha, size_bytes)
+           VALUES (${id}, ${volumeId}, ${ORG}, ${seq}, true, ${c.kind}, ${c.mountId ? 'sandbox' : 'system'}, ${c.mountId ?? null}, ${c.generation ?? null},
+                   ${v!.head_commit_id}, ${v!.head_commit_id}, ${pg.json(c.mergedFrom ?? [])}, ${sha('a')}, ${sha('b')}, 1)`;
+  await pg`UPDATE volumes SET head_commit_id = ${id}, commit_seq = ${seq} WHERE id = ${volumeId}`;
+  if (c.mountId && c.kind === 'fast') await pg`UPDATE volume_mounts SET last_commit_id = ${id} WHERE id = ${c.mountId}`;
+  return id;
+}
+async function sideOf(volumeId: string, mountId: string | null): Promise<string> {
+  const id = newCommitId();
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, mount_id, image_sha, index_sha, size_bytes)
+           VALUES (${id}, ${volumeId}, ${ORG}, NULL, false, 'side', ${mountId ? 'sandbox' : 'system'}, ${mountId}, ${sha('8')}, ${sha('9')}, 1)`;
+  return id;
+}
+
+dbTest('stale counts only commits after the mount\'s newest fast commit on the head: what it wrote there is the head it shows', async () => {
+  const v = await makeVolume('git');
+  const s = await sandbox(hostA);
+  const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
+  const gen = m.generation as number;
+  const stale = async () => (await readMount(s, '/home')).stale;
+
+  // A drive sync hands the mount a foreign commit without moving
+  // mounted_commit_id; its fast commit on top of it is the head it shows.
+  await onHead(v.id, { kind: 'api' });
+  expect(await stale()).toBe(true);
+  await onHead(v.id, { kind: 'fast', mountId: m.id, generation: gen });
+  expect(await stale()).toBe(false);
+
+  // A foreign commit after the mount's own fast commit is news.
+  await onHead(v.id, { kind: 'api' });
+  expect(await stale()).toBe(true);
+  // Its next fast commit shows the head again.
+  await onHead(v.id, { kind: 'fast', mountId: m.id, generation: gen });
+  expect(await stale()).toBe(false);
+
+  // A merge of only its own side commits after that is not news...
+  await onHead(v.id, { kind: 'merge', mergedFrom: [await sideOf(v.id, m.id)] });
+  expect(await stale()).toBe(false);
+  // ...one that folds in another writer's side commit is.
+  await onHead(v.id, { kind: 'merge', mergedFrom: [await sideOf(v.id, m.id), await sideOf(v.id, null)] });
+  expect(await stale()).toBe(true);
+  await onHead(v.id, { kind: 'fast', mountId: m.id, generation: gen });
+  expect(await stale()).toBe(false);
+
+  // A fast commit from an earlier generation of the mount is not a point it
+  // shows now: the walk starts from mounted_commit_id and finds the foreign commits.
+  await pg`UPDATE volume_mounts SET generation = ${gen + 1} WHERE id = ${m.id}`;
+  await onHead(v.id, { kind: 'fast', mountId: m.id, generation: gen });
+  expect(await stale()).toBe(true);
+}, 30_000);
+
+dbTest('stale with a side commit as the mount\'s last commit falls back to the walk from what it shows', async () => {
+  const v = await makeVolume('git');
+  const s = await sandbox(hostA);
+  const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
+  await onHead(v.id, { kind: 'fast', mountId: m.id, generation: m.generation });
+  // Its next commit was queued as a side commit (last_commit_id moves to it),
+  // and only its own work is on the head: not stale.
+  const side = await sideOf(v.id, m.id);
+  await pg`UPDATE volume_mounts SET last_commit_id = ${side} WHERE id = ${m.id}`;
+  await onHead(v.id, { kind: 'merge', mergedFrom: [side] });
+  expect((await readMount(s, '/home')).stale).toBe(false);
+  // A foreign commit anywhere after mounted_commit_id is found by that walk.
+  await onHead(v.id, { kind: 'api' });
+  expect((await readMount(s, '/home')).stale).toBe(true);
+}, 30_000);
+
+dbTest('a stale lookup that cannot finish in 2 s reads as not stale instead of holding or failing the read', async () => {
+  const v = await makeVolume('git');
+  const s = await sandbox(hostA);
+  const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
+  await onHead(v.id, { kind: 'api' });
+  expect((await readMount(s, '/home')).stale).toBe(true);
+
+  // Another session holds volume_commits for 8 s: the lookup cannot read it.
+  let locked!: () => void;
+  const held = new Promise<void>((r) => { locked = r; });
+  const holder = pg.begin(async (tx) => {
+    await tx`LOCK TABLE volume_commits IN ACCESS EXCLUSIVE MODE`;
+    locked();
+    await Bun.sleep(8_000);
+  });
+  await held;
+  try {
+    const { mountsWithNames } = await import('../vol/mounts');
+    const { eq } = await import('drizzle-orm');
+    const { volumeMounts } = await import('../db/schema');
+    const t0 = Date.now();
+    const [row] = await mountsWithNames(eq(volumeMounts.id, m.id));
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect([row!.id, row!.stale]).toEqual([m.id, false]);
+  } finally { await holder; }
+  expect((await readMount(s, '/home')).stale).toBe(true);
+}, 30_000);
