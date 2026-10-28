@@ -108,10 +108,11 @@ const (
 	chunkBatchBytes  = 32 << 20
 	catalogClaimMax  = 4096
 	pendingPollEvery = 300 * time.Millisecond
-	// claimFailMax: claims that fail in a row before a write stops asking.
-	// A catalog that times out costs each claim its full timeout, on the
-	// planner's path, and answers nothing; a commit of many batches would
-	// spend its deadline waiting on it.
+	// claimFailMax: catalog calls (claims, or Stored reports) that fail in a
+	// row before a write stops making them. A catalog that times out costs
+	// each call its full timeout, a claim on the planner's path and a report
+	// in an upload slot, and a commit of many batches or packs would spend
+	// its deadline waiting on it. Known carries stored chunks to the retry.
 	claimFailMax = 2
 )
 
@@ -139,6 +140,8 @@ type chunkWriter struct {
 	upSem   chan struct{}
 	upErr   atomic.Pointer[error]
 	catErrs atomic.Int64
+	// storedFails: Stored reports failed in a row, across uploads.
+	storedFails atomic.Int64
 	// uploadedBytes: pack bytes, counted as the uploads seal them.
 	uploadedBytes atomic.Int64
 }
@@ -366,10 +369,15 @@ func (cw *chunkWriter) finishPack() {
 		cw.mu.Lock()
 		cw.stored = append(cw.stored, refs...)
 		cw.mu.Unlock()
-		if cw.w.Catalog != nil {
+		if cw.w.Catalog != nil && cw.storedFails.Load() < claimFailMax {
 			if err := cw.w.Catalog.Stored(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, refs); err != nil {
 				cw.catErrs.Add(1)
 				cw.w.Logf("chunk catalog: record pack %s: %v", sha, err)
+				if cw.storedFails.Add(1) == claimFailMax {
+					cw.w.Logf("chunk catalog: %d reports failed in a row; storing the rest of this write without reporting it", claimFailMax)
+				}
+			} else {
+				cw.storedFails.Store(0)
 			}
 		}
 	}()

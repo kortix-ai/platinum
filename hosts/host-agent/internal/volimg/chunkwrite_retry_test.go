@@ -174,3 +174,40 @@ func TestChunkedClaimBreaker(t *testing.T) {
 	}
 	f.check(t, st)
 }
+
+// stuckStoredCatalog answers claims and fails every Stored after delay, as
+// a catalog past the client's timeout does.
+type stuckStoredCatalog struct {
+	delay  time.Duration
+	stored atomic.Int64
+}
+
+func (c *stuckStoredCatalog) Claim(context.Context, string, string, string, []CatalogChunk, []SHA) ([]CatalogEntry, error) {
+	return nil, nil
+}
+
+func (c *stuckStoredCatalog) Stored(context.Context, string, string, string, []ChunkRef) error {
+	c.stored.Add(1)
+	time.Sleep(c.delay)
+	return errors.New("Client.Timeout exceeded")
+}
+
+// Each upload reports its pack while it holds an upload slot, so a catalog
+// that times out on Stored would gate every pack on its timeout: the write
+// stops reporting after a couple of failures.
+func TestChunkedStoredBreaker(t *testing.T) {
+	f := newRetryFixture(6*PackTarget, 3)
+	cat := &stuckStoredCatalog{delay: 200 * time.Millisecond}
+	st := NewMemStore()
+	res, err := f.write(context.Background(), st, cat, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Packs <= 2*claimFailMax {
+		t.Fatalf("only %d packs: the write needs more than %d", res.Packs, 2*claimFailMax)
+	}
+	if n := cat.stored.Load(); n != claimFailMax {
+		t.Fatalf("%d Stored calls to a failing catalog, want %d", n, claimFailMax)
+	}
+	f.check(t, st)
+}
