@@ -366,7 +366,7 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
     // re-read the volume whether or not there was anything to wait for. A
     // departing writer can land between the read above and the check, which
     // then finds nothing in flight while `vol` still holds the older head.
-    await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir);
+    await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir, { refuse: true });
     vol = (await resolveVolume(orgId, s.volume)) ?? vol;
     if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
     const [rootUse] = await db.execute(sql`
@@ -422,10 +422,21 @@ async function preparePinned(vol: VolumeRecord, s: MountSpec, subimageWaitMs: nu
 
 /** How long a new mount waits for a departing writer's last commit to reach the head. */
 export const DEPARTING_WAIT_MS = 15_000;
-/** A departure older than this is stuck, not in flight: waiting on it would only slow every mount. */
+/** A closing replica older than this is stuck, not in flight: waiting on it would only slow every mount. */
 const DEPARTING_MAX_AGE_S = 120;
-/** Mounts that waited for a departing writer, and those that gave up at the bound (the /metrics scrape). */
-export const departingWaits = { waited: 0, timedOut: 0 };
+/**
+ * A host silent this long is no longer saving anything: the reconciler marks
+ * it lost at the same line (reconciler.ts SILENT_HOST), and its mounts are
+ * then settled by markHostMountsLost and the vol_unflushed page, not by a
+ * mount waiting on them.
+ */
+const SAVING_HOST_SILENT_S = 300;
+/**
+ * Mounts that waited for a departing writer, those that went ahead at the
+ * bound with one still outstanding, and those refused because the writer's
+ * last data was still being saved (the /metrics scrape).
+ */
+export const departingWaits = { waited: 0, timedOut: 0, refused: 0 };
 
 /**
  * Read/write writers leaving this volume whose last data is not on the head
@@ -441,7 +452,7 @@ export async function departingWriters(volumeId: string): Promise<{ mounts: numb
   return { mounts: d.mounts.length, merges: d.merges.length };
 }
 
-/** The departing mounts and merge jobs of departingWriters, by id. */
+/** The departing mounts (and closing replicas) and merge jobs of departingWriters, by id. */
 type Departing = { mounts: string[]; merges: string[] };
 
 /**
@@ -461,16 +472,24 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
   const amongMounts = opts.among ? sql`AND m.id = ANY(${ids(opts.among.mounts)})` : sql``;
   const amongMerges = opts.among ? sql`AND j.id = ANY(${ids(opts.among.merges)})` : sql``;
   const amongReplicas = opts.among ? sql`AND r.id = ANY(${ids(opts.among.mounts)})` : sql``;
+  // A departing mount and a departed writer's merge are waited on for as long
+  // as they take: a final commit of millions of files runs for minutes, and a
+  // mount that stopped waiting at a fixed age opened at the head from before
+  // it (rig 2026-10-28: 418,935 of 3.2M files). What ends the wait is the
+  // writer landing, or its host going silent (SAVING_HOST_SILENT_S), never
+  // the clock alone. A merge job's own retries are bounded: it lands or parks.
   const [r] = await db.execute(sql`
     SELECT
       (SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+         JOIN hosts h ON h.id = m.host_id
         WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.read_only = false
           AND m.share_effective IS DISTINCT FROM 'node'
           AND ${overlaps(sql.raw('m.sub_path'))} ${amongMounts}
-          AND ((m.state IN ('unmounting', 'unflushed') AND m.updated_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S}))
+          AND h.state NOT IN ('lost', 'gone')
+          AND h.last_heartbeat > now() - make_interval(secs => ${SAVING_HOST_SILENT_S})
+          AND (m.state IN ('unmounting', 'unflushed')
             OR (m.state IN ('pending', 'mounted', 'pulling')
-              AND (s.deleted_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S})
-                OR (s.deleted_at IS NULL AND s.state IN ('stopping', 'archiving')))))) AS mounts,
+              AND (s.deleted_at IS NOT NULL OR s.state IN ('stopping', 'archiving'))))) AS mounts,
       -- A node replica closing (its last attachment left): its final commit
       -- is a whole-volume writer's last data.
       (SELECT COALESCE(array_agg(r.id), '{}') FROM volume_node_replicas r
@@ -482,7 +501,6 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
          LEFT JOIN sandboxes s ON s.id = m.sandbox_id
         WHERE j.volume_id = ${volumeId} AND j.state IN ('pending', 'running') AND c.mount_id IS NOT NULL
           AND ${overlaps(sql.raw('j.sub_path'))} ${amongMerges}
-          AND j.created_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S})
           AND NOT COALESCE(m.unmounted_at IS NULL AND m.state IN ('pending', 'mounted', 'pulling')
             AND s.deleted_at IS NULL AND s.state NOT IN ('stopping', 'archiving'), false)
           -- A live replica's merge is a live writer's, not a departing one's.
@@ -495,8 +513,16 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
 /**
  * Wait, at most `timeoutMs`, until the writers that were leaving `vol` when
  * this mount asked have landed (departingWriters). True when it waited at
- * all, so the caller re-reads the head. At the bound the mount goes ahead at
- * the head as it stands, logged and counted.
+ * all, so the caller re-reads the head.
+ *
+ * At the bound, `refuse` (a head mount a client asked for, prepareMounts)
+ * throws volumeFlushing while a departing mount or a departed writer's merge
+ * is still outstanding: opened now, the mount would start at the head from
+ * before those writes, and its own commits would move the head past them so
+ * they land only as an orphan for a merge to apply. The client retries. A
+ * closing replica, and every departure for a caller without `refuse` (a
+ * replica conversion no client is waiting on), goes ahead at the head as it
+ * stands, logged and counted.
  *
  * Only the departures in flight at the start are waited on. One that begins
  * later belongs to a writer that was live while this mount opened, which
@@ -506,7 +532,7 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
  * bound (p90 11 s, max 17 s). `subdir` narrows the set to writers that can
  * change that folder.
  */
-export async function waitForDepartingWriters(vol: { id: string; name: string }, timeoutMs: number, subdir = ''): Promise<boolean> {
+export async function waitForDepartingWriters(vol: { id: string; name: string }, timeoutMs: number, subdir = '', opts: { refuse?: boolean } = {}): Promise<boolean> {
   const first = await departingWriterIds(vol.id, { subdir });
   if (!first.mounts.length && !first.merges.length) return false;
   departingWaits.waited++;
@@ -517,10 +543,41 @@ export async function waitForDepartingWriters(vol: { id: string; name: string },
     return !last.mounts.length && !last.merges.length ? true : null;
   }, 250);
   if (!done) {
+    if (opts.refuse) {
+      const refusal = await volumeFlushing(vol, last);
+      if (refusal) {
+        departingWaits.refused++;
+        throw refusal;
+      }
+    }
     departingWaits.timedOut++;
     console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead after ${Date.now() - started} ms with ${last.mounts.length} departing mount(s) and ${last.merges.length} merge(s) still outstanding`);
   }
   return true;
+}
+
+/**
+ * The refusal of a head mount while another sandbox's last writes to the
+ * volume are still being saved: departing mounts (not closing replicas) and
+ * departed writers' merges among `left`. Null when only replicas are left.
+ */
+async function volumeFlushing(vol: { id: string; name: string }, left: Departing): Promise<VolConflict | null> {
+  const ids = (xs: string[]) => sql`string_to_array(${xs.join(',')}::text, ',')`;
+  const mounts = left.mounts.length ? await db.execute(sql`
+    SELECT id, sandbox_id, host_id, COALESCE(dirty_bytes, 0)::bigint AS dirty_bytes FROM volume_mounts
+     WHERE id = ANY(${ids(left.mounts)}) ORDER BY id
+  `) as Array<{ id: string; sandbox_id: string; host_id: string | null; dirty_bytes: string | number }> : [];
+  if (!mounts.length && !left.merges.length) return null;
+  const dirty = mounts.reduce((n, m) => n + Number(m.dirty_bytes ?? 0), 0);
+  const first = mounts[0];
+  const what = first
+    ? `the last writes of sandbox ${first.sandbox_id} (mount ${first.id}${dirty ? `, ${dirty} bytes` : ''}) are still being saved on host ${first.host_id ?? 'unknown'}`
+      + (mounts.length > 1 ? ` along with ${mounts.length - 1} other departing mount(s)` : '')
+    : `the last writes of a departed sandbox are still merging into its head (${left.merges.length} merge job(s))`;
+  return new VolConflict(409, 'volume_flushing', `volume ${vol.name}: ${what}; retry shortly`, {
+    retry_after: 5, volume: vol.name, mount_ids: mounts.map((m) => m.id), host_ids: [...new Set(mounts.map((m) => m.host_id).filter(Boolean))],
+    dirty_bytes: dirty, merge_job_ids: left.merges,
+  });
 }
 
 /** What a host needs to mount a set of volumes (scheduler.ts volGate). */

@@ -17,6 +17,7 @@ let hostId = '';
 const vols: string[] = [];
 const templatesMade: string[] = [];
 const sandboxesMade: string[] = [];
+const hostsMade: string[] = [];
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'a'.repeat(64);
 
@@ -42,6 +43,7 @@ afterAll(async () => {
     await pg`DELETE FROM sandboxes WHERE id = ${s}`;
   }
   for (const t of templatesMade) await pg`DELETE FROM templates WHERE id = ${t}`;
+  for (const h of hostsMade) await pg`DELETE FROM hosts WHERE id = ${h}`;
   await pg`DELETE FROM hosts WHERE id = ${hostId}`;
   await cleanupOrg(pg, orgId);
   await pg.end();
@@ -277,6 +279,67 @@ dbTest('a new mount waits only for the departures in flight when it asked, and o
   expect(await waitForDepartingWriters({ id: v.id, name: v.id }, 5_000)).toBe(true);
   expect(Date.now() - t0).toBeLessThan(2_000);
 });
+
+// Rig 2026-10-28: a sandbox was deleted while its 3.2M-file final commit was
+// still uploading on its host; a new sandbox on the other host mounted the
+// volume 15 s later at the head from before it (418,935 files), and the
+// final commit landed minutes later as an orphan. A head mount waits for such
+// a writer however long it takes and is refused at the bound, unless the
+// writer's host has gone silent or been marked lost.
+dbTest('a head mount is refused while another host still saves a departed writer\'s last writes, never for a lost host', async () => {
+  const { prepareMounts, waitForDepartingWriters, departingWaits } = await import('./mounts');
+  const v = await volume();
+  const saving = await makeHost(pg, { state: 'ready' });
+  hostsMade.push(saving);
+  const tpl = await makeTemplate(pg);
+  templatesMade.push(tpl);
+  const leaving = async (state: string, deletedAgoS: number) => {
+    const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId: saving });
+    sandboxesMade.push(sbx);
+    const mount = newMountId();
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, dirty_bytes, updated_at)
+             VALUES (${mount}, ${v.id}, ${orgId}, ${sbx}, ${saving}, '/data', 1, ${v.head}, ${v.head}, ${state}, 4096, now() - make_interval(secs => ${deletedAgoS}))`;
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() - make_interval(secs => ${deletedAgoS}) WHERE id = ${sbx}`;
+    return mount;
+  };
+  const refusal = (p: Promise<unknown>) => p.then(() => null, (e: any) => ({ status: e.status, code: e.code, mounts: e.extra?.mount_ids }));
+  const head = (d = '') => waitForDepartingWriters({ id: v.id, name: v.id }, 300, d, { refuse: true });
+
+  // An unflushed final commit retrying for minutes on a live host: the create
+  // or attach is refused at the bound, not opened at the old head.
+  const unflushed = await leaving('unflushed', 7 * 60);
+  const refused = departingWaits.refused;
+  expect(await refusal(prepareMounts(orgId, [{ mountPath: '/data', volume: v.id, readOnly: false, subdir: '' }], { subimageWaitMs: 0, mayCreateSubdirs: false })))
+    .toEqual({ status: 409, code: 'volume_flushing', mounts: [unflushed] });
+  expect(departingWaits.refused).toBe(refused + 1);
+  // So is a mount still open on a sandbox deleted minutes ago (its host has
+  // not finished the delete).
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${unflushed}`;
+  const open = await leaving('mounted', 3 * 60);
+  expect(await refusal(head())).toEqual({ status: 409, code: 'volume_flushing', mounts: [open] });
+  // A read-only head mount is not a writer and holds nothing up.
+  await pg`UPDATE volume_mounts SET read_only = true WHERE id = ${open}`;
+  expect(await head()).toBe(false);
+  await pg`UPDATE volume_mounts SET read_only = false WHERE id = ${open}`;
+
+  // A silent host saves nothing: the mount goes ahead (vol_unflushed pages).
+  await pg`UPDATE hosts SET last_heartbeat = now() - interval '6 minutes' WHERE id = ${saving}`;
+  expect(await head()).toBe(false);
+  await pg`UPDATE hosts SET last_heartbeat = now(), state = 'lost' WHERE id = ${saving}`;
+  expect(await head()).toBe(false);
+  await pg`UPDATE hosts SET state = 'ready' WHERE id = ${saving}`;
+  expect(await refusal(head())).toMatchObject({ code: 'volume_flushing' });
+
+  // The final commit landed as a side commit whose merge is still queued:
+  // refused until the merge lands, however old the job.
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${open}`;
+  const side = newCommitId(), job = newMergeJobId();
+  await commit(v.id, { id: side, baseId: v.head, mountId: open, kind: 'orphan' });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, created_at) VALUES (${job}, ${v.id}, ${side}, 'pending', now() - interval '10 minutes')`;
+  expect(await refusal(head())).toMatchObject({ status: 409, code: 'volume_flushing', mounts: [] });
+  await pg`UPDATE volume_merge_jobs SET state = 'done', finished_at = now() WHERE id = ${job}`;
+  expect(await head()).toBe(false);
+}, 30_000);
 
 dbTest('a lost host ends its live mounts but keeps the unflushed ones', async () => {
   const { markHostMountsLost } = await import('./mounts');
