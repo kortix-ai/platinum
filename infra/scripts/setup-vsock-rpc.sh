@@ -119,9 +119,12 @@ if [ -f "$NFT_CONF" ]; then
 fi
 # A file an older version of this script wrote: a live-ruleset dump, whose
 # vsock_rpc chain sits outside the markers. Replace it with the base ruleset when
-# this host has it loaded (01-bootstrap.sh), else with the block alone.
+# this host runs it (01-bootstrap.sh), else with the block alone. The dump itself
+# says so: after a reboot on that file nftables.service failed, so the live input
+# chain lacks the base default-deny even on a host that had it.
 if grep -qE '^[[:space:]]*chain vsock_rpc' <<<"$rest"; then
-  if [ -f "$BASE_NFT" ] && nft list chain inet platinum_filter input 2>/dev/null | grep -q 'ct state new drop'; then
+  if [ -f "$BASE_NFT" ] && { grep -q 'ct state new drop' <<<"$rest" \
+       || nft list chain inet platinum_filter input 2>/dev/null | grep -q 'ct state new drop'; }; then
     rest=$(sed '1{/^#!/d;}' "$BASE_NFT")
     echo "setup-vsock-rpc: replaced a dumped ruleset in $NFT_CONF with $(basename "$BASE_NFT")"
   else

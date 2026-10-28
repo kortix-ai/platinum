@@ -230,6 +230,18 @@ test('setup-vsock-rpc.sh persists only its own block on top of the base ruleset,
     writeFileSync(conf, '#!/usr/sbin/nft -f\nflush ruleset\ntable ip nat {\n  chain POSTROUTING {\n    xt target "MASQUERADE"\n  }\n}\ntable inet platinum_filter {\n  chain vsock_rpc {\n    drop\n  }\n}\n');
     check(run('198.51.100.3'), '198.51.100.3');
 
+    // After a reboot on such a file nftables.service failed, so the live input chain
+    // lacks the base default-deny. The dump's own default-deny still brings the base
+    // ruleset back, not the block alone.
+    stub('nft', [
+      'case "$*" in',
+      '  *"list chain inet platinum_filter input"*) echo "tcp dport 18048 jump vsock_rpc # handle 3" ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'));
+    writeFileSync(conf, '#!/usr/sbin/nft -f\nflush ruleset\ntable ip nat {\n  chain POSTROUTING {\n    xt target "MASQUERADE"\n  }\n}\ntable inet platinum_filter {\n  chain input {\n    ct state new drop\n  }\n  chain vsock_rpc {\n    drop\n  }\n}\n');
+    check(run('198.51.100.5'), '198.51.100.5');
+
     // The distro default file's `flush ruleset` is disabled, not left to wipe the block.
     writeFileSync(conf, '#!/usr/sbin/nft -f\n\nflush ruleset\n\ntable inet filter {\n}\n');
     const distro = run('198.51.100.4');
