@@ -3098,7 +3098,9 @@ func handle(ctx context.Context, c hostCommand) {
 		vmsMu.Unlock()
 		volFinalCommit(p.SandboxID, volGuestAlive)
 		stopVM(p.SandboxID)
-		volCloseAll(p.SandboxID, true)
+		if unflushed := volCloseAll(p.SandboxID, true); len(unflushed) > 0 {
+			result = map[string]any{"volUnflushed": unflushed}
+		}
 		// stopVM → teardownVM(keepDisk=false) removes vms/<id> ONLY when the VM
 		// is still in the in-memory `vms` map. A STOPPED sandbox isn't in the map
 		// (its VCPU is gone; only disk remains), so teardownVM early-returns and
