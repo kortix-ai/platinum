@@ -214,6 +214,9 @@ need a migrated database, and host tests need Linux capabilities.
     data-byte reads and measured page-cache residency. A constrained-memory
     counterpart must leave cold data untouched; do not lower production admission
     thresholds or count this local policy fixture as a live resume speedup.
+    Hot-image fixtures populate only the three real data extents, not sparse
+    holes that can evict those extents under a bounded cgroup. Preserve the
+    256MiB image, 24MiB data, measured hot fraction and zero-read hot skip.
 37. A one-shot fixture host must await drive-sync planning before reading its
     command queue. `completeMerge` starts that planner asynchronously; returning
     from the merge does not mean every sync command is visible. Use the existing

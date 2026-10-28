@@ -108,12 +108,27 @@ func TestSyncWarmLeavesColdImageUnchangedWhenMemoryIsTight(t *testing.T) {
 }
 
 func TestSyncWarmLeavesAHotImageAlone(t *testing.T) {
-	dir, _ := coldSparseImage(t)
-	f, _ := os.Open(filepath.Join(dir, "memory-ranges"))
-	_, _ = io.Copy(io.Discard, f) // warm it the ordinary way
-	f.Close()
+	dir, data := coldSparseImage(t)
+	f, err := os.Open(filepath.Join(dir, "memory-ranges"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// Populate the three real data extents, not the 232 MiB of holes. Reading
+	// the whole sparse file can evict the first data extent under memory pressure.
+	var populated int64
+	for _, off := range []int64{0, 64 * mib, 200 * mib} {
+		n, err := io.Copy(io.Discard, io.NewSectionReader(f, off, 8*mib))
+		if err != nil {
+			t.Fatal(err)
+		}
+		populated += n
+	}
+	if populated != data {
+		t.Fatalf("populated %d data bytes, want %d", populated, data)
+	}
 	read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
-	if skipped != "hot" || read != 0 {
+	if skipped != "hot" || read != 0 || before < syncWarmHotFrac {
 		t.Fatalf("hot image: read=%d skipped=%q (resident %.2f), want 0 and \"hot\"", read, skipped, before)
 	}
 }
