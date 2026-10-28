@@ -147,6 +147,26 @@ async function settleTransition(args: {
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
+// The billing safety nets (3.53 close-outs, 3.54 watermark repair) run on THIS
+// cadence, not every cycle. They are nets: the delete handler finalizes its own
+// watermark and the create path writes one, and a net's window is 24 h. Each
+// reads all ~64k open watermarks or ~97k deleted sandboxes, and on prod's
+// database that is IO the cache cannot hold. Prod 2026-10-28: the stale close-out
+// alone is 61.5 s (44k blocks from disk) for ZERO matching rows; all four
+// statements hit the 30 s statement_timeout on every cycle (~40 an hour), so
+// they ran back to back, held a connection each, never completed, and starved
+// the queries behind them. Every 5 min keeps the nets with a fraction of the IO.
+// The repair adopts at now(), so an orphan's first <=5 min stay unmetered (was
+// one cycle, in practice ~2 min while every sweep ran into its timeout).
+export const BILLING_NET_EVERY_MS = 5 * 60_000;
+let billingNetLastAt = 0;
+/** True at most once per BILLING_NET_EVERY_MS; claims the slot when it is. */
+export function billingNetDue(now: number = Date.now()): boolean {
+  if (now - billingNetLastAt < BILLING_NET_EVERY_MS) return false;
+  billingNetLastAt = now;
+  return true;
+}
+export function __resetBillingNetForTest(): void { billingNetLastAt = 0; }
 const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // Host-loss grace period: a host must be state='lost' (itself gated on >5 min
 // no heartbeat, set at the top of cycle()) for a FURTHER 10 min before we treat
@@ -2245,9 +2265,13 @@ async function cycle(): Promise<void> {
   // stamped, all in one transaction), and the flush's compare-and-swap makes the
   // two paths mutually exclusive: whoever gets there second sees finalized_at set
   // and writes nothing.
-  await closeDeletedWatermarks();
-  // And the segments of live sandboxes parked where nothing settles them.
-  await closeParkedSegments();
+  // On BILLING_NET_EVERY_MS, not every cycle (see there).
+  const billingNet = billingNetDue();
+  if (billingNet) {
+    await closeDeletedWatermarks();
+    // And the segments of live sandboxes parked where nothing settles them.
+    await closeParkedSegments();
+  }
 
   // 3.54) REPAIR: adopt any live sandbox that has no watermark row.
   //
@@ -2262,7 +2286,8 @@ async function cycle(): Promise<void> {
   // Adopting at now() deliberately forfeits the un-anchored past rather than
   // guessing created_at, which would retro-bill up to MAX_SAMPLE_SECS per box on a
   // fleet that has just finished deploying. Under-bill once, then meter correctly.
-  try {
+  // Same BILLING_NET_EVERY_MS cadence as 3.53.
+  if (billingNet) try {
     const adopted = await db.execute(sql`
       INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at)
       SELECT s.id, now(), now(), now()
