@@ -142,16 +142,16 @@ dbTest('work_disk: a box\'s exclusive /work mount, in GET and in the list; null 
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volumeId}`;
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, state, dirty_bytes,
              last_commit_id, last_commit_at, base_commit_id, mounted_commit_id, exclusive)
-           VALUES (${mountId}, ${volumeId}, ${ORG}, ${ROOT}, ${HOST}, '/work', 'unflushed', 2048,
+           VALUES (${mountId}, ${volumeId}, ${ORG}, ${ROOT}, ${HOST}, '/work', 'unflushed', 20480,
              ${head}, '2026-10-27T00:43:00Z', ${head}, ${head}, true)`;
   const r = await get(`/v1/sandboxes/${ROOT}`);
   expect(r.status).toBe(200);
   expect(r.body.work_disk).toEqual({
     volume_id: volumeId, mount_id: mountId, path: '/work', state: 'unflushed',
-    saved_at: '2026-10-27T00:43:00.000Z', unsaved_bytes: 2048,
+    saved_at: '2026-10-27T00:43:00.000Z', unsaved_bytes: 20480,
     warning: {
       code: 'unflushed',
-      message: "This box's work volume has not finished saving: changes since 2026-10-27 00:43 UTC (2.0 KB) have not reached storage yet and are kept on its host until they do.",
+      message: "This box's work volume has not finished saving: changes since 2026-10-27 00:43 UTC (20.5 KB) have not reached storage yet and are kept on its host until they do.",
       detail: null,
     },
   });

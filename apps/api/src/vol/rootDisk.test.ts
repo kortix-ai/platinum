@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { humanBytes, rootDiskView, rootDiskWarning, unsavedAgeS, unsavedAgeWarning } from './rootDisk';
+import { humanBytes, rootDiskView, rootDiskWarning, THAW_NOISE_BYTES, unsavedAgeS, unsavedAgeWarning, unsavedBytes } from './rootDisk';
 
 const TREE = 'tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover): 2100000 entries > 2000000';
 const base = { id: 'vm_1', volumeId: 'vol_1', state: 'mounted', lastCommitAt: '2026-10-27T00:43:12.000Z', dirtyBytes: 14_600_000_000, error: null as string | null };
@@ -60,9 +60,9 @@ describe('rootDiskWarning', () => {
 
 describe('rootDiskView', () => {
   test('carries the row as the stable snake_case contract', () => {
-    expect(rootDiskView({ ...base, lastCommitAt: new Date('2026-10-27T00:43:12Z'), dirtyBytes: '42' as any })).toEqual({
+    expect(rootDiskView({ ...base, lastCommitAt: new Date('2026-10-27T00:43:12Z'), dirtyBytes: '42000' as any })).toEqual({
       volume_id: 'vol_1', mount_id: 'vm_1', state: 'mounted',
-      saved_at: '2026-10-27T00:43:12.000Z', unsaved_bytes: 42, warning: null,
+      saved_at: '2026-10-27T00:43:12.000Z', unsaved_bytes: 42000, warning: null,
     });
   });
 });
@@ -117,5 +117,41 @@ describe('work_disk', () => {
     expect(v.warning?.message).toContain("This box's work volume has not finished saving");
     const w = unsavedAgeWarning(120, 60, false, 'work volume');
     expect(w?.message).toContain("This box's work volume has changes from 2 min ago");
+  });
+});
+
+// Every idle box reported 4096 unsaved bytes (the superblock a thaw rewrites,
+// which no commit saves on its own), and the client read it as "saving is
+// behind" (Development, 2026-10-28).
+describe('unsaved bytes net of the thaw noise', () => {
+  test('an idle disk reads 0, a real change reads as is', () => {
+    expect(THAW_NOISE_BYTES).toBe(8192);
+    for (const n of [0, 4096, 8192]) expect(unsavedBytes({ dirtyBytes: n })).toBe(0);
+    expect(unsavedBytes({ dirtyBytes: 8193 })).toBe(8193);
+    expect(unsavedBytes({ dirtyBytes: 14_600_000_000 })).toBe(14_600_000_000);
+    expect(rootDiskView({ ...base, dirtyBytes: 4096 }).unsaved_bytes).toBe(0);
+  });
+
+  test('kept when the host says an unsaved write is waiting', () => {
+    expect(unsavedBytes({ dirtyBytes: 4096, unsavedSince: '2026-10-27T11:59:00Z' })).toBe(4096);
+  });
+
+  test('a failing save still says how much is at stake', () => {
+    const v = rootDiskView({ ...base, dirtyBytes: 4096, error: 'S3 PUT failed: 503' });
+    expect(v.unsaved_bytes).toBe(0);
+    expect(v.warning?.code).toBe('commit_failed');
+  });
+});
+
+describe('unsaved age from a host that does not report it', () => {
+  const now = Date.parse('2026-10-27T12:00:00Z');
+  test('null on a host below vol_v 12, never a reassuring 0', () => {
+    expect(unsavedAgeS({ state: 'mounted', unsavedSince: null, hostVolV: 11 }, now)).toBe(null);
+    expect(unsavedAgeS({ state: 'mounted', unsavedSince: null, hostVolV: null }, now)).toBe(null);
+    expect(unsavedAgeS({ state: 'mounted', unsavedSince: null, hostVolV: 12 }, now)).toBe(0);
+    expect(unsavedAgeS({ state: 'mounted', unsavedSince: '2026-10-27T11:59:00Z', hostVolV: 12 }, now)).toBe(60);
+    const v = rootDiskView({ ...base, hostVolV: 11, unsavedSince: null }, { warnS: 60, now });
+    expect(v.unsaved_age_s).toBe(null);
+    expect(v.warning).toBe(null);
   });
 });

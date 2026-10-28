@@ -18,6 +18,11 @@
 //! made of volumes and many boxes, not on a single machine. Every box's load,
 //! sessions and coding agents come from the reports the boxes leave for each
 //! other on the shared home ([`peers`]).
+//!
+//! A disk that is not saving is also said on the user's computer, as a
+//! desktop notification over the link ([`DiskAlarm`], [`NotifyFn`]): the
+//! context file only reaches an agent that reads it, and on 2026-10-27 a
+//! box's disk failed every save for four hours while its user worked on.
 
 pub mod peers;
 
@@ -182,6 +187,82 @@ fn forwarded_list(rows: &[super::table::PortRow]) -> String {
 
 pub type FleetFn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Fleet> + Send>> + Send + Sync>;
 
+/// Shows `(title, body)` as a notification on the user's computer; true when
+/// a computer took it. The agent's is a `notify` request over /link.
+pub type NotifyFn = Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// API reads in a row that must carry the same warning before the computer
+/// is told: one read can be a save that failed once and is retrying.
+pub const ALARM_READS: u32 = 2;
+/// While the same warning stands, the computer is told again this often.
+pub const ALARM_REMIND: Duration = Duration::from_secs(30 * 60);
+
+/// Whether to tell the user's computer that this box's disk is not saving.
+/// Fed one fresh API read at a time ([`DiskAlarm::step`]): a warning that
+/// stands for [`ALARM_READS`] reads is shown, again when its code changes
+/// and every [`ALARM_REMIND`]; when it clears after being shown, the
+/// computer hears that too. A notification no computer took (none linked)
+/// is tried again on the next read.
+#[derive(Debug, Default)]
+pub struct DiskAlarm {
+    seen: Option<(String, u32)>,
+    shown: Option<(String, tokio::time::Instant)>,
+}
+
+/// One notification: title, body, and the warning code it is about (None:
+/// the all-clear).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiskNotice {
+    pub title: String,
+    pub body: String,
+    pub code: Option<String>,
+}
+
+impl DiskAlarm {
+    /// The notification this read calls for, if any.
+    pub fn step(&mut self, w: Option<&DiskWarning>, name: &str, now: tokio::time::Instant) -> Option<DiskNotice> {
+        let Some(w) = w else {
+            self.seen = None;
+            self.shown.take()?;
+            return Some(DiskNotice {
+                title: format!("Platinum · {name}: disk saving again"),
+                body: "Its changes are saved to storage again.".into(),
+                code: None,
+            });
+        };
+        let n = match &self.seen {
+            Some((c, n)) if *c == w.code => n.saturating_add(1),
+            _ => 1,
+        };
+        self.seen = Some((w.code.clone(), n));
+        if n < ALARM_READS {
+            return None;
+        }
+        let due = match &self.shown {
+            Some((c, at)) => *c != w.code || now.duration_since(*at) >= ALARM_REMIND,
+            None => true,
+        };
+        if !due {
+            return None;
+        }
+        let what = match w.code.as_str() {
+            "unflushed" => "disk has not finished saving",
+            "save_behind" | "unsaved_age" => "disk is behind on saving",
+            _ => "disk is not being saved",
+        };
+        let mut body: String = w.message.trim().chars().take(240).collect();
+        if body.is_empty() {
+            body = "Its changes are not saved yet: stopping the box now may lose them. `ptxp status` says more.".into();
+        }
+        Some(DiskNotice { title: format!("Platinum · {name}: {what}"), body, code: Some(w.code.clone()) })
+    }
+
+    /// A computer took the notification for `code`.
+    pub fn shown(&mut self, code: &str, now: tokio::time::Instant) {
+        self.shown = Some((code.to_string(), now));
+    }
+}
+
 /// Where the writer writes and what it reads; [`ContextOpts::default`] is the box's.
 #[derive(Clone)]
 pub struct ContextOpts {
@@ -199,11 +280,14 @@ pub struct ContextOpts {
     /// While this file exists nothing is written to the home (onboarding's
     /// upload is on its way: see [`peers`]).
     pub hold: Option<PathBuf>,
+    /// Tells the user's computer when this box's disk is not saving
+    /// ([`DiskAlarm`]). None: nobody is told. The agent fills it in.
+    pub notify: Option<NotifyFn>,
 }
 
 impl Default for ContextOpts {
     fn default() -> Self {
-        ContextOpts { path: FILE.into(), proc_root: "/proc".into(), work: "/work".into(), every: EVERY, fleet_every: FLEET_EVERY, fleet: None, name: None, peers_dir: None, hold: None }
+        ContextOpts { path: FILE.into(), proc_root: "/proc".into(), work: "/work".into(), every: EVERY, fleet_every: FLEET_EVERY, fleet: None, name: None, peers_dir: None, hold: None, notify: None }
     }
 }
 
@@ -590,11 +674,24 @@ pub fn iso(secs: u64) -> String {
 pub async fn run(o: ContextOpts, link: Arc<dyn Fn() -> Link + Send + Sync>, kick: Arc<tokio::sync::Notify>) {
     let mut fleet: Option<Fleet> = None;
     let mut asked: Option<tokio::time::Instant> = None;
+    let mut alarm = DiskAlarm::default();
     loop {
         if let Some(f) = &o.fleet {
             if asked.is_none_or(|t| t.elapsed() >= o.fleet_every) {
                 asked = Some(tokio::time::Instant::now());
                 let got = tokio::time::timeout(Duration::from_secs(10), f()).await.unwrap_or(Fleet { unavailable: true, ..Fleet::default() });
+                // Only an answer moves the alarm: an API that did not answer
+                // says nothing about the disk.
+                if let (Some(nf), false) = (&o.notify, got.unavailable) {
+                    let now = tokio::time::Instant::now();
+                    let name = o.name.clone().unwrap_or_else(box_name);
+                    if let Some(n) = alarm.step(got.disk_warning.as_ref(), &name, now) {
+                        let took = tokio::time::timeout(Duration::from_secs(15), nf(n.title, n.body)).await.unwrap_or(false);
+                        if let (true, Some(code)) = (took, n.code) {
+                            alarm.shown(&code, now);
+                        }
+                    }
+                }
                 // A failed ask keeps the last good list (marked only when there is none).
                 if !got.unavailable || fleet.is_none() {
                     fleet = Some(got);
@@ -896,7 +993,7 @@ mod tests {
             a2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async { fleet() })
         });
-        let o = ContextOpts { path: path.clone(), proc_root: p.path().into(), work: d.path().into(), every: Duration::from_secs(3600), fleet_every: Duration::from_secs(3600), fleet: Some(fleet), name: Some("main".into()), peers_dir: Some(d.path().join("boxes")), hold: Some(d.path().join("hold")) };
+        let o = ContextOpts { path: path.clone(), proc_root: p.path().into(), work: d.path().into(), every: Duration::from_secs(3600), fleet_every: Duration::from_secs(3600), fleet: Some(fleet), name: Some("main".into()), peers_dir: Some(d.path().join("boxes")), hold: Some(d.path().join("hold")), notify: None };
         let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let on2 = on.clone();
         let link: Arc<dyn Fn() -> Link + Send + Sync> = Arc::new(move || Link { connected: on2.load(std::sync::atomic::Ordering::SeqCst), ports: vec![3000], ..Link::default() });
@@ -920,6 +1017,85 @@ mod tests {
         assert!(wait_for("Local computer: linked, forwarding 3000").await, "a kick rewrites it at once");
         assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 1, "the API is asked on its own clock, not per kick");
         assert!(d.path().join("boxes/main.json").exists(), "this box reports itself to the others");
+        task.abort();
+    }
+
+    fn warn(code: &str) -> DiskWarning {
+        DiskWarning { code: code.into(), message: format!("This box's disk is not being saved ({code}).") }
+    }
+
+    #[test]
+    fn a_disk_warning_reaches_the_computer_once_it_stands() {
+        let t0 = tokio::time::Instant::now();
+        let mut a = DiskAlarm::default();
+        assert_eq!(a.step(None, "main", t0), None, "a healthy disk: nothing");
+        assert_eq!(a.step(Some(&warn("tree_too_large")), "main", t0), None, "one read can be a retry");
+        let n = a.step(Some(&warn("tree_too_large")), "main", t0).unwrap();
+        assert_eq!(n.title, "Platinum · main: disk is not being saved");
+        assert_eq!(n.body, "This box's disk is not being saved (tree_too_large).");
+        assert_eq!(n.code.as_deref(), Some("tree_too_large"));
+        // No computer took it: the next read tries again.
+        assert!(a.step(Some(&warn("tree_too_large")), "main", t0).is_some());
+        a.shown("tree_too_large", t0);
+        assert_eq!(a.step(Some(&warn("tree_too_large")), "main", t0 + Duration::from_secs(60)), None, "said once");
+        assert!(a.step(Some(&warn("tree_too_large")), "main", t0 + ALARM_REMIND).is_some(), "and again every half hour");
+        a.shown("tree_too_large", t0 + ALARM_REMIND);
+        // It clears: the computer hears that it is saving again, once.
+        let clear = a.step(None, "main", t0 + ALARM_REMIND).unwrap();
+        assert_eq!((clear.title.as_str(), clear.code), ("Platinum · main: disk saving again", None));
+        assert_eq!(a.step(None, "main", t0 + ALARM_REMIND), None);
+    }
+
+    #[test]
+    fn a_warning_that_flickers_or_changes_is_judged_by_its_code() {
+        let t0 = tokio::time::Instant::now();
+        let mut a = DiskAlarm::default();
+        assert_eq!(a.step(Some(&warn("save_behind")), "b", t0), None);
+        assert_eq!(a.step(None, "b", t0), None, "cleared before it stood, never shown: no all-clear either");
+        assert_eq!(a.step(Some(&warn("save_behind")), "b", t0), None, "the count starts over");
+        let n = a.step(Some(&warn("save_behind")), "b", t0).unwrap();
+        assert_eq!(n.title, "Platinum · b: disk is behind on saving");
+        a.shown("save_behind", t0);
+        assert_eq!(a.step(Some(&warn("unflushed")), "b", t0), None, "a new code stands on its own");
+        let n = a.step(Some(&warn("unflushed")), "b", t0).unwrap();
+        assert_eq!(n.title, "Platinum · b: disk has not finished saving");
+    }
+
+    #[tokio::test]
+    async fn the_writer_tells_the_computer_and_an_idle_box_tells_it_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_proc("0.50 0.50 0.50", 6_000_000, "0.00", "0.00");
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f2 = failing.clone();
+        let fleet: FleetFn = Arc::new(move || {
+            let w = f2.load(std::sync::atomic::Ordering::SeqCst).then(|| warn("commit_failed"));
+            Box::pin(async move { Fleet { disk_warning: w, ..fleet() } })
+        });
+        let told: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::default();
+        let t2 = told.clone();
+        let notify: NotifyFn = Arc::new(move |title, body| {
+            t2.lock().unwrap().push((title, body));
+            Box::pin(async { true })
+        });
+        let o = ContextOpts { path: d.path().join("context.md"), proc_root: p.path().into(), work: d.path().into(), every: Duration::from_millis(20), fleet_every: Duration::from_millis(1), fleet: Some(fleet), name: Some("main".into()), peers_dir: None, hold: None, notify: Some(notify) };
+        let task = tokio::spawn(run(o, Arc::new(Link::default), Arc::new(tokio::sync::Notify::new())));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(told.lock().unwrap().is_empty(), "a box whose disk is saving tells the computer nothing");
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut waited = 0;
+        while told.lock().unwrap().is_empty() && waited < 100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            waited += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let got = told.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "told once while it stands: {got:?}");
+        assert_eq!(got[0].0, "Platinum · main: disk is not being saved");
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let got = told.lock().unwrap().clone();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[1].0, "Platinum · main: disk saving again");
         task.abort();
     }
 

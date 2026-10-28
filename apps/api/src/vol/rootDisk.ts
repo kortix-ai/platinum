@@ -16,7 +16,7 @@
 //     volume_id, mount_id,
 //     state,          // the mount row state as-is
 //     saved_at,       // last_commit_at, ISO, or null
-//     unsaved_bytes,  // dirty_bytes
+//     unsaved_bytes,  // dirty_bytes, net of the thaw noise (THAW_NOISE_BYTES)
 //     warning: null | { code, message, detail }
 //     // its size (2026-10-27, live grow; diskGrow.ts): absent from older control planes
 //     size_gb,          // disk_gb: the filesystem's size once its grow has landed
@@ -24,15 +24,16 @@
 //     autogrow_max_gb,  // it grows by itself up to this when nearly full; 0 = off
 //     used_pct, free_bytes, // the guest's last report of its root filesystem, or null
 //     // the work RPO (ptxp-v2 P1, flags.vol_rpo_enabled for the org): absent otherwise
-//     unsaved_age_s,    // seconds since the oldest write not yet saved; 0 = all saved, null = not reported
+//     unsaved_age_s,    // seconds since the oldest write not yet saved; 0 = all saved, null = its host does not report it
 //     backpressure,     // the host is slowing the disk's writes until a save lands
 //   }
 // and `warning.code` "unsaved_age" when unsaved_age_s passes vol.rpo_warn_s.
 
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { db } from '../db/client';
-import { sandboxes, volumeMounts } from '../db/schema';
+import { hosts, sandboxes, volumeMounts } from '../db/schema';
 import { diskAutogrowMaxGb as autogrowMaxGb, rootDiskCapGb, volRpoEnabled, volRpoLimits } from '../config';
+import { VOL_V_ASYNC_INDEX } from './meta';
 
 /** The mount row fields root_disk is derived from. */
 export type RootMountLike = {
@@ -44,6 +45,8 @@ export type RootMountLike = {
   error: string | null;
   unsavedSince?: Date | string | null;
   backpressure?: boolean | null;
+  /** Its host's vol_v; undefined when not looked up. Below VOL_V_ASYNC_INDEX the host never reports the unsaved age. */
+  hostVolV?: number | null;
 };
 
 export type RootDiskWarning = { code: string; message: string; detail: string | null };
@@ -140,12 +143,12 @@ function reasonOf(error: string): string {
  * Non-null when the row carries an error while the disk is live or still
  * being saved, or when it is unflushed (changes that have not reached storage).
  */
-export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' | 'dirtyBytes' | 'error'>, what = 'disk'): RootDiskWarning | null {
+export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' | 'dirtyBytes' | 'error' | 'unsavedSince'>, what = 'disk'): RootDiskWarning | null {
   const error = (m.error ?? '').trim();
   const hasError = error.length > 0 && LIVE_STATES.has(m.state);
   if (!hasError && m.state !== 'unflushed') return null;
   const savedAt = iso(m.lastCommitAt);
-  const bytes = Math.max(0, Number(m.dirtyBytes ?? 0) || 0);
+  const bytes = unsavedBytes(m);
   const since = savedAt ? `changes since ${humanTime(savedAt)}` : 'changes since the last save';
   const size = bytes > 0 ? ` (${humanBytes(bytes)})` : '';
   if (!hasError) {
@@ -166,9 +169,38 @@ export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' 
   };
 }
 
-/** Seconds since the oldest unsaved write; 0 when all is saved, null when the host does not report it. */
-export function unsavedAgeS(m: Pick<RootMountLike, 'unsavedSince' | 'state'>, now = Date.now()): number | null {
+/**
+ * The bytes a root or work disk always shows dirty with nothing changed: the
+ * ext4 superblock, rewritten by every freeze, thaw and mount, and the jbd2
+ * journal superblock a mount rewrites too. Two 4 KiB dirty-tracking units,
+ * the most vold's onlyThawNoise (vold/commit.go) treats as noise. A commit
+ * of only these is skipped, so an idle box keeps them for good: every idle
+ * box reported 4096 unsaved bytes, and the client read that as "saving is
+ * behind" (Development, 2026-10-28). alert-cron's vol_live_save_stalled uses
+ * the same figure.
+ */
+export const THAW_NOISE_BYTES = 8192;
+
+/**
+ * The unsaved bytes a person should see: dirty_bytes, except that the thaw
+ * noise alone reads as 0. Kept as is when the host reports an unsaved write
+ * (unsaved_since): its age already leaves the noise out (vold UnsavedSince).
+ */
+export function unsavedBytes(m: Pick<RootMountLike, 'dirtyBytes' | 'unsavedSince'>): number {
+  const n = Math.max(0, Number(m.dirtyBytes ?? 0) || 0);
+  if (n <= THAW_NOISE_BYTES && !iso(m.unsavedSince ?? null)) return 0;
+  return n;
+}
+
+/**
+ * Seconds since the oldest unsaved write; 0 when all is saved, null when the
+ * host does not report it: not live, or a host older than VOL_V_ASYNC_INDEX
+ * (it is never sent the policy that makes it report, so a missing
+ * unsaved_since there says nothing, and 0 would read as "all saved").
+ */
+export function unsavedAgeS(m: Pick<RootMountLike, 'unsavedSince' | 'state' | 'hostVolV'>, now = Date.now()): number | null {
   if (!LIVE_STATES.has(m.state) && m.state !== 'unflushed') return null;
+  if (m.hostVolV !== undefined && Number(m.hostVolV ?? 0) < VOL_V_ASYNC_INDEX) return null;
   const since = iso(m.unsavedSince ?? null);
   if (!since) return 0;
   return Math.max(0, Math.floor((now - Date.parse(since)) / 1000));
@@ -199,7 +231,7 @@ export function rootDiskView(m: RootMountLike, rpo: RpoView = null, what = 'disk
     mount_id: m.id,
     state: m.state,
     saved_at: iso(m.lastCommitAt),
-    unsaved_bytes: Math.max(0, Number(m.dirtyBytes ?? 0) || 0),
+    unsaved_bytes: unsavedBytes(m),
     warning: rootDiskWarning(m, what),
   };
   if (rpo) {
@@ -221,6 +253,7 @@ const ROOT_COLUMNS = {
   error: volumeMounts.error,
   unsavedSince: volumeMounts.unsavedSince,
   backpressure: volumeMounts.backpressure,
+  hostVolV: hosts.volV,
 };
 
 /**
@@ -235,6 +268,7 @@ export async function rootDisksFor(sandboxIds: readonly string[]): Promise<Map<s
   const rows = await db.select({ ...ROOT_COLUMNS, orgId: sandboxes.orgId, diskGb: sandboxes.diskGb, metadata: sandboxes.metadata })
     .from(volumeMounts)
     .innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+    .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
     .where(and(inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt)));
   const warnS = volRpoLimits().warnS;
   for (const r of rows) {
@@ -283,6 +317,7 @@ export async function workDisksFor(sandboxIds: readonly string[]): Promise<Map<s
   const rows = await db.select({ ...ROOT_COLUMNS, path: volumeMounts.mountPath, orgId: sandboxes.orgId })
     .from(volumeMounts)
     .innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+    .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
     .where(and(inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt)));
   rows.sort((a: any, b: any) => (a.path === '/work' ? -1 : b.path === '/work' ? 1 : String(a.path).localeCompare(String(b.path))));
   const warnS = volRpoLimits().warnS;

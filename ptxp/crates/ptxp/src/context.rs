@@ -224,18 +224,22 @@ mod tests {
     fn the_context_carries_the_servers_disk_warning() {
         use serde_json::json;
         let b = |w: serde_json::Value| ptxp_api::boxes::DevBox::from_sandbox(&json!({"id":"sbx_1","name":"box-main","state":"running",
-            "root_disk":{"volume_id":"v","mount_id":"m","state":"mounted","saved_at":"2020-01-01T00:43:00Z","unsaved_bytes":1000,"warning":w}})).unwrap();
+            "root_disk":{"volume_id":"v","mount_id":"m","state":"mounted","saved_at":"2020-01-01T00:43:00Z","unsaved_bytes":100_000,"warning":w}})).unwrap();
         let w = super::disk_warning_of(&b(json!({"code":"tree_too_large","message":"This box's disk is not being saved: too large.","detail":"d"}))).unwrap();
         assert_eq!((w.code.as_str(), w.message.as_str()), ("tree_too_large", "This box's disk is not being saved: too large."));
         let w = super::disk_warning_of(&b(json!({"code":"tree_too_large","message":"","detail":null}))).unwrap();
         assert!(w.message.starts_with("disk not saving since"), "the short line when the server sent none");
-        // No server warning, 1000 bytes unsaved since 2020: the client's RPO watch.
+        // No server warning, 100 KB unsaved since 2020: the client's RPO watch.
         let w = super::disk_warning_of(&b(json!(null))).unwrap();
         assert_eq!(w.code, "save_behind");
-        assert!(w.message.starts_with("disk last saved ") && w.message.contains("(1.0 KB unsaved)"), "{}", w.message);
+        assert!(w.message.starts_with("disk last saved ") && w.message.contains("(100 KB unsaved)"), "{}", w.message);
         let fresh = ptxp_api::boxes::DevBox::from_sandbox(&json!({"id":"sbx_1","name":"box-main","state":"running",
             "root_disk":{"volume_id":"v","mount_id":"m","state":"mounted","saved_at":null,"unsaved_bytes":0,"warning":null}})).unwrap();
         assert!(super::disk_warning_of(&fresh).is_none());
+        // An idle box: the thaw's 4 KiB and a save hours old. No warning.
+        let idle = ptxp_api::boxes::DevBox::from_sandbox(&json!({"id":"sbx_1","name":"box-main","state":"running",
+            "root_disk":{"volume_id":"v","mount_id":"m","state":"mounted","saved_at":"2020-01-01T00:43:00Z","unsaved_bytes":4096,"warning":null}})).unwrap();
+        assert!(super::disk_warning_of(&idle).is_none());
     }
 
     #[test]

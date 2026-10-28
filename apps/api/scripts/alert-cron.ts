@@ -31,6 +31,9 @@ import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 
 export type Severity = 'critical' | 'warning';
 
+/** rootDisk.ts THAW_NOISE_BYTES, restated: this script imports nothing that opens a database pool. */
+export const VOL_THAW_NOISE_BYTES = 8192;
+
 export interface Alert {
   key: string;
   severity: Severity;
@@ -85,6 +88,10 @@ export interface Config {
   /** A running guest at or past this % of its own disk for guestDiskFullMin pages guest_disk_full. */
   guestDiskFullPct: number;
   guestDiskFullMin: number;
+  /** vol_live_save_stalled: minutes a live single-writer mount may carry an error, and may hold volSaveStalledBytes, without a commit. */
+  volSaveErrorMin: number;
+  volSaveStalledMin: number;
+  volSaveStalledBytes: number;
   webhookUrl: string;
 }
 
@@ -207,6 +214,13 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // cap, its host out of disk, autogrow off, or a grow that does not land.
     guestDiskFullPct:     num('PT_ALERT_GUEST_DISK_FULL_PCT', 95),
     guestDiskFullMin:     num('PT_ALERT_GUEST_DISK_FULL_MIN', 10),
+    // vol_live_save_stalled. A healthy root or work disk saves 10 s after a
+    // write and at most every 5 s after that, so ten minutes with over a MiB
+    // unsaved is not a slow save, and a quarter of an hour of a commit error
+    // is not a blip (vold retries every 30 s at most).
+    volSaveErrorMin:      num('PT_ALERT_VOL_SAVE_ERROR_MIN', 15),
+    volSaveStalledMin:    num('PT_ALERT_VOL_SAVE_STALLED_MIN', 10),
+    volSaveStalledBytes:  num('PT_ALERT_VOL_SAVE_STALLED_BYTES', 1024 * 1024),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -416,6 +430,16 @@ export interface Metrics {
   walSlotInactiveMin: number;
   /** Running guests at or past guestDiskFullPct of their own disk for guestDiskFullMin (trackGuestDiskFull). */
   guestDiskFull?: number;
+  // A LIVE disk that is not saving. 2026-10-27: a PTXP box's root disk failed
+  // every save for four hours (tree_too_large, the mount row 'mounted' with the
+  // error on it) and 14.6 GB of work was lost when the box stopped. Nothing
+  // paged: vol_unflushed reads updated_at, which every failed retry's report
+  // moves forward, and the host's own vold.mount_unflushed skips a tree too
+  // large to index. A host reboot deletes the unsaved overlay outright
+  // (vold/daemon.go), so this has to page while the box still runs, and it must
+  // not depend on flags.vol_rpo_enabled, which is off by default.
+  /** Live root or exclusive mounts with a commit error and no commit for volSaveErrorMin, or over volSaveStalledBytes unsaved and no commit for volSaveStalledMin. */
+  volLiveSaveStalled: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -1553,10 +1577,34 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['walSlotInactiveMin', sql`SELECT COALESCE(max(EXTRACT(EPOCH FROM now() - (to_jsonb(s)->>'inactive_since')::timestamptz) / 60)
           FILTER (WHERE NOT s.active), 0)::int AS n
         FROM pg_replication_slots s WHERE s.slot_type = 'logical'`],
+    // A live single-writer disk (a root disk; an exclusive work volume) that is
+    // not saving: see Metrics.volLiveSaveStalled. "Live" is the row as its host
+    // holds it (mounted, or unflushed: failing, still attached or closed with
+    // the only copy of its writes), whatever the box's state, because a stopped
+    // box's unflushed writes are just as gone on a host reboot.
+    //
+    // Two ways to be stalled, both measured from the last commit that LANDED
+    // (commits.ts writes last_commit_at; a no-op save writes nothing, which is
+    // why bytes gate both arms):
+    //   * an error with more than the thaw noise unsaved for volSaveErrorMin;
+    //   * more than volSaveStalledBytes unsaved for volSaveStalledMin, error or
+    //     not (a commit loop that stopped without failing).
+    // dirty_bytes at or under THAW_NOISE_BYTES (8 KiB: the superblocks a thaw
+    // or mount rewrites, rootDisk.ts) is an idle disk, never a stall: every
+    // idle box carries 4096 of them and its last commit is hours old.
+    // Partial-index scan (volume_mounts_host_idx: unmounted_at IS NULL).
+    ['volLiveSaveStalled', sql`SELECT count(*)::int AS n FROM volume_mounts m
+        WHERE m.unmounted_at IS NULL AND m.state IN ('mounted', 'unflushed')
+          AND m.read_only = false AND m.sub_path = '' AND (m.mount_path = '/' OR m.exclusive)
+          AND EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = m.sandbox_id AND s.deleted_at IS NULL)
+          AND ((btrim(COALESCE(m.error, '')) <> '' AND m.dirty_bytes > ${VOL_THAW_NOISE_BYTES}
+                AND COALESCE(m.last_commit_at, m.created_at) < now() - make_interval(mins => ${cfg.volSaveErrorMin}))
+            OR (m.dirty_bytes > ${cfg.volSaveStalledBytes}
+                AND COALESCE(m.last_commit_at, m.created_at) < now() - make_interval(mins => ${cfg.volSaveStalledMin})))`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -2007,6 +2055,15 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `nothing is removing it. limits.usage_export_retention_days is 0, which is the shipped default, so this `
         + `state is reached by enabling capture and changing nothing else. Set a retention window` });
   // ── Volumes v1 ───────────────────────────────────────────────────────────
+  if (m.volLiveSaveStalled > 0)
+    alerts.push({ key: 'vol_live_save_stalled', severity: 'critical', count: m.volLiveSaveStalled,
+      message: `${m.volLiveSaveStalled} live root or work disk(s) are not saving: a commit error for over ${cfg.volSaveErrorMin}m, or over `
+        + `${Math.round(cfg.volSaveStalledBytes / 1024)} KiB unsaved with no commit for ${cfg.volSaveStalledMin}m. Those writes exist only on one host's disk: `
+        + `a stop that cannot save them, or a host reboot, loses them (2026-10-27: 14.6 GB). The box keeps running; do NOT stop or migrate it until a save lands. `
+        + `The error says why (tree_too_large: the guest must delete files; S3 errors: that host's storage credentials). `
+        + `SELECT m.id, m.sandbox_id, m.host_id, m.mount_path, m.state, m.dirty_bytes, m.last_commit_at, m.error FROM volume_mounts m `
+        + `WHERE m.unmounted_at IS NULL AND m.state IN ('mounted','unflushed') AND (m.mount_path = '/' OR m.exclusive) AND m.dirty_bytes > ${VOL_THAW_NOISE_BYTES} `
+        + `ORDER BY COALESCE(m.last_commit_at, m.created_at)` });
   if (m.volUnflushedStale > 0)
     alerts.push({ key: 'vol_unflushed', severity: 'critical', count: m.volUnflushedStale,
       message: `${m.volUnflushedStale} volume mount(s) unflushed for over ${cfg.volUnflushedMin}m: their final commit keeps failing and the `

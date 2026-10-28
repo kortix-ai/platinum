@@ -464,7 +464,19 @@ impl Agent {
             let _ = st.macfs.set(core.clone());
             tokio::spawn(super::macfs::run(core));
         }
-        if let Some(o) = context {
+        if let Some(mut o) = context {
+            // A disk that is not saving is shown on the computer too
+            // (agent_context::DiskAlarm): a `notify` over /link, as
+            // `ptxp local notify` sends it.
+            if o.notify.is_none() {
+                let s4 = st.clone();
+                o.notify = Some(Arc::new(move |title: String, body: String| {
+                    let s4 = s4.clone();
+                    Box::pin(async move {
+                        matches!(ask(&s4, Op::Notify, serde_json::json!({ "title": title, "body": body }), Duration::from_secs(10)).await, Ok(r) if r.resp.ok)
+                    })
+                }));
+            }
             let s3 = st.clone();
             let link: Arc<dyn Fn() -> super::agent_context::Link + Send + Sync> = Arc::new(move || super::agent_context::Link {
                 connected: s3.computer_up(),

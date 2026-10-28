@@ -119,10 +119,17 @@ impl RootDisk {
     }
 }
 
-/// Saving has fallen behind when there are unsaved bytes and the last save is
-/// older than this (the RPO for work, docs/internal/ptxp-v2.md §2). A healthy
-/// running disk saves 10 s after a write and at most every 5 s after that.
+/// Saving has fallen behind when there are unsaved changes older than this
+/// (the RPO for work, docs/internal/ptxp-v2.md §2). A healthy running disk
+/// saves 10 s after a write and at most every 5 s after that.
 pub const SAVE_BEHIND_SECS: u64 = 60;
+
+/// What an idle disk always shows unsaved with nothing changed: the ext4
+/// superblock a freeze, thaw or mount rewrites and the journal superblock a
+/// mount rewrites, two 4 KiB units no save takes on their own (vold's
+/// `onlyThawNoise`; the API's `THAW_NOISE_BYTES`). Every idle box reported
+/// 4096 unsaved bytes, and `ptxp status` called it "saving is behind".
+pub const THAW_NOISE_BYTES: u64 = 8192;
 
 impl RootDisk {
     /// Seconds since the last save, when the API says when that was.
@@ -131,19 +138,28 @@ impl RootDisk {
     }
 
     /// The client's RPO watch, for a live disk the server raises nothing
-    /// about: `disk last saved 4 min ago (1.2 GB unsaved): …` when it has
-    /// unsaved bytes and its last save is older than [`SAVE_BEHIND_SECS`].
-    /// Only from a fresh read: a cached row's `saved_at` ages by itself.
+    /// about: `disk has 1.2 GB unsaved from 4 min ago: …`. Only real changes
+    /// count (more than [`THAW_NOISE_BYTES`]), and their age is the host's
+    /// `unsaved_age_s` (the oldest unsaved write) where the API has it. Without
+    /// it the last save's age stands in, which only means something while
+    /// bytes wait: a save with nothing to store does not move `saved_at`.
+    /// Only from a fresh read: a cached row's ages grow by themselves.
     pub fn behind_line(&self, now_secs: u64) -> Option<String> {
-        if self.warning().is_some() || self.unsaved_bytes == 0 || self.state != "mounted" {
+        if self.warning().is_some() || self.unsaved_bytes <= THAW_NOISE_BYTES || self.state != "mounted" {
             return None;
         }
-        let age = self.save_age(now_secs).filter(|a| *a > SAVE_BEHIND_SECS)?;
-        Some(format!(
-            "disk last saved {} ago ({} unsaved): saving is behind; stopping the box now may lose these changes",
-            age_text(age),
-            human_bytes(self.unsaved_bytes)
-        ))
+        let (age, what) = match self.unsaved_age_s {
+            Some(a) => (a, "changes"),
+            None => (self.save_age(now_secs)?, "last saved"),
+        };
+        if age <= SAVE_BEHIND_SECS {
+            return None;
+        }
+        let bytes = human_bytes(self.unsaved_bytes);
+        Some(match what {
+            "changes" => format!("disk has {bytes} unsaved from {} ago: saving is behind; stopping the box now may lose these changes", age_text(age)),
+            _ => format!("disk last saved {} ago ({bytes} unsaved): saving is behind; stopping the box now may lose these changes", age_text(age)),
+        })
     }
 }
 
@@ -312,17 +328,53 @@ mod tests {
             live("2026-10-27T11:58:45Z", 4_562_944).behind_line(NOON).unwrap(),
             "disk last saved 75 s ago (4.6 MB unsaved): saving is behind; stopping the box now may lose these changes"
         );
-        assert!(live("2026-10-27T08:55:00Z", 1).behind_line(NOON).unwrap().starts_with("disk last saved 3 h 5 min ago (1 B unsaved)"));
+        assert!(live("2026-10-27T08:55:00Z", 9000).behind_line(NOON).unwrap().starts_with("disk last saved 3 h 5 min ago (9.0 KB unsaved)"));
         assert_eq!(live("2026-10-27T08:00:00Z", 0).behind_line(NOON), None, "nothing unsaved: nothing at risk");
-        let mut parked = live("2026-10-27T08:00:00Z", 9);
+        let mut parked = live("2026-10-27T08:00:00Z", 90_000);
         parked.state = "parked".into();
         assert_eq!(parked.behind_line(NOON), None, "a stopped box's disk is the server's to report");
-        let mut warned = live("2026-10-27T08:00:00Z", 9);
+        let mut warned = live("2026-10-27T08:00:00Z", 90_000);
         warned.warning = Some(RootDiskWarning { code: "commit_failed".into(), ..Default::default() });
         assert_eq!(warned.behind_line(NOON), None, "the server's warning says it already");
-        let mut never = live("x", 9);
+        let mut never = live("x", 90_000);
         never.saved_at = None;
         assert_eq!(never.behind_line(NOON), None);
+    }
+
+    /// Every idle box shows 4096 unsaved bytes (a thaw's superblock) and a
+    /// last save hours old, because a save with nothing to store moves
+    /// nothing. That is not a disk behind on saving.
+    #[test]
+    fn an_idle_box_is_not_behind() {
+        for noise in [1, 4096, THAW_NOISE_BYTES] {
+            assert_eq!(live("2026-10-27T08:00:00Z", noise).behind_line(NOON), None, "{noise} B is the thaw noise");
+        }
+        let mut idle = live("2026-10-27T08:00:00Z", 4096);
+        idle.unsaved_age_s = Some(0);
+        assert_eq!(idle.behind_line(NOON), None);
+        assert!(live("2026-10-27T08:00:00Z", THAW_NOISE_BYTES + 1).behind_line(NOON).is_some(), "past the noise it is real");
+    }
+
+    /// Where the host reports the oldest unsaved write, its age decides, not
+    /// the last save's: a busy disk that saved four hours ago and has only
+    /// just been written to is not behind; one whose writes wait is.
+    #[test]
+    fn the_unsaved_age_decides_when_the_api_has_it() {
+        let mut fresh = live("2026-10-27T08:00:00Z", 5_000_000);
+        fresh.unsaved_age_s = Some(12);
+        assert_eq!(fresh.behind_line(NOON), None, "written 12 s ago, the save is on its way");
+        let mut old = live("2026-10-27T11:59:55Z", 5_000_000);
+        old.unsaved_age_s = Some(240);
+        assert_eq!(
+            old.behind_line(NOON).unwrap(),
+            "disk has 5.0 MB unsaved from 4 min ago: saving is behind; stopping the box now may lose these changes"
+        );
+        let mut saved = live("2026-10-27T08:00:00Z", 5_000_000);
+        saved.unsaved_age_s = Some(0);
+        assert_eq!(saved.behind_line(NOON), None, "0: every write is saved");
+        let mut unsaved_noise = live("2026-10-27T08:00:00Z", 4096);
+        unsaved_noise.unsaved_age_s = Some(900);
+        assert_eq!(unsaved_noise.behind_line(NOON), None, "4 KiB is not worth a warning");
     }
 
     #[test]
