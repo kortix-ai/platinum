@@ -35,6 +35,12 @@ pub struct DevBox {
     /// booting from a volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_disk: Option<super::root_disk::RootDisk>,
+    /// ptxp-v2 P1: its exclusive work volume (`work_disk`), shaped like
+    /// `root_disk`, and its never-saved scratch disk (`scratch_disk`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_disk: Option<super::root_disk::RootDisk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_disk: Option<super::root_disk::ScratchDisk>,
     /// When the sandbox was made (ISO 8601), as the API says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
@@ -93,6 +99,8 @@ impl DevBox {
             home: s(&md, &[spec::META_HOME]),
             error: s(v, &["error", "error_message", "errorMessage", "last_error", "lastError", "failure_reason", "failureReason"]),
             root_disk: super::root_disk::RootDisk::from_sandbox(v),
+            work_disk: v.get("work_disk").filter(|x| x.is_object()).and_then(|x| serde_json::from_value(x.clone()).ok()),
+            scratch_disk: v.get("scratch_disk").filter(|x| x.is_object()).and_then(|x| serde_json::from_value(x.clone()).ok()),
             created_at: s(v, &["created_at", "createdAt"]),
             last_active_at: s(v, &["last_activity_at", "lastActivityAt"]),
             role: s(&md, &[spec::META_ROLE]),
@@ -123,7 +131,14 @@ impl DevBox {
     /// `disk not saving since 00:43 UTC (14.6 GB unsaved): …` when the API
     /// says this box's disk is not being saved ([`super::root_disk`]).
     pub fn disk_warning(&self) -> Option<String> {
-        self.root_disk.as_ref()?.warning_line(super::root_disk::now_secs())
+        self.root_disk.as_ref().and_then(|d| d.warning_line(super::root_disk::now_secs())).or_else(|| self.work_warning())
+    }
+
+    /// `work volume not saving since …`: the API's warning for its exclusive
+    /// work volume (ptxp-v2: /work), when it has one.
+    pub fn work_warning(&self) -> Option<String> {
+        let line = self.work_disk.as_ref()?.warning_line(super::root_disk::now_secs())?;
+        Some(line.strip_prefix("disk ").map(|r| format!("work volume {r}")).unwrap_or(line))
     }
 
     /// `disk last saved 4 min ago (…)`: the client's RPO watch

@@ -332,3 +332,28 @@ mod tests {
         assert_eq!(human_bytes(14_600_000_000), "14.6 GB");
     }
 }
+
+/// `scratch_disk` (ptxp-v2 P1): the box's never-saved local disk at /scratch.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScratchDisk {
+    #[serde(default)]
+    pub size_gb: u32,
+    /// What it holds on its host (whole GiB, refreshed at most every 15 min).
+    #[serde(default)]
+    pub allocated_bytes: u64,
+    /// pending, present or evicted.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+}
+
+impl ScratchDisk {
+    /// `scratch 100 GB, 12.0 GB used (never saved)`; `scratch evicted: rebuilt at the next start`.
+    pub fn line(&self) -> String {
+        match self.state.as_str() {
+            "evicted" => format!("scratch {} GB evicted (never saved): the next start makes a new empty one", self.size_gb),
+            _ => format!("scratch {} GB, {} used (never saved)", self.size_gb, human_bytes(self.allocated_bytes)),
+        }
+    }
+}

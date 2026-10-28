@@ -147,6 +147,13 @@ fn disk_line(b: &DevBox, cleaned: Option<String>) -> Option<String> {
     if let Some(p) = d.and_then(|d| d.used_pct).filter(|p| *p >= crate::cleanup::AUTOGROW_AT_PCT) {
         parts.push(format!("{p}% used: `ptxp doctor {} --fix` cleans it now", b.name));
     }
+    // The v2 layout (ptxp-v2): its work volume and scratch disk.
+    if let Some(w) = b.work_disk.as_ref() {
+        parts.push(format!("work volume {}", w.volume_id));
+    }
+    if let Some(sc) = b.scratch_disk.as_ref() {
+        parts.push(sc.line());
+    }
     (!parts.is_empty()).then(|| format!("disk  {}  {}", b.name, parts.join(" · ")))
 }
 
@@ -2976,6 +2983,13 @@ mod tests {
     #[test]
     fn status_warns_per_box_whose_disk_is_not_saving() {
         use serde_json::json;
+        let v2 = DevBox::from_sandbox(&json!({"id":"sbx_9","name":"box-v2","state":"running",
+            "root_disk":{"volume_id":"v","mount_id":"m","state":"mounted","saved_at":null,"unsaved_bytes":0,"warning":null},
+            "work_disk":{"volume_id":"vol_w","mount_id":"vm_w","path":"/work","state":"unflushed","saved_at":null,"unsaved_bytes":2048,"warning":{"code":"unflushed","message":"x","detail":null}},
+            "scratch_disk":{"size_gb":100,"allocated_bytes":12884901888u64,"host_id":"h","state":"present","expires_at":null}})).unwrap();
+        assert!(disk_warning(&v2).unwrap().starts_with("work volume still saving"), "{:?}", disk_warning(&v2));
+        let line = disk_line(&v2, None).unwrap();
+        assert!(line.contains("work volume vol_w") && line.contains("scratch 100 GB, 12.9 GB used (never saved)"), "{line}");
         let ok = DevBox::from_sandbox(&json!({"id":"sbx_1","name":"box-main","state":"running","root_disk":{"volume_id":"v","mount_id":"m","state":"mounted","saved_at":null,"unsaved_bytes":0,"warning":null}})).unwrap();
         let old = DevBox::from_sandbox(&json!({"id":"sbx_2","name":"box-old","state":"running"})).unwrap();
         let bad = DevBox::from_sandbox(&json!({"id":"sbx_3","name":"box-api","state":"running","root_disk":{"volume_id":"v","mount_id":"m","state":"mounted",
