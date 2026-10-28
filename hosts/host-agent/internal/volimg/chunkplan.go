@@ -432,13 +432,16 @@ func (p *planner) produce(ctx context.Context, wg *sync.WaitGroup, jobs chan<- *
 }
 
 // emit hands a job's segment to the hashers and to lay; false when the
-// plan stopped.
+// plan stopped. A segment goes to the hashers once: a stopped plan can emit
+// the same segment again (its error), and a second done channel under a
+// hasher still working on the first closed it twice.
 func (p *planner) emit(ctx context.Context, j *planJob, s *planSeg) bool {
-	if len(s.items) > 0 {
+	if len(s.items) > 0 && s.done == nil {
 		s.done = make(chan struct{})
 		select {
 		case p.hashq <- s:
 		case <-ctx.Done():
+			s.done = nil // never queued: no hasher holds it
 			return false
 		}
 	}
