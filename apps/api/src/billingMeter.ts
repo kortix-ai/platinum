@@ -38,16 +38,16 @@
  * permanently forgave 1,106,212,767 µ$ — 9.5% of wall-clock revenue, about 86x
  * the sub-second floor this file's comments used to call the dominant loss.
  *
- * The sampler now advances the watermark only to the instant it actually
- * billed, so an interval longer than this is settled across consecutive cycles:
- * 900s of debt retired every 60s cycle, i.e. a backlog drains at ~15x
- * wall-clock. What this constant bounds today is the size of ONE settlement —
- * the blast radius of a single bad anchor, and the amount of catch-up any one
- * cycle can put on a customer's bill — not the total ever billed.
+ * What it bounds now is narrower still: an ORDINARY settlement, and the line
+ * past which a settlement counts as catch-up (a 'capped' interval, isolated in
+ * its own segment). Catch-up itself is bounded by billing.max_arrears_secs
+ * (see catchUpCapSecs), not by this. Retiring 900 s of debt per cycle assumed a
+ * 60 s cycle; prod 2026-10-28 had ~12 min cycles while 20 h behind, so the
+ * backlog drained at ~1.3x wall-clock, and every stop/archive/delete flush
+ * wrote off everything past 900 s though it was well inside the arrears bound.
  *
- * The total IS bounded, deliberately and separately, by billing.max_arrears_secs
- * (see MAX_ARREARS_SECS_DEFAULT): past that the excess is written off, counted
- * into platinum_billing_forgiven_secs_total and logged. Explicit and alarmed,
+ * Past billing.max_arrears_secs the excess is written off, counted into
+ * platinum_billing_forgiven_secs_total and logged. Explicit and alarmed,
  * rather than silent and structural.
  */
 export const MAX_SAMPLE_SECS = 900;
@@ -112,12 +112,26 @@ export const num = (v: unknown): number => {
   return Number.isFinite(n) ? n : 0;
 };
 
-/** Seconds between two instants, floored at 0 and capped at MAX_SAMPLE_SECS. */
-export function boundedSecs(fromMs: number, toMs: number): number {
+/** Seconds between two instants, floored at 0 and capped at `capSecs` (MAX_SAMPLE_SECS by default). */
+export function boundedSecs(fromMs: number, toMs: number, capSecs: number = MAX_SAMPLE_SECS): number {
   if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return 0;
   const secs = Math.floor((toMs - fromMs) / 1000);
   if (!Number.isFinite(secs)) return 0;
-  return Math.min(Math.max(secs, 0), MAX_SAMPLE_SECS);
+  return Math.min(Math.max(secs, 0), capSecs);
+}
+
+/**
+ * The most ONE settlement may bill when it is catching up: everything inside
+ * billing.max_arrears_secs, so a sandbox that fell behind is current again
+ * after a single settlement instead of retiring MAX_SAMPLE_SECS per cycle.
+ *
+ * With the bound disabled (<= 0) catch-up is unbounded in total, so each
+ * settlement keeps the MAX_SAMPLE_SECS blast radius rather than taking an
+ * arbitrarily old anchor in one lump.
+ */
+export function catchUpCapSecs(maxArrearsSecs: number): number {
+  if (!Number.isFinite(maxArrearsSecs) || maxArrearsSecs <= 0) return MAX_SAMPLE_SECS;
+  return Math.max(MAX_SAMPLE_SECS, Math.floor(maxArrearsSecs));
 }
 
 /**
