@@ -163,6 +163,19 @@ fn a_dirty_worktree_force_removed_comes_back() {
     assert!(!wt.join("README.md").exists(), "deleted again");
     assert!(!wt.join("node_modules").exists());
     assert_eq!(fx.real(&wt, &["symbolic-ref", "--short", "HEAD"]).trim(), "feat");
+
+    // A branch that held only pushed commits is not kept when deleted; its
+    // worktree still comes back on a branch of that name.
+    let wt2 = fx.root.join("work/repo-pushed");
+    fx.real(&fx.repo, &["worktree", "add", "-q", "-b", "pushed-only", wt2.to_str().unwrap()]);
+    write(&wt2.join("note.txt"), "untracked\n");
+    ok(&fx.git(&fx.repo, &["worktree", "remove", "--force", wt2.to_str().unwrap()]));
+    let o = fx.git(&fx.repo, &["branch", "-D", "pushed-only"]);
+    ok(&o);
+    assert_eq!(stderr(&o).lines().filter(|l| l.starts_with("ptxp")).count(), 0, "{}", stderr(&o));
+    ok(&fx.ptxp(&fx.repo, &["recover", "1"]));
+    assert_eq!(fx.real(&wt2, &["symbolic-ref", "--short", "HEAD"]).trim(), "pushed-only");
+    assert_eq!(read(&wt2.join("note.txt")), "untracked\n");
 }
 
 #[test]

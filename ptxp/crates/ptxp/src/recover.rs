@@ -252,10 +252,18 @@ pub fn restore(e: &Entry, git: &Path) -> anyhow::Result<Restored> {
             let wt_s = wt.to_string_lossy().into_owned();
             let branch_free = m.branch.as_deref().filter(|b| g.commit(&format!("refs/heads/{b}")).is_some() && !list.lines().any(|l| l == format!("branch refs/heads/{b}")));
             let mut a: Vec<String> = vec!["worktree".into(), "add".into(), "-f".into(), wt_s.clone()];
-            match (branch_free, head) {
-                (Some(b), _) => a.push(b.to_string()),
-                (None, Some(h)) => a.extend(["--detach".to_string(), h]),
-                (None, None) => anyhow::bail!(CliError::new(format!("{wt_s} is gone and its commit too")).hint(format!("ptxp recover {} --to <dir> copies the saved files out", e.id))),
+            // Its branch when free; gone (it pointed at pushed commits, so it was not
+            // kept): made again at the saved commit; checked out elsewhere: detached.
+            let branch_gone = m.branch.as_deref().filter(|b| g.commit(&format!("refs/heads/{b}")).is_none());
+            match (branch_free, branch_gone, head) {
+                (Some(b), _, _) => a.push(b.to_string()),
+                (None, Some(b), Some(h)) => {
+                    a.insert(3, "-b".into());
+                    a.insert(4, b.to_string());
+                    a.push(h);
+                }
+                (None, _, Some(h)) => a.extend(["--detach".to_string(), h]),
+                (None, _, None) => anyhow::bail!(CliError::new(format!("{wt_s} is gone and its commit too")).hint(format!("ptxp recover {} --to <dir> copies the saved files out", e.id))),
             }
             let o = g.cmd(&a).stderr(std::process::Stdio::piped()).output()?;
             if !o.status.success() {
