@@ -21,7 +21,9 @@
 # PTXP_CLEAN_NO_DOCKER, PTXP_CLEAN_LOCAL_FS, PTXP_CLEAN_STORE,
 # PTXP_CLEAN_CACHE_DIRS, PTXP_CLEAN_CACHE_MIN_KB, PTXP_CLEAN_PM_BUSY.
 set -u
-export GIT_OPTIONAL_LOCKS=0 LC_ALL=C
+# PTXP_GIT_GUARD=0: this pass removes only worktrees it checked are clean and
+# pushed; the git safety net (gitnet.rs) need not copy their build output.
+export GIT_OPTIONAL_LOCKS=0 LC_ALL=C PTXP_GIT_GUARD=0
 emit() { printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" "${5:-}" "${6:-}"; }
 kb() { du -sk "$1" 2>/dev/null | awk '{print $1+0; exit}'; }
 nfiles() { find "$1" -xdev 2>/dev/null | wc -l | tr -d ' '; }
@@ -149,7 +151,7 @@ EOF
 if [ "${PTXP_CLEAN_SHARED:-0}" = 1 ] || ! local_fs "$WORK"; then
   emit wt keep "$WORK" "" "" "shared /work: other boxes may be in its worktrees"
 else
-  find "$WORK" -maxdepth 6 \( -name node_modules -o -name '.ptxp-old*' -o -path "$WORK/.cache" \) -prune -o -name .git -print -prune 2>/dev/null |
+  find "$WORK" -maxdepth 6 \( -name node_modules -o -name '.ptxp-old*' -o -path "$WORK/.cache" -o -path "$WORK/.recovered" \) -prune -o -name .git -print -prune 2>/dev/null |
     while IFS= read -r g; do git -C "${g%/.git}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null; done | sort -u > "$CWDS.repos"
   while IFS= read -r common <&3; do
     { git --git-dir="$common" worktree list --porcelain 2>/dev/null; echo; } > "$CWDS.wt" || continue

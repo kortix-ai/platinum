@@ -160,6 +160,15 @@ base64 -d > /usr/local/bin/pt-postgres <<'PTXP_B64'
 {pg}
 PTXP_B64
 chmod 755 /usr/local/bin/pt-postgres
+# git with a safety net (gitnet.rs): before a command that can destroy work no
+# commit holds, a copy goes to /work/.recovered (`ptxp recover`). Never over a
+# git someone else put in /usr/local/bin.
+if [ -x /usr/bin/git ] && {{ [ ! -e /usr/local/bin/git ] || grep -q 'ptxp: git with a safety net' /usr/local/bin/git; }}; then
+  base64 -d > /usr/local/bin/.git.ptxp <<'PTXP_B64'
+{gitw}
+PTXP_B64
+  chmod 755 /usr/local/bin/.git.ptxp && mv -f /usr/local/bin/.git.ptxp /usr/local/bin/git
+fi
 printf '#!/bin/sh\nexec {bin} local copy\n' > /usr/local/bin/pbcopy && chmod 755 /usr/local/bin/pbcopy
 printf '#!/bin/sh\nexec {bin} local paste\n' > /usr/local/bin/pbpaste && chmod 755 /usr/local/bin/pbpaste
 # Coding agents read a pasted image with xclip / wl-paste: the computer's clipboard.
@@ -197,6 +206,7 @@ echo ok
         path = b64(path_sh()),
         pnpm = b64(pnpm_wrapper()),
         pg = b64(PT_POSTGRES),
+        gitw = b64(&crate::gitnet::wrapper(crate::gitnet::REAL_GIT, ptxp_api::spec::BOX_BIN)),
     )
 }
 
@@ -803,6 +813,24 @@ mod tests {
             let o = std::process::Command::new("sh").arg("-c").arg("base64 -d < \"$0\"").arg(&p).output().unwrap();
             assert_eq!(String::from_utf8_lossy(&o.stdout), body, "{name}");
         }
+    }
+
+    /// The git safety net (gitnet.rs): every setup writes the wrapper to
+    /// /usr/local/bin/git (ahead of /usr/bin on every standard PATH), so
+    /// existing boxes get it on their next setup; never over another git.
+    #[test]
+    fn box_setup_puts_the_git_safety_net_ahead_of_git() {
+        let script = bootstrap_script();
+        let start = script.find("base64 -d > /usr/local/bin/.git.ptxp <<'PTXP_B64'\n").unwrap();
+        let rest = &script[start..];
+        let a = rest.find("<<'PTXP_B64'\n").unwrap() + "<<'PTXP_B64'\n".len();
+        let e = rest[a..].find("\nPTXP_B64").unwrap();
+        let raw = base64::engine::general_purpose::STANDARD.decode(rest[a..a + e].replace('\n', "")).unwrap();
+        assert_eq!(String::from_utf8(raw).unwrap(), crate::gitnet::wrapper("/usr/bin/git", ptxp_api::spec::BOX_BIN));
+        assert!(rest.contains("mv -f /usr/local/bin/.git.ptxp /usr/local/bin/git"));
+        assert!(script.contains("grep -q 'ptxp: git with a safety net' /usr/local/bin/git"), "never over a git that is not ours");
+        assert!(crate::gitnet::wrapper("a", "b").contains("\n# ptxp: git with a safety net."));
+        assert_eq!(crate::gitnet::WRAPPER_PATH, "/usr/local/bin/git");
     }
 }
 

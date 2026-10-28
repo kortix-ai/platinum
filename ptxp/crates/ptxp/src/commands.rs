@@ -398,6 +398,7 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
         Command::Config { action } => return config_cmd(g, action.as_ref()),
         Command::Metrics(m) => return metrics(g, m),
         Command::Ports(a) => return crate::ports_cmd::ports(g, a),
+        Command::Recover(a) => return crate::recover::run(g, a),
         _ => unreachable!("not a local command"),
     }
     Ok(0)

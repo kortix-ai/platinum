@@ -11,6 +11,7 @@ pub mod commands;
 pub mod context;
 pub mod doctor;
 pub mod fresh;
+pub mod gitnet;
 pub mod handles;
 pub mod image;
 pub mod machine;
@@ -18,6 +19,7 @@ pub mod newwin;
 pub mod onboard;
 pub mod output;
 pub mod ports_cmd;
+pub mod recover;
 pub mod secrets;
 pub mod setup;
 pub mod skill;
@@ -35,6 +37,12 @@ use std::time::Duration;
 
 /// Parse, pick the fast path or the runtime, run, print a failure, exit code.
 pub fn main() -> i32 {
+    // The git wrapper's guard, before every git command that may destroy
+    // work: no command tree, no threads, no update check (gitnet.rs).
+    let mut args = std::env::args();
+    if args.nth(1).as_deref() == Some("git-guard") {
+        return gitnet::guard(&args.collect::<Vec<_>>());
+    }
     ptxp_term::raw::install_panic_restore();
     let cli = match parse() {
         Ok(c) => c,

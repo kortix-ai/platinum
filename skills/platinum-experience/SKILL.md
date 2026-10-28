@@ -150,7 +150,9 @@ like this:
    daily and whenever it fills (finished worktrees that are pushed and
    untouched, unused package caches, Docker build cache; never anything
    uncommitted, unpushed, running or recent, and branches always stay). The
-   context's `Housekeeping:` line says what it last removed. A disk still
+   context's `Housekeeping:` line says what it last removed. Never
+   force-remove a worktree that has changes (`git worktree remove --force`)
+   or delete unpushed branches to tidy up: finished ones go by themselves. A disk still
    nearly full afterwards (`ptxp status` says so): `ptxp doctor --fix` cleans
    it at once; if that frees nothing, tell the user what fills it.
 
@@ -168,6 +170,17 @@ like this:
   `ptxp resize` or `ptxp restore` on it (this machine included: it stops you
   too) unless the user asked for exactly that machine. Never write into
   another machine's `/work`, and never touch another machine's claimed task.
+- Git on a machine has a safety net: before a command that would destroy
+  work no commit or remote holds (`git worktree remove --force` of a worktree
+  with changes, `reset --hard`, `clean -f`, `checkout`/`restore` over changed
+  files, `rm -f`, `branch -D` of an unpushed branch, `stash drop`/`clear`), it
+  copies what would be lost to `/work/.recovered` (and keeps the commits as
+  refs) and then runs the command as asked, printing one line: `ptxp: saved
+  … : ptxp recover`. `ptxp recover` lists the saves, `ptxp recover <n>` puts
+  one back (a removed worktree is made again; a file changed since stays and
+  the saved copy goes beside it as `<file>.recovered`), `ptxp recover <n> --to
+  <dir>` copies its files out. Saves are kept 30 days. The net is for
+  accidents: still never discard work you were not asked to discard.
 - Never print a token or pass one as an argument (`ptxp login --token -` reads
   stdin). Never copy production credentials anywhere the user did not ask for.
 - Ask first before `ptxp local exec` or writing to the user's local computer.
