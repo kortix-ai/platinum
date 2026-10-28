@@ -112,6 +112,9 @@ pub fn main(a: Action) -> i32 {
         Action::Attach(o) => attach(&d, &HoldOpts { records: recs, ..o }),
         Action::Spawn(o) => ensure(&d, &HoldOpts { records: recs, ..o }).map(|_| 0),
         Action::Restore => {
+            // Started by `ptxp agent`, whose environment is not a login's: the
+            // sessions get the user's own (their shell, home, a plain PATH).
+            login_env();
             let n = recs.map(|r| restore_settling(&d, &r)).unwrap_or(0);
             println!("{n} session(s) restored");
             Ok(0)
@@ -159,6 +162,41 @@ pub const SETTLE: Duration = Duration::from_secs(120);
 /// How long a window coming back to its session waits for the session's
 /// record to arrive, on a machine that is settling.
 pub const RECORD_WAIT: Duration = Duration::from_secs(30);
+
+/// This user's login environment, as a window's `su - dev` gives it.
+fn login_env() {
+    // SAFETY: getpwuid returns static storage or null; read at once.
+    let (home, shell, user) = unsafe {
+        let p = libc::getpwuid(libc::getuid());
+        if p.is_null() {
+            return;
+        }
+        let s = |c: *const libc::c_char| if c.is_null() { String::new() } else { std::ffi::CStr::from_ptr(c).to_string_lossy().into_owned() };
+        (s((*p).pw_dir), s((*p).pw_shell), s((*p).pw_name))
+    };
+    // No threads yet in this process (hold starts no runtime): safe to set.
+    for (k, v) in [("HOME", home), ("SHELL", shell), ("USER", user.clone()), ("LOGNAME", user)] {
+        if !v.is_empty() {
+            std::env::set_var(k, v);
+        }
+    }
+    std::env::set_var("PATH", "/usr/local/bin:/usr/bin:/bin");
+    std::env::set_var("TERM", "xterm-256color");
+}
+
+/// One line in `<hold dir>/restore.log`: what was restored, waited for or
+/// started over, and when (kept under 64 KiB).
+fn trace(d: &Path, msg: &str) {
+    use std::io::Write;
+    let p = d.join("restore.log");
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() > 64 << 10) {
+        let _ = std::fs::rename(&p, d.join("restore.log.1"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let up = uptime().map(|u| format!(" up {:.1}s", u.as_secs_f64())).unwrap_or_default();
+        let _ = writeln!(f, "{}{up} [{}] {msg}", activity::now(), std::process::id());
+    }
+}
 
 /// Seconds since this machine booted (None off Linux).
 fn uptime() -> Option<Duration> {
@@ -296,12 +334,15 @@ fn ensure_one(d: &Path, o: &HoldOpts) -> io::Result<(UnixStream, bool)> {
     if rec.is_none() && o.from.is_some() && settling() {
         if let Some(r) = o.records.as_deref() {
             drop(lock);
+            trace(d, &format!("{}: a window came back, no record yet: waiting for it", o.session));
             let t0 = Instant::now();
             while t0.elapsed() < record_wait() {
                 if let Some(c) = connect(d, &o.session) {
+                    trace(d, &format!("{}: started meanwhile, after {} ms", o.session, t0.elapsed().as_millis()));
                     return Ok((c, false));
                 }
                 if record::load(r, &o.session).is_some() {
+                    trace(d, &format!("{}: its record arrived after {} ms", o.session, t0.elapsed().as_millis()));
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -310,6 +351,11 @@ fn ensure_one(d: &Path, o: &HoldOpts) -> io::Result<(UnixStream, bool)> {
         }
     }
     let restored = rec.is_some();
+    match &rec {
+        Some((r, _)) => trace(d, &format!("{}: restored in {}{}", o.session, r.cwd, r.agent.as_ref().map(|a| format!(", typed `{}`", a.resume)).unwrap_or_default())),
+        None if o.records.is_some() && o.from.is_some() => trace(d, &format!("{}: no record: a new shell", o.session)),
+        None => {}
+    }
     let path = sock(d, &o.session);
     let _ = std::fs::remove_file(&path); // a dead server's socket
     let listener = UnixListener::bind(&path)?;
