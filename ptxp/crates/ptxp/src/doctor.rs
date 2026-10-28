@@ -34,6 +34,13 @@ macro_rules! dev {
     };
 }
 
+/// The competing link client the box's agent reports, if any (exit 1).
+macro_rules! link_clients_sh {
+    () => {
+        r#"c=$(ptxp local status -o json 2>/dev/null | grep -o "\"competing\": *\"[^\"]*\"" | sed "s/^\"competing\": *\"//; s/\"$//"); if [ -n "$c" ]; then echo "$c"; exit 1; fi; echo no competing link client"#
+    };
+}
+
 /// A CLI that onboarding installs in the background: missing is a failure,
 /// "still installing" while the installer runs.
 macro_rules! cli {
@@ -41,6 +48,9 @@ macro_rules! cli {
         dev!(concat!("if ! command -v ", $bin, " >/dev/null; then if [ -e /tmp/ptxp-clis.running ]; then echo ", $bin, " is still installing in the background; else echo ", $bin, " is not installed; fi; exit 1; fi; ", $then))
     };
 }
+
+/// The doctor row for a competing link client (a machine's own link, two computers).
+pub const LINK_CLIENTS: &str = "Link clients";
 
 /// The doctor row for this computer's link daemon running this build.
 pub const LINK_BUILD: &str = "Link on this computer";
@@ -120,6 +130,8 @@ pub fn checks() -> Vec<Check> {
         c("Agent configs", dev!("ptxp skill check --only tokens"), "on the box: replace each named value with an env reference (${NAME}, {env:NAME}) and store it with ptxp move-secret --env", None),
         c("Link agent", "curl -s -o /dev/null -m 3 -w '%{http_code}\\n' http://127.0.0.1:47000/health | grep -q 200 && echo answering on :47000", "ptxp up   (re-runs setup, which starts it)", None),
         c("Your computer", dev!("ptxp local status -o json | grep -Eq \"connected.{1,3}true\" && echo connected"), "ptxp attach, or ptxp link <box> on your computer", None),
+        // One computer's link, or several side by side; never a machine's own.
+        c(LINK_CLIENTS, dev!(link_clients_sh!()), "never run ptxp attach or ptxp link on a machine: on the machine, ptxp link --stop; on your computer, ptxp attach", None),
     ]
 }
 
@@ -298,6 +310,14 @@ pub async fn run(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<CheckResult>> {
             fix: if current { String::new() } else { format!("ptxp link {}   (replaces it with this build)", b.name) },
         });
     }
+    if let Some(c) = ptxp_link::table::read(&b.name).and_then(|t| t.competing) {
+        out.push(CheckResult {
+            check: format!("{LINK_CLIENTS} here"),
+            ok: false,
+            detail: c,
+            fix: "never run ptxp attach or ptxp link on a machine (on it: ptxp link --stop); one computer's link per machine answers it".into(),
+        });
+    }
     out.push(match port {
         Some(p) => port_check(p).await,
         None => CheckResult {
@@ -367,6 +387,26 @@ async fn port_check(p: u16) -> CheckResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The row prints the agent's sentence and fails; quiet agents pass.
+    #[test]
+    fn the_link_clients_row_reads_the_agents_status() {
+        let d = tempfile::tempdir().unwrap();
+        let fake = d.path().join("ptxp");
+        std::fs::write(&fake, "#!/bin/sh\ncat \"$FIXTURE\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let run = |json: &str| {
+            let f = d.path().join("status.json");
+            std::fs::write(&f, json).unwrap();
+            let path = format!("{}:{}", d.path().display(), std::env::var("PATH").unwrap_or_default());
+            let o = std::process::Command::new("sh").arg("-c").arg(link_clients_sh!()).env("PATH", path).env("FIXTURE", &f).output().unwrap();
+            (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        let c = "a link from main2 was refused 3 min ago: a machine never links a machine; stop it there (`ptxp link --stop`)";
+        assert_eq!(run(&format!("{{\n  \"connected\": true,\n  \"competing\": \"{c}\"\n}}\n")), (false, c.to_string()));
+        assert_eq!(run("{\n  \"connected\": true\n}\n"), (true, "no competing link client".to_string()));
+        assert!(checks().iter().any(|c| c.name == LINK_CLIENTS && c.script.contains("runuser -l dev")));
+    }
 
     #[test]
     fn the_disk_row_reads_df() {

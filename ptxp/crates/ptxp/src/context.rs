@@ -151,6 +151,7 @@ pub async fn render(ctx: Option<&Ctx>) -> String {
             ports: v.get("ports").and_then(|p| p.as_array()).map(|a| a.iter().filter_map(|p| p.as_u64()).filter_map(|p| u16::try_from(p).ok()).collect()).unwrap_or_default(),
             forwarded: v.get("tables").and_then(|t| t.get(0)).and_then(|t| t.get("ports")).cloned().and_then(|p| serde_json::from_value(p).ok()).unwrap_or_default(),
             mac_fs: v.get("mac_fs").and_then(|x| x.as_bool()).unwrap_or(false),
+            competing: v.get("competing").and_then(|x| x.as_str()).map(String::from),
         },
         _ => Link::default(),
     };

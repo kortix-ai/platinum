@@ -137,6 +137,10 @@ pub struct Table {
     /// Box port → its live share link (`ptxp share`), filled in by [`read`].
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub shares: BTreeMap<u16, String>,
+    /// Another link client for this box, in one sentence (it replaced this
+    /// one, or answers the box's requests while this one stands by).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub competing: Option<String>,
 }
 
 impl Table {

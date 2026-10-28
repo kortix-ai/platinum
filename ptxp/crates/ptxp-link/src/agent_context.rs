@@ -153,7 +153,13 @@ pub struct Link {
     pub forwarded: Vec<super::table::PortRow>,
     /// `/mac` is mounted (macfs/): the computer's paths work here.
     pub mac_fs: bool,
+    /// Another link client, in one sentence (a machine's own link refused,
+    /// two computers linked).
+    pub competing: Option<String>,
 }
+
+/// The link is the user's computer's job, never a machine's.
+pub const NO_LINK_HERE: &str = "Never run `ptxp attach` or `ptxp link` on a machine: this shell is already the user's computer on Platinum, and the user's local computer runs the link.\n";
 
 /// The line agents act on when a user pastes a path from their computer.
 pub const MAC_FS: &str = "Files: paths from the user's local computer work here as-is (/Users/…, /var/folders/… screenshots); /mac is its filesystem; write only where the user allowed (`ptxp local fs status`).\n";
@@ -503,8 +509,12 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
     } else if link.connected {
         let _ = writeln!(s, "Local computer: linked{ports} (`ptxp local …` reaches it; ports here are on its localhost).");
     } else {
-        let _ = writeln!(s, "Local computer: not linked right now{ports} (it links when the user opens a window).");
+        let _ = writeln!(s, "Local computer: not linked right now{ports} (it links when the user opens a window on it).");
     }
+    if let Some(c) = &link.competing {
+        let _ = writeln!(s, "Link: {c}.");
+    }
+    s.push_str(NO_LINK_HERE);
     if link.mac_fs && link.connected {
         s.push_str(MAC_FS);
     } else if link.mac_fs {
@@ -759,11 +769,11 @@ mod tests {
             url: http.then(|| format!("http://localhost:{lp}")),
             ..PortRow::default()
         };
-        let link = Link { connected: true, ports: vec![3000, 5432, 54321], forwarded: vec![row(3000, 3000, true), row(5432, 5433, false), row(54321, 54325, true)], mac_fs: false };
+        let link = Link { connected: true, ports: vec![3000, 5432, 54321], forwarded: vec![row(3000, 3000, true), row(5432, 5433, false), row(54321, 54325, true)], mac_fs: false, competing: None };
         let s = render("t", &l, None, &link);
         assert!(s.contains("This machine's ports on its localhost: 3000 → http://localhost:3000, 5432 → localhost:5433 (5432 is taken there), 54321 → http://localhost:54325 (54321 is taken there)."), "{s}");
         assert!(s.contains("`ptxp local url <port>`") && s.chars().count() <= MAX_CHARS, "{s}");
-        let many = Link { connected: true, ports: vec![], forwarded: (3000..3040).map(|p| row(p, p + 1, true)).collect(), mac_fs: false };
+        let many = Link { connected: true, ports: vec![], forwarded: (3000..3040).map(|p| row(p, p + 1, true)).collect(), mac_fs: false, competing: None };
         let s = render("t", &l, None, &many);
         assert!(s.contains("and 28 more") && s.chars().count() <= MAX_CHARS, "{s}");
     }
@@ -938,6 +948,7 @@ Running now: 2 machines ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spe
 
 ## The user's local computer
 Local computer: linked, forwarding 3000, 5173 (`ptxp local …` reaches it; ports here are on its localhost).
+Never run `ptxp attach` or `ptxp link` on a machine: this shell is already the user's computer on Platinum, and the user's local computer runs the link.
 Files: paths from the user's local computer work here as-is (/Users/…, /var/folders/… screenshots); /mac is its filesystem; write only where the user allowed (`ptxp local fs status`).
 
 ## Where work runs

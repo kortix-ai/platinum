@@ -311,6 +311,9 @@ impl session::Remote for ApiRemote<'_> {
     fn via_link(&self) -> bool {
         self.via_link.load(std::sync::atomic::Ordering::Relaxed)
     }
+    async fn link_ready(&self, b: &DevBox) -> bool {
+        std::env::var("PT_LINK_TERM").as_deref() != Ok("0") && ws::link_ready(&b.name).await
+    }
     fn remember(&self, b: &DevBox) {
         cache::remember(b);
     }

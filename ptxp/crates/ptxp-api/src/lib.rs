@@ -150,6 +150,26 @@ pub mod spec {
         }
     }
 
+    /// This process runs on a machine (Platinum's side, not the user's
+    /// computer): `$PT_BOX` is set or box setup's `/etc/pt-experience` is
+    /// there. A machine never links a machine (nor itself): the user's
+    /// computer runs the link and attaches its windows.
+    pub fn on_machine() -> bool {
+        machine_signs(std::env::var("PT_BOX").ok().as_deref(), std::path::Path::new("/etc/pt-experience").exists())
+    }
+
+    /// [`on_machine`] from its two signs.
+    pub fn machine_signs(pt_box: Option<&str>, setup_dir: bool) -> bool {
+        pt_box.is_some_and(|v| !v.trim().is_empty()) || setup_dir
+    }
+
+    /// What `ptxp attach` and `ptxp link` say on a machine.
+    pub fn on_machine_text() -> String {
+        let here = std::env::var("PT_BOX").ok().filter(|s| !s.trim().is_empty()).or_else(|| std::fs::read_to_string(BOX_NAME_FILE).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+        let here = here.map(|h| format!(" ({h})")).unwrap_or_default();
+        format!("this shell is already on your computer on Platinum{here}: a machine never attaches or links to a machine; your local computer runs the link and opens windows here")
+    }
+
     /// `--box`, when given.
     pub fn target() -> Option<String> {
         TARGET.get().cloned()
@@ -283,6 +303,16 @@ mod tests {
     fn secrets_never_print() {
         let s = Secret::new("not-a-token");
         assert_eq!(format!("{s} {s:?}"), "*** Secret(***)");
+    }
+
+    /// A machine is `$PT_BOX` or box setup's folder; the user's computer has neither.
+    #[test]
+    fn a_machine_is_known_by_its_signs() {
+        assert!(spec::machine_signs(Some("main2"), false));
+        assert!(spec::machine_signs(None, true));
+        assert!(!spec::machine_signs(None, false));
+        assert!(!spec::machine_signs(Some("  "), false));
+        assert!(spec::on_machine_text().contains("never attaches or links"));
     }
 
     #[test]

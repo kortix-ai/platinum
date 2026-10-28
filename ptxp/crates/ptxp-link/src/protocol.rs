@@ -35,6 +35,73 @@ pub const COMPUTER_QUIET: std::time::Duration = std::time::Duration::from_secs(7
 /// No heartbeat for this long on a connection that had one: the box is gone.
 pub const HEARTBEAT_LIMIT_MS: u64 = 3 * HEARTBEAT_MS;
 
+/// `/link` closed for a newer one from the same client (the same computer
+/// and config: its pidfile lock allows one daemon, so the older connection is
+/// a dead one). An older agent closes this for any newer client.
+pub const CLOSE_REPLACED: u16 = 4000;
+/// `/link` refused: the client is a machine (or the machine itself). The
+/// user's computer runs the link; a machine never links a machine.
+pub const CLOSE_REFUSED: u16 = 4003;
+/// Why a machine's agent refuses a link from a machine.
+pub const MACHINE_REFUSED: &str = "a machine never links a machine: the user's computer runs the link";
+
+/// Who a `/link` is: `/link?client=<id>&host=<hostname>&since=<ms>[&machine=1]`.
+/// `since` is when the daemon started: of several computers, the one
+/// started last answers the box's requests; a reconnect keeps its place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkClient {
+    pub client: String,
+    pub host: String,
+    pub since: u64,
+    pub machine: bool,
+}
+
+/// `[A-Za-z0-9._-]`, at most 64: a query value and a log word, never markup.
+pub fn clean_word(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).take(64).collect()
+}
+
+impl LinkClient {
+    pub fn query(&self) -> String {
+        let mut q = format!("client={}&host={}&since={}", clean_word(&self.client), clean_word(&self.host), self.since);
+        if self.machine {
+            q.push_str("&machine=1");
+        }
+        q
+    }
+    /// From a `/link` query; an older daemon names nothing (client "").
+    pub fn parse(query: &str) -> LinkClient {
+        let get = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k)?.strip_prefix('=')).unwrap_or("");
+        LinkClient { client: clean_word(get("client")), host: clean_word(get("host")), since: get("since").parse().unwrap_or(0), machine: get("machine") == "1" }
+    }
+    /// How a log line or the context names it.
+    pub fn name(&self) -> String {
+        match (self.host.is_empty(), self.client.is_empty()) {
+            (false, _) => self.host.clone(),
+            (true, false) => format!("client {}", &self.client[..self.client.len().min(8)]),
+            (true, true) => "an older ptxp".into(),
+        }
+    }
+}
+
+/// The agent → daemon message on `/link` when who answers changes:
+/// `{"link_role":"primary"}` or `{"link_role":"standby","by":"<host>"}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LinkRole {
+    pub link_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+impl LinkRole {
+    pub fn parse(text: &str) -> Option<LinkRole> {
+        if !text.starts_with("{\"link_role\"") {
+            return None;
+        }
+        serde_json::from_str(text).ok()
+    }
+}
+
 pub fn heartbeat(boot: &str) -> String {
     serde_json::json!({ "hb": boot }).to_string()
 }

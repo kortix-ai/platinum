@@ -252,6 +252,21 @@ pub async fn connect_link_term(box_name: &str, cols: u16, rows: u16, timeout: Du
     connect(&format!("ws://127.0.0.1:{}/pty?cols={cols}&rows={rows}", t.port), &[("authorization", bearer.as_str())], timeout).await.ok()
 }
 
+/// The link daemon for `box_name` forwards the box's ports now (its
+/// terminal endpoint answers `/ready`): a working transport is in place.
+pub async fn link_ready(box_name: &str) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(t) = LinkTerm::read(box_name) else { return false };
+    let ask = async {
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", t.port)).await?;
+        c.write_all(format!("GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n", t.token).as_bytes()).await?;
+        let mut head = [0u8; 12];
+        c.read_exact(&mut head).await?;
+        Ok::<bool, std::io::Error>(head.starts_with(b"HTTP/1.1 200"))
+    };
+    matches!(tokio::time::timeout(Duration::from_secs(2), ask).await, Ok(Ok(true)))
+}
+
 fn upgrade_error(w: &str, e: tungstenite::Error) -> ApiError {
     match e {
         tungstenite::Error::Http(res) => {

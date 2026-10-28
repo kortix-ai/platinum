@@ -114,9 +114,13 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
             return reply(sock, "502 Bad Gateway", "").await;
         }
         Err(DialError::Other(e)) => {
-            // The agent is not answering (a box that restarted): prepare again.
-            log(&format!("terminal: {e}"));
-            s.invalidate(&t);
+            // The agent is not answering (a box that restarted): prepare again,
+            // unless `/ports` proves this transport reaches it.
+            let keep = s.ports_live.load(std::sync::atomic::Ordering::Relaxed);
+            log(&format!("terminal: {e}{}", if keep { " (the link is up: kept)" } else { ", preparing the link again" }));
+            if !keep {
+                s.invalidate(&t);
+            }
             return reply(sock, "502 Bad Gateway", "").await;
         }
     };
@@ -125,8 +129,15 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
     let first = match tokio::time::timeout(FIRST_BYTE_WAIT, up.next()).await {
         Ok(Some(Ok(m @ (Message::Binary(_) | Message::Text(_))))) => m,
         _ => {
-            log("terminal: the box's shell did not answer, preparing the link again");
-            s.invalidate(&t);
+            // A link `/ports` proves up is not prepared again for one slow
+            // shell: a prepare makes a new secret, and the window takes the
+            // platform's terminal meanwhile anyway.
+            if s.ports_live.load(std::sync::atomic::Ordering::Relaxed) {
+                log("terminal: the box's shell did not answer (the link is up: kept)");
+            } else {
+                log("terminal: the box's shell did not answer, preparing the link again");
+                s.invalidate(&t);
+            }
             return reply(sock, "502 Bad Gateway", "").await;
         }
     };

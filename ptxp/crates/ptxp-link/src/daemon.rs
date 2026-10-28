@@ -147,6 +147,11 @@ pub fn ensure(box_name: &str) -> io::Result<bool> {
 /// before builds were recorded) is stopped and this build started: the
 /// policy checks it applies are the binary's, not link.json's alone.
 pub fn ensure_with(box_name: &str, profile: Option<&str>) -> io::Result<bool> {
+    // On a machine, never: a machine linking a machine (or itself) took the
+    // user's computer's `/link` every few seconds (prod 2026-10-27).
+    if ptxp_api::spec::on_machine() {
+        return Ok(false);
+    }
     if running(box_name) {
         if is_current(box_name) {
             return Ok(false);
@@ -211,6 +216,31 @@ pub(crate) fn spawn_daemon(exe: &Path, box_name: &str, profile: Option<&str>, lo
     let mut child = cmd.spawn()?;
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// Link daemons running on this machine itself (`ptxp link <box> --daemon`
+/// under `proc`): pid and box. A machine never runs one; one started by an
+/// older build took the user's computer's `/link` every few seconds.
+pub fn daemons_here(proc: &Path) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    let me = std::process::id();
+    for e in std::fs::read_dir(proc).into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if pid == me {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(e.path().join("cmdline")) else { continue };
+        let args: Vec<&str> = raw.split(|b| *b == 0).filter_map(|a| std::str::from_utf8(a).ok()).collect();
+        let is_ptxp = args.first().is_some_and(|a| Path::new(a).file_name().is_some_and(|n| n == "ptxp"));
+        if let Some(i) = args.iter().position(|a| *a == "link") {
+            if is_ptxp && args.contains(&"--daemon") {
+                let b = args.get(i + 1).filter(|b| !b.starts_with('-')).map(|b| b.to_string()).unwrap_or_default();
+                out.push((pid, b));
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// SIGTERM the daemon. False when none ran.
@@ -481,6 +511,12 @@ pub(crate) struct Session {
     pub recheck: Arc<tokio::sync::Notify>,
     /// `ptxp local share` from the box (the daemon's: it holds the login).
     pub sharer: OnceLock<ShareFn>,
+    /// Who this link is on `/link` (the agent keeps one per client).
+    who: Mutex<super::protocol::LinkClient>,
+    /// Another link client for this box, in one sentence (the table's).
+    competing: Mutex<Option<String>>,
+    /// This `/link` stands by while another computer answers the box.
+    standby: std::sync::atomic::AtomicBool,
 }
 
 /// The API client's recorder and the box an event is about.
@@ -494,16 +530,7 @@ struct Metrics {
 /// The running daemon for `box_name` forwards the box's ports (its
 /// terminal endpoint answers `/ready`): what to wait on after [`ensure`].
 pub async fn ports_live(box_name: &str) -> bool {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let Some(t) = ptxp_api::ws::LinkTerm::read(box_name) else { return false };
-    let ask = async {
-        let mut c = TcpStream::connect(("127.0.0.1", t.port)).await?;
-        c.write_all(format!("GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n", t.token).as_bytes()).await?;
-        let mut head = [0u8; 12];
-        c.read_exact(&mut head).await?;
-        Ok::<bool, io::Error>(head.starts_with(b"HTTP/1.1 200"))
-    };
-    matches!(tokio::time::timeout(Duration::from_secs(2), ask).await, Ok(Ok(true)))
+    ptxp_api::ws::link_ready(box_name).await
 }
 
 /// A box asked for a path the policy refuses: one line in the daemon's log,
@@ -524,6 +551,16 @@ pub(crate) fn log(s: &str) {
 
 fn backoff(n: u32, base_ms: u64, cap: Duration) -> Duration {
     Duration::from_millis(base_ms.saturating_mul(1 << n.min(10))).min(cap)
+}
+
+/// After the `n`th replace in a row: 5 s, 10 s, 20 s … 2 min.
+pub(crate) fn replaced_backoff(n: u32) -> Duration {
+    backoff(n.saturating_sub(1), 5_000, Duration::from_secs(120))
+}
+
+/// The close code at the start of a disconnect reason (`4000 replaced`).
+pub(crate) fn close_code(why: &str) -> Option<u16> {
+    why.split(' ').next()?.parse().ok()
 }
 
 impl Session {
@@ -557,12 +594,44 @@ impl Session {
             mux_on: std::sync::atomic::AtomicBool::new(std::env::var("PT_LINK_MUX").map_or(true, |v| v != "0")),
             recheck: Arc::new(tokio::sync::Notify::new()),
             sharer: OnceLock::new(),
+            who: Mutex::new(super::protocol::LinkClient {
+                client: client_id(),
+                host: ptxp_api::util::hostname(),
+                since: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+                machine: ptxp_api::spec::on_machine(),
+            }),
+            competing: Mutex::default(),
+            standby: Default::default(),
         })
     }
 
     #[cfg(test)]
     pub fn set_timing(&self, t: Timing) {
         *self.timing.lock().unwrap() = t;
+    }
+
+    /// Name this link as another client (tests: two computers in one process).
+    #[cfg(test)]
+    pub fn set_client(&self, client: &str, host: &str, since: u64) {
+        *self.who.lock().unwrap() = super::protocol::LinkClient { client: client.into(), host: host.into(), since, machine: false };
+    }
+
+    /// Another link client, as the table says it.
+    #[cfg(test)]
+    pub fn competing(&self) -> Option<String> {
+        self.competing.lock().unwrap().clone()
+    }
+
+    fn set_competing(&self, c: Option<String>) {
+        let changed = {
+            let mut cur = self.competing.lock().unwrap();
+            let changed = *cur != c;
+            *cur = c;
+            changed
+        };
+        if changed {
+            self.publish();
+        }
     }
 
     pub fn set_config(&self, f: ConfigFn) {
@@ -700,18 +769,72 @@ impl Session {
     }
 
     async fn channel(self: Arc<Self>, path: &'static str) {
+        use std::sync::atomic::Ordering::Relaxed;
         let mut fails = 0u32;
+        // Times in a row another client took this `/link` (an older agent
+        // replaces any computer's link with the newest).
+        let mut replaced = 0u32;
         loop {
             let t = self.current().await;
-            let at = if path == "/ports" { PORTS_V2 } else { path };
+            let link_at = format!("/link?{}", self.who.lock().unwrap().query());
+            let at = match path {
+                "/ports" => PORTS_V2,
+                "/link" => link_at.as_str(),
+                p => p,
+            };
             match self.dial(&t, at).await {
                 Ok(ws) => {
                     log(&format!("{path} connected"));
+                    let t0 = Instant::now();
+                    // A `/link` that holds a minute is this computer's again.
+                    let settle = (path == "/link").then(|| {
+                        let s = self.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            if !s.standby.load(Relaxed) {
+                                s.set_competing(None);
+                            }
+                        })
+                    });
                     let (why, answered) = self.drive(path, ws).await;
+                    if let Some(h) = settle {
+                        h.abort();
+                    }
                     if path == "/ports" {
-                        self.ports_live.store(false, std::sync::atomic::Ordering::Relaxed);
+                        self.ports_live.store(false, Relaxed);
                         *self.ports_out.lock().unwrap() = None;
                         self.publish();
+                    }
+                    let held = t0.elapsed();
+                    if held > Duration::from_secs(60) {
+                        replaced = 0;
+                    }
+                    match close_code(&why) {
+                        // Another link client has this box's `/link` now: back off, never
+                        // replace it straight back (two daemons kicked each other off
+                        // every few seconds, prod 2026-10-27), never prepare again.
+                        Some(super::protocol::CLOSE_REPLACED) => {
+                            replaced += 1;
+                            fails = 0;
+                            let wait = replaced_backoff(replaced);
+                            let by = why.split_once(' ').map(|x| x.1).unwrap_or("").trim();
+                            let by = by.strip_prefix("replaced by ").or_else(|| (by != "replaced").then_some(by)).unwrap_or("another computer's link (an older ptxp on the machine replaces any link with the newest)");
+                            log(&format!("/link replaced by {by} after {} s (#{replaced}): retrying in {} s", held.as_secs(), wait.as_secs()));
+                            let mut span = ptxp_api::metrics::Span::start("link.replaced");
+                            span.attr("by", by).attr("count", replaced).attr("held_ms", held.as_millis() as u64);
+                            self.record(span, false, Some("replaced"));
+                            self.set_competing(Some(format!("replaced by {by} ({replaced}× in a row)")));
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
+                        // The agent refuses this link (a machine linking a machine).
+                        Some(super::protocol::CLOSE_REFUSED) => {
+                            log(&format!("/link refused: {}", why.split_once(' ').map(|x| x.1).unwrap_or("")));
+                            self.set_competing(Some(super::protocol::MACHINE_REFUSED.into()));
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            continue;
+                        }
+                        _ => {}
                     }
                     log(&format!("{path} disconnected: {why}"));
                     if answered {
@@ -721,9 +844,10 @@ impl Session {
                     }
                     // Opened and closed with nothing from the agent: the edge
                     // answered for a box whose agent is gone (1011 "upstream
-                    // error" after a restart). Prepare again, which starts it.
+                    // error" after a restart). Prepare again, which starts it,
+                    // unless `/ports` proves this transport reaches the agent.
                     fails += 1;
-                    if fails >= 2 {
+                    if fails >= 2 && !self.ports_live.load(Relaxed) {
                         self.invalidate(&t);
                     }
                     tokio::time::sleep(backoff(fails, 300, Duration::from_secs(10))).await;
@@ -739,7 +863,7 @@ impl Session {
                     log(&format!("link: {e}"));
                     // An agent that died answers 502 through the preview: after
                     // a few misses, prepare again (which restarts it).
-                    if fails.is_multiple_of(3) {
+                    if fails.is_multiple_of(3) && !(path == "/link" && self.ports_live.load(Relaxed)) {
                         self.invalidate(&t);
                     }
                     tokio::time::sleep(backoff(fails, 300, Duration::from_secs(10))).await;
@@ -805,6 +929,8 @@ impl Session {
                         } else if let Some(c) = super::cleanup::CleanMsg::parse(&text) {
                             self.write_clean(&c.clean);
                         }
+                    } else if let Some(r) = super::protocol::LinkRole::parse(&text) {
+                        self.on_role(r);
                     } else {
                         self.on_request(text, out.clone(), bulk.clone());
                     }
@@ -834,6 +960,25 @@ impl Session {
                     }
                 }
             }
+        }
+    }
+
+    /// The agent says whether this `/link` answers the box or stands by.
+    fn on_role(&self, r: super::protocol::LinkRole) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let standby = r.link_role == "standby";
+        let was = self.standby.swap(standby, Relaxed);
+        if standby {
+            let by = r.by.unwrap_or_else(|| "another computer".into());
+            if !was {
+                log(&format!("/link standing by: {by} answers this machine's requests (both stay linked)"));
+            }
+            self.set_competing(Some(format!("{by} answers this machine's requests; this computer stands by")));
+        } else {
+            if was {
+                log("/link answers this machine's requests again");
+            }
+            self.set_competing(None);
         }
     }
 
@@ -1312,6 +1457,7 @@ impl Session {
             warnings,
             remembered: st.remembered.clone(),
             shares: if self.state_file.get().is_some() { super::share::for_box(&self.label).into_iter().map(|(p, s)| (p, s.url)).collect() } else { BTreeMap::new() },
+            competing: self.competing.lock().unwrap().clone(),
         }
     }
 
@@ -1475,6 +1621,10 @@ pub(crate) async fn bind_local(box_port: u16) -> Option<(u16, Vec<TcpListener>)>
 /// the daemon waits for it to run again (the next attach wakes it). A
 /// deleted box ends the daemon.
 pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
+    if ptxp_api::spec::on_machine() {
+        log(&format!("the link to {} does not run here: {}", b.name, ptxp_api::spec::on_machine_text()));
+        return Err(CliError::new(ptxp_api::spec::on_machine_text()).code(2).into());
+    }
     let Some(_lock) = Pidlock::acquire(&ptxp_api::paths::link_pid(&b.name))? else {
         log(&format!("the link to {} is already running", b.name));
         return Ok(());

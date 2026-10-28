@@ -55,6 +55,9 @@ pub struct Opts {
     /// The box's cleanup record ([`super::cleanup::FILE`]), pushed on
     /// `/ports?v=2` whenever it changes; None (tests that do not ask) sends none.
     pub clean: Option<PathBuf>,
+    /// Where to look for a link daemon on the machine itself (`/proc` on a
+    /// box; None in tests that do not ask).
+    pub procfs: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Opts {
@@ -78,6 +81,7 @@ impl Default for Opts {
             heartbeat: Duration::from_millis(HEARTBEAT_MS),
             macfs: (Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() && std::env::var("PT_MACFS").as_deref() != Ok("0")).then(super::macfs::Opts::default),
             clean: Some(super::cleanup::FILE.into()),
+            procfs: cfg!(target_os = "linux").then(|| PathBuf::from("/proc")),
         }
     }
 }
@@ -114,17 +118,89 @@ pub async fn run_full(context: Option<super::agent_context::ContextOpts>, record
     Ok(())
 }
 
-/// The computer's request channel: which connection is current, and the
-/// requests waiting on it (each tagged with the connection that carried it).
+/// One computer's `/link`.
+struct Conn {
+    gen: u64,
+    tx: mpsc::UnboundedSender<Message>,
+    who: super::protocol::LinkClient,
+    /// When it last said anything.
+    seen: std::time::Instant,
+    /// It sends heartbeats (a newer daemon): its silence then means it is gone.
+    beating: bool,
+}
+
+impl Conn {
+    fn up(&self) -> bool {
+        !(self.beating && self.seen.elapsed() > super::protocol::COMPUTER_QUIET)
+    }
+    /// Its place among several: the daemon started last first (a reconnect
+    /// keeps its place: no two computers trade the box back and forth). A
+    /// named client ranks above an older daemon that names nothing.
+    fn rank(&self) -> (bool, u64, u64) {
+        (!self.who.client.is_empty(), self.who.since, self.gen)
+    }
+}
+
+/// The computers' request channels and the requests waiting on them (each
+/// tagged with the connection that carried it). Every client (one per
+/// computer and config) keeps its own `/link` side by side; a newer one from
+/// the same client replaces its older (dead) one; the client started last
+/// answers the box's requests, the others stand by.
 #[derive(Default)]
 struct Hub {
-    link: Option<(u64, mpsc::UnboundedSender<Message>)>,
+    links: Vec<Conn>,
     pending: HashMap<u64, (u64, oneshot::Sender<Reply>)>,
-    /// When the computer last said anything on /link.
-    seen: Option<std::time::Instant>,
-    /// The current /link's computer sends heartbeats (a newer daemon): its
-    /// silence then means it is gone.
-    beating: bool,
+    /// The primary each standby was last told of (gen of the primary, per gen).
+    told: HashMap<u64, u64>,
+    /// The last link refused (a machine linking a machine): who, when.
+    refused: Option<(String, std::time::Instant)>,
+}
+
+impl Hub {
+    /// The link that answers: the best-ranked of those alive.
+    fn primary(&self) -> Option<&Conn> {
+        self.links.iter().filter(|c| c.up()).max_by_key(|c| c.rank())
+    }
+    fn conn(&mut self, gen: u64) -> Option<&mut Conn> {
+        self.links.iter_mut().find(|c| c.gen == gen)
+    }
+    /// Tell every named client whether it answers now (only on a change).
+    fn announce(&mut self) {
+        let Some((pgen, pname)) = self.primary().map(|c| (c.gen, c.who.name())) else { return };
+        for c in &self.links {
+            if c.who.client.is_empty() || self.told.get(&c.gen) == Some(&pgen) {
+                continue;
+            }
+            let role = if c.gen == pgen {
+                super::protocol::LinkRole { link_role: "primary".into(), by: None }
+            } else {
+                super::protocol::LinkRole { link_role: "standby".into(), by: Some(pname.clone()) }
+            };
+            if let Ok(t) = serde_json::to_string(&role) {
+                let _ = c.tx.send(Message::Text(t.into()));
+            }
+            self.told.insert(c.gen, pgen);
+        }
+    }
+    /// Another link client, in one sentence (status, the context, doctor).
+    fn competing(&self) -> Option<String> {
+        if let Some((who, at)) = &self.refused {
+            if at.elapsed() < Duration::from_secs(3600) {
+                return Some(format!(
+                    "a link from {who} was refused {} min ago: {}; stop it there (`ptxp link --stop`)",
+                    at.elapsed().as_secs() / 60,
+                    super::protocol::MACHINE_REFUSED
+                ));
+            }
+        }
+        let up: Vec<&Conn> = self.links.iter().filter(|c| c.up()).collect();
+        if up.len() < 2 {
+            return None;
+        }
+        let p = self.primary()?;
+        let others: Vec<String> = up.iter().filter(|c| c.gen != p.gen).map(|c| c.who.name()).collect();
+        Some(format!("{} computers are linked: {} answers, {} on standby", up.len(), p.who.name(), others.join(", ")))
+    }
 }
 
 /// The computer's answer, and the bytes of a binary one (`fs.pread`).
@@ -162,19 +238,23 @@ impl AskError {
 pub(crate) async fn ask(st: &State, op: Op, args: serde_json::Value, wait: Duration) -> Result<Reply, AskError> {
     let id = st.seq.fetch_add(1, Ordering::Relaxed) + 1;
     let (tx, mut rx) = oneshot::channel();
-    let quiet = |hub: &Hub| hub.beating && hub.seen.is_some_and(|t| t.elapsed() > super::protocol::COMPUTER_QUIET);
-    {
+    // The link that carried it went quiet (and no other answers instead).
+    let quiet = |hub: &Hub, g: u64| hub.links.iter().find(|c| c.gen == g).is_some_and(|c| !c.up());
+    let g = {
         let mut hub = st.hub.lock().unwrap();
-        let Some((g, link)) = hub.link.clone() else { return Err(AskError::NotConnected) };
-        if quiet(&hub) {
-            return Err(AskError::Quiet);
+        if hub.links.is_empty() {
+            return Err(AskError::NotConnected);
         }
+        let Some((g, link)) = hub.primary().map(|c| (c.gen, c.tx.clone())) else { return Err(AskError::Quiet) };
+        // A primary gone quiet hands over: the one answering now is told.
+        hub.announce();
         let msg = serde_json::to_string(&Request { id, op, args }).unwrap_or_default();
         if link.send(Message::Text(msg.into())).is_err() {
             return Err(AskError::NotConnected);
         }
         hub.pending.insert(id, (g, tx));
-    }
+        g
+    };
     let deadline = tokio::time::Instant::now() + wait;
     let r = loop {
         tokio::select! {
@@ -183,7 +263,7 @@ pub(crate) async fn ask(st: &State, op: Op, args: serde_json::Value, wait: Durat
                 if tokio::time::Instant::now() >= deadline {
                     break Err(AskError::Timeout);
                 }
-                if quiet(&st.hub.lock().unwrap()) {
+                if quiet(&st.hub.lock().unwrap(), g) {
                     break Err(AskError::Quiet);
                 }
             }
@@ -214,10 +294,14 @@ impl super::macfs::Remote for LinkRemote {
     }
     fn quiet_for(&self) -> Option<Duration> {
         let hub = self.0.hub.lock().unwrap();
-        hub.seen.filter(|_| hub.beating && hub.link.is_some()).map(|t| t.elapsed())
+        // The link that answers, else the freshest of the quiet ones.
+        match hub.primary() {
+            Some(c) => c.beating.then(|| c.seen.elapsed()),
+            None => hub.links.iter().filter(|c| c.beating).map(|c| c.seen.elapsed()).min(),
+        }
     }
     fn link_gen(&self) -> u64 {
-        self.0.hub.lock().unwrap().link.as_ref().map(|(g, _)| *g).unwrap_or(0)
+        self.0.hub.lock().unwrap().primary().map(|c| c.gen).unwrap_or(0)
     }
 }
 
@@ -249,8 +333,17 @@ impl State {
     /// [`super::protocol::COMPUTER_QUIET`] once it sent heartbeats (an edge
     /// may keep a killed computer's socket open).
     pub(crate) fn computer_up(&self) -> bool {
-        let hub = self.hub.lock().unwrap();
-        hub.link.is_some() && !(hub.beating && hub.seen.is_some_and(|t| t.elapsed() > super::protocol::COMPUTER_QUIET))
+        self.hub.lock().unwrap().primary().is_some()
+    }
+
+    /// Another link client, in one sentence ([`Hub::competing`]).
+    pub(crate) fn competing(&self) -> Option<String> {
+        if let Some(p) = &self.opts.procfs {
+            if let Some((pid, b)) = super::daemon::daemons_here(p).into_iter().next() {
+                return Some(format!("a link daemon runs on this machine itself (pid {pid}, `ptxp link {b} --daemon`): stop it with `ptxp link --stop`; the user's computer runs the link"));
+            }
+        }
+        self.hub.lock().unwrap().competing()
     }
 
     /// The tables computers pushed, newest connection first.
@@ -368,6 +461,7 @@ impl Agent {
                 ports: (s3.read)().into_iter().filter(|p| !not_forwarded(*p)).collect(),
                 forwarded: s3.tables().into_iter().next().map(|t| t.ports).unwrap_or_default(),
                 mac_fs: s3.macfs.get().is_some_and(|m| m.is_mounted()),
+                competing: s3.competing(),
             });
             tokio::spawn(super::agent_context::run(o, link, st.kick.clone()));
         }
@@ -426,23 +520,27 @@ pub(crate) fn parse_head(buf: &[u8]) -> Option<(Head, usize)> {
 /// Constant time in the secret's length; whitespace around either is ignored.
 /// `got` is the secret in `secret_file`, or any in the `secrets/` folder
 /// beside it (one per linked computer). Each compared in constant time.
-pub(crate) fn secret_ok(got: Option<&str>, secret_file: &Path) -> bool {
+/// The file that held it, None when none did (a `secrets/` one is kept
+/// fresh while its computer is linked).
+pub(crate) fn secret_match(got: Option<&str>, secret_file: &Path) -> Option<PathBuf> {
     let got = got.unwrap_or("").trim().as_bytes();
     if got.is_empty() {
-        return false;
+        return None;
     }
     let same = |want: &[u8]| {
         let want = want.trim_ascii();
         !want.is_empty() && got.len() == want.len() && got.iter().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
     };
-    let mut ok = std::fs::read(secret_file).is_ok_and(|w| same(&w));
+    let mut hit = std::fs::read(secret_file).is_ok_and(|w| same(&w)).then(|| secret_file.to_path_buf());
     if let Some(dir) = secret_file.parent().map(|d| d.join("secrets")) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             // Every file is read and compared: no early exit to time.
-            ok |= std::fs::read(e.path()).is_ok_and(|w| same(&w));
+            if std::fs::read(e.path()).is_ok_and(|w| same(&w)) {
+                hit = Some(e.path());
+            }
         }
     }
-    ok
+    hit
 }
 
 pub(crate) async fn reply(mut sock: TcpStream, status: &str, body: &str) {
@@ -485,9 +583,9 @@ async fn serve_http(st: Arc<State>, mut sock: TcpStream) {
     // The subprotocol carrier is echoed in the 101, as the protocol requires.
     let proto = head.header("sec-websocket-protocol").and_then(|v| v.split(',').map(str::trim).find(|p| p.starts_with(SECRET_PROTOCOL))).map(String::from);
     let got = head.header(SECRET_HEADER).or_else(|| proto.as_deref().and_then(|p| p.strip_prefix(SECRET_PROTOCOL)));
-    if !secret_ok(got, &st.opts.secret) {
+    let Some(matched) = secret_match(got, &st.opts.secret) else {
         return reply(sock, "401 Unauthorized", "the link secret is missing or wrong\n").await;
-    }
+    };
     let is_ws = head.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
     let Some(key) = head.header("sec-websocket-key").filter(|_| is_ws) else {
         let known = matches!(head.path.as_str(), "/tcp" | "/ports" | "/link" | "/pty" | "/mux");
@@ -518,7 +616,10 @@ async fn serve_http(st: Arc<State>, mut sock: TcpStream) {
         }
         "/link" => {
             let Some(ws) = upgrade(sock, &accept, proto.as_deref(), rest).await else { return };
-            serve_link(st, ws).await;
+            let who = super::protocol::LinkClient::parse(&head.query);
+            // The shared file is every computer's; only its own is kept fresh.
+            let mine = (matched != st.opts.secret).then_some(matched);
+            serve_link(st, ws, who, mine).await;
         }
         "/pty" => {
             let dim = |k: &str, d: u16| head.param(k).and_then(|v| v.parse::<u16>().ok()).filter(|v| (1..=1000).contains(v)).unwrap_or(d);
@@ -722,18 +823,55 @@ fn beats(every: Duration) -> tokio::time::Interval {
     i
 }
 
-async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
+/// A link refused: the client says it runs on a machine (a machine never
+/// links a machine, nor itself; this build's daemon will not start on one).
+fn refused_link(who: &super::protocol::LinkClient) -> bool {
+    who.machine
+}
+
+/// While a link is up, its secret file stays fresh: prepare prunes only the
+/// secrets of computers gone a week, never a live one's.
+const SECRET_TOUCH: Duration = Duration::from_secs(3600);
+
+fn touch(path: &Path) {
+    if let Ok(f) = std::fs::OpenOptions::new().append(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>, who: super::protocol::LinkClient, secret: Option<PathBuf>) {
     let id = st.gens.fetch_add(1, Ordering::Relaxed) + 1;
+    if refused_link(&who) {
+        eprintln!("{} refused a link from {}: {}", super::clock(), who.name(), super::protocol::MACHINE_REFUSED);
+        st.hub.lock().unwrap().refused = Some((who.name(), std::time::Instant::now()));
+        st.kick.notify_one();
+        let mut ws = ws;
+        let _ = ws.close(Some(CloseFrame { code: CloseCode::Library(super::protocol::CLOSE_REFUSED), reason: super::protocol::MACHINE_REFUSED.into() })).await;
+        return;
+    }
     let (out, mut queue) = mpsc::unbounded_channel::<Message>();
     let hb_out = out.clone();
-    let old = {
+    let name = who.name();
+    let replaced: Vec<Conn> = {
         let mut hub = st.hub.lock().unwrap();
-        hub.seen = Some(std::time::Instant::now());
-        hub.beating = false;
-        hub.link.replace((id, out))
+        // Only the same client's older link goes: the same computer and
+        // config, whose pidfile lock allows one daemon, so that one is dead.
+        // Older daemons name nothing: those replace each other, as before.
+        let (gone, keep): (Vec<Conn>, Vec<Conn>) = std::mem::take(&mut hub.links).into_iter().partition(|c| c.who.client == who.client);
+        hub.links = keep;
+        hub.links.push(Conn { gen: id, tx: out, who: who.clone(), seen: std::time::Instant::now(), beating: false });
+        for c in &gone {
+            hub.told.remove(&c.gen);
+        }
+        hub.announce();
+        gone
     };
-    if let Some((_, old)) = old {
-        let _ = old.send(Message::Close(Some(CloseFrame { code: CloseCode::Library(4000), reason: "replaced".into() })));
+    for old in replaced {
+        let why = if who.client.is_empty() { "replaced".to_string() } else { format!("replaced by a newer link from {name}") };
+        let _ = old.tx.send(Message::Close(Some(CloseFrame { code: CloseCode::Library(super::protocol::CLOSE_REPLACED), reason: why.into() })));
+    }
+    if let Some(p) = &secret {
+        touch(p);
     }
     st.kick.notify_one();
     let (mut tx, mut rx) = ws.split();
@@ -747,17 +885,13 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     };
     let reader = async {
         while let Some(Ok(m)) = rx.next().await {
-            {
-                let mut hub = st.hub.lock().unwrap();
-                if hub.link.as_ref().is_some_and(|(g, _)| *g == id) {
-                    hub.seen = Some(std::time::Instant::now());
-                }
+            if let Some(c) = st.hub.lock().unwrap().conn(id) {
+                c.seen = std::time::Instant::now();
             }
             let reply = match m {
                 Message::Text(t) if super::protocol::parse_heartbeat(&t).is_some() => {
-                    let mut hub = st.hub.lock().unwrap();
-                    if hub.link.as_ref().is_some_and(|(g, _)| *g == id) {
-                        hub.beating = true;
+                    if let Some(c) = st.hub.lock().unwrap().conn(id) {
+                        c.beating = true;
                     }
                     continue;
                 }
@@ -778,10 +912,17 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     let heart = async {
         let _ = hb_out.send(Message::Text(st.hb.clone().into()));
         let mut beat = beats(st.opts.heartbeat);
+        let mut touched = std::time::Instant::now();
         loop {
             beat.tick().await;
             if hb_out.send(Message::Text(st.hb.clone().into())).is_err() {
                 break;
+            }
+            if touched.elapsed() > SECRET_TOUCH {
+                touched = std::time::Instant::now();
+                if let Some(p) = &secret {
+                    touch(p);
+                }
             }
         }
     };
@@ -789,8 +930,12 @@ async fn serve_link(st: Arc<State>, ws: WebSocketStream<TcpStream>) {
     // Requests carried by this connection get no answer now: say so at once
     // (a replaced one too, not after the 120 s timeout).
     let mut hub = st.hub.lock().unwrap();
-    if hub.link.as_ref().is_some_and(|(g, _)| *g == id) {
-        hub.link = None;
+    let before = hub.links.len();
+    hub.links.retain(|c| c.gen != id);
+    hub.told.remove(&id);
+    if hub.links.len() != before {
+        // A standby answers now: it is told so.
+        hub.announce();
         st.kick.notify_one();
     }
     let gone: Vec<u64> = hub.pending.iter().filter(|(_, (g, _))| *g == id).map(|(k, _)| *k).collect();
@@ -837,7 +982,15 @@ async fn handle_local(st: &State, line: &str) -> Response {
         // Box port → this computer's port, from the newest computer's table.
         let forwarded: serde_json::Map<String, serde_json::Value> = tables.first().map(|t| t.ports.iter().map(|r| (r.box_port.to_string(), json!(r.local_port))).collect()).unwrap_or_default();
         let mac_fs = st.macfs.get().is_some_and(|m| m.is_mounted());
-        let mut v = json!({ "connected": connected, "ports": ports, "tables": tables, "mac_fs": mac_fs });
+        let computers: Vec<serde_json::Value> = {
+            let hub = st.hub.lock().unwrap();
+            let p = hub.primary().map(|c| c.gen);
+            hub.links.iter().map(|c| json!({ "name": c.who.name(), "answers": Some(c.gen) == p, "up": c.up() })).collect()
+        };
+        let mut v = json!({ "connected": connected, "ports": ports, "tables": tables, "mac_fs": mac_fs, "computers": computers });
+        if let Some(c) = st.competing() {
+            v["competing"] = json!(c);
+        }
         if !tables.is_empty() {
             v["forwarded"] = serde_json::Value::Object(forwarded);
         }

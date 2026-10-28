@@ -40,6 +40,11 @@ pub(crate) trait Remote: Sync {
     fn via_link(&self) -> bool {
         false
     }
+    /// The link to `b` has a working transport (its daemon forwards ports):
+    /// a reconnect waiting out its backoff goes at once when this turns true.
+    fn link_ready(&self, _b: &DevBox) -> impl Future<Output = bool> + Send {
+        std::future::ready(false)
+    }
     fn remember(&self, b: &DevBox);
     fn forget(&self, b: &DevBox);
     /// A note in the Dim tone.
@@ -403,6 +408,8 @@ pub(crate) async fn run_timed_gated<R: Remote>(
 /// How long a ready session keeps reconnecting before it gives up (the
 /// session itself stays on the box: `ptxp attach` comes back to it).
 const RECONNECT_FOR: Duration = Duration::from_secs(30 * 60);
+/// How often a waiting reconnect asks whether the link came back.
+const LINK_POLL: Duration = Duration::from_millis(200);
 /// A reconnect this long shows in the window title.
 const TITLE_AFTER: Duration = Duration::from_secs(1);
 /// Two Ctrl-C this close during a reconnect leave the window.
@@ -556,7 +563,22 @@ impl<R: Remote> Session<'_, R> {
                     }
                 }
                 let wait = (self.tune.backoff * attempt).min(self.tune.backoff_cap);
-                guard!(self, tokio::time::sleep(wait), ever_ready);
+                // A link that comes back (prepared again after a flap) ends the
+                // wait at once: the window never sits in "reconnecting" while a
+                // working transport is there.
+                let b = self.b.clone();
+                let back = async {
+                    let mut was = remote.link_ready(&b).await;
+                    loop {
+                        tokio::time::sleep(LINK_POLL).await;
+                        let now = remote.link_ready(&b).await;
+                        if now && !was {
+                            return;
+                        }
+                        was = now;
+                    }
+                };
+                guard!(self, async { tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = back => {} } }, ever_ready);
                 // A box that went to sleep meanwhile is woken first.
                 self.times.lookups += 1;
                 let b = self.b.clone();

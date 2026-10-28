@@ -112,6 +112,8 @@ struct Fake {
     has_session: AtomicBool,
     remembered: AtomicU32,
     forgot: AtomicU32,
+    /// What the link daemon's `/ready` says.
+    link_ready: AtomicBool,
 }
 
 impl Remote for Fake {
@@ -138,6 +140,9 @@ impl Remote for Fake {
             return Err(e.into());
         }
         Ok(b.clone())
+    }
+    async fn link_ready(&self, _b: &DevBox) -> bool {
+        self.link_ready.load(Ordering::SeqCst)
     }
     fn remember(&self, _b: &DevBox) {
         self.remembered.fetch_add(1, Ordering::SeqCst);
@@ -228,6 +233,7 @@ async fn rig(tty: bool) -> Rig {
         has_session: AtomicBool::new(false),
         remembered: AtomicU32::new(0),
         forgot: AtomicU32::new(0),
+        link_ready: AtomicBool::new(false),
     });
     let (keys, input) = mpsc::channel(64);
     let (events, erx) = mpsc::unbounded_channel();
@@ -249,8 +255,11 @@ async fn rig(tty: bool) -> Rig {
 impl Rig {
     /// The session, running on its own task.
     fn start(&mut self, opts: AttachOpts) -> tokio::task::JoinHandle<anyhow::Result<i32>> {
+        self.start_tuned(opts, tune())
+    }
+    fn start_tuned(&mut self, opts: AttachOpts, tune: Tuning) -> tokio::task::JoinHandle<anyhow::Result<i32>> {
         let (fake, term) = (self.fake.clone(), self.term.take().unwrap());
-        tokio::spawn(async move { run(&*fake, dev_box(), "tab-t", &opts, term, tune()).await })
+        tokio::spawn(async move { run(&*fake, dev_box(), "tab-t", &opts, term, tune).await })
     }
     async fn next(&mut self) -> Ev {
         tokio::time::timeout(Duration::from_secs(5), self.log.recv()).await.expect("server event").unwrap()
@@ -354,6 +363,35 @@ async fn a_drop_reconnects_to_the_same_session() {
     r.ctl(2, Ctl::Close(1000)).await;
     assert_eq!(done(h).await.unwrap(), 0);
     assert_eq!(last_timings().unwrap().reconnects, 2);
+}
+
+/// A link that flapped and came back (prepared again) ends a reconnect's
+/// wait at once: the window never sits in "reconnecting" while a working
+/// transport is there (prod 2026-10-27: two link daemons kicked each other).
+#[tokio::test]
+async fn a_link_that_comes_back_reconnects_at_once() {
+    let mut r = rig(true).await;
+    let slow = Tuning { backoff: Duration::from_secs(4), backoff_cap: Duration::from_secs(4), reconnect_for: Duration::from_secs(20), ..tune() };
+    let h = r.start_tuned(AttachOpts::default(), slow);
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Cut).await;
+    // The link is being prepared again; it is back 300 ms later.
+    let t = Instant::now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.fake.link_ready.store(true, Ordering::SeqCst);
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    assert!(t.elapsed() < Duration::from_millis(1500), "waited out the backoff: {:?}", t.elapsed());
+    r.until_out("drawn1").await;
+    // A link that stays up does not cut a backoff short.
+    r.ctl(1, Ctl::Cut).await;
+    let t = Instant::now();
+    let Ev::Init(2, _) = r.next().await else { panic!() };
+    assert!(t.elapsed() >= Duration::from_secs(3), "{:?}", t.elapsed());
+    r.until_out("drawn2").await;
+    r.ctl(2, Ctl::Send(b"[exited]")).await;
+    r.ctl(2, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
 }
 
 #[tokio::test]

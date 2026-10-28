@@ -171,6 +171,11 @@ like this:
 - Never print a token or pass one as an argument (`ptxp login --token -` reads
   stdin). Never copy production credentials anywhere the user did not ask for.
 - Ask first before `ptxp local exec` or writing to the user's local computer.
+- Never run `ptxp attach` or `ptxp link` on a machine: this shell is the
+  user's computer on Platinum already, and their local computer runs the link.
+  A link started on a machine takes the local computer's link away every few
+  seconds (their terminals sit in "reconnecting"). If `ptxp doctor` shows
+  "Link clients" failing, run `ptxp link --stop` here and tell the user.
 - `ptxp doctor -o json` is the first step when something on a machine does
   not work.
 - A disk warning (`disk not saving`, `disk last saved … ago`) in the context
@@ -214,7 +219,8 @@ says so in one line (`ptxp config set new-window auto|ask|here` changes that).
   and `~/Downloads` writable, the temp folder read-only; anything else is
   "Permission denied", and their Platinum login, ssh keys and startup files
   are never reachable. Their local computer not linked: reads there fail at
-  once with "Input/output error" (ask them to open a window). `ptxp local fs
+  once with "Input/output error" (ask them to open a window on it; never link
+  from here). `ptxp local fs
   status` shows what is shared. Copies: `ptxp local cp mac:~/x.csv .`,
   `ptxp local cp report.pdf mac:~/Desktop/` (big files in chunks).
 - An image the user copied (Ctrl+V in Claude Code) comes from their local

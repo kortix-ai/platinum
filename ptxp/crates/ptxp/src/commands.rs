@@ -1227,6 +1227,14 @@ async fn up(g: &Global, a: UpArgs) -> anyhow::Result<i32> {
 }
 
 async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
+    // On a machine this shell is the user's computer on Platinum already:
+    // never a window (or a link) from one machine into another.
+    if spec::on_machine() {
+        if a.from_hook {
+            return Ok(1);
+        }
+        return Err(CliError::new(spec::on_machine_text()).hint("ptxp status   (what runs where); on your own computer: ptxp attach").code(2).into());
+    }
     if a.from_hook {
         // The hook path never prints a stack or waits on a broken setup:
         // exit 1 and the local shell takes over.
@@ -2105,7 +2113,14 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         }
         ptxp_link::policy::write(&p)?;
     }
+    // A machine never links a machine (nor itself): two link clients took
+    // the user's computer's `/link` from each other every few seconds.
+    // `--stop` still works there, for a link started before this build.
+    let on_machine = || -> anyhow::Error { CliError::new(spec::on_machine_text()).hint("ptxp link --stop   (stops a link started here)").code(2).into() };
     if a.daemon {
+        if spec::on_machine() {
+            return Err(on_machine());
+        }
         let c = ctx(g)?;
         // The remembered box first: a box on another home (the bench's) is
         // not in this home's listing.
@@ -2177,6 +2192,9 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
             ))?;
         }
         return Ok(0);
+    }
+    if spec::on_machine() {
+        return Err(on_machine());
     }
     let c = ctx(g)?;
     let b = boxes::must(&c, Some(&name)).await?;

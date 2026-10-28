@@ -462,6 +462,7 @@ async fn agent_rig_with(heartbeat: Duration, macfs: Option<super::macfs::Opts>) 
         heartbeat,
         macfs,
         clean: Some(dir.path().join("clean.json")),
+        procfs: None,
     };
     let a = Agent::bind(opts).await.unwrap();
     let addr = a.local_addr();
@@ -1829,4 +1830,208 @@ async fn a_computer_that_stops_beating_fails_requests_fast() {
     // And the box no longer calls it linked (the context, `ptxp local status`).
     assert_eq!(local::call_at(&rig.socket, Op::Status, Value::Null).await.unwrap()["connected"], json!(false));
     hold.abort();
+}
+
+// ── several link clients (prod 2026-10-27: two daemons traded one box) ───────
+
+/// A raw `/link` as client `q` (`client=…&host=…`), the secret in a header.
+async fn raw_link(addr: std::net::SocketAddr, q: &str, secret: &str) -> ptxp_api::ws::Ws {
+    let mut req = format!("ws://{addr}/link?{q}").into_client_request().unwrap();
+    req.headers_mut().insert(SECRET_HEADER, secret.parse().unwrap());
+    tokio_tungstenite::connect_async(req).await.unwrap().0
+}
+
+/// The close a link got within `wait` (code, reason), None when it stayed open.
+async fn closed_within(ws: &mut ptxp_api::ws::Ws, wait: Duration) -> Option<(u16, String)> {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(until, ws.next()).await {
+            Err(_) => return None,
+            Ok(Some(Ok(Message::Close(f)))) => return Some(f.map(|f| (u16::from(f.code), f.reason.to_string())).unwrap_or((0, String::new()))),
+            Ok(Some(Ok(_))) => continue,
+            Ok(_) => return Some((0, "dropped".into())),
+        }
+    }
+}
+
+async fn status(rig: &Rig) -> Value {
+    local::call_at(&rig.socket, Op::Status, Value::Null).await.unwrap()
+}
+
+#[test]
+fn a_link_client_names_itself_in_plain_words() {
+    let c = LinkClient { client: "0123456789abcdef".into(), host: "Markos-MacBook-Pro.local".into(), since: 42, machine: false };
+    assert_eq!(c.query(), "client=0123456789abcdef&host=Markos-MacBook-Pro.local&since=42");
+    assert_eq!(LinkClient::parse(&c.query()), c);
+    // Nothing but a word survives: no markup, no second parameter smuggled in.
+    let odd = LinkClient::parse("client=a%26b<x>&host=evil host\n&since=x&machine=1");
+    assert_eq!((odd.client.as_str(), odd.host.as_str(), odd.since, odd.machine), ("a26bx", "evilhost", 0, true));
+    assert_eq!(LinkClient::parse("").name(), "an older ptxp");
+    assert_eq!(super::daemon::close_code("4000 replaced by desk"), Some(4000));
+    assert_eq!(super::daemon::close_code("closed"), None);
+    let waits: Vec<u64> = (1..=7).map(|n| super::daemon::replaced_backoff(n).as_secs()).collect();
+    assert_eq!(waits, [5, 10, 20, 40, 80, 120, 120]);
+}
+
+/// Two computers (a laptop, a desktop) link one machine side by side: neither
+/// kicks the other off, the one started last answers the box's requests,
+/// and the other takes over at once when it goes.
+#[tokio::test]
+async fn two_computers_link_side_by_side_without_trading_the_box() {
+    let rig = agent_rig().await;
+    let (ha, hb) = (home(), home());
+    let a = session(&ha.path, policy(&["~/Projects"], false, false));
+    a.set_client("aaaaaaaaaaaaaaaa", "laptop", 1_000);
+    let b = session(&hb.path, policy(&["~/Projects"], false, false));
+    b.set_client("bbbbbbbbbbbbbbbb", "desk", 2_000);
+    for s in [&a, &b] {
+        s.set_transport(Some(transport(rig.addr, SECRET)));
+    }
+    let la = tokio::spawn(a.clone().channel_for_tests("/link"));
+    let lb = tokio::spawn(b.clone().channel_for_tests("/link"));
+    let home_of = |v: &Value| v["home"].as_str().map(String::from);
+    let mut seen = Vec::new();
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < Duration::from_secs(3) {
+        if let Ok(v) = local::call_at(&rig.socket, Op::Info, Value::Null).await {
+            seen.push(home_of(&v));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let desk = Some(hb.path.display().to_string());
+    // Once both are up (the laptop may answer for the first instant), the desk only.
+    let from = seen.iter().position(|h| *h == desk).expect("the desk never answered");
+    assert!(seen[from..].iter().all(|h| *h == desk), "the box traded computers: {seen:?}");
+    let st = status(&rig).await;
+    assert_eq!(st["computers"].as_array().map(Vec::len), Some(2), "{st}");
+    assert_eq!(st["competing"], json!("2 computers are linked: desk answers, laptop on standby"));
+    assert!(a.competing().is_some_and(|c| c.contains("desk answers")), "{:?}", a.competing());
+    assert_eq!(b.competing(), None);
+    // The desk goes: the laptop answers at once, and is told so.
+    lb.abort();
+    let t = std::time::Instant::now();
+    loop {
+        if local::call_at(&rig.socket, Op::Info, Value::Null).await.ok().and_then(|v| home_of(&v)) == Some(ha.path.display().to_string()) {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(3), "the laptop never took over");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..100 {
+        if a.competing().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(a.competing(), None, "the laptop answers again");
+    la.abort();
+}
+
+/// The same client's newer link replaces only its own older (dead) one;
+/// another client's never.
+#[tokio::test]
+async fn a_newer_link_replaces_only_its_own_client() {
+    let rig = agent_rig().await;
+    let mut one = raw_link(rig.addr, "client=c1&host=laptop&since=1", SECRET).await;
+    let mut other = raw_link(rig.addr, "client=c2&host=desk&since=2", SECRET).await;
+    assert_eq!(closed_within(&mut one, Duration::from_millis(400)).await, None, "another client's link never replaces it");
+    let mut again = raw_link(rig.addr, "client=c1&host=laptop&since=1", SECRET).await;
+    let (code, why) = closed_within(&mut one, Duration::from_secs(2)).await.expect("replaced");
+    assert_eq!((code, why.as_str()), (CLOSE_REPLACED, "replaced by a newer link from laptop"));
+    assert_eq!(closed_within(&mut other, Duration::from_millis(300)).await, None);
+    assert_eq!(closed_within(&mut again, Duration::from_millis(100)).await, None);
+    // Older daemons name nothing: those still replace each other, as before.
+    let mut old1 = raw_link(rig.addr, "", SECRET).await;
+    let _old2 = raw_link(rig.addr, "", SECRET).await;
+    assert_eq!(closed_within(&mut old1, Duration::from_secs(2)).await.map(|c| c.0), Some(CLOSE_REPLACED));
+    assert_eq!(closed_within(&mut other, Duration::from_millis(200)).await, None);
+}
+
+/// A machine never links a machine (nor itself): refused with a reason the
+/// machine's doctor and context show.
+#[tokio::test]
+async fn a_link_from_a_machine_is_refused() {
+    let rig = agent_rig().await;
+    let mut m = raw_link(rig.addr, "client=m1&host=main2&since=5&machine=1", SECRET).await;
+    let (code, why) = closed_within(&mut m, Duration::from_secs(2)).await.expect("refused");
+    assert_eq!((code, why.as_str()), (CLOSE_REFUSED, MACHINE_REFUSED));
+    let st = status(&rig).await;
+    assert_eq!(st["connected"], json!(false));
+    assert!(st["competing"].as_str().is_some_and(|c| c.contains("a link from main2 was refused") && c.contains("ptxp link --stop")), "{st}");
+}
+
+/// An older agent replaces any computer's link with the newest. A daemon it
+/// replaced backs off (5 s, then longer) instead of replacing the other one
+/// straight back, never prepares the link again for it, and says by whom.
+#[tokio::test]
+async fn a_replaced_daemon_backs_off_instead_of_replacing_back() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let dials = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let d2 = dials.clone();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = l.accept().await.unwrap();
+            let d = d2.clone();
+            tokio::spawn(async move {
+                use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+                let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else { return };
+                d.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = ws.send(Message::Text(heartbeat("boot").into())).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = ws.close(Some(CloseFrame { code: CloseCode::Library(4000), reason: "replaced".into() })).await;
+            });
+        }
+    });
+    let s = session(Path::new("/"), LinkPolicy::default());
+    s.set_transport(Some(Transport { base: format!("ws://{addr}"), token: Secret::new(""), secret: Secret::new("") }));
+    let ch = tokio::spawn(s.clone().channel_for_tests("/link"));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1, "replaced it straight back");
+    assert!(s.has_transport(), "a replace is not a stale link: never prepared again");
+    assert!(s.competing().is_some_and(|c| c.starts_with("replaced by another computer's link")), "{:?}", s.competing());
+    ch.abort();
+}
+
+/// A live computer's secret is never pruned as a week-old one: the agent
+/// keeps the file it matched fresh while that computer is linked.
+#[tokio::test]
+async fn a_linked_computers_secret_stays_fresh() {
+    let rig = agent_rig().await;
+    let dir = rig._dir.path().join("secrets");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mine = dir.join("c1");
+    std::fs::write(&mine, "secret-of-c1\n").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(8 * 86_400);
+    std::fs::OpenOptions::new().append(true).open(&mine).unwrap().set_modified(old).unwrap();
+    let mut ws = raw_link(rig.addr, "client=c1&host=laptop&since=1", "secret-of-c1").await;
+    assert_eq!(closed_within(&mut ws, Duration::from_millis(200)).await, None);
+    let age = std::fs::metadata(&mine).unwrap().modified().unwrap().elapsed().unwrap_or_default();
+    assert!(age < Duration::from_secs(60), "{age:?}");
+    // The shared file (every computer's) is not one to keep fresh.
+    let shared = rig._dir.path().join("secret");
+    std::fs::OpenOptions::new().append(true).open(&shared).unwrap().set_modified(old).unwrap();
+    let mut ws2 = raw_link(rig.addr, "client=c2&host=desk&since=2", SECRET).await;
+    assert_eq!(closed_within(&mut ws2, Duration::from_millis(200)).await, None);
+    assert!(std::fs::metadata(&shared).unwrap().modified().unwrap().elapsed().unwrap() > Duration::from_secs(86_400));
+}
+
+/// A link daemon on the machine itself is found (the context and doctor say so).
+#[test]
+fn a_link_daemon_on_the_machine_itself_is_found() {
+    let p = tempfile::tempdir().unwrap();
+    let put = |pid: &str, args: &[&str]| {
+        std::fs::create_dir_all(p.path().join(pid)).unwrap();
+        let mut b = Vec::new();
+        for a in args {
+            b.extend_from_slice(a.as_bytes());
+            b.push(0);
+        }
+        std::fs::write(p.path().join(pid).join("cmdline"), b).unwrap();
+    };
+    put("4242", &["/usr/local/bin/ptxp", "link", "main2", "--daemon"]);
+    put("4243", &["/usr/local/bin/ptxp", "agent"]);
+    put("4244", &["vim", "link", "--daemon"]);
+    put("self", &["ptxp", "link", "x", "--daemon"]);
+    assert_eq!(super::daemon::daemons_here(p.path()), vec![(4242, "main2".to_string())]);
 }
