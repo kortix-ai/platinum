@@ -39,12 +39,17 @@ CREATE INDEX IF NOT EXISTS "sandbox_scratch_disks_host_idx" ON "sandbox_scratch_
 --> statement-breakpoint
 -- Hand-written, as in 0108, 0111, 0112 and 0114. Widen the interval CHECKs for
 -- the new source.
+-- The two CHECKs are re-added NOT VALID: each is a superset of the one it
+-- replaces, so every existing row already satisfies it, and validating would
+-- scan volume_billing_intervals under an ACCESS EXCLUSIVE lock (blocking every
+-- billing write, and liable to the role's 30 s statement_timeout on a large
+-- table). New and updated rows are checked as usual.
 ALTER TABLE volume_billing_intervals DROP CONSTRAINT IF EXISTS volume_billing_intervals_kind_ck;--> statement-breakpoint
 ALTER TABLE volume_billing_intervals ADD CONSTRAINT volume_billing_intervals_kind_ck
- CHECK (resource_kind IN ('volume','volume_snapshot','scratch'));--> statement-breakpoint
+ CHECK (resource_kind IN ('volume','volume_snapshot','scratch')) NOT VALID;--> statement-breakpoint
 ALTER TABLE volume_billing_intervals DROP CONSTRAINT IF EXISTS volume_billing_intervals_source_ck;--> statement-breakpoint
 ALTER TABLE volume_billing_intervals ADD CONSTRAINT volume_billing_intervals_source_ck
- CHECK (source_kind IN ('volumes','volume_snapshots','sandbox_scratch_disks'));--> statement-breakpoint
+ CHECK (source_kind IN ('volumes','volume_snapshots','sandbox_scratch_disks')) NOT VALID;--> statement-breakpoint
 -- volume_billing_record() from 0114 with ONE change: the sandbox_scratch_disks
 -- source. A scratch disk bills its allocated bytes while its host holds it
 -- (state 'present'); pending, evicted and deleted rows bill nothing.
