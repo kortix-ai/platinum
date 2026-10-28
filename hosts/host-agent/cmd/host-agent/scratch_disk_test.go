@@ -45,9 +45,30 @@ func TestScratchPrepareMakesASparseFileOutsideTheJail(t *testing.T) {
 	if fi.Size() != 100<<30 {
 		t.Fatalf("size %d, want 100 GiB", fi.Size())
 	}
-	if a := allocated(t, p); a > 1<<20 {
+	// The host formats it (ext4 metadata, lazy init): a few MiB of 100 GiB.
+	if a := allocated(t, p); a > 64<<20 {
 		t.Fatalf("a new scratch disk must be sparse; %d bytes allocated", a)
 	}
+	if hostHasMkfs() && !hasExt4Magic(t, p) {
+		t.Fatal("the host did not format the new scratch disk (a guest may have no mkfs.ext4)")
+	}
+}
+
+func hostHasMkfs() bool { _, err := exec.LookPath("mkfs.ext4"); return err == nil }
+
+// hasExt4Magic: the ext4 superblock magic 0xEF53 at byte 1080.
+func hasExt4Magic(t *testing.T, p string) bool {
+	t.Helper()
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	b := make([]byte, 2)
+	if _, err := f.ReadAt(b, 1080); err != nil {
+		return false
+	}
+	return b[0] == 0x53 && b[1] == 0xef
 }
 
 func TestScratchPrepareKeepsGrowsAndNeverShrinks(t *testing.T) {
@@ -280,10 +301,10 @@ func TestScratchPrepareRefusesADiskWhoseFullSizeDoesNotFit(t *testing.T) {
 	if _, err := os.Stat(scratchPath("sbx_SCRATCHBIG")); !os.IsNotExist(err) {
 		t.Fatal("a refused disk must not exist (it would be attached)")
 	}
-	// Fits: made, and fresh.
+	// Fits: made, and formatted by the host (fresh only where it could not).
 	fresh, err = scratchPrepare("sbx_SCRATCHFIT", &scratchSpec{SizeGb: 40})
-	if err != nil || !fresh {
-		t.Fatalf("fresh=%v err=%v", fresh, err)
+	if err != nil || fresh == hostHasMkfs() {
+		t.Fatalf("fresh=%v err=%v (host mkfs %v)", fresh, err, hostHasMkfs())
 	}
 	// A grow asks for the growth; refused, the disk is kept as it is.
 	_, err = scratchPrepare("sbx_SCRATCHFIT", &scratchSpec{SizeGb: 400})

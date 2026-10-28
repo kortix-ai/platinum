@@ -37,7 +37,7 @@ if [ -z "$dev" ] || { [ ! -b "$dev" ] && ! { [ "${PT_SCRATCH_TEST:-0}" = 1 ] && 
 fi
 mkdir -p "$TARGET"
 if grep -qs " $TARGET " "$MOUNTS"; then
-  resize2fs "$dev" >/dev/null 2>&1 || true
+  if command -v resize2fs >/dev/null 2>&1; then resize2fs "$dev" >/dev/null 2>&1 || true; fi
   echo "scratch: $dev already mounted"
 else
   fsck_rc=0
@@ -70,11 +70,15 @@ else
     echo "scratch: $dev holds a $fstype filesystem, not ours; left unmounted and untouched"
     exit 6
   else
-    # A host loss or crash leaves it unclean: preen (0 clean, 1 fixed).
-    e2fsck -p "$dev" >/dev/null 2>&1
-    fsck_rc=$?
+    # A host loss or crash leaves it unclean: preen (0 clean, 1 fixed). A
+    # guest without e2fsprogs mounts it as it is (the kernel replays the
+    # journal); the host grows it offline (scratch_disk.go scratchGrowFS).
+    if command -v e2fsck >/dev/null 2>&1; then
+      e2fsck -p "$dev" >/dev/null 2>&1
+      fsck_rc=$?
+    fi
   fi
-  resize2fs "$dev" >/dev/null 2>&1 || true
+  if command -v resize2fs >/dev/null 2>&1; then resize2fs "$dev" >/dev/null 2>&1 || true; fi
   mount -t ext4 -o discard,nodev,noatime "$dev" "$TARGET" || {
     echo "scratch: mount $dev failed"
     exit 5

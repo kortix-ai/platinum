@@ -27,11 +27,13 @@ package main
 //     evict (oldest stop first) and deletes them.
 
 import (
+	"context"
 	_ "embed"
 	"errors"
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -128,7 +130,11 @@ func scratchPrepare(sandboxID string, spec *scratchSpec) (fresh bool, err error)
 		if err := scratchHeadroomErr(want-allocatedBytes(path), "scratch disk grow "+sandboxID); err != nil {
 			return false, fmt.Errorf("%w: %v (kept at %d GiB)", errScratchNoRoom, err, fi.Size()>>30)
 		}
-		return false, os.Truncate(path, want)
+		if err := os.Truncate(path, want); err != nil {
+			return false, err
+		}
+		scratchGrowFS(sandboxID, path) // offline, on the host: the guest may have no e2fsprogs
+		return false, nil
 	} else if !os.IsNotExist(err) {
 		scratchMu.Unlock()
 		return false, err
@@ -150,7 +156,9 @@ func scratchPrepare(sandboxID string, spec *scratchSpec) (fresh bool, err error)
 				_ = os.Remove(tmp)
 			} else {
 				if fi, err := os.Stat(tmp); err == nil && fi.Size() < want {
-					_ = os.Truncate(tmp, want)
+					if os.Truncate(tmp, want) == nil {
+						scratchGrowFS(sandboxID, tmp)
+					}
 				}
 				made = true
 				log.Printf("[scratch] %s: copied from %s (reflink)", sandboxID, spec.From)
@@ -169,7 +177,15 @@ func scratchPrepare(sandboxID string, spec *scratchSpec) (fresh bool, err error)
 		if err := f.Close(); err != nil {
 			return false, err
 		}
-		fresh = true
+		// Formatted here, on the host, before any VM sees it: a template's
+		// guest may carry no e2fsprogs (Development, 2026-10-28: the default
+		// Debian image has no mkfs.ext4, and every scratch disk stayed
+		// unmounted). Only a disk the host could not format is left to the
+		// guest's mount script as fresh.
+		if err := scratchMkfs(tmp); err != nil {
+			log.Printf("[scratch] %s: host mkfs: %v (the guest formats it)", sandboxID, err)
+			fresh = true
+		}
 	}
 	scratchMu.Lock()
 	defer scratchMu.Unlock()
@@ -180,6 +196,39 @@ func scratchPrepare(sandboxID string, spec *scratchSpec) (fresh bool, err error)
 		return false, err
 	}
 	return fresh, nil
+}
+
+// scratchMkfs formats a new, empty scratch file as ext4 on the host. Lazy
+// inode and journal init: the 100 GB sparse file is formatted in about a
+// second and stays sparse.
+func scratchMkfs(path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "mkfs.ext4", "-q", "-F", "-L", "pt-scratch", "-m", "0",
+		"-E", "nodiscard,lazy_itable_init=1,lazy_journal_init=1", path).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// scratchGrowFS grows the ext4 in a kept (or copied) scratch file to the
+// file's new size, offline on the host before it is attached: a preen first
+// (a host loss leaves it unclean), then resize2fs. Best effort: a failure
+// leaves the filesystem at its old size, which mounts and works.
+func scratchGrowFS(sandboxID, path string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "e2fsck", "-p", "-f", path).CombinedOutput(); err != nil {
+		// 1: fixed. Anything else: do not resize what may be damaged.
+		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() > 1 {
+			log.Printf("[scratch] %s: e2fsck before grow: %v %s (left at its size)", sandboxID, err, strings.TrimSpace(string(out)))
+			return
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "resize2fs", path).CombinedOutput(); err != nil {
+		log.Printf("[scratch] %s: resize2fs: %v %s (left at its size)", sandboxID, err, strings.TrimSpace(string(out)))
+	}
 }
 
 // scratchSyncGuest asks a running source guest to flush /scratch before its
