@@ -1724,6 +1724,11 @@ func (m *Mount) report(ctx context.Context) {
 		r.Code = TreeTooLargeCode
 		r.Error = treeTooLargeMsg + ": " + r.Error
 	}
+	if m.volGone.Load() {
+		// Nothing it holds can land: the row ends (failed), so the control
+		// plane neither counts it unflushed nor remounts it at a start.
+		r.State, r.Code = "failed", VolumeDeletedCode
+	}
 	if len(r.Error) > 1000 {
 		r.Error = r.Error[:1000]
 	}
@@ -1731,6 +1736,7 @@ func (m *Mount) report(ctx context.Context) {
 		r.LastCommitAt = s.LastCommitAt.UTC().Format(time.RFC3339Nano)
 	}
 	switch {
+	case r.State != "":
 	case s.Unflushed && m.tooLarge.Load() && !s.Closed:
 		// Degraded, still attached: the error says so, and the mount stays
 		// one an API commit (the way out once the guest shrank the tree)
@@ -2124,6 +2130,7 @@ func (m *Mount) markVolumeGone(cause error) {
 		st.VolumeID, st.MountID, st.Generation, n, cause)
 	msg := err.Error()
 	m.lastErr.Store(&msg)
+	m.dropped.Store(&msg)
 	m.d.alert("vold.mount_volume_deleted", err, map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
 	go func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -2134,6 +2141,10 @@ func (m *Mount) markVolumeGone(cause error) {
 
 // TreeTooLargeCode classifies a mount whose folder tree is too large to index.
 const TreeTooLargeCode = "tree_too_large"
+
+// VolumeDeletedCode classifies a mount whose volume was deleted while it was
+// attached: its writes since the last commit can no longer be saved.
+const VolumeDeletedCode = "volume_deleted"
 
 const treeTooLargeMsg = "tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover)"
 

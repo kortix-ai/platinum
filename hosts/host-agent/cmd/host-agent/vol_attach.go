@@ -826,9 +826,9 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 				log.Printf("[host-agent] %s: close mount %s: %v", p.SandboxID, p.MountID, cerr)
 			}
 			if cr.Dropped != "" {
-				// A tree too large to index: no retry saves it, so the detach
-				// goes through and the volume keeps its last commit.
-				volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unmounted", Code: vold.TreeTooLargeCode, Error: cr.Dropped})
+				// No retry saves it (the volume was deleted), so the detach
+				// goes through and the mount ends.
+				volReport(p.SandboxID, p.MountID, cr.DroppedReport(mi.Generation))
 				return map[string]any{"finalCommit": nil, "warning": cr.Dropped}, nil
 			}
 			volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unflushed", Error: "final commit failed; retrying: " + err.Error()})
@@ -1408,13 +1408,13 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 			portable = false
 		}
 		dropped := ""
+		var cr vold.CloseResult
 		if c != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			var err error
 			if m.View {
 				_, err = c.CloseStoppedForResume(ctx, m.MountID, m.Generation)
 			} else {
-				var cr vold.CloseResult
 				cr, err = c.CloseFull(ctx, m.MountID, m.Generation, false, false, true)
 				dropped = cr.Dropped
 			}
@@ -1448,7 +1448,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		// vol-meta's NotFrozen says. Reported unflushed, the row stayed so
 		// for good, refusing the volume's delete and paging.
 		if dropped != "" {
-			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation, Code: vold.TreeTooLargeCode, Error: dropped})
+			volReport(s.sandboxID, m.MountID, cr.DroppedReport(m.Generation))
 		}
 		if !flushed {
 			why := "final commit at stop failed; retrying"
@@ -1517,7 +1517,7 @@ func volCloseAll(sandboxID string, orphan bool) {
 			log.Printf("[host-agent] %s: close %s: %v", sandboxID, m.MountID, err)
 		}
 		if cr.Dropped != "" {
-			volReport(sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation, Code: vold.TreeTooLargeCode, Error: cr.Dropped})
+			volReport(sandboxID, m.MountID, cr.DroppedReport(m.Generation))
 			continue
 		}
 		// The generation rides along: a boot that already re-pointed the

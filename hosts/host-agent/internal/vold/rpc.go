@@ -460,7 +460,14 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"flushed": m.isClean(), "dropped": m.Dropped()})
+		res := CloseResult{Flushed: m.isClean(), Dropped: m.Dropped()}
+		if m.volGone.Load() {
+			res.Code = VolumeDeletedCode
+			if res.Dropped == "" { // marked gone, its warning not yet stored
+				res.Dropped = ErrVolumeDeleted.Msg
+			}
+		}
+		writeJSON(w, 200, res)
 	default:
 		writeJSON(w, 404, rpcError{Error: "no such route"})
 	}
@@ -727,10 +734,21 @@ func (c *Client) close(ctx context.Context, req genReq, id string) (bool, error)
 }
 
 // CloseResult is a close's answer. Dropped is the warning of a close that
-// dropped changes no commit could save (a tree too large to index).
+// dropped changes no commit could save, and Code says why (VolumeDeletedCode).
 type CloseResult struct {
 	Flushed bool   `json:"flushed"`
 	Dropped string `json:"dropped,omitempty"`
+	Code    string `json:"code,omitempty"`
+}
+
+// DroppedReport is the mount report of a close that dropped its changes. A
+// mount of a deleted volume ends as failed (it is never remounted); one
+// without a code (a daemon from before it) reports unmounted as before.
+func (r CloseResult) DroppedReport(gen int) MountReport {
+	if r.Code == VolumeDeletedCode {
+		return MountReport{State: "failed", Generation: gen, Code: r.Code, Error: r.Dropped}
+	}
+	return MountReport{State: "unmounted", Generation: gen, Code: TreeTooLargeCode, Error: r.Dropped}
 }
 
 // CloseFull is Close or, with noGuest, CloseStopped, with the full answer.

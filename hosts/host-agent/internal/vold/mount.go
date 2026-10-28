@@ -139,6 +139,10 @@ type MountStats struct {
 	ReportSave bool `json:"reportSave,omitempty"`
 	// Backpressure: writes are being slowed (Policy.BackpressureS/Bytes).
 	Backpressure bool `json:"backpressure,omitempty"`
+	// VolumeDeleted: the control plane deleted the volume under this open
+	// mount. Its writes can no longer be saved; it is neither unflushed nor
+	// waiting on a commit.
+	VolumeDeleted bool `json:"volumeDeleted,omitempty"`
 }
 
 // Mount is one generation of one volume mount on this host.
@@ -260,8 +264,9 @@ type Mount struct {
 	bpMu  sync.Mutex  // one write at a time under backpressure
 	// rpoAlert throttles the vold.rpo_breach alert (unix nanos).
 	rpoAlert atomic.Int64
-	// dropped is the warning of a close that dropped unsaveable changes. No
-	// path drops them any more; kept for the close answer's wire shape.
+	// dropped is the warning of a close that dropped unsaveable changes: a
+	// mount whose volume was deleted (markVolumeGone). The close answers it,
+	// so the host reports the mount ended instead of unflushed.
 	dropped atomic.Pointer[string]
 
 	ra readahead
@@ -380,7 +385,7 @@ func (m *Mount) Stats() MountStats {
 		MountID: m.st.MountID, Generation: m.st.Generation, SandboxID: m.st.SandboxID, ReadOnly: m.st.ReadOnly,
 		DirtyBytes: dirty, Epochs: len(m.st.Epochs), PendingEpochs: len(ls.frozen),
 		BaseCommitID: m.st.BaseCommitID, LastCommitID: m.st.LastCommitID, LastCommitAt: m.st.LastCommitAt,
-		Unflushed: !m.st.UnflushedAt.IsZero(), Closed: m.st.Closed,
+		Unflushed: !m.st.UnflushedAt.IsZero(), Closed: m.st.Closed, VolumeDeleted: m.volGone.Load(),
 		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),
 		Device: m.device,
 		Clean:  len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active)),

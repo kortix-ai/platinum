@@ -465,6 +465,9 @@ func startVolSupervisor(ctx context.Context) {
 			var unflushed []volUnflushedMount
 			save := []volSaveMount{}
 			for _, m := range st.Mounts {
+				if m.VolumeDeleted {
+					continue // nothing left to save: its volume was deleted
+				}
 				if m.ReportSave && !m.ReadOnly {
 					e := volSaveMount{MountID: m.MountID, Generation: m.Generation, DirtyBytes: m.DirtyBytes, Backpressure: m.Backpressure}
 					if !m.UnsavedSince.IsZero() && !m.Clean {

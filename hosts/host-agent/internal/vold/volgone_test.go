@@ -3,6 +3,9 @@ package vold
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -92,14 +95,48 @@ func TestOpenMountOfADeletedVolumeStopsCommitting(t *testing.T) {
 	if got := deleted(); got != 1 {
 		t.Fatalf("%d vold.mount_volume_deleted alerts, want exactly one", got)
 	}
-	cp.mu.Lock()
-	reported := len(cp.reports) > 0 && cp.reports[len(cp.reports)-1].Error != ""
-	cp.mu.Unlock()
-	if !reported {
-		t.Fatalf("the control plane was never told why the mount stopped: %+v", cp.reports)
+	// The control plane's row ends (failed, volume_deleted): reported
+	// unflushed, it counted as data stranded on this host for as long as the
+	// sandbox lived, and nothing could ever drain it.
+	waitReport := time.Now().Add(3 * time.Second)
+	for {
+		cp.mu.Lock()
+		var last MountReport
+		if len(cp.reports) > 0 {
+			last = cp.reports[len(cp.reports)-1]
+		}
+		cp.mu.Unlock()
+		if last.State == "failed" && last.Code == VolumeDeletedCode && last.Error != "" {
+			break
+		}
+		if time.Now().After(waitReport) {
+			t.Fatalf("the control plane was not told the mount ended: %+v", cp.reports)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if err := m.Close(context.Background(), CloseOpts{}); err != nil {
+	// Nor does the heartbeat list it as unflushed.
+	if s := m.Stats(); !s.VolumeDeleted {
+		t.Fatalf("stats of a mount whose volume was deleted: %+v, want VolumeDeleted", s)
+	}
+	// The close (over the daemon's RPC, as the host-agent calls it) answers
+	// dropped with the code, so the stop, delete and detach end the row too.
+	sock := filepath.Join(t.TempDir(), "vold.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
 		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: NewServer(m.d, ServerHooks{})}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+	cr, err := NewClient(sock).CloseFull(context.Background(), m.st.MountID, m.st.Generation, false, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cr.Dropped == "" || cr.Code != VolumeDeletedCode {
+		t.Fatalf("close of a mount whose volume was deleted answered %+v, want dropped with code %s", cr, VolumeDeletedCode)
+	}
+	if r := cr.DroppedReport(m.st.Generation); r.State != "failed" || r.Code != VolumeDeletedCode {
+		t.Fatalf("the close's report is %+v, want failed/%s", r, VolumeDeletedCode)
 	}
 	select {
 	case <-m.loopDone:
