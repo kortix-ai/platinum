@@ -2,6 +2,7 @@ package volimg
 
 import (
 	"encoding/binary"
+	"hash/crc32"
 )
 
 // blockMap answers whether an fs block is in use, from the image's own block
@@ -9,9 +10,10 @@ import (
 // the first time a block of that group is asked about.
 //
 // It errs one way only: a block it cannot vouch for (a group whose bitmap is
-// not initialised, a descriptor or bitmap outside the image, a layout it does
-// not know) is reported in use, so a caller that skips free blocks skips
-// nothing it should have read.
+// not initialised, a descriptor or bitmap outside the image, a bitmap whose
+// checksum does not match, a layout it does not know, bigalloc's bitmaps of
+// clusters among them) is reported in use, so a caller that skips free
+// blocks skips nothing it should have read.
 type blockMap struct {
 	img         ImageIO
 	ok          bool
@@ -26,6 +28,8 @@ type blockMap struct {
 	sparse      bool
 	sparse2     bool
 	backups     [2]uint64
+	csum        bool              // metadata_csum: a block bitmap's checksum is checked
+	csumSeed    uint32            // the fs's crc32c seed
 	bitmaps     map[uint64][]byte // group -> bitmap; nil: every block counts as used
 }
 
@@ -34,9 +38,19 @@ const (
 	compatSparseSuper2 = 0x200
 	incompatMetaBG     = 0x10
 	incompat64Bit      = 0x80
+	incompatCsumSeed   = 0x2000
 	roCompatSparse     = 0x1
+	roCompatBigalloc   = 0x200
+	roCompatMetaCsum   = 0x400
 	bgBlockUninit      = 0x2
 )
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// crc32cRaw is the kernel's crc32c(crc, p): no inversion in or out.
+func crc32cRaw(crc uint32, p []byte) uint32 {
+	return ^crc32.Update(^crc, castagnoli, p)
+}
 
 func newBlockMap(img ImageIO, blockSize uint32) *blockMap {
 	m := &blockMap{img: img, bitmaps: map[uint64][]byte{}}
@@ -62,7 +76,8 @@ func newBlockMap(img ImageIO, blockSize uint32) *blockMap {
 		m.blocks |= uint64(le.Uint32(sb[336:])) << 32
 		m.descSize = uint64(le.Uint16(sb[254:]))
 	}
-	if m.perGroup == 0 || m.perGroup > 8*m.bs || m.descSize < 32 || m.descSize > m.bs || m.descSize&(m.descSize-1) != 0 {
+	// Under bigalloc a bitmap bit is a cluster, not a block.
+	if ro&roCompatBigalloc != 0 || m.perGroup == 0 || m.perGroup > 8*m.bs || m.descSize < 32 || m.descSize > m.bs || m.descSize&(m.descSize-1) != 0 {
 		return m
 	}
 	m.descPerBlk = m.bs / m.descSize
@@ -71,6 +86,14 @@ func newBlockMap(img ImageIO, blockSize uint32) *blockMap {
 	m.sparse = ro&roCompatSparse != 0
 	m.sparse2 = compat&compatSparseSuper2 != 0
 	m.backups = [2]uint64{uint64(le.Uint32(sb[588:])), uint64(le.Uint32(sb[592:]))}
+	if ro&roCompatMetaCsum != 0 {
+		m.csum = true
+		if incompat&incompatCsumSeed != 0 {
+			m.csumSeed = le.Uint32(sb[624:])
+		} else {
+			m.csumSeed = crc32cRaw(^uint32(0), sb[104:120])
+		}
+	}
 	m.ok = true
 	return m
 }
@@ -116,12 +139,8 @@ func (m *blockMap) descBlock(g uint64) uint64 {
 	return b
 }
 
-// bitmap returns group g's block bitmap, nil when it cannot be trusted.
-func (m *blockMap) bitmap(g uint64) []byte {
-	if bm, ok := m.bitmaps[g]; ok {
-		return bm
-	}
-	m.bitmaps[g] = nil
+// desc reads group g's descriptor, nil when it is outside the image.
+func (m *blockMap) desc(g uint64) []byte {
 	desc := make([]byte, m.descSize)
 	db := m.descBlock(g)
 	if db >= m.blocks {
@@ -130,14 +149,35 @@ func (m *blockMap) bitmap(g uint64) []byte {
 	if _, err := m.img.ReadAt(desc, int64(db*m.bs+(g%m.descPerBlk)*m.descSize)); err != nil {
 		return nil
 	}
+	return desc
+}
+
+// loc is the block a descriptor field at lo (and, in a 64-byte descriptor,
+// hi) names.
+func (m *blockMap) loc(desc []byte, lo, hi int) uint64 {
+	le := binary.LittleEndian
+	v := uint64(le.Uint32(desc[lo:]))
+	if m.descSize >= 64 {
+		v |= uint64(le.Uint32(desc[hi:])) << 32
+	}
+	return v
+}
+
+// bitmap returns group g's block bitmap, nil when it cannot be trusted.
+func (m *blockMap) bitmap(g uint64) []byte {
+	if bm, ok := m.bitmaps[g]; ok {
+		return bm
+	}
+	m.bitmaps[g] = nil
+	desc := m.desc(g)
+	if desc == nil {
+		return nil
+	}
 	le := binary.LittleEndian
 	if le.Uint16(desc[18:])&bgBlockUninit != 0 {
 		return nil
 	}
-	loc := uint64(le.Uint32(desc[0:]))
-	if m.descSize >= 64 {
-		loc |= uint64(le.Uint32(desc[32:])) << 32
-	}
+	loc := m.loc(desc, 0, 32)
 	if loc == 0 || loc >= m.blocks {
 		return nil
 	}
@@ -145,8 +185,56 @@ func (m *blockMap) bitmap(g uint64) []byte {
 	if _, err := m.img.ReadAt(bm, int64(loc*m.bs)); err != nil {
 		return nil
 	}
+	// A bitmap read off the wrong block (a descriptor this reads wrong)
+	// fails its checksum: the group then counts as in use.
+	if m.csum {
+		want := uint32(le.Uint16(desc[24:]))
+		got := crc32cRaw(m.csumSeed, bm[:m.perGroup/8])
+		if m.descSize >= 64 {
+			want |= uint32(le.Uint16(desc[56:])) << 16
+		} else {
+			got &= 0xFFFF
+		}
+		if got != want {
+			return nil
+		}
+	}
 	m.bitmaps[g] = bm
 	return bm
+}
+
+// metadata returns, as ranges, the blocks every group's descriptor and
+// bitmaps live in: blocks a commit dirties when it allocates or frees
+// anywhere in a group, and none of them a directory's. nil when the
+// layout is not one blockMap reads.
+func (m *blockMap) metadata() blockRanges {
+	if !m.ok {
+		return nil
+	}
+	groups := (m.blocks - m.firstData + m.perGroup - 1) / m.perGroup
+	var r blockRanges
+	blk := make([]byte, m.bs)
+	for first := uint64(0); first < groups; first += m.descPerBlk {
+		// A descriptor block at a time: one read for descPerBlk groups.
+		db := m.descBlock(first)
+		if db >= m.blocks {
+			continue
+		}
+		if _, err := m.img.ReadAt(blk, int64(db*m.bs)); err != nil {
+			continue
+		}
+		r = append(r, [2]uint64{db, db + 1})
+		for g := first; g < min(first+m.descPerBlk, groups); g++ {
+			desc := blk[(g-first)*m.descSize:][:m.descSize]
+			for _, b := range []uint64{m.loc(desc, 0, 32), m.loc(desc, 4, 36)} {
+				if b != 0 && b < m.blocks {
+					r = append(r, [2]uint64{b, b + 1})
+				}
+			}
+		}
+	}
+	r.sort()
+	return r
 }
 
 // used reports whether block b is in use (see blockMap for when it guesses).

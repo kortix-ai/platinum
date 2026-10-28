@@ -48,6 +48,16 @@ func newDeltaRig(t *testing.T) *deltaRig { return newDeltaRigSized(t, 64<<20, 0)
 // is not 0 (more than pt-volfs mkfs gives an image that small).
 func newDeltaRigSized(t *testing.T, size int64, inodes int) *deltaRig {
 	t.Helper()
+	if inodes == 0 {
+		return newDeltaRigMkfs(t, size)
+	}
+	return newDeltaRigMkfs(t, size, "-N", fmt.Sprint(inodes))
+}
+
+// newDeltaRigMkfs makes the image size bytes: with pt-volfs mkfs when there
+// are no mkfs args, else with mke2fs, pt-volfs mkfs's options and these.
+func newDeltaRigMkfs(t *testing.T, size int64, mkfsArgs ...string) *deltaRig {
+	t.Helper()
 	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
 	if helper == "" {
 		t.Skip("PT_VOLFS_TEST_HELPER is not set")
@@ -56,21 +66,31 @@ func newDeltaRigSized(t *testing.T, size int64, inodes int) *deltaRig {
 		t.Skip("mke2fs is not installed")
 	}
 	img := filepath.Join(t.TempDir(), "img")
-	if inodes == 0 {
+	if len(mkfsArgs) == 0 {
 		if out, err := exec.Command(helper, "mkfs", "--size", fmt.Sprint(size), "--out", img).CombinedOutput(); err != nil {
 			t.Fatalf("mkfs: %v %s", err, out)
 		}
 	} else {
-		// pt-volfs mkfs's options, with the inode count.
 		if err := os.WriteFile(img, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Truncate(img, size); err != nil {
 			t.Fatal(err)
 		}
-		if out, err := exec.Command("mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0", "-N", fmt.Sprint(inodes),
-			"-E", "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0", img, fmt.Sprintf("%dk", size/1024)).CombinedOutput(); err != nil {
-			t.Fatalf("mke2fs: %v %s", err, out)
+		// mke2fs keeps the last -E only: extended options go after these.
+		ext := "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0"
+		args := []string{"-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0"}
+		for i := 0; i < len(mkfsArgs); i++ {
+			if mkfsArgs[i] == "-E" && i+1 < len(mkfsArgs) {
+				ext += "," + mkfsArgs[i+1]
+				i++
+				continue
+			}
+			args = append(args, mkfsArgs[i])
+		}
+		args = append(args, "-E", ext)
+		if out, err := exec.Command("mke2fs", append(args, img, fmt.Sprintf("%dk", size/1024))...).CombinedOutput(); err != nil {
+			t.Fatalf("mke2fs %q: %v %s", mkfsArgs, err, out)
 		}
 	}
 	f, err := os.OpenFile(img, os.O_RDWR, 0)

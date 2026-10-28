@@ -28,11 +28,12 @@ type DeltaStats struct {
 	Why string
 }
 
-// maxDirentScan bounds how many dirty blocks outside inode tables and the
-// changed files' extents one delta reads to look for directory blocks. Past
-// it the delta diffs a full walk instead: the placement check alone cannot
-// see a rename or a new link of an inode that stays at its old path too.
-var maxDirentScan = 16384 // a var for the test that lowers it
+// maxDirentScan, plus one per candidate inode, bounds how many dirty blocks
+// in use outside inode tables, bitmaps and the changed files' extents one
+// delta reads to look for directory blocks. Past it the delta diffs a full
+// walk instead: the placement check alone cannot see a rename or a new link
+// of an inode that stays at its old path too.
+var maxDirentScan = 16384 // a var for the tests that lower it
 
 // BuildDelta turns the fs blocks a commit dirtied into index ops against the
 // base index (contract 7.3 step 6). fs is a read-only helper over the new
@@ -660,7 +661,7 @@ func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
 // found. The owner is read off the block's own entries: "." in a first
 // block, else the base path of an entry still there, else of a removed one
 // whose bytes the block still holds. It returns how many blocks it read, and
-// false when there were more than maxDirentScan to read and it read none.
+// false when there were more than its bound to read and it read none.
 func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs map[string]bool) (int, bool, error) {
 	if g.BlockSize == 0 || len(dirty) == 0 {
 		return 0, true, nil
@@ -713,7 +714,27 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 			todo = append(todo, b)
 		}
 	}
-	if len(todo) > maxDirentScan {
+	// The bound grows with the change: a commit of many new directories
+	// (an image layer unpacked) dirties a directory block for each, and
+	// each is a candidate too. A bound of 0 or less (tests) reads none.
+	limit := maxDirentScan
+	if limit > 0 {
+		limit += len(cands)
+	}
+	if len(todo) > limit {
+		// Allocations across many groups dirty each one's bitmaps and
+		// descriptor block. Those are found by reading every descriptor,
+		// so only when the scan would otherwise give up.
+		meta := bm.metadata()
+		kept := todo[:0]
+		for _, b := range todo {
+			if !meta.has(b) {
+				kept = append(kept, b)
+			}
+		}
+		todo = kept
+	}
+	if len(todo) > limit {
 		return 0, false, nil
 	}
 	// The blocks go a batch at a time: each batch's blocks are parsed, the

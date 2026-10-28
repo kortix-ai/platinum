@@ -202,15 +202,27 @@ func TestBuildDeltaHugeDirectory(t *testing.T) {
 }
 
 // Random churn: every commit's delta, and a full diff of it, index what a
-// full walk does.
+// full walk does, and no commit falls back to the full diff. One seed runs
+// with a dirent scan bound small enough that only skipping freed blocks
+// keeps its commits deltas.
 func TestBuildDeltaRandomChurn(t *testing.T) {
-	seeds := []int64{1, 2, 3, 4}
+	type run struct {
+		seed int64
+		scan int
+	}
+	runs := []run{{1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 32}}
 	commits := 25
 	if testing.Short() {
-		seeds, commits = seeds[:1], 8
+		runs, commits = []run{runs[0], runs[4]}, 8
 	}
-	for _, seed := range seeds {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+	for _, rn := range runs {
+		seed := rn.seed
+		t.Run(fmt.Sprintf("%d scan=%d", seed, rn.scan), func(t *testing.T) {
+			if rn.scan > 0 {
+				old := maxDirentScan
+				maxDirentScan = rn.scan
+				t.Cleanup(func() { maxDirentScan = old })
+			}
 			rng := rand.New(rand.NewSource(seed))
 			r := newDeltaRigSized(t, 256<<20, 0)
 			r.checkFullDiff = true
@@ -254,6 +266,16 @@ func TestBuildDeltaRandomChurn(t *testing.T) {
 					}
 				}
 			}
+			empty := func(d string) bool {
+				for _, m := range []map[string]bool{files, dirs} {
+					for k := range m {
+						if k != "" && ParentOf(k) == d {
+							return false
+						}
+					}
+				}
+				return true
+			}
 			var linked []string
 			for c := 0; c < commits; c++ {
 				r.commit(fmt.Sprintf("commit %d", c), func(fs *Volfs) {
@@ -270,7 +292,7 @@ func TestBuildDeltaRandomChurn(t *testing.T) {
 						n++
 						dir := pick(dirs)
 						name := Join(dir, fmt.Sprintf("n%d", n))
-						switch op := rng.Intn(10); {
+						switch op := rng.Intn(12); {
 						case op < 3:
 							if rng.Intn(3) == 0 {
 								mkdata(r, fs, name, uint64(1+rng.Intn(64)))
@@ -314,6 +336,41 @@ func TestBuildDeltaRandomChurn(t *testing.T) {
 							_, err := fs.Mknod(name, Attrs{Mode: syscall.S_IFCHR})
 							r.must(err)
 							files[name] = true
+						case op < 10:
+							// mv onto an existing file (an atomic replace), and a
+							// create that can take the freed inode.
+							src, dst := pick(files), pick(files)
+							if src == "" || src == dst {
+								break
+							}
+							r.must(fs.Remove(dst, false))
+							r.must(fs.Rename(src, dst))
+							delete(files, src)
+							mkfile(r, fs, name)
+							files[name] = true
+						case op < 11:
+							// mv an empty directory onto another.
+							var ds []string
+							for k := range dirs {
+								if k != "" && empty(k) {
+									ds = append(ds, k)
+								}
+							}
+							sort.Strings(ds)
+							if len(ds) < 2 {
+								break
+							}
+							i := rng.Intn(len(ds))
+							j := (i + 1 + rng.Intn(len(ds)-1)) % len(ds)
+							src, dst := ds[i], ds[j]
+							r.must(fs.Remove(dst, false))
+							r.must(fs.Rename(src, dst))
+							delete(dirs, src)
+							if dir == src {
+								name = Join(dst, BaseOf(name))
+							}
+							mkdir(r, fs, name)
+							dirs[name] = true
 						default:
 							if p := pick(files); p != "" {
 								links = append(links, p, name)
@@ -339,6 +396,11 @@ func TestBuildDeltaRandomChurn(t *testing.T) {
 						debugfs(r, reqs...)
 					}
 				})
+			}
+			for i, st := range r.stats {
+				if st.FullRescan {
+					t.Errorf("commit %d fell back to a full rescan: %+v", i, st)
+				}
 			}
 		})
 	}
