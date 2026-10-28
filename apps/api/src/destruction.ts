@@ -184,6 +184,10 @@ export const DESTROY_SITES = {
   },
 
   // ── SAFE: some other table ────────────────────────────────────────────────
+  'scratch-disk-row-deleted': {
+    file: 'scratchDisk.ts', sites: 2, safety: 'not-a-sandbox',
+    why: 'marks sandbox_scratch_disks rows of sandboxes already deleted as deleted (billing bookkeeping); touches no sandbox row, and a scratch disk is never saved or backed up (ptxp-v2: rebuildable data).',
+  },
   'org-tombstone-upsert': {
     file: 'auth/index.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'writes org_tombstones.deleted_at; touches no sandbox row.',

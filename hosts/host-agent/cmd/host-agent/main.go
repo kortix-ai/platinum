@@ -2083,7 +2083,7 @@ func heartbeatLoop(ctx context.Context) {
 			// Scratch files this host should delete (scratch_disk.go); absent
 			// from a control plane that predates them, or when it had no opinion.
 			ScratchDrop []string `json:"scratchDrop"`
-			Warm          []struct {
+			Warm        []struct {
 				TemplateID    string `json:"templateId"`
 				ManifestS3Key string `json:"manifestS3Key"`
 				TotalSize     int64  `json:"totalSizeBytes"`

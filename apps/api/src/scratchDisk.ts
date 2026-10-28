@@ -282,6 +282,7 @@ export async function markScratchEvicted(hostId: string, sandboxIds: string[], e
  *    report (reconcileScratchReport).
  */
 export async function sweepScratchDisks(ex: Ex = db): Promise<{ deleted: number; hostDown: number }> {
+  // DESTROY(scratch-disk-row-deleted)
   const deleted = await ex.execute(sql`
     UPDATE sandbox_scratch_disks d SET state = 'deleted', allocated_bytes = 0, updated_at = now()
       FROM (SELECT d2.id FROM sandbox_scratch_disks d2 LEFT JOIN sandboxes s ON s.id = d2.id
