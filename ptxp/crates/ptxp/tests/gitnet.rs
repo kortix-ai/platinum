@@ -24,7 +24,7 @@ struct Fx {
 fn real_git() -> PathBuf {
     let path = std::env::var_os("PATH").unwrap_or_default();
     // Never a safety-net wrapper already on PATH (a run of these tests through one).
-    std::env::split_paths(&path).map(|d| d.join("git")).find(|p| p.is_file() && !std::fs::read(p).is_ok_and(|b| b.windows(28).any(|w| w == b"ptxp: git with a safety net"))).expect("git on PATH")
+    std::env::split_paths(&path).map(|d| d.join("git")).find(|p| p.is_file() && !std::fs::read(p).is_ok_and(|b| { let m: &[u8] = b"ptxp: git with a safety net"; b.windows(m.len()).any(|w| w == m) })).expect("git on PATH")
 }
 
 impl Fx {
