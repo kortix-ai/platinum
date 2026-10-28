@@ -272,6 +272,7 @@ def launch(config, identifier, config_path, frozen_root):
     subprocess.run(["systemd-run", "--quiet", "--collect", "--no-block", "--unit=" + unit_name(identifier),
                     "--property=RuntimeMaxSec=86400", "--property=Restart=no", "--property=TimeoutStopSec=30",
                     "--property=KillMode=control-group", "--property=UMask=0077",
+                    f"--property=ConditionPathExists=!{job_path(config, identifier) / 'execute-claim.json'}",
                     "--", "/usr/bin/python3", str(worker), "execute", "--job", identifier,
                     "--config", str(Path(config_path).resolve())],
                    check=True, capture_output=True, timeout=30)
@@ -711,6 +712,7 @@ def execute(config, identifier, *, backend_factory=NativeBackend, clock=time.tim
             else:
                 manifest["performance_blocker"] = "reference_unavailable"
         for entry in jobs:
+            entry["spec"]["coordinator_unit"] = unit_name(identifier) + ".service"
             if pin is not None and entry["native"]:
                 entry["spec"]["benchmark_pin_id"] = pin["pin_id"]
             entry["spec"] = backend.validate(entry["spec"])

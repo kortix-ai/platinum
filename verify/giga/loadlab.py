@@ -158,6 +158,22 @@ def _unit_active(rid):
     return r.stdout.strip() in ("active", "activating", "deactivating")
 
 
+def _coordinator_active(unit):
+    """A missing owner cancels its queue; a failed observation must not invent cancellation."""
+    try:
+        result = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    state = result.stdout.strip()
+    if result.returncode not in (0, 3, 4):
+        return None
+    if state in ("active", "activating", "reloading"):
+        return True
+    if state in ("inactive", "failed", "deactivating", "maintenance", "unknown"):
+        return False
+    return None
+
+
 def _run_record(rid):
     d = run_dir(rid)
     if not d:
@@ -365,6 +381,7 @@ def launch(rid, spec):
     rt = (int(spec.get("wait_s", 1800)) + eng.MAX_BASELINE_S + int(spec.get("warmup_s", 30))
           + int(spec["duration_s"]) + int(spec.get("recovery_s", 0)) + 900)
     here = os.path.dirname(GIGA)   # the runner runs THIS checkout's code (a second instance runs its own)
+    coordinator = spec.get("coordinator_unit")
     cmd = ["systemd-run", f"--unit=giga-loadlab-{rid}", "--collect",
            "--property=EnvironmentFile=-/etc/bench-suite.env",
            f"--setenv=GIGA_TARGETS={os.environ.get('GIGA_TARGETS', '/opt/giga/targets.json')}",
@@ -373,6 +390,7 @@ def launch(rid, spec):
            *([f"--setenv=GIGA_SOURCE_SHA256={os.environ['GIGA_SOURCE_SHA256']}"] if os.environ.get("GIGA_SOURCE_SHA256") else []),
            f"--property=RuntimeMaxSec={rt}", "--property=KillSignal=SIGINT", f"--property=TimeoutStopSec={STOP_TIMEOUT_S}",
            f"--property=WorkingDirectory={here}",
+           *([f"--property=BindsTo={coordinator}", f"--property=After={coordinator}"] if coordinator else []),
            f"--property=StandardOutput=append:{d}/runner.log", f"--property=StandardError=append:{d}/runner.log",
            *(["/usr/bin/env", f"GIGA_SDK_DIR={os.environ['GIGA_SDK_DIR']}"] if os.environ.get("GIGA_SDK_DIR") else []),
            "/usr/bin/python3", "-u", GIGA, "loadlab-run", "--spec", f"{d}/spec.json", "--id", rid]
@@ -391,12 +409,30 @@ def schedule_once():
     with SCHED_LOCK:
         runs = list(reversed(list_runs(300)))  # oldest first
         active = {r["target"] for r in runs if r["state"] in ACTIVE}
+        coordinators = {}
         for r in runs:
-            if r["state"] == "queued" and r["target"] not in active:
-                spec = _read(os.path.join(ROOT, r["id"], "spec.json"))
-                if spec:
-                    launch(r["id"], spec)
-                    active.add(r["target"])
+            if r["state"] != "queued":
+                continue
+            spec = _read(os.path.join(ROOT, r["id"], "spec.json"))
+            if not spec:
+                continue
+            coordinator = spec.get("coordinator_unit")
+            if coordinator:
+                if coordinator not in coordinators:
+                    coordinators[coordinator] = _coordinator_active(coordinator)
+                if coordinators[coordinator] is False:
+                    path = os.path.join(ROOT, r["id"], "status.json")
+                    status = _read(path, {}) or {}
+                    if status.get("state") == "queued":
+                        status.update(state="stopped", ended=time.time(),
+                                      error="coordinator ended before this run started")
+                        _write(path, status)
+                    continue
+                if coordinators[coordinator] is not True:
+                    continue
+            if r["target"] not in active:
+                launch(r["id"], spec)
+                active.add(r["target"])
 
 
 # ============================================================================= recovery

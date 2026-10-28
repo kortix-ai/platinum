@@ -234,6 +234,12 @@ def validate(spec, *, planning=False):
                                                  has_load=bool(load), planning=planning)
         except ValueError as exc:
             raise SpecError(str(exc)) from exc
+    if "coordinator_unit" in spec:
+        coordinator = spec["coordinator_unit"]
+        if (not isinstance(coordinator, str) or len(coordinator) > 255
+                or not re.fullmatch(r"platinum-pr-bench-pr-[1-9][0-9]*-[0-9a-f]{40}\.service", coordinator)):
+            raise SpecError("coordinator_unit must name a PR benchmark coordinator service")
+        extra["coordinator_unit"] = coordinator
     clean = {"target": target, "duration_s": duration, "warmup_s": warmup, "wait_s": wait_s, "reps": reps,
              "label": label, "load": load, "workflows": wfs, "checks": chks, "dangerous": dangerous_ok,
              "recovery_s": recovery, **({"scenario_id": scenario_id} if scenario_id is not None else {}),

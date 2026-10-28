@@ -293,5 +293,71 @@ class ReadOnlyHTTPTests(unittest.TestCase):
             self.assertEqual(self.snapshot(), before)
 
 
+class CoordinatorQueueOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(patch.object(loadlab, "ROOT", str(self.root)))
+        self.stack.enter_context(patch.object(loadlab, "READ_ONLY", False))
+        self.dead = "platinum-pr-bench-pr-100-" + "a" * 40 + ".service"
+        self.live = "platinum-pr-bench-pr-101-" + "b" * 40 + ".service"
+        self.spec = {"target": "lane", "duration_s": 30, "workflows": [],
+                     "checks": [], "load": [{"gen": "C8", "intensity": 0.3}]}
+
+    def queued(self, rid, coordinator):
+        spec, _ = eng.validate({**self.spec, "coordinator_unit": coordinator}, planning=True)
+        directory = self.root / rid
+        directory.mkdir()
+        (directory / "spec.json").write_text(json.dumps(spec))
+        (directory / "status.json").write_text(json.dumps({"id": rid, "state": "queued"}))
+        return directory / "status.json"
+
+    def test_dead_owner_cancels_its_whole_queue_without_touching_other_runs(self):
+        cancelled = [self.queued("ll-dead-a", self.dead), self.queued("ll-dead-b", self.dead)]
+        waiting = self.queued("ll-other-owner", self.live)
+        active = self.root / "ll-active"
+        active.mkdir()
+        (active / "spec.json").write_text(json.dumps(self.spec))
+        (active / "status.json").write_text('{"id":"ll-active","state":"running"}')
+        failed = self.root / "ll-failed"
+        failed.mkdir()
+        (failed / "spec.json").write_text(json.dumps(self.spec))
+        (failed / "status.json").write_text('{"id":"ll-failed","state":"failed","error":"original failure"}')
+        protected = {path: path.read_bytes() for path in
+                     (waiting, active / "status.json", failed / "status.json")}
+        with patch.object(loadlab, "_unit_active", return_value=True), \
+                patch.object(loadlab.subprocess, "run", side_effect=lambda args, **kwargs:
+                             SimpleNamespace(returncode=0 if args[-1] == self.live else 3,
+                                             stdout="active\n" if args[-1] == self.live else "inactive\n")), \
+                patch.object(loadlab, "launch", side_effect=AssertionError("no run may start")):
+            loadlab.schedule_once()
+        for path in cancelled:
+            status = json.loads(path.read_text())
+            self.assertEqual(status["state"], "stopped")
+            self.assertIn("coordinator", status["error"])
+        for path, original in protected.items():
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_unavailable_manager_neither_cancels_nor_dispatches_owned_work(self):
+        status = self.queued("ll-manager-unavailable", self.dead)
+        original = status.read_bytes()
+        with patch.object(loadlab.subprocess, "run", side_effect=OSError("manager unavailable")), \
+                patch.object(loadlab, "launch", side_effect=AssertionError("ownership is unknown")):
+            loadlab.schedule_once()
+        self.assertEqual(status.read_bytes(), original)
+
+    def test_arbitrary_or_malformed_owner_cannot_become_a_service_dependency(self):
+        for owner in ("sshd.service", self.dead + "\n", None, {"unit": self.dead}):
+            with self.subTest(owner=owner), self.assertRaises(eng.SpecError):
+                eng.validate({**self.spec, "coordinator_unit": owner}, planning=True)
+
+    def test_operational_ownership_does_not_change_workload_comparability(self):
+        baseline, _ = eng.validate(self.spec, planning=True)
+        owned, _ = eng.validate({**self.spec, "coordinator_unit": self.live}, planning=True)
+        self.assertEqual(eng.scenarios.configuration_signature(baseline),
+                         eng.scenarios.configuration_signature(owned))
+
+
 if __name__ == "__main__":
     unittest.main()

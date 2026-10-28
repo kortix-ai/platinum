@@ -77,6 +77,14 @@ a pin later. Runtime identity alone does not qualify an optimization score.
   the final bank exists; aggregate observations never invent qualified IDs or
   passing counts. Once post-exit recovery is final, missing or malformed artifacts
   finish `INVALID`/`FAIL` rather than waiting until the coordinator deadline.
+- Every PR job carries its exact `coordinator_unit` as operational metadata,
+  outside the workload fingerprint. Engine units use `BindsTo` and `After`: an
+  owner stop, failure or exit stops its children through the existing cleanup
+  path. An inactive owner cancels only its queued runs; unavailable manager
+  state leaves them queued without dispatch. The manager also checks the
+  immutable execution claim before starting an owner, preventing late
+  dependencies from re-entering a claimed attempt. Unowned manual runs are
+  unchanged; normal completion still requires final post-exit cleanup evidence.
 - The bounded worker outlives GitHub's job; scheduled collection updates one
   source-specific PR comment and commit statuses. Old-source results never
   bless a new PR head. The comment links the exact Actions evidence.
