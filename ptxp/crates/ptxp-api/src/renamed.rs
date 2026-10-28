@@ -90,6 +90,42 @@ pub fn follow_in(dir: &Path, from: &str, to: &str) {
     }
 }
 
+/// As dev on the machine after a rename (HOME is dev's): the session
+/// records move to the new name (running sessions follow it by themselves:
+/// ptxp-term `record::current`), and the report under the old name leaves
+/// the shared home. A tmux there takes the new name for its titles. No
+/// link is left under the old name: the home volume merges a path that
+/// changed from a folder to a link into a `(conflict …)` copy.
+pub fn dev_script(from: &str, to: &str) -> String {
+    let (f, t) = (super::exec::sh_quote(from), super::exec::sh_quote(to));
+    format!(
+        r#"d=$HOME/.pt/sessions; o={f}; n={t}
+[ -L "$d/$n" ] && rm -f "$d/$n"
+if [ -d "$d/$o" ] && [ ! -L "$d/$o" ]; then
+  if [ -e "$d/$n" ]; then
+    for x in "$d/$o"/*; do [ -e "$x" ] && mv -n "$x" "$d/$n"/; done
+    rm -rf "$d/$o"
+  else
+    mv "$d/$o" "$d/$n"
+  fi
+fi
+rm -f "$HOME/.pt/boxes/$o.json"
+command -v tmux >/dev/null 2>&1 && tmux set-environment -g PT_BOX "$n" 2>/dev/null
+true"#
+    )
+}
+
+/// Root on the machine after a rename: its name file (`$PT_BOX` for new
+/// shells and each prompt, its context, notifications), then [`dev_script`].
+pub fn on_box_script(from: &str, to: &str) -> String {
+    format!(
+        "printf %s {t} > {file} && chmod 644 {file}\nsu dev -s /bin/sh -c {dev} 2>/dev/null || true",
+        t = super::exec::sh_quote(to),
+        file = spec::BOX_NAME_FILE,
+        dev = super::exec::sh_quote(&format!("HOME=/home/dev; {}", dev_script(from, to))),
+    )
+}
+
 fn read_name(p: &Path) -> Option<String> {
     std::fs::read_to_string(p).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }

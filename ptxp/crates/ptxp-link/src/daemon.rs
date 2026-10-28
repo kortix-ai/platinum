@@ -392,6 +392,13 @@ exit 1
     )
 }
 
+/// Root on the box: its name file says `name` (a machine renamed while it
+/// slept, or from the web page, takes the name the next time it links).
+pub(crate) fn name_script(name: &str) -> String {
+    let (n, f) = (ptxp_api::exec::sh_quote(name), ptxp_api::spec::BOX_NAME_FILE);
+    format!("[ \"$(cat {f} 2>/dev/null)\" = {n} ] || {{ [ -d \"$(dirname {f})\" ] && printf %s {n} > {f} && chmod 644 {f}; }} || true")
+}
+
 /// The line [`secret_script`] prints the secret it made on.
 const SECRET_LINE: &str = "ptxp-link-secret ";
 
@@ -428,7 +435,7 @@ pub async fn prepare(ctx: &Ctx, b: &DevBox, span: &mut ptxp_api::metrics::Span) 
     let agent = async {
         // A managed process, not an exec: the box reaps whatever an exec
         // started (setsid or not) when it answers, the agent included.
-        let script = format!("{}\n{}", secret_script(&tmp), prepare_script(&tmp));
+        let script = format!("{}\n{}\n{}", name_script(&b.name), secret_script(&tmp), prepare_script(&tmp));
         let r = exec::run_long(ctx, b, &script, &|_| {}, Duration::from_secs(30)).await?;
         if !r.ok() {
             return Err(anyhow::Error::new(CliError::new(format!("the link agent did not start on {}: {}", b.name, r.tail(300)))));
@@ -2055,8 +2062,17 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                 let cur = id.lock().unwrap().clone();
                 match boxes::get(ctx, &cur).await {
                     Ok(nb) if !nb.name.is_empty() && nb.name != s.label() => {
+                        let from = s.label();
                         if !rekey(&s, &keys, &dir, &nb.name, started_as.as_deref(), &cur) {
                             return;
+                        }
+                        // The machine takes its name too (a rename on the web
+                        // page or another computer never reached it).
+                        if nb.state == BoxState::Running {
+                            let script = ptxp_api::renamed::on_box_script(&from, &nb.name);
+                            if let Err(e) = ptxp_api::exec::exec(ctx, &nb, &script, Duration::from_secs(20)).await {
+                                log(&format!("{} did not take its new name now ({e}): it does when the link next prepares", nb.name));
+                            }
                         }
                         break;
                     }

@@ -37,42 +37,6 @@ fn here() -> Option<String> {
     std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()).or_else(|| std::fs::read_to_string(spec::BOX_NAME_FILE).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
-/// As dev on the machine after a rename (HOME is dev's): the session
-/// records move to the new name (running sessions follow it by themselves:
-/// ptxp-term `record::current`), and the report under the old name leaves
-/// the shared home. A tmux there takes the new name for its titles. No
-/// link is left under the old name: the home volume merges a path that
-/// changed from a folder to a link into a `(conflict …)` copy.
-pub fn dev_script(from: &str, to: &str) -> String {
-    let (f, t) = (exec::sh_quote(from), exec::sh_quote(to));
-    format!(
-        r#"d=$HOME/.pt/sessions; o={f}; n={t}
-[ -L "$d/$n" ] && rm -f "$d/$n"
-if [ -d "$d/$o" ] && [ ! -L "$d/$o" ]; then
-  if [ -e "$d/$n" ]; then
-    for x in "$d/$o"/*; do [ -e "$x" ] && mv -n "$x" "$d/$n"/; done
-    rm -rf "$d/$o"
-  else
-    mv "$d/$o" "$d/$n"
-  fi
-fi
-rm -f "$HOME/.pt/boxes/$o.json"
-command -v tmux >/dev/null 2>&1 && tmux set-environment -g PT_BOX "$n" 2>/dev/null
-true"#
-    )
-}
-
-/// Root on the machine after a rename: its name file (`$PT_BOX` for new
-/// shells and each prompt, its context, notifications), then [`dev_script`].
-pub fn on_box_script(from: &str, to: &str) -> String {
-    format!(
-        "printf %s {t} > {file} && chmod 644 {file}\nsu dev -s /bin/sh -c {dev} 2>/dev/null || true",
-        t = exec::sh_quote(to),
-        file = spec::BOX_NAME_FILE,
-        dev = exec::sh_quote(&format!("HOME=/home/dev; {}", dev_script(from, to))),
-    )
-}
-
 /// Renames and follows: this computer's files ([`ptxp_api::renamed`]), the
 /// link (re-keyed in place: nothing it carries drops), and the machine's
 /// own name file, session records and context.
@@ -81,10 +45,13 @@ async fn do_rename(c: &Ctx, b: &DevBox, to: &str) -> anyhow::Result<DevBox> {
     let linked = daemon::running(&b.name);
     let out = boxes::rename(c, b, to).await?;
     ptxp_api::renamed::follow(&b.name, to);
+    let mut rekeyed = false;
     if linked {
         if to.starts_with(spec::RETIRED_PREFIX) {
             let _ = daemon::stop(&b.name);
-        } else if !(daemon::ask_rekey(&b.name) && became(to, Duration::from_secs(8)).await) {
+        } else if daemon::ask_rekey(&b.name) && became(to, Duration::from_secs(8)).await {
+            rekeyed = true;
+        } else {
             // Another build's daemon (a SIGUSR1 would end it), or it did
             // not answer: restarted under the new name.
             let _ = daemon::stop(&b.name);
@@ -93,10 +60,11 @@ async fn do_rename(c: &Ctx, b: &DevBox, to: &str) -> anyhow::Result<DevBox> {
             }
         }
     }
-    if out.is_running() {
-        // Best effort: a machine that cannot be reached now gets its name
-        // at its next setup.
-        let _ = exec::exec(c, &out, &on_box_script(&b.name, to), Duration::from_secs(20)).await;
+    // The re-keyed link does this itself (as it does for a rename made
+    // elsewhere); without one, here. Best effort: a machine that cannot be
+    // reached now gets its name when its link next prepares.
+    if out.is_running() && !rekeyed {
+        let _ = exec::exec(c, &out, &ptxp_api::renamed::on_box_script(&b.name, to), Duration::from_secs(20)).await;
     }
     Ok(out)
 }
@@ -251,9 +219,9 @@ mod tests {
 
     #[test]
     fn the_machine_takes_its_new_name() {
-        let n = std::process::Command::new("/bin/sh").arg("-n").arg("-c").arg(on_box_script("main2", "marko")).output().unwrap();
+        let n = std::process::Command::new("/bin/sh").arg("-n").arg("-c").arg(ptxp_api::renamed::on_box_script("main2", "marko")).output().unwrap();
         assert!(n.status.success(), "{}", String::from_utf8_lossy(&n.stderr));
-        let s = on_box_script("main2", "marko");
+        let s = ptxp_api::renamed::on_box_script("main2", "marko");
         assert!(s.starts_with("printf %s 'marko' > /etc/pt-experience/box && chmod 644 /etc/pt-experience/box\nsu dev -s /bin/sh -c "), "{s}");
 
         let d = tempfile::tempdir().unwrap();
@@ -264,26 +232,26 @@ mod tests {
         std::fs::create_dir_all(home.join(".pt/boxes")).unwrap();
         std::fs::write(home.join(".pt/boxes/main2.json"), "{}").unwrap();
         std::fs::write(home.join(".pt/boxes/other.json"), "{}").unwrap();
-        assert!(sh(&dev_script("main2", "marko"), home).status.success());
+        assert!(sh(&ptxp_api::renamed::dev_script("main2", "marko"), home).status.success());
         assert!(sessions.join("marko/tab-a.json").is_file(), "the records moved");
         assert!(!sessions.join("main2").exists(), "nothing left under the old name (no link: the home would merge it into a conflict copy)");
         assert!(!home.join(".pt/boxes/main2.json").exists() && home.join(".pt/boxes/other.json").exists());
         // Again: nothing moves twice.
-        assert!(sh(&dev_script("main2", "marko"), home).status.success());
+        assert!(sh(&ptxp_api::renamed::dev_script("main2", "marko"), home).status.success());
         assert!(sessions.join("marko/tab-a.json").is_file());
         // An older holder wrote under the old name meanwhile: merged in, never over a newer record.
         std::fs::create_dir_all(sessions.join("main2")).unwrap();
         std::fs::write(sessions.join("main2/tab-b.json"), "{}").unwrap();
         std::fs::write(sessions.join("main2/tab-a.json"), "old").unwrap();
-        assert!(sh(&dev_script("main2", "marko"), home).status.success());
+        assert!(sh(&ptxp_api::renamed::dev_script("main2", "marko"), home).status.success());
         assert!(sessions.join("marko/tab-b.json").is_file());
         assert_eq!(std::fs::read_to_string(sessions.join("marko/tab-a.json")).unwrap(), "{}", "the newer record stays");
         assert!(!sessions.join("main2").exists());
         // And back.
-        assert!(sh(&dev_script("marko", "main2"), home).status.success());
+        assert!(sh(&ptxp_api::renamed::dev_script("marko", "main2"), home).status.success());
         assert!(sessions.join("main2/tab-a.json").is_file() && !sessions.join("marko").exists());
         // A machine with no records yet: nothing to do.
-        assert!(sh(&dev_script("fresh", "new"), home).status.success());
+        assert!(sh(&ptxp_api::renamed::dev_script("fresh", "new"), home).status.success());
         assert!(!sessions.join("new").exists());
     }
 

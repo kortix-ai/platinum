@@ -2539,3 +2539,17 @@ async fn a_rename_in_case_only_keeps_the_link() {
     assert!(names.iter().any(|n| n == "link-Marko.term") && names.iter().any(|n| n == "link-Marko.pid"), "{names:?}");
     assert!(!names.iter().any(|n| n.starts_with("link-marko.")), "{names:?}");
 }
+
+#[test]
+fn a_link_writes_the_machines_name_when_it_differs() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("box");
+    let script = daemon::name_script("marko").replace(ptxp_api::spec::BOX_NAME_FILE, &f.display().to_string());
+    std::fs::write(&f, "main2").unwrap();
+    let run = || std::process::Command::new("/bin/sh").arg("-c").arg(&script).status().unwrap();
+    assert!(run().success());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "marko");
+    assert!(run().success(), "the same name: nothing to do");
+    let n = std::process::Command::new("/bin/sh").arg("-n").arg("-c").arg(daemon::name_script("x")).status().unwrap();
+    assert!(n.success());
+}
