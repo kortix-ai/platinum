@@ -5790,6 +5790,15 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	if spec := scratchDiskSpec(sandboxID, blkQueues); spec != "" {
 		diskArgs = append(diskArgs, spec)
 	}
+	// Per-sandbox speed limits (vm_ratelimit.go, PT_VM_*): on the guest disks
+	// above and the NIC below, never on the module disk or the vsock. All off
+	// leaves every spec exactly as built.
+	rateLimits := vmRateLimitsFromEnv()
+	if rateLimits.enabled() {
+		log.Printf("[host-agent] %s boot with rate limits: net=%d Mb/s each way, disk=%d MB/s %d IOPS each (0 = unlimited)",
+			sandboxID, rateLimits.NetMbps, rateLimits.DiskMBps, rateLimits.DiskIOPS)
+	}
+	diskArgs = withDiskRateLimits(diskArgs, rateLimits)
 	if spec := guestKmodDiskSpec(); spec != "" {
 		diskArgs = append(diskArgs, spec) // guestkmod_disk.go
 	}
@@ -5864,7 +5873,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// shared=on required for snapshot/restore. mergeable=on (KSM) was
 		// silently accepted in v51 but v52 rejects with InvalidSharedMemoryWithMergeable.
 		"--memory", chMemoryArg(ramMb, liveBoot),
-		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),
+		"--net", chNetSpec(tapName, mac, rateLimits),
 		"--serial", serialArg, "--console", "off",
 		"--seccomp", "true",
 	)
