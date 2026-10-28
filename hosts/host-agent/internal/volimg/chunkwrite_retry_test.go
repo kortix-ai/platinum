@@ -211,3 +211,70 @@ func TestChunkedStoredBreaker(t *testing.T) {
 	}
 	f.check(t, st)
 }
+
+// latentCatalog answers every claim correctly, after delay: a catalog that
+// is slow but never past the client's timeout, which claimFailMax cannot see.
+type latentCatalog struct {
+	*memCatalog
+	delay          time.Duration
+	claims, stored atomic.Int64
+	maxClaim       atomic.Int64
+}
+
+func (c *latentCatalog) Claim(ctx context.Context, org, vol, upload string, chunks []CatalogChunk, gone []SHA) ([]CatalogEntry, error) {
+	c.claims.Add(1)
+	for {
+		m := c.maxClaim.Load()
+		if int64(len(chunks)) <= m || c.maxClaim.CompareAndSwap(m, int64(len(chunks))) {
+			break
+		}
+	}
+	time.Sleep(c.delay)
+	return c.memCatalog.Claim(ctx, org, vol, upload, chunks, gone)
+}
+
+func (c *latentCatalog) Stored(ctx context.Context, org, vol, upload string, refs []ChunkRef) error {
+	c.stored.Add(1)
+	time.Sleep(c.delay)
+	return c.memCatalog.Stored(ctx, org, vol, upload, refs)
+}
+
+// main2, 2026-10-28: a backlog of thousands of chunks behind a catalog
+// that answers every claim slowly. The write asks in claims of at most
+// catalogClaimMax, stops asking once it has spent catalogBudget on claims
+// (and on reports), and stores the rest without it: its time is bounded by
+// the budget, not by claims x latency. Every block reads back.
+func TestChunkedBacklogBehindSlowCatalog(t *testing.T) {
+	old := catalogBudget
+	catalogBudget = 300 * time.Millisecond
+	t.Cleanup(func() { catalogBudget = old })
+	f := newRetryFixture(48<<20, 4)
+	small := NewChunker(CDCParams{Min: 256, Avg: 1024, Max: 4096}) // tens of thousands of chunks
+	cat := &latentCatalog{memCatalog: newMemCatalog(), delay: 50 * time.Millisecond}
+	st := NewMemStore()
+	t0 := time.Now()
+	res, err := f.write(context.Background(), st, cat, small, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	took := time.Since(t0)
+	if res.NewChunks < 20_000 {
+		t.Fatalf("only %d chunks: not a backlog", res.NewChunks)
+	}
+	if m := cat.maxClaim.Load(); m > catalogClaimMax {
+		t.Fatalf("a claim of %d chunks, max %d", m, catalogClaimMax)
+	}
+	unbounded := time.Duration((res.NewChunks+catalogClaimMax-1)/catalogClaimMax) * cat.delay
+	// The budget, plus the one claim and the (Parallel=1) report that cross it.
+	if n := cat.claims.Load(); time.Duration(n)*cat.delay > catalogBudget+cat.delay {
+		t.Fatalf("%d claims (%s) past a %s budget", n, time.Duration(n)*cat.delay, catalogBudget)
+	}
+	if n := cat.stored.Load(); time.Duration(n)*cat.delay > catalogBudget+cat.delay {
+		t.Fatalf("%d reports past a %s budget", n, catalogBudget)
+	}
+	if cat.claims.Load() == 0 || cat.stored.Load() == 0 {
+		t.Fatal("the catalog was never asked")
+	}
+	f.check(t, st)
+	t.Logf("%d chunks, %d packs in %s: %d claims, %d reports (unbounded claims alone: %s)", res.NewChunks, res.Packs, took.Round(time.Millisecond), cat.claims.Load(), cat.stored.Load(), unbounded)
+}

@@ -105,8 +105,12 @@ type ChunkedResult struct {
 }
 
 const (
-	chunkBatchBytes  = 32 << 20
-	catalogClaimMax  = 4096
+	chunkBatchBytes = 32 << 20
+	// catalogClaimMax: chunks per claim. The catalog reads about one cold
+	// index page per chunk, so a claim of 4096 (a 32 MiB batch of small
+	// files cuts ~2800) ran past the client's timeout on a busy database
+	// (2026-10-28) and lost the whole batch's answers; 256 answer within it.
+	catalogClaimMax  = 256
 	pendingPollEvery = 300 * time.Millisecond
 	// claimFailMax: catalog calls (claims, or Stored reports) that fail in a
 	// row before a write stops making them. A catalog that times out costs
@@ -115,6 +119,14 @@ const (
 	// its deadline waiting on it. Known carries stored chunks to the retry.
 	claimFailMax = 2
 )
+
+// catalogBudget bounds the time one write spends waiting on the catalog,
+// claims and reports apart. A catalog that answers slowly but within its
+// timeout never trips claimFailMax, and a large commit asks it once per
+// batch on the planner's path: main2's 34 GB backlog (2026-10-28) spent
+// ~10 s a batch on it, ~1000 batches, and no try finished. Past the budget
+// the write stores what is left without asking; the catalog is a hint.
+var catalogBudget = 60 * time.Second
 
 type chunkWriter struct {
 	w   *ChunkedWrite
@@ -130,6 +142,8 @@ type chunkWriter struct {
 	plan    *ChunkPlan
 	// claimFails: claims failed in a row (the planner's goroutine only).
 	claimFails int
+	// claimSpent: time spent in claims (the planner's goroutine only).
+	claimSpent time.Duration
 
 	batch      []batchChunk
 	batchBytes int
@@ -142,6 +156,8 @@ type chunkWriter struct {
 	catErrs atomic.Int64
 	// storedFails: Stored reports failed in a row, across uploads.
 	storedFails atomic.Int64
+	// storedSpent: nanoseconds spent in Stored reports, across uploads.
+	storedSpent atomic.Int64
 	// uploadedBytes: pack bytes, counted as the uploads seal them.
 	uploadedBytes atomic.Int64
 }
@@ -271,9 +287,14 @@ func (cw *chunkWriter) claim(req []CatalogChunk) map[SHA]CatalogEntry {
 	if cw.w.Catalog == nil {
 		return out
 	}
-	for len(req) > 0 && cw.claimFails < claimFailMax {
+	for len(req) > 0 && cw.claimFails < claimFailMax && cw.claimSpent < catalogBudget {
 		n := min(len(req), catalogClaimMax)
+		t0 := time.Now()
 		got, err := cw.w.Catalog.Claim(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, req[:n], cw.goneList())
+		cw.claimSpent += time.Since(t0)
+		if cw.claimSpent >= catalogBudget {
+			cw.w.Logf("chunk catalog: claims took %s of this write; storing the rest without asking it", cw.claimSpent.Round(time.Millisecond))
+		}
 		if err != nil {
 			cw.catErrs.Add(1)
 			cw.claimFails++
@@ -369,8 +390,14 @@ func (cw *chunkWriter) finishPack() {
 		cw.mu.Lock()
 		cw.stored = append(cw.stored, refs...)
 		cw.mu.Unlock()
-		if cw.w.Catalog != nil && cw.storedFails.Load() < claimFailMax {
-			if err := cw.w.Catalog.Stored(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, refs); err != nil {
+		if cw.w.Catalog != nil && cw.storedFails.Load() < claimFailMax && time.Duration(cw.storedSpent.Load()) < catalogBudget {
+			t0 := time.Now()
+			err := cw.w.Catalog.Stored(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, refs)
+			d := int64(time.Since(t0))
+			if after := cw.storedSpent.Add(d); time.Duration(after-d) < catalogBudget && time.Duration(after) >= catalogBudget {
+				cw.w.Logf("chunk catalog: reports took %s of this write; storing the rest without reporting it", catalogBudget)
+			}
+			if err != nil {
 				cw.catErrs.Add(1)
 				cw.w.Logf("chunk catalog: record pack %s: %v", sha, err)
 				if cw.storedFails.Add(1) == claimFailMax {
