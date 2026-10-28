@@ -1530,6 +1530,11 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // ends the row; a live one keeps it for the next start to remount at head.
   if (r.state === 'lost' && row.sbxDeleted) state = 'unmounted';
   const set: Record<string, unknown> = { state, dirtyBytes: Math.max(0, Number(r.dirtyBytes ?? 0)), updatedAt: now, error: r.error ?? null };
+  // An unflushed report is a failed commit: its data is still on the host.
+  // One that says 0 (a host-agent close or stop report that does not carry
+  // the figure) keeps what the row knows; the heartbeat's volSave or the
+  // landing report brings it down once the data is saved.
+  if (r.state === 'unflushed' && !(Number(r.dirtyBytes) > 0)) delete set.dirtyBytes;
   if (r.lastCommitId) set.lastCommitId = r.lastCommitId;
   if (r.lastCommitAt) set.lastCommitAt = new Date(r.lastCommitAt);
   // The host is the authority on what the device serves: after a memory

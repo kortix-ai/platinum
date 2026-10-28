@@ -64,7 +64,7 @@ import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent } from '../vol/hostApi';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { markUnflushedOnDelete } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 
@@ -592,8 +592,11 @@ const HeartbeatBody = z.object({
   // must not fail the beat (volUnflushedList drops it), and neither may a
   // null list: a 400 here stops the whole heartbeat and ages the host out.
   volUnflushed: z.array(z.unknown()).max(10_000).nullable().optional(),
-  // ptxp-v2 P1 work RPO: the single-writer mounts' unsaved age (vol/hostApi.ts hostVolSave).
-  volSave: z.array(z.unknown()).max(10_000).nullable().optional(),
+  // Every writable mount's dirty bytes, and the single-writer mounts' unsaved
+  // age (ptxp-v2 P1 work RPO); vol/hostApi.ts hostVolSave. volSaveAll: the
+  // list holds every mount of the host, so an absent one has nothing unsaved.
+  volSave: z.array(z.unknown()).max(VOL_SAVE_MAX).nullable().optional(),
+  volSaveAll: z.boolean().optional(),
   snapRepushV: z.number().int().min(0).max(1000).optional(),
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
   // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
@@ -1811,12 +1814,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       upd.dataDiskReportedAt = new Date();
     }
 
-    // ptxp-v2 P1 work RPO: the single-writer mounts' unsaved age, onto their
-    // rows (root_disk.unsaved_age_s). Off the beat's critical path: a slow
-    // update never fails or delays the heartbeat.
+    // The mounts' dirty bytes and the single-writer mounts' unsaved age, onto
+    // their rows (dirty_bytes, root_disk.unsaved_age_s). Off the beat's
+    // critical path: a slow update never fails or delays the heartbeat.
     if (Array.isArray(body.volSave)) {
       const { hostVolSave } = await import('../vol/hostApi');
-      void hostVolSave(id, body.volSave).catch((e) => console.warn(`[vol] volSave ${id}: ${e?.message ?? e}`));
+      void hostVolSave(id, body.volSave, body.volSaveAll === true).catch((e) => console.warn(`[vol] volSave ${id}: ${e?.message ?? e}`));
     }
 
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a

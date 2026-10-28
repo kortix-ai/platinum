@@ -884,7 +884,11 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 				volReport(p.SandboxID, p.MountID, cr.DroppedReport(mi.Generation))
 				return map[string]any{"finalCommit": nil, "warning": cr.Dropped}, nil
 			}
-			volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unflushed", Error: "final commit failed; retrying: " + err.Error()})
+			dirty := cr.DirtyBytes
+			if dirty == 0 {
+				dirty = mi.DirtyBytes
+			}
+			volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unflushed", DirtyBytes: dirty, Error: "final commit failed; retrying: " + err.Error()})
 			return nil, &vold.CodedError{Code: "commit_failed", Msg: err.Error(), Retryable: true}
 		}
 		res.Ref, res.HeadRef = nil, nil
@@ -1462,6 +1466,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		}
 		dropped := ""
 		var cr vold.CloseResult
+		dirty := m.DirtyBytes
 		if c != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			var err error
@@ -1470,6 +1475,9 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 			} else {
 				cr, err = c.CloseFull(ctx, m.MountID, m.Generation, false, false, true)
 				dropped = cr.Dropped
+				if cr.DirtyBytes > 0 {
+					dirty = cr.DirtyBytes
+				}
 			}
 			cancel()
 			if err != nil {
@@ -1508,7 +1516,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 			if notFrozen {
 				why = "final commit at stop failed (the guest filesystem could not be frozen either); retrying, and the sandbox resumes with a cold boot"
 			}
-			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, Error: why})
+			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, DirtyBytes: dirty, Error: why})
 		}
 	}
 	if b, err := json.MarshalIndent(metas, "", " "); err == nil {

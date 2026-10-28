@@ -430,19 +430,36 @@ export async function hostCommitIndexed(hostId: string, commitId: string, raw: u
   } catch (e) { return fail(e); }
 }
 
+/** The heartbeat schema's volSave cap (api/hosts.ts): hostVolSave reads it all. */
+export const VOL_SAVE_MAX = 10_000;
+
 /**
- * The heartbeat's volSave (ptxp-v2 P1, the work RPO): each single-writer
- * mount's dirty bytes and the age of its oldest unsaved write, written onto
- * the mount row while this host holds that generation. A mount the host
- * lists with no unsavedSince has every write saved.
+ * The heartbeat's volSave: every writable mount's dirty bytes, frozen epochs
+ * a commit is still uploading included, written onto the mount row while
+ * this host holds that generation. It is what GET .../volumes/:mount shows
+ * as unsaved: mount reports come only at attach, failure and landing, so a
+ * commit uploading tens of GB read as dirty 0 until it landed or failed.
+ * Single-writer mounts under the work RPO (ptxp-v2 P1) also carry the age of
+ * their oldest unsaved write; a mount the host lists with no unsavedSince
+ * has every write saved.
+ *
+ * complete: the host lists every mount it holds (volSaveAll). A live row of
+ * this host it no longer lists then has nothing unsaved here, unless it is
+ * unflushed: that one is ended by its own report, never by an absence.
+ * Absence counts only when every entry names its mount and the list fits
+ * VOL_SAVE_MAX: a mount past the cap, or an entry that does not parse, is
+ * not missing, so it keeps its figures.
  */
-export async function hostVolSave(hostId: string, raw: unknown[]): Promise<number> {
+export async function hostVolSave(hostId: string, raw: unknown[], complete = false): Promise<number> {
   const rows: Array<{ id: string; gen: number; dirty: number; since: string | null; last: string | null; bp: boolean }> = [];
-  for (const e of raw) {
-    if (rows.length >= 1024) break;
-    if (!e || typeof e !== 'object') continue;
-    const r = e as Record<string, unknown>;
-    if (typeof r.mountId !== 'string' || r.mountId.length > 64) continue;
+  // The mounts the host names, whether or not the rest of the entry parses,
+  // and whether it named every one: only then does absence mean anything.
+  const listed: string[] = [];
+  let whole = raw.length <= VOL_SAVE_MAX;
+  for (const e of raw.slice(0, VOL_SAVE_MAX)) {
+    const r = (e && typeof e === 'object' ? e : {}) as Record<string, unknown>;
+    if (typeof r.mountId !== 'string' || r.mountId.length > 64) { whole = false; continue; }
+    listed.push(r.mountId);
     const gen = typeof r.generation === 'number' && Number.isInteger(r.generation) && r.generation > 0 ? r.generation : null;
     if (gen == null) continue;
     const ts = (v: unknown) => (typeof v === 'string' && v.length <= 64 && !Number.isNaN(Date.parse(v)) ? new Date(v).toISOString() : null);
@@ -451,11 +468,18 @@ export async function hostVolSave(hostId: string, raw: unknown[]): Promise<numbe
   }
   // A single-writer mount this host no longer lists (closed, moved, or the
   // flag turned off) has no unsaved age to show: never a stale one.
-  const listed = rows.map((r) => r.id);
-  await db.execute(sql`
-    UPDATE volume_mounts SET unsaved_since = NULL, backpressure = false
-     WHERE host_id = ${hostId} AND (unsaved_since IS NOT NULL OR backpressure)
-       AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`);
+  if (whole) {
+    await db.execute(sql`
+      UPDATE volume_mounts SET unsaved_since = NULL, backpressure = false
+       WHERE host_id = ${hostId} AND (unsaved_since IS NOT NULL OR backpressure)
+         AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`);
+  }
+  if (complete && whole) {
+    await db.execute(sql`
+      UPDATE volume_mounts SET dirty_bytes = 0
+       WHERE host_id = ${hostId} AND unmounted_at IS NULL AND dirty_bytes > 0 AND state <> 'unflushed'
+         AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`);
+  }
   if (!rows.length) return 0;
   const res = await db.execute(sql`
     UPDATE volume_mounts m SET
@@ -463,7 +487,9 @@ export async function hostVolSave(hostId: string, raw: unknown[]): Promise<numbe
       last_commit_at = GREATEST(m.last_commit_at, x.last)
     FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
       AS x(id text, gen int, dirty bigint, since timestamptz, last timestamptz, bp boolean)
-    WHERE m.id = x.id AND m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL`);
+    WHERE m.id = x.id AND m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL
+      AND (m.dirty_bytes IS DISTINCT FROM x.dirty OR m.unsaved_since IS DISTINCT FROM x.since OR m.backpressure IS DISTINCT FROM x.bp
+           OR x.last > m.last_commit_at OR (m.last_commit_at IS NULL AND x.last IS NOT NULL))`);
   return Number((res as any)?.count ?? (res as any)?.rowCount ?? 0);
 }
 
