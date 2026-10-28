@@ -754,6 +754,58 @@ virtiofs DAX. What decides how fast a dev machine feels, in order:
 4. Dedicated pinned vCPUs for the primary (no overcommit), host CPU model
    passed through.
 
+### Platform direction: volumes are the source of truth, compute is stateless
+
+The founder's direction for all of Platinum, not only PTXP: every sandbox
+keeps 100% of its durable state in volumes (content-addressed chunks in object
+storage, versioned, forkable); hosts hold only caches and running RAM, and any
+host can be lost or wiped at any time.
+
+- **Gains.** Host loss is never data loss (bounded by the volume's save
+  window); hosts are cattle (roll, drain, replace by moving VMs); live resize
+  and migration move only RAM; fork, snapshot and branch are metadata; chunks
+  dedupe per org; region recovery from replicated object storage; pricing is
+  compute while running plus bytes stored. It removes the incident class of
+  this week (state stranded on a host, data dropped at stop, disks wedged busy).
+- **Costs.** (1) Durability versus write latency is explicit: async saving is
+  local-disk fast with a seconds-wide window; zero loss needs a synchronous
+  journal on a second host (about +0.5–1 ms per fsync in one DC), offered per
+  volume. (2) Cold blocks on a new host stream over the network: prefetch,
+  regional chunk cache, warm pools, local write-back NVMe. (3) RAM is the one
+  thing a crashed host takes: planned moves keep it (live migration, memory
+  snapshots as volume objects), crashes restart processes from volumes with
+  sessions reopened. (4) The state moves into the metadata plane (Postgres
+  catalog, commits, indexes) and object storage, which become the system's
+  true source of truth and bottleneck (the 2026-10-28 85 GB stall was the
+  chunk catalog): highly available, horizontally scaled, fast. (5) Larger
+  blast radius for a metadata or storage outage: regional isolation, caches
+  that serve reads while metadata is down, backpressure instead of failure.
+  (6) Single-writer fencing on every volume; many-writer data only with merge
+  rules. (7) "100%" means 100% of durable state: scratch (caches,
+  `node_modules`, build output) stays local and declared disposable.
+- **Steps.** Converge every sandbox type onto volumes (ordinary sandboxes
+  still use host-local disks plus snapshots); memory snapshots as volume
+  objects; a bulletproof metadata plane; durability classes per volume
+  (sync, async, scratch) with the save window enforced; live migration and
+  warm pools; a continuous chaos drill that kills random hosts and proves zero
+  unexplained loss.
+
+### Prior art and what is new
+
+Each piece exists: storage/compute separation with branchable storage (Neon,
+Aurora, Snowflake), VMs live-migrated on network storage (GCP Compute Engine,
+vMotion, Azure, EC2 + EBS), microVM memory snapshots and clones (CodeSandbox,
+Modal, Firecracker), disposable stateless compute (Lambda), cloud dev
+environments (Codespaces, Gitpod/Ona, Coder, Daytona, E2B), replicated block
+storage (Ceph RBD, DRBD). Multi-host single VMs exist (ScaleMP, TidalScale)
+and are unused for general workloads. Nobody combines them into a developer
+computer: a full Linux machine whose durable state is versioned, branchable,
+content-addressed volumes, on stateless KVM compute that resizes live,
+migrates and scales to zero per second, with a local DX and agents as
+first-class forks of the whole computer. The framing: **Neon, for whole
+computers.** Not a new compute primitive; a new combination, and the hard
+parts are the storage and metadata plane and live resize/migration.
+
 ### Pricing intent
 
 The founder wants PTXP compute priced at a 60% margin over Platinum's real

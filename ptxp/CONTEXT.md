@@ -38,7 +38,10 @@ very good DX/UX.
      session (window, agent, service), behind three illusions: one live
      filesystem (shared `/work`), one network (`localhost` is the Desktop),
      one process view. Copies of `work` only when isolation is asked for.
-  3. A single machine never spans hosts: one VM tops out at one host
+  3. Platform-wide, Platinum moves to volumes as the only source of truth and
+     a stateless compute layer: hosts hold caches and RAM only ("Neon, for
+     whole computers"; costs and steps in §12).
+  4. A single machine never spans hosts: one VM tops out at one host
      (multi-host single-system-image is too slow for dev work); beyond that
      is horizontal.
 
