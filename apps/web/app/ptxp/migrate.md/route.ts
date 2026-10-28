@@ -15,7 +15,8 @@ export function GET() {
   return new Response(PROMPT, {
     headers: {
       'content-type': 'text/markdown; charset=utf-8',
-      'cache-control': 'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400',
+      // PRIVATE (proxy.ts, lib/ptxp-access.ts): never in a shared cache.
+      'cache-control': 'private, no-store',
     },
   });
 }

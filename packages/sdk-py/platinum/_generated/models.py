@@ -855,7 +855,7 @@ class RootDisk(BaseModel):
 
 class WorkDisk(BaseModel):
     """
-    Whether a sandbox's exclusive work volume is saving (ptxp-v2: the precious /work).
+    Whether a sandbox's exclusive work volume is saving (its single-writer data volume).
     """
     volume_id: str
     mount_id: str
