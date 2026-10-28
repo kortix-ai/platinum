@@ -239,6 +239,10 @@ need a migrated database, and host tests need Linux capabilities.
     one test watchdog. Seed three historical JSON files with distinct mtimes;
     keep the four-candidate/keep-three boundary and assert exact survivors plus
     the new snapshot's real JSC format. Existing deadlines remain unchanged.
+42. Latest-command fixtures allocate sandboxes in joined batches of four, with
+    histories generated in deterministic order before concurrent SQL. Preserve
+    all 44 sandboxes, the 40000-command background, query/plan comparisons and
+    default five-second setup watchdog; join every producer before cleanup.
 
 ## Running everything against a region
 

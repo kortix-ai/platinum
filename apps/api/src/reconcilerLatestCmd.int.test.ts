@@ -53,10 +53,11 @@ async function seedFixture(): Promise<void> {
   const ops = [...CREATE, ...LIFECYCLE, ...OTHER];
   const historyAt = Date.now();
   for (const state of STATES) {
-    for (let k = 0; k < 4; k++) {
-      const id = await makeSandbox(pg, { orgId, templateId, hostId }, { state });
+    // Prepare each state's four histories in deterministic RNG order before
+    // issuing independent fixture writes. Keep at most four histories in flight.
+    const batch = Array.from({ length: 4 }, (_, k) => {
+      const id = `sbx_lchistory_${hostId}_${made.length}`;
       made.push(id);
-      if (k === 3) await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${id}`;
       const n = 20 + rnd(41);
       const used = new Set<number>();
       // One bounded INSERT per history, not a round trip for each command.
@@ -79,9 +80,17 @@ async function seedFixture(): Promise<void> {
           error_message: rnd(3) ? null : `err ${i}`,
         };
       });
+      return { id, k, commands };
+    });
+    const results = await Promise.allSettled(batch.map(async ({ id, k, commands }) => {
+      await makeSandbox(pg, { orgId, templateId, hostId }, { id, state });
+      if (k === 3) await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${id}`;
       await pg`INSERT INTO host_commands ${pg(commands,
         'id', 'host_id', 'sandbox_id', 'op', 'payload', 'status', 'created_at',
         'finished_at', 'attempts', 'max_attempts', 'error_message')}`;
+    }));
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
     }
   }
   // Bulk history for sandboxes outside the fixture (no FK on sandbox_id), so the
