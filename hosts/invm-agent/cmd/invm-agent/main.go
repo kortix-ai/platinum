@@ -98,6 +98,9 @@ type req struct {
 	// which is the safe direction — a freeze with no deadline is the one thing
 	// this verb must never be able to express.
 	FreezeTimeoutMs int `json:"freeze_timeout_ms,omitempty"`
+	// Refreeze (vol_freeze): a volume frozen already keeps that freeze, its
+	// watchdog re-armed, instead of being refused (cap vol1.refreeze).
+	Refreeze bool `json:"refreeze,omitempty"`
 	// vol_* verbs (vol.go): the volume disk is named by its virtio serial.
 	Serial    string `json:"serial,omitempty"`
 	MountPath string `json:"mount_path,omitempty"`

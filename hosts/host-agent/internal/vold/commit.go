@@ -346,6 +346,15 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 // thaw has answered (thawUnconfirmed), every freeze first sends one more and
 // is not sent unless that thaw answers: the guest took the queued one first.
 //
+// A guest with the refreeze op (GuestRefreezer) is asked to keep a freeze it
+// holds instead: a leftover answers at once. A freeze that runs out of time
+// under a sustained writer is still writing back in the guest, and thawing
+// it once it lands threw that writeback away (the retry froze and wrote back
+// again, and timed out the same way). A refreeze is sent instead, once: it
+// waits in the guest behind that freeze and answers when it has frozen, and
+// the commit goes on with it. Only when that fails too, or the caller has
+// gone, is the guest thawed.
+//
 // A replica's freeze is the host's FIFREEZE. hostFreezer bounds it and thaws
 // a late one itself, and a FITHAW waits on a stuck FIFREEZE with no limit,
 // so it gets none of this.
@@ -358,9 +367,22 @@ func (m *Mount) freezeGuest(ctx context.Context, g Guest, hold time.Duration) er
 			return fmt.Errorf("an earlier thaw of this volume may still be queued in the guest: %w", terr)
 		}
 	}
-	err := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
+	freeze := g.Freeze
+	rf, refreeze := g.(GuestRefreezer)
+	if refreeze = refreeze && m.guestHas(GuestRefreezeCap); refreeze {
+		freeze = rf.Refreeze
+	}
+	t0 := time.Now()
+	err := freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
 	if err == nil {
 		return nil
+	}
+	if refreeze && isTimeout(err) && ctx.Err() == nil {
+		log.Printf("[vold] %s freeze: no answer in %s (%v); waiting for the guest's write-back to end", m.key(), time.Since(t0).Round(time.Millisecond), err)
+		if err = rf.Refreeze(ctx, m.st.SandboxID, m.device.Serial, hold); err == nil {
+			log.Printf("[vold] %s freeze: frozen after %s", m.key(), time.Since(t0).Round(time.Millisecond))
+			return nil
+		}
 	}
 	if terr := m.thawAfterFailedFreeze(g, err); terr != nil || !strings.Contains(err.Error(), "already frozen") || ctx.Err() != nil {
 		return err

@@ -265,3 +265,98 @@ func (g *cancelOnFreeze) Freeze(ctx context.Context, sb, serial string, hold tim
 	defer g.cancel()
 	return g.lateGuest.Freeze(ctx, sb, serial, hold)
 }
+
+// writebackGuest is a guest with the refreeze op whose freezes may outlast
+// the host's wait: FIFREEZE behind a sustained writer's write-back. A freeze
+// it answers late still freezes, and a refreeze keeps whatever freeze the
+// volume holds (one queued behind a late freeze answers once it lands).
+type writebackGuest struct {
+	lateGuest
+	refreezes int
+}
+
+func (g *writebackGuest) Refreeze(ctx context.Context, _, _ string, _ time.Duration) error {
+	g.refreezes++
+	g.order = append(g.order, "refreeze")
+	g.freezeCtx = ctx.Err()
+	g.frozen = true
+	if g.lateFreezes > 0 {
+		g.lateFreezes--
+		return vsockTimeout()
+	}
+	return nil
+}
+
+func newWritebackMount(t *testing.T, late int) (*Mount, *writebackGuest) {
+	t.Helper()
+	m := newTestMount(t, 4*BlockSize)
+	g := &writebackGuest{lateGuest: lateGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, "vol1.refreeze"}}, lateFreezes: late}}
+	m.d.cfg.Guest = g
+	if err := m.writeAt(context.Background(), []byte("sustained writer"), 3*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	return m, g
+}
+
+// A freeze slowed past the host's wait by the guest's write-back is not
+// thrown away: the commit waits for it (one refreeze, queued behind it in
+// the guest) and takes its epoch, and the guest is thawed once, after the
+// switch. Before, the late freeze was thawed and the commit failed, so a
+// sustained writer's every commit froze, wrote back, timed out and retried.
+func TestSlowFreezeUnderWritebackIsWaitedFor(t *testing.T) {
+	m, g := newWritebackMount(t, 1)
+	e, _, err := m.freezeSwitch(context.Background(), CommitOpts{Reason: "api"})
+	if err != nil || e == nil {
+		t.Fatalf("slow freeze: epoch=%v err=%v, want the epoch taken with the late freeze", e, err)
+	}
+	if g.frozen || g.thaws != 1 || g.refreezes != 2 || g.freezes != 0 {
+		t.Fatalf("frozen=%v thaws=%d refreezes=%d freezes=%d calls=%v, want refreeze, refreeze, one thaw after the switch",
+			g.frozen, g.thaws, g.refreezes, g.freezes, g.order)
+	}
+	// A freeze still held from an earlier attempt is kept, not thawed and
+	// taken again: "already frozen" is no failure when the freeze is ours.
+	m2, g2 := newWritebackMount(t, 0)
+	g2.frozen = true
+	if e, _, err := m2.freezeSwitch(context.Background(), CommitOpts{Reason: "background"}); err != nil || e == nil {
+		t.Fatalf("leftover freeze: epoch=%v err=%v", e, err)
+	}
+	if g2.frozen || g2.thaws != 1 || g2.refreezes != 1 {
+		t.Fatalf("leftover freeze: frozen=%v thaws=%d refreezes=%d calls=%v, want kept and thawed once", g2.frozen, g2.thaws, g2.refreezes, g2.order)
+	}
+}
+
+// The wait is bounded: a refreeze that times out as well fails the commit
+// and the guest is thawed, as before. A caller that has gone is not waited
+// for at all.
+func TestSlowFreezeWaitIsBounded(t *testing.T) {
+	m, g := newWritebackMount(t, 2)
+	e, _, err := m.freezeSwitch(context.Background(), CommitOpts{Reason: "api"})
+	if err == nil || e != nil {
+		t.Fatalf("epoch=%v err=%v, want a failed commit", e, err)
+	}
+	if g.frozen || g.refreezes != 2 || g.thaws != 1 {
+		t.Fatalf("frozen=%v refreezes=%d thaws=%d, want two refreezes then a thaw", g.frozen, g.refreezes, g.thaws)
+	}
+	m2, g2 := newWritebackMount(t, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	g3 := &cancelOnRefreeze{writebackGuest: g2, cancel: cancel}
+	if !m2.hasCap(ctx, g3) {
+		t.Fatal("caps")
+	}
+	if err := m2.freezeGuest(ctx, g3, CommitFreezeHold); err == nil {
+		t.Fatal("want the timeout")
+	}
+	if g2.refreezes != 1 || g2.frozen {
+		t.Fatalf("caller gone: refreezes=%d frozen=%v, want no second refreeze and a thaw", g2.refreezes, g2.frozen)
+	}
+}
+
+type cancelOnRefreeze struct {
+	*writebackGuest
+	cancel func()
+}
+
+func (g *cancelOnRefreeze) Refreeze(ctx context.Context, sb, serial string, hold time.Duration) error {
+	defer g.cancel()
+	return g.writebackGuest.Refreeze(ctx, sb, serial, hold)
+}
