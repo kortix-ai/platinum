@@ -101,48 +101,37 @@ fi
 /// scratch"): never versioned, never replicated, rebuilt after a host loss.
 pub const SCRATCH_CACHE: &str = "/scratch/cache";
 pub const SCRATCH_STORE: &str = "/scratch/pnpm-store";
-pub const SCRATCH_PG: &str = "/scratch/pg";
 pub const SCRATCH_BUILD: &str = "/scratch/build";
 pub const SCRATCH_TMP: &str = "/scratch/tmp";
-pub const SCRATCH_DOCKER: &str = "/scratch/docker";
 
 /// Box setup's scratch part (root, idempotent, never fails the setup): when
-/// `/scratch` is mounted (the platform's scratch disk), its folders, the
-/// `/work` links every tool that names `/work/.cache` or `/work/.data`
-/// follows, and Docker's data root on it. Sets `__scratch=1` for the mode
-/// line after it. `PTXP_SCRATCH_MOUNTED=1` stands in for the mount (tests).
+/// `/scratch` is mounted (the platform's scratch disk), its folders and the
+/// `/work/.cache` link every tool that names it follows. Sets `__scratch=1`
+/// for the mode line after it. `PTXP_SCRATCH_MOUNTED=1` stands in for the
+/// mount (tests).
 ///
-/// Docker: `data-root` goes in `daemon.json` only while it has none (the
-/// image writes `{ "log-driver": "local" }`); a running dockerd keeps its
-/// root until its next start. Its old data on the machine volume is left as
-/// it is (`ptxp gc` prunes it).
+/// Only what is truly rebuildable goes there: caches, the package store,
+/// build output and temp files. Database data (pt-postgres, local Supabase)
+/// and Docker's data root (its volumes hold those databases) stay on saved
+/// disks: `/work/.data` on the work volume, `/var/lib/docker` on the machine
+/// volume. A scratch disk is lost with its host, on a start elsewhere and
+/// after 7 days stopped; a user's local database must not be (audit,
+/// 2026-10-28).
 pub fn scratch_script() -> String {
     format!(
-        r#"# The v2 layout (ptxp-v2): rebuildable data on the scratch disk, never saved.
+        r#"# The v2 layout (ptxp-v2): caches and build output on the scratch disk, never saved.
 __scratch=
 if [ "${{PTXP_SCRATCH_MOUNTED:-}}" = 1 ] || awk '$5=="/scratch"{{f=1}} END{{exit !f}}' /proc/self/mountinfo 2>/dev/null; then
   __scratch=1
-  install -d -m 755 -o dev -g dev {cache} {store} {pg} {build} 2>/dev/null || install -d -m 755 {cache} {store} {pg} {build} 2>/dev/null || true
+  install -d -m 755 -o dev -g dev {cache} {store} {build} 2>/dev/null || install -d -m 755 {cache} {store} {build} 2>/dev/null || true
   install -d -m 1777 {tmp} 2>/dev/null || true
-  install -d -m 711 {docker} 2>/dev/null || true
   [ -e /work/.cache ] || [ -L /work/.cache ] || ln -s {cache} /work/.cache 2>/dev/null || true
-  [ -e /work/.data ] || [ -L /work/.data ] || ln -s {pg} /work/.data 2>/dev/null || true
-  __dj=${{PTXP_DOCKER_JSON:-/etc/docker/daemon.json}}
-  if ! grep -q '"data-root"' "$__dj" 2>/dev/null; then
-    if [ ! -s "$__dj" ] || tr -d ' \n' < "$__dj" | grep -qx '{{"log-driver":"local"}}'; then
-      install -d "$(dirname "$__dj")" 2>/dev/null
-      printf '{{ "log-driver": "local", "data-root": "{docker}" }}\n' > "$__dj" 2>/dev/null || true
-    fi
-  fi
-  unset __dj
 fi
 "#,
         cache = SCRATCH_CACHE,
         store = SCRATCH_STORE,
-        pg = SCRATCH_PG,
         build = SCRATCH_BUILD,
         tmp = SCRATCH_TMP,
-        docker = SCRATCH_DOCKER,
     )
 }
 
@@ -177,13 +166,14 @@ if [ "$__w" = shared ]; then
   export PNPM_STORE_DIR=/var/cache/pt/pnpm-store npm_config_store_dir=/var/cache/pt/pnpm-store
   export KORTIX_HOME=/var/lib/pt/kortix PT_POSTGRES_DATA=/var/lib/pt/data
 elif [ "$__w" = scratch ]; then
-  # The v2 layout: every cache, the one package store, databases and temp
-  # files on the scratch disk; the work volume holds source only.
+  # The v2 layout: every cache, the one package store and temp files on the
+  # scratch disk. Database data stays on the work volume (/work/.data, the
+  # default) and Docker on the machine volume: both are saved.
   export PTXP_WORK=scratch XDG_CACHE_HOME=/scratch/cache npm_config_cache=/scratch/cache/npm BUN_INSTALL_CACHE_DIR=/scratch/cache/bun
   export UV_CACHE_DIR=/scratch/cache/uv PIP_CACHE_DIR=/scratch/cache/pip TURBO_CACHE_DIR=/scratch/cache/turbo MISE_CACHE_DIR=/scratch/cache/mise
   export GOMODCACHE=/scratch/cache/go/mod GOCACHE=/scratch/cache/go/build
   export PNPM_STORE_DIR=/scratch/pnpm-store npm_config_store_dir=/scratch/pnpm-store
-  export PT_POSTGRES_DATA=/scratch/pg TMPDIR=/scratch/tmp
+  export TMPDIR=/scratch/tmp
 else
   export PTXP_WORK=local
 fi
@@ -1269,15 +1259,14 @@ mod tests {
         let script = format!("{}\necho \"mode=$__scratch\"", map(&scratch_script()));
         let o = std::process::Command::new("sh").arg("-c").arg(&script).env("PTXP_SCRATCH_MOUNTED", "1").env("PTXP_DOCKER_JSON", &dj).output().unwrap();
         assert!(String::from_utf8_lossy(&o.stdout).contains("mode=1"), "{o:?}");
-        for d in ["cache", "pnpm-store", "pg", "build", "tmp", "docker"] {
+        for d in ["cache", "pnpm-store", "build", "tmp"] {
             assert!(Path::new(&format!("{r}/scratch/{d}")).is_dir(), "{d}");
         }
         assert_eq!(std::fs::read_link(format!("{r}/work/.cache")).unwrap().to_string_lossy(), format!("{r}/scratch/cache"));
-        let j = std::fs::read_to_string(&dj).unwrap();
-        assert!(j.contains(&format!("\"data-root\": \"{r}/scratch/docker\"")), "{j}");
-        // A daemon.json the user changed is left alone, and so is one with a root.
-        std::fs::write(&dj, "{ \"log-driver\": \"json-file\" }\n").unwrap();
-        std::process::Command::new("sh").arg("-c").arg(&script).env("PTXP_SCRATCH_MOUNTED", "1").env("PTXP_DOCKER_JSON", &dj).output().unwrap();
+        // Databases and Docker stay on saved disks: no pg or docker folder,
+        // no /work/.data link, and Docker's data root untouched.
+        assert!(!Path::new(&format!("{r}/scratch/pg")).exists() && !Path::new(&format!("{r}/scratch/docker")).exists());
+        assert!(std::fs::symlink_metadata(format!("{r}/work/.data")).is_err());
         assert!(!std::fs::read_to_string(&dj).unwrap().contains("data-root"));
         // Without the disk nothing happens.
         let o = std::process::Command::new("sh").arg("-c").arg(&script).env_remove("PTXP_SCRATCH_MOUNTED").output().unwrap();
@@ -1285,13 +1274,13 @@ mod tests {
     }
 
     #[test]
-    fn scratch_mode_env_puts_caches_store_db_and_tmp_on_scratch() {
+    fn scratch_mode_env_puts_caches_store_and_tmp_on_scratch_never_databases() {
         let dir = tempfile::tempdir().unwrap();
         let mode = dir.path().join("work");
         std::fs::write(&mode, "scratch\n").unwrap();
         let s = format!("{}\necho \"$PTXP_WORK|$PNPM_STORE_DIR|$XDG_CACHE_HOME|$PT_POSTGRES_DATA|$TMPDIR|$GOMODCACHE\"", env_block().replace("/etc/pt-experience/work", &mode.to_string_lossy()));
         let o = std::process::Command::new("sh").arg("-c").arg(s).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "scratch|/scratch/pnpm-store|/scratch/cache|/scratch/pg|/scratch/tmp|/scratch/cache/go/mod");
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "scratch|/scratch/pnpm-store|/scratch/cache||/scratch/tmp|/scratch/cache/go/mod");
     }
 
     #[test]

@@ -344,6 +344,27 @@ files, worktrees, caches, percent used before and after). A disk still 90% or
 more used adds `ptxp doctor <box> --fix` to that line. `ptxp cleanup
 [--dry-run]` (hidden, on a box) is the pass by hand.
 
+**Git safety net: work in no commit is never destroyed without a copy
+(2026-10-28).** An agent asked to "clean up trash worktrees" force-removed 41
+worktrees (five with uncommitted changes) and deleted 769 branches on a box.
+Box setup now writes `/usr/local/bin/git`
+([`gitnet.rs`](../../ptxp/crates/ptxp/src/gitnet.rs) `wrapper`), ahead of
+`/usr/bin/git` on every standard PATH (so every shell, agent and tool finds
+it). For nearly every command it is one `sh` loop and an `exec` of the real
+git; before `worktree remove` (the worktree's changed, untracked and own
+ignored files), `worktree prune`, `branch -D`/`-f`/`-M`/`-C`, `checkout -B`,
+`switch -C` (tips with commits on no remote), `reset --hard`, `checkout` /
+`restore` / `switch -f` / `rm -f` over changed files, `clean -f` (exactly what
+`clean -n` lists) and `stash drop`/`clear`, `ptxp git-guard` copies what would
+be lost to `/work/.recovered/<day>/<repo>/<time>-<what>/` (`files/`,
+`changes.patch`, `manifest.json`; never rebuildable output, files over 64 MB
+or past 1 GB a save) and keeps the commits as `refs/ptxp-recovered/…`; then git
+runs exactly as asked (exit code, output, stdin untouched). Nothing to save:
+no copy and no output; something saved: one stderr line, `ptxp: saved … :
+ptxp recover`. `ptxp recover` (hidden; the skill and the box context name it)
+lists and restores saves; the cleanup pass removes them after 30 days.
+`PTXP_GIT_GUARD=0` skips the copy (the cleanup pass sets it).
+
 **Hot resize (platform, ranked below).** CPU and RAM grow live with
 `--cpus boot=N,max=M`, `--memory …,hotplug_method=virtio-mem,hotplug_size=…`,
 a host `sandbox.resize_live` (`ch-remote resize` + cgroup `set-property`), guest
@@ -869,6 +890,17 @@ per running hour, 8c/16g ≈ $0.43.
   idle window (`auto_stop_minutes`, default 30 for extra boxes, 60 for `main`).
   Platinum bills allocation, not utilisation: shrinking idle boxes is what makes
   the bill follow real use.
+- **What keeps a box awake** (`ptxp_term::hold::activity`, read by `ptxp agent`
+  every 4 min): only real activity in a held session within the last 25 min:
+  input (a key, a paste, a window opened on it), output (≥ 1 KB in a minute),
+  or its processes working (≥ 3% of a core, or ≥ 16 KB/s read and written,
+  reaped children included). An open window, or `claude`, `vim` or a dev
+  server idle at its prompt, is not activity, so such a box sleeps within
+  25 min + its idle timer. No input in any session for 8 h lets a box sleep
+  whatever runs. A window over a box that went to sleep never wakes it: it
+  says so and waits for a key. A box that has run 12 h tells the computer
+  (a notification, with what it cost today); `ptxp status` and each window's
+  title show `$X today`.
 - **`ptxp usage`:** this period's spend (total, and compute, memory, disk,
   volumes, other from `/v1/billing/usage` `by_event`), per box
   (`?group=sandbox`), the run rate of the boxes running now (the org's own

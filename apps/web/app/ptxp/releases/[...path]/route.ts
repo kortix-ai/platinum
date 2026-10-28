@@ -1,19 +1,25 @@
-// /ptxp/releases/… — the public home of ptxp releases, the installer's
-// default base (ptxp/install.sh PTXP_DEFAULT_BASE) and box setup's
-// (ptxp setup.rs RELEASE_BASE). The layout is ptxp/DESIGN.md "Releases":
+// /ptxp/releases/… — ptxp releases for signed-in users of orgs with PTXP
+// enabled: `ptxp update`'s, box setup's (ptxp setup.rs RELEASE_BASE) and the
+// installer's base when it is given a key. The layout is ptxp/DESIGN.md
+// "Releases":
 //
 //   /ptxp/releases/latest                              the newest version, as text
 //   /ptxp/releases/ptxp-v<version>/ptxp-<target>.tar.gz[.sha256]
 //   /ptxp/releases/ptxp-v<version>/SHA256SUMS
 //
-// The files are the GitHub release assets of tag ptxp-v<version>. The
-// repository is private, so they are fetched here with a server-side token
-// (PTXP_RELEASES_GITHUB_TOKEN, read-only contents) and passed through; the
-// token never reaches the client. Assets are immutable per version, so the
-// CDN keeps them; `latest` revalidates every 5 minutes.
+// PTXP is a feature flag: nothing here is public. Every request carries the
+// caller's Platinum key (`authorization: Bearer …`), which the API checks
+// (/v1/auth/me): signed in, and its org has PTXP (`features.ptxpEnabled`).
+// The files are the GitHub release assets of tag ptxp-v<version> in the
+// private repository, fetched here with a server-side read-only token
+// (PTXP_RELEASES_GITHUB_TOKEN) and passed through; the token never reaches
+// the client. Nothing is cached where another caller could read it.
+import { API_ORIGIN } from '../../../../lib/site';
+
 const REPO = process.env.PTXP_RELEASES_REPO ?? 'kortix-ai/platinum';
 const VERSION = /^ptxp-v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const ASSET = /^(?:ptxp-[a-z0-9_]+-[a-z0-9_]+-[a-z0-9_]+(?:-[a-z0-9_]+)?\.tar\.gz(?:\.sha256)?|SHA256SUMS)$/;
+const PRIVATE = 'private, no-store';
 
 export const dynamic = 'force-dynamic';
 
@@ -31,11 +37,31 @@ function gh(path: string, accept = 'application/vnd.github+json'): Promise<Respo
   });
 }
 
-function text(status: number, body: string, cache = 'no-store'): Response {
+function text(status: number, body: string): Response {
   return new Response(body.endsWith('\n') ? body : `${body}\n`, {
     status,
-    headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': cache },
+    headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': PRIVATE, vary: 'authorization' },
   });
+}
+
+/** null when the caller may have releases, else the refusal. */
+async function refused(req: Request): Promise<Response | null> {
+  const auth = req.headers.get('authorization') ?? '';
+  if (!/^Bearer \S+$/.test(auth)) return text(401, 'ptxp releases need your Platinum key: ptxp login (or PLATINUM_API_KEY)');
+  let r: Response;
+  try {
+    r = await fetch(`${process.env.PTXP_RELEASES_API_ORIGIN ?? API_ORIGIN}/v1/auth/me`, {
+      headers: { authorization: auth, accept: 'application/json', 'user-agent': 'platinum.dev ptxp releases' },
+      cache: 'no-store',
+    });
+  } catch {
+    return text(503, 'could not check your Platinum key; try again');
+  }
+  if (r.status === 401 || r.status === 403) return text(401, 'your Platinum key was not accepted: ptxp login');
+  if (!r.ok) return text(503, 'could not check your Platinum key; try again');
+  const me = (await r.json().catch(() => null)) as { features?: { ptxpEnabled?: boolean } } | null;
+  if (me?.features?.ptxpEnabled !== true) return text(403, 'PTXP is not enabled for your organization');
+  return null;
 }
 
 type Release = { tag_name: string; prerelease: boolean; draft: boolean; assets: { id: number; name: string; size: number }[] };
@@ -46,7 +72,7 @@ async function latest(): Promise<Response> {
   const rows = (await r.json()) as Release[];
   const newest = rows.find((x) => !x.draft && !x.prerelease && VERSION.test(x.tag_name));
   if (!newest) return text(404, 'no ptxp release yet');
-  return text(200, newest.tag_name.replace(/^ptxp-v/, ''), 'public, max-age=300, s-maxage=300, stale-while-revalidate=3600');
+  return text(200, newest.tag_name.replace(/^ptxp-v/, ''));
 }
 
 async function asset(tag: string, name: string): Promise<Response> {
@@ -62,15 +88,19 @@ async function asset(tag: string, name: string): Promise<Response> {
     headers: {
       'content-type': name.endsWith('.tar.gz') ? 'application/gzip' : 'text/plain; charset=utf-8',
       'content-length': String(a.size),
-      // A version's files never change.
-      'cache-control': 'public, max-age=31536000, immutable',
+      'cache-control': PRIVATE,
+      vary: 'authorization',
     },
   });
 }
 
-export async function GET(_req: Request, ctx: { params: Promise<{ path: string[] }> }) {
+export async function GET(req: Request, ctx: { params: Promise<{ path: string[] }> }) {
   const { path } = await ctx.params;
-  if (path.length === 1 && path[0] === 'latest') return latest();
-  if (path.length === 2 && VERSION.test(path[0]) && ASSET.test(path[1])) return asset(path[0], path[1]);
-  return text(404, 'not a ptxp release file (see https://platinum.dev/ptxp)');
+  const isLatest = path.length === 1 && path[0] === 'latest';
+  const isAsset = path.length === 2 && VERSION.test(path[0]) && ASSET.test(path[1]);
+  if (!isLatest && !isAsset) return text(404, 'not a ptxp release file');
+  const no = await refused(req);
+  if (no) return no;
+  if (!process.env.PTXP_RELEASES_GITHUB_TOKEN) return text(503, 'ptxp releases are not configured on this deployment');
+  return isLatest ? latest() : asset(path[0], path[1]);
 }

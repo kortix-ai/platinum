@@ -6,14 +6,27 @@
 //! on any failure. The agent is dialled before the local upgrade is
 //! answered, so a box that cannot serve one is a refused connect (attach
 //! falls back at once), never a socket that opens and then drops.
+//!
+//! A relayed terminal never outlives the box behind it: WebSocket pings
+//! prove only the next hop (the API's preview proxy answers them itself, and
+//! kept answering for minutes after main2 restarted, prod 2026-10-28), so
+//! each stream also ends, closed 1012 with the reason, when the link's
+//! transport is replaced, the box's boot id changes, the agent's heartbeat
+//! goes quiet ([`Lifeline`]), or this daemon stops or re-execs. `ptxp attach`
+//! then reconnects on its own: to its held session, or to a fresh one with
+//! a note that the machine restarted.
 use super::agent::{read_head, reply, upgrade};
-use super::daemon::{log, DialError, Session};
+use super::daemon::{log, DialError, Session, Transport};
 use futures_util::{SinkExt, StreamExt};
 use ptxp_api::ws::LinkTerm;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 
 /// How long a terminal waits for a link that is being prepared.
@@ -21,6 +34,136 @@ const TRANSPORT_WAIT: Duration = Duration::from_millis(1500);
 /// The agent's shell prints its prompt at once; an upgrade with nothing
 /// behind it (a proxy answering for a box that is gone) stays silent.
 const FIRST_BYTE_WAIT: Duration = Duration::from_millis(2000);
+
+/// The quietest the agent's heartbeat may go before the box counts as gone
+/// for terminals: three beats at the cadence seen, within these bounds (an
+/// agent beating every 15 s: 18 s; every 5 s: 15 s).
+#[cfg(not(test))]
+const QUIET_MIN: Duration = Duration::from_secs(6);
+#[cfg(test)]
+const QUIET_MIN: Duration = Duration::from_millis(300);
+const QUIET_MAX: Duration = Duration::from_secs(18);
+/// How often an open terminal looks at the heartbeat.
+#[cfg(not(test))]
+const QUIET_CHECK: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const QUIET_CHECK: Duration = Duration::from_millis(50);
+/// A close or a last frame to a side that may be gone: never longer.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
+/// What the link knows of the box, as its open terminals need it: the boot
+/// id, the last heartbeat and its cadence, and whether this daemon is
+/// stopping. Fed by `/ports` and `/link` (daemon.rs).
+pub(crate) struct Lifeline {
+    boot: watch::Sender<Option<String>>,
+    beat_at: Mutex<Option<Instant>>,
+    every_ms: AtomicU64,
+    closing: watch::Sender<Option<String>>,
+    open: AtomicUsize,
+}
+
+impl Default for Lifeline {
+    fn default() -> Lifeline {
+        Lifeline { boot: watch::channel(None).0, beat_at: Mutex::new(None), every_ms: AtomicU64::new(0), closing: watch::channel(None).0, open: AtomicUsize::new(0) }
+    }
+}
+
+impl Lifeline {
+    /// A heartbeat with the box's boot id; `gap` since the last one on the
+    /// same connection (a burst of queued beats says nothing of the cadence).
+    pub fn beat(&self, boot: &str, gap: Option<Duration>) {
+        *self.beat_at.lock().unwrap() = Some(Instant::now());
+        if let Some(g) = gap.filter(|g| *g >= QUIET_MIN / 3) {
+            self.every_ms.store(g.as_millis() as u64, Ordering::Relaxed);
+        }
+        if !boot.is_empty() {
+            self.boot.send_if_modified(|b| {
+                let changed = b.as_deref() != Some(boot);
+                if changed {
+                    *b = Some(boot.to_string());
+                }
+                changed
+            });
+        }
+    }
+
+    /// No heartbeat for this long: the box is gone.
+    fn quiet_limit(&self) -> Duration {
+        let every = match self.every_ms.load(Ordering::Relaxed) {
+            // Not seen yet: an agent of any build.
+            0 => super::protocol::HEARTBEAT_OLD_MS,
+            ms => ms,
+        };
+        (Duration::from_millis(every) * 3).clamp(QUIET_MIN, QUIET_MAX)
+    }
+
+    /// Terminals open now.
+    pub fn open(&self) -> usize {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    /// End every open terminal with `why` (the daemon stops or re-execs),
+    /// waiting up to `wait` for their close frames to go out.
+    pub async fn close_all(&self, why: &str, wait: Duration) {
+        self.closing.send_replace(Some(why.to_string()));
+        let until = tokio::time::Instant::now() + wait;
+        while self.open() > 0 && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// One open terminal, counted while it lives.
+struct Open<'a>(&'a Lifeline);
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Resolves, with the reason, once a terminal dialled on `t` must end: the
+/// transport replaced or dropped, the box restarted (a new boot id), its
+/// heartbeat quiet past [`Lifeline::quiet_limit`] (counted from the start of
+/// this terminal at the earliest), or the daemon stopping.
+pub(crate) async fn gone(s: &Session, t: &Transport) -> String {
+    let label = &s.label;
+    let life = &s.terms;
+    let mut tr = s.transport_rx();
+    let mut boot = life.boot.subscribe();
+    let mut closing = life.closing.subscribe();
+    let mut born = boot.borrow_and_update().clone();
+    let since = Instant::now();
+    let mut tick = tokio::time::interval(QUIET_CHECK);
+    loop {
+        if !tr.borrow_and_update().as_ref().is_some_and(|c| c.secret == t.secret) {
+            return format!("the link to {label} was lost (prepared again)");
+        }
+        if let Some(w) = closing.borrow_and_update().clone() {
+            return w;
+        }
+        let now = boot.borrow_and_update().clone();
+        match (&born, &now) {
+            (Some(a), Some(b)) if a != b => return format!("{label} restarted"),
+            (None, Some(_)) => born = now,
+            _ => {}
+        }
+        tokio::select! {
+            r = tr.changed() => if r.is_err() { return "the link stopped".into() },
+            r = boot.changed() => if r.is_err() { return "the link stopped".into() },
+            r = closing.changed() => if r.is_err() { return "the link stopped".into() },
+            _ = tick.tick() => {
+                let at = *life.beat_at.lock().unwrap();
+                if let Some(at) = at {
+                    let quiet = at.max(since).elapsed();
+                    if quiet > life.quiet_limit() {
+                        return format!("{label} stopped answering (no heartbeat for {} s)", quiet.as_secs());
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// The endpoint file, removed again when the server ends.
 pub(crate) struct Endpoint {
@@ -146,22 +289,30 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
     if down.send(first).await.is_err() {
         return;
     }
-    relay(down, up).await;
+    s.terms.open.fetch_add(1, Ordering::Relaxed);
+    let _open = Open(&s.terms);
+    if let Some(why) = relay(down, up, gone(&s, &t)).await {
+        log(&format!("terminal ended: {why}"));
+    }
 }
 
 /// Frames both ways until either side closes (its close frame passed on).
 /// The client's pings are answered here, so they prove only this computer is
 /// there. The box side (`b`) is pinged every [`BOX_PING`] (which also keeps
 /// the edge from idling a quiet terminal out) and a box side silent for
-/// [`BOX_DEAD`] ends the relay: the client's own reconnect takes over. Without
-/// it a box connection that died without a close left the window waiting
-/// forever on answers from this computer.
-async fn relay<A, B>(a: A, b: B)
+/// [`BOX_DEAD`] ends the relay: the client's own reconnect takes over. Those
+/// pings may be answered by the preview proxy alone, so `gone` (the box
+/// itself is gone, see [`gone`]) ends it too. Whatever ends it, the client
+/// gets a close frame with the reason (1012: reconnect), and nothing here
+/// waits on a dead side for longer than [`BOX_DEAD`] (a send) or
+/// [`CLOSE_WAIT`] (a close). Some(reason) when the box side was lost.
+async fn relay<A, B, G>(a: A, b: B, gone: G) -> Option<String>
 where
     A: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + SinkExt<Message> + Unpin,
     B: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + SinkExt<Message> + Unpin,
+    G: std::future::Future<Output = String>,
 {
-    relay_with(a, b, BOX_PING, BOX_DEAD).await
+    relay_with(a, b, BOX_PING, BOX_DEAD, gone).await
 }
 
 /// How often the box side is pinged.
@@ -169,55 +320,77 @@ const BOX_PING: Duration = Duration::from_secs(5);
 /// Silence from the box side that means its connection is gone.
 const BOX_DEAD: Duration = Duration::from_secs(15);
 
-async fn relay_with<A, B>(a: A, b: B, ping: Duration, dead: Duration)
+async fn relay_with<A, B, G>(a: A, b: B, ping: Duration, dead: Duration, gone: G) -> Option<String>
 where
     A: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + SinkExt<Message> + Unpin,
     B: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + SinkExt<Message> + Unpin,
+    G: std::future::Future<Output = String>,
 {
     let (mut atx, mut arx) = a.split();
     let (mut btx, mut brx) = b.split();
-    let heard = std::sync::Mutex::new(std::time::Instant::now());
-    let ab = async {
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + ping, ping);
-        loop {
-            let m = tokio::select! {
-                m = arx.next() => match m { Some(Ok(m)) => m, _ => break },
-                _ = tick.tick() => {
-                    if heard.lock().map(|h| h.elapsed() > dead).unwrap_or(false) {
-                        break;
+    let heard = Mutex::new(Instant::now());
+    let lost: Option<String> = {
+        let ab = async {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + ping, ping);
+            loop {
+                let m = tokio::select! {
+                    m = arx.next() => match m { Some(Ok(m)) => m, _ => return None },
+                    _ = tick.tick() => {
+                        if heard.lock().map(|h| h.elapsed() > dead).unwrap_or(false) {
+                            return Some(format!("the box side did not answer for {} s", dead.as_secs()));
+                        }
+                        // A ping that cannot even be written: the connection is gone.
+                        if !matches!(tokio::time::timeout(dead, btx.send(Message::Ping(Vec::new().into()))).await, Ok(Ok(()))) {
+                            return Some("the box side stopped taking frames".to_string());
+                        }
+                        continue;
                     }
-                    if btx.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        break;
-                    }
+                };
+                let close = matches!(m, Message::Close(_));
+                if matches!(m, Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) {
                     continue;
                 }
-            };
-            let close = matches!(m, Message::Close(_));
-            if matches!(m, Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) {
-                continue;
+                if !matches!(tokio::time::timeout(dead, btx.send(m)).await, Ok(Ok(()))) {
+                    return (!close).then(|| "the box side stopped taking keystrokes".to_string());
+                }
+                if close {
+                    return None;
+                }
             }
-            if btx.send(m).await.is_err() || close {
-                break;
+        };
+        let ba = async {
+            while let Some(Ok(m)) = brx.next().await {
+                if let Ok(mut h) = heard.lock() {
+                    *h = Instant::now();
+                }
+                let close = matches!(m, Message::Close(_));
+                if matches!(m, Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) {
+                    continue;
+                }
+                if atx.send(m).await.is_err() || close {
+                    break;
+                }
             }
+            None
+        };
+        tokio::select! {
+            r = ab => r,
+            r = ba => r,
+            why = gone => Some(why),
         }
-        let _ = btx.close().await;
     };
-    let ba = async {
-        while let Some(Ok(m)) = brx.next().await {
-            if let Ok(mut h) = heard.lock() {
-                *h = std::time::Instant::now();
-            }
-            let close = matches!(m, Message::Close(_));
-            if matches!(m, Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) {
-                continue;
-            }
-            if atx.send(m).await.is_err() || close {
-                break;
-            }
+    if let Some(why) = &lost {
+        // At most 123 bytes of reason fit a close frame.
+        let mut reason = why.clone();
+        while reason.len() > 123 {
+            reason.pop();
         }
-        let _ = atx.close().await;
-    };
-    tokio::select! { _ = ab => {}, _ = ba => {} }
+        let f = CloseFrame { code: CloseCode::Restart, reason: reason.into() };
+        let _ = tokio::time::timeout(CLOSE_WAIT, atx.send(Message::Close(Some(f)))).await;
+    }
+    let _ = tokio::time::timeout(CLOSE_WAIT, btx.close()).await;
+    let _ = tokio::time::timeout(CLOSE_WAIT, atx.close()).await;
+    lost
 }
 
 #[cfg(test)]
@@ -241,7 +414,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(30)).await;
         });
         let t = std::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(5), relay_with(a_near, b_near, Duration::from_millis(50), Duration::from_millis(300)))
+        tokio::time::timeout(Duration::from_secs(5), relay_with(a_near, b_near, Duration::from_millis(50), Duration::from_millis(300), std::future::pending()))
             .await
             .expect("the relay ended once the box side went silent");
         assert!(t.elapsed() >= Duration::from_millis(300));
@@ -254,7 +427,7 @@ mod tests {
         let (b_near, mut b_far) = pair().await;
         // A live box side: reading answers pings (tungstenite pongs on read).
         tokio::spawn(async move { while let Some(Ok(_)) = b_far.next().await {} });
-        let r = tokio::time::timeout(Duration::from_millis(800), relay_with(a_near, b_near, Duration::from_millis(50), Duration::from_millis(300))).await;
+        let r = tokio::time::timeout(Duration::from_millis(800), relay_with(a_near, b_near, Duration::from_millis(50), Duration::from_millis(300), std::future::pending())).await;
         assert!(r.is_err(), "a box that answers its pings is not dropped");
     }
 }

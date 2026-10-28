@@ -342,6 +342,7 @@ fn doctor_repair(check: &str) -> Option<Repair> {
         "ptxp on the box" | "User dev" | "Agent context" | "Link agent" | "Home volume" => Some(Repair::Setup),
         "Preinstalled" => Some(Repair::Upgrade),
         "Your computer" | "Ports" | doctor::LINK_BUILD => Some(Repair::Link),
+        doctor::AGENT_BUILD => Some(Repair::Setup),
         doctor::HOOK_ROW | doctor::SKILL_ROW => Some(Repair::Local),
         "Box signed in" => Some(Repair::BoxKey),
         crate::fresh::ROW => Some(Repair::Fresh),

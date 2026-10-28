@@ -572,8 +572,8 @@ func TestSetupTAPBindsBeforeBridgeJoin(t *testing.T) {
 	fn := src[strings.Index(src, "func setupTAP("):]
 	fn = fn[:strings.Index(fn, "\n}\n")]
 	bind := strings.Index(fn, "stageTapBindings(")
-	master := strings.Index(fn, `"master", bridgeName`)
-	up := strings.Index(fn, `"up"`)
+	master := strings.Index(fn, `"link set dev %s master %s"`)
+	up := strings.Index(fn, `"link set dev %s up"`)
 	if bind < 0 || master < 0 || up < 0 {
 		t.Fatalf("setupTAP shape changed (bind=%d master=%d up=%d)", bind, master, up)
 	}

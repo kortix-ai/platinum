@@ -28,6 +28,7 @@ pub use error::{ApiError, CliError, Reported};
 pub mod auth;
 pub mod billing;
 pub mod boxes;
+pub mod build;
 pub mod cache;
 mod client;
 pub mod config;

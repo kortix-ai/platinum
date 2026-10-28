@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand};
 
 /// Your computer on Platinum: cloud-first development, one home, compute that comes and goes.
 #[derive(Parser, Debug)]
-#[command(name = "ptxp", version, about, long_about = None, disable_help_subcommand = true)]
+#[command(name = "ptxp", version = ptxp_api::build::version_text(), about, long_about = None, disable_help_subcommand = true)]
 pub struct Cli {
     #[command(flatten)]
     pub global: Global,
@@ -298,8 +298,15 @@ pub enum Command {
     Bench(BenchArgs),
     /// This ptxp's version.
     Version,
-    /// Install the newest ptxp over this one.
-    Update,
+    /// Install the newest ptxp over this one (and the box builds kept beside it).
+    Update {
+        /// Only say whether a newer ptxp is out.
+        #[arg(long)]
+        check: bool,
+        /// The daily background check: quiet, and only when one is due.
+        #[arg(long, hide = true)]
+        auto: bool,
+    },
     /// The shared /work: status, moving a machine's /work in (`share`), worktree leases.
     Work {
         #[command(subcommand)]
@@ -311,6 +318,9 @@ pub enum Command {
     /// (on a box) one cleanup pass now; `ptxp agent` runs them by itself.
     #[command(hide = true)]
     Cleanup(CleanupArgs),
+    /// (on a machine) what git's safety net kept before a destructive command: list, put back.
+    #[command(hide = true)]
+    Recover(RecoverArgs),
     /// (on a box) the held shell behind a window.
     #[command(hide = true)]
     Hold(HoldArgs),
@@ -672,6 +682,21 @@ pub struct CleanupArgs {
     pub disk: bool,
 }
 
+/// `ptxp recover`: the git safety net's saves (gitnet.rs, recover.rs).
+#[derive(Args, Debug, Default, Clone)]
+pub struct RecoverArgs {
+    /// The save to put back: its number in the list (1 = newest), `last`, or its id.
+    pub which: Option<String>,
+    /// Copy the save's files (and its patch) into this folder instead of putting them back.
+    #[arg(long, value_name = "DIR")]
+    pub to: Option<std::path::PathBuf>,
+    /// (the box's cleanup) remove saves older than --days, with their refs.
+    #[arg(long, hide = true)]
+    pub prune: bool,
+    #[arg(long, hide = true, default_value_t = crate::gitnet::KEEP_DAYS)]
+    pub days: u64,
+}
+
 #[derive(Args, Debug, Default)]
 pub struct PortsArgs {
     /// (advanced) one machine (default: every machine linked here).
@@ -932,11 +957,21 @@ impl Command {
                 | Command::Config { .. }
                 | Command::Plan(_)
                 | Command::Ports(_)
+                | Command::Recover(_)
         ) || matches!(self, Command::Metrics(m) if !m.push)
+    }
+    /// A command a person runs on their computer: it may start the daily
+    /// update check (never the box's agent, a held shell, `ptxp local`,
+    /// the link daemon or the check itself).
+    pub fn checks_for_updates(&self) -> bool {
+        !matches!(
+            self,
+            Command::Agent | Command::Hold(_) | Command::MacfsMount(_) | Command::Local { .. } | Command::Update { .. } | Command::Context { .. } | Command::Version | Command::Recover(_)
+        ) && !matches!(self, Command::Link(a) if a.daemon)
     }
     /// Needs no Platinum login (runs on a box, or only touches this computer).
     pub fn needs_auth(&self) -> bool {
-        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::MacfsMount(_) | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update | Command::Migrate { .. } | Command::Cleanup(_))
+        !self.is_local() && !matches!(self, Command::Local { .. } | Command::Agent | Command::MacfsMount(_) | Command::Context { .. } | Command::Login(_) | Command::Logout { .. } | Command::Update { .. } | Command::Migrate { .. } | Command::Cleanup(_))
     }
     /// The op name of this command's event (`cmd.<name>`).
     pub fn op(&self) -> &'static str {
@@ -959,6 +994,7 @@ impl Command {
             Command::Retire { .. } => "cmd.retire",
             Command::Repoint { .. } => "cmd.repoint",
             Command::Cleanup(_) => "cmd.cleanup",
+            Command::Recover(_) => "cmd.recover",
             Command::Move { .. } => "cmd.move",
             Command::MoveFile { .. } => "cmd.move_file",
             Command::MoveSecret(_) => "cmd.move_secret",
@@ -987,7 +1023,7 @@ impl Command {
             Command::Metrics(_) => "cmd.metrics",
             Command::Bench(_) => "cmd.bench",
             Command::Version => "cmd.version",
-            Command::Update => "cmd.update",
+            Command::Update { .. } => "cmd.update",
             Command::Agent => "cmd.agent",
             Command::Hold(_) => "cmd.hold",
             Command::MacfsMount(_) => "cmd.macfs_mount",

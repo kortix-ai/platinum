@@ -170,7 +170,7 @@ pub fn build_id_of(exe: &Path) -> Option<String> {
     // The real file: the same build reached through a symlink is the same build.
     let real = std::fs::canonicalize(exe).ok()?;
     let md = std::fs::metadata(&real).ok()?;
-    Some(format!("{} {} {} {}.{}", env!("CARGO_PKG_VERSION"), real.display(), md.len(), md.mtime(), md.mtime_nsec()))
+    Some(format!("{} {} {} {}.{}", ptxp_api::build::Build::this().label(), real.display(), md.len(), md.mtime(), md.mtime_nsec()))
 }
 
 /// [`build_id_of`] this process's binary.
@@ -334,15 +334,9 @@ find {SECRETS_DIR} -type f -mtime +7 -delete 2>/dev/null || true
 chown root:dev {tmp} && chmod 640 {tmp} && cp -f {tmp} {mine}.new && mv -f {mine}.new {mine} && mv -f {tmp} {SECRET_PATH}
 pidf={AGENT_PIDFILE}
 pid=$(cat "$pidf" 2>/dev/null || true)
-alive=
-if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-  case "$(readlink "/proc/$pid/exe" 2>/dev/null || true)" in
-    *" (deleted)") kill "$pid" 2>/dev/null || true
-      for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done ;;
-    */ptxp) alive=1 ;;
-  esac
-fi
-if [ -n "$alive" ]; then exit 0; fi
+B={bin}
+{keep}if ptxp_keep "$pid"; then exit 0; fi
+if [ -n "$pid" ]; then for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done; fi
 rm -f "$pidf"
 # A log box setup's root shell opened is root's: dev could not append, and the agent never started.
 touch {AGENT_LOG} && chown dev:dev {AGENT_LOG} 2>/dev/null || true
@@ -356,6 +350,7 @@ tail -n 5 {AGENT_LOG} >&2 2>/dev/null || true
 exit 1
 "#,
         start = ptxp_api::exec::sh_quote(&start),
+        keep = super::protocol::AGENT_KEEP_SH,
     )
 }
 
@@ -515,8 +510,12 @@ pub(crate) struct Session {
     who: Mutex<super::protocol::LinkClient>,
     /// Another link client for this box, in one sentence (the table's).
     competing: Mutex<Option<String>>,
+    /// The box agent's build, from its heartbeat (the link's hello).
+    agent_build: Mutex<Option<String>>,
     /// This `/link` stands by while another computer answers the box.
     standby: std::sync::atomic::AtomicBool,
+    /// The box as the open terminals need it (term.rs).
+    pub(crate) terms: super::term::Lifeline,
 }
 
 /// The API client's recorder and the box an event is about.
@@ -578,6 +577,7 @@ impl Session {
             notify,
             live,
             boot: Mutex::default(),
+            terms: Default::default(),
             beating: Default::default(),
             ports_live: Default::default(),
             metrics: OnceLock::new(),
@@ -601,6 +601,7 @@ impl Session {
                 machine: ptxp_api::spec::on_machine(),
             }),
             competing: Mutex::default(),
+            agent_build: Mutex::default(),
             standby: Default::default(),
         })
     }
@@ -672,6 +673,11 @@ impl Session {
         self.transport.borrow().is_some()
     }
 
+    /// The transport as it changes (an open terminal ends when it does).
+    pub(crate) fn transport_rx(&self) -> watch::Receiver<Option<Transport>> {
+        self.transport.subscribe()
+    }
+
     pub async fn current(&self) -> Transport {
         let mut rx = self.transport.subscribe();
         let t = rx.wait_for(Option::is_some).await.expect("sender lives in self");
@@ -703,6 +709,10 @@ impl Session {
                 h.insert(k, HeaderValue::from_str(v.expose()).map_err(|_| DialError::Other("a header that is not text".into()))?);
             }
         }
+        // The link's own connections are not use of the box: redialling them
+        // after a platform restart must not reset its idle clock (the box's
+        // agent judges what really happens on it).
+        h.insert("x-pt-activity", HeaderValue::from_static("none"));
         if !t.secret.expose().is_empty() {
             let p = format!("{SECRET_PROTOCOL}{}", t.secret.expose());
             h.insert("sec-websocket-protocol", HeaderValue::from_str(&p).map_err(|_| DialError::Other("a secret that is not a token".into()))?);
@@ -897,6 +907,8 @@ impl Session {
         use std::sync::atomic::Ordering::Relaxed;
         let mut last = Instant::now();
         let mut beat = self.beating.load(Relaxed).then_some(last);
+        // The last heartbeat on this connection (its cadence, for terminals).
+        let mut prev_hb: Option<Instant> = None;
         if path == "/ports" {
             *self.ports_out.lock().unwrap() = Some(out.clone());
             self.ports.lock().unwrap().relayed = None;
@@ -919,8 +931,12 @@ impl Session {
                     };
                     *answered = true;
                     if let Some(boot) = parse_heartbeat(&text) {
+                        if let Some(b) = super::protocol::heartbeat_build(&text) {
+                            self.saw_build(b);
+                        }
                         beat = Some(last);
                         self.beating.store(true, Relaxed);
+                        self.terms.beat(&boot, prev_hb.replace(last).map(|p| last.duration_since(p)));
                         self.saw_boot(boot);
                     } else if path == "/ports" {
                         if let Some(m) = PortsMsg::parse(&text) {
@@ -979,6 +995,19 @@ impl Session {
                 log("/link answers this machine's requests again");
             }
             self.set_competing(None);
+        }
+    }
+
+    /// The agent's build as its heartbeat says: logged when it changes, in
+    /// the table for `ptxp doctor` (a box agent older or newer than this computer's ptxp).
+    fn saw_build(&self, b: String) {
+        let mut cur = self.agent_build.lock().unwrap();
+        if cur.as_deref() != Some(b.as_str()) {
+            let me = ptxp_api::build::Build::this().label();
+            log(&format!("{} runs ptxp {b}{}", self.label, if b == me { String::new() } else { format!(" (this computer: {me})") }));
+            *cur = Some(b);
+            drop(cur);
+            self.publish();
         }
     }
 
@@ -1458,6 +1487,7 @@ impl Session {
             remembered: st.remembered.clone(),
             shares: if self.state_file.get().is_some() { super::share::for_box(&self.label).into_iter().map(|(p, s)| (p, s.url)).collect() } else { BTreeMap::new() },
             competing: self.competing.lock().unwrap().clone(),
+            agent_build: self.agent_build.lock().unwrap().clone(),
         }
     }
 
@@ -1612,6 +1642,30 @@ pub(crate) async fn bind_local(box_port: u16) -> Option<(u16, Vec<TcpListener>)>
 
 // ── run ──────────────────────────────────────────────────────────────────────
 
+/// Every descriptor past stdio closes on exec (sockets made without
+/// CLOEXEC, a library's own): the open ones as `/dev/fd` lists them, else
+/// every number up to the limit.
+pub(crate) fn close_on_exec_all() {
+    let set = |fd: i32| {
+        // SAFETY: fcntl on a descriptor number; a closed one fails harmlessly.
+        unsafe {
+            let fl = libc::fcntl(fd, libc::F_GETFD);
+            if fl >= 0 && fl & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+            }
+        }
+    };
+    let listed: Option<Vec<i32>> = std::fs::read_dir("/dev/fd").ok().map(|rd| rd.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect());
+    match listed {
+        Some(fds) if !fds.is_empty() => fds.into_iter().filter(|fd| *fd > 2).for_each(set),
+        _ => {
+            // SAFETY: plain query.
+            let max = unsafe { libc::getdtablesize() }.clamp(3, 1 << 20);
+            (3..max).for_each(set);
+        }
+    }
+}
+
 /// Run until killed: write the pidfile, keep /ports and /link connected
 /// (each reconnects on its own with backoff; a 401/403/404 re-prepares),
 /// bind every box port on 127.0.0.1 and ::1 (same port, else the next
@@ -1741,6 +1795,19 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    // The daily update check (`ptxp update --auto`, its own process): a
+    // newer release replaces this binary, and `replaced` below re-execs it.
+    if let Some(e) = exe.clone() {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                if ptxp_api::build::update_due() && !e.ancestors().any(|a| a.file_name().is_some_and(|n| n == "target")) {
+                    let _ = tokio::process::Command::new(&e).args(["update", "--auto"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().await;
+                }
+                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            }
+        });
+    }
     // The binary replaced on disk (an update, a rebuild): this build's
     // checks are stale, so the new one takes over.
     let replaced = async {
@@ -1763,6 +1830,13 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     if gone {
         log(&format!("{} is gone: the link stops", b.name));
     }
+    // Open terminals first, each told why (attach reconnects at once, to the
+    // new build's endpoint): nothing is left to an exec to tear down.
+    let why = if reexec { format!("the link to {} restarts as a new build", b.name) } else { format!("the link to {} stopped", b.name) };
+    if s.terms.open() > 0 {
+        log(&format!("ending {} open terminal(s): {why}", s.terms.open()));
+    }
+    s.terms.close_all(&why, Duration::from_secs(2)).await;
     channels.iter().for_each(JoinHandle::abort);
     s.stop_all();
     if reexec {
@@ -1771,6 +1845,9 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(build_file(&b.name));
         if let Some(e) = &exe {
             use std::os::unix::process::CommandExt;
+            // No socket of this process survives into the new build, where
+            // nothing would read it (a window on it would wait forever).
+            close_on_exec_all();
             let err = std::process::Command::new(e).args(std::env::args_os().skip(1)).exec();
             log(&format!("restarting as the new build failed: {err}"));
         }

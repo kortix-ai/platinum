@@ -30,7 +30,7 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled } from '../config';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -233,6 +233,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Named models are on for every org; false only for an org switched off
       // (override inference: false) or with the global kill switch off.
       namedInferenceEnabled: auth.role === 'admin' || (inferenceEnabled(auth.orgId) && namedInferenceAllowed(auth.orgId)),
+      // PTXP, the Platinum Experience (flags.ptxp_enabled / the org's `ptxp`
+      // override). The one answer the web's /ptxp pages, installer and releases
+      // routes, `ptxp` and `pt box` all check before showing or doing anything.
+      ptxpEnabled: ptxpEnabled(auth.orgId),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a

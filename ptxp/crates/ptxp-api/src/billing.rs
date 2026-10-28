@@ -31,6 +31,39 @@ pub struct Line {
     pub usd: f64,
 }
 
+/// What box `b` cost since `since_ms` (`GET /v1/sandboxes/:id/usage`, the
+/// box's own metered usage). Reading it is not activity: it never keeps the
+/// box awake. None when Platinum did not answer in time.
+pub async fn box_cost_since(ctx: &Ctx, b: &super::boxes::DevBox, since_ms: u64) -> Option<f64> {
+    let c = ctx.client.for_origin(b.api_url.as_deref());
+    let v: Value = c.get(format!("/v1/sandboxes/{}/usage", b.id)).query("since_ms", since_ms).timeout(Duration::from_secs(10)).send().await.ok()?;
+    v.get("cost_usd")?.as_f64()
+}
+
+/// The last midnight at or before `now_ms` in this computer's time zone
+/// ("today" in `$X today`). A box runs in UTC, so on a box it is UTC's.
+pub fn midnight_ms(now_ms: u64) -> u64 {
+    // SAFETY: localtime_r and mktime on a zeroed tm we own.
+    let local = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        // `as _`: time_t is the platform's (and changes width on musl).
+        let secs = (now_ms / 1000) as _;
+        if libc::localtime_r(&secs, &mut tm).is_null() {
+            return now_ms - now_ms % 86_400_000;
+        }
+        tm.tm_hour = 0;
+        tm.tm_min = 0;
+        tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        libc::mktime(&mut tm)
+    };
+    if local < 0 || local as u64 * 1000 > now_ms {
+        now_ms - now_ms % 86_400_000
+    } else {
+        local as u64 * 1000
+    }
+}
+
 /// `/v1/billing/usage` (since `since_ms`, default the API's 30 days).
 pub async fn usage(ctx: &Ctx, since_ms: Option<u64>) -> super::Result<Value> {
     let mut r = ctx.client.get("/v1/billing/usage").timeout(Duration::from_secs(90));
@@ -141,6 +174,16 @@ pub fn total_in(usage: &Value) -> f64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn today_starts_at_the_last_local_midnight() {
+        let now = 1_800_000_000_000u64 + 12_345;
+        let m = midnight_ms(now);
+        assert!(m <= now && now - m < 25 * 3_600_000, "{m} {now}");
+        assert_eq!(m % 1000, 0);
+        assert_eq!(midnight_ms(m), m, "midnight is its own day's start");
+        assert_eq!(midnight_ms(m + 1), m);
+    }
 
     #[test]
     fn rates_come_from_the_org_s_own_usage() {

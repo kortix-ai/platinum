@@ -6,7 +6,6 @@ use crate::onboard::{self, OnboardOpts};
 use crate::output::{json, out, Output};
 use crate::ui::{short, Ui};
 use crate::{doctor, image, machine, newwin, setup, skill};
-use anyhow::Context as _;
 use ptxp_api::boxes::{self, DevBox};
 use ptxp_api::config::{self, Lane, Overrides};
 use ptxp_api::{auth, cache, exec, spec, CliError, Ctx, Value};
@@ -179,6 +178,8 @@ pub struct Computer {
     pub usd_per_hour: f64,
     /// The primary machine's name (a handle; not shown by default).
     pub primary: Option<String>,
+    /// What the machines cost since midnight, as Platinum metered it (None: not read).
+    pub today_usd: Option<f64>,
 }
 
 pub fn computer(list: &[DevBox], primary: Option<&DevBox>, rates: &ptxp_api::billing::Rates) -> Computer {
@@ -197,12 +198,14 @@ pub fn computer(list: &[DevBox], primary: Option<&DevBox>, rates: &ptxp_api::bil
         machines: running.len(),
         usd_per_hour: running.iter().map(|b| rates.hourly(b.cpu, b.ram_mb)).sum(),
         primary: primary.map(|b| b.name.clone()),
+        today_usd: None,
     }
 }
 
 /// `running · 16 CPU · 64 GB · 2 machines · $0.90/h`, or `asleep · your next window wakes it`.
 pub fn computer_line(c: &Computer) -> String {
-    match c.state {
+    let today = c.today_usd.map(|u| format!(" · {} today", crate::usage::usd(u))).unwrap_or_default();
+    let line = match c.state {
         "running" => format!(
             "running · {} CPU · {} · {} machine{} · {}/h",
             c.cpu,
@@ -212,8 +215,18 @@ pub fn computer_line(c: &Computer) -> String {
             crate::usage::usd(c.usd_per_hour)
         ),
         "asleep" => "asleep · your next window wakes it · $0.00/h".into(),
-        _ => "not set up yet".into(),
-    }
+        _ => return "not set up yet".into(),
+    };
+    format!("{line}{today}")
+}
+
+/// What `list`'s machines cost since local midnight (each box's own metered
+/// usage, read at once; None when Platinum did not answer in time).
+pub async fn cost_today(c: &ptxp_api::Ctx, list: &[DevBox]) -> Option<f64> {
+    let since = ptxp_api::billing::midnight_ms(ptxp_metrics::time::now_ms());
+    let reads = list.iter().filter(|b| !b.is_retired()).map(|b| ptxp_api::billing::box_cost_since(c, b, since));
+    let got = tokio::time::timeout(Duration::from_secs(3), futures_util::future::join_all(reads)).await.ok()?;
+    got.iter().any(|u| u.is_some()).then(|| got.iter().flatten().sum())
 }
 
 /// The disk and save warnings, the primary's as "your computer".
@@ -269,7 +282,12 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
     let Some(cmd) = &cli.command else { return Ok(0) };
     match cmd {
         Command::Version => {
-            out(&format!("ptxp {} ({}-{})\n", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH, std::env::consts::OS))?;
+            if g.output == Output::Json {
+                let b = ptxp_api::build::Build::this();
+                json(&json!({ "version": b.version, "sha": b.sha, "target": ptxp_api::build::TARGET, "line": ptxp_api::build::version_line() }))?;
+            } else {
+                out(&format!("{}\n", ptxp_api::build::version_line()))?;
+            }
         }
         Command::UiDemo => ptxp_ui::demo()?,
         Command::Scan { history: h } => scan(g, history(h)?)?,
@@ -380,6 +398,7 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
         Command::Config { action } => return config_cmd(g, action.as_ref()),
         Command::Metrics(m) => return metrics(g, m),
         Command::Ports(a) => return crate::ports_cmd::ports(g, a),
+        Command::Recover(a) => return crate::recover::run(g, a),
         _ => unreachable!("not a local command"),
     }
     Ok(0)
@@ -700,7 +719,7 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
         }
         Command::Bench(a) => bench(g, a).await,
         Command::Work { action } => crate::work::run(g, action).await,
-        Command::Update => update(g),
+        Command::Update { check, auto } => crate::update::run(g, check, auto).await,
         Command::Context { watch } => {
             let c = ctx(g).ok();
             if watch {
@@ -734,6 +753,8 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             // The box keeps its own disk clean: no command, no question.
             if crate::autopilot::on_box() {
                 tokio::spawn(crate::cleanup::keep_clean());
+                // An older computer's setup never leaves its build here.
+                tokio::spawn(setup::guard_box_binary());
             }
             ptxp_link::agent::run_full(Some(crate::context::opts()), ptxp_metrics::api::api_recorder()).await?;
             Ok(0)
@@ -1048,7 +1069,8 @@ async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Re
     let list = list?;
     let rates = usage.ok().and_then(|u| u.ok()).map(|u| ptxp_api::billing::rates_in(&u)).unwrap_or(ptxp_api::billing::FALLBACK);
     let primary = ptxp_api::primary::resolve(&list);
-    let pc = computer(&list, primary, &rates);
+    let mut pc = computer(&list, primary, &rates);
+    pc.today_usd = cost_today(&c, &list).await;
     for b in &list {
         cache::refresh(b);
     }
@@ -2940,15 +2962,6 @@ async fn bench(g: &Global, a: BenchArgs) -> anyhow::Result<i32> {
     Ok(if !regressions.is_empty() { 3 } else if report.failed() > 0 { 1 } else { 0 })
 }
 
-fn update(g: &Global) -> anyhow::Result<i32> {
-    let url = std::env::var("PTXP_INSTALL_URL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "https://platinum.dev/ptxp/install.sh".into());
-    if !silent(g) {
-        ptxp_ui::note(&format!("installing the newest ptxp from {url}"));
-    }
-    let st = std::process::Command::new("sh").arg("-c").arg("curl -fsSL \"$0\" | sh").arg(&url).status().context("running the installer")?;
-    Ok(st.code().unwrap_or(1))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2981,6 +2994,16 @@ mod tests {
         let old = DevBox::from_sandbox(&json!({"id":"sbx_2","name":"box-old","state":"running"})).unwrap();
         assert_eq!(super::disk_line(&old, None), None, "an older API and nothing cleaned: no line");
         assert_eq!(super::disk_line(&old, cleaned).unwrap(), "disk  old  cleaned 12 finished worktrees, 9.6 GB, 2 h ago");
+    }
+
+    #[test]
+    fn the_computer_line_says_what_it_cost_today() {
+        let mut c = Computer { state: "running", cpu: 16, ram_mb: 65536, machines: 1, usd_per_hour: 1.21, primary: None, today_usd: Some(14.5) };
+        assert_eq!(computer_line(&c), "running · 16 CPU · 64 GB · 1 machine · $1.21/h · $14.50 today");
+        c.state = "asleep";
+        assert_eq!(computer_line(&c), "asleep · your next window wakes it · $0.00/h · $14.50 today");
+        c.today_usd = None;
+        assert_eq!(computer_line(&c), "asleep · your next window wakes it · $0.00/h");
     }
 
     #[test]

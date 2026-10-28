@@ -366,6 +366,17 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
   return row;
 }
 
+/**
+ * A request that says it is a long-lived control connection rather than use
+ * of the sandbox (`x-pt-activity: none`): its upgrade does not reset the idle
+ * clock. It can only make a box sleep sooner, never keep one awake, so it needs
+ * no authority beyond the request's own.
+ */
+export const NOT_ACTIVITY_HEADER = 'x-pt-activity';
+export function isPlumbing(req: Request): boolean {
+  return req.headers.get(NOT_ACTIVITY_HEADER)?.trim().toLowerCase() === 'none';
+}
+
 // last_activity_at is read only by the reconciler's auto-stop timer (minute
 // granularity). Issuing an UPDATE on the hot `sandboxes` table for EVERY
 // proxied request + WS upgrade was real write amplification — an active
@@ -550,8 +561,13 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
     if (gate) return { kind: 'response', response: gate };
   }
 
-  // WS upgrade is activity — same contract as the HTTP path bump above.
-  touchActivity(route.sbxId);
+  // WS upgrade is activity — same contract as the HTTP path bump above —
+  // except a connection that says it is plumbing (NOT_ACTIVITY_HEADER): the
+  // ptxp link redials its /link, /ports and /mux after every control-plane or
+  // edge restart, and counting those kept every linked box awake through each
+  // deploy (prod 2026-10-28: an idle box's clock reset at 13:08 and 13:33 by
+  // restarts alone). What flows over it is judged on the box (ptxp agent).
+  if (!isPlumbing(req)) touchActivity(route.sbxId);
 
   // Forward only the headers that influence WS routing / negotiation. Stripping
   // by allowlist (vs HOP_BY_HOP denylist used on the HTTP path) keeps the

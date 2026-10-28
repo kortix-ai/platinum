@@ -32,7 +32,7 @@ pub use event::{error_code, Event, Span};
 pub use recorder::{flush, metrics_file, record, set_context, state_dir, Context, Recorder};
 
 /// This build's version, stamped on every event.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = ptxp_api::build::VERSION;
 
 /// Starts a span: `let mut s = ptxp_metrics::span("box.create"); …; s.phase("accept"); … s.ok();`
 pub fn span(op: &str) -> Span {

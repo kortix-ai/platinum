@@ -524,6 +524,7 @@ const WHERE_WORK_RUNS: &str = "\n## Where work runs
 - Tools every machine should have: installed here, then `ptxp save`.
 - Results between machines: one git branch per machine (pushed there, fetched here); files through `~` only for small artefacts.
 - A machine with sessions or agents of its own is someone's work in progress: stopping, resizing or deleting it interrupts that work.
+- Git here keeps a copy of what a destructive command destroys (a force-removed worktree's changes, `reset --hard`, `clean`, `checkout`/`restore` over changed files, unpushed branches deleted, stashes dropped) for 30 days: `ptxp recover` lists and restores it. Never force-remove a worktree with changes; the machine removes finished ones itself.
 - New terminal windows of the user open on the primary machine; the user never picks or names machines.
 ";
 
@@ -1135,6 +1136,7 @@ Files: paths from the user's local computer work here as-is (/Users/…, /var/fo
 - Tools every machine should have: installed here, then `ptxp save`.
 - Results between machines: one git branch per machine (pushed there, fetched here); files through `~` only for small artefacts.
 - A machine with sessions or agents of its own is someone's work in progress: stopping, resizing or deleting it interrupts that work.
+- Git here keeps a copy of what a destructive command destroys (a force-removed worktree's changes, `reset --hard`, `clean`, `checkout`/`restore` over changed files, unpushed branches deleted, stashes dropped) for 30 days: `ptxp recover` lists and restores it. Never force-remove a worktree with changes; the machine removes finished ones itself.
 - New terminal windows of the user open on the primary machine; the user never picks or names machines.
 The ptxp skill has the commands and the patterns for work across machines (one git branch per machine, claims in ~/.pt/tasks).
 "#;

@@ -114,6 +114,11 @@ struct Fake {
     forgot: AtomicU32,
     /// What the link daemon's `/ready` says.
     link_ready: AtomicBool,
+    /// The box is stopped (its idle timer): `peek` says so.
+    asleep: AtomicBool,
+    peeks: AtomicU32,
+    /// What `cost_feed` sends once.
+    cost: Mutex<Option<f64>>,
 }
 
 impl Remote for Fake {
@@ -143,6 +148,20 @@ impl Remote for Fake {
     }
     async fn link_ready(&self, _b: &DevBox) -> bool {
         self.link_ready.load(Ordering::SeqCst)
+    }
+    async fn peek(&self, b: &DevBox) -> anyhow::Result<DevBox> {
+        self.peeks.fetch_add(1, Ordering::SeqCst);
+        let mut b = b.clone();
+        b.state = if self.asleep.load(Ordering::SeqCst) { BoxState::Stopped } else { BoxState::Running };
+        Ok(b)
+    }
+    fn cost_feed(&self, _b: &DevBox) -> Option<mpsc::UnboundedReceiver<f64>> {
+        let usd = (*self.cost.lock().unwrap())?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(usd);
+        // Kept open, like the live feed between readings.
+        std::mem::forget(tx);
+        Some(rx)
     }
     fn remember(&self, _b: &DevBox) {
         self.remembered.fetch_add(1, Ordering::SeqCst);
@@ -236,6 +255,9 @@ async fn rig(tty: bool) -> Rig {
         remembered: AtomicU32::new(0),
         forgot: AtomicU32::new(0),
         link_ready: AtomicBool::new(false),
+        asleep: AtomicBool::new(false),
+        peeks: AtomicU32::new(0),
+        cost: Mutex::new(None),
     });
     let (keys, input) = mpsc::channel(64);
     let (events, erx) = mpsc::unbounded_channel();
@@ -365,6 +387,68 @@ async fn a_drop_reconnects_to_the_same_session() {
     r.ctl(2, Ctl::Close(1000)).await;
     assert_eq!(done(h).await.unwrap(), 0);
     assert_eq!(last_timings().unwrap().reconnects, 2);
+}
+
+/// The box went to sleep (its idle timer stopped it) under an open window:
+/// the window says so and waits; it never wakes the box by itself (that kept
+/// idle boxes up for days). A key wakes it and is not typed into the shell.
+#[tokio::test]
+async fn a_window_never_wakes_a_box_that_went_to_sleep_until_a_key() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    let woken_before = r.fake.lookups.load(Ordering::SeqCst);
+    r.fake.asleep.store(true, Ordering::SeqCst);
+    r.ctl(0, Ctl::Cut).await;
+    r.until_out("went to sleep").await;
+    // Well past reconnect_for (400 ms): still waiting, never woken, never gave up.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(r.fake.lookups.load(Ordering::SeqCst), woken_before, "not woken without a key");
+    assert_eq!(r.st.conns.load(Ordering::SeqCst), 1, "no connection to a sleeping box");
+    assert!(!h.is_finished());
+    assert!(r.out.text().contains("asleep, a key wakes it"), "{:?}", r.out.text());
+    r.fake.asleep.store(false, Ordering::SeqCst);
+    r.key(b"z").await;
+    let Ev::Init(1, init) = r.next().await else { panic!() };
+    assert!(init.contains("hold tab-t"));
+    assert!(r.fake.lookups.load(Ordering::SeqCst) > woken_before, "the key woke it");
+    r.until_out("drawn1").await;
+    r.key(b"y").await;
+    assert_eq!(r.next().await, Ev::Key(1, b"y".to_vec()), "the waking key was not typed");
+    r.ctl(1, Ctl::Send(b"[exited]")).await;
+    r.ctl(1, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn ctrl_c_over_a_sleeping_box_leaves_and_keeps_it_asleep() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    let woken_before = r.fake.lookups.load(Ordering::SeqCst);
+    r.fake.asleep.store(true, Ordering::SeqCst);
+    r.ctl(0, Ctl::Cut).await;
+    r.until_out("went to sleep").await;
+    r.key(b"\x03").await;
+    assert!(done(h).await.is_err(), "left, the session kept");
+    assert_eq!(r.fake.lookups.load(Ordering::SeqCst), woken_before);
+}
+
+#[tokio::test]
+async fn the_window_title_says_what_the_box_cost_today() {
+    let mut r = rig(true).await;
+    *r.fake.cost.lock().unwrap() = Some(3.2);
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("$3.20 today").await;
+    let t = r.out.text();
+    assert!(t.contains("\x1b[22;0t\x1b]2;⬡ ") && t.contains(" · $3.20 today\x07"), "{t:?}");
+    r.ctl(0, Ctl::Send(b"[exited]")).await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+    assert!(r.out.text().ends_with("\x1b[23;0t"), "the window's own title back: {:?}", r.out.text());
 }
 
 /// A link that flapped and came back (prepared again) ends a reconnect's
@@ -761,6 +845,62 @@ async fn a_reconnect_resumes_at_the_byte_and_says_when_the_box_restarted() {
     assert!(r.out.text().contains("\x1b[?1049l\x1b[?1000l"), "{:?}", r.out.text());
     r.ctl(2, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
     r.ctl(2, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
+/// The link daemon ends a window's stream when the machine restarts or the
+/// link is prepared again (close 1012): the window reconnects on its own,
+/// to its held session when it survived, else to a fresh one with a note.
+#[tokio::test]
+async fn a_stream_the_link_ends_1012_reconnects_to_the_held_session_or_a_fresh_one() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend([Mode::Held(100), Mode::Held(106), Mode::Held(0)]);
+    let h = r.start(AttachOpts::default());
+    let Ev::Init(0, _) = r.next().await else { panic!() };
+    r.until_out("drawn0").await;
+    // The link was prepared again; the session survived.
+    r.ctl(0, Ctl::Close(1012)).await;
+    let Ev::Init(1, init) = r.next().await else { panic!() };
+    assert!(init.contains("--from 106"), "{init}");
+    r.until_out("drawn1").await;
+    assert!(!r.out.text().contains("restarted"));
+    // The machine restarted: its session is gone.
+    r.ctl(1, Ctl::Close(1012)).await;
+    let Ev::Init(2, _) = r.next().await else { panic!() };
+    r.until_out("drawn2").await;
+    assert!(r.out.text().contains("main restarted: running processes stopped; your files are kept"), "{:?}", r.out.text());
+    r.ctl(2, Ctl::Send(b"\x1b_ptxp-end\x1b\\")).await;
+    r.ctl(2, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
+/// The machine stopped under the window (a restart's stop: its shells are
+/// stopped, close 1000 without the holder's end): the window is kept, waits
+/// for the machine to run again without waking it, then reconnects to a
+/// fresh session with the note. A box that is running and says the session
+/// is gone still ends the window.
+#[tokio::test]
+async fn a_machine_that_stops_under_the_window_is_waited_for_not_exited() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend([Mode::Held(100), Mode::Held(0)]);
+    let h = r.start(AttachOpts::default());
+    let Ev::Init(0, _) = r.next().await else { panic!() };
+    r.until_out("drawn0").await;
+    r.fake.asleep.store(true, Ordering::SeqCst);
+    r.ctl(0, Ctl::Close(1000)).await;
+    // It runs again by itself (a restart): nobody typed anything.
+    let fake = r.fake.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        fake.asleep.store(false, Ordering::SeqCst);
+    });
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    r.until_out("drawn1").await;
+    let text = r.out.text();
+    assert!(text.contains("your computer stopped: this window reconnects when it runs again") && !text.contains("waking"), "{text:?}");
+    assert!(text.contains("main restarted: running processes stopped; your files are kept"), "{text:?}");
+    // Running, and the session is gone: the shell ended, the window closes.
+    r.ctl(1, Ctl::Close(1000)).await;
     assert_eq!(done(h).await.unwrap(), 0);
 }
 

@@ -168,35 +168,79 @@ pub async fn render(ctx: Option<&Ctx>) -> String {
 /// How often the box tells Platinum it is in use while it is (the idle
 /// timer is 30 min for an extra box, 60 for main; one call well inside it).
 const AWAKE_EVERY: Duration = Duration::from_secs(4 * 60);
+/// A box running this long says so on the user's computer (and again each
+/// time this much more has passed).
+pub const LONG_RUN: Duration = Duration::from_secs(12 * 3600);
+/// The last verdict, for `ptxp doctor` and the E2E: `<unix> busy|idle <why>`.
+pub const AWAKE_FILE: &str = "awake.last";
 
-/// `ptxp agent`: while a window is attached to a held session or a shell
-/// runs a command (an agent, a dev server, a build), the box counts as in
-/// use, so its idle timer never stops it under a running agent or an open
-/// window. Platinum's idle timer only sees API calls (a terminal's open
-/// WebSocket is not one); `GET /metrics` is the cheap call that counts. A
-/// box with every shell idle at its prompt and nothing attached still sleeps.
+/// The notification a box that has run [`LONG_RUN`] sends the user's computer.
+pub fn long_run_message(name: &str, up_secs: u64, today_usd: Option<f64>) -> String {
+    let cost = today_usd.map(|u| format!(" · {} today", crate::usage::usd(u))).unwrap_or_default();
+    format!(
+        "{name} has been running for {} h{cost}. It sleeps by itself after an hour with nothing going on; `{}` stops it now.",
+        up_secs / 3600,
+        ptxp_api::primary::cmd("stop", name)
+    )
+}
+
+/// Seconds since this box booted (`/proc/uptime`): how long it has run.
+fn uptime_secs() -> Option<u64> {
+    std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse::<f64>().ok().map(|s| s as u64)
+}
+
+/// `ptxp agent`: while something real happens in a held session (input,
+/// output, its processes working: `ptxp_term::hold::activity`), the box
+/// counts as in use, so its idle timer never stops it under a running build
+/// or an agent at work. Platinum's idle timer only sees API calls (a
+/// terminal's open WebSocket is not one); `GET /metrics` is the cheap call
+/// that counts. An open window, or `claude`, `vim` or a dev server idle at
+/// its prompt, is not activity: such a box sleeps an idle timer after the
+/// activity window, and no input at all for 8 h lets it sleep whatever runs.
+/// A box that has run [`LONG_RUN`] tells the user's computer, with what it
+/// cost today.
 pub async fn keep_awake() {
     let hold_dir = ptxp_term::hold::dir();
     let mut ctx: Option<Ctx> = None;
-    let mut id: Option<String> = None;
+    let mut me: Option<boxes::DevBox> = None;
+    let mut told_at = 0u64;
     loop {
         tokio::time::sleep(AWAKE_EVERY).await;
         let d = hold_dir.clone();
-        if !tokio::task::spawn_blocking(move || ptxp_term::hold::busy(&d)).await.unwrap_or(false) {
+        let v = tokio::task::spawn_blocking(move || ptxp_term::hold::busy(&d))
+            .await
+            .unwrap_or(ptxp_term::hold::activity::Verdict { busy: false, why: "the check failed".into() });
+        let _ = std::fs::write(hold_dir.join(AWAKE_FILE), format!("{} {} {}\n", ptxp_term::hold::activity::now(), if v.busy { "busy" } else { "idle" }, v.why));
+        let up = uptime_secs().unwrap_or(0);
+        let long = LONG_RUN.as_secs();
+        let notice = up >= long && up / long > told_at / long;
+        if !v.busy && !notice {
             continue;
         }
         if ctx.is_none() {
             ctx = Ctx::from_env(&Default::default()).ok();
         }
         let Some(c) = ctx.as_ref() else { continue };
-        if id.is_none() {
-            id = ptxp_api::boxes::find(c, Some(&agent_context::box_name())).await.ok().flatten().map(|b| b.id);
+        if me.is_none() {
+            me = boxes::find(c, Some(&agent_context::box_name())).await.ok().flatten();
         }
-        let Some(sid) = id.as_deref() else { continue };
-        let r: Result<Value, _> = c.client.get(format!("/v1/sandboxes/{sid}/metrics")).timeout(Duration::from_secs(20)).send().await;
-        if let Err(e) = r {
-            if e.is_not_found() {
-                id = None;
+        let Some(b) = me.as_ref() else { continue };
+        if v.busy {
+            let r: Result<Value, _> = c.client.for_origin(b.api_url.as_deref()).get(format!("/v1/sandboxes/{}/metrics", b.id)).timeout(Duration::from_secs(20)).send().await;
+            if let Err(e) = r {
+                if e.is_not_found() {
+                    me = None;
+                    continue;
+                }
+            }
+        }
+        if notice {
+            let now = ptxp_metrics::time::now_ms();
+            let usd = ptxp_api::billing::box_cost_since(c, b, ptxp_api::billing::midnight_ms(now)).await;
+            let msg = long_run_message(&b.name, up, usd);
+            // Said once per LONG_RUN; a computer not linked right now hears it on the next tick.
+            if ptxp_link::local::notify(&msg, None).await.is_ok() {
+                told_at = up;
             }
         }
     }
@@ -240,6 +284,14 @@ mod tests {
         let idle = ptxp_api::boxes::DevBox::from_sandbox(&json!({"id":"sbx_1","name":"box-main","state":"running",
             "root_disk":{"volume_id":"v","mount_id":"m","state":"mounted","saved_at":"2020-01-01T00:43:00Z","unsaved_bytes":4096,"warning":null}})).unwrap();
         assert!(super::disk_warning_of(&idle).is_none());
+    }
+
+    #[test]
+    fn a_long_running_box_says_how_long_and_what_it_cost_today() {
+        let m = super::long_run_message("main2", 12 * 3600 + 300, Some(14.52));
+        assert!(m.starts_with("main2 has been running for 12 h · $14.52 today."), "{m}");
+        assert!(m.contains("stop"), "{m}");
+        assert!(super::long_run_message("x", 13 * 3600, None).starts_with("x has been running for 13 h. It sleeps"));
     }
 
     #[test]

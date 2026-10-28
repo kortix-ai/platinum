@@ -1088,11 +1088,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // metered spend so the dashboard can render the gauge against the limit.
   .get('/limits', async (c) => {
     const auth = c.get('auth');
-    const l = await getUsageLimits(auth.orgId);
     // Also surface the CALLER's own per-user cap + spend so the Billing tab can
     // show a member their personal usage read-only. Only when we know the user
-    // (sessions / user-minted keys); null otherwise.
-    const mine = auth.userId ? await getUserLimit(auth.orgId, auth.userId) : null;
+    // (sessions / user-minted keys); null otherwise. Both read at once.
+    const [l, mine] = await Promise.all([
+      getUsageLimits(auth.orgId),
+      auth.userId ? getUserLimit(auth.orgId, auth.userId) : Promise.resolve(null),
+    ]);
     return c.json({
       usage_limit_usd: l.usageLimitMicros == null ? null : l.usageLimitMicros / 1_000_000,
       usage_alert_usd: l.usageAlertMicros == null ? null : l.usageAlertMicros / 1_000_000,

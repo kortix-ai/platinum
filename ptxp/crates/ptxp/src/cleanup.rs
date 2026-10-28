@@ -373,12 +373,15 @@ pub fn pass(why: Why, paths: &Paths, work: &str, metrics: bool, how: &Run) -> an
     }
     let t0 = Instant::now();
     let r = run_script(&script(Mode::Apply, &why.policy(), work, None), how);
+    // What the git safety net kept, after its 30 days (gitnet.rs, recover.rs).
+    let rec_root = std::env::var_os("PTXP_RECOVER_DIR").map(PathBuf::from).unwrap_or_else(|| Path::new(work).join(".recovered"));
+    let pruned = crate::recover::prune(&rec_root, crate::gitnet::KEEP_DAYS, ptxp_metrics::time::now_ms(), Path::new("git"));
     let now = ptxp_api::root_disk::now_secs();
     let mut rec = Record::read(&paths.record).unwrap_or_default();
     update(&mut rec, why, now, r.as_ref().ok());
     let _ = ptxp_api::config::write_atomic(&paths.record, &serde_json::to_vec(&rec)?, 0o644);
     if metrics {
-        let mut ev = ptxp_metrics::Event::new("box.clean", t0.elapsed().as_millis() as u64, r.is_ok()).attr("why", why.as_str());
+        let mut ev = ptxp_metrics::Event::new("box.clean", t0.elapsed().as_millis() as u64, r.is_ok()).attr("why", why.as_str()).attr("recovered_pruned", pruned.saves as u64);
         if let Ok(rep) = &r {
             let (bytes, files) = rep.total("removed");
             let n = |k: &str| rep.with("removed").filter(|i| i.kind == k).count() as u64;
