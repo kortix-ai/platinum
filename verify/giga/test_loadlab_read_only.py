@@ -1,9 +1,14 @@
-"""Offline HTTP evidence-viewer regressions; no live bench or tenant access."""
+"""Offline controller HTTP regressions; no live bench or tenant access."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
 from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -15,7 +20,7 @@ import loadlab
 import loadlab_engine as eng
 
 
-class ReadOnlyHTTPTests(unittest.TestCase):
+class HTTPFixture(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
@@ -148,6 +153,8 @@ class ReadOnlyHTTPTests(unittest.TestCase):
                             or self.is_registry_export(call.args[0])
                             for call in self.commands.call_args_list))
 
+
+class ReadOnlyHTTPTests(HTTPFixture):
     def test_authenticated_catalog_runs_details_series_events_and_compare_preserve_evidence(self):
         before = self.snapshot()
         with self.serve():
@@ -357,6 +364,117 @@ class CoordinatorQueueOwnershipTests(unittest.TestCase):
         owned, _ = eng.validate({**self.spec, "coordinator_unit": self.live}, planning=True)
         self.assertEqual(eng.scenarios.configuration_signature(baseline),
                          eng.scenarios.configuration_signature(owned))
+
+
+class StopHTTPTests(HTTPFixture):
+    def setUp(self):
+        self.child = None
+        super().setUp()
+        self.interrupted = self.base / "interrupted"
+        self.addCleanup(self.stop_child)
+
+    def stop_child(self):
+        if self.child is not None:
+            if self.child.poll() is None:
+                self.child.kill()
+            self.child.wait(timeout=5)
+            self.child.stdout.close()
+            self.child.stderr.close()
+
+    def runtime(self, args, **kwargs):
+        # Replace only the unavailable service manager. Launch and interrupt a
+        # real owned process, so a false "stopped" response cannot echo green.
+        if args[:2] == ["systemctl", "is-active"]:
+            active = self.child is not None and self.child.poll() is None
+            return SimpleNamespace(stdout="active\n" if active else "inactive\n", returncode=0 if active else 3)
+        if args[0] == "systemd-run":
+            script = (
+                "import signal,sys\n"
+                "from pathlib import Path\n"
+                "def stop(signum, frame):\n"
+                " Path(sys.argv[1]).write_text(signal.Signals(signum).name)\n"
+                " raise SystemExit(0)\n"
+                "signal.signal(signal.SIGINT, stop)\n"
+                "print('ready', flush=True)\n"
+                "while True: signal.pause()\n"
+            )
+            self.child = subprocess.Popen([sys.executable, "-c", script, str(self.interrupted)],
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertTrue(select.select([self.child.stdout], [], [], 5)[0], "owned process did not start")
+            self.assertEqual(self.child.stdout.readline(), "ready\n")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if args[:2] == ["systemctl", "kill"] and args[-1] == "giga-loadlab-ll-queued.service":
+            self.child.send_signal(signal.SIGINT)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return super().runtime(args, **kwargs)
+
+    def test_accepted_queued_stop_cannot_be_dispatched_later(self):
+        with self.serve(read_only=False):
+            self.assertEqual(self.request("POST", "/v1/runs/ll-queued/stop"),
+                             (200, {"id": "ll-queued", "state": "stopped"}))
+            loadlab.schedule_once()
+            code, run = self.request("GET", "/v1/runs/ll-queued")
+            self.assertEqual((code, run["state"]), (200, "stopped"))
+
+    def test_stop_racing_a_selected_queue_entry_interrupts_the_launched_process(self):
+        selected, release, stop_reached = threading.Event(), threading.Event(), threading.Event()
+        lock = threading.Lock()
+        original_list, original_send = loadlab.list_runs, loadlab.Handler._send
+        errors = []
+
+        def snapshot(limit=50):
+            runs = original_list(limit)
+            selected.set()
+            if not release.wait(5):
+                raise AssertionError("scheduler barrier was not released")
+            return runs
+
+        def schedule():
+            try:
+                loadlab.schedule_once()
+            except BaseException as error:
+                errors.append(error)
+
+        scheduler = threading.Thread(target=schedule)
+
+        class ObservedLock:
+            def __enter__(self):
+                if threading.current_thread() is not scheduler:
+                    stop_reached.set()
+                return lock.__enter__()
+
+            def __exit__(self, *args):
+                return lock.__exit__(*args)
+
+        def send(handler, code, obj, extra=None):
+            result = original_send(handler, code, obj, extra)
+            if handler.path.endswith("/ll-queued/stop"):
+                stop_reached.set()
+            return result
+
+        with self.serve(read_only=False), \
+                patch.object(loadlab, "SCHED_LOCK", ObservedLock()), \
+                patch.object(loadlab, "list_runs", side_effect=snapshot), \
+                patch.object(loadlab.Handler, "_send", send), \
+                ThreadPoolExecutor(max_workers=1) as requests:
+            scheduler.start()
+            try:
+                self.assertTrue(selected.wait(5), "scheduler did not capture its queued entry")
+                stopping = requests.submit(self.request, "POST", "/v1/runs/ll-queued/stop")
+                # Before the fix this is an accepted HTTP200; afterward it is
+                # lock contention. Both establish the same real interleaving.
+                self.assertTrue(stop_reached.wait(5), "stop request did not reach the transition")
+                release.set()
+                scheduler.join(5)
+                self.assertFalse(scheduler.is_alive(), "scheduler did not finish")
+                self.assertEqual(errors, [])
+                self.assertEqual(stopping.result(timeout=5),
+                                 (202, {"id": "ll-queued", "state": "stopping"}))
+                self.assertEqual(self.child.wait(timeout=5), 0)
+                self.assertEqual(self.interrupted.read_text(), "SIGINT")
+            finally:
+                release.set()
+                scheduler.join(5)
 
 
 if __name__ == "__main__":

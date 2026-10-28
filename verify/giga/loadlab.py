@@ -742,14 +742,18 @@ class Handler(BaseHTTPRequestHandler):
                 d = run_dir(rid)
                 if not d:
                     return self._send(404, {"error": "no such run", "code": "not_found"})
-                st = status_of(rid) or {}
-                audit(ip=self._ip(), action="stop", id=rid, state=st.get("state"))
-                if st.get("state") == "queued":
-                    st.update(state="stopped", ended=time.time(), error="stopped before it started")
-                    _write(os.path.join(d, "status.json"), st)
-                    return self._send(200, {"id": rid, "state": "stopped"})
-                if st.get("state") in FINAL:
-                    return self._send(200, {"id": rid, "state": st.get("state")})
+                # Serialize cancellation with the scheduler's queued snapshot
+                # and launch. An accepted queued stop must not launch afterward.
+                with SCHED_LOCK:
+                    st = status_of(rid) or {}
+                    state = st.get("state")
+                    audit(ip=self._ip(), action="stop", id=rid, state=state)
+                    if state == "queued":
+                        state = "stopped"
+                        st.update(state=state, ended=time.time(), error="stopped before it started")
+                        _write(os.path.join(d, "status.json"), st)
+                if state in FINAL:
+                    return self._send(200, {"id": rid, "state": state})
                 subprocess.run(["systemctl", "kill", "--signal=SIGINT", f"giga-loadlab-{rid}.service"],
                                capture_output=True, text=True, timeout=30)
                 return self._send(202, {"id": rid, "state": "stopping"})

@@ -228,6 +228,10 @@ need a migrated database, and host tests need Linux capabilities.
     queue budgets, cache age and admission overlays. Keep the 50ms caller budget
     and real SQL/winner/loser assertions; slow fixture coordination must not
     silently turn the functional cache test into an unrelated latency SLO.
+40. Queued cancellation shares the scheduler's snapshot/launch lock. HTTP200
+    `stopped` must never dispatch later; if launch wins, return202 and interrupt
+    the active worker instead. Offline regressions use real HTTP, status files
+    and an owned Unix process, not a live tenant or a passing fleet claim.
 
 ## Running everything against a region
 
