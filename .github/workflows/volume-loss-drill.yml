@@ -71,13 +71,13 @@ jobs:
           [ -S "$jail/api.sock" ] || { echo "no running VM for $PT_SBX on this host"; exit 1; }
           pid=$(pgrep -f -- "$jail/api.sock" | head -1 || true)
           [ -n "$pid" ] || { echo "no cloud-hypervisor process for $PT_SBX"; exit 1; }
-          mounts=$(curl -fsS --unix-socket "$sock" "http://vold/mounts?sandbox=$PT_SBX")
+          mounts=$(curl -fsS --unix-socket "$sock" "http://vold/v1/mounts?sandbox=$PT_SBX")
           echo "mounts before:"; printf '%s' "$mounts" | python3 -c 'import json,sys; [print(" ",m["mountId"],"g%d"%m["generation"],m.get("mountPath"),"dirty",m.get("dirtyBytes"),"unsavedSince",m.get("unsavedSince"),"lastCommitAt",m.get("lastCommitAt")) for m in json.load(sys.stdin)]'
           echo "kill_at_ns=$(date +%s%N)"
           kill -9 "$pid"
           printf '%s' "$mounts" | python3 -c 'import json,sys; [print(m["mountId"], m["generation"]) for m in json.load(sys.stdin) if not m.get("readOnly")]' | while read -r id gen; do
             out=$(curl -sS --unix-socket "$sock" -X POST -H 'Content-Type: application/json' \
-              -d "{\"gen\":$gen,\"discard\":true,\"noGuest\":true}" "http://vold/mounts/$id/close" || true)
+              -d "{\"gen\":$gen,\"discard\":true,\"noGuest\":true}" "http://vold/v1/mounts/$id/close" || true)
             echo "discarded $id g$gen: $out"
           done
           echo "done_at_ns=$(date +%s%N)"
