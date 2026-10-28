@@ -65,6 +65,7 @@ import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerRepl
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent } from '../vol/hostApi';
+import { markUnflushedOnDelete } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 
 // Ceiling on how long the CP will hold a command poll open. It must stay under the common
@@ -3103,6 +3104,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       && body.sandboxStateUpdate?.state === 'stopped'
       && body.sandboxStateUpdate.sandboxId === origCmd.sandboxId;
     if (origCmd?.finishedAt && !lateStop) {
+      // A delete the CP timed out still closed its mounts: the ones it left
+      // unflushed are draining, and their rows must say so before a reaper
+      // ends them (guarded by host and generation, so a resend is a no-op).
+      if (origCmd.op === 'sandbox.delete' && origCmd.sandboxId && Array.isArray((body.result as any)?.volUnflushed)) {
+        await markUnflushedOnDelete(hostId, origCmd.sandboxId, (body.result as any).volUnflushed)
+          .catch((e) => console.warn(`[commands] late ${origCmd.id} volUnflushed: ${e?.message ?? e}`));
+      }
       return c.json({ ok: true, duplicate: true });
     }
     if (lateStop) {
@@ -3916,9 +3924,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (appliedStateRow && lockedSandboxRow?.runtime === 'cell') resetPeerGroupCache();
     // Volume mounts follow the sandbox (parked on stop, ended on delete), and
     // volume.* commands update their rows. After the commit, never blocking it.
-    // A boot op's result may carry the guest's caps (template volume support).
+    // A boot op's result may carry the guest's caps (template volume support);
+    // a delete's, the mounts its host closed unflushed.
     if (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate) || Array.isArray((body.result as any)?.guestCaps)
-        || (body.result as any)?.code === 'template_lacks_volume_support' || (body.result as any)?.volumeMountFailed === true) {
+        || (body.result as any)?.code === 'template_lacks_volume_support' || (body.result as any)?.volumeMountFailed === true
+        || Array.isArray((body.result as any)?.volUnflushed)) {
       void onVolCommandComplete(origCmd, body,
         appliedStateRow && body.sandboxStateUpdate ? { sandboxId: body.sandboxStateUpdate.sandboxId, state: appliedStateRow.state } : null);
     }

@@ -99,13 +99,17 @@ export function attributeUniqueBytes(volumesByAge: Array<{ id: string; shas: Set
 
 // ── retention pass (hourly) ───────────────────────────────────────────────
 
-async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
+export async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
   const pins = new Set<string>();
   const add = (v: string | null | undefined) => { if (v) pins.add(v); };
   const [tags, mounts, jobs, subs, intents] = await Promise.all([
     db.select({ c: volumeTags.commitId }).from(volumeTags).where(eq(volumeTags.volumeId, volumeId)),
+    // An ended row that still counts dirty bytes may be an orphan its host is
+    // draining (its unflushed report was lost and the delete ended the row):
+    // its commits merge against these, so they stay for a while.
     db.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId, pb: volumeMounts.prevBaseCommitId, pm: volumeMounts.prevMountedCommitId }).from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, volumeId), sql`${volumeMounts.state} NOT IN ('unmounted','lost','failed')`)),
+      .where(and(eq(volumeMounts.volumeId, volumeId), sql`(${volumeMounts.state} NOT IN ('unmounted','lost','failed')
+        OR (${volumeMounts.dirtyBytes} > 0 AND ${volumeMounts.unmountedAt} > now() - interval '14 days'))`)),
     // A parked (failed) job's side commit is committed data that is not on
     // the head yet: it stays pinned until an admin retry merges it, its mount
     // commits the same changes again (superseded), or the job row reaches its

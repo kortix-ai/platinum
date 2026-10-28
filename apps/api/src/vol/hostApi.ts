@@ -10,7 +10,7 @@ import { db } from '../db/client';
 import { hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
-import { capsEvidenceTemplate, ensureSubimage, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
+import { capsEvidenceTemplate, ensureSubimage, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
@@ -765,8 +765,9 @@ type Completion = { status: 'done' | 'failed'; result?: any; errorMessage?: stri
  */
 export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completion, appliedSandboxState: { sandboxId: string; state: string } | null): Promise<void> {
   try {
-    if (appliedSandboxState) await onSandboxState(appliedSandboxState.sandboxId, appliedSandboxState.state);
     const r = (body.result ?? {}) as any;
+    if (cmd?.op === 'sandbox.delete' && cmd.sandboxId && r.volUnflushed) await markUnflushedOnDelete(cmd.hostId, cmd.sandboxId, r.volUnflushed);
+    if (appliedSandboxState) await onSandboxState(appliedSandboxState.sandboxId, appliedSandboxState.state);
     // Boot ops report the caps of the guest they booted: that is how the CP
     // learns which templates can mount volumes at all. A refusal for lack of
     // support is itself the observation (no vol1). Only a boot of the

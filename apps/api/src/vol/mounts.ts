@@ -1347,6 +1347,30 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
 }
 
 /**
+ * The mounts a sandbox.delete's host closed unflushed (its completion's
+ * volUnflushed): their overlays stay and keep committing through the merge
+ * path. Marked before onSandboxState ends the sandbox's rows, so the fact
+ * rides the completion, which the host resends until it lands, and not only
+ * its one-shot mount report: with that report lost, the row ended with a stale
+ * dirty_bytes and nothing pinned the base its data still drains against. A row
+ * of another host or generation is a mount this close says nothing about.
+ */
+export async function markUnflushedOnDelete(hostId: string, sandboxId: string, list: unknown): Promise<void> {
+  if (!Array.isArray(list)) return;
+  const now = new Date();
+  for (const u of list.slice(0, 256) as any[]) {
+    if (typeof u?.mountId !== 'string' || !Number.isInteger(u?.generation)) continue;
+    const got = await db.update(volumeMounts).set({
+      state: 'unflushed', dirtyBytes: Math.max(0, Number(u.dirtyBytes) || 0),
+      error: typeof u.error === 'string' ? u.error.slice(0, 1000) : 'final commit failed', updatedAt: now,
+    }).where(and(eq(volumeMounts.id, u.mountId), eq(volumeMounts.hostId, hostId), eq(volumeMounts.sandboxId, sandboxId),
+      eq(volumeMounts.generation, u.generation), isNull(volumeMounts.unmountedAt)))
+      .returning({ id: volumeMounts.id });
+    if (got[0]) notifyVol(mountKey(got[0].id));
+  }
+}
+
+/**
  * Did the user detach this mount? A detach names its volume.unmount in the
  * row's commandId (a busy refusal clears it again). When the device later
  * closes (an unflushed overlay drains, or the host finishes a detach whose
