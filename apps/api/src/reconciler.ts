@@ -3097,12 +3097,35 @@ export const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
  * `flags` is the same DI seam as reapNegativeBalances: tests drive enforcement
  * against real rows without touching the process-global config cache.
  */
+/**
+ * Open watermarks whose sandbox was ever deleted: the candidate set for both
+ * close-out sweeps below. Read from two indexes alone -- the open-watermark
+ * partial index and the deletion ledger's sandbox_id index (the ledger is
+ * append-only, so both scans are index-only) -- because every deleted_at edge
+ * and every hard delete writes a ledger row (trg_record_sandbox_deletion,
+ * trg_record_sandbox_hard_delete). Callers re-check their own predicates
+ * against the sandbox row, so this only narrows, never decides.
+ */
+const DELETED_OPEN_WATERMARKS = sql`
+  SELECT ow.sandbox_id FROM sandbox_billing_watermark ow
+   WHERE ow.finalized_at IS NULL
+     AND EXISTS (SELECT 1 FROM sandbox_deletions sd WHERE sd.sandbox_id = ow.sandbox_id)`;
+
 export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
   try {
+    // CANDIDATES FIRST, FROM TWO SMALL INDEXES. Nearly every watermark of a
+    // deleted sandbox is already finalized by the delete's own flush, so the
+    // answer is almost always empty -- and proving that by walking a day of
+    // deleted sandboxes (25k on prod, each a cold heap row plus its metadata)
+    // took longer than the 30 s statement_timeout on every 10 s cycle. See
+    // DELETED_OPEN_WATERMARKS; the sandbox rows are fetched for the survivors
+    // only, under the unchanged predicates below.
     const open = await db.execute(sql`
+      WITH cand AS MATERIALIZED (${DELETED_OPEN_WATERMARKS})
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
              s.stopped_at, s.deleted_at, s.billable_since, d.prev_state
-        FROM sandbox_billing_watermark w
+        FROM cand
+        JOIN sandbox_billing_watermark w ON w.sandbox_id = cand.sandbox_id
         JOIN ${sandboxes} s ON s.id = w.sandbox_id
         -- The state the tombstone was written FROM. The row's own state is
         -- whatever the delete moved it to ('stopping', 'deleted'), which says
@@ -3181,11 +3204,15 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
     // whether segments exist to close.
     const accWrite = billingSinks().accumulators;
     await db.transaction(async (tx) => {
+      // Same candidates as the close-out above, so the join no longer reads
+      // every deleted sandbox (97k on prod) to find none.
       const closed = await tx.execute(sql`
+        WITH cand AS MATERIALIZED (${DELETED_OPEN_WATERMARKS})
         UPDATE sandbox_billing_watermark w
            SET finalized_at = now(), updated_at = now()
           FROM ${sandboxes} s
          WHERE s.id = w.sandbox_id
+           AND w.sandbox_id IN (SELECT sandbox_id FROM cand)
            AND s.deleted_at IS NOT NULL
            AND w.finalized_at IS NULL
            AND ((s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
@@ -3227,8 +3254,17 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
     });
   } catch (e: any) { console.warn(`[reconciler] stale watermark close err: ${e.message}`); }
 
-  await closeOrphanWatermarks();
+  // Orphans are rare (a live database had four) and only arise from a hard
+  // delete, so the sweep's full pass over the open watermarks runs hourly, not
+  // every cycle.
+  if (Date.now() - lastOrphanSweepMs >= ORPHAN_SWEEP_EVERY_MS) {
+    lastOrphanSweepMs = Date.now();
+    await closeOrphanWatermarks();
+  }
 }
+
+const ORPHAN_SWEEP_EVERY_MS = 3_600_000;
+let lastOrphanSweepMs = 0;
 
 /**
  * Stamp closed every watermark whose SANDBOX ROW IS GONE.
