@@ -730,6 +730,50 @@ three illusions, built together:
 
 Copies of `work` (fork at now) only when a task asks for isolation.
 
+### Team pools: one compute bill, a Desktop each
+
+Recorded with the founder, 2026-10-29 ("that would be optimal"). It falls out
+of the volume-first model: when state lives only in volumes, compute is
+fungible, so a trusted team shares one pool of it the way a company shares an
+office building.
+
+- **A Desktop each.** Every person keeps their own home and work volumes,
+  sessions and agents; nobody reads anyone else's Desktop. Every person's
+  machine is its own VM with its own volumes: the team shares hardware and
+  caches, never Desktops.
+- **One pool, one bill.** The team's hosts (reserved, rented or owned) form
+  one pool all members' machines prefer, billed once for the pool plus any
+  overflow. The pool is sized for the team's combined peak, not the sum of
+  each person's peak: developers are rarely all busy at once (typically
+  30–50% concurrently), so a pooled team pays roughly a third to a half of
+  dedicated per-person capacity. Example: 10 developers at 16 vCPU / 64 GB
+  when busy are about €1,500/month dedicated (10 × OVH RISE-L) and about
+  €450–750 pooled.
+- **Shared volumes.** A team setup image (one golden toolchain, a per-person
+  layer on top), a content-addressed team cache (package stores, build
+  caches, Docker layers: the second install is instant and stored once), and
+  optional team repos and datasets.
+- **Scaling.** Vertical: a member's machine grows live while busy and shrinks
+  when idle, handing capacity back to the pool. Horizontal: machines spread
+  over the pool's hosts and live migration rebalances them; the pool adds
+  hosts under sustained combined load and releases them when it falls;
+  overflow bursts into general Platinum capacity at normal rates, so nobody
+  is blocked.
+- **Fair share.** Per-person floor and ceiling and a priority, so one
+  member's agent swarm never starves someone typing.
+- **Visibility.** A team view of who uses how much, the pool's load and cost
+  per person, for insight rather than chargeback.
+
+Exists today: per-org placement pools (the `fast` pool is granted per org),
+per-person home and work volumes, live disk grow, live CPU/RAM resize (built,
+off), PTXP's per-org gate. To build, after Phase A's live resize and live
+migration: team pools as a product (reserved or owned hosts, preference, one
+bill plus overflow), fair-share scheduling, team volumes (setup image, team
+cache), per-person scoped keys (today's box key covers the whole org, which a
+shared pool cannot accept), and the team view. Which hardware a pool runs on
+(rented per provider, or owned in colocation) is the fleet economics question,
+answered separately.
+
 ### Limits
 
 - A single VM never spans hosts. Multi-host single-system-image VMs

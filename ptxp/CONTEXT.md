@@ -29,7 +29,7 @@ very good DX/UX.
   code synced to your computer so local tools and editors see it.
 - **Compute is implicit and elastic.** You never pick a size or a machine.
   You use exactly what the work needs and pay for exactly that.
-- **Roadmap, in order** (founder, 2026-10-28):
+- **Roadmap, in order** (founder, 2026-10-28/29):
   1. **Vertical first**: live CPU/RAM resize of the running machine up to a
      per-machine cap, plus live migration to move it to a bigger or emptier
      host when it outgrows its node. "Dynamically upgrade your compute if you
@@ -38,10 +38,16 @@ very good DX/UX.
      session (window, agent, service), behind three illusions: one live
      filesystem (shared `/work`), one network (`localhost` is the Desktop),
      one process view. Copies of `work` only when isolation is asked for.
-  3. Platform-wide, Platinum moves to volumes as the only source of truth and
+  3. **Team pools**: a trusted team shares one compute pool and one bill
+     while each person keeps their own Desktop (their volumes, sessions and
+     agents). The pool is sized for the team's combined peak (developers are
+     rarely all busy at once), scales vertically and horizontally, bursts into
+     general capacity when full, and shares a team setup image and a team
+     cache. Per-person scoped keys are a prerequisite.
+  4. Platform-wide, Platinum moves to volumes as the only source of truth and
      a stateless compute layer: hosts hold caches and RAM only ("Neon, for
      whole computers"; costs and steps in §12).
-  4. A single machine never spans hosts: one VM tops out at one host
+  5. A single machine never spans hosts: one VM tops out at one host
      (multi-host single-system-image is too slow for dev work); beyond that
      is horizontal.
 
