@@ -147,3 +147,29 @@ func TestLongCommitRenewsItsIntent(t *testing.T) {
 		t.Fatalf("a 600 ms commit under a 200 ms lease opened its intent %d time(s) and never renewed it", n)
 	}
 }
+
+// A try that runs long without landing reports the mount unflushed and
+// alerts on the schedule a failed try would: those used to wait for the try
+// to fail, up to commitCap later.
+func TestLongCommitAlertsWhileItRuns(t *testing.T) {
+	prevReport, prevAlert := unflushedReportAfter, unflushedAlertAfter
+	unflushedReportAfter, unflushedAlertAfter = 0, 150*time.Millisecond
+	t.Cleanup(func() { unflushedReportAfter, unflushedAlertAfter = prevReport, prevAlert })
+	st := &slowStore{delay: 50 * time.Millisecond}
+	m, _ := deadlineMount(t, 16, st, 100*time.Millisecond, 10*time.Second)
+	var alerts atomic.Int64
+	m.d.cfg.Alert = func(err error, tags map[string]string) {
+		if tags["where"] == "vold.mount_unflushed" && st.puts.Load() < 16 {
+			alerts.Add(1)
+		}
+	}
+	if _, err := commitOnce(t, m); err != nil {
+		t.Fatal(err)
+	}
+	if alerts.Load() == 0 {
+		t.Fatalf("an 800 ms try past a 150 ms alert threshold never alerted while it ran")
+	}
+	if m.Stats().Unflushed {
+		t.Fatalf("the mount stayed unflushed after the commit landed")
+	}
+}
