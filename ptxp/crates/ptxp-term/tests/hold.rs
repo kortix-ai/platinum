@@ -10,7 +10,7 @@ use std::time::Duration;
 #[test]
 fn a_session_keeps_every_byte_and_resumes_from_an_offset() {
     let d = tempfile::Builder::new().prefix("ptxp-hold-").tempdir_in("/tmp").unwrap();
-    let o = HoldOpts { session: "tab-t".into(), cols: 80, rows: 24, dir: Some("/".into()), from: None };
+    let o = HoldOpts { session: "tab-t".into(), cols: 80, rows: 24, dir: Some("/".into()), from: None, records: None };
     std::env::set_var("SHELL", "/bin/sh");
     let mut c = ensure(d.path(), &o).unwrap();
     let mut hello = vec![0, 80, 0, 24, 0];
@@ -74,7 +74,7 @@ fn a_session_keeps_every_byte_and_resumes_from_an_offset() {
 #[test]
 fn a_resize_from_another_connection_sizes_the_pty() {
     let d = tempfile::Builder::new().prefix("ptxp-hold-").tempdir_in("/tmp").unwrap();
-    let o = HoldOpts { session: "tab-r".into(), cols: 80, rows: 24, dir: Some("/".into()), from: None };
+    let o = HoldOpts { session: "tab-r".into(), cols: 80, rows: 24, dir: Some("/".into()), from: None, records: None };
     std::env::set_var("SHELL", "/bin/sh");
     let mut c = ensure(d.path(), &o).unwrap();
     frame(&mut c, HELLO, &[0, 80, 0, 24, 0]).unwrap();
@@ -96,5 +96,224 @@ fn a_resize_from_another_connection_sizes_the_pty() {
         }
     }
     assert!(String::from_utf8_lossy(&got).contains("33 120"), "{}", String::from_utf8_lossy(&got));
+    frame(&mut c, KILL, &[]).unwrap();
+}
+
+// ── continuity: a session the machine took down comes back ──────────────────
+
+use ptxp_term::hold::agents::{Agent, Kind};
+use ptxp_term::hold::record::{self, Record};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+/// Read frames from `c` until `done` says so over the DATA seen (or 20 s):
+/// (START offset, DATA, exit code).
+fn read_until(c: &mut UnixStream, done: impl Fn(&str) -> bool) -> (Option<u64>, String, Option<i32>) {
+    read_for(c, done, Duration::from_secs(20))
+}
+
+fn read_for(c: &mut UnixStream, done: impl Fn(&str) -> bool, max: Duration) -> (Option<u64>, String, Option<i32>) {
+    let (mut start, mut got, mut exit, mut inbuf, mut buf) = (None, Vec::new(), None, Vec::new(), vec![0u8; 65536]);
+    c.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let t0 = std::time::Instant::now();
+    while !done(&String::from_utf8_lossy(&got)) && exit.is_none() && t0.elapsed() < max {
+        let k = match c.read(&mut buf) {
+            Ok(0) => break,
+            Ok(k) => k,
+            Err(_) => continue,
+        };
+        inbuf.extend_from_slice(&buf[..k]);
+        for (kind, p) in frames(&mut inbuf) {
+            match kind {
+                START => start = Some(u64::from_be_bytes(p[..8].try_into().unwrap())),
+                DATA => got.extend_from_slice(&p),
+                EXIT => exit = Some(i32::from_be_bytes(p[..4].try_into().unwrap())),
+                _ => {}
+            }
+        }
+    }
+    (start, String::from_utf8_lossy(&got).into_owned(), exit)
+}
+
+/// A window 200 columns wide (a typed line never wraps).
+fn hello(from: Option<u64>) -> Vec<u8> {
+    let mut h = vec![0, 200, 0, 24];
+    match from {
+        Some(f) => {
+            h.push(1);
+            h.extend_from_slice(&f.to_be_bytes());
+        }
+        None => h.push(0),
+    }
+    h
+}
+
+fn real(p: &Path) -> String {
+    std::fs::canonicalize(p).unwrap().to_string_lossy().into_owned()
+}
+
+fn wait_for(what: &str, f: impl Fn() -> bool) {
+    let t0 = std::time::Instant::now();
+    while !f() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The machine restarted under a session that ran Claude Code in a
+/// directory of its own: the next server under its name starts there, with
+/// the old screen's tail, a note, the environment essentials (never anything
+/// else), and `claude --resume <id>` typed at the prompt but not run.
+#[test]
+fn a_recorded_session_comes_back_in_its_directory_with_its_tail_and_the_agent_typed_not_run() {
+    std::env::set_var("SHELL", "/bin/sh");
+    let d = tempfile::Builder::new().prefix("ptxp-hold-").tempdir_in("/tmp").unwrap();
+    let recs = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("my app");
+    std::fs::create_dir_all(&app).unwrap();
+    let app_s = real(&app);
+    let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("NODE_ENV".to_string(), "staging".to_string());
+    env.insert("SECRET_TOKEN".to_string(), "never".to_string());
+    let r = Record {
+        v: 1,
+        session: "tab-c".into(),
+        boot: "an-old-boot".into(),
+        cwd: app_s.clone(),
+        agent: Some(Agent { kind: Kind::Claude, id: Some(id.into()), cwd: app_s.clone(), resume: format!("claude --resume {id}") }),
+        env,
+        total: 5000,
+        cols: 100,
+        rows: 30,
+        at: 1,
+        ..Record::default()
+    };
+    record::save(recs.path(), &r, b"the old screen's last line\r\n$ ").unwrap();
+    let o = HoldOpts { session: "tab-c".into(), cols: 80, rows: 24, dir: Some("/".into()), from: None, records: Some(recs.path().to_path_buf()) };
+    // A window of the session before the restart reconnects at the offset it had.
+    let mut c = ensure(d.path(), &o).unwrap();
+    frame(&mut c, HELLO, &hello(Some(5000))).unwrap();
+    let typed = format!("claude --resume {id}");
+    let (start, out, _) = read_until(&mut c, |o| o.contains(&typed));
+    assert!(start.unwrap() >= 1 << 40, "an offset of the new session's own block");
+    assert!(!out.contains("the old screen's last line"), "it already shows that: {out:?}");
+    assert!(out.contains("restarted: this window is back in") && out.contains("my app"), "{out:?}");
+    assert!(out.contains("Claude Code was running here: its resume command is typed below, Enter runs it"), "{out:?}");
+    assert!(out.contains(&typed), "typed at the prompt: {out:?}");
+    // Not run: nothing answers it (claude does not exist here: sh would say so).
+    let (_, more, _) = read_for(&mut c, |_| false, Duration::from_millis(1500));
+    assert!(!more.contains("not found") && !out.contains("not found"), "the typed command ran: {more:?}");
+    // One keypress (here: clear the line, then a probe) acts on it.
+    frame(&mut c, DATA, b"\x15pwd; echo E=$NODE_ENV S=${SECRET_TOKEN:-none} Z$((1+1))Z\n").unwrap();
+    let (_, out, _) = read_until(&mut c, |o| o.contains("Z2Z"));
+    assert!(out.contains(&app_s), "in its directory: {out:?}");
+    assert!(out.contains("E=staging S=none"), "the listed environment only: {out:?}");
+    // A fresh window on it sees the old screen's tail first.
+    let mut f = connect(d.path(), "tab-c").unwrap();
+    frame(&mut f, HELLO, &hello(None)).unwrap();
+    let (_, fresh, _) = read_until(&mut f, |o| o.contains("Z2Z"));
+    assert!(fresh.starts_with("the old screen's last line"), "{fresh:?}");
+    frame(&mut c, KILL, &[]).unwrap();
+    wait_for("closed on purpose: its record goes", || record::load(recs.path(), "tab-c").is_none());
+}
+
+/// Only an end on purpose forgets a session: its shell exiting or its window
+/// closed (KILL). A shell the machine killed (here SIGKILL) keeps its record.
+#[test]
+fn a_session_is_forgotten_only_when_it_ends_on_purpose() {
+    std::env::set_var("SHELL", "/bin/sh");
+    std::env::set_var("PTXP_HOLD_SAVE_MS", "200");
+    let d = tempfile::Builder::new().prefix("ptxp-hold-").tempdir_in("/tmp").unwrap();
+    let recs = tempfile::tempdir().unwrap();
+    let start = |name: &str| {
+        let o = HoldOpts { session: name.into(), cols: 90, rows: 20, dir: Some("/".into()), from: None, records: Some(recs.path().to_path_buf()) };
+        let mut c = ensure(d.path(), &o).unwrap();
+        frame(&mut c, HELLO, &hello(None)).unwrap();
+        frame(&mut c, DATA, format!("echo hi-{name}\n").as_bytes()).unwrap();
+        let _ = read_until(&mut c, |o| o.contains(&format!("\nhi-{name}\r\n")));
+        wait_for("recorded once it had output", || record::load(recs.path(), name).is_some_and(|(_, t)| String::from_utf8_lossy(&t).contains(&format!("\nhi-{name}"))));
+        c
+    };
+    let mut a = start("tab-exit");
+    frame(&mut a, DATA, b"exit 0\n").unwrap();
+    assert_eq!(read_until(&mut a, |_| false).2, Some(0));
+    assert!(record::load(recs.path(), "tab-exit").is_none(), "exited: forgotten (before the exit frame)");
+    let mut b = start("tab-kill");
+    frame(&mut b, KILL, &[]).unwrap();
+    let _ = read_until(&mut b, |_| false);
+    wait_for("closed: forgotten", || record::load(recs.path(), "tab-kill").is_none());
+    let mut c = start("tab-crash");
+    let pid: i32 = std::fs::read_to_string(d.path().join("tab-crash.pid")).unwrap().trim().parse().unwrap();
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let _ = read_until(&mut c, |_| false);
+    wait_for("its server is gone", || connect(d.path(), "tab-crash").is_none());
+    assert!(record::load(recs.path(), "tab-crash").is_some(), "killed by something else: kept to come back");
+    // And it does: the next server under its name (a window, or the machine's restore).
+    assert_eq!(restore_all(d.path(), recs.path()), 1);
+    let mut again = connect(d.path(), "tab-crash").unwrap();
+    frame(&mut again, HELLO, &hello(None)).unwrap();
+    let (_, out, _) = read_until(&mut again, |o| o.contains("hi-tab-crash") && o.contains("back in"));
+    assert!(out.contains("this session's holder stopped") || out.contains("restarted"), "{out:?}");
+    frame(&mut again, KILL, &[]).unwrap();
+}
+
+/// The machine started: `ptxp hold --restore` brings back every recorded
+/// session that is not running, each in its directory, and leaves a running
+/// one alone (one server per name, whoever starts it).
+#[test]
+fn restore_brings_back_every_recorded_session_once() {
+    std::env::set_var("SHELL", "/bin/sh");
+    let d = tempfile::Builder::new().prefix("ptxp-hold-").tempdir_in("/tmp").unwrap();
+    let recs = tempfile::tempdir().unwrap();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    for (i, dd) in dirs.iter().enumerate() {
+        let r = Record { v: 1, session: format!("tab-{i}"), boot: "old".into(), cwd: real(dd.path()), total: 100, cols: 80, rows: 24, at: 1, ..Record::default() };
+        record::save(recs.path(), &r, format!("window {i}\r\n").as_bytes()).unwrap();
+    }
+    assert_eq!(restore_all(d.path(), recs.path()), 3);
+    assert_eq!(restore_all(d.path(), recs.path()), 0, "all running: nothing started twice");
+    for (i, dd) in dirs.iter().enumerate() {
+        let mut c = connect(d.path(), &format!("tab-{i}")).unwrap();
+        frame(&mut c, HELLO, &hello(None)).unwrap();
+        frame(&mut c, DATA, b"pwd; echo P$((1+1))P\n").unwrap();
+        let (_, out, _) = read_until(&mut c, |o| o.contains("P2P"));
+        assert!(out.starts_with(&format!("window {i}")), "its own tail: {out:?}");
+        assert!(out.contains(&real(dd.path())), "its own directory: {out:?}");
+        frame(&mut c, KILL, &[]).unwrap();
+    }
+}
+
+/// On Linux the server reads the rest from /proc: the shell's directory, the
+/// command in the foreground and, for an agent, its session: here a process
+/// named `claude` with a transcript written since it started.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_server_records_the_directory_and_the_agent_in_the_foreground() {
+    std::env::set_var("SHELL", "/bin/sh");
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("HOME", home.path());
+    let d = tempfile::Builder::new().prefix("ptxp-hold-").tempdir_in("/tmp").unwrap();
+    let recs = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let app = real(work.path());
+    let o = HoldOpts { session: "tab-a".into(), cols: 80, rows: 24, dir: Some("/".into()), from: None, records: Some(recs.path().to_path_buf()) };
+    let mut c = ensure(d.path(), &o).unwrap();
+    frame(&mut c, HELLO, &hello(None)).unwrap();
+    frame(&mut c, DATA, format!("cd '{app}' && bash -c 'exec -a claude sleep 60'\n").as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let folder = home.path().join(".claude/projects").join(ptxp_term::hold::agents::claude_folder(&app));
+    std::fs::create_dir_all(&folder).unwrap();
+    let id = "5973b6c0-94b8-487b-a530-2aeb6098ae0e";
+    std::fs::write(folder.join(format!("{id}.jsonl")), "{}\n").unwrap();
+    // Recorded within the refresh (30 s); output makes it sooner.
+    frame(&mut c, DATA, b"x").unwrap();
+    wait_for("the agent recorded", || record::load(recs.path(), "tab-a").is_some_and(|(r, _)| r.agent.is_some()));
+    let (r, _) = record::load(recs.path(), "tab-a").unwrap();
+    assert_eq!(r.cwd, app);
+    let a = r.agent.unwrap();
+    assert_eq!((a.kind, a.id.as_deref(), a.resume.as_str()), (Kind::Claude, Some(id), format!("claude --resume {id}").as_str()));
+    assert_eq!(r.cmd.as_ref().and_then(|c| c.first()).map(String::as_str), Some("claude"));
     frame(&mut c, KILL, &[]).unwrap();
 }

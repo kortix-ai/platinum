@@ -437,7 +437,7 @@ const WENT_DOWN_FAST: Duration = Duration::from_secs(180);
 /// Two Ctrl-C this close during a reconnect leave the window.
 const CTRL_C_TWICE: Duration = Duration::from_secs(2);
 /// Plain terminal state: main screen, cursor shown, no mouse/focus/paste modes, attributes reset.
-const TERMINAL_SANE: &[u8] = b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b[0m";
+pub(crate) const TERMINAL_SANE: &[u8] = b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b[0m";
 
 /// A new window that is still blank after this says what it is waiting for
 /// (one faint line the first output clears).

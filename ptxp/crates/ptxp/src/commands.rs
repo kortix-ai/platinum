@@ -739,6 +739,18 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
         }
         Command::Agent => {
             crate::image::ensure_box_services();
+            // The machine started (or the agent restarted): every terminal
+            // session it had comes back, each in its directory with its
+            // scrollback tail and its agent's resume command typed (hold.rs,
+            // record.rs). Its own process: the holders fork.
+            if std::path::Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() {
+                if let Ok(exe) = std::env::current_exe() {
+                    let restore = std::process::Command::new(exe).args(["hold", "--restore"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+                    if let Ok(mut c) = restore {
+                        std::thread::spawn(move || c.wait());
+                    }
+                }
+            }
             // On a box only: the home's skill copies, the Codex/pi pointer
             // blocks and the context link (never the computer's files).
             if std::path::Path::new(ptxp_api::spec::BOX_NAME_FILE).exists() {

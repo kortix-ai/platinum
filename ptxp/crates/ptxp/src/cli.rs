@@ -435,6 +435,9 @@ pub struct HoldArgs {
     pub resize: Option<String>,
     #[arg(long)]
     pub list: bool,
+    /// Start every recorded session that is not running (the machine started).
+    #[arg(long)]
+    pub restore: bool,
 }
 
 impl HoldArgs {
@@ -449,7 +452,10 @@ impl HoldArgs {
         if let Some(s) = &self.resize {
             return Action::Resize(s.clone(), self.cols, self.rows);
         }
-        let o = HoldOpts { session: self.session.clone().unwrap_or_default(), cols: self.cols, rows: self.rows, dir: self.dir.clone(), from: self.from };
+        if self.restore {
+            return Action::Restore;
+        }
+        let o = HoldOpts { session: self.session.clone().unwrap_or_default(), cols: self.cols, rows: self.rows, dir: self.dir.clone(), from: self.from, records: None };
         match (self.list, self.spawn) {
             (true, _) => Action::List,
             (_, true) => Action::Spawn(o),
@@ -732,6 +738,9 @@ pub struct ShareArgs {
     /// The links this computer made.
     #[arg(long)]
     pub list: bool,
+    /// Start every recorded session that is not running (the machine started).
+    #[arg(long)]
+    pub restore: bool,
 }
 
 #[derive(Subcommand, Debug)]

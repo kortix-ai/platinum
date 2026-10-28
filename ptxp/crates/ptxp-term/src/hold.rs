@@ -52,8 +52,11 @@ pub const START: u8 = 5;
 #[doc(hidden)]
 pub const EXIT: u8 = 6;
 
-/// `/tmp/ptxp-hold-<uid>` (0700).
+/// `/tmp/ptxp-hold-<uid>` (0700); `$PTXP_HOLD_DIR` in tests.
 pub fn dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("PTXP_HOLD_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
     // SAFETY: getuid cannot fail.
     PathBuf::from(format!("/tmp/ptxp-hold-{}", unsafe { libc::getuid() }))
 }
@@ -76,6 +79,9 @@ pub struct HoldOpts {
     pub dir: Option<String>,
     /// Resume the stream at this offset (a reconnect).
     pub from: Option<u64>,
+    /// Where the session's state is kept for after a restart
+    /// ([`record::dir`]; None: nowhere).
+    pub records: Option<PathBuf>,
 }
 
 /// What `ptxp hold` was asked to do.
@@ -92,15 +98,24 @@ pub enum Action {
     Resize(String, u16, u16),
     /// `name\tcwd` per running session.
     List,
+    /// Start every recorded session that is not running (the machine
+    /// started: `ptxp agent` runs it).
+    Restore,
 }
 
 /// The exit code. Never prints anything a window would show except the
 /// shell's own bytes and the two markers.
 pub fn main(a: Action) -> i32 {
     let d = dir();
+    let recs = record::dir();
     let r = match a {
-        Action::Attach(o) => attach(&d, &o),
-        Action::Spawn(o) => ensure(&d, &o).map(|_| 0),
+        Action::Attach(o) => attach(&d, &HoldOpts { records: recs, ..o }),
+        Action::Spawn(o) => ensure(&d, &HoldOpts { records: recs, ..o }).map(|_| 0),
+        Action::Restore => {
+            let n = recs.map(|r| restore_all(&d, &r)).unwrap_or(0);
+            println!("{n} session(s) restored");
+            Ok(0)
+        }
         Action::Has(s) => {
             println!("{}", if connect(&d, &s).is_some() { "yes" } else { "no" });
             Ok(0)
@@ -133,6 +148,24 @@ pub fn main(a: Action) -> i32 {
 }
 
 pub mod activity;
+pub mod agents;
+pub mod record;
+
+/// Start every session recorded in `recs` that is not running (each in its
+/// directory, with its tail, its agent's resume command typed): how many.
+pub fn restore_all(d: &Path, recs: &Path) -> usize {
+    let mut n = 0;
+    for r in record::list(recs) {
+        if connect(d, &r.session).is_some() {
+            continue;
+        }
+        let o = HoldOpts { session: r.session.clone(), cols: r.cols.max(20), rows: r.rows.max(5), dir: None, from: None, records: Some(recs.to_path_buf()) };
+        if ensure_one(d, &o).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
 
 /// Something real happened in the held sessions lately (input, output, or
 /// their processes working: [`activity`]): the box is in use. An open window
@@ -190,16 +223,38 @@ fn mkdir(d: &Path) -> io::Result<()> {
     std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))
 }
 
-/// The session's socket, starting its server when none answers.
+/// The session's socket, starting its server when none answers. A session
+/// with a record (its machine restarted under it, or its server crashed)
+/// starts from it ([`record`]), and so do the others recorded beside it.
 #[doc(hidden)]
 pub fn ensure(d: &Path, o: &HoldOpts) -> io::Result<UnixStream> {
+    let (c, restored) = ensure_one(d, o)?;
+    if restored {
+        if let Some(r) = &o.records {
+            restore_all(d, r);
+        }
+    }
+    Ok(c)
+}
+
+fn ensure_one(d: &Path, o: &HoldOpts) -> io::Result<(UnixStream, bool)> {
     if !valid(&o.session) {
         return Err(io::Error::other("a session name is [A-Za-z0-9_-]"));
     }
     if let Some(c) = connect(d, &o.session) {
-        return Ok(c);
+        return Ok((c, false));
     }
     mkdir(d)?;
+    // One server per name: a window reconnecting and the machine's restore
+    // may both start it at once.
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(d.join(format!("{}.lock", o.session)))?;
+    // SAFETY: flock on an fd we own; released when `lock` closes.
+    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+    if let Some(c) = connect(d, &o.session) {
+        return Ok((c, false));
+    }
+    let rec = o.records.as_deref().and_then(|r| record::load(r, &o.session));
+    let restored = rec.is_some();
     let path = sock(d, &o.session);
     let _ = std::fs::remove_file(&path); // a dead server's socket
     let listener = UnixListener::bind(&path)?;
@@ -219,7 +274,7 @@ pub fn ensure(d: &Path, o: &HoldOpts) -> io::Result<UnixStream> {
                             unsafe { libc::close(fd) };
                         }
                     }
-                    let code = match Server::start(listener, d, o) {
+                    let code = match Server::start(listener, d, o, rec) {
                         Ok(mut s) => s.run(),
                         Err(_) => 1,
                     };
@@ -237,7 +292,9 @@ pub fn ensure(d: &Path, o: &HoldOpts) -> io::Result<UnixStream> {
         }
     }
     drop(listener);
-    UnixStream::connect(&path)
+    let c = UnixStream::connect(&path)?;
+    drop(lock);
+    Ok((c, restored))
 }
 
 #[doc(hidden)]
@@ -306,10 +363,77 @@ struct Server {
     counted: Option<usize>,
     /// Input and output as they happen, for [`busy`].
     act: activity::Recorder,
+    /// Continuity ([`record`]): None when nothing is recorded.
+    keep: Option<Keep>,
+    /// Started from a record: where its old stream ends in this one's.
+    restored: Option<Restored>,
+    /// Typed at the prompt once the new shell has drawn it (never run).
+    typeahead: Option<Typeahead>,
+    /// The window was closed on purpose (KILL): nothing to bring back.
+    killed: bool,
+}
+
+/// What the server records of its session, and when it last did.
+struct Keep {
+    session: String,
+    writer: record::Writer,
+    boot: String,
+    cwd: String,
+    cols: u16,
+    rows: u16,
+    saved: Instant,
+    dirty: bool,
+    /// [`record::SAVE_EVERY`] (`$PTXP_HOLD_SAVE_MS` in tests).
+    every: Duration,
+}
+
+/// A session restored from its record. Its stream starts at `base` (a
+/// higher block than the old one ever reached, so an old offset is never
+/// mistaken for a new one): the old tail, the restart note, the new shell.
+#[derive(Clone, Copy, Debug)]
+struct Restored {
+    base: u64,
+    /// The old stream's offset at the end of the tail.
+    old_total: u64,
+    tail: u64,
+}
+
+struct Typeahead {
+    line: Vec<u8>,
+    since: Instant,
+    /// The new shell's last output: typed once it has been quiet a moment.
+    out_at: Option<Instant>,
+}
+
+/// The block a restored stream starts in: past anything the old one reached.
+fn restored_base(old_total: u64) -> u64 {
+    ((old_total >> 40) + 1) << 40
+}
+
+/// The line between the old screen and the new shell.
+fn restart_note(r: &record::Record, machine: Option<&str>, same_boot: bool, cwd: &str) -> Vec<u8> {
+    let who = machine.unwrap_or("this machine");
+    let what = if same_boot { "this session's holder stopped".to_string() } else { format!("{who} restarted") };
+    let mut was = String::new();
+    if r.agent.is_none() {
+        if let Some(c) = r.cmd.as_ref().filter(|c| !c.is_empty()) {
+            let mut line = c.iter().map(|a| agents::sh_word(a)).collect::<Vec<_>>().join(" ");
+            if line.chars().count() > 60 {
+                line = line.chars().take(59).collect::<String>() + "…";
+            }
+            was = format!("; it was running: {line}");
+        }
+    }
+    let mut n = crate::session::TERMINAL_SANE.to_vec();
+    n.extend_from_slice(format!("\r\n\x1b[2m── {what}: this window is back in {cwd}{was} ──\x1b[0m\r\n").as_bytes());
+    if let Some(a) = &r.agent {
+        n.extend_from_slice(format!("\x1b[2m── {} was running here: its resume command is typed below, Enter runs it ──\x1b[0m\r\n", a.kind.name()).as_bytes());
+    }
+    n
 }
 
 impl Server {
-    fn start(listener: UnixListener, d: &Path, o: &HoldOpts) -> io::Result<Server> {
+    fn start(listener: UnixListener, d: &Path, o: &HoldOpts, rec: Option<(record::Record, Vec<u8>)>) -> io::Result<Server> {
         let (mut m, mut s) = (0, 0);
         // SAFETY: two fds out; null name/termios/winsize are allowed.
         if unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) } != 0 {
@@ -317,7 +441,24 @@ impl Server {
         }
         set_size(m, o.cols.max(1), o.rows.max(1));
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-        let cwd = [o.dir.clone(), Some("/work".into()), Some(home)].into_iter().flatten().find(|p| Path::new(p).is_dir()).unwrap_or_else(|| "/".into());
+        // A restored session goes back where its shell was.
+        let was = rec.as_ref().map(|r| r.0.cwd.clone()).filter(|c| !c.is_empty());
+        let cwd = [was, o.dir.clone(), Some("/work".into()), Some(home.clone())].into_iter().flatten().find(|p| Path::new(p).is_dir()).unwrap_or_else(|| "/".into());
+        // Its environment essentials (a listed few: agents::ENV_KEEP), and a
+        // terminal type for a server the machine's restore started.
+        let mut envs: Vec<std::ffi::CString> = Vec::new();
+        if let Some((r, _)) = &rec {
+            for (k, v) in r.env.iter().filter(|(k, _)| agents::ENV_KEEP.contains(&k.as_str())) {
+                envs.push(std::ffi::CString::new(format!("{k}={v}")).unwrap_or_default());
+                if k == "VIRTUAL_ENV" && Path::new(v).join("bin").is_dir() {
+                    let path = std::env::var("PATH").unwrap_or_default();
+                    envs.push(std::ffi::CString::new(format!("PATH={v}/bin:{path}")).unwrap_or_default());
+                }
+            }
+        }
+        if std::env::var("TERM").map_or(true, |t| t.is_empty() || t == "dumb") {
+            envs.push(std::ffi::CString::new("TERM=xterm-256color").unwrap_or_default());
+        }
         let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/bash".into());
         let c = |s: &str| std::ffi::CString::new(s).unwrap_or_default();
         let (cshell, ccwd) = (c(&shell), c(&cwd));
@@ -341,6 +482,9 @@ impl Server {
                 libc::close(m);
                 libc::chdir(ccwd.as_ptr());
                 libc::putenv(tab.as_ptr() as *mut _);
+                for e in &envs {
+                    libc::putenv(e.as_ptr() as *mut _);
+                }
                 let argv = [argv0.as_ptr(), std::ptr::null()];
                 libc::execv(cshell.as_ptr(), argv.as_ptr());
                 libc::_exit(127);
@@ -359,7 +503,63 @@ impl Server {
         }
         let count_file = d.join(format!("{}.clients", o.session));
         let act = activity::Recorder::new(activity::act_path(d, &o.session), activity::now());
-        Ok(Server { listener, master: m, pid, ring: Default::default(), total: 0, clients: Vec::new(), count_file, counted: None, act })
+        let mut sv = Server { listener, master: m, pid, ring: Default::default(), total: 0, clients: Vec::new(), count_file, counted: None, act, keep: None, restored: None, typeahead: None, killed: false };
+        let boot = record::boot_id();
+        if let Some((r, tail)) = rec {
+            // The old screen's tail, the note, then the new shell: from a new block.
+            let base = restored_base(r.total);
+            let note = restart_note(&r, record::machine().as_deref(), !boot.is_empty() && r.boot == boot, &cwd);
+            sv.total = base;
+            sv.ring.extend(tail.iter().copied());
+            sv.ring.extend(note.iter().copied());
+            sv.total += sv.ring.len() as u64;
+            sv.restored = Some(Restored { base, old_total: r.total, tail: tail.len() as u64 });
+            sv.typeahead = r.agent.as_ref().and_then(|a| agents::typed(a, &cwd)).map(|l| Typeahead { line: l.into_bytes(), since: Instant::now(), out_at: None });
+        }
+        if let Some(rd) = &o.records {
+            let proc_ = Path::new("/proc/self/stat").exists().then(|| PathBuf::from("/proc"));
+            sv.keep = Some(Keep {
+                session: o.session.clone(),
+                writer: record::Writer::start(rd.clone(), proc_, PathBuf::from(&home)),
+                boot,
+                cwd,
+                cols: o.cols,
+                rows: o.rows,
+                // The first output is written at once; nothing before it.
+                saved: Instant::now().checked_sub(record::SAVE_EVERY).unwrap_or_else(Instant::now),
+                dirty: false,
+                every: std::env::var("PTXP_HOLD_SAVE_MS").ok().and_then(|v| v.parse().ok()).map_or(record::SAVE_EVERY, Duration::from_millis),
+            });
+        }
+        Ok(sv)
+    }
+
+    /// Hand the session's state to the writer when it is due.
+    fn save(&mut self) {
+        let Some(k) = &mut self.keep else { return };
+        // Only what changed is written: an idle session costs the home volume nothing.
+        let due = k.dirty && k.saved.elapsed() >= k.every;
+        if !due {
+            return;
+        }
+        let n = self.ring.len().min(record::TAIL + 4096);
+        let out: Vec<u8> = self.ring.iter().skip(self.ring.len() - n).copied().collect();
+        let tail = record::tail_of(&out).to_vec();
+        let r = record::Record {
+            v: 1,
+            session: k.session.clone(),
+            boot: k.boot.clone(),
+            cwd: k.cwd.clone(),
+            total: self.total,
+            cols: k.cols,
+            rows: k.rows,
+            at: activity::now(),
+            ..Default::default()
+        };
+        if k.writer.save(r, tail, self.pid as u32) {
+            k.saved = Instant::now();
+            k.dirty = false;
+        }
     }
 
     fn oldest(&self) -> u64 {
@@ -376,9 +576,30 @@ impl Server {
     fn welcome(&mut self, i: usize, p: &[u8]) {
         let cols = u16::from_be_bytes([p.first().copied().unwrap_or(0), p.get(1).copied().unwrap_or(0)]);
         let rows = u16::from_be_bytes([p.get(2).copied().unwrap_or(0), p.get(3).copied().unwrap_or(0)]);
-        set_size(self.master, cols, rows);
+        self.sized(cols, rows);
         let from = (p.get(4) == Some(&1) && p.len() >= 13).then(|| u64::from_be_bytes(p[5..13].try_into().unwrap_or_default()));
-        let from = match from {
+        let from = match (from, self.restored) {
+            // A window of the session before the restart (its offsets are below
+            // this one's block): the old bytes it missed, if the tail has them,
+            // then the note and the new shell. It already shows the rest.
+            (Some(f), Some(r)) if f < r.base => {
+                let after_tail = r.base + r.tail;
+                after_tail.saturating_sub(r.old_total.saturating_sub(f)).max(r.base).max(self.oldest())
+            }
+            (from, _) => self.resume_at(from),
+        };
+        let bytes = self.since(from);
+        let c = &mut self.clients[i];
+        c.hello = true;
+        c.out.extend(encode(START, &from.to_be_bytes()));
+        if !bytes.is_empty() {
+            c.out.extend(encode(DATA, &bytes));
+        }
+    }
+
+    /// Where a client asking for `from` resumes (no restore involved).
+    fn resume_at(&self, from: Option<u64>) -> u64 {
+        match from {
             // Further than this session ever got: a new one under the old name
             // (the box restarted). All of it, from its start: the client sees
             // an offset below the one it asked for, says the machine
@@ -394,13 +615,27 @@ impl Server {
                     _ => start,
                 }
             }
-        };
-        let bytes = self.since(from);
-        let c = &mut self.clients[i];
-        c.hello = true;
-        c.out.extend(encode(START, &from.to_be_bytes()));
-        if !bytes.is_empty() {
-            c.out.extend(encode(DATA, &bytes));
+        }
+    }
+
+    /// The PTY sized (and remembered for a restore).
+    fn sized(&mut self, cols: u16, rows: u16) {
+        set_size(self.master, cols, rows);
+        if let Some(k) = self.keep.as_mut().filter(|_| cols > 0 && rows > 0) {
+            (k.cols, k.rows) = (cols, rows);
+        }
+    }
+
+    /// The agent's resume command, typed (no newline) once the new shell's
+    /// prompt has been quiet a moment, or after a few seconds at most.
+    fn type_ahead(&mut self) {
+        let Some(t) = &self.typeahead else { return };
+        let ready = t.out_at.is_some_and(|o| o.elapsed() >= Duration::from_millis(500)) || t.since.elapsed() >= Duration::from_secs(8);
+        if ready {
+            let line = std::mem::take(&mut self.typeahead).map(|t| t.line).unwrap_or_default();
+            if !line.iter().any(|b| *b < 0x20 || *b == 0x7f) {
+                write_all_fd(self.master, &line);
+            }
         }
     }
 
@@ -430,7 +665,8 @@ impl Server {
                 fds.push(libc::pollfd { fd: c.s.as_raw_fd(), events: ev, revents: 0 });
             }
             // SAFETY: fds is a valid array of pollfd.
-            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, if shell_done { 50 } else { 1000 }) };
+            let wait = if shell_done { 50 } else if self.typeahead.is_some() { 100 } else { 1000 };
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait) };
             if n < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                 return 1;
             }
@@ -448,6 +684,12 @@ impl Server {
                     if r > 0 {
                         let d = buf[..r as usize].to_vec();
                         self.act.output(d.len(), activity::now());
+                        if let Some(k) = &mut self.keep {
+                            k.dirty = true;
+                        }
+                        if let Some(t) = &mut self.typeahead {
+                            t.out_at = Some(Instant::now());
+                        }
                         self.broadcast(&d);
                         if self.clients.iter().any(|c| c.out.len() >= PAUSE_AT) {
                             break;
@@ -464,6 +706,15 @@ impl Server {
                     // SAFETY: our child.
                     unsafe { libc::waitpid(self.pid, &mut st, 0) };
                     let code = if libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { 128 + libc::WTERMSIG(st) };
+                    // Ended on purpose (exited, or its window was closed):
+                    // never brought back. Killed by anything else (the
+                    // machine stopping, out of memory): its record stays.
+                    if self.killed || libc::WIFEXITED(st) {
+                        if let Some(k) = &self.keep {
+                            k.writer.remove(&k.session, Duration::from_secs(2));
+                        }
+                        self.keep = None;
+                    }
                     let f = encode(EXIT, &code.to_be_bytes());
                     for c in self.clients.iter_mut() {
                         c.out.extend_from_slice(&f);
@@ -493,11 +744,15 @@ impl Server {
                                     }
                                     DATA => {
                                         self.act.input(activity::now());
+                                        if let Some(k) = &mut self.keep {
+                                            k.dirty = true;
+                                        }
                                         write_all_fd(self.master, &p)
                                     }
-                                    RESIZE if p.len() >= 4 => set_size(self.master, u16::from_be_bytes([p[0], p[1]]), u16::from_be_bytes([p[2], p[3]])),
+                                    RESIZE if p.len() >= 4 => self.sized(u16::from_be_bytes([p[0], p[1]]), u16::from_be_bytes([p[2], p[3]])),
                                     // SAFETY: signalling our child's process group.
                                     KILL => unsafe {
+                                        self.killed = true;
                                         libc::kill(-self.pid, libc::SIGHUP);
                                         libc::kill(self.pid, libc::SIGHUP);
                                     },
@@ -539,6 +794,10 @@ impl Server {
             }
             if shell_done && self.clients.iter().all(|c| c.out.is_empty()) {
                 return 0;
+            }
+            if !shell_done {
+                self.type_ahead();
+                self.save();
             }
         }
     }
@@ -819,7 +1078,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let listener = UnixListener::bind(d.path().join("s")).unwrap();
         let (c, _) = UnixStream::pair().unwrap();
-        let mut sv = Server { listener, master: -1, pid: 0, ring: Default::default(), total: 0, clients: Vec::new(), count_file: d.path().join("c"), counted: None, act: activity::Recorder::new(d.path().join("a"), activity::now()) };
+        let mut sv = Server { listener, master: -1, pid: 0, ring: Default::default(), total: 0, clients: Vec::new(), count_file: d.path().join("c"), counted: None, act: activity::Recorder::new(d.path().join("a"), activity::now()), keep: None, restored: None, typeahead: None, killed: false };
         sv.broadcast(total_out);
         sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now() });
         let mut hello = vec![0, 80, 0, 24];
@@ -835,6 +1094,65 @@ mod tests {
         let f = frames(&mut out);
         let start = u64::from_be_bytes(f[0].1[..8].try_into().unwrap());
         (start, f.get(1).map(|x| x.1.clone()).unwrap_or_default())
+    }
+
+    /// A server restored from a record whose stream had reached `old_total`,
+    /// with `tail` kept, then `new` from the new shell; what `from` is told.
+    fn restored(old_total: u64, tail: &[u8], new: &[u8], from: Option<u64>) -> (u64, Vec<u8>) {
+        let d = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(d.path().join("s")).unwrap();
+        let (c, _) = UnixStream::pair().unwrap();
+        let mut sv = Server { listener, master: -1, pid: 0, ring: Default::default(), total: 0, clients: Vec::new(), count_file: d.path().join("c"), counted: None, act: activity::Recorder::new(d.path().join("a"), activity::now()), keep: None, restored: None, typeahead: None, killed: false };
+        let base = restored_base(old_total);
+        sv.total = base;
+        sv.broadcast(tail);
+        sv.broadcast(b"|note|");
+        sv.restored = Some(Restored { base, old_total, tail: tail.len() as u64 });
+        sv.broadcast(new);
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now() });
+        let mut hello = vec![0, 80, 0, 24];
+        match from {
+            Some(f) => {
+                hello.push(1);
+                hello.extend_from_slice(&f.to_be_bytes());
+            }
+            None => hello.push(0),
+        }
+        sv.welcome(0, &hello);
+        let mut out = std::mem::take(&mut sv.clients[0].out);
+        let f = frames(&mut out);
+        let start = u64::from_be_bytes(f[0].1[..8].try_into().unwrap());
+        (start, f.get(1).map(|x| x.1.clone()).unwrap_or_default())
+    }
+
+    #[test]
+    fn a_restored_session_gives_each_window_what_it_has_not_seen() {
+        let base = restored_base(1000);
+        assert_eq!(base, 1 << 40, "a block of its own: no old offset is ever a new one");
+        assert_eq!(restored_base((1 << 40) + 5), 2 << 40);
+        // A window that saw everything recorded: the note and the new shell only.
+        assert_eq!(restored(1000, b"old-tail", b"$ ", Some(1000)), (base + 8, b"|note|$ ".to_vec()));
+        // It saw more than was recorded (written at most every 5 s): the same.
+        assert_eq!(restored(1000, b"old-tail", b"$ ", Some(1003)), (base + 8, b"|note|$ ".to_vec()));
+        // It missed the last 4 bytes of the old stream: those first.
+        assert_eq!(restored(1000, b"old-tail", b"$ ", Some(996)), (base + 4, b"tail|note|$ ".to_vec()));
+        // It missed more than the tail holds: the whole tail.
+        assert_eq!(restored(1000, b"old-tail", b"$ ", Some(10)), (base, b"old-tail|note|$ ".to_vec()));
+        // A window of the new session resumes at its byte.
+        assert_eq!(restored(1000, b"old-tail", b"$ ", Some(base + 10)), (base + 10, b"ote|$ ".to_vec()));
+        // A fresh window: the old tail, the note, the prompt.
+        assert_eq!(restored(1000, b"old-tail", b"$ ", None), (base, b"old-tail|note|$ ".to_vec()));
+    }
+
+    #[test]
+    fn the_note_says_where_the_window_is_and_what_it_was_running() {
+        let mut r = record::Record { cmd: Some(vec!["pnpm".into(), "dev".into()]), ..Default::default() };
+        let n = String::from_utf8(restart_note(&r, Some("main2"), false, "/work/app")).unwrap();
+        assert!(n.starts_with(std::str::from_utf8(crate::session::TERMINAL_SANE).unwrap()), "the old screen's modes reset first");
+        assert!(n.contains("main2 restarted: this window is back in /work/app; it was running: pnpm dev"), "{n}");
+        r.agent = Some(agents::Agent { kind: agents::Kind::Codex, id: None, cwd: "/work/app".into(), resume: "codex resume --last".into() });
+        let n = String::from_utf8(restart_note(&r, None, true, "/work/app")).unwrap();
+        assert!(n.contains("this session's holder stopped") && n.contains("Codex was running here: its resume command is typed below, Enter runs it"), "{n}");
     }
 
     #[test]
