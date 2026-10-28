@@ -108,6 +108,7 @@ export const GRANDFATHERED = new Set([
   '2026-10-23-sandboxes-worker-associations-index.sql',
   '2026-10-24-sandboxes-parent-fk-index.sql',
   '2026-10-27-volume-commits-index-pending.sql',
+  '2026-10-28-sandboxes-sweep-indexes.sql', // merged while this rule was in review
 ]);
 
 export type Problem = {
