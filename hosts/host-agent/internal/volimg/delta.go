@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"syscall"
 )
@@ -72,8 +73,11 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	// Which objects stayed, which went away and which are new.
 	dirs := map[string]bool{}
 	var gone []string
+	atIno, stopIno := d.warmInos(cands)
+	defer stopIno()
 	for _, ino := range cands {
 		cur := d.now[ino]
+		atIno(ino)
 		rows, err := base.ByIno(ctx, uint64(ino))
 		if err != nil {
 			return nil, st, err
@@ -92,6 +96,7 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 			}
 		}
 	}
+	stopIno()
 	scanned, complete, err := d.direntOwners(geo, dirtyFSBlocks, cands, dirs)
 	if err != nil {
 		return nil, st, err
@@ -108,7 +113,16 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 		order = append(order, p)
 	}
 	sort.Strings(order)
+	// A rescan reads p's own row and the page its children start in, and the
+	// rescans go in path order: those pages are read ahead.
+	plan := make([]int, 0, 2*len(order))
 	for _, p := range order {
+		plan = append(plan, base.pageOf(p), base.pageOf(childPrefix(p)))
+	}
+	atPage, stopPages := warmAhead(ctx, pagePlan(plan), base.loadPage)
+	defer stopPages()
+	for _, p := range order {
+		atPage(base.pageOf(childPrefix(p)))
 		ino, err := fs.Lookup(p)
 		if err != nil {
 			if isNotFound(err) {
@@ -128,6 +142,7 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 		}
 		st.RescannedDirs++
 	}
+	stopPages()
 	for _, p := range gone {
 		if !d.emitted[p] {
 			if err := d.delTree(p); err != nil {
@@ -137,12 +152,22 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	}
 
 	// Changed objects that stayed where no rescan looked: the dirent is the
-	// same, only the inode moved on.
+	// same, only the inode moved on. Their rows are read in ino order and
+	// the base entries at their paths in path order, both read ahead; the
+	// puts still go in ino order. A base path has one row, so no put here
+	// changes what a later candidate's checks see.
+	var live []uint32
 	for _, ino := range cands {
-		cur := d.now[ino]
-		if cur == nil {
-			continue
+		if d.now[ino] != nil {
+			live = append(live, ino)
 		}
+	}
+	var stayed []pathEntry
+	atIno, stopIno = d.warmInos(live)
+	defer stopIno()
+	for _, ino := range live {
+		cur := d.now[ino]
+		atIno(ino)
 		rows, err := base.ByIno(ctx, uint64(ino))
 		if err != nil {
 			return nil, st, err
@@ -154,13 +179,17 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 			if r.Path != "" && d.rescannedAt[ParentOf(r.Path)] {
 				continue // the rescan decided this path
 			}
-			old, ok, err := base.Lookup(ctx, r.Path)
-			if err != nil {
-				return nil, st, err
-			}
-			if ok && !cur.SameContent(old) {
-				d.put(r.Path, cur)
-			}
+			stayed = append(stayed, pathEntry{r.Path, cur})
+		}
+	}
+	stopIno()
+	changed, err := d.changedFromBase(stayed)
+	if err != nil {
+		return nil, st, err
+	}
+	for i, pe := range stayed {
+		if changed[i] {
+			d.put(pe.path, pe.e)
 		}
 	}
 
@@ -240,6 +269,47 @@ func (d *deltaRun) entryOf(ino uint32) (*Entry, error) {
 	}
 	d.now[ino] = es[0]
 	return es[0], nil
+}
+
+// warmInos reads ahead the ino pages ByIno reads for inos, which the caller
+// then asks for in that (ascending) order, calling at before each.
+func (d *deltaRun) warmInos(inos []uint32) (at func(ino uint32), stop func()) {
+	plan := make([]int, len(inos))
+	for i, ino := range inos {
+		plan[i] = d.base.inoPageOf(uint64(ino))
+	}
+	atPage, stop := warmAhead(d.ctx, pagePlan(plan), d.base.loadInoPage)
+	return func(ino uint32) { atPage(d.base.inoPageOf(uint64(ino))) }, stop
+}
+
+type pathEntry struct {
+	path string
+	e    *Entry
+}
+
+// changedFromBase reports, for each of pes, whether the base holds its path
+// with other content than its entry. The paths are looked up in path order,
+// their pages read ahead.
+func (d *deltaRun) changedFromBase(pes []pathEntry) ([]bool, error) {
+	ord := make([]int, len(pes))
+	plan := make([]int, len(pes))
+	for i := range pes {
+		ord[i] = i
+		plan[i] = d.base.pageOf(pes[i].path)
+	}
+	sort.Slice(ord, func(a, b int) bool { return pes[ord[a]].path < pes[ord[b]].path })
+	at, stop := warmAhead(d.ctx, pagePlan(plan), d.base.loadPage)
+	defer stop()
+	out := make([]bool, len(pes))
+	for _, i := range ord {
+		at(d.base.pageOf(pes[i].path))
+		old, ok, err := d.base.Lookup(d.ctx, pes[i].path)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = ok && !pes[i].e.SameContent(old)
+	}
+	return out, nil
 }
 
 // rescan compares dir's current dirents with its base children.
@@ -390,11 +460,19 @@ func (d *deltaRun) placed(cands []uint32) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	var check []uint32
 	for _, ino := range cands {
 		cur := d.now[ino]
 		if cur == nil || at[ino] || (ino != rootIno && ino < sfs.FirstIno) || d.hidden[ino] {
 			continue // free, placed by the ops, or an inode no path names
 		}
+		check = append(check, ino)
+	}
+	atIno, stop := d.warmInos(check)
+	defer stop()
+	for _, ino := range check {
+		cur := d.now[ino]
+		atIno(ino)
 		rows, err := d.base.ByIno(d.ctx, uint64(ino))
 		if err != nil {
 			return false, err
@@ -627,46 +705,82 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 	if len(todo) > maxDirentScan {
 		return 0, false, nil
 	}
+	// The blocks go a batch at a time: each batch's blocks are parsed, the
+	// ino pages their owners are most likely read off (".", else the first
+	// entry) read ahead together, and then the blocks decided one by one as
+	// before. A block that needs more rows reads those pages itself.
+	type dirBlock struct {
+		live, old []DirEnt
+		dot       uint32
+	}
 	buf := make([]byte, bs)
-	for _, b := range todo {
-		if _, err := d.fs.img.ReadAt(buf, int64(b*bs)); err != nil {
-			return 0, false, err
-		}
-		live, dot, old, ok := parseDirBlock(buf)
-		if !ok {
-			continue
-		}
-		if dot != 0 {
-			if e, err := d.entryOf(dot); err != nil {
+	for i := 0; i < len(todo); i += direntBatch {
+		var blocks []dirBlock
+		var plan []int
+		for _, b := range todo[i:min(i+direntBatch, len(todo))] {
+			if _, err := d.fs.img.ReadAt(buf, int64(b*bs)); err != nil {
 				return 0, false, err
-			} else if e != nil && e.Type == TypeDir {
-				rows, err := d.base.ByIno(d.ctx, uint64(dot))
-				if err != nil {
-					return 0, false, err
-				}
-				found := false
-				for _, r := range rows {
-					if r.Igen == e.Igen {
-						dirs[r.Path] = true
-						found = true
-					}
-				}
-				if found {
-					continue
-				}
+			}
+			live, dot, old, ok := parseDirBlock(buf)
+			if !ok {
+				continue
+			}
+			blocks = append(blocks, dirBlock{live, old, dot})
+			switch {
+			case dot != 0:
+				plan = append(plan, d.base.inoPageOf(uint64(dot)))
+			case len(live) > 0:
+				plan = append(plan, d.base.inoPageOf(uint64(live[0].Ino)))
+			case len(old) > 0:
+				plan = append(plan, d.base.inoPageOf(uint64(old[0].Ino)))
 			}
 		}
-		found, err := d.ownerFrom(live, dirs)
-		if err != nil {
-			return 0, false, err
-		}
-		if !found {
-			if _, err := d.ownerFrom(old, dirs); err != nil {
+		at, stop := warmAhead(d.ctx, pagePlan(plan), d.base.loadInoPage)
+		at(math.MaxInt)
+		stop()
+		for _, blk := range blocks {
+			if err := d.direntOwner(blk.live, blk.dot, blk.old, dirs); err != nil {
 				return 0, false, err
 			}
 		}
 	}
 	return len(todo), true, nil
+}
+
+// direntBatch is how many dirty blocks direntOwners parses before it reads
+// their owners' ino pages ahead: few enough that those pages stay in the ino
+// page cache until each block is decided.
+const direntBatch = 4 * readAheadPages
+
+// direntOwner adds to dirs the base path of the directory a block with these
+// entries belongs to (see direntOwners).
+func (d *deltaRun) direntOwner(live []DirEnt, dot uint32, old []DirEnt, dirs map[string]bool) error {
+	if dot != 0 {
+		if e, err := d.entryOf(dot); err != nil {
+			return err
+		} else if e != nil && e.Type == TypeDir {
+			rows, err := d.base.ByIno(d.ctx, uint64(dot))
+			if err != nil {
+				return err
+			}
+			found := false
+			for _, r := range rows {
+				if r.Igen == e.Igen {
+					dirs[r.Path] = true
+					found = true
+				}
+			}
+			if found {
+				return nil
+			}
+		}
+	}
+	found, err := d.ownerFrom(live, dirs)
+	if err != nil || found {
+		return err
+	}
+	_, err = d.ownerFrom(old, dirs)
+	return err
 }
 
 // hiddenInodes lists the inodes the superblock names for the fs's own use

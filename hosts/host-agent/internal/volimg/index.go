@@ -536,6 +536,51 @@ func readAhead[T any](ctx context.Context, idx []int, n int, load func(context.C
 	return next, stop
 }
 
+// warmAhead loads the pages at plan (ascending) into the page caches, at
+// most readAheadPages at once, ahead of a reader that still reads them
+// through the Index: it calls at(pi) before it reads page pi, which waits for
+// the planned pages up to pi and lets the next ones start. No result changes:
+// a page whose load failed here, or that left the cache before the reader
+// came to it, the reader loads itself and reports as before. stop cancels
+// the loads still running and waits for them.
+func warmAhead[T any](ctx context.Context, plan []int, load func(context.Context, int) (T, error)) (at func(pi int), stop func()) {
+	next, stop := readAhead(ctx, plan, readAheadPages, load)
+	k := 0
+	return func(pi int) {
+		for k < len(plan) && plan[k] <= pi {
+			_, _ = next() // the reader's own load reports a failure
+			k++
+		}
+	}, stop
+}
+
+// pagePlan sorts pis and drops repeats and negatives.
+func pagePlan(pis []int) []int {
+	sort.Ints(pis)
+	out := pis[:0]
+	for _, pi := range pis {
+		if pi >= 0 && (len(out) == 0 || out[len(out)-1] != pi) {
+			out = append(out, pi)
+		}
+	}
+	return out
+}
+
+// inoPageOf is the first ino page ByIno reads for ino, -1 when it reads none.
+func (x *Index) inoPageOf(ino uint64) int {
+	pages := x.Root.InoPages
+	return sort.Search(len(pages), func(i int) bool { return pages[i].FirstIno > ino }) - 1
+}
+
+// pageOf is the path page Lookup and Seek read for key, -1 when the index
+// has none.
+func (x *Index) pageOf(key string) int {
+	if len(x.Root.Pages) == 0 {
+		return -1
+	}
+	return x.pageFor(key)
+}
+
 // SaveIndex writes index.bin into dir.
 func SaveIndex(ctx context.Context, st BlockStore, dir string, x *Index) error {
 	return st.PutFile(ctx, dir+"/index.bin", x.Raw)
