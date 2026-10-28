@@ -34,6 +34,13 @@ type deltaRig struct {
 	// deltaErr is the error that delta must then fail with.
 	deltaCap int64
 	deltaErr error
+	// raw, when a change sets it, changes the image after the helper that
+	// made the change has closed it (debugfs, e2fsck).
+	raw func()
+	// checkFullDiff also diffs every commit's image in full, with one
+	// helper and with several, and requires the same ops from both and an
+	// index equal to a full walk.
+	checkFullDiff bool
 }
 
 func newDeltaRig(t *testing.T) *deltaRig { return newDeltaRigSized(t, 64<<20, 0) }
@@ -117,6 +124,10 @@ func (r *deltaRig) commit(name string, change func(fs *Volfs)) {
 	fs := r.open(true)
 	change(fs)
 	r.must(fs.Close())
+	if r.raw != nil {
+		r.raw()
+		r.raw = nil
+	}
 	now := r.read()
 	var dirty []uint64
 	for off := 0; off < len(now); off += 4096 {
@@ -161,6 +172,9 @@ func (r *deltaRig) commit(name string, change func(fs *Volfs)) {
 	}
 	if err := DiffFullIndex(r.ctx, next, full, nil); err != nil {
 		r.t.Fatalf("%s: %v", name, err)
+	}
+	if r.checkFullDiff {
+		r.checkFull(name, fs, id, full)
 	}
 	r.base = next
 }
