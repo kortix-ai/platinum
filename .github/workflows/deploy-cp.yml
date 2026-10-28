@@ -59,7 +59,7 @@ on:
       - 'infra/env.sh'
       - 'infra/scripts/select-cp-targets.py'
       - 'infra/scripts/cp-disk-maintenance.sh'
-      - 'infra/scripts/apply-hand-migrations.sh' # the deploy's hand-migration runner
+      - 'infra/scripts/apply-hand-migrations.sh'
       - 'infra/systemd/platinum-control-plane@.service'
       - '.github/workflows/deploy-cp.yml'
   workflow_dispatch:

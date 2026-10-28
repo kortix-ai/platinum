@@ -154,6 +154,7 @@ infra/caddy/**
 infra/env.sh
 infra/scripts/select-cp-targets.py
 infra/scripts/cp-disk-maintenance.sh
+infra/scripts/apply-hand-migrations.sh
 infra/systemd/platinum-control-plane@.service
 .github/workflows/deploy-cp.yml'
 # Pinned deliberately: adding a control-plane trigger path changes which host
@@ -164,6 +165,8 @@ infra/systemd/platinum-control-plane@.service
 # has completed the same rollout contract before any regional host mutation.
 # cp-disk-maintenance.sh (2026-10-27): the deploy's root-disk preflight; not host
 # protocol, and a host roll waiting on it is harmless.
+# apply-hand-migrations.sh (2026-10-28): the deploy's hand-migration runner;
+# schema, not host protocol, and a host roll waiting on it is harmless.
 [ "$got" = "$want" ] || {
   echo 'deploy-cp.yml trigger paths changed — confirm the host gate should treat the new path as protocol-relevant, then update this list' >&2
   diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") >&2 || true
