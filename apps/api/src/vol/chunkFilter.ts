@@ -1,143 +1,265 @@
-// Which chunks the format 2 catalog (vol/chunks.ts) probably stores, held in
+// Which chunks the format 2 catalog (vol/chunks.ts) probably holds, kept in
 // this process so a claim asks the database only about those.
 //
 // A claim used to read one cold index page per chunk whether the chunk was
 // stored or not (a random sha lands on a random leaf of a PK far larger than
 // the database's cache), so a commit of new data paid ~5 ms of disk per chunk
-// to learn that none of it was stored. This filter holds the first 8 bytes of
-// every stored sha of an org: a chunk it does not hold is new and is answered
+// to learn that none of it was stored. This filter holds 40 bits of every sha
+// the table holds for an org: a chunk it does not hold is new and is answered
 // at once; only the ones it holds are looked up.
 //
 // It is only a hint about a hint. A sha it holds that the table no longer
-// does (a pack the sweep deleted in another process, a row another process
-// dropped) costs one lookup that finds nothing. A sha it misses (stored
-// through the other process of a blue/green pair after this one loaded, or
-// into a page it already read) costs that chunk's dedup: the writer stores it
-// again. Neither costs data: the catalog itself is only a hint, and every
-// reuse goes through the host's ClaimPack. So every process keeps its own
-// filter and nothing depends on two processes agreeing.
+// does (a pack the sweep deleted through another process, or one of the
+// ~1 in 2^40 keys two shas share) costs one lookup that finds nothing. A sha
+// it misses (stored through another process since this one last read the
+// table) costs that chunk's dedup: the writer stores it again, and its report
+// counts it as already stored. Neither costs data: the catalog itself is
+// only a hint, and every reuse goes through the host's ClaimPack. So every
+// process keeps its own filter and nothing depends on two processes agreeing.
 //
-// It is loaded once per org per process, on the org's first claim, by
-// reading the table in physical page ranges (a TID range scan per range, a
-// short statement each, never in index order: that would be one cold random
-// read per row), on the control pool, one org at a time. Until it is loaded a
-// claim asks the database about every chunk, as before. After that it stays
-// current from this process's own reports and drops, and reads only the pages
-// the table grew by since (other processes' rows land there). It is never
-// rebuilt on a timer.
+// The table is read in passes over its heap, in physical page ranges (a TID
+// range scan per range, a short statement each, on the control pool, never on
+// a request connection). One pass reads every org this process claims for at
+// once, so its cost is one read of the heap whatever the number of orgs. A
+// pass starts on the first claim of an org the filter does not hold, at most
+// once per FILTER_PASS_MIN_MS, and again every FILTER_REBUILD_MS, which
+// replaces every org's filter: rows other processes added in reused space,
+// rows they dropped, and the stale positives this one gathered go no later
+// than that. In between, a catch-up every FILTER_CATCHUP_MS reads the pages
+// the table grew by, and this process's own reports and drops apply at once.
+// Until an org is read, its claims ask the database about every chunk, as
+// before.
+//
+// Each org's filter is 256 sorted Uint32Array buckets keyed by the sha's
+// first byte, with a few hundred unmerged changes per bucket: a change merges
+// one bucket (at most ~62k entries), never the whole set, so no merge holds
+// the event loop. 4 bytes an entry: FILTER_MAX_ENTRIES across every org is
+// 64 MB, and a pass building the next filters beside the live ones at most
+// doubles it.
 
-/** The first 8 bytes of a hex sha, the filter's key. */
-export const prefixOf = (sha: string): bigint => BigInt(`0x${sha.slice(0, 16)}`);
-
-/** Unsorted changes held beside the sorted array before they are merged into it. */
-export const FILTER_MERGE_AT = 65_536;
-/** Entries held across every org (8 bytes each). An org past it is not filtered. */
+/** Buckets of a filter: one per first byte of the sha. */
+const BUCKETS = 256;
+/** Unmerged changes a bucket holds before they are merged into its sorted array. */
+export const FILTER_MERGE_AT = 256;
+/** Entries held across every org (4 bytes each), and again while a pass builds. An org past it alone is not filtered. */
 export const FILTER_MAX_ENTRIES = 16_000_000;
-/** Orgs held at once; the least recently claimed is dropped past it. */
+/** Orgs filtered at once; the least recently claimed is dropped past it. */
 export const FILTER_MAX_ORGS = 64;
-/** Heap pages read per statement while loading (8 MB). */
+/** Heap pages read per statement (8 MB). */
 export const FILTER_SCAN_PAGES = 1024;
-/** Pause between two load statements. */
+/** Pause between two statements of a pass. */
 export const FILTER_SCAN_PAUSE_MS = 50;
-/** How often a loaded filter reads the pages the table grew by. */
+/** Least time between the starts of two passes: an org first claimed meanwhile waits for the next. */
+export const FILTER_PASS_MIN_MS = 10 * 60_000;
+/** How often a pass rebuilds every org's filter. */
+export const FILTER_REBUILD_MS = 60 * 60_000;
+/** How often the filters read the pages the table grew by. */
 export const FILTER_CATCHUP_MS = 10 * 60_000;
 /** Pages before the end of the last read that a catch-up reads again (their free space took rows since). */
 export const FILTER_CATCHUP_OVERLAP = 8;
-/** A load that failed is tried again after this long. */
-export const FILTER_RETRY_MS = 10 * 60_000;
+/** Drops recorded while a pass reads (a row it read just before it went); past it, a drop is a stale positive until the next pass. */
+const MAX_TOMBS = 1 << 20;
 
-function has(a: BigUint64Array, p: bigint): boolean {
+const bucketOf = (sha: string) => parseInt(sha.slice(0, 2), 16);
+const valueOf = (sha: string) => parseInt(sha.slice(2, 10), 16);
+const EMPTY = new Uint32Array(0);
+
+function inSorted(a: ArrayLike<number>, v: number): number {
   let lo = 0;
   let hi = a.length - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    const v = a[mid]!;
-    if (v === p) return true;
-    if (v < p) lo = mid + 1;
+    const x = a[mid]!;
+    if (x === v) return mid;
+    if (x < v) lo = mid + 1;
     else hi = mid - 1;
   }
-  return false;
+  return -(lo + 1);
+}
+
+function insertSorted(a: number[], v: number): void {
+  const i = inSorted(a, v);
+  if (i < 0) a.splice(-(i + 1), 0, v);
+}
+
+function dropSorted(a: number[] | undefined, v: number): boolean {
+  if (!a) return false;
+  const i = inSorted(a, v);
+  if (i < 0) return false;
+  a.splice(i, 1);
+  return true;
 }
 
 /**
- * A set of 8-byte prefixes: a sorted BigUint64Array searched by bisection,
- * plus the adds and removes since its last merge, merged in once they pass
- * `mergeAt`.
+ * A set of 40-bit sha prefixes: per first byte, a sorted Uint32Array of the
+ * next four bytes searched by bisection, plus the adds and removes since
+ * that bucket's last merge, merged in once they pass `mergeAt`.
  */
 export class PrefixSet {
-  private sorted = new BigUint64Array(0);
-  private added = new Set<bigint>();
-  private removed = new Set<bigint>();
+  private sorted: Uint32Array[] = Array.from({ length: BUCKETS }, () => EMPTY);
+  private adds: Array<number[] | undefined> = new Array(BUCKETS);
+  private dels: Array<number[] | undefined> = new Array(BUCKETS);
+  private n = 0;
 
   constructor(private readonly mergeAt = FILTER_MERGE_AT) {}
 
-  /** Entries held (the sorted array and the unmerged adds). */
-  get size(): number { return this.sorted.length + this.added.size; }
-
-  /** Entries in the sorted array (tests). */
-  get merged(): number { return this.sorted.length; }
-
-  has(p: bigint): boolean {
-    if (this.removed.has(p)) return false;
-    return this.added.has(p) || has(this.sorted, p);
-  }
-
-  add(p: bigint): void {
-    if (this.removed.delete(p) && has(this.sorted, p)) return;
-    if (!has(this.sorted, p)) this.added.add(p);
-    this.maybeMerge();
-  }
-
-  /** Also drops `p` from what the next absorb brings (a load that read its row before it went). */
-  remove(p: bigint): void {
-    this.added.delete(p);
-    this.removed.add(p);
-    this.maybeMerge();
-  }
-
-  private maybeMerge(): void {
-    if (this.added.size + this.removed.size >= this.mergeAt) this.absorb(new BigUint64Array(0));
-  }
-
-  /** Merge `more` (any order, duplicates allowed) and the pending changes into the sorted array. */
-  absorb(more: BigUint64Array): void {
-    const extra = new BigUint64Array(more.length + this.added.size);
-    extra.set(more);
-    let i = more.length;
-    for (const p of this.added) extra[i++] = p;
-    extra.sort();
-    const a = this.sorted;
-    const out = new BigUint64Array(a.length + extra.length);
-    let n = 0, x = 0, y = 0;
-    while (x < a.length || y < extra.length) {
-      const v = y >= extra.length || (x < a.length && a[x]! <= extra[y]!) ? a[x++]! : extra[y++]!;
-      if ((n > 0 && out[n - 1] === v) || this.removed.has(v)) continue;
-      out[n++] = v;
+  /** A set of these buckets, each sorted, unique, and `BUCKETS` long. */
+  static of(buckets: Uint32Array[], mergeAt = FILTER_MERGE_AT): PrefixSet {
+    const s = new PrefixSet(mergeAt);
+    for (let b = 0; b < BUCKETS; b++) {
+      s.sorted[b] = buckets[b] ?? EMPTY;
+      s.n += s.sorted[b]!.length;
     }
-    this.sorted = n === out.length ? out : out.slice(0, n);
-    this.added.clear();
-    this.removed.clear();
+    return s;
+  }
+
+  /** Entries held. */
+  get size(): number { return this.n; }
+
+  /** Unmerged changes (tests). */
+  get unmerged(): number {
+    let k = 0;
+    for (let b = 0; b < BUCKETS; b++) k += (this.adds[b]?.length ?? 0) + (this.dels[b]?.length ?? 0);
+    return k;
+  }
+
+  has(sha: string): boolean {
+    const b = bucketOf(sha), v = valueOf(sha);
+    const d = this.dels[b];
+    if (d && inSorted(d, v) >= 0) return false;
+    const a = this.adds[b];
+    return inSorted(this.sorted[b]!, v) >= 0 || (!!a && inSorted(a, v) >= 0);
+  }
+
+  add(sha: string): void {
+    const b = bucketOf(sha), v = valueOf(sha);
+    if (dropSorted(this.dels[b], v)) { this.n++; return; }
+    if (inSorted(this.sorted[b]!, v) >= 0) return;
+    const a = (this.adds[b] ??= []);
+    const before = a.length;
+    insertSorted(a, v);
+    if (a.length === before) return;
+    this.n++;
+    this.maybeMerge(b);
+  }
+
+  remove(sha: string): void {
+    const b = bucketOf(sha), v = valueOf(sha);
+    if (dropSorted(this.adds[b], v)) { this.n--; return; }
+    if (inSorted(this.sorted[b]!, v) < 0) return;
+    const d = (this.dels[b] ??= []);
+    const before = d.length;
+    insertSorted(d, v);
+    if (d.length === before) return;
+    this.n--;
+    this.maybeMerge(b);
+  }
+
+  private maybeMerge(b: number): void {
+    const a = this.adds[b], d = this.dels[b];
+    if ((a?.length ?? 0) + (d?.length ?? 0) < this.mergeAt) return;
+    const s = this.sorted[b]!;
+    const add = a ?? [], del = d ?? [];
+    const out = new Uint32Array(s.length + add.length - del.length);
+    let n = 0, x = 0, y = 0, z = 0;
+    while (x < s.length || y < add.length) {
+      if (y >= add.length || (x < s.length && s[x]! < add[y]!)) {
+        const v = s[x++]!;
+        while (z < del.length && del[z]! < v) z++;
+        if (z < del.length && del[z] === v) continue;
+        out[n++] = v;
+      } else {
+        out[n++] = add[y++]!;
+      }
+    }
+    this.sorted[b] = out;
+    this.adds[b] = undefined;
+    this.dels[b] = undefined;
   }
 }
 
-/** Where a filter is loaded from: the table's size in pages, and an org's stored shas in a page range. */
+/**
+ * The prefixes a pass read for one org, unsorted, in growing blocks per
+ * bucket, then sorted bucket by bucket into a PrefixSet.
+ */
+class Gather {
+  private blocks: Uint32Array[][] = Array.from({ length: BUCKETS }, () => []);
+  private fill = new Uint32Array(BUCKETS);
+  private held = new Uint32Array(BUCKETS);
+  private tombs = new Set<number>();
+  n = 0;
+  /** Changes this process made while the gather was sorting: replayed onto the result. */
+  late: Array<[boolean, string]> | null = null;
+
+  /** A row read, or (`mine`) one this process recorded: that one also undoes an earlier drop. */
+  push(sha: string, mine = false): void {
+    if (this.late) { this.late.push([true, sha]); return; }
+    const b = bucketOf(sha);
+    const bl = this.blocks[b]!;
+    let last = bl[bl.length - 1];
+    if (!last || this.fill[b] === last.length) {
+      last = new Uint32Array(Math.min(4096, Math.max(64, this.held[b]!)));
+      bl.push(last);
+      this.fill[b] = 0;
+    }
+    last[this.fill[b]!++] = valueOf(sha);
+    this.held[b]!++;
+    this.n++;
+    if (mine && this.tombs.size) this.tombs.delete(b * 2 ** 32 + valueOf(sha));
+  }
+
+  /** A row this process dropped: a read that saw it before it went does not bring it back. */
+  drop(sha: string): void {
+    if (this.late) { this.late.push([false, sha]); return; }
+    if (this.tombs.size < MAX_TOMBS) this.tombs.add(bucketOf(sha) * 2 ** 32 + valueOf(sha));
+  }
+
+  /** Sort every bucket into a PrefixSet, yielding to the event loop between buckets. */
+  async finish(mergeAt: number): Promise<PrefixSet> {
+    this.late = [];
+    const out: Uint32Array[] = new Array(BUCKETS);
+    for (let b = 0; b < BUCKETS; b++) {
+      const all = new Uint32Array(this.held[b]!);
+      let at = 0;
+      const bl = this.blocks[b]!;
+      for (let i = 0; i < bl.length; i++) {
+        const k = i === bl.length - 1 ? this.fill[b]! : bl[i]!.length;
+        all.set(bl[i]!.subarray(0, k), at);
+        at += k;
+      }
+      this.blocks[b] = [];
+      all.sort();
+      let n = 0;
+      for (let i = 0; i < all.length; i++) {
+        const v = all[i]!;
+        if (n > 0 && all[n - 1] === v) continue;
+        if (this.tombs.size && this.tombs.has(b * 2 ** 32 + v)) continue;
+        all[n++] = v;
+      }
+      out[b] = n === all.length ? all : all.slice(0, n);
+      await new Promise<void>((r) => setImmediate(r));
+    }
+    const set = PrefixSet.of(out, mergeAt);
+    for (const [add, sha] of this.late) add ? set.add(sha) : set.remove(sha);
+    return set;
+  }
+}
+
+/** Where a filter is read from: the table's size in pages, and the shas (first 10 hex digits) of some orgs in a page range. */
 export interface FilterSource {
   pages(): Promise<number>;
-  scan(orgId: string, fromPage: number, toPage: number): Promise<string[]>;
+  scan(orgIds: string[], fromPage: number, toPage: number): Promise<Array<{ o: string; p: string }>>;
 }
 
 export type FilterState = 'loading' | 'ready' | 'off';
 
 type Entry = {
-  set: PrefixSet;
   state: FilterState;
-  /** Pages read so far: a catch-up reads from here (less the overlap). */
-  pages: number;
-  caughtUpAt: number;
-  catchingUp: boolean;
-  /** 'off' after a failed load: when to try again (Infinity: too large, never). */
-  retryAt: number;
-  loaded?: Promise<void>;
+  set: PrefixSet | null;
+  /** 'off': past FILTER_MAX_ENTRIES on its own; a pass does not read it again. */
+  large: boolean;
+  /** Being read by the running pass. */
+  gather: Gather | null;
 };
 
 export type FilterOptions = {
@@ -145,8 +267,9 @@ export type FilterOptions = {
   maxOrgs?: number;
   scanPages?: number;
   pauseMs?: number;
+  passMinMs?: number;
+  rebuildMs?: number;
   catchupMs?: number;
-  retryMs?: number;
   mergeAt?: number;
   now?: () => number;
   log?: (msg: string) => void;
@@ -156,10 +279,18 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** The filters of every org this process claims for. */
 export class ChunkFilters {
+  /** Every org seen, least recently claimed first; orgs without a filter are markers of a few bytes. */
   private orgs = new Map<string, Entry>();
-  /** Loads and catch-ups run one at a time: one control-pool connection at most. */
-  private queue: Promise<void> = Promise.resolve();
   private readonly o: Required<FilterOptions>;
+  /** A pass or catch-up runs: one control-pool connection at most. */
+  private running: Promise<void> | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private passAt = -Infinity;
+  private caughtUpAt = -Infinity;
+  /** Heap pages read so far: a catch-up reads from here (less the overlap). */
+  private pages = 0;
+  /** Passes started (tests, and the load line). */
+  passes = 0;
 
   constructor(private readonly src: FilterSource, opts: FilterOptions = {}) {
     this.o = {
@@ -167,8 +298,9 @@ export class ChunkFilters {
       maxOrgs: FILTER_MAX_ORGS,
       scanPages: FILTER_SCAN_PAGES,
       pauseMs: FILTER_SCAN_PAUSE_MS,
+      passMinMs: FILTER_PASS_MIN_MS,
+      rebuildMs: FILTER_REBUILD_MS,
       catchupMs: FILTER_CATCHUP_MS,
-      retryMs: FILTER_RETRY_MS,
       mergeAt: FILTER_MERGE_AT,
       now: Date.now,
       log: (m) => console.warn(m),
@@ -177,175 +309,239 @@ export class ChunkFilters {
   }
 
   /**
-   * The shas of `shas` the org probably stores, or null when its filter is
-   * not loaded (ask the database about all of them). The first ask starts
-   * the load.
+   * The shas of `shas` the org probably holds, or null when its filter is
+   * not read yet (ask the database about all of them). The first ask queues
+   * the org for the next pass.
    */
   probable(orgId: string, shas: string[]): Set<string> | null {
-    const now = this.o.now();
     let e = this.orgs.get(orgId);
-    if (e) {
-      this.orgs.delete(orgId);
-      this.orgs.set(orgId, e);
-    }
-    if (!e || (e.state === 'off' && now >= e.retryAt)) {
-      e = this.start(orgId);
-      return null;
-    }
-    if (e.state !== 'ready') return null;
-    if (now - e.caughtUpAt >= this.o.catchupMs && !e.catchingUp) this.catchUp(orgId, e);
+    if (e) this.orgs.delete(orgId);
+    else e = { state: 'loading', set: null, large: false, gather: null };
+    this.orgs.set(orgId, e);
+    if (e.state === 'off' && !e.large) e.state = 'loading';
+    this.bound();
+    this.kick();
+    if (e.state !== 'ready' || !e.set) return null;
     const out = new Set<string>();
-    for (const s of shas) if (e.set.has(prefixOf(s))) out.add(s);
+    for (const s of shas) if (e.set.has(s)) out.add(s);
     return out;
   }
 
-  /** This process recorded these shas as stored. */
+  /** This process recorded these shas (committed). */
   stored(orgId: string, shas: string[]): void {
     const e = this.orgs.get(orgId);
-    if (!e || e.state === 'off') return;
-    for (const s of shas) e.set.add(prefixOf(s));
-    this.fit(orgId);
+    if (!e) return;
+    for (const s of shas) {
+      e.set?.add(s);
+      e.gather?.push(s, true);
+    }
+    if (e.set) this.fit(orgId);
   }
 
-  /** This process dropped these shas' rows. */
+  /** This process dropped these shas' rows (committed). */
   forgot(orgId: string, shas: string[]): void {
     const e = this.orgs.get(orgId);
-    if (!e || e.state === 'off') return;
-    for (const s of shas) e.set.remove(prefixOf(s));
+    if (!e) return;
+    for (const s of shas) {
+      e.set?.remove(s);
+      e.gather?.drop(s);
+    }
   }
 
   state(orgId: string): FilterState | null {
     return this.orgs.get(orgId)?.state ?? null;
   }
 
-  /** Entries held across every org. */
+  /** Entries held across every org's live filter. */
   entries(): number {
     let n = 0;
-    for (const e of this.orgs.values()) n += e.set.size;
+    for (const e of this.orgs.values()) n += e.set?.size ?? 0;
     return n;
   }
 
-  /** Tests: settle the org's load, and any catch-up queued behind it. */
-  async settled(orgId: string): Promise<void> {
-    await this.orgs.get(orgId)?.loaded;
-    await this.queue;
+  /** Tests: wait until no pass or catch-up runs or is due. */
+  async settled(): Promise<void> {
+    while (this.running) await this.running;
   }
 
   /** Tests: read the pages the table grew by now. */
-  catchUpNow(orgId: string): Promise<void> {
-    const e = this.orgs.get(orgId);
-    if (!e || e.state !== 'ready') return Promise.resolve();
-    return this.catchUp(orgId, e);
+  async catchUpNow(): Promise<void> {
+    await this.settled();
+    this.caughtUpAt = -Infinity;
+    this.kick();
+    await this.settled();
   }
 
-  /** Tests: forget every org. */
+  /** Tests: forget every org and every pass. */
   reset(): void {
     this.orgs.clear();
+    this.passAt = -Infinity;
+    this.caughtUpAt = -Infinity;
+    this.pages = 0;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
   }
 
-  private start(orgId: string): Entry {
-    const e: Entry = { set: new PrefixSet(this.o.mergeAt), state: 'loading', pages: 0, caughtUpAt: 0, catchingUp: false, retryAt: 0 };
-    this.orgs.delete(orgId);
-    this.orgs.set(orgId, e);
-    while (this.orgs.size > this.o.maxOrgs) this.orgs.delete(this.orgs.keys().next().value!);
-    e.loaded = this.enqueue(() => this.load(orgId, e));
-    return e;
+  /** Start what is due: a pass for orgs waiting or a rebuild, else a catch-up. */
+  private kick(): void {
+    if (this.running) return;
+    const now = this.o.now();
+    let waiting = false, ready = false;
+    for (const e of this.orgs.values()) {
+      if (e.state === 'loading') waiting = true;
+      else if (e.state === 'ready') ready = true;
+    }
+    const passDue = this.passAt + this.o.passMinMs;
+    let job: (() => Promise<void>) | null = null;
+    if ((waiting && now >= passDue) || (ready && now >= this.passAt + this.o.rebuildMs)) job = () => this.pass();
+    else if (ready && now >= this.caughtUpAt + this.o.catchupMs) job = () => this.catchUp();
+    if (!job) {
+      if (waiting && !this.timer) {
+        this.timer = setTimeout(() => { this.timer = null; this.kick(); }, Math.max(0, passDue - now));
+        (this.timer as { unref?: () => void }).unref?.();
+      }
+      return;
+    }
+    const run = job().catch((err: any) => this.o.log(`[vol] chunk filter: ${err?.message ?? err}`)).finally(() => {
+      this.running = null;
+      this.kick();
+    });
+    this.running = run;
   }
 
-  private enqueue(job: () => Promise<void>): Promise<void> {
-    const run = this.queue.then(job);
-    this.queue = run.catch(() => {});
-    return this.queue;
+  /** Read the whole heap once for every org that is read or waiting, and replace their filters. */
+  private async pass(): Promise<void> {
+    const t0 = this.o.now();
+    this.passAt = t0;
+    this.caughtUpAt = t0;
+    this.passes++;
+    const taking = new Map<string, Entry>();
+    let failed: unknown = null;
+    let pages = 0;
+    try {
+      pages = await this.src.pages();
+      // Every org claimed by now is read: the orgs a burst of claims brings
+      // share the pass.
+      for (const [k, e] of this.orgs) {
+        if (e.state === 'off') continue;
+        e.gather = new Gather();
+        taking.set(k, e);
+      }
+      for (let p = 0; p < pages && taking.size; p += this.o.scanPages) {
+        if (p > 0) await sleep(this.o.pauseMs);
+        for (const [k, e] of taking) if (this.orgs.get(k) !== e || e.state === 'off') { e.gather = null; taking.delete(k); }
+        if (!taking.size) break;
+        const rows = await this.src.scan([...taking.keys()], p, Math.min(p + this.o.scanPages, pages));
+        for (const r of rows) taking.get(r.o)?.gather?.push(r.p);
+        this.trimPass(taking);
+      }
+    } catch (err) {
+      failed = err;
+    }
+    if (failed) {
+      for (const e of taking.values()) e.gather = null;
+      // The orgs keep what they had; the ones waiting wait for the next pass.
+      this.o.log(`[vol] chunk filter pass did not finish (${(failed as any)?.message ?? failed}); claims of orgs it did not read ask the database`);
+      return;
+    }
+    let held = 0;
+    for (const [k, e] of taking) {
+      const g = e.gather;
+      if (!g || this.orgs.get(k) !== e) continue;
+      const set = await g.finish(this.o.mergeAt);
+      e.gather = null;
+      if (this.orgs.get(k) !== e || e.state === 'off') continue;
+      e.set = set;
+      e.state = 'ready';
+      held += set.size;
+    }
+    this.pages = pages;
+    this.fitAll();
+    console.log(`[vol] chunk filter pass: ${taking.size} orgs, ${held} chunks from ${pages} pages in ${this.o.now() - t0} ms`);
   }
 
-  private live(orgId: string, e: Entry): boolean {
-    return this.orgs.get(orgId) === e;
+  /** Keep a pass's gathers within the entry bound: drop the least recently claimed orgs from it; one past it alone is not filtered. */
+  private trimPass(taking: Map<string, Entry>): void {
+    let total = 0;
+    for (const e of taking.values()) total += e.gather?.n ?? 0;
+    for (const [k, e] of taking) {
+      if (total <= this.o.maxEntries) return;
+      const n = e.gather?.n ?? 0;
+      total -= n;
+      e.gather = null;
+      taking.delete(k);
+      if (n > this.o.maxEntries) this.tooLarge(k, e);
+      else this.evict(e);
+    }
   }
 
-  /** Read pages [from, to) of the table for the org's stored shas; null if the org was dropped meanwhile or grew too large. */
-  private async read(orgId: string, e: Entry, from: number, to: number, base: number): Promise<BigUint64Array | null> {
-    const parts: BigUint64Array[] = [];
-    let n = 0;
-    for (let p = from; p < to; p += this.o.scanPages) {
-      if (!this.live(orgId, e)) return null;
+  /** Read the pages the table grew by, for every org with a filter. */
+  private async catchUp(): Promise<void> {
+    this.caughtUpAt = this.o.now();
+    const orgs = [...this.orgs].filter(([, e]) => e.state === 'ready').map(([k]) => k);
+    if (!orgs.length) return;
+    const pages = await this.src.pages();
+    const from = Math.max(0, this.pages - FILTER_CATCHUP_OVERLAP);
+    for (let p = from; p < pages; p += this.o.scanPages) {
       if (p > from) await sleep(this.o.pauseMs);
-      const shas = await this.src.scan(orgId, p, Math.min(p + this.o.scanPages, to));
-      const part = new BigUint64Array(shas.length);
-      for (let i = 0; i < shas.length; i++) part[i] = prefixOf(shas[i]!);
-      parts.push(part);
-      n += part.length;
-      if (base + n > this.o.maxEntries) {
-        this.tooLarge(orgId, e);
-        return null;
+      const rows = await this.src.scan(orgs, p, Math.min(p + this.o.scanPages, pages));
+      for (const r of rows) {
+        const e = this.orgs.get(r.o);
+        if (e?.state === 'ready') e.set?.add(r.p);
       }
     }
-    const all = new BigUint64Array(n);
-    let at = 0;
-    for (const p of parts) { all.set(p, at); at += p.length; }
-    return all;
+    this.pages = Math.max(this.pages, pages);
+    this.fitAll();
+  }
+
+  private evict(e: Entry): void {
+    e.state = 'off';
+    e.set = null;
+    e.gather = null;
   }
 
   private tooLarge(orgId: string, e: Entry): void {
-    e.state = 'off';
-    e.set = new PrefixSet(this.o.mergeAt);
-    e.retryAt = Infinity;
+    this.evict(e);
+    e.large = true;
     this.o.log(`[vol] chunk filter for ${orgId} holds more than ${this.o.maxEntries} chunks: its claims ask the database about every chunk`);
   }
 
-  private async load(orgId: string, e: Entry): Promise<void> {
-    const t0 = this.o.now();
-    try {
-      if (!this.live(orgId, e)) return;
-      const pages = await this.src.pages();
-      const got = await this.read(orgId, e, 0, pages, 0);
-      if (!got || !this.live(orgId, e)) return;
-      e.set.absorb(got);
-      e.pages = pages;
-      e.state = 'ready';
-      e.caughtUpAt = this.o.now();
-      this.fit(orgId);
-      if (e.state === 'ready') console.log(`[vol] chunk filter for ${orgId} loaded: ${e.set.size} chunks from ${pages} pages in ${this.o.now() - t0} ms`);
-    } catch (err: any) {
-      if (!this.live(orgId, e)) return;
-      e.state = 'off';
-      e.set = new PrefixSet(this.o.mergeAt);
-      e.retryAt = this.o.now() + this.o.retryMs;
-      this.o.log(`[vol] chunk filter for ${orgId} did not load (${err?.message ?? err}); claims ask the database until it does`);
+  /** At most maxOrgs filtered orgs (least recently claimed go first), and a bounded number of markers. */
+  private bound(): void {
+    let live = 0;
+    for (const e of this.orgs.values()) if (e.state !== 'off') live++;
+    for (const e of this.orgs.values()) {
+      if (live <= this.o.maxOrgs) break;
+      if (e.state === 'off') continue;
+      this.evict(e);
+      live--;
+    }
+    const markersMax = this.o.maxOrgs * 16;
+    if (this.orgs.size <= markersMax) return;
+    for (const [k, e] of this.orgs) {
+      if (this.orgs.size <= markersMax) break;
+      if (e.state === 'off') this.orgs.delete(k);
     }
   }
 
-  private catchUp(orgId: string, e: Entry): Promise<void> {
-    e.catchingUp = true;
-    return this.enqueue(async () => {
-      try {
-        if (!this.live(orgId, e) || e.state !== 'ready') return;
-        const pages = await this.src.pages();
-        const from = Math.max(0, e.pages - FILTER_CATCHUP_OVERLAP);
-        const got = await this.read(orgId, e, from, pages, e.set.size);
-        if (!got || !this.live(orgId, e) || e.state !== 'ready') return;
-        e.set.absorb(got);
-        e.pages = Math.max(e.pages, pages);
-        this.fit(orgId);
-      } catch (err: any) {
-        this.o.log(`[vol] chunk filter catch-up for ${orgId}: ${err?.message ?? err}`);
-      } finally {
-        e.caughtUpAt = this.o.now();
-        e.catchingUp = false;
-      }
-    });
+  /** fit() for the most recently claimed org with a filter. */
+  private fitAll(): void {
+    let last: string | null = null;
+    for (const [k, e] of this.orgs) if (e.set) last = k;
+    if (last) this.fit(last);
   }
 
-  /** Keep every org's filter within the entry bound: drop the least recently claimed other orgs first. */
+  /** Keep the live filters within the entry bound: drop the least recently claimed other orgs first. */
   private fit(orgId: string): void {
     let total = this.entries();
     if (total <= this.o.maxEntries) return;
-    for (const [k, v] of this.orgs) {
+    for (const [k, e] of this.orgs) {
       if (total <= this.o.maxEntries) return;
-      if (k === orgId) continue;
-      total -= v.set.size;
-      this.orgs.delete(k);
+      if (k === orgId || !e.set) continue;
+      total -= e.set.size;
+      this.evict(e);
     }
     const e = this.orgs.get(orgId);
-    if (e && total > this.o.maxEntries) this.tooLarge(orgId, e);
+    if (e?.set && total > this.o.maxEntries) this.tooLarge(orgId, e);
   }
 }

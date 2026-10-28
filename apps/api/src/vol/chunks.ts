@@ -38,16 +38,18 @@
 // speed of S3 instead of at the speed of the catalog's disk.
 //
 // A claim asks the database only about the chunks this process's filter of
-// stored shas holds (vol/chunkFilter.ts): a chunk it does not hold is new and
-// is mine without a lookup. Until the org's filter is loaded, every chunk is
-// looked up. Reports have their own budget, so an upload whose claims spent
-// theirs still records what it stored.
+// the table's shas holds (vol/chunkFilter.ts): a chunk it does not hold is new
+// and is mine without a lookup. Until the org's filter is read, every chunk is
+// looked up. The cold page a new chunk costs is then paid by its report's
+// INSERT (the PK's uniqueness check), off the planner's path, so a report is
+// recorded in short statements within one call's time. Reports have their own
+// budget, so an upload whose claims spent theirs still records what it stored.
 
 import { and, eq, inArray, lt, sql as dsql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { volumeChunks } from '../db/schema';
-import { ChunkFilters, type FilterState } from './chunkFilter';
+import { ChunkFilters } from './chunkFilter';
 
 const HEX = /^[0-9a-f]{64}$/;
 /** volimg.MaxChunkRaw, and the frame bounds of volimg.ChunkRef.validate. */
@@ -107,18 +109,19 @@ const isTimeout = (e: unknown) => {
 /**
  * Run one catalog call within the upload's budget: under statement_timeout,
  * bounded in wall-clock time too (a wait for a pool connection is not a
- * statement), and charged to the upload. A call that runs out answers
- * `fallback` and spends the rest of the budget, so the upload's next calls
- * answer at once.
+ * statement; `slackMs` past the statement time), and charged to the upload.
+ * A call that runs out answers `fallback` and spends the rest of the budget,
+ * so the upload's next calls answer at once (`spendAll: false`: only the
+ * time it took).
  */
-async function withinBudget<T>(upload: string, fallback: T, run: (tx: any) => Promise<T>, opts: { callMs?: number } = {}): Promise<T> {
+async function withinBudget<T>(upload: string, fallback: T, run: (tx: any) => Promise<T>, opts: { callMs?: number; slackMs?: number; spendAll?: boolean } = {}): Promise<T> {
   const t0 = Date.now();
   const left = catalogBudgetLeft(upload, t0);
   if (left <= 0) return fallback;
   const callMs = Math.max(100, Math.min(opts.callMs ?? CATALOG_CALL_MS, left));
   const s = spendOf(upload, t0);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<'late'>((res) => { timer = setTimeout(() => res('late'), callMs + 1_000); });
+  const late = new Promise<'late'>((res) => { timer = setTimeout(() => res('late'), callMs + (opts.slackMs ?? 1_000)); });
   const work = db.transaction(async (tx) => {
     await tx.execute(dsql`SET LOCAL statement_timeout = ${dsql.raw(String(callMs))}`);
     return run(tx);
@@ -129,14 +132,14 @@ async function withinBudget<T>(upload: string, fallback: T, run: (tx: any) => Pr
   try {
     const r = await Promise.race([work, late]);
     if (r === 'late') {
-      s.ms = uploadBudgetMs;
+      s.ms = opts.spendAll === false ? s.ms + Date.now() - t0 : uploadBudgetMs;
       return fallback;
     }
     s.ms += Date.now() - t0;
     return r as T;
   } catch (e) {
     if (!isTimeout(e)) throw e;
-    s.ms = uploadBudgetMs;
+    s.ms = opts.spendAll === false ? s.ms + Date.now() - t0 : uploadBudgetMs;
     return fallback;
   } finally {
     clearTimeout(timer);
@@ -179,9 +182,11 @@ function refOf(r: Row): ChunkRef | null {
 }
 
 /**
- * The stored shas of the table, by physical page range: the filter's load
- * reads the heap in order (a TID range scan), on the control pool, so it
- * neither walks the PK one cold leaf per row nor takes a request connection.
+ * The shas of the table, by physical page range: a pass reads the heap in
+ * order (a TID range scan), on the control pool, for every org it reads at
+ * once, so it never takes a request connection and costs one read of the
+ * heap whatever the number of orgs. Pending rows are read too: a claim looks
+ * them up and waits on a live one, as before.
  * The pool is imported on use, so a unit test's mock of the client need not
  * carry it.
  */
@@ -193,38 +198,45 @@ export const chunkFilter = new ChunkFilters({
       SELECT (pg_relation_size('volume_chunks') / current_setting('block_size')::int)::int AS n`;
     return Number(r?.n ?? 0);
   },
-  async scan(orgId, from, to) {
+  async scan(orgIds, from, to) {
     const sqlControl = await ctl();
-    const rows = await sqlControl<{ p: string }[]>`
-      SELECT substr(sha, 1, 16) AS p FROM volume_chunks
+    return sqlControl<{ o: string; p: string }[]>`
+      SELECT org_id AS o, substr(sha, 1, 10) AS p FROM volume_chunks
        WHERE ctid >= ${`(${from},0)`}::tid AND ctid < ${`(${to},0)`}::tid
-         AND org_id = ${orgId} AND state = 'stored'`;
-    return rows.map((r) => r.p);
+         AND org_id = ANY(${`{${orgIds.join(',')}}`}::text[])`;
   },
 });
 
-/** Claims counted since the last catalog line: how many chunks the database was asked about, and what it found. */
-const tally = { claims: 0, chunks: 0, probed: 0, stored: 0, pending: 0, unfiltered: 0, since: Date.now() };
+/** Catalog calls counted since the last catalog line. */
+const tally = {
+  claims: 0, chunks: 0, probed: 0, stored: 0, pending: 0, unfiltered: 0, unanswered: 0,
+  reports: 0, refs: 0, recorded: 0, already: 0, unrecorded: 0, since: Date.now(),
+};
 const TALLY_EVERY_MS = 60_000;
 
-function count(chunks: number, probed: number, stored: number, pending: number, filter: FilterState | null): void {
-  tally.claims++;
-  tally.chunks += chunks;
-  tally.probed += probed;
-  tally.stored += stored;
-  tally.pending += pending;
-  if (filter !== 'ready') tally.unfiltered++;
+/**
+ * One line a minute: how many chunks claims looked up and what they found
+ * (the catalog's hit rate), and what reports recorded. `already stored` are
+ * chunks a writer stored again although the catalog held them: claims
+ * answered without the database, a filter that missed a row another process
+ * added, or two writers at once. It is the dedup the catalog lost.
+ */
+function count(add: Partial<Omit<typeof tally, 'since'>>): void {
+  for (const [k, v] of Object.entries(add)) (tally as Record<string, number>)[k]! += v!;
   const now = Date.now();
   if (now - tally.since < TALLY_EVERY_MS) return;
-  console.log(`[vol] catalog: ${tally.claims} claims of ${tally.chunks} chunks in ${Math.round((now - tally.since) / 1000)}s: ` +
-    `${tally.probed} looked up, ${tally.stored} stored, ${tally.pending} pending; ${tally.unfiltered} claims before the filter loaded`);
-  Object.assign(tally, { claims: 0, chunks: 0, probed: 0, stored: 0, pending: 0, unfiltered: 0, since: now });
+  const t = tally;
+  console.log(`[vol] catalog: ${t.claims} claims of ${t.chunks} chunks in ${Math.round((now - t.since) / 1000)}s: ` +
+    `${t.probed} looked up, ${t.stored} stored, ${t.pending} pending; ${t.unfiltered} claims before the filter was read, ${t.unanswered} out of budget or time; ` +
+    `${t.reports} reports of ${t.refs} chunks: ${t.recorded} recorded, ${t.already} already stored, ${t.unrecorded} out of budget or time`);
+  for (const k of Object.keys(t) as Array<keyof typeof t>) t[k] = 0;
+  t.since = now;
 }
 
 /**
  * Claim chunks for an upload: rows naming a gone pack are dropped, and every
  * chunk is answered. Only the chunks the org's filter holds are looked up
- * (all of them until it is loaded); the rest are new, so mine. Nothing is
+ * (all of them until it is read); the rest are new, so mine. Nothing is
  * written but the gone rows' delete.
  */
 export async function claimChunks(orgId: string, upload: string, chunks: Array<{ sha: string; raw: number }>, gone: string[], opts: { callMs?: number } = {}): Promise<ChunkAnswer[]> {
@@ -238,18 +250,23 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
   const stale = Date.now() - PENDING_TAKEOVER_MS;
   // Out of budget (or out of time): nothing is answered, so every chunk is
   // the writer's to store. A hint lost, never data.
-  const rows = !goneSet.length && !probe.length ? [] : await withinBudget<Row[] | null>(upload, null, async (tx) => {
+  const got = !goneSet.length && !probe.length ? { rows: [], dropped: [] } : await withinBudget<{ rows: Row[]; dropped: string[] } | null>(upload, null, async (tx) => {
+    let dropped: string[] = [];
     if (goneSet.length) {
-      const dropped = await tx.delete(volumeChunks)
+      dropped = (await tx.delete(volumeChunks)
         .where(and(eq(volumeChunks.orgId, orgId), eq(volumeChunks.state, 'stored'), inArray(volumeChunks.packSha, goneSet)))
-        .returning({ sha: volumeChunks.sha });
-      chunkFilter.forgot(orgId, dropped.map((r: { sha: string }) => r.sha));
+        .returning({ sha: volumeChunks.sha })).map((r: { sha: string }) => r.sha);
     }
-    if (!probe.length) return [];
-    return tx.select().from(volumeChunks).where(and(eq(volumeChunks.orgId, orgId), inArray(volumeChunks.sha, probe)));
+    if (!probe.length) return { rows: [], dropped };
+    return { rows: await tx.select().from(volumeChunks).where(and(eq(volumeChunks.orgId, orgId), inArray(volumeChunks.sha, probe))), dropped };
   }, opts);
-  if (!rows) return [];
-  const found = new Map(rows.map((r) => [r.sha, r]));
+  const filtered = hits != null;
+  if (!got) {
+    count({ claims: 1, chunks: shas.length, unfiltered: filtered ? 0 : 1, unanswered: 1 });
+    return [];
+  }
+  chunkFilter.forgot(orgId, got.dropped);
+  const found = new Map(got.rows.map((r) => [r.sha, r]));
   const out: ChunkAnswer[] = [];
   let stored = 0, pending = 0;
   for (const s of shas) {
@@ -271,39 +288,65 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
       out.push({ sha: s, state: 'mine' });
     }
   }
-  count(shas.length, probe.length, stored, pending, chunkFilter.state(orgId));
+  count({ claims: 1, chunks: shas.length, probed: probe.length, stored, pending, unfiltered: filtered ? 0 : 1 });
   return out;
 }
+
+/** Refs per INSERT of a report: each new chunk's PK check reads a cold index page, so one statement of a 512-ref report could pass CATALOG_CALL_MS. */
+export const STORED_STATEMENT_MAX = 128;
+/** A report's whole time, its statements and their waits for a connection: inside the host's 5 s volCatalogTimeout. */
+export const STORED_CALL_MS = 4_000;
+const STORED_SLACK_MS = 250;
 
 /**
  * Record where an upload stored chunks. The first report wins: a row already
  * stored keeps its location; a pending one (this upload's, or another's that
- * this writer gave up waiting for) takes this one; a missing one is inserted.
+ * this writer gave up waiting for) takes this one; a missing one is inserted,
+ * stored. Returns how many rows it recorded.
+ *
+ * Each new chunk costs its INSERT one cold PK page (the uniqueness check), so
+ * a report is recorded STORED_STATEMENT_MAX refs per statement, each its own
+ * transaction, and all of them within STORED_CALL_MS: the host waits 5 s for
+ * the answer. What does not fit is not recorded (later commits lose that
+ * dedup; the chunks are stored all the same). A statement that runs out of
+ * time charges the upload what it spent, not its whole budget: the next
+ * report tries again. Reports spend their own budget, not the claims'.
  */
 export async function chunksStored(orgId: string, upload: string, refs: ChunkRef[], opts: { callMs?: number } = {}): Promise<number> {
   if (!refs.length) return 0;
   const byS = new Map<string, ChunkRef>();
   for (const r of refs) byS.set(r.sha, r);
   const list = [...byS.values()].sort((a, b) => (a.sha < b.sha ? -1 : 1));
-  const arr = <K extends keyof ChunkRef>(k: K) => `{${list.map((r) => r[k]).join(',')}}`;
-  // Out of budget: not recorded. Later commits lose this dedup; the chunks
-  // are stored all the same. Reports spend their own budget, not the claims'.
-  return withinBudget(`stored:${upload}`, 0, async (tx) => {
-    const rows = await tx.execute(dsql`
-      INSERT INTO volume_chunks AS c (org_id, sha, state, owner, raw_len, pack_sha, frame_off, frame_stored, frame_raw, frame_at, updated_at)
-      SELECT ${orgId}, s, 'stored', ${upload}, raw, pack, off, stored, fr, at, now()
-        FROM unnest(${arr('sha')}::text[], ${arr('pack')}::text[], ${arr('off')}::bigint[], ${arr('stored')}::int[],
-                    ${arr('frameRaw')}::int[], ${arr('at')}::int[], ${arr('raw')}::int[]) AS v(s, pack, off, stored, fr, at, raw)
-       ORDER BY s
-      ON CONFLICT (org_id, sha) DO UPDATE
-         SET state = 'stored', owner = EXCLUDED.owner, raw_len = EXCLUDED.raw_len, pack_sha = EXCLUDED.pack_sha,
-             frame_off = EXCLUDED.frame_off, frame_stored = EXCLUDED.frame_stored, frame_raw = EXCLUDED.frame_raw,
-             frame_at = EXCLUDED.frame_at, updated_at = now()
-       WHERE c.state = 'pending'
-      RETURNING 1`);
-    chunkFilter.stored(orgId, list.map((r) => r.sha));
-    return (rows as unknown as unknown[]).length;
-  }, opts);
+  const deadline = Date.now() + (opts.callMs ?? STORED_CALL_MS) - STORED_SLACK_MS;
+  let recorded = 0, already = 0, done = 0;
+  for (let i = 0; i < list.length; i += STORED_STATEMENT_MAX) {
+    const part = list.slice(i, i + STORED_STATEMENT_MAX);
+    const left = deadline - Date.now();
+    if (left < 100) break;
+    const arr = <K extends keyof ChunkRef>(k: K) => `{${part.map((r) => r[k]).join(',')}}`;
+    const n = await withinBudget<number | null>(`stored:${upload}`, null, async (tx) => {
+      const rows = await tx.execute(dsql`
+        INSERT INTO volume_chunks AS c (org_id, sha, state, owner, raw_len, pack_sha, frame_off, frame_stored, frame_raw, frame_at, updated_at)
+        SELECT ${orgId}, s, 'stored', ${upload}, raw, pack, off, stored, fr, at, now()
+          FROM unnest(${arr('sha')}::text[], ${arr('pack')}::text[], ${arr('off')}::bigint[], ${arr('stored')}::int[],
+                      ${arr('frameRaw')}::int[], ${arr('at')}::int[], ${arr('raw')}::int[]) AS v(s, pack, off, stored, fr, at, raw)
+         ORDER BY s
+        ON CONFLICT (org_id, sha) DO UPDATE
+           SET state = 'stored', owner = EXCLUDED.owner, raw_len = EXCLUDED.raw_len, pack_sha = EXCLUDED.pack_sha,
+               frame_off = EXCLUDED.frame_off, frame_stored = EXCLUDED.frame_stored, frame_raw = EXCLUDED.frame_raw,
+               frame_at = EXCLUDED.frame_at, updated_at = now()
+         WHERE c.state = 'pending'
+        RETURNING 1`);
+      return (rows as unknown as unknown[]).length;
+    }, { callMs: left, slackMs: STORED_SLACK_MS, spendAll: false });
+    if (n == null) break;
+    chunkFilter.stored(orgId, part.map((r) => r.sha));
+    recorded += n;
+    already += part.length - n;
+    done += part.length;
+  }
+  count({ reports: 1, refs: list.length, recorded, already, unrecorded: list.length - done });
+  return recorded;
 }
 
 /** The sweep deleted these packs for good: their rows name nothing. */
