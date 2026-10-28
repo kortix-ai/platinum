@@ -104,6 +104,14 @@ regardless of how it was built):
   remote attacker lacks — but "neighbours are unreachable" is not literally true. The
   guest input chain keeps this path (via the host's public address) on purpose and closes
   everything else on the host.
+  The edge's peer gate (`EDGE_PEER_GATE`, `apps/edge/src/peerGate.ts`) closes it when
+  enforced. It judges the connection's peer address before any route lookup: loopback and
+  `EDGE_TRUSTED_PEERS` (the lane's control-plane addresses) pass, and a request from a
+  guest comes from neither. Modes: unset, `off` or `0` (the default) serves every peer, so the
+  path above is open; `audit` serves every peer and logs each untrusted one; `enforce` refuses
+  untrusted peers with a 404 `peer-not-trusted`. `enforce` with no usable trusted address
+  runs as `audit`, and a value that is not one of the three also runs as `audit`. It is set
+  per host in the edge environment (OPS.md, "Turning on `EDGE_PEER_GATE`"). Direct TCP listeners are not gated.
 - Anti-spoof is **IPv4 only**. Guest-to-guest IPv6 is covered (the bridge drop is
   ethertype-agnostic), but a guest can still forge an IPv6 link-local source toward the
   host.
@@ -196,7 +204,7 @@ installed and still enforcing, just no longer reconciled; remove it with
 **Posture**:
 - Scheduler tracks `cpu_allocated`, `ram_allocated_mb`, `disk_allocated_gb` per host. Returns 503 `no capacity` when exhausted.
 - Admission control at the API edge (see OPS.md → Admission control): a pre-auth token bucket ahead of every route, per-org write buckets, a per-org/per-IP spawn bucket, and concurrency lanes on the auth path that shed as `503` rather than queueing on the DB pool. The control loops (reconciler, leader lease, host probe) hold a reserved connection pool, so request volume cannot delay heartbeat processing into marking hosts `lost`.
-- KSM dedupes pages, so memory is somewhat fungible across templates.
+- Guest RAM is not shared or deduplicated between sandboxes. Each guest's memory is its own `shared=on` mapping (required for snapshot/restore) and is never marked mergeable, so the host's KSM merges none of it.
 - Reconciler frees zombie sandboxes within 5 minutes.
 
 **Gaps**:
@@ -204,15 +212,20 @@ installed and still enforcing, just no longer reconciled; remove it with
 - The per-IP request buckets are a courtesy limiter, not a DoS control: behind our own reverse proxy the forwarded chain is client-suppliable, so an attacker can rotate the bucket key. The auth concurrency lanes and the reserved control-loop DB pool are what actually hold. Limits are also per-process, so a multi-CP deployment is N times looser.
 - No bandwidth/disk-IO quota inside the sandbox.
 
-### 7. Image supply chain
+### 7. Image supply chain and template builds
 
-**Threat**: malicious base template (e.g., poisoned Docker image used for `template-from-docker.sh`).
+**Threat**: a malicious base image, or a hostile Dockerfile `RUN` step, attacks the host it is built on or a sandbox running next to it.
 
 **Posture**:
-- Templates are explicitly built by a host operator with the Docker image they specify. Not user-uploadable.
+- Any organization can build a template through the API: from an image, a declarative spec, an uploaded build context, or a repository URL (`apps/api/src/api/templates.ts`). A template is scoped to its organization; `global` is admin-only.
+- Builds that run a Dockerfile (spec, build context, repository) use **rootful podman with `--network=host`**: the root host agent runs `podman build --network=host` (`hosts/host-agent/cmd/host-agent/templates.go`), so `RUN` steps run as root in the container and in the **host's network namespace**. Host networking avoids a netavark per-build-bridge race that failed builds.
+- Builds are placed on **general-pool hosts** (`hosts.pool = 'general'` in the build-host pick, `apps/api/src/api/templates.ts`), the same hosts that run customer sandboxes.
+- A **build egress guard** (`chain inet platinum_filter pt_build_out` on the output hook, `hosts/host-agent/internal/l2iso/buildguard.go`) matches sockets in `pt-builds.slice` and drops build traffic to every host-local address, IPv4 link-local (`169.254.0.0/16`, including cloud metadata), RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, which covers co-resident guests on `10.42.0.0/16`), CGNAT (`100.64.0.0/10`), and IPv6 loopback, ULA (`fc00::/7`), link-local (`fe80::/10`) and the metadata embeddings. DNS to the host's stub resolver and public egress stay open, so package installs work. `PT_BUILD_EGRESS` unset means enforce; `audit` only counts (`c_build_egr`).
 - Built images live on the host disk under `/var/platinum/data/templates/<name>/` with restrictive perms.
 
 **Gaps**:
+- A build still runs as root in the host network namespace with no user-namespace remapping, on a host that runs other tenants' sandboxes. The guard filters where build traffic may go; it is not a container-escape boundary.
+- The build guard does **not** gate schedulability. Installing it is best-effort (logged and reported in the heartbeat), so a host that fails to install it keeps taking builds. It is a no-op on hosts without `pt-builds.slice`.
 - No image signature verification (cosign/sigstore).
 - No content addressing (see GAPS.md N5).
 - Users can't verify which template version their sandbox was built from.

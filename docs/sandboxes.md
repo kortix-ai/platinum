@@ -54,7 +54,7 @@ Common create fields:
 | `pool_fallback` | `any` | With `pool`: `any` places on the general fleet when the pool has no room, `none` fails with the usual `503 no capacity`. The sandbox reports where it landed as `placedPool` (`placed_pool` on the create response) — `pool: "fast"` with `placedPool: "general"` is a spillover. |
 | `runtime` | `microvm` | Execution backend. See [Runtimes](runtimes.md). |
 | `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB), echoed back on reads. |
-| `backup_interval_min` | `60` | Automatic recovery-backup interval. Set `0` for disposable workloads that should not receive periodic backups. This is independent of stop/archive/delete timers. |
+| `backup_interval_min` | `60` | Automatic recovery-backup interval. Set `0` for disposable workloads that should not receive periodic backups. This is independent of stop/archive/delete timers. Automatic backups run only while the sandbox is running, cover the root disk only (no memory), and keep one copy that each backup overwrites. See [what a backup protects](snapshots.md#know-what-a-backup-protects). |
 
 The create body also accepts `ssh_keys` ([Terminal](terminal.md)) and `gpus`. Full options, with types and validation rules, are in the reference for your surface:
 
@@ -350,6 +350,8 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Au
 | `failed-start` that never ran, `lost` | `409` with `code: "sandbox_not_startable"` and `state` |
 
 A start that must copy the snapshot to another host can take longer than one request. It answers `202` with `code: "relocating"` and finishes in the background. Poll `state` or call `/start` again: the call joins the copy in flight.
+
+A stop answers before its snapshot has finished copying off the host. Until that copy completes, the sandbox can start only on its own host. If that host is lost first, `/start` answers `503` with `code: "relocation_snapshot_unavailable"`. `POST /restore-from-backup` then boots the sandbox's last backup (disk only) on another host, if it has one. See [what a backup protects](snapshots.md#know-what-a-backup-protects).
 
 A wait that runs out before the target state is never a `200`. `/start` or `/resume` with `?wait_for_state=running`, and `/stop` or `/pause` with `?wait_for_state=stopped`, answer `202` with `wait_timed_out: true`, `Retry-After: 5` and the state the sandbox is still in (`starting`, `stopping`). Call again, or poll `state`. A call without `wait_for_state` answers as before.
 

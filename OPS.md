@@ -18,10 +18,15 @@ Everything else is in the code; read this when you're paged or planning a change
 - A user who requested 8 GiB gets 8 GiB they can actually fault into shmem.
 - A user who requested 4 vCPU may get 4/20 of a core under worst-case contention.
 
-But we *effectively* overcommit RAM via KSM + MAP_PRIVATE (5-10× sharing in vivo;
-live h2: 8 GiB declared / 2 GiB PSS = 4× per kortix clone). That's a host-side
-saving, not a per-tenant guarantee — we don't bill against it, the user doesn't
-see it. See `research/spawn-flow.md` §4.
+There is **no RAM sharing between sandboxes**. Guest RAM is a per-VM `shared=on`
+memfd (required for snapshot/restore) and is never marked mergeable — Cloud
+Hypervisor v52 rejects `mergeable` with `shared=on` (`main.go` launch flags,
+`snapshot_config.go`) — so the host's KSM (`ksm.go`) merges none of it. The
+KSM + MAP_PRIVATE sharing measured in `research/spawn-flow.md` §4 predates that
+and no longer applies. What a host does save is untouched RAM: a guest holds only
+the pages it has touched (cold guests measured 16.7% resident, restored guests
+100.1% — see `overcommit.ram_alloc_ratio` in `apps/api/src/config.ts`). That's a
+host-side saving, not a per-tenant guarantee.
 
 **Disk overcommit is silent.** Sparse + reflink → typical effective ratio 2-10×.
 A guardrail (refuse spawns when `df` says physical free < 15%) isn't shipped;

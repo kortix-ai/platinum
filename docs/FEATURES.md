@@ -141,12 +141,12 @@ State: `running → migrating → starting → running` (migration.ts).
 ## 8. Host agent — VM runtime, networking, isolation
 
 - **Command loop**: long-poll `commands/poll?max=4` → dispatch → `commands/complete`; `watchCHExit` publishes synthetic `failed-start` on unexpected VM death.
-- **VM launch** (`launchCH`): `--seccomp true`, shared-memory + THP (memory-dedup/snapshot), network interface, guest transport, `--device …iommu=on` per GPU.
+- **VM launch** (`launchCH`): `--seccomp true`, shared-memory + THP (`shared=on` is what snapshot/restore needs; the memory is not marked mergeable, so there is no KSM dedup), network interface, guest transport, `--device …iommu=on` per GPU.
 - **Per-VM cgroup** (`cgroup.go`, via `systemd-run --scope` in `pt-vms.slice`): `CPUWeight=cpu×100`, `CPUQuota=cpu×100%`, `MemoryMax=ramMb×2+256`, `MemoryHigh=−64`, `TasksMax=1024`; unique unit name avoids systemd deactivation-lag collisions; falls back to bare exec if the slice isn't loaded.
 - **Networking**: `pt-br0` (10.42.0.0/16); IP+MAC encode each other (recover on restore); idempotent network-interface setup; nft masquerade; per-sandbox egress chain inserted atop `forward` (matches `ip saddr`).
 - **Guest RPC proxy** (`:18048`): TLS + optional mTLS + Bearer + sandbox-id allowlist; single-RPC, streamed read_file (≤256 MB), and PTY upgrade. Lets the CP run on a separate box.
 - **Startup flow**: CID collision check → template preflight → rootfs clone → inject env into overlay (avoids the ~1 KB kernel-cmdline limit) → network interface → GPU claim → VM start → fix up the guest socket.
-- **Self-heal**: `sweepOrphanCH` (60 s), `sweepOrphanTaps` (5 min), `sweepUnusedTemplateRootfs` (1 h, `PT_TEMPLATE_EVICT_AFTER_HOURS` 72), `recoverRunningVMs` on boot (survives host-agent restart; `KillMode=process`). Memory-dedup tuned aggressively (`ksm.go`).
+- **Self-heal**: `sweepOrphanCH` (60 s), `sweepOrphanTaps` (5 min), `sweepUnusedTemplateRootfs` (1 h, `PT_TEMPLATE_EVICT_AFTER_HOURS` 72), `recoverRunningVMs` on boot (survives host-agent restart; `KillMode=process`). `ksm.go` turns KSM on and raises its scan rate, but no guest RAM is marked mergeable (Cloud Hypervisor v52 rejects `mergeable` with `shared=on`), so it merges no guest memory.
 
 ---
 
