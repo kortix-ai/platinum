@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -149,6 +150,13 @@ type Volfs struct {
 	ioErr error
 	ioMu  sync.Mutex
 	done  chan struct{}
+	// stderr keeps the tail of what the helper wrote there, for the error
+	// a dead helper fails its call with.
+	stderr *stderrTail
+	// killed is why the host killed the helper (its context ended), if it did.
+	killed   error
+	waitOnce sync.Once
+	waitErr  error
 	// settle: the helper (version < 2) replies before its image writes are
 	// in, so every mutating call ends with a flush, whose final image frame
 	// the host answers only after applying the ones before it.
@@ -223,7 +231,8 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	cmd.Env = []string{}
 	cmd.Dir = "/"
 	cmd.ExtraFiles = []*os.File{theirs}
-	cmd.Stderr = os.Stderr
+	tail := &stderrTail{w: os.Stderr}
+	cmd.Stderr = tail
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setpgid: true}
 	if os.Geteuid() == 0 {
 		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{}}
@@ -240,7 +249,7 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		theirs.Close()
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	if err := startOnSpawnThread(cmd); err != nil {
 		mine.Close()
 		theirs.Close()
 		return nil, fmt.Errorf("volfs: start %s: %w", helper, err)
@@ -252,11 +261,14 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		_ = unix.Prlimit(cmd.Process.Pid, unix.RLIMIT_CPU, &unix.Rlimit{Cur: opts.CPUSeconds, Max: opts.CPUSeconds + 1}, nil)
 	}
 	v := &Volfs{cmd: cmd, in: stdin, out: bufio.NewReaderSize(stdout, 256<<10), sock: mine, img: img, done: make(chan struct{}),
-		settle: opts.RW && helperVersion(helper) < helperAcksWrites}
+		stderr: tail, settle: opts.RW && helperVersion(helper) < helperAcksWrites}
 	go v.serveImage()
 	go func() {
 		select {
 		case <-ctx.Done():
+			v.ioMu.Lock()
+			v.killed = ctx.Err()
+			v.ioMu.Unlock()
 			_ = cmd.Process.Kill()
 		case <-v.done:
 		}
@@ -291,6 +303,64 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		return nil, errors.New("volfs: short OPEN reply")
 	}
 	return v, nil
+}
+
+// spawnReqs feeds the one OS thread every helper is forked from.
+var (
+	spawnOnce sync.Once
+	spawnReqs chan spawnReq
+)
+
+type spawnReq struct {
+	cmd *exec.Cmd
+	err chan error
+}
+
+// startOnSpawnThread starts cmd from a thread that lives as long as the
+// process. Pdeathsig fires when the THREAD that forked the child exits, not
+// the process; the runtime runs goroutines on any thread, and a goroutine
+// that locks its thread and returns (a ublk queue, when its device stops)
+// takes the thread with it. A helper forked from such a thread was SIGKILLed
+// mid-walk, and its next call failed "write |1: broken pipe".
+func startOnSpawnThread(cmd *exec.Cmd) error {
+	spawnOnce.Do(func() {
+		spawnReqs = make(chan spawnReq)
+		go func() {
+			runtime.LockOSThread() // never unlocked: the thread must not end
+			for r := range spawnReqs {
+				r.err <- r.cmd.Start()
+			}
+		}()
+	})
+	r := spawnReq{cmd: cmd, err: make(chan error, 1)}
+	spawnReqs <- r
+	return <-r.err
+}
+
+// stderrTail forwards the helper's stderr and keeps its last bytes.
+type stderrTail struct {
+	w   io.Writer
+	mu  sync.Mutex
+	buf []byte
+}
+
+const stderrTailMax = 2048
+
+func (t *stderrTail) Write(p []byte) (int, error) {
+	_, _ = t.w.Write(p)
+	t.mu.Lock()
+	t.buf = append(t.buf, p...)
+	if n := len(t.buf); n > stderrTailMax {
+		t.buf = append(t.buf[:0], t.buf[n-stderrTailMax:]...)
+	}
+	t.mu.Unlock()
+	return len(p), nil
+}
+
+func (t *stderrTail) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(string(t.buf))
 }
 
 // serveImage answers the helper's image frames. The helper parses a
@@ -443,11 +513,49 @@ func (v *Volfs) callLocked(op byte, payload []byte) ([]byte, error) {
 	return body, nil
 }
 
+// deadErr says how the helper ended: the pipe error alone ("broken pipe",
+// EOF) names neither the signal nor what the helper last wrote.
 func (v *Volfs) deadErr(op byte, err error) error {
+	if why := v.exitReason(); why != "" {
+		err = fmt.Errorf("%s (%w)", why, err)
+	}
 	if ioe := v.getIOErr(); ioe != nil {
 		return fmt.Errorf("volfs %s: helper gone (%v) after image error: %w", opNames[op], err, ioe)
 	}
 	return fmt.Errorf("volfs %s: helper gone: %w", opNames[op], err)
+}
+
+// exitReason reaps the helper (waiting briefly: its pipes close as it exits)
+// and describes its end, or returns "" while it still runs.
+func (v *Volfs) exitReason() string {
+	ch := make(chan error, 1)
+	go func() { ch <- v.wait() }()
+	var werr error
+	select {
+	case werr = <-ch:
+	case <-time.After(2 * time.Second):
+		return ""
+	}
+	why := "exited"
+	if werr != nil {
+		why = werr.Error() // "signal: killed", "exit status 1"
+	}
+	v.ioMu.Lock()
+	killed := v.killed
+	v.ioMu.Unlock()
+	if killed != nil {
+		why += " by the host: " + killed.Error()
+	}
+	if s := v.stderr.String(); s != "" {
+		why += "; stderr: " + strconv.Quote(s)
+	}
+	return why
+}
+
+// wait reaps the helper once; every caller sees the same result.
+func (v *Volfs) wait() error {
+	v.waitOnce.Do(func() { v.waitErr = v.cmd.Wait() })
+	return v.waitErr
 }
 
 // Kill stops the helper without flushing.
@@ -455,7 +563,7 @@ func (v *Volfs) Kill() {
 	_ = v.cmd.Process.Kill()
 	_ = v.in.Close()
 	_ = v.sock.Close()
-	_ = v.cmd.Wait()
+	_ = v.wait()
 }
 
 // Close flushes (when RW) and stops the helper.
@@ -463,7 +571,7 @@ func (v *Volfs) Close() error {
 	_, err := v.call(opClose, nil)
 	_ = v.in.Close()
 	done := make(chan error, 1)
-	go func() { done <- v.cmd.Wait() }()
+	go func() { done <- v.wait() }()
 	select {
 	case werr := <-done:
 		if err == nil && werr != nil {
