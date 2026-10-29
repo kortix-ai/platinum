@@ -154,3 +154,40 @@ dbTest('a deleted sandbox with nothing in flight is still reaped at once', async
 
   expect(await staleFor(H, [S])).toContain(S);
 });
+
+async function complete(hostId: string, body: Record<string, unknown>): Promise<any> {
+  const res = await app.request(`/h/${hostId}/commands/complete`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-test-host-id': hostId },
+    body: JSON.stringify(body),
+  });
+  expect(res.status).toBe(200);
+  return res.json();
+}
+
+dbTest('a CH-death flip mid-resume, then the start completing running: never named stale', async () => {
+  const H = await seedHost('synth');
+  const S = await seedSbx('synth', H, 'starting');
+  const start = await makeHostCommand(pg!, { hostId: H, sandboxId: S },
+    { op: 'sandbox.start', status: 'in_progress', createdAt: new Date(Date.now() - 10_000) });
+
+  // A death report lands while the start is still remounting.
+  expect((await complete(H, {
+    commandId: `synthetic-death-${S}`, status: 'failed', errorMessage: 'CH process exited unexpectedly',
+    sandboxStateUpdate: { sandboxId: S, state: 'failed-start', errorMessage: 'host-agent: CH process exited' },
+  })).applied).toBe(true);
+  expect((await pg!`SELECT state FROM sandboxes WHERE id = ${S}`)[0].state).toBe('failed-start');
+  expect(await staleFor(H, [S])).not.toContain(S);
+
+  // The start finishes: the host's 'done' + running disproves the verdict, and
+  // the command's end and the row's revival are seen together.
+  await complete(H, { commandId: start, status: 'done', sandboxStateUpdate: { sandboxId: S, state: 'running' } });
+  expect((await pg!`SELECT state FROM sandboxes WHERE id = ${S}`)[0].state).toBe('running');
+  expect(await staleFor(H, [S])).not.toContain(S);
+});
+
+dbTest('owned ids for rows that no longer exist are still named stale', async () => {
+  const H = await seedHost('gone');
+  const ghost = `sbx_stalestart_${RUN}_ghost`;
+  expect(await staleFor(H, [ghost])).toEqual([ghost]);
+});

@@ -10,6 +10,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func withStaleReapRecorder(t *testing.T) *[]string {
@@ -24,14 +25,14 @@ func withStaleReapRecorder(t *testing.T) *[]string {
 func TestStaleListSparesASandboxBeingBooted(t *testing.T) {
 	reaped := withStaleReapRecorder(t)
 	const booting, gone = "sbx_stale_booting", "sbx_stale_gone"
-	markSandboxBooting(booting) // sandbox.start, mid volume remount
+	release := holdBootAgainstStaleReap(booting, time.Now().Add(time.Minute)) // sandbox.start, mid volume remount
 	applyStaleList([]string{booting, gone})
 	if len(*reaped) != 1 || (*reaped)[0] != gone {
 		t.Fatalf("reaped %v; want only %s — a VM under an in-flight start was killed", *reaped, gone)
 	}
 
 	// The start ends; the next beat still names it, and now it goes.
-	clearSandboxBooting(booting)
+	release()
 	*reaped = nil
 	applyStaleList([]string{booting})
 	if len(*reaped) != 1 || (*reaped)[0] != booting {
@@ -39,21 +40,48 @@ func TestStaleListSparesASandboxBeingBooted(t *testing.T) {
 	}
 }
 
-func TestBootHoldIsRefcounted(t *testing.T) {
+func TestBootHoldsStack(t *testing.T) {
 	const id = "sbx_stale_refcount"
-	markSandboxBooting(id)
-	markSandboxBooting(id)
-	clearSandboxBooting(id)
+	later := time.Now().Add(time.Minute)
+	r1 := holdBootAgainstStaleReap(id, later)
+	r2 := holdBootAgainstStaleReap(id, later)
+	r1()
 	if !sandboxBooting(id) {
 		t.Fatal("the first boot to finish released the second's hold")
 	}
-	clearSandboxBooting(id)
+	r1() // a double release must not drop the other hold
+	if !sandboxBooting(id) {
+		t.Fatal("a repeated release dropped another boot's hold")
+	}
+	r2()
 	if sandboxBooting(id) {
 		t.Fatal("hold outlived both boots")
 	}
-	markSandboxBooting("")
+	holdBootAgainstStaleReap("", later)
 	if sandboxBooting("") {
 		t.Fatal("empty id created a hold")
+	}
+	// One live hold is enough, whatever an older one sharing the id says.
+	rOld := holdBootAgainstStaleReap(id, time.Now().Add(-time.Second))
+	rNew := holdBootAgainstStaleReap(id, later)
+	if !sandboxBooting(id) {
+		t.Fatal("an expired hold masked a live one")
+	}
+	rOld()
+	rNew()
+}
+
+func TestBootHoldEndsAtTheControlPlanesDeadline(t *testing.T) {
+	vt := int64(180)
+	recv := time.Now().Add(-time.Minute)
+	c := hostCommand{Op: "sandbox.start", VisibilityTimeoutS: &vt, receivedAt: recv}
+	if got, want := bootHoldUntil(c), recv.Add(180*time.Second); !got.Equal(want) {
+		t.Fatalf("hold until %v; want the command's deadline %v", got, want)
+	}
+	// No deadline on the command: still bounded.
+	got := bootHoldUntil(hostCommand{Op: "sandbox.start"})
+	if d := time.Until(got); d <= 0 || d > bootHoldFallback {
+		t.Fatalf("hold with no deadline runs %v; want a bound of at most %v", d, bootHoldFallback)
 	}
 }
 
@@ -79,8 +107,8 @@ func TestSourceGuardDispatchMarksBootAndHeartbeatConsultsIt(t *testing.T) {
 		t.Fatal("handle() not found")
 	}
 	body := src[i:reapMin(i+2500, len(src))]
-	if !strings.Contains(body, "vmLifecycleOps[c.Op]") || !strings.Contains(body, "markSandboxBooting(sbxLabel)") ||
-		!strings.Contains(body, "defer clearSandboxBooting(sbxLabel)") {
+	if !strings.Contains(body, "vmLifecycleOps[c.Op]") ||
+		!strings.Contains(body, "defer holdBootAgainstStaleReap(sbxLabel, bootHoldUntil(c))()") {
 		t.Fatal("handle() no longer holds a booting sandbox against the stale reap")
 	}
 	if !strings.Contains(src, "applyStaleList(resp.Stale)") {
@@ -88,5 +116,21 @@ func TestSourceGuardDispatchMarksBootAndHeartbeatConsultsIt(t *testing.T) {
 	}
 	if strings.Contains(src, "volReapStaleVM(sid)") {
 		t.Fatal("a direct volReapStaleVM on the stale list bypasses the in-flight boot guard")
+	}
+}
+
+// A boot that outlives the control plane's deadline for it no longer holds the
+// reap. By then the control plane has failed the command and settled the row
+// (failed-start, a start on another host, a delete), and this host's VM, TAP,
+// capacity and open volume generation are exactly what the stale list exists to
+// reclaim. Before the hold, killing CH was also what freed a wedged handler.
+func TestExpiredBootHoldNoLongerBlocksTheReap(t *testing.T) {
+	reaped := withStaleReapRecorder(t)
+	const wedged = "sbx_stale_wedged"
+	release := holdBootAgainstStaleReap(wedged, time.Now().Add(-time.Second))
+	defer release()
+	applyStaleList([]string{wedged})
+	if len(*reaped) != 1 || (*reaped)[0] != wedged {
+		t.Fatalf("reaped %v; a boot past its deadline still held its VM against the stale reap", *reaped)
 	}
 }

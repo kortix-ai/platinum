@@ -562,42 +562,82 @@ var vmLifecycleOps = map[string]bool{
 	"sandbox.clone":               true,
 }
 
+// bootHoldFallback bounds a boot hold whose command carries no deadline (an
+// older control plane, or a command that did not arrive through the poll loop).
+const bootHoldFallback = 10 * time.Minute
+
 var (
-	sbxBootingMu sync.Mutex
-	sbxBooting   = map[string]int{} // sandboxID → in-flight vmLifecycleOps count
+	sbxBootingMu  sync.Mutex
+	sbxBootingSeq uint64
+	sbxBooting    = map[string]map[uint64]time.Time{} // sandboxID → hold token → held until
 )
 
-// markSandboxBooting holds a sandbox against the heartbeat's stale reap while a
-// vmLifecycleOps command runs on it. Refcounted like markSandboxBusy.
-func markSandboxBooting(id string) {
-	if id == "" {
-		return
+// bootHoldUntil is when c stops holding its sandbox against the stale reap: the
+// control plane's own deadline for the command (cmdExecDeadline). Past it the
+// control plane has failed the command and settled the row without this host,
+// so the VM it was building is the stale list's to reclaim again.
+//
+// The hold MUST end on its own. Commands run with no cancellation (dispatch-
+// HostCommand), so a handler wedged in a remount or a materialize returns only
+// once something kills its CH, and the stale reap is that something: a hold
+// that lasted as long as the handler would keep a VM, its TAP, IP, capacity and
+// open volume generation alive for good while another host boots the sandbox.
+func bootHoldUntil(c hostCommand) time.Time {
+	if d, ok := cmdExecDeadline(c); ok {
+		return d
 	}
-	sbxBootingMu.Lock()
-	sbxBooting[id]++
-	sbxBootingMu.Unlock()
+	return time.Now().Add(bootHoldFallback)
 }
 
-func clearSandboxBooting(id string) {
+// holdBootAgainstStaleReap holds a sandbox against the heartbeat's stale reap
+// until `until` or until release is called, whichever comes first, while a
+// vmLifecycleOps command builds its VM. Holds stack: each is released on its own.
+func holdBootAgainstStaleReap(id string, until time.Time) (release func()) {
 	if id == "" {
-		return
+		return func() {}
 	}
 	sbxBootingMu.Lock()
-	if n := sbxBooting[id] - 1; n > 0 {
-		sbxBooting[id] = n
-	} else {
-		delete(sbxBooting, id)
+	sbxBootingSeq++
+	tok := sbxBootingSeq
+	if sbxBooting[id] == nil {
+		sbxBooting[id] = map[uint64]time.Time{}
 	}
+	sbxBooting[id][tok] = until
 	sbxBootingMu.Unlock()
+	return func() {
+		sbxBootingMu.Lock()
+		delete(sbxBooting[id], tok)
+		if len(sbxBooting[id]) == 0 {
+			delete(sbxBooting, id)
+		}
+		sbxBootingMu.Unlock()
+	}
 }
 
-// sandboxBooting reports whether a command that brings this sandbox's VM up is
-// running here. Like sandboxBusy it can only delay a reap, never cancel one: the
-// control plane names a stale sandbox on every beat until it is gone.
-func sandboxBooting(id string) bool {
+// bootHold reports whether a command that brings this sandbox's VM up is
+// running here (held) and, if so, whether every such command is past its
+// deadline (expired). Like sandboxBusy a hold can only delay a reap, never
+// cancel one: the control plane names a stale sandbox on every beat until it is
+// gone, and an expired hold delays nothing.
+func bootHold(id string, now time.Time) (held, expired bool) {
 	sbxBootingMu.Lock()
 	defer sbxBootingMu.Unlock()
-	return sbxBooting[id] > 0
+	hs := sbxBooting[id]
+	if len(hs) == 0 {
+		return false, false
+	}
+	for _, until := range hs {
+		if now.Before(until) {
+			return true, false
+		}
+	}
+	return true, true
+}
+
+// sandboxBooting reports whether a live (unexpired) boot hold covers id.
+func sandboxBooting(id string) bool {
+	held, expired := bootHold(id, time.Now())
+	return held && !expired
 }
 
 // staleReap is volReapStaleVM; a variable so the stale-list guard can be tested
@@ -615,12 +655,22 @@ var staleReap = volReapStaleVM
 // the boot by the boot's own completion or the queued command, and the control
 // plane names the sandbox again on the next beat, so skipping is a deferral.
 func applyStaleList(ids []string) {
+	now := time.Now()
 	for _, sid := range ids {
-		if sandboxBooting(sid) {
+		switch held, expired := bootHold(sid, now); {
+		case held && !expired:
 			log.Printf("[host-agent] heartbeat: control plane says %s is stale — NOT reaping, a boot is in flight on it (re-checked next beat)", sid)
 			continue
+		case held:
+			log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping UNDER a boot still running past the control plane's deadline for it (wedged handler?)", sid)
+			captureErr(errStaleReapWedgedBoot,
+				"stale-reap-wedged-boot", map[string]string{"host": hostID, "sandbox": sid})
 		}
 		log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
 		staleReap(sid)
 	}
 }
+
+// errStaleReapWedgedBoot is the whole message on purpose (the page groups by
+// message); the sandbox goes in the tags.
+var errStaleReapWedgedBoot = errors.New("stale reap under a boot still running past the control plane's deadline for it")

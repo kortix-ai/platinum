@@ -2741,10 +2741,9 @@ func handle(ctx context.Context, c hostCommand) {
 		markSandboxBusy(sbxLabel)
 		defer clearSandboxBusy(sbxLabel)
 		// And against the heartbeat's stale reap while this command builds
-		// the VM (applyStaleList).
+		// the VM (applyStaleList), up to the control plane's deadline for it.
 		if vmLifecycleOps[c.Op] {
-			markSandboxBooting(sbxLabel)
-			defer clearSandboxBooting(sbxLabel)
+			defer holdBootAgainstStaleReap(sbxLabel, bootHoldUntil(c))()
 		}
 	}
 	// Record a disk marker for long-running reconcilable ops (template.build*,
