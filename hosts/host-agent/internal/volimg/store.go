@@ -228,6 +228,13 @@ type knownKey struct {
 	sha SHA
 }
 
+// PackTrustedFor is the longest a writer takes a pack for live without
+// asking S3: a claim that finds it touched within dedupRefreshAge does not
+// touch it again, and the known set then trusts it for knownTTL more. A
+// commit that reuses it lands up to its own time bound later, and the sum
+// must stay below the sweep's trash window (vold's commitCap check).
+const PackTrustedFor = dedupRefreshAge + knownTTL
+
 const (
 	dedupRefreshAge = 24 * time.Hour
 	knownTTL        = 12 * time.Hour

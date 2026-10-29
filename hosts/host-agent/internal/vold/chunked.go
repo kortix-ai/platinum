@@ -2,7 +2,10 @@
 
 package vold
 
-import "context"
+import (
+	"context"
+	"log"
+)
 
 // FormatChunked is the volume format of chunked block storage
 // (volimg.FormatChunked, Policy.Format).
@@ -47,6 +50,12 @@ func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap
 	}
 	for _, r := range res.Stored {
 		if len(e.chunks) >= epochChunksMax {
+			// A retry stores the rest again (the catalog may still name
+			// them): said once per epoch, as the next commit's cost.
+			if !e.chunksFull {
+				e.chunksFull = true
+				log.Printf("[vold] %s commit %s: remembers %d chunks, its most; a retry stores the rest again", m.key(), e.commitID, epochChunksMax)
+			}
 			break
 		}
 		e.chunks[r.Sha] = r

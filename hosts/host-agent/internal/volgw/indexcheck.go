@@ -72,7 +72,7 @@ func (g *Gateway) diffImage(ctx context.Context, org string, m *volimg.ImageMap,
 		return err
 	}
 	defer fs.Kill()
-	full, err := volimg.FullIndex(fs, [16]byte{})
+	full, err := volimg.FullIndex(ctx, fs, [16]byte{})
 	if err != nil {
 		return err
 	}
