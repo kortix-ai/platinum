@@ -158,10 +158,27 @@ func TestCommitPeakHeapIsBounded(t *testing.T) {
 		return peak.Load(), peakHeld.Load()
 	}
 	// try is one commit try as commitEpoch runs it: one hold for the try,
+	// as old as the commit's first try and asking what its last try held,
 	// the pages go to their upload and the files to the chunk writer.
+	var holdMu sync.Mutex
+	since, need := map[string]time.Time{}, map[string]int64{}
 	try := func(id string) (changed, chunks int, err error) {
-		hctx, release := volimg.WithWalkHold(ctx)
-		defer release()
+		holdMu.Lock()
+		if since[id].IsZero() {
+			since[id] = time.Now()
+		}
+		s, nd := since[id], need[id]
+		holdMu.Unlock()
+		hctx, release, err := volimg.WithCommitHold(ctx, s, nd, len(blocks))
+		if err != nil {
+			return 0, 0, err
+		}
+		defer func() {
+			peak := release()
+			holdMu.Lock()
+			need[id] = max(need[id], peak)
+			holdMu.Unlock()
+		}()
 		idx, err := x.Build(hctx, vold.IndexReq{Org: org, VolumeID: vol, CommitID: id, Base: ref1, Image: cmView{fi}, Dirty: ext, Helper: helper,
 			NoUpload: true, DriveLog: true, Files: true})
 		if err != nil {
@@ -197,7 +214,8 @@ func TestCommitPeakHeapIsBounded(t *testing.T) {
 	// two mounts, under a pool that holds one: they take it in turn
 	// (ErrWalkBusy, retried as commitEpoch's caller does), so together they
 	// peak about as one does. Each held only its walk, and the second's
-	// walk ran beside the first's chunk write.
+	// walk ran beside the first's chunk write. A retry that cannot fit is
+	// refused as its try starts.
 	volimg.SetMaxWalkBytes(held + held/10)
 	t.Cleanup(func() { volimg.SetMaxWalkBytes(0) })
 	var busy atomic.Int32

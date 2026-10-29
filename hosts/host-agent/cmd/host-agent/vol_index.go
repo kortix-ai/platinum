@@ -132,7 +132,11 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold.IndexResult, err error) {
 	defer func() {
 		if err == nil {
+			// Kept before the walk is given back: the changed files go
+			// from the walk's charge to their chunk plan's (KeepPlan)
+			// with nothing that can refuse them in between.
 			volimg.KeepHeld(outer, volKeptBytes(res))
+			volimg.KeepPlan(outer, len(res.Files))
 		}
 	}()
 	// With no base index the delta has nothing to be relative to: it would

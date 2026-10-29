@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // MaxPathLen is the longest path an index holds (CleanPath).
@@ -57,8 +58,9 @@ const walkMemoryShare = 8
 const walkFloorShare = 4
 
 // smallWalkBytes is what a walk holds before the pool or the host's spare
-// memory can refuse it: a commit that changed a few thousand paths is never
-// held up by a large walk running beside it.
+// memory can refuse it: a commit that changed a few thousand paths is not
+// held up by a large walk running beside it (only by many such commits at
+// once, smallPoolShare).
 const smallWalkBytes = 256 << 20
 
 var (
@@ -136,12 +138,58 @@ var ErrWalkBusy = errors.New("volimg: no memory to spare for the index walk now"
 // done with them (WithWalkHold). A hold made under another (a commit's) is a
 // scope of it: what it charges counts as the outer hold's too, and its
 // release gives back only its own.
+//
+// Past the pool, the large holds (past smallWalkBytes) give way youngest
+// first: the youngest is refused (ErrWalkBusy, retried), and an older one
+// waits for the host's other holds to give back rather than pass the pool.
+// Two large commits that charge in step therefore never both fail, and a
+// commit admitted earlier (its chunk write charges once, up front) is never
+// overrun by an older one's walk. A commit's age is its first try's
+// (WithCommitHold), so a retried commit is not overtaken by newer ones.
 type WalkHold struct {
 	used  atomic.Int64
 	outer *WalkHold // nil for the outermost hold
+	dead  bool      // released: charges to it are not counted (under the root's mu)
+
+	// The outermost hold's own.
+	mu    sync.Mutex // orders charges with releases
+	ctx   context.Context
+	since int64  // the age that decides who gives way (unix ns)
+	seq   uint64 // breaks ties of since
+	peak  int64  // the most it held (under mu)
+	// plan is what the hold charged ahead for its chunk write's plan
+	// (WithCommitHold, KeepPlan): the write takes it before it charges.
+	plan atomic.Int64
 }
 
 type walkHoldKey struct{}
+
+// holds are the outermost holds not yet released.
+var holds = struct {
+	sync.Mutex
+	live map[*WalkHold]struct{}
+	seq  uint64
+}{live: map[*WalkHold]struct{}{}}
+
+// walkFreed is closed (and replaced) whenever a hold gives memory back: an
+// older hold waiting for the pool looks again.
+var walkFreed = struct {
+	sync.Mutex
+	ch chan struct{}
+}{ch: make(chan struct{})}
+
+func freedCh() chan struct{} {
+	walkFreed.Lock()
+	defer walkFreed.Unlock()
+	return walkFreed.ch
+}
+
+func notifyFreed() {
+	walkFreed.Lock()
+	close(walkFreed.ch)
+	walkFreed.ch = make(chan struct{})
+	walkFreed.Unlock()
+}
 
 // WithWalkHold returns ctx carrying a new hold: the walks (BuildDelta,
 // FullIndex), the page writes (BuildIndex) and the chunk write
@@ -149,29 +197,93 @@ type walkHoldKey struct{}
 // back. Under a ctx that already carries a hold the new one is its scope: a
 // commit holds what its index build keeps (KeepHeld) and its chunk write
 // plans past the build, while the build's walk is given back when the build
-// returns.
+// returns. An outermost hold made here is as old as now.
 func WithWalkHold(ctx context.Context) (context.Context, func()) {
+	ctx, release := newHold(ctx, time.Now())
+	return ctx, func() { release() }
+}
+
+func newHold(ctx context.Context, since time.Time) (context.Context, func() int64) {
 	h := &WalkHold{outer: holdOf(ctx)}
+	if h.outer == nil {
+		h.ctx, h.since = ctx, since.UnixNano()
+		holds.Lock()
+		holds.seq++
+		h.seq = holds.seq
+		holds.live[h] = struct{}{}
+		holds.Unlock()
+	}
 	var once sync.Once
-	return context.WithValue(ctx, walkHoldKey{}, h), func() {
-		once.Do(func() {
-			n := h.used.Swap(0)
-			walkHeld.Add(-n)
-			for o := h.outer; o != nil; o = o.outer {
-				o.used.Add(-n)
-			}
-			walkFirst.CompareAndSwap(h, nil)
-		})
+	var peak int64
+	return context.WithValue(ctx, walkHoldKey{}, h), func() int64 {
+		once.Do(func() { peak = h.close() })
+		return peak
 	}
 }
 
-// walkFirst is the oldest hold past smallWalkBytes still held: the pool
-// never refuses it. Two large commits that start together would otherwise
-// both pass the pool, both fail busy, and both retry together again, for
-// as long as they keep in step (each failed while the other's charges
-// were still counted); the first one goes on instead, and the other waits
-// for it to end.
-var walkFirst atomic.Pointer[WalkHold]
+// WithCommitHold returns ctx carrying a commit try's hold, as old as since
+// (the commit's first try), and its release, which returns the most the
+// hold held. A commit that will chunk blocks dirty blocks charges their
+// plan now, before it reads any of them, and one that needed need bytes on
+// an earlier try (what release returned) fails busy now unless the pool
+// can hold them or it is the oldest large hold: a retry refused is refused
+// before it composes, indexes or uploads anything.
+func WithCommitHold(ctx context.Context, since time.Time, need int64, blocks int) (context.Context, func() int64, error) {
+	hctx, release := newHold(ctx, since)
+	r := holdOf(hctx)
+	if blocks > 0 {
+		n := int64(blocks) * chunksPerBlock * plannedChunkBytes
+		r.plan.Store(n)
+		if err := r.charge(n); err != nil {
+			release()
+			return ctx, func() int64 { return 0 }, err
+		}
+	}
+	pool := walkPool.Load()
+	if more := min(need, pool) - r.used.Load(); more > 0 && HeldNow()+more > pool {
+		if yield, _ := r.standing(true); yield {
+			release()
+			return ctx, func() int64 { return 0 }, fmt.Errorf("%w: the commit needed %d MiB on its last try; the host's commits hold %d MiB of %d MiB",
+				ErrWalkBusy, need>>20, HeldNow()>>20, pool>>20)
+		}
+	}
+	return hctx, release, nil
+}
+
+// close gives back what h holds. Released, a hold counts nothing more: a
+// chunk write still running after its commit ended (a recovered panic)
+// neither leaks charges nor holds the pool.
+func (h *WalkHold) close() int64 {
+	r := h.root()
+	r.mu.Lock()
+	if !h.gone() {
+		n := h.used.Load()
+		for o := h; o != nil; o = o.outer {
+			o.used.Add(-n)
+		}
+		walkHeld.Add(-n)
+		h.dead = true
+	}
+	peak := r.peak
+	r.mu.Unlock()
+	if h == r {
+		holds.Lock()
+		delete(holds.live, h)
+		holds.Unlock()
+	}
+	notifyFreed()
+	return peak
+}
+
+// gone reports h or a hold it is a scope of released (under the root's mu).
+func (h *WalkHold) gone() bool {
+	for o := h; o != nil; o = o.outer {
+		if o.dead {
+			return true
+		}
+	}
+	return false
+}
 
 // root is the outermost hold h is a scope of (h itself if none).
 func (h *WalkHold) root() *WalkHold {
@@ -187,41 +299,138 @@ func holdOf(ctx context.Context) *WalkHold {
 }
 
 // add counts n bytes in h and every hold it is a scope of, and returns what
-// the outermost one holds now.
-func (h *WalkHold) add(n int64) int64 {
-	used := h.used.Add(n)
-	for o := h.outer; o != nil; o = o.outer {
+// the outermost one and the host hold now; ok is false for a released hold,
+// which counts nothing.
+func (h *WalkHold) add(n int64) (used, held int64, ok bool) {
+	r := h.root()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if h.gone() {
+		return 0, 0, false
+	}
+	for o := h; o != nil; o = o.outer {
 		used = o.used.Add(n)
 	}
-	return used
+	r.peak = max(r.peak, used)
+	return used, walkHeld.Add(n), true
 }
 
-// charge adds n bytes to the hold, and fails with ErrWalkBusy once the held
-// walks together pass the pool. A nil hold is not pooled. A hold of no more
-// than smallWalkBytes (its outermost one's, for a scope) is never refused.
+// older orders holds by age (the oldest gives way last).
+func (h *WalkHold) older(o *WalkHold) bool {
+	return h.since < o.since || h.since == o.since && h.seq < o.seq
+}
+
+// standing reports how r stands among the large holds (past
+// smallWalkBytes) past the pool: yield, another large hold is older and
+// none is younger; alone, no other is large. Alone, r does not give way
+// (what the small holds beside it hold, they give back soon). asIf counts r
+// as large.
+func (r *WalkHold) standing(asIf bool) (yield, alone bool) {
+	holds.Lock()
+	defer holds.Unlock()
+	if !asIf && r.used.Load() <= smallWalkBytes {
+		return false, false
+	}
+	olderLarge := false
+	for o := range holds.live {
+		if o == r || o.used.Load() <= smallWalkBytes {
+			continue
+		}
+		if r.older(o) {
+			return false, false
+		}
+		olderLarge = true
+	}
+	return olderLarge, !olderLarge
+}
+
+// smallPoolShare: the small holds, never refused by the large ones, may
+// together hold this share of the pool past it before they are refused too
+// (many mounts each committing a few thousand paths at once).
+const smallPoolShare = 4
+
+// smallHeld is what the small holds (no more than smallWalkBytes) hold now.
+func smallHeld() int64 {
+	holds.Lock()
+	defer holds.Unlock()
+	var n int64
+	for o := range holds.live {
+		if u := o.used.Load(); u <= smallWalkBytes {
+			n += u
+		}
+	}
+	return n
+}
+
+// charge adds n bytes to the hold. A nil hold is not pooled. A hold of no
+// more than smallWalkBytes (its outermost one's, for a scope) is refused
+// only past the pool, once the small holds together hold a quarter of it. Past the pool, a large
+// hold is refused if it is the youngest of them, and waits for the others
+// to give back otherwise. One commit larger than the pool on its own (a
+// push of hundreds of GiB plans millions of chunks) is not refused for it:
+// it waits until no other large hold is left, and runs alone.
 func (h *WalkHold) charge(n int64) error {
 	if h == nil {
 		return nil
 	}
-	used := h.add(n)
-	held := walkHeld.Add(n)
+	used, held, ok := h.add(n)
+	if !ok {
+		return nil
+	}
+	pool := walkPool.Load()
 	if used <= smallWalkBytes {
+		if held > pool && smallHeld() > pool/smallPoolShare {
+			return fmt.Errorf("%w: the host's small commits hold %d MiB, past %d MiB", ErrWalkBusy, smallHeld()>>20, pool/smallPoolShare>>20)
+		}
 		return nil
 	}
-	r := h.root()
-	if walkFirst.CompareAndSwap(nil, r) || walkFirst.Load() == r {
-		return nil
+	return h.root().waitPool(pool)
+}
+
+// waitPoll bounds a wait between two looks at the pool.
+var waitPoll = 250 * time.Millisecond
+
+// waitPool returns once the host holds no more than pool (or r, larger than
+// the pool, is the only large hold), or fails busy once r is the hold that
+// gives way (or its context ends).
+func (r *WalkHold) waitPool(pool int64) error {
+	for {
+		ch := freedCh()
+		if walkHeld.Load() <= pool {
+			return nil
+		}
+		// Read again after the holds: a hold gone from them has given
+		// its bytes back (close), so a younger one that just gave way
+		// does not make r the youngest of a pool it no longer fills.
+		yield, alone := r.standing(false)
+		held := walkHeld.Load()
+		if held <= pool {
+			return nil
+		}
+		if yield {
+			return fmt.Errorf("%w: the host's index walks hold %d MiB of %d MiB", ErrWalkBusy, held>>20, pool>>20)
+		}
+		if alone && r.used.Load() > pool {
+			return nil
+		}
+		t := time.NewTimer(waitPoll)
+		select {
+		case <-ch:
+		case <-t.C:
+		case <-r.ctx.Done():
+			t.Stop()
+			return fmt.Errorf("%w: waiting for the host's other commits: %w", ErrWalkBusy, context.Cause(r.ctx))
+		}
+		t.Stop()
 	}
-	if held > walkPool.Load() {
-		return fmt.Errorf("%w: the host's index walks hold %d MiB of %d MiB", ErrWalkBusy, held>>20, walkPool.Load()>>20)
-	}
-	return nil
 }
 
 func (h *WalkHold) release(n int64) {
-	if h != nil && n > 0 {
-		h.add(-n)
-		walkHeld.Add(-n)
+	if h == nil || n <= 0 {
+		return
+	}
+	if _, _, ok := h.add(-n); ok {
+		notifyFreed()
 	}
 }
 
@@ -230,11 +439,38 @@ func (h *WalkHold) release(n int64) {
 // use, and the walks and writes that charge after it are what wait for it.
 func KeepHeld(ctx context.Context, n int64) {
 	if h := holdOf(ctx); h != nil && n > 0 {
-		if h.add(n) > smallWalkBytes {
-			walkFirst.CompareAndSwap(nil, h.root())
-		}
-		walkHeld.Add(n)
+		h.add(n)
 	}
+}
+
+// KeepPlan keeps, like KeepHeld, what the chunk plan of chunks more chunks
+// will hold, charged ahead for the commit's chunk write: the files a
+// finished index build hands its commit go from its walk's charge to the
+// plan's with nothing that can refuse them in between.
+func KeepPlan(ctx context.Context, chunks int) {
+	if h := holdOf(ctx); h != nil && chunks > 0 {
+		n := int64(chunks) * plannedChunkBytes
+		if _, _, ok := h.add(n); ok {
+			h.root().plan.Add(n)
+		}
+	}
+}
+
+// chargePlan charges ctx's hold n bytes for a chunk plan, less what was
+// charged ahead for it (WithCommitHold, KeepPlan): only a plan larger than
+// that can be refused, and the surplus is given back.
+func chargePlan(ctx context.Context, n int64) error {
+	h := holdOf(ctx)
+	if h == nil {
+		return nil
+	}
+	r := h.root()
+	d := n - r.plan.Swap(0)
+	if d <= 0 {
+		r.release(-d)
+		return nil
+	}
+	return r.charge(d)
 }
 
 // HeldNow is what the host's held walks and writes hold now.

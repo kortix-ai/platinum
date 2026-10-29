@@ -1149,13 +1149,6 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	if cp == nil || m.d.cfg.Store == nil || m.d.cfg.Objects == nil {
 		return fail(ErrStoreDisabled)
 	}
-	// One hold of the host's commit memory for the try: what the index
-	// build keeps past its walk and what the chunk write plans stay charged
-	// until the try ends, so the large commits of every mount (and the
-	// frozen ones recovery resumes together) take the pool in turn
-	// (ErrWalkBusy, retried) instead of all at once.
-	hctx, releaseHold := m.d.hold(ctx)
-	defer releaseHold()
 	// The records as the epoch was taken, on every attempt: a commit that
 	// failed (the control plane away, S3 down) is retried with its image
 	// unchanged while syncs and the change log go on placing newer copies.
@@ -1252,6 +1245,26 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	chunked := st.Policy.Format >= FormatChunked && m.d.cfg.Chunks != nil
 	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && !chunked
 	org := st.OrgID
+	// One hold of the host's commit memory for the try: what the index
+	// build keeps past its walk and what the chunk write plans stay charged
+	// until the wave ends, so the large commits of every mount (and the
+	// frozen ones recovery resumes together) take the pool in turn
+	// (ErrWalkBusy, retried) instead of all at once. It is taken before
+	// compose: a try the pool cannot hold (its blocks' chunk plan, or what
+	// its last try needed) is refused before it reads anything.
+	if e.holdSince.IsZero() {
+		e.holdSince = t0
+	}
+	hreq := HoldReq{Since: e.holdSince, Need: e.holdNeed}
+	if chunked {
+		hreq.Blocks = len(dirty)
+	}
+	hctx, release, herr := m.d.hold(ctx, hreq)
+	if herr != nil {
+		return failIntent(herr)
+	}
+	releaseHold := func() { e.holdNeed = max(e.holdNeed, release()) }
+	defer releaseHold()
 
 	// 1. Compose and hash every dirty block locally (into L1). A block the
 	// write-behind already stored, and not written since, is taken as is.
@@ -1468,6 +1481,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		}
 	}
 	wg.Wait()
+	// Nothing after the wave charges the hold, and what it counted (the
+	// pages, the chunk plan) is let go: the control plane's answer, which
+	// a blip can stretch to minutes, does not keep the host's other large
+	// commits waiting.
+	releaseHold()
 	close(errs)
 	m.d.commitUploads.Add(-1)
 	uploading = false
@@ -2765,8 +2783,13 @@ func (m *Mount) loop() {
 		waitFrom, heldFor, behindFor = time.Time{}, 0, 0
 		if err != nil {
 			backoff = commitBackoff(backoff, treeTooLarge(err))
-			retryAt = time.Now().Add(backoff)
-			log.Printf("[vold] %s %s commit: %v (retry in %s)", m.key(), reason, err, backoff)
+			wait := backoff
+			if walkBusy(err) {
+				// Commits refused together would retry together.
+				wait += rand.N(backoff/2 + 1)
+			}
+			retryAt = time.Now().Add(wait)
+			log.Printf("[vold] %s %s commit: %v (retry in %s)", m.key(), reason, err, wait.Round(time.Millisecond))
 		} else {
 			backoff, retryAt = 0, time.Time{}
 		}
@@ -2890,6 +2913,13 @@ var ErrTreeTooLarge = coded(TreeTooLargeCode, "the volume's folder tree is too l
 // too large to walk (volimg.ErrWalkTooLarge, whose text crosses the index).
 func treeTooLarge(err error) bool {
 	return err != nil && (errors.Is(err, ErrTreeTooLarge) || strings.Contains(err.Error(), "too large to index"))
+}
+
+// walkBusy reports a commit refused for the host's commit memory, which
+// its other commits hold now (volimg.ErrWalkBusy, whose text crosses the
+// index).
+func walkBusy(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "no memory to spare")
 }
 
 // commitBackoff is the wait before retrying a failed commit: up to 30 s,

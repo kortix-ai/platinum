@@ -318,7 +318,9 @@ func runVoldChild() {
 		Format:   volimg.WithFormat,
 		Progress: volimg.WithProgress,
 		// A commit's index and chunk write share the index walks' pool.
-		Hold: volimg.WithWalkHold,
+		Hold: func(ctx context.Context, r vold.HoldReq) (context.Context, func() int64, error) {
+			return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks)
+		},
 		// The block cache yields to running guests and core lifecycle before
 		// any core cache does (disk_reserve.go).
 		CacheAdmit: volumeCacheWriteAllowed,

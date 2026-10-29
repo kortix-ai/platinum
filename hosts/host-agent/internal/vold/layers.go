@@ -51,6 +51,11 @@ type epoch struct {
 	chunks map[Sha]ChunkRef
 	// chunksFull: chunks reached epochChunksMax (logged once).
 	chunksFull bool
+	// holdSince is the first try to commit the epoch, and holdNeed the
+	// most a try held of the host's commit memory (Config.Hold). In memory
+	// only, under commitMu.
+	holdSince time.Time
+	holdNeed  int64
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {

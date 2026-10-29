@@ -63,9 +63,22 @@ type Config struct {
 	// refusal serves the block without keeping it. Optional.
 	CacheAdmit func() bool
 	// Hold gives a commit try one hold of the host's commit memory
-	// (volimg.WithWalkHold): its index build and chunk write charge it,
-	// and release gives it back. Optional.
-	Hold func(ctx context.Context) (context.Context, func())
+	// (volimg.WithCommitHold): its index build and chunk write charge it,
+	// and release gives it back and returns the most it held. It fails
+	// busy (retried) when the host's other commits hold the memory the try
+	// needs. Optional.
+	Hold func(ctx context.Context, r HoldReq) (context.Context, func() int64, error)
+}
+
+// HoldReq is what a commit try asks of the host's commit memory.
+type HoldReq struct {
+	// Since is the commit's first try: past the pool, the youngest
+	// commit gives way.
+	Since time.Time
+	// Need is the most the commit's earlier tries held.
+	Need int64
+	// Blocks are the dirty blocks a format 2 commit will chunk.
+	Blocks int
 }
 
 // startMountDevice brings up a mount's block device (Mount.startDevice); a
@@ -81,11 +94,11 @@ func (d *Daemon) format(ctx context.Context, format int) context.Context {
 }
 
 // hold gives ctx a hold of the host's commit memory (Config.Hold).
-func (d *Daemon) hold(ctx context.Context) (context.Context, func()) {
+func (d *Daemon) hold(ctx context.Context, r HoldReq) (context.Context, func() int64, error) {
 	if d.cfg.Hold == nil {
-		return ctx, func() {}
+		return ctx, func() int64 { return 0 }, nil
 	}
-	return d.cfg.Hold(ctx)
+	return d.cfg.Hold(ctx, r)
 }
 
 // lane tags ctx with a store lane.
