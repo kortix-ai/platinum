@@ -679,60 +679,96 @@ export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promi
  *
  * Idempotent per run: a volume already recorded at or after `sweptAt` is
  * skipped, and the catch-up and swept_at move in one transaction.
+ *
+ * The catch-up is worked out first, holding no row: it reads every commit of
+ * the page's volumes since their last sweep, which on a busy org takes
+ * seconds, and every head mover (submitCommit, merge dispatch and hand-off)
+ * locks its volume row. Held for that read, a page of 500 rows stalled the
+ * commits of all of them, and one busy volume late in the page kept the rows
+ * before it held while it waited, long enough for a commit queued behind it
+ * to be cancelled by statement_timeout (57014). The rows are locked only
+ * for the write, never one row while waiting on another, and the write takes
+ * a volume's catch-up only while its swept_at is still the one the read
+ * started from: a run that recorded it meanwhile has billed that growth.
  */
 export async function recordSweep(measured: Array<{ id: string; bytes: number }>, sweptAt: Date): Promise<void> {
   if (!measured.length) return;
   const rows = sql`${JSON.stringify(measured.map((m) => ({ id: m.id, bytes: Math.max(0, Math.trunc(m.bytes)) })))}::jsonb`;
   const swept = sql`${sweptAt.toISOString()}::timestamptz`;
-  await db.transaction(async (tx: Tx) => {
+  // Each volume still to record, with the swept_at its catch-up is based on
+  // (as text: exact to the microsecond) and its catch-up slices, if any.
+  const plan = await db.execute(sql`
+    WITH v AS MATERIALIZED (
+      SELECT v.id, v.swept_bytes, v.swept_at, v.deleted_at, v.forked_from_volume_id, x.bytes
+        FROM volumes v JOIN jsonb_to_recordset(${rows}) AS x(id text, bytes bigint) ON x.id = v.id
+       WHERE v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})),
+    up AS (
+      SELECT c.volume_id, c.created_at, ${UPLOADED}::numeric AS u,
+             (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= c.created_at) AS epoch_at
+        FROM v JOIN volume_commits c ON c.volume_id = v.id
+       WHERE c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND c.created_at <= ${swept}
+         AND c.created_at < COALESCE(v.deleted_at, 'infinity'::timestamptz)
+      -- A fork's inherited bytes upload nothing, so the rise they make would
+      -- bill only from the sweep on. They land when the fork starts paying
+      -- for them: never while its parent is live (the sweep bills a shared
+      -- block to the oldest live volume), from the parent's delete (its bill
+      -- ends there), or from the fork itself when there is no parent row.
+      -- Like an upload, only weight and a cap: what is billed back is still
+      -- the measured rise.
+      UNION ALL
+      SELECT v.id, l.at, c.size_bytes::numeric,
+             (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= l.at)
+        FROM v JOIN volume_commits c ON c.volume_id = v.id AND c.kind = 'fork'
+        LEFT JOIN volumes p ON p.id = v.forked_from_volume_id
+        CROSS JOIN LATERAL (SELECT CASE WHEN p.id IS NULL THEN c.created_at
+                                        ELSE greatest(p.deleted_at, c.created_at) END AS at) l
+       WHERE (p.id IS NULL OR p.deleted_at IS NOT NULL)
+         AND l.at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND l.at <= ${swept}
+         AND l.at < COALESCE(v.deleted_at, 'infinity'::timestamptz)),
+    tot AS (SELECT volume_id, sum(u) AS u FROM up GROUP BY volume_id HAVING sum(u) > 0),
+    grp AS (
+      SELECT volume_id, sum(u) AS u, sum(u * EXTRACT(EPOCH FROM created_at)) / sum(u) AS mean_s
+        FROM up WHERE u > 0
+       GROUP BY volume_id, date_trunc('day', created_at AT TIME ZONE 'UTC'), epoch_at),
+    s AS (
+      SELECT g.volume_id AS id,
+             -- Rounded down, and the start rounded up: never above the measurement.
+             floor(g.u * least(1, greatest(0, v.bytes - v.swept_bytes)::numeric / t.u))::bigint AS bytes,
+             date_trunc('milliseconds', to_timestamp((ceil(g.mean_s * 1000) / 1000)::float8) + interval '500 microseconds') AS from_at
+        FROM grp g JOIN tot t USING (volume_id) JOIN v ON v.id = g.volume_id)
+    SELECT v.id, v.swept_at::text AS base,
+           COALESCE(jsonb_agg(jsonb_build_object('bytes', s.bytes, 'from_at', s.from_at::text)) FILTER (WHERE s.bytes > 0), '[]'::jsonb) AS slices
+      FROM v LEFT JOIN s ON s.id = v.id
+     GROUP BY v.id, v.swept_at`) as Array<{ id: string; base: string | null; slices: Array<{ bytes: number | string; from_at: string }> | string }>;
+  if (!plan.length) return;
+  const bases = sql`${JSON.stringify(plan.map((p) => ({ id: p.id, base: p.base })))}::jsonb`;
+  const slices = sql`${JSON.stringify(plan.flatMap((p) => (typeof p.slices === 'string' ? JSON.parse(p.slices) : p.slices)
+    .map((x: { bytes: number | string; from_at: string }) => ({ id: p.id, bytes: String(x.bytes), from_at: x.from_at }))))}::jsonb`;
+  // Each volume's catch-up and its swept_at move together, so volumes need
+  // not move together: the rows free now are written in one transaction
+  // (SKIP LOCKED), and each one a head mover holds is written after, alone,
+  // waiting on that row and holding no other.
+  const write = (ids: string[], skipLocked: boolean): Promise<string[]> => db.transaction(async (tx: Tx) => {
     // One instant for the catch-ups and for the interval the new figure opens
     // (volume_billing_record honours platinum.billing_at, 0114).
     const [{ at }] = await tx.execute(sql`SELECT set_config('platinum.billing_at',
         date_trunc('milliseconds', clock_timestamp())::text, true) AS at`) as any[];
+    // In id order, as every multi-volume lock is taken. NO KEY UPDATE, the
+    // head movers' lock: an insert of a volume's child row does not wait on it.
+    const locked = await tx.execute(sql`SELECT id FROM volumes WHERE id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
+      ORDER BY id FOR NO KEY UPDATE ${skipLocked ? sql`SKIP LOCKED` : sql``}`) as Array<{ id: string }>;
+    const got = locked.map((r) => r.id);
+    if (!got.length) return got;
+    // Still recorded where the read left them: nobody billed this growth since.
+    const unmoved = sql`v.id IN (${sql.join(got.map((id) => sql`${id}`), sql`, `)}) AND v.driver = 'vold'
+      AND (v.swept_at IS NULL OR v.swept_at < ${swept}) AND v.swept_at IS NOT DISTINCT FROM b.base::timestamptz`;
     await tx.execute(sql`
-      WITH v AS MATERIALIZED (
-        SELECT v.id, v.org_id, v.swept_bytes, v.swept_at, v.deleted_at, v.forked_from_volume_id, x.bytes
-          FROM volumes v JOIN jsonb_to_recordset(${rows}) AS x(id text, bytes bigint) ON x.id = v.id
-         WHERE v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})
-         ORDER BY v.id FOR UPDATE OF v),
-      up AS (
-        SELECT c.volume_id, c.created_at, ${UPLOADED}::numeric AS u,
-               (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= c.created_at) AS epoch_at
-          FROM v JOIN volume_commits c ON c.volume_id = v.id
-         WHERE c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND c.created_at <= ${swept}
-           AND c.created_at < COALESCE(v.deleted_at, 'infinity'::timestamptz)
-        -- A fork's inherited bytes upload nothing, so the rise they make would
-        -- bill only from the sweep on. They land when the fork starts paying
-        -- for them: never while its parent is live (the sweep bills a shared
-        -- block to the oldest live volume), from the parent's delete (its bill
-        -- ends there), or from the fork itself when there is no parent row.
-        -- Like an upload, only weight and a cap: what is billed back is still
-        -- the measured rise.
-        UNION ALL
-        SELECT v.id, l.at, c.size_bytes::numeric,
-               (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= l.at)
-          FROM v JOIN volume_commits c ON c.volume_id = v.id AND c.kind = 'fork'
-          LEFT JOIN volumes p ON p.id = v.forked_from_volume_id
-          CROSS JOIN LATERAL (SELECT CASE WHEN p.id IS NULL THEN c.created_at
-                                          ELSE greatest(p.deleted_at, c.created_at) END AS at) l
-         WHERE (p.id IS NULL OR p.deleted_at IS NOT NULL)
-           AND l.at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND l.at <= ${swept}
-           AND l.at < COALESCE(v.deleted_at, 'infinity'::timestamptz)),
-      tot AS (SELECT volume_id, sum(u) AS u FROM up GROUP BY volume_id HAVING sum(u) > 0),
-      grp AS (
-        SELECT volume_id, sum(u) AS u, sum(u * EXTRACT(EPOCH FROM created_at)) / sum(u) AS mean_s
-          FROM up WHERE u > 0
-         GROUP BY volume_id, date_trunc('day', created_at AT TIME ZONE 'UTC'), epoch_at),
-      s AS (
-        SELECT v.org_id, v.id,
-               -- Rounded down, and the start rounded up: never above the measurement.
-               floor(g.u * least(1, greatest(0, v.bytes - v.swept_bytes)::numeric / t.u))::bigint AS bytes,
-               date_trunc('milliseconds', to_timestamp((ceil(g.mean_s * 1000) / 1000)::float8) + interval '500 microseconds') AS from_at,
-               COALESCE(v.deleted_at, ${at}::timestamptz) AS to_at
-          FROM grp g JOIN tot t USING (volume_id) JOIN v ON v.id = g.volume_id)
       INSERT INTO volume_billing_intervals (org_id, resource_id, resource_kind, source_kind, billable_bytes, started_at, ended_at, settled_through)
-      SELECT s.org_id, s.id, 'volume', 'volumes', s.bytes, s.from_at, s.to_at, s.from_at FROM s
-       WHERE s.bytes > 0 AND s.to_at > s.from_at
+      SELECT v.org_id, v.id, 'volume', 'volumes', x.bytes, x.from_at, COALESCE(v.deleted_at, ${at}::timestamptz), x.from_at
+        FROM jsonb_to_recordset(${slices}) AS x(id text, bytes bigint, from_at timestamptz)
+        JOIN jsonb_to_recordset(${bases}) AS b(id text, base text) ON b.id = x.id
+        JOIN volumes v ON v.id = x.id
+       WHERE ${unmoved} AND x.bytes > 0 AND COALESCE(v.deleted_at, ${at}::timestamptz) > x.from_at
          -- Billing on, as volume_billing_record decides it.
          AND COALESCE((SELECT COALESCE((e.settings->>'flags.bill_volumes')::boolean, false)
                               AND COALESCE(e.settings->>'billing.write_mode', 'events') <> 'disabled'
@@ -743,8 +779,13 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
       UPDATE volumes v SET swept_bytes = x.bytes, swept_at = ${swept},
              unique_bytes = CASE WHEN v.deleted_at IS NULL THEN x.bytes ELSE v.unique_bytes END
         FROM jsonb_to_recordset(${rows}) AS x(id text, bytes bigint)
-       WHERE v.id = x.id AND v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})`);
+        JOIN jsonb_to_recordset(${bases}) AS b(id text, base text) ON b.id = x.id
+       WHERE v.id = x.id AND ${unmoved}`);
+    return got;
   });
+  const ids = plan.map((p) => p.id).sort();
+  const done = new Set(await write(ids, true));
+  for (const id of ids) if (!done.has(id)) await write([id], false);
 }
 
 /**
