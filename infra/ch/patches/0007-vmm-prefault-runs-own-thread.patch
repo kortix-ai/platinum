@@ -1,0 +1,727 @@
+From: Platinum <platinum@kortix.ai>
+Subject: [PATCH] vmm: prefault in runs on its own thread, faults served at once
+
+The background prefault (0003, hole-aware since 0004) ran on the fault
+handler's thread, one 4 KiB page per loop iteration between faults: an
+epoll_wait, a pread and a UFFDIO_COPY per page, ~5.3 us each. Prod
+2026-10-29: a 12 GiB guest took p50 16.4 s to become fully resident, and
+every page the guest touched before the cursor reached it was a demand
+fault (p50 107,580 per 12 GiB resume, 18,201 per 4 GiB, ~4,800 per
+1-2 GiB). A resumed guest's first vsock ping came back 245 ms (p50) after
+its kernel accepted the connection, against ~7 ms on a cold boot.
+
+Move the prefault to a scoped "uffd-prefault" thread that installs data
+extents in runs of up to 512 KiB: one pread and one UFFDIO_COPY per run.
+The handler thread now only serves faults, so a fault never waits behind
+a prefault step. It busy-polls while faults keep arriving (1 ms after the
+last one) and blocks once the guest is quiet, instead of spinning for the
+whole prefault.
+
+Two installers race, so a run can reach a page the fault handler
+installed after the bitmap check. The kernel stops the copy there:
+EAGAIN with the bytes copied before it, or EEXIST when it is the first
+page. The run resumes past it (copy_run reports the partial count). An
+EAGAIN without progress (a concurrent mm change) is retried, bounded.
+Any other prefault error abandons the prefault but keeps serving faults
+on demand, and never logs "prefault done", so the host's snapshot gate
+cannot take the VM as fully resident (same as before). The "prefault
+done" line keeps its exact format: the host agent parses it.
+
+The new thread is spawned by uffd-handler, under the same vmm seccomp
+filter that already allowed spawning uffd-handler itself; it uses no
+syscall the handler did not (pread64, lseek, UFFDIO_COPY, eventfd write,
+sched_yield).
+---
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 5851fb8..57be498 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -14,7 +14,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+ use std::os::unix::fs::FileExt;
+ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+ use std::path::{Path, PathBuf};
+-use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+ use std::sync::mpsc::{self, Receiver, SyncSender};
+ use std::sync::{Arc, Barrier, Mutex};
+ use std::{ffi, result, thread};
+@@ -101,6 +101,15 @@ struct UffdHandler {
+     handle: thread::JoinHandle<()>,
+ }
+ 
++/// Sets the flag when dropped, on every exit path including a panic.
++struct SetOnDrop<'a>(&'a AtomicBool);
++
++impl Drop for SetOnDrop<'_> {
++    fn drop(&mut self) {
++        self.0.store(true, Ordering::Relaxed);
++    }
++}
++
+ struct UffdRange {
+     host_addr: u64,
+     length: u64,
+@@ -1204,14 +1213,21 @@ impl MemoryManager {
+         }
+     }
+ 
+-    /// Poll the UFFD fd and serve page faults from the snapshot file, while
+-    /// opportunistically prefaulting the remaining pages in between faults.
++    /// Poll the UFFD fd and serve page faults from the snapshot file, while a
++    /// second thread prefaults every remaining data page in the background.
++    ///
++    /// Runs until the fd is closed (EPOLLHUP), `stop_event` fires, the
++    /// prefault completes, or an unrecoverable error occurs. Each fault
++    /// triggers a read from the snapshot file followed by a `UFFDIO_COPY` to
++    /// resolve the fault and wake the faulting thread.
+     ///
+-    /// Runs until the fd is closed (EPOLLHUP), `stop_event` fires, or an
+-    /// unrecoverable error occurs. Each fault triggers a read from the
+-    /// snapshot file followed by a `UFFDIO_COPY` to resolve the fault and
+-    /// wake the faulting thread. When no fault is pending, one prefault
+-    /// page is copied per loop iteration.
++    /// The prefault used to run on this thread, one page per loop iteration
++    /// in between faults: ~5.3 µs a page (prod 2026-10-29, 12 GiB guests:
++    /// p50 16.4 s to finish), and every page the guest touched before the
++    /// cursor reached it cost a demand fault (p50 107,580 per 12 GiB resume,
++    /// 18,201 per 4 GiB). Copying runs of up to PREFAULT_RUN_BYTES on their
++    /// own thread amortises the read, the ioctl and the poll over the run,
++    /// and on-demand faults no longer wait behind a prefault step.
+     #[allow(clippy::needless_pass_by_value)]
+     fn uffd_handler_loop(
+         uffd_fd: OwnedFd,
+@@ -1226,10 +1242,9 @@ impl MemoryManager {
+ 
+         let total_pages: u64 = ranges.iter().map(UffdRange::num_pages).sum();
+         let mut pages_served: u64 = 0;
+-        let mut pages_prefaulted: u64 = 0;
+ 
+         // Per-range bitmap tracking which pages have been populated by the
+-        // on-demand fault handler. Lets the prefault cursor skip them without
++        // on-demand fault handler. Lets the prefault thread skip them without
+         // doing a wasted file read + UFFDIO_COPY.
+         let served_bitmap: Vec<AtomicBitmap> = ranges
+             .iter()
+@@ -1241,25 +1256,15 @@ impl MemoryManager {
+             })
+             .collect();
+ 
+-        // Prefault cursor: (range index, page index within range). `None`
+-        // means prefault was given up due to an error (natural completion
+-        // returns from the function instead).
+-        let mut prefault_cursor: Option<(usize, u64)> = (!ranges.is_empty()).then_some((0, 0));
+         let prefault_start = std::time::Instant::now();
+-
+-        // Hole state for the prefault cursor. Reading a hole returns zeros and
+-        // UFFDIO_COPYing those zeros MATERIALISES a resident page, so a dense
+-        // prefault inflates a restored VM to 100% residency: measured on prod
+-        // (node-1, 2026-08-14) every ondemand-restored guest's RAM memfd is 0%
+-        // hole while its cold-booted peers are 87-97% hole. `hole_aware` goes
+-        // false if the fd has no SEEK_HOLE (hugetlbfs), matching the dense
+-        // fallbacks in write_region_sparse and fill_saved_regions.
+-        let mut extent_end: u64 = 0;
+-        let mut hole_aware = true;
+-        let mut pages_skipped: u64 = 0;
++        let prefault_done = EventFd::new(libc::EFD_NONBLOCK)?;
++        // Set on every exit path of this thread so the prefault thread stops
++        // at its next run boundary and the scope below can join it.
++        let abort = AtomicBool::new(false);
+ 
+         const EVENT_STOP: u64 = 0;
+         const EVENT_UFFD: u64 = 1;
++        const EVENT_PREFAULT_DONE: u64 = 2;
+ 
+         let epoll_fd = epoll::create(true).map_err(io::Error::other)?;
+         // SAFETY: epoll_fd is valid and owned by this scope.
+@@ -1281,178 +1286,278 @@ impl MemoryManager {
+         )
+         .map_err(io::Error::other)?;
+ 
+-        ready_tx.send(()).ok();
+-
+-        let mut events = vec![epoll::Event::new(epoll::Events::empty(), 0); 2];
+-        loop {
+-            // Block only when prefault is done; otherwise poll non-blocking
+-            // so we can advance prefault between faults.
+-            let timeout = if prefault_cursor.is_some() { 0 } else { -1 };
+-            let num_events = match epoll::wait(epoll_fd, timeout, &mut events) {
+-                Ok(n) => n,
+-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+-                Err(e) => return Err(e),
+-            };
++        epoll::ctl(
++            epoll_fd,
++            epoll::ControlOptions::EPOLL_CTL_ADD,
++            prefault_done.as_raw_fd(),
++            epoll::Event::new(epoll::Events::EPOLLIN, EVENT_PREFAULT_DONE),
++        )
++        .map_err(io::Error::other)?;
+ 
+-            let mut got_uffd_data = false;
+-            for event in events.iter().take(num_events) {
+-                let token = event.data;
+-                let evt_flags = event.events;
++        thread::scope(|scope| {
++            let _abort_on_exit = SetOnDrop(&abort);
++            let mut prefaulter = Some(
++                thread::Builder::new()
++                    .name("uffd-prefault".to_string())
++                    .spawn_scoped(scope, || {
++                        let result = Self::uffd_prefault_ranges(
++                            uffd_fd.as_fd(),
++                            &snapshot_file,
++                            ranges,
++                            &served_bitmap,
++                            &abort,
++                        );
++                        prefault_done.write(1).ok();
++                        result
++                    })?,
++            );
+ 
+-                if token == EVENT_STOP {
+-                    stop_event.read().ok();
+-                    info!("UFFD handler: received stop event, exiting");
+-                    return Ok(());
+-                }
++            ready_tx.send(()).ok();
+ 
+-                if token == EVENT_UFFD
+-                    && (evt_flags & epoll::Events::EPOLLHUP.bits()) != 0
+-                    && (evt_flags & epoll::Events::EPOLLIN.bits()) == 0
+-                {
+-                    info!("UFFD handler: fd closed (EPOLLHUP), exiting");
+-                    return Ok(());
+-                }
++            // A guest wakes in bursts of faults. Poll without sleeping while a
++            // burst is on so the next fault is not delayed by a wakeup; block
++            // once the guest has gone quiet.
++            const SPIN_AFTER_FAULT: std::time::Duration = std::time::Duration::from_millis(1);
++            let mut last_fault: Option<std::time::Instant> = None;
++            let mut events = vec![epoll::Event::new(epoll::Events::empty(), 0); 3];
++            loop {
++                let timeout = match last_fault {
++                    Some(t) if t.elapsed() < SPIN_AFTER_FAULT => 0,
++                    _ => -1,
++                };
++                let num_events = match epoll::wait(epoll_fd, timeout, &mut events) {
++                    Ok(n) => n,
++                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                    Err(e) => return Err(e),
++                };
+ 
+-                if token == EVENT_UFFD && (evt_flags & epoll::Events::EPOLLIN.bits()) != 0 {
+-                    got_uffd_data = true;
+-                }
+-            }
++                let mut got_uffd_data = false;
++                let mut got_prefault_done = false;
++                for event in events.iter().take(num_events) {
++                    let token = event.data;
++                    let evt_flags = event.events;
+ 
+-            if got_uffd_data {
+-                // SAFETY: UffdMsg is a plain repr(C) struct, safe to zero-init.
+-                let mut msg: uffd::UffdMsg = unsafe { std::mem::zeroed() };
+-                // SAFETY: reading a uffd_msg-sized struct from the valid uffd fd.
+-                let n = unsafe {
+-                    libc::read(
+-                        uffd_raw_fd,
+-                        (&raw mut msg).cast(),
+-                        std::mem::size_of::<uffd::UffdMsg>(),
+-                    )
+-                };
+-                if n < 0 {
+-                    let err = io::Error::last_os_error();
+-                    if err.kind() == io::ErrorKind::WouldBlock {
+-                        continue;
++                    if token == EVENT_STOP {
++                        stop_event.read().ok();
++                        info!("UFFD handler: received stop event, exiting");
++                        return Ok(());
++                    }
++
++                    if token == EVENT_UFFD
++                        && (evt_flags & epoll::Events::EPOLLHUP.bits()) != 0
++                        && (evt_flags & epoll::Events::EPOLLIN.bits()) == 0
++                    {
++                        info!("UFFD handler: fd closed (EPOLLHUP), exiting");
++                        return Ok(());
++                    }
++
++                    if token == EVENT_UFFD && (evt_flags & epoll::Events::EPOLLIN.bits()) != 0 {
++                        got_uffd_data = true;
++                    }
++
++                    if token == EVENT_PREFAULT_DONE {
++                        got_prefault_done = true;
+                     }
+-                    return Err(err);
+-                }
+-                if n == 0 {
+-                    info!("UFFD handler: EOF on fd, exiting");
+-                    return Ok(());
+-                }
+-                if n as usize != std::mem::size_of::<uffd::UffdMsg>() {
+-                    return Err(io::Error::new(
+-                        io::ErrorKind::UnexpectedEof,
+-                        "Short read from userfaultfd",
+-                    ));
+                 }
+ 
+-                if msg.event != crate::userfaultfd::UFFD_EVENT_PAGEFAULT {
++                // Faults first: a guest blocked on one is waiting now.
++                if got_uffd_data {
++                    // SAFETY: UffdMsg is a plain repr(C) struct, safe to zero-init.
++                    let mut msg: uffd::UffdMsg = unsafe { std::mem::zeroed() };
++                    // SAFETY: reading a uffd_msg-sized struct from the valid uffd fd.
++                    let n = unsafe {
++                        libc::read(
++                            uffd_raw_fd,
++                            (&raw mut msg).cast(),
++                            std::mem::size_of::<uffd::UffdMsg>(),
++                        )
++                    };
++                    if n < 0 {
++                        let err = io::Error::last_os_error();
++                        if err.kind() != io::ErrorKind::WouldBlock {
++                            return Err(err);
++                        }
++                    } else if n == 0 {
++                        info!("UFFD handler: EOF on fd, exiting");
++                        return Ok(());
++                    } else if n as usize != std::mem::size_of::<uffd::UffdMsg>() {
++                        return Err(io::Error::new(
++                            io::ErrorKind::UnexpectedEof,
++                            "Short read from userfaultfd",
++                        ));
++                    } else if msg.event == crate::userfaultfd::UFFD_EVENT_PAGEFAULT {
++                        last_fault = Some(std::time::Instant::now());
++                        Self::uffd_serve_fault(
++                            uffd_fd.as_fd(),
++                            &snapshot_file,
++                            ranges,
++                            &served_bitmap,
++                            &mut page_buf,
++                            msg.pf_address,
++                        )?;
++                        pages_served += 1;
++                    }
++                    // Drain the queue before looking at the prefault result:
++                    // the fd stays readable while faults are pending.
+                     continue;
+                 }
+ 
+-                let fault_addr = msg.pf_address;
++                if got_prefault_done {
++                    prefault_done.read().ok();
++                    match prefaulter.take().map(|h| h.join()) {
++                        Some(Ok(Ok((pages_prefaulted, pages_skipped)))) => {
++                            // Every page that HAS snapshot data is mapped; the
++                            // skipped ones are holes, and closing the uffd (this
++                            // return drops it) makes the kernel serve their first
++                            // touch with a fresh zero page — the same zeros a read
++                            // of the hole would have supplied, and the same state
++                            // fill_saved_regions leaves them in. So exiting stays
++                            // correct, and the guest's later faults cost a plain
++                            // shmem fault instead of a round trip through this
++                            // thread.
++                            let elapsed = prefault_start.elapsed();
++                            info!(
++                                "UFFD handler: prefault done in {elapsed:.3?} — \
++                                 prefaulted={pages_prefaulted} served={pages_served} \
++                                 skipped={pages_skipped} total={total_pages}"
++                            );
++                            return Ok(());
++                        }
++                        Some(Ok(Err(e))) => {
++                            // Prefault hit an unrecoverable error; keep serving
++                            // on-demand faults. No "prefault done" line, so a
++                            // later snapshot of this VM is never taken as
++                            // complete.
++                            warn!("UFFD prefault: abandoning background prefault after error: {e}");
++                        }
++                        Some(Err(_)) => {
++                            warn!("UFFD prefault: prefault thread panicked; serving on demand only");
++                        }
++                        None => {}
++                    }
++                }
++            }
++        })
++    }
+ 
+-                let mut served = false;
+-                for (range_idx, range) in ranges.iter().enumerate() {
+-                    let Some(page_idx) = range.page_index_of(fault_addr) else {
+-                        continue;
+-                    };
+-                    let page_addr = range.page_addr(page_idx);
+-                    let file_pos = range.file_pos(page_idx);
++    /// Serve one on-demand fault: read its page from the snapshot and install it.
++    fn uffd_serve_fault(
++        uffd_fd: BorrowedFd<'_>,
++        snapshot_file: &File,
++        ranges: &[UffdRange],
++        served_bitmap: &[AtomicBitmap],
++        page_buf: &mut [u8],
++        fault_addr: u64,
++    ) -> Result<(), io::Error> {
++        for (range_idx, range) in ranges.iter().enumerate() {
++            let Some(page_idx) = range.page_index_of(fault_addr) else {
++                continue;
++            };
++            let page_addr = range.page_addr(page_idx);
++            let file_pos = range.file_pos(page_idx);
+ 
+-                    snapshot_file
+-                        .read_exact_at(&mut page_buf[..range.page_size as usize], file_pos)?;
++            snapshot_file.read_exact_at(&mut page_buf[..range.page_size as usize], file_pos)?;
+ 
+-                    loop {
+-                        match uffd::copy(
+-                            uffd_fd.as_fd(),
+-                            page_addr,
+-                            page_buf.as_ptr(),
+-                            range.page_size,
+-                        ) {
+-                            Ok(()) => {
+-                                pages_served += 1;
+-                                served_bitmap[range_idx].set_bit(page_idx as usize);
+-                                break;
+-                            }
+-                            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+-                                if let Err(e) =
+-                                    uffd::wake(uffd_fd.as_fd(), page_addr, range.page_size)
+-                                {
+-                                    warn!("UFFDIO_WAKE failed at {page_addr:#x}: {e}");
+-                                }
+-                                served_bitmap[range_idx].set_bit(page_idx as usize);
+-                                break;
+-                            }
+-                            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {
+-                                // The kernel can report a transient EAGAIN while the fault
+-                                // is being resolved; yield and retry instead of aborting restore.
+-                                thread::yield_now();
+-                            }
+-                            Err(e) => return Err(e),
++            loop {
++                match uffd::copy(uffd_fd, page_addr, page_buf.as_ptr(), range.page_size) {
++                    Ok(()) => {
++                        served_bitmap[range_idx].set_bit(page_idx as usize);
++                        return Ok(());
++                    }
++                    Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
++                        // Installed already, by the prefault thread or an
++                        // earlier fault on the same page. Its copy woke the
++                        // threads waiting at that moment; wake any that
++                        // queued after.
++                        if let Err(e) = uffd::wake(uffd_fd, page_addr, range.page_size) {
++                            warn!("UFFDIO_WAKE failed at {page_addr:#x}: {e}");
+                         }
++                        served_bitmap[range_idx].set_bit(page_idx as usize);
++                        return Ok(());
+                     }
+-                    served = true;
+-                    break;
++                    Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {
++                        // The kernel can report a transient EAGAIN while the fault
++                        // is being resolved; yield and retry instead of aborting restore.
++                        thread::yield_now();
++                    }
++                    Err(e) => return Err(e),
+                 }
++            }
++        }
++        Err(io::Error::other(format!(
++            "UFFD handler: fault at {fault_addr:#x} does not belong to any registered range",
++        )))
++    }
+ 
+-                if !served {
+-                    return Err(io::Error::other(format!(
+-                        "UFFD handler: fault at {fault_addr:#x} does not belong to any registered range",
+-                    )));
+-                }
++    /// Install every data page of every range that the fault handler has not
++    /// served, in runs of up to PREFAULT_RUN_BYTES. Returns (prefaulted,
++    /// skipped-as-hole) page counts, or the error that stopped it. Returns
++    /// early, with whatever it reached, once `abort` is set.
++    ///
++    /// Runs concurrently with uffd_serve_fault, so a run can reach a page the
++    /// fault handler installed after the bitmap check: the kernel then stops
++    /// the copy at that page (EAGAIN with the bytes copied before it, or
++    /// EEXIST when it is the first) and the run resumes past it.
++    fn uffd_prefault_ranges(
++        uffd_fd: BorrowedFd<'_>,
++        snapshot_file: &File,
++        ranges: &[UffdRange],
++        served_bitmap: &[AtomicBitmap],
++        abort: &AtomicBool,
++    ) -> Result<(u64, u64), io::Error> {
++        const PREFAULT_RUN_BYTES: u64 = 512 << 10;
++        // EAGAIN without progress only means a concurrent mm change; it is
++        // retried, but never forever.
++        const MAX_STALLED_RETRIES: u32 = 1000;
++
++        let max_page_size = ranges.iter().map(|r| r.page_size).max().unwrap_or(4096);
++        let mut buf = vec![0u8; PREFAULT_RUN_BYTES.max(max_page_size) as usize];
++        let mut pages_prefaulted: u64 = 0;
++        let mut pages_skipped: u64 = 0;
+ 
+-                continue;
+-            }
++        // Hole state. Reading a hole returns zeros and UFFDIO_COPYing those
++        // zeros MATERIALISES a resident page, so a dense prefault inflates a
++        // restored VM to 100% residency: measured on prod (node-1, 2026-08-14)
++        // every ondemand-restored guest's RAM memfd is 0% hole while its
++        // cold-booted peers are 87-97% hole. `hole_aware` goes false if the fd
++        // has no SEEK_HOLE (hugetlbfs), matching the dense fallbacks in
++        // write_region_sparse and fill_saved_regions.
++        let mut hole_aware = true;
+ 
+-            // No fault pending — advance the prefault cursor past served and
+-            // end-of-range pages, then prefault one fresh page below.
+-            let cursor = loop {
+-                let Some((range_idx, page_idx)) = prefault_cursor else {
+-                    break None;
+-                };
+-                if page_idx >= ranges[range_idx].num_pages() {
+-                    if range_idx + 1 < ranges.len() {
+-                        extent_end = 0;
+-                        prefault_cursor = Some((range_idx + 1, 0));
+-                        continue;
+-                    }
+-                    // Reached the end of the last range. Every page that HAS
+-                    // snapshot data is mapped; the skipped ones are holes, and
+-                    // closing the uffd (this return drops it) makes the kernel
+-                    // serve their first touch with a fresh zero page — the same
+-                    // zeros a read of the hole would have supplied, and the same
+-                    // state fill_saved_regions leaves them in. So exiting stays
+-                    // correct, and the guest's later faults cost a plain shmem
+-                    // fault instead of a round trip through this thread.
+-                    let elapsed = prefault_start.elapsed();
+-                    info!(
+-                        "UFFD handler: prefault done in {elapsed:.3?} — \
+-                         prefaulted={pages_prefaulted} served={pages_served} \
+-                         skipped={pages_skipped} total={total_pages}"
+-                    );
+-                    return Ok(());
++        for (range_idx, range) in ranges.iter().enumerate() {
++            let ps = range.page_size;
++            let num_pages = range.num_pages();
++            let max_run = (PREFAULT_RUN_BYTES / ps).max(1);
++            let mut extent_end: u64 = 0;
++            let mut page_idx: u64 = 0;
++            let mut stalled: u32 = 0;
++            while page_idx < num_pages {
++                if abort.load(Ordering::Relaxed) {
++                    return Ok((pages_prefaulted, pages_skipped));
+                 }
+                 if served_bitmap[range_idx].is_bit_set(page_idx as usize) {
+-                    prefault_cursor = Some((range_idx, page_idx + 1));
++                    page_idx += 1;
+                     continue;
+                 }
++                let mut run_end = (page_idx + max_run).min(num_pages);
+                 if hole_aware {
+-                    let range = &ranges[range_idx];
+                     match next_data_page(snapshot_file.as_fd(), range, page_idx, &mut extent_end) {
+                         Ok(Some(data_page)) => {
+                             if data_page > page_idx {
+                                 pages_skipped += data_page - page_idx;
+-                                prefault_cursor = Some((range_idx, data_page));
++                                page_idx = data_page;
+                                 continue;
+                             }
++                            // Round UP: the page holding the extent's last
++                            // byte is data even when the extent ends inside it.
++                            let extent_end_page =
++                                (extent_end - range.file_offset).div_ceil(ps).min(num_pages);
++                            run_end = run_end.min(extent_end_page.max(page_idx + 1));
+                         }
+                         Ok(None) => {
+                             // Tail of the range is all hole.
+-                            pages_skipped += range.num_pages() - page_idx;
+-                            prefault_cursor = Some((range_idx, range.num_pages()));
+-                            continue;
++                            pages_skipped += num_pages - page_idx;
++                            break;
+                         }
+                         Err(e) => {
+                             info!("UFFD prefault: no SEEK_HOLE ({e}); prefaulting densely");
+@@ -1460,70 +1565,69 @@ impl MemoryManager {
+                         }
+                     }
+                 }
+-                break Some((range_idx, page_idx));
+-            };
+-
+-            let Some((range_idx, page_idx)) = cursor else {
+-                // Prefault was given up earlier (or the range list was
+-                // empty). Keep serving on-demand faults.
+-                continue;
+-            };
++                // Stop the run at the first page the fault handler served.
++                let mut end = page_idx + 1;
++                while end < run_end && !served_bitmap[range_idx].is_bit_set(end as usize) {
++                    end += 1;
++                }
+ 
+-            let range = &ranges[range_idx];
+-            let file_pos = range.file_pos(page_idx);
+-            let page_addr = range.page_addr(page_idx);
+-            let len = range.page_size as usize;
+-
+-            let advance = match snapshot_file.read_exact_at(&mut page_buf[..len], file_pos) {
+-                Ok(()) => match uffd::copy(
+-                    uffd_fd.as_fd(),
+-                    page_addr,
+-                    page_buf.as_ptr(),
+-                    range.page_size,
+-                ) {
+-                    Ok(()) => {
+-                        pages_prefaulted += 1;
+-                        true
+-                    }
+-                    Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+-                        // Should be unreachable: in single-thread mode with
+-                        // MISSING-only registration, the only installer is us,
+-                        // and the bitmap check above already filtered served
+-                        // pages. Treat as a bug signal but keep going.
+-                        warn!(
+-                            "UFFD prefault: unexpected EEXIST at {page_addr:#x} \
+-                             (bitmap/handler bug?)"
+-                        );
+-                        true
+-                    }
+-                    Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {
+-                        // Unlike the on-demand handler (which must retry to
+-                        // wake the faulting thread), prefault can safely skip:
+-                        // any future guest access will simply page-fault and
+-                        // be served by the on-demand path.
+-                        true
++                let len = (end - page_idx) * ps;
++                let file_pos = range.file_pos(page_idx);
++                let page_addr = range.page_addr(page_idx);
++                if let Err(e) = snapshot_file.read_exact_at(&mut buf[..len as usize], file_pos) {
++                    return Err(io::Error::new(
++                        e.kind(),
++                        format!("read error at {file_pos:#x}: {e}"),
++                    ));
++                }
++                match uffd::copy_run(uffd_fd, page_addr, buf.as_ptr(), len) {
++                    Ok(_) => {
++                        pages_prefaulted += end - page_idx;
++                        page_idx = end;
++                        stalled = 0;
+                     }
+-                    Err(e) => {
+-                        warn!("UFFD prefault: UFFDIO_COPY error at {page_addr:#x}: {e}");
+-                        false
++                    Err((e, copied)) => {
++                        let done = copied / ps;
++                        pages_prefaulted += done;
++                        page_idx += done;
++                        match e.raw_os_error() {
++                            // The page at page_idx is present: the fault
++                            // handler installed it since the bitmap check.
++                            Some(libc::EEXIST) => {
++                                page_idx += 1;
++                                stalled = 0;
++                            }
++                            // Stopped at that page (copied > 0), or a
++                            // concurrent mm change (copied == 0). Either way
++                            // the next pass retries from page_idx.
++                            Some(libc::EAGAIN) => {
++                                if done > 0 {
++                                    stalled = 0;
++                                } else {
++                                    stalled += 1;
++                                    if stalled > MAX_STALLED_RETRIES {
++                                        return Err(io::Error::new(
++                                            e.kind(),
++                                            format!(
++                                                "UFFDIO_COPY made no progress at {page_addr:#x}: {e}"
++                                            ),
++                                        ));
++                                    }
++                                    thread::yield_now();
++                                }
++                            }
++                            _ => {
++                                return Err(io::Error::new(
++                                    e.kind(),
++                                    format!("UFFDIO_COPY error at {page_addr:#x}: {e}"),
++                                ));
++                            }
++                        }
+                     }
+-                },
+-                Err(e) => {
+-                    warn!("UFFD prefault: read error at {file_pos:#x}: {e}");
+-                    false
+                 }
+-            };
+-
+-            if !advance {
+-                // Prefault hit an unrecoverable error; give up but keep
+-                // serving on-demand faults.
+-                warn!("UFFD prefault: abandoning background prefault after error");
+-                prefault_cursor = None;
+-                continue;
+             }
+-
+-            prefault_cursor = Some((range_idx, page_idx + 1));
+         }
++        Ok((pages_prefaulted, pages_skipped))
+     }
+ 
+     fn validate_memory_config(
+diff --git a/vmm/src/uffd.rs b/vmm/src/uffd.rs
+index 888104e..1ecc7a6 100644
+--- a/vmm/src/uffd.rs
++++ b/vmm/src/uffd.rs
+@@ -173,6 +173,42 @@ pub(crate) fn copy(fd: BorrowedFd<'_>, dst: u64, src: *const u8, len: u64) -> Re
+     Ok(())
+ }
+ 
++/// Copy a multi-page run, reporting how far the kernel got.
++///
++/// `Ok(len)` when the whole run was installed. Otherwise `Err((e, copied))`,
++/// where `copied` is the number of leading bytes that WERE installed (and
++/// woken) before the kernel stopped: a run that reaches a page another thread
++/// already installed comes back as EAGAIN with `copied` covering the pages
++/// before it, and as EEXIST with `copied == 0` when the very first page exists.
++pub(crate) fn copy_run(
++    fd: BorrowedFd<'_>,
++    dst: u64,
++    src: *const u8,
++    len: u64,
++) -> Result<u64, (Error, u64)> {
++    let mut cp = UffdioCopy {
++        dst,
++        src: src as u64,
++        len,
++        mode: 0,
++        copy: 0,
++    };
++    // SAFETY: `cp` is a valid, correctly-sized struct for this ioctl.
++    let ret = unsafe {
++        libc::ioctl(
++            fd.as_raw_fd(),
++            userfaultfd::UFFDIO_COPY as libc::Ioctl,
++            &mut cp,
++        )
++    };
++    if ret < 0 {
++        let err = Error::last_os_error();
++        let copied = if cp.copy > 0 { cp.copy as u64 } else { 0 };
++        return Err((err, copied));
++    }
++    Ok(len)
++}
++
+ #[repr(C)]
+ struct UffdioRange {
+     start: u64,
