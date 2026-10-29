@@ -884,16 +884,16 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     // through the earlier ones in SQL rather than in a second query.
     const drive = vol.syncMode === 'drive';
     const sideMounts = tx.select({ id: volumeCommits.mountId }).from(volumeCommits).where(inArray(volumeCommits.id, sideIds));
-    const [sides, bases, mounts, given] = await Promise.all([
+    const [sides, bases, mounts] = await Promise.all([
       tx.select().from(volumeCommits).where(inArray(volumeCommits.id, sideIds)),
       tx.select().from(volumeCommits).where(inArray(volumeCommits.id,
         tx.select({ id: volumeCommits.baseId }).from(volumeCommits).where(inArray(volumeCommits.id, sideIds)))),
+      // Each mount row with the commit it names, in one statement. Read in two,
+      // a sync that moved the row between them made its given look missing.
       drive
-        ? tx.select({ id: volumeMounts.id, mounted: volumeMounts.mountedCommitId }).from(volumeMounts).where(inArray(volumeMounts.id, sideMounts))
-        : Promise.resolve([]),
-      drive
-        ? tx.select().from(volumeCommits).where(inArray(volumeCommits.id,
-          tx.select({ id: volumeMounts.mountedCommitId }).from(volumeMounts).where(inArray(volumeMounts.id, sideMounts))))
+        ? tx.select({ id: volumeMounts.id, mounted: volumeMounts.mountedCommitId, given: volumeCommits })
+          .from(volumeMounts).leftJoin(volumeCommits, eq(volumeCommits.id, volumeMounts.mountedCommitId))
+          .where(inArray(volumeMounts.id, sideMounts))
         : Promise.resolve([]),
     ]);
     const byId = new Map<string, CommitRecord>(sides.map((s: CommitRecord) => [s.id, s]));
@@ -908,10 +908,9 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     // case the purged check below parks.
     const givenLost = new Set<string>();
     if (drive) {
-      const givenById = new Map<string, CommitRecord>(given.map((c: CommitRecord) => [c.id, c]));
-      const rows = mounts as Array<{ id: string; mounted: string | null }>;
+      const rows = mounts as Array<{ id: string; mounted: string | null; given: CommitRecord | null }>;
       for (const m of rows) {
-        const c = m.mounted ? givenById.get(m.mounted) : undefined;
+        const c = m.mounted ? m.given ?? undefined : undefined;
         if (c?.imageSha && c.indexSha) givenByMount.set(m.id, c);
         if (m.mounted && !c) givenLost.add(m.id);
       }

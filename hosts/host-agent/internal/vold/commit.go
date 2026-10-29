@@ -1181,6 +1181,12 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		m.mergeDown(e, m.ls.Load().base)
 		_ = m.saveState()
 		res.Outcome, res.HeadCommitID, res.Ref = "noop", st.BaseCommitID, ptr(st.BaseRef)
+		if m.closed.Load() {
+			// An empty epoch can be the last one a closed mount holds: an
+			// earlier landing reported it unflushed, and nothing lands after
+			// this one to say it is done.
+			go m.reportClosed()
+		}
 		return res, nil
 	}
 	cp := m.d.cfg.CP
@@ -2413,9 +2419,10 @@ var (
 	closedReportBudget = 30 * time.Second
 )
 
-// reportClosed is report for a closed mount whose commit landed. Nothing else
-// tells the control plane that its drain is done (the host-agent closed it
-// and moved on), and lost, the row stays unflushed for good: the volume's
+// reportClosed is report for a closed mount whose commit landed (or whose
+// empty epoch merged down). Nothing else tells the control plane that its
+// drain is done (the host-agent closed it and moved on), and lost, the row
+// stays unflushed for good: the volume's
 // delete refuses it and the next start waits on it. So a control plane that
 // is down or failing (5xx, timeout, connection) is asked again; a refusal
 // (4xx) is final. Each attempt reports the mount as it stands then.
@@ -2475,8 +2482,18 @@ func (m *Mount) report(ctx context.Context) error {
 		r.State = "mounted"
 	case s.Unflushed:
 		r.State = "unflushed"
+	case s.Closed && !s.Clean:
+		// A landing that leaves frozen epochs still queued: the device is
+		// closed but its data is not all saved. Reported unmounted, the row
+		// ended and the volume read as settled (and could be deleted) under
+		// the uploads still running. The landing of the last one reports
+		// unmounted.
+		r.State = "unflushed"
 	case s.Closed:
 		r.State = "unmounted"
+		// Clean: what is left is thaw noise no commit takes. The control
+		// plane reads a closed mount that still holds bytes as unflushed.
+		r.DirtyBytes = 0
 	default:
 		r.State = "mounted"
 	}
