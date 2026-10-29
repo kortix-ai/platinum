@@ -85,7 +85,9 @@ function isTransientConnectionLink(err: unknown): boolean {
   const e = err as { code?: string; message?: string } | null | undefined;
   const codes = ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'];
   if (e?.code && codes.includes(e.code)) return true;
-  return new RegExp(`\\b(${codes.join('|')})\\b`).test(String(e?.message ?? err ?? ''));
+  const msg = String(e?.message ?? err ?? '');
+  // Bun's socket layer: a write on a connection the pooler already closed.
+  return new RegExp(`\\b(${codes.join('|')})\\b`).test(msg) || /\bSocket is closed\b/.test(msg);
 }
 
 /**
