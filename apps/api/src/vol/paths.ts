@@ -20,13 +20,26 @@ export class VolPathError extends Error {
   constructor(message: string) { super(message); this.name = 'VolPathError'; }
 }
 
-/** A user-chosen volume name. `vol_` and `tmp-` are reserved for ids and temporary volumes. */
-export function validVolumeName(name: unknown): name is string {
-  if (typeof name !== 'string' || !NAME_RE.test(name)) return false;
+export const VOLUME_NAME_RULE = 'volume names are 1-63 letters, numbers, dots, dashes or underscores, starting with a letter or number';
+
+/**
+ * Why a user-chosen volume name is refused, in words, or null when it is valid.
+ * `vol_` and `tmp-` are reserved for ids and temporary volumes; 'limits' is a
+ * route (GET /v1/volumes/limits), so a volume by that name could never be read
+ * back by name.
+ */
+export function volumeNameProblem(name: unknown): string | null {
+  if (typeof name !== 'string' || !NAME_RE.test(name)) return VOLUME_NAME_RULE;
   const lower = name.toLowerCase();
-  // 'limits' is a route (GET /v1/volumes/limits), so a volume by that name
-  // could never be read back by name.
-  return !lower.startsWith('vol_') && !lower.startsWith('tmp-') && lower !== 'limits';
+  if (lower.startsWith('vol_')) return `name "${name}" is reserved: names starting with vol_ are volume ids`;
+  if (lower.startsWith('tmp-')) return `name "${name}" is reserved: names starting with tmp- are reserved for temporary volumes`;
+  if (lower === 'limits') return '"limits" is reserved';
+  return null;
+}
+
+/** A user-chosen volume name (volumeNameProblem says why one is not). */
+export function validVolumeName(name: unknown): name is string {
+  return volumeNameProblem(name) === null;
 }
 
 /**

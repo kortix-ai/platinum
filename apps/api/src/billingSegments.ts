@@ -23,7 +23,6 @@
  * Everything below is in service of that one sentence.
  */
 
-import { MAX_SAMPLE_SECS } from './billingMeter';
 import { periodStartMs } from './billingAccumulator';
 
 /**
@@ -48,8 +47,8 @@ export type CloseReason =
   | 'price'     // a unit price changed
   | 'period'    // the UTC month rolled; keeps period_start exact
   | 'gap'       // this settlement's base is not where the last one ended
-  | 'cap'       // the interval hit MAX_SAMPLE_SECS: it spans more than it billed
-  | 'cap_next'  // uniform, but the NEXT interval was capped and had to be isolated
+  | 'cap'       // the settlement was truncated: it spans more than it billed
+  | 'cap_next'  // uniform, but the NEXT settlement was truncated and had to be isolated
   | 'stop'      // compute stopped accruing (the sandbox left a compute state)
   | 'flag'      // storage stopped accruing (bill_storage off, or disk gone)
   | 'delete'    // terminal flush
@@ -95,7 +94,30 @@ export type ResourceSettlement = {
   cpuPriceMicros: number | null;
   ramPriceMicros: number | null;
   storagePriceMicros: number | null;
+  /**
+   * The cap clipped this settlement: it billed fewer whole seconds than the
+   * span it was asked to cover, or its base was moved forward by the arrears
+   * write-off. Set by the writer that metered it (settlementTruncated), never
+   * guessed from `secs`. A truncated settlement is isolated in its own 'cap'
+   * segment; a long but complete one extends the open segment.
+   */
+  truncated: boolean;
 };
+
+/**
+ * Whether a settlement must be isolated rather than folded into a segment.
+ *
+ * The writer's flag, plus the uniformity bound for one settlement checked
+ * directly: a settlement whose span exceeds its billed seconds by a whole
+ * second or more cannot be apportioned, whatever the flag says. Neither is
+ * `secs >= MAX_SAMPLE_SECS`. That was the rule while one settlement could bill
+ * at most 900 s, and since catch-up bills the whole debt it isolated every
+ * complete, uniform catch-up settlement of a sampler cycle that ran past 900 s:
+ * prod 2026-10-28 wrote ~2.5 M one-settlement 'cap' segments a day that way.
+ */
+function isolates(s: ResourceSettlement): boolean {
+  return s.truncated || s.toMs - s.fromMs - s.secs * 1000 >= 1000;
+}
 
 export type AccumulateOp = {
   id: string;
@@ -207,9 +229,10 @@ function shapeOrPriceReason(open: OpenSegment, s: ResourceSettlement): CloseReas
  *          billed, or refused to bill, in between: a restart bumped started_at
  *          past the anchor, a flush advanced the watermark, metering was off.
  *          Extending across it would claim uniform accrual over a hole.
- *   'cap'  the interval hit MAX_SAMPLE_SECS. It SPANS more wall-clock than it
- *          BILLED, and no state change marks it — this is the discontinuity with
- *          no other signal, and the reason billed_secs exists.
+ *   'cap'  the settlement was TRUNCATED (see isolates). It SPANS more wall-clock
+ *          than it BILLED, and no state change marks it — this is the
+ *          discontinuity with no other signal, and the reason billed_secs exists.
+ *          A settlement that is merely long is not one of these.
  *   'period' / 'resize' / 'price' are ordinary boundaries: the span stays
  *          uniform, it simply must not be shared across a month or a price.
  */
@@ -241,7 +264,7 @@ export function closeReasonFor(
   // followed by one twenty-minute control-plane outage was attributed WHOLESALE
   // to the single bucket containing its end, dropping six hours of usage into
   // one bar of a chart. Totals stayed correct, which is why it survived review.
-  if (s.secs >= MAX_SAMPLE_SECS) return 'cap_next';
+  if (isolates(s)) return 'cap_next';
   if (open.periodStartMs !== periodStartMs(s.toMs)) return 'period';
   return shapeOrPriceReason(open, s);
 }
@@ -304,11 +327,11 @@ export function planSegments(args: {
       plan.close.push({ id: cur.id, endedAtMs: cur.settledThroughMs, reason });
     }
 
-    // A capped settlement is ISOLATED: opened and closed by itself, so its
+    // A truncated settlement is ISOLATED: opened and closed by itself, so its
     // non-uniformity is confined to one row that readers detect via the bound
     // (span - billed_secs > settle_count) and attribute wholesale instead of
     // apportioning. Every other segment stays uniform.
-    const capped = s.secs >= MAX_SAMPLE_SECS;
+    const capped = isolates(s);
     // A settlement that itself STRADDLES the boundary is isolated too, for the
     // same reason a capped one is: so that every other segment sits wholly on
     // one side and the invariant is stateable rather than approximate.
@@ -374,6 +397,14 @@ export function settlementsFromRows(args: {
   toMs: number;
   computeToMs?: number;
   storageToMs?: number;
+  /**
+   * Whether each resource's settlement was truncated (settlementTruncated).
+   * Required, not defaulted: both writers meter differently (the sampler
+   * carries a clipped remainder, a flush writes compute's off), and only the
+   * writer knows which seconds it was asked to cover.
+   */
+  computeTruncated: boolean;
+  storageTruncated: boolean;
   shape: { cpu: number | null; ramMb: number | null; diskGb: number | null };
   prices: { cpu: number; ram: number; storage: number };
 }): ResourceSettlement[] {
@@ -395,6 +426,7 @@ export function settlementsFromRows(args: {
       micros: compute.reduce((a, r) => a + Number(r.micros), 0),
       cpu: args.shape.cpu, ramMb: args.shape.ramMb, diskGb: null,
       cpuPriceMicros: args.prices.cpu, ramPriceMicros: args.prices.ram, storagePriceMicros: null,
+      truncated: args.computeTruncated,
     });
   }
 
@@ -410,6 +442,7 @@ export function settlementsFromRows(args: {
       micros: storage.reduce((a, r) => a + Number(r.micros), 0),
       cpu: null, ramMb: null, diskGb: args.shape.diskGb,
       cpuPriceMicros: null, ramPriceMicros: null, storagePriceMicros: args.prices.storage,
+      truncated: args.storageTruncated,
     });
   }
 

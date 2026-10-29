@@ -290,7 +290,13 @@ func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e 
 		if _, err := w.Write(chunk); err != nil {
 			return err
 		}
-		if i+1 < len(pieces) && pieces[i+1].blk != p.blk {
+		// A file hole has no image block. Retain the fetched block when
+		// the next mapped piece still uses it, even across a hole.
+		nextMapped := i + 1
+		for nextMapped < len(pieces) && pieces[nextMapped].img < 0 {
+			nextMapped++
+		}
+		if nextMapped == len(pieces) || pieces[nextMapped].blk != p.blk {
 			delete(inflight, p.blk)
 		}
 	}

@@ -13,7 +13,7 @@ import { join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { url } from '../db/client';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
+import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
 
 type ChildExit = { code: number | null; signal: NodeJS.Signals | null; error?: Error };
 
@@ -32,14 +32,26 @@ async function sha256Hex(s: string): Promise<string> {
   const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
-/** A pt_live_ key with host scope; bound to a host when `hostId` is given (the register path), legacy-unbound otherwise. */
-async function mintHostKey(hostId: string | null, tag: string): Promise<string> {
-  const pub = `rh${tag}${Math.random().toString(36).slice(2, 10)}`;
-  const token = `pt_live_${pub}_${Math.random().toString(36).slice(2, 18)}`;
-  const id = 'key_' + pub; keyIds.push(id);
-  await pg!`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name, host_id)
-            VALUES (${id}, ${ORG}, ${'pt_live_' + pub}, ${await sha256Hex(token)}, ${pg!.json(['host:*'])}, ${'host key ' + tag}, ${hostId})`;
-  return token;
+/** Real host-scoped credentials: two bound keys and the legacy-unbound key. */
+async function mintHostKeys(): Promise<void> {
+  const results = await Promise.allSettled(([
+    [HOST_A, 'a'], [HOST_B, 'b'], [null, 'l'],
+  ] as const).map(async ([hostId, tag]) => {
+    const pub = `rh${tag}${Math.random().toString(36).slice(2, 10)}`;
+    const token = `pt_live_${pub}_${Math.random().toString(36).slice(2, 18)}`;
+    const id = 'key_' + pub; keyIds.push(id);
+    return {
+      token, id, org_id: ORG, prefix: 'pt_live_' + pub, hash: await sha256Hex(token),
+      scopes: pg!.json(['host:*']), name: 'host key ' + tag, host_id: hostId,
+    };
+  }));
+  const keys = results.map((result) => {
+    if (result.status === 'rejected') throw result.reason;
+    return result.value;
+  });
+  // One typed multi-row INSERT instead of three independent DB round trips.
+  await pg!`INSERT INTO api_keys ${pg!(keys, 'id', 'org_id', 'prefix', 'hash', 'scopes', 'name', 'host_id')}`;
+  [KEY_A, KEY_B, KEY_LEGACY] = keys.map((key) => key.token);
 }
 
 /** A failed producer must not strand another producer's writes or server boot. */
@@ -194,29 +206,34 @@ beforeAll(async () => {
   // default watchdog, and teardown retains the whole graph if the hook times out.
   const boot = bootFullServer();
   const fixtures = (async () => {
+    // Register both host identities before submitting their atomic INSERT so
+    // teardown can remove them even if setup expires before its result arrives.
+    HOST_A = `host_test_${process.pid}_${crypto.randomUUID()}`;
+    HOST_B = `host_test_${process.pid}_${crypto.randomUUID()}`;
     // Save each successful allocation before a sibling can fail. Destructuring
     // an early-rejecting Promise.all would lose those ids during cleanup.
     await joinSetup([
       makeOrg(pg!).then((id) => { ORG = id; }),
       makeTemplate(pg!).then((id) => { TPL = id; }),
-      makeHost(pg!, { state: 'ready' }).then((id) => { HOST_A = id; }),
-      makeHost(pg!, { state: 'ready' }).then((id) => { HOST_B = id; }),
+      // Match makeHost's defaults and the final reachability/capacity fixture
+      // in one statement: no two root INSERTs followed by a shared UPDATE.
+      pg!`
+        INSERT INTO hosts
+          (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+           last_heartbeat, created_at, unarchive_refs_v, gpu_total, cpu_allocated,
+           ram_allocated_mb, disk_allocated_gb, gpu_allocated, family, secret_policy_v,
+           proxy_reachable, internal_ip, metadata)
+        SELECT fixture.id, 'test-dc', 'tz', fixture.public_ip, 'ready', 64, 262144, 2000,
+          now(), now(), 0, 0, 0, 0, 0, 0, 'x86', 0, true, '127.0.0.1',
+          jsonb_build_object('cpu_used_pct', 1, 'load1', 0.5, 's3Configured', true, 'dataRoot', '/var/platinum/data')
+        FROM (VALUES (${HOST_A}, '198.51.100.30'), (${HOST_B}, '198.51.100.31'))
+          AS fixture(id, public_ip)`,
     ]);
     if (tearingDown) return;
     await joinSetup([
-      pg!`
-        UPDATE hosts SET cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000, gpu_total = 0,
-          cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
-          family = 'x86', region = 'test-dc', secret_policy_v = 0, proxy_reachable = true,
-          public_ip = CASE WHEN id = ${HOST_A} THEN '198.51.100.30' ELSE '198.51.100.31' END,
-          internal_ip = '127.0.0.1', last_heartbeat = now(),
-          metadata = jsonb_build_object('cpu_used_pct', 1, 'load1', 0.5, 's3Configured', true, 'dataRoot', '/var/platinum/data')
-        WHERE id IN (${HOST_A}, ${HOST_B})`,
       makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: HOST_A }, { state: 'stopped' })
         .then((id) => { SBX = id; }),
-      mintHostKey(HOST_A, 'a').then((token) => { KEY_A = token; }),
-      mintHostKey(HOST_B, 'b').then((token) => { KEY_B = token; }),
-      mintHostKey(null, 'l').then((token) => { KEY_LEGACY = token; }),
+      mintHostKeys(),
     ]);
   })();
   setupPromise = joinSetup([boot, fixtures]);
