@@ -140,7 +140,7 @@ func TestHotSetReplayCutsForkReadTime(t *testing.T) {
 		starts[o/BlockSize] = true
 	}
 	for _, e := range list {
-		if !distinct[e.Blk] || e.Sha != img.Blocks[e.Blk] {
+		if !distinct[e.Blk] || e.Sha != img.Blocks[e.Blk] || e.Warm || e.Idle != 0 {
 			t.Fatalf("listed %v, never read", e)
 		}
 	}
@@ -228,7 +228,7 @@ func TestHotSetReplaySkips(t *testing.T) {
 }
 
 func TestHotListCodec(t *testing.T) {
-	in := []hotEntry{{Blk: 7, Sha: sum([]byte("a"))}, {Blk: 1 << 20, Sha: sum([]byte("b"))}, {Blk: 0}}
+	in := []hotEntry{{Blk: 7, Sha: sum([]byte("a"))}, {Blk: 1 << 20, Sha: sum([]byte("b")), Warm: true, Idle: 2}, {Blk: 0}}
 	at := time.Unix(1_800_000_000, 0)
 	out, gotAt, err := decodeHotList(encodeHotList(in, at))
 	if err != nil || len(out) != len(in) || !gotAt.Equal(at) {
@@ -245,16 +245,54 @@ func TestHotListCodec(t *testing.T) {
 			t.Fatalf("decoded %q", bad)
 		}
 	}
-	novel, dropped := hotDiff([]hotEntry{{Blk: 3}, {Blk: 1}}, []hotEntry{{Blk: 1}, {Blk: 9}, {Blk: 4}})
-	if novel != 1 || dropped != 2 {
-		t.Fatalf("diff: novel %d dropped %d", novel, dropped)
+	// A first-version list (no flags) still reads: its entries were misses.
+	v1 := append([]byte(hotMagicV1), 1, 1, 7)
+	v1 = append(v1, in[0].Sha[:]...)
+	if out, _, err := decodeHotList(v1); err != nil || len(out) != 1 || out[0] != in[0] {
+		t.Fatalf("v1: %v %v", out, err)
 	}
 }
 
-// A list is what one guest read: a fork that replayed a list and read only
-// part of it writes its own reads in its place, never the union; reads a
-// commit makes of the same base are not the guest's; the list follows the
-// commit a mount closes on; and a shutdown saves what was recorded so far.
+// A recording's misses go first; the list it replayed follows, aged by
+// what this recording did not read; warm reads only fill what room is left.
+func TestHotMerge(t *testing.T) {
+	e := func(blk int64, warm bool, idle uint8) hotEntry { return hotEntry{Blk: blk, Warm: warm, Idle: idle} }
+	touched := func(blks ...int64) map[int64]struct{} {
+		m := map[int64]struct{}{}
+		for _, b := range blks {
+			m[b] = struct{}{}
+		}
+		return m
+	}
+	prev := []hotEntry{e(1, false, 0), e(2, false, 1), e(3, false, 2), e(4, true, 0), e(5, false, 0)}
+	cold := []hotEntry{e(9, false, 0), e(4, false, 0)}
+	warm := []hotEntry{e(8, true, 0), e(1, true, 0)}
+	got := mergeHot(cold, warm, touched(9, 4, 8, 1, 3), true, prev, 100)
+	want := []hotEntry{e(9, false, 0), e(4, false, 0), e(1, false, 0), e(2, false, 2), e(3, false, 0), e(5, false, 1), e(8, true, 0)}
+	if len(got) != len(want) {
+		t.Fatalf("merged %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("merged %v, want %v", got, want)
+		}
+	}
+	// An incomplete recording ages nothing; the limit keeps the misses.
+	got = mergeHot(cold, warm, touched(), false, prev, 3)
+	if len(got) != 3 || got[0].Blk != 9 || got[1].Blk != 4 || got[2] != e(1, false, 0) {
+		t.Fatalf("limited %v", got)
+	}
+	if !sameHot([]hotEntry{e(1, false, 0), e(2, false, 0)}, []hotEntry{e(2, false, 0), e(1, false, 0)}) ||
+		sameHot([]hotEntry{e(1, false, 0)}, []hotEntry{e(1, false, 1)}) {
+		t.Fatal("sameHot")
+	}
+}
+
+// The list is what recent guests missed: a fork that replayed a list keeps
+// the entries its guest read and ages the rest out over hotKeepRecordings
+// recordings; reads a commit makes of the same base are not the guest's; the
+// list follows the commit a mount closes on; and a shutdown saves what was
+// recorded so far.
 func TestHotSetRecordsOnlyTheGuest(t *testing.T) {
 	img, st, imageSha := hotImage(t, 64, 0)
 	objs := &memObjects{m: map[string][]byte{}}
@@ -263,34 +301,50 @@ func TestHotSetRecordsOnlyTheGuest(t *testing.T) {
 		stale = append(stale, hotEntry{Blk: blk, Sha: img.Blocks[blk]})
 	}
 	_ = objs.PutHotList(context.Background(), "org", imageSha, encodeHotList(stale, time.Now()))
+	saved := func(image string) map[int64]hotEntry {
+		t.Helper()
+		b, err := objs.get("hot/org/" + image)
+		if err != nil {
+			t.Fatalf("no list under %.12s: %v", image, err)
+		}
+		l, _, err := decodeHotList(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[int64]hotEntry{}
+		for _, e := range l {
+			out[e.Blk] = e
+		}
+		return out
+	}
+	buf := make([]byte, 4096)
+	read := func(m *Mount, b0, b1 int64) {
+		for blk := b0; blk < b1; blk++ {
+			if err := m.readAt(context.Background(), buf, blk*BlockSize); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 
 	m := hotFork(t, img, st, objs, imageSha)
 	<-m.hot.replayDone
-	buf := make([]byte, 4096)
-	for blk := int64(10); blk < 20; blk++ {
-		if err := m.readAt(context.Background(), buf, blk*BlockSize); err != nil {
-			t.Fatal(err)
-		}
-	}
+	read(m, 10, 20)
 	// A commit's view reads the base through the mount too.
 	if err := m.ls.Load().readAt(context.Background(), m, buf, 40*BlockSize, false); err != nil {
 		t.Fatal(err)
 	}
 	m.finishHot()
 	m.d.hotWG.Wait()
-	b, _ := objs.get("hot/org/" + imageSha)
-	list, _, err := decodeHotList(b)
-	if err != nil || len(list) != 10 || list[0].Blk != 10 || list[9].Blk != 19 {
-		t.Fatalf("saved %v (%v): want blocks 10..19 alone", list, err)
+	l := saved(imageSha)
+	if len(l) != 64 || l[10].Idle != 0 || l[40].Idle != 1 || l[0].Idle != 1 {
+		t.Fatalf("saved %v: want the 64 blocks, all but 10..19 a recording idle", l)
 	}
 
 	// Closed on a later commit with nothing left to commit: the list is
-	// written under that commit's image at the close.
+	// written under the base and under that commit's image at the close.
 	m2 := hotFork(t, img, st, objs, imageSha)
 	<-m2.hot.replayDone
-	for blk := int64(30); blk < 40; blk++ {
-		_ = m2.readAt(context.Background(), buf, blk*BlockSize)
-	}
+	read(m2, 30, 40)
 	next := sum([]byte("the job's final commit")).String()
 	m2.st.BaseRef.ImageSha = next
 	m2.startLoop()
@@ -298,22 +352,154 @@ func TestHotSetRecordsOnlyTheGuest(t *testing.T) {
 		t.Fatal(err)
 	}
 	m2.d.hotWG.Wait()
-	if b, err := objs.get("hot/org/" + next); err != nil {
-		t.Fatalf("no list under the image closed on: %v", err)
-	} else if l, _, _ := decodeHotList(b); len(l) != 10 || l[0].Blk != 30 {
+	if l := saved(next); len(l) != 64 || l[30].Idle != 0 || l[10].Idle != 1 || l[0].Idle != 2 {
 		t.Fatalf("forwarded %v", l)
 	}
 
-	// A shutdown mid-window saves the recording, after the context ends.
-	m3 := hotFork(t, img, st, objs, sum([]byte("a third image")).String())
+	// A third recording reading 10..19 again: what no guest read in three
+	// recordings leaves the list.
+	m3 := hotFork(t, img, st, objs, imageSha)
 	<-m3.hot.replayDone
-	for blk := int64(50); blk < 60; blk++ {
-		_ = m3.readAt(context.Background(), buf, blk*BlockSize)
+	read(m3, 10, 20)
+	m3.finishHot()
+	m3.d.hotWG.Wait()
+	if l := saved(imageSha); len(l) != 20 || l[10].Idle != 0 || l[30].Idle != 1 {
+		t.Fatalf("aged list %v: want 10..19 and 30..39", l)
 	}
-	m3.d.mounts["m3"] = m3
-	m3.d.Shutdown()
-	if _, err := objs.get("hot/org/" + sum([]byte("a third image")).String()); err != nil {
-		t.Fatalf("a shutdown lost the recording: %v", err)
+
+	// A shutdown mid-window saves the recording, after the context ends.
+	third := sum([]byte("a third image")).String()
+	m4 := hotFork(t, img, st, objs, third)
+	<-m4.hot.replayDone
+	read(m4, 50, 60)
+	m4.d.mounts["m4"] = m4
+	m4.d.Shutdown()
+	if l := saved(third); len(l) != 10 || l[50].Warm {
+		t.Fatalf("a shutdown lost the recording: %v", l)
+	}
+}
+
+// A job cycle on a host whose L1 holds most of the setup: the guest first
+// reads many blocks L1 already has, then the few it must fetch. The list
+// keeps the fetched ones whatever the warm reads before them, so the next
+// job has none left to fetch; a job that misses new blocks puts them in the
+// list ahead of the old, and old blocks no job reads age out.
+func TestHotSetWarmNoiseKeepsColdMisses(t *testing.T) {
+	defer func(n int) { hotMaxBlocks = n }(hotMaxBlocks)
+	hotMaxBlocks = 256
+	img, st, imageSha := hotImage(t, 1024, 20*time.Millisecond)
+	objs := &memObjects{m: map[string][]byte{}}
+	rng := rand.New(rand.NewSource(7))
+	perm := rng.Perm(1024 - 400)
+	var warm, cold, cold2 []int64
+	for _, b := range rng.Perm(400) { // more than the list holds; scattered
+		warm = append(warm, int64(b))
+	}
+	for _, p := range perm[:200] {
+		cold = append(cold, 400+int64(p))
+	}
+	for _, p := range perm[200:250] {
+		cold2 = append(cold2, 400+int64(p))
+	}
+	// Each job runs on a host whose L1 holds the warm blocks.
+	warmHost := func(m *Mount) {
+		for _, b := range warm {
+			sha := img.Blocks[b].String()
+			if err := m.d.l1.Insert("org", sha, st.gen[sha]()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	offsOf := func(sets ...[]int64) []int64 {
+		var o []int64
+		for _, s := range sets {
+			for _, b := range s {
+				o = append(o, b*BlockSize)
+			}
+		}
+		return o
+	}
+	listed := func() []hotEntry {
+		t.Helper()
+		b, err := objs.get("hot/org/" + imageSha)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, _, err := decodeHotList(b)
+		if err != nil || len(l) > hotMaxBlocks {
+			t.Fatalf("list of %d: %v", len(l), err)
+		}
+		return l
+	}
+	job := func(offs []int64) *Mount {
+		m := hotFork(t, img, st, objs, imageSha, warmHost)
+		<-m.hot.replayDone
+		hotJob(t, m, offs, 4)
+		m.finishHot()
+		m.d.hotWG.Wait()
+		return m
+	}
+	in := func(set []int64, l []hotEntry, from, to int) bool {
+		got := map[int64]bool{}
+		for _, e := range l[from:to] {
+			got[e.Blk] = true
+		}
+		for _, b := range set {
+			if !got[b] {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Job 1: nothing to replay; the warm reads come first.
+	m1 := job(offsOf(warm, cold))
+	if n := m1.coldReads.Load(); n != int64(len(cold)) {
+		t.Fatalf("job 1: %d cold reads, want %d", n, len(cold))
+	}
+	l := listed()
+	if !in(cold, l, 0, len(cold)) {
+		t.Fatalf("job 1's misses are not the head of the list: %v", l[:len(cold)])
+	}
+
+	// Job 2: the replay fetches what job 1 missed; the guest misses nothing.
+	demand0 := st.lane("r/")
+	m2 := job(offsOf(warm, cold))
+	t.Logf("job 2: replay fetched %d, %d already local; guest cold reads %d, demand GETs %d",
+		m2.hot.fetched.Load(), m2.hot.local.Load(), m2.coldReads.Load(), st.lane("r/")-demand0)
+	if n := m2.coldReads.Load(); n != 0 || st.lane("r/") != demand0 {
+		t.Fatalf("job 2: %d cold reads, %d demand GETs after the replay", n, st.lane("r/")-demand0)
+	}
+	if m2.hot.fetched.Load() != int64(len(cold)) {
+		t.Fatalf("job 2's replay fetched %d, want %d", m2.hot.fetched.Load(), len(cold))
+	}
+
+	// Job 3 reads half of the old misses and misses new blocks: the list
+	// now leads with the new ones and keeps the old.
+	m3 := job(offsOf(warm, cold[:100], cold2))
+	if n := m3.coldReads.Load(); n != int64(len(cold2)) {
+		t.Fatalf("job 3: %d cold reads, want only its %d new blocks", n, len(cold2))
+	}
+	l = listed()
+	if !in(cold2, l, 0, len(cold2)) || !in(cold, l, 0, len(l)) {
+		t.Fatalf("job 3's list does not lead with its misses or lost the old")
+	}
+	// Two more jobs like it: the old misses no job read leave the list.
+	job(offsOf(warm, cold[:100], cold2))
+	m5 := job(offsOf(warm, cold[:100], cold2))
+	if n := m5.coldReads.Load(); n != 0 {
+		t.Fatalf("job 5: %d cold reads", n)
+	}
+	l = listed()
+	for _, e := range l {
+		for _, b := range cold[100:] {
+			if e.Blk == b {
+				t.Fatalf("block %d, unread for three jobs, is still listed", b)
+			}
+		}
+	}
+	if !in(cold2, l, 0, len(l)) || !in(cold[:100], l, 0, len(l)) {
+		t.Fatal("a block every job read left the list")
 	}
 }
 

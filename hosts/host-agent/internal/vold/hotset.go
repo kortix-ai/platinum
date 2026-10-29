@@ -10,26 +10,33 @@ package vold
 // mostly serial, so setup runs at one round trip per block. The ext4
 // metadata prefetch (metaprefetch.go) does not see them: they are data.
 //
-// So a mount records the base blocks its guest touches first: every base
-// block the guest reads (served from L1 or not; commits and helper views
-// reading the same base are not the guest and are not recorded), in the
-// order of its first read, during the first hotWindow after open, up to
-// hotMaxBlocks. When the window ends (or the mount closes first), the list
-// goes to the store as a small object keyed by the base image's sha
-// (HotLists). Every fork of the same commit shares that image sha, so the
-// next fork's open finds the list and fetches those blocks into L1 in
-// recorded order, hotParallel at a time, while the guest boots. Its first
-// reads then find them local.
+// So a mount records the base blocks its guest had to wait for: every base
+// block a guest read missed L1 for (fetched from the store, or joined a
+// fetch in flight), in the order of its first miss, during the first
+// hotWindow after open, up to hotMaxBlocks (commits and helper views
+// reading the same base are not the guest and are not recorded). Reads L1
+// served are noted too, but only to age the list and, after every miss, to
+// fill what room is left: a host whose L1 holds most of the setup would
+// otherwise fill the list with blocks no replay ever needs to fetch. When
+// the window ends (or the mount closes first), the list goes to the store as
+// a small object keyed by the base image's sha (HotLists). Every fork of the
+// same commit shares that image sha, so the next fork's open finds the list
+// and fetches those blocks into L1 in list order, hotParallel at a time,
+// while the guest boots. Its first reads then find them local.
+//
+// A list is the union of the recent recordings on its image, newest misses
+// first (mergeHot): a recording that replayed a list writes back its own
+// misses ahead of the list's entries, and an entry no guest read (from L1
+// or not) in the last hotKeepRecordings recordings drops out. A recording
+// that changes nothing is not written, unless the list is old: the control
+// plane's sweep deletes lists older than a week (vol/gc.ts), so a list in
+// use is rewritten every hotRefreshAge by the mounts replaying it.
 //
 // The list moves forward with the lineage once, at the close: a mount that
 // recorded writes its list again under the image of the commit it closed on
 // (and of any commit its closed overlays land later), so a fork of that
 // commit finds it too. An open mount never writes more than its one
-// recording. A list is what one guest read, never a union of boots: a mount
-// that replayed a list writes its own recording in its place when it read
-// much the list lacked, skipped much of the list, or the list is old. The
-// control plane's sweep deletes lists older than a week (vol/gc.ts), so a
-// list in use is rewritten every hotRefreshAge by the mounts replaying it.
+// recording.
 //
 // It is only a hint. Entries are (block number, content sha); the replay
 // fetches whatever the mount's base holds at that block now, by content sha,
@@ -73,8 +80,12 @@ var (
 	// hotWindow is how long after open a mount records its guest's first
 	// reads; 0 turns recording and replay off.
 	hotWindow = envSeconds("VOLD_HOTSET_WINDOW_S", 60*time.Second)
-	// hotMaxBlocks caps a list (and so a replay: 1 MiB each).
-	hotMaxBlocks = int(envInt("VOLD_HOTSET_MAX_BLOCKS", 1024))
+	// hotMaxBlocks caps a list (and so a replay: 1 MiB each), never past
+	// hotMaxBytes.
+	hotMaxBlocks = int(min(max(envInt("VOLD_HOTSET_MAX_BLOCKS", 4096), 1), hotMaxBytes/BlockSize))
+	// hotKeepRecordings: an entry no guest read in this many recordings in a
+	// row leaves the list.
+	hotKeepRecordings = 3
 	// hotParallel is how many blocks one replay fetches at a time.
 	hotParallel = int(envInt("VOLD_HOTSET_PARALLEL", 32))
 	// hotSlots bounds the replay fetches in flight on the host.
@@ -84,6 +95,11 @@ var (
 const (
 	// hotMinBlocks: a shorter recording is not worth an object.
 	hotMinBlocks = 8
+	// hotMaxBytes bounds a list's blocks whatever VOLD_HOTSET_MAX_BLOCKS says.
+	hotMaxBytes = 4 << 30
+	// hotTouchFactor: a recording notes up to this many times hotMaxBlocks
+	// distinct blocks read (to age the list); past that it ages nothing.
+	hotTouchFactor = 4
 	// hotCommitWorkers keep fetching while the mount's own commit uploads.
 	hotCommitWorkers = 4
 	// hotRefreshAge: a replayed list older than this is rewritten by the
@@ -95,7 +111,8 @@ const (
 	// shutdown waits for the saves in flight.
 	hotSaveTimeout  = 30 * time.Second
 	hotShutdownWait = 5 * time.Second
-	hotMagic        = "PTHOT1\n"
+	hotMagic        = "PTHOT2\n"
+	hotMagicV1      = "PTHOT1\n"
 )
 
 func envSeconds(name string, def time.Duration) time.Duration {
@@ -105,30 +122,40 @@ func envSeconds(name string, def time.Duration) time.Duration {
 	return def
 }
 
-// hotEntry is one first-touched base block.
+// hotEntry is one listed base block. Warm: it was listed only to fill room
+// (no guest missed it while the entry was recorded). Idle: how many
+// recordings in a row have not read it.
 type hotEntry struct {
-	Blk int64
-	Sha Sha
+	Blk  int64
+	Sha  Sha
+	Warm bool
+	Idle uint8
 }
 
 // encodeHotList is magic, the unix second it was recorded, the count, then
-// (block, sha) per entry.
+// (block, flags, sha) per entry; flags is idle<<1 | warm.
 func encodeHotList(list []hotEntry, at time.Time) []byte {
-	b := make([]byte, 0, len(hotMagic)+2*binary.MaxVarintLen64+len(list)*(binary.MaxVarintLen64+32))
+	b := make([]byte, 0, len(hotMagic)+2*binary.MaxVarintLen64+len(list)*(binary.MaxVarintLen64+33))
 	b = append(b, hotMagic...)
 	b = binary.AppendUvarint(b, uint64(max(at.Unix(), 0)))
 	b = binary.AppendUvarint(b, uint64(len(list)))
 	for _, e := range list {
 		b = binary.AppendUvarint(b, uint64(e.Blk))
+		f := min(e.Idle, 127) << 1
+		if e.Warm {
+			f |= 1
+		}
+		b = append(b, f)
 		b = append(b, e.Sha[:]...)
 	}
 	return b
 }
 
-// decodeHotList parses a list. It came from the store: every count and
-// block number is bounded before it is used.
+// decodeHotList parses a list (or a first-version one: no flags). It came
+// from the store: every count and block number is bounded before it is used.
 func decodeHotList(b []byte) ([]hotEntry, time.Time, error) {
-	if len(b) < len(hotMagic) || string(b[:len(hotMagic)]) != hotMagic {
+	v1 := len(b) >= len(hotMagicV1) && string(b[:len(hotMagicV1)]) == hotMagicV1
+	if !v1 && (len(b) < len(hotMagic) || string(b[:len(hotMagic)]) != hotMagic) {
 		return nil, time.Time{}, errors.New("hot list: bad magic")
 	}
 	b = b[len(hotMagic):]
@@ -143,16 +170,22 @@ func decodeHotList(b []byte) ([]hotEntry, time.Time, error) {
 		return nil, time.Time{}, errors.New("hot list: bad count")
 	}
 	b = b[k:]
+	fl := 1
+	if v1 {
+		fl = 0
+	}
 	out := make([]hotEntry, 0, n)
 	for i := uint64(0); i < n; i++ {
 		blk, k := binary.Uvarint(b)
-		if k <= 0 || blk > 1<<40 || len(b) < k+32 {
+		if k <= 0 || blk > 1<<40 || len(b) < k+fl+32 {
 			return nil, time.Time{}, errors.New("hot list: truncated")
 		}
-		var e hotEntry
-		e.Blk = int64(blk)
-		copy(e.Sha[:], b[k:k+32])
-		b = b[k+32:]
+		e := hotEntry{Blk: int64(blk)}
+		if fl == 1 {
+			e.Warm, e.Idle = b[k]&1 != 0, b[k]>>1
+		}
+		copy(e.Sha[:], b[k+fl:k+fl+32])
+		b = b[k+fl+32:]
 		out = append(out, e)
 	}
 	return out, at, nil
@@ -164,9 +197,17 @@ type hotState struct {
 	mu  sync.Mutex
 	// under mu:
 	baseSha string // the image the recording started on
-	seen    map[int64]struct{}
-	list    []hotEntry
-	timer   *time.Timer
+	// cold: the blocks the guest missed L1 for, in first-miss order;
+	// coldSeen indexes it (nil: not recording).
+	cold     []hotEntry
+	coldSeen map[int64]struct{}
+	// warm: the blocks first read from L1, in order, up to hotMaxBlocks.
+	warm []hotEntry
+	// touched: every block read, up to hotTouchFactor*hotMaxBlocks;
+	// touchFull: more were read than that.
+	touched   map[int64]struct{}
+	touchFull bool
+	timer     *time.Timer
 	// final: the list this mount carries forward at its close (its own
 	// recording); nil until the recording ended, or when it was too short.
 	final     []hotEntry
@@ -210,7 +251,8 @@ func (m *Mount) startHot() {
 	}
 	h := &m.hot
 	h.mu.Lock()
-	h.baseSha, h.seen, h.list = base, map[int64]struct{}{}, nil
+	h.baseSha, h.cold, h.coldSeen = base, nil, map[int64]struct{}{}
+	h.warm, h.touched, h.touchFull = nil, map[int64]struct{}{}, false
 	h.timer = time.AfterFunc(hotWindow, m.finishHot)
 	h.mu.Unlock()
 	h.rec.Store(true)
@@ -222,28 +264,44 @@ func (m *Mount) startHot() {
 	}()
 }
 
-// noteHot records a guest read of base block blk.
-func (m *Mount) noteHot(ctx context.Context, blk int64, sha Sha) {
+// noteHot records a guest read of base block blk; miss: L1 did not hold it.
+func (m *Mount) noteHot(ctx context.Context, blk int64, sha Sha, miss bool) {
 	h := &m.hot
 	if !h.rec.Load() || ctx.Value(guestReadKey{}) == nil {
 		return
 	}
 	h.mu.Lock()
-	if _, ok := h.seen[blk]; ok || h.seen == nil {
+	if h.coldSeen == nil {
 		h.mu.Unlock()
 		return
 	}
-	h.seen[blk] = struct{}{}
-	h.list = append(h.list, hotEntry{Blk: blk, Sha: sha})
-	full := len(h.list) >= hotMaxBlocks
+	first := false
+	if _, ok := h.touched[blk]; !ok {
+		if len(h.touched) < hotTouchFactor*hotMaxBlocks {
+			h.touched[blk] = struct{}{}
+			first = true
+		} else {
+			h.touchFull = true
+		}
+	}
+	full := false
+	if miss {
+		if _, ok := h.coldSeen[blk]; !ok {
+			h.coldSeen[blk] = struct{}{}
+			h.cold = append(h.cold, hotEntry{Blk: blk, Sha: sha})
+			full = len(h.cold) >= hotMaxBlocks
+		}
+	} else if first && len(h.warm) < hotMaxBlocks {
+		h.warm = append(h.warm, hotEntry{Blk: blk, Sha: sha, Warm: true})
+	}
 	h.mu.Unlock()
 	if full {
 		go m.finishHot()
 	}
 }
 
-// finishHot ends the recording and writes it under the base image, unless
-// the list replayed at open already says about as much.
+// finishHot ends the recording, merges it into the list replayed at open
+// and writes the result under the base image, unless it changes nothing.
 func (m *Mount) finishHot() {
 	h := &m.hot
 	if !h.rec.CompareAndSwap(true, false) {
@@ -253,52 +311,106 @@ func (m *Mount) finishHot() {
 	if h.timer != nil {
 		h.timer.Stop()
 	}
-	list, base := h.list, h.baseSha
-	h.list, h.seen = nil, nil
+	cold, warm, touched, complete, base := h.cold, h.warm, h.touched, !h.touchFull, h.baseSha
+	h.cold, h.coldSeen, h.warm, h.touched = nil, nil, nil, nil
+	prev := h.replayed.Load()
+	var prevList []hotEntry
+	if prev != nil {
+		prevList = prev.list
+	}
+	list := mergeHot(cold, warm, touched, complete, prevList, hotMaxBlocks)
 	if len(list) >= hotMinBlocks {
 		h.final = list
 	}
-	prev := h.replayed.Load()
 	if h.forwarded == nil {
 		h.forwarded = map[string]bool{}
 	}
-	novel, dropped := 0, 0
-	write := h.final != nil
-	if write && prev != nil {
-		novel, dropped = hotDiff(list, prev.list)
-		write = novel*4 > len(list) || dropped*4 > len(prev.list) || time.Since(prev.at) > hotRefreshAge
+	var write bool
+	if prev == nil {
+		write = h.final != nil
+	} else {
+		write = !sameHot(list, prev.list) || time.Since(prev.at) > hotRefreshAge
 	}
 	if write || prev != nil {
 		h.forwarded[base] = true
 	}
 	h.mu.Unlock()
 	if write {
-		log.Printf("[vold] %s hot set: %d blocks first read (%d not in the list replayed, %d of it unread), saved for image %.12s",
-			m.key(), len(list), novel, dropped, base)
+		novel := 0
+		in := make(map[int64]bool, len(prevList))
+		for _, e := range prevList {
+			in[e.Blk] = true
+		}
+		for _, e := range cold {
+			if !in[e.Blk] {
+				novel++
+			}
+		}
+		log.Printf("[vold] %s hot set: %d blocks missed (%d not listed), %d first read local; list of %d (was %d) saved for image %.12s",
+			m.key(), len(cold), novel, len(warm), len(list), len(prevList), base)
 		m.d.saveHotAsync(m.org(), base, list)
 	}
 }
 
-// hotDiff counts the blocks of list that prev lacks (novel) and of prev
-// that list lacks (dropped).
-func hotDiff(list, prev []hotEntry) (novel, dropped int) {
-	in := make(map[int64]bool, len(prev))
+// mergeHot builds the list a recording leaves: its misses (cold) first, in
+// order; then the entries of the list it replayed (prev) that some guest
+// missed, then the blocks it first read from L1 (warm), then prev's warm
+// entries, up to limit. A prev entry this recording read (touched) is fresh
+// again; one it did not ages a recording, and leaves at hotKeepRecordings.
+// complete: touched holds every block read (else nothing ages).
+func mergeHot(cold, warm []hotEntry, touched map[int64]struct{}, complete bool, prev []hotEntry, limit int) []hotEntry {
+	out := make([]hotEntry, 0, min(limit, len(cold)+len(warm)+len(prev)))
+	in := make(map[int64]bool, cap(out))
+	add := func(e hotEntry) {
+		if len(out) < limit && !in[e.Blk] {
+			in[e.Blk] = true
+			out = append(out, e)
+		}
+	}
+	for _, e := range cold {
+		e.Warm, e.Idle = false, 0
+		add(e)
+	}
+	aged := func(e hotEntry) (hotEntry, bool) {
+		if _, ok := touched[e.Blk]; ok {
+			e.Idle = 0
+		} else if complete {
+			e.Idle++
+		}
+		return e, int(e.Idle) < hotKeepRecordings
+	}
 	for _, e := range prev {
-		in[e.Blk] = true
-	}
-	read := make(map[int64]bool, len(list))
-	for _, e := range list {
-		if !in[e.Blk] {
-			novel++
-		}
-		read[e.Blk] = true
-	}
-	for blk := range in {
-		if !read[blk] {
-			dropped++
+		if e2, ok := aged(e); ok && !e.Warm {
+			add(e2)
 		}
 	}
-	return novel, dropped
+	for _, e := range warm {
+		e.Warm, e.Idle = true, 0
+		add(e)
+	}
+	for _, e := range prev {
+		if e2, ok := aged(e); ok && e.Warm {
+			add(e2)
+		}
+	}
+	return out
+}
+
+// sameHot reports whether two lists hold the same entries, in any order.
+func sameHot(a, b []hotEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	in := make(map[hotEntry]bool, len(b))
+	for _, e := range b {
+		in[e] = true
+	}
+	for _, e := range a {
+		if !in[e] {
+			return false
+		}
+	}
+	return true
 }
 
 // hotCommitted carries a closed mount's recording forward to the image a

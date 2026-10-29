@@ -655,7 +655,7 @@ func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off 
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)
 	}
-	m.noteHot(ctx, blk, sha)
+	m.noteHot(ctx, blk, sha, miss)
 	m.noteBaseRead(blk)
 	return err
 }
