@@ -260,6 +260,13 @@ for H in "${HOSTS[@]}"; do
     # BEFORE the restart so the agent's next probe finds them loaded. Idempotent
     # (install overwrites; slices are inert until a systemd-run --slice references them).
     sudo install -m 0644 /opt/platinum/infra/systemd/pt-vms.slice /opt/platinum/infra/systemd/pt-builds.slice /etc/systemd/system/
+    # ── BEGIN ch-uid (PT_CH_UID dedicated Cloud Hypervisor user) ──────────────
+    # Same class of gap as the systemd units above: host-install.sh makes the
+    # unprivileged VMM user once at bring-up, so a host carrying PT_CH_UID that
+    # was rolled (not reinstalled) could lack the account the flag names and
+    # refuse to go ready. Re-assert it on every roll (idempotent). Best-effort.
+    { sudo bash /opt/platinum/infra/scripts/ensure-ch-vmm-user.sh 2>&1 || echo 'ch-vmm user setup skipped on this host (see above)'; } | sed 's/^/    /'
+    # ── END ch-uid ────────────────────────────────────────────────────────────
     # Re-install the host-agent and edge-proxy systemd unit files too.
     # host-install.sh drops these
     # once at bring-up, but a roll only rsync'd source + swapped binaries — so unit

@@ -267,6 +267,8 @@ func scratchDiskSpec(sandboxID string, queues int) string {
 	if _, err := os.Stat(path); err != nil {
 		return ""
 	}
+	// The scratch image lives outside the jail; CH (PT_CH_UID user) opens it.
+	chownForCH(path)
 	if queues < 1 {
 		queues = 1
 	}

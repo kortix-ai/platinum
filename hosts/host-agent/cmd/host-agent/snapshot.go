@@ -60,6 +60,9 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return nil, err
 	}
+	// Live CH (PT_CH_UID user) writes the snapshot here — this dir is outside the
+	// jail, so chown it explicitly.
+	chownForCH(snapDir)
 
 	start := time.Now()
 	// 0. Optional pre-pause secret scrub. Runs in the guest before we pause so
@@ -257,6 +260,10 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		srcSandbox = sourceSandboxID
 	}
 	snapDir := filepath.Join(dataRoot, "snapshots", srcSandbox, snapshotID)
+	// CH (PT_CH_UID user) reads the memory image + state from here — directly on a
+	// restore-in-place, through the jail/snap symlinks on a clone — so it must be
+	// readable by that user. The source lives outside the jail. No-op when unset.
+	chownTreeForCH(snapDir)
 
 	// Snapshot-time DISK: snapshots taken since 2026-06-10 carry the rootfs
 	// (snapshotVM reflinks it under pause). Restoring/cloning from THAT is
@@ -754,6 +761,8 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return nil, err
 	}
+	// Live CH (PT_CH_UID user) writes the template snapshot here (outside the jail).
+	chownForCH(snapDir)
 
 	// Pre-snapshot prep inside the guest: sync, drop_caches, zero-touch+madv free RAM.
 	// Drops the unique-per-clone byte count after restore because zeroed pages
@@ -1022,6 +1031,10 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if err := os.MkdirAll(cloneSnapDir, 0755); err != nil {
 		return "", err
 	}
+	// The clone's jail/snap holds symlinks to this shared template snapshot; CH
+	// (PT_CH_UID user) follows them, so the shared source must be readable by it.
+	// Every clone of this template runs as the same user, so sharing is fine.
+	chownTreeForCH(snapDir)
 
 	// reflink the template rootfs (CoW — instant on XFS reflink=1)
 	msClone, err := cloneForkRootfs(filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs)

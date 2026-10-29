@@ -80,6 +80,13 @@ var setprivBinary = "/usr/bin/setpriv"
 
 func chPrivDropEnabled() bool { return os.Getenv(chPrivDropEnv) == "1" }
 
+// chDropEnabled reports whether a launch is wrapped in setpriv at all: either
+// the capability drop (PT_CH_PRIVDROP) or the dedicated unprivileged user
+// (PT_CH_UID, ch_uid.go) turns it on. The uid drop reuses every piece of the
+// capability drop — the setpriv wrapper, the capability-free copy, the readiness
+// self-test — so one switch gates them both.
+func chDropEnabled() bool { return chPrivDropEnabled() || chUIDEnabled() }
+
 // chKeepCaps is the capability set CH keeps for a launch with these args: none,
 // except CAP_IPC_LOCK for VFIO passthrough (see the file header).
 func chKeepCaps(chArgs []string) []string {
@@ -92,17 +99,27 @@ func chKeepCaps(chArgs []string) []string {
 }
 
 // chPrivDropPrefix is what goes in front of chBinary in a launch: the setpriv
-// argv through its own "--", or nil when PT_CH_PRIVDROP is not 1.
+// argv through its own "--", or nil when neither PT_CH_PRIVDROP nor PT_CH_UID
+// is set (chDropEnabled).
 func chPrivDropPrefix(chArgs []string) []string {
-	if !chPrivDropEnabled() {
+	if !chDropEnabled() {
 		return nil
 	}
+	keep := chKeepCaps(chArgs)
+	vfio := len(keep) > 0
 	bset := "-all"
-	for _, c := range chKeepCaps(chArgs) {
+	for _, c := range keep {
 		bset += ",+" + c
 	}
 	out := []string{setprivBinary}
-	if gid, ok := chPrivDropGroup(); ok {
+	// A dedicated unprivileged uid (PT_CH_UID) is the strongest confinement, so
+	// prefer it: CH runs as that user and --init-groups gives it exactly its
+	// kvm + platinum memberships. A VFIO launch cannot (CAP_IPC_LOCK needs a
+	// capability a non-root exec cannot hold), so it stays on the uid-0 path with
+	// the platinum group for /var/platinum traversal (see ch_uid.go).
+	if uid, gid, ok := chUIDForDrop(); ok && !vfio {
+		out = append(out, fmt.Sprintf("--reuid=%d", uid), fmt.Sprintf("--regid=%d", gid), "--init-groups")
+	} else if gid, ok := chPrivDropGroup(); ok {
 		out = append(out, "--groups="+gid)
 	}
 	return append(out, "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set="+bset, "--")
@@ -143,6 +160,16 @@ func capFreeCH() (string, error) {
 	dir := filepath.Dir(chPrivDropBinary)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
+	}
+	// With PT_CH_UID the cap-free copy is exec'd by a non-root user, but it lives
+	// under /var/lib/platinum (0700 root), which that user cannot even traverse.
+	// Open the parent to 0711 (traverse only): the dir listing stays private and
+	// every file inside keeps its own mode, so host-api-key (0600 root) is still
+	// unreadable. uid 0 (privdrop-only, or the flag off) never needs this.
+	if chUIDEnabled() {
+		if parent := filepath.Dir(dir); parent != "" && parent != "." && parent != "/" {
+			_ = os.Chmod(parent, 0o711)
+		}
 	}
 	in, err := os.Open(chPrivDropSource)
 	if err != nil {
@@ -209,11 +236,19 @@ func stripNetHostMAC(c map[string]any) {
 }
 
 func logCHPrivDrop() {
-	if !chPrivDropEnabled() {
+	if !chDropEnabled() {
 		log.Printf("[host-agent] CH privilege drop OFF (%s unset): cloud-hypervisor runs as root with every capability", chPrivDropEnv)
 		return
 	}
 	p := chPrivDropPrefix(nil)
+	if uid, gid, ok := chUIDForDrop(); ok {
+		log.Printf("[host-agent] CH dedicated user ENABLED (%s=%q → uid %d gid %d): %s %s (a capability-free copy of %s; the jail is chowned to it per launch; VFIO launches stay uid 0 + ipc_lock)",
+			chUIDEnv, chUIDValue(), uid, gid, strings.Join(p, " "), chPrivDropBinary, chPrivDropSource)
+		return
+	}
+	if chUIDEnabled() {
+		log.Printf("[host-agent] WARNING: %s=%q is set but this host has no such user — launches fall back to uid 0; readiness refuses this host until the user exists", chUIDEnv, chUIDValue())
+	}
 	log.Printf("[host-agent] CH privilege drop ENABLED (%s=1): %s %s (a capability-free copy of %s; VFIO launches keep ipc_lock)",
 		chPrivDropEnv, strings.Join(p, " "), chPrivDropBinary, chPrivDropSource)
 }

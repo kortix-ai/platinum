@@ -1237,6 +1237,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return err
 	}
+	// CH (already running as the PT_CH_UID user) WRITES the memory image into
+	// this dir, so it must own it — the jail chown at launch predates this dir.
+	chownForCH(snapDir)
 
 	t := time.Now()
 	// ch-remote talks to CH over its API socket; CombinedOutput() blocks until
@@ -1726,7 +1729,7 @@ func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where stri
 		ipMu.Unlock()
 	}
 	log.Printf("[host-agent] sandbox %s: cloud-hypervisor pid(s) %v SURVIVED SIGKILL (%s) — "+
-		"guest IP %q stays reserved and its tap stays up; the VM is still running",
+		"guest IP %q stays reserved; the VM is still running",
 		sandboxID, survivors, where, ip)
 	captureErr(fmt.Errorf("cloud-hypervisor pid(s) %v survived SIGKILL for sandbox %s; its guest IP %q "+
 		"is HELD (not released) because the VM is still running — a stop reported here would free an "+
@@ -2310,9 +2313,12 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// ready inside the CP's window — start it inline now that the guest is up,
 	// same as restoreClone/restoreVM do. guestSyncClock corrects the frozen
 	// wall clock the restore leaves behind. Both best-effort.
-	// Before anything thaws: a volume the image should have mounted and does
-	// not must not leave the guest writing into its root disk in its place.
-	// The stop-snap stays for a retried /start, and the mounts are parked.
+	// Before the root disk thaws: a volume the image should have mounted and
+	// does not must not leave the guest writing into its root disk in its
+	// place. The stop-snap stays for a retried /start, and the mounts are
+	// parked. The volumes themselves thaw first, or an older guest agent's
+	// vol_mount waits out their freeze (volThawBeforeMountCheck).
+	volThawBeforeMountCheck(sandboxID, snapDir)
 	if err := volEnsureMountedAfterRestore(sandboxID, snapDir); err != nil {
 		stopVMKeepDisk(sandboxID)
 		volCloseAll(sandboxID, false)

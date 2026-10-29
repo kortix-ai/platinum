@@ -12,22 +12,31 @@ import (
 
 // H4 glue tests. The rule text and its JSON verification are unit-tested in
 // internal/l2iso; this file tests the agent wiring — the slice gate, the
-// verify-first fast path, the install, and the stale-chain teardown — with the
-// nftRecorder from l2iso_test.go.
+// verify-first fast path, the install, the wrong-spec rebuild and the
+// stale-chain teardown — with the nftRecorder from l2iso_test.go.
 
 // buildGuardDocJSON is the `nft -j list table inet platinum_filter` a host
-// returns once pt_build_out is installed for generation g: the base output chain
-// plus the tagged rules, one carrying a drop so the enforce-mode check passes.
+// returns once both chains are installed for generation g: the base output and
+// input chains plus their tagged rules, drops carrying a drop verdict so the
+// enforce-mode check passes.
 func buildGuardDocJSON(g l2iso.BuildGuard) string {
-	tag := l2iso.BuildGuardTag(l2iso.BuildGuardRules(g))
+	tag := l2iso.BuildGuardTag(g)
 	var items []string
-	items = append(items, `{"chain":{"name":"`+l2iso.BuildGuardChain+`","type":"filter","hook":"output","prio":-10}}`)
-	for _, r := range l2iso.BuildGuardRules(g) {
-		verdict := `"accept":null`
-		if strings.HasSuffix(r, " drop") {
-			verdict = `"drop":null`
+	for _, c := range []struct {
+		name, hook string
+		rules      []string
+	}{
+		{l2iso.BuildGuardChain, "output", l2iso.BuildGuardRules(g)},
+		{l2iso.BuildGuardInChain, "input", l2iso.BuildGuardInRules(g)},
+	} {
+		items = append(items, `{"chain":{"name":"`+c.name+`","type":"filter","hook":"`+c.hook+`","prio":-10}}`)
+		for _, r := range c.rules {
+			verdict := `"accept":null`
+			if strings.HasSuffix(r, " drop") {
+				verdict = `"drop":null`
+			}
+			items = append(items, `{"rule":{"chain":"`+c.name+`","comment":"`+tag+`","expr":[{`+verdict+`}]}}`)
 		}
-		items = append(items, `{"rule":{"chain":"`+l2iso.BuildGuardChain+`","comment":"`+tag+`","expr":[{`+verdict+`}]}}`)
 	}
 	return `{"nftables":[` + strings.Join(items, ",") + `]}`
 }
@@ -48,14 +57,15 @@ func withBuildSlice(t *testing.T, on bool) {
 }
 
 // On a host without pt-builds.slice the guard is a no-op: no cgroup to match on,
-// and single-tenant by nature. It must install nothing — and must tear down a
-// chain a previous (sliced) incarnation left, whose cgroup id no longer resolves.
+// and single-tenant by nature. It must install nothing — and must tear down the
+// chains a previous (sliced) incarnation left, whose cgroup id no longer
+// resolves: the marking output half first, then the input half.
 func TestEnsureBuildGuardNoSliceIsNoopButTearsDownStaleChain(t *testing.T) {
 	r := newRecorder()
 	r.install(t)
 	withBuildSlice(t, false)
-	// A stale chain is present.
-	r.tables["inet platinum_filter"] = `{"nftables":[{"chain":{"name":"` + l2iso.BuildGuardChain + `","type":"filter","hook":"output","prio":-10}}]}`
+	// Stale chains are present.
+	r.tables["inet platinum_filter"] = buildGuardDocJSON(l2iso.BuildGuard{Mode: l2iso.ModeEnforce, Slice: l2iso.BuildSlice})
 
 	if err := ensureBuildGuard(); err != nil {
 		t.Fatalf("no-slice host must not error: %v", err)
@@ -63,14 +73,12 @@ func TestEnsureBuildGuardNoSliceIsNoopButTearsDownStaleChain(t *testing.T) {
 	if len(r.scripts) != 0 {
 		t.Fatalf("no-slice host installed a ruleset: %v", r.scripts)
 	}
-	var deleted bool
-	for _, c := range r.cmds {
-		if strings.Contains(c, "delete chain inet platinum_filter "+l2iso.BuildGuardChain) {
-			deleted = true
-		}
+	want := []string{
+		"delete chain inet platinum_filter " + l2iso.BuildGuardChain,
+		"delete chain inet platinum_filter " + l2iso.BuildGuardInChain,
 	}
-	if !deleted {
-		t.Fatalf("stale chain was not torn down on a no-slice host: %v", r.cmds)
+	if strings.Join(r.cmds, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("stale chains not torn down output-first on a no-slice host:\n got %v\nwant %v", r.cmds, want)
 	}
 	st := buildGuardSnapshot()
 	if st.Active || st.Skipped == "" {
@@ -139,16 +147,52 @@ func TestEnsureBuildGuardInstallsWhenMissing(t *testing.T) {
 	s := r.scripts[0]
 	for _, want := range []string{
 		"add chain inet platinum_filter " + l2iso.BuildGuardChain + " { type filter hook output priority -10",
+		"add chain inet platinum_filter " + l2iso.BuildGuardInChain + " { type filter hook input priority -10",
 		`socket cgroupv2 level 1 "pt-builds.slice"`,
-		"fib daddr type local",
+		"fib daddr type local ct state new ct mark set",
 		"169.254.0.0/16",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("apply script missing %q:\n%s", want, s)
 		}
 	}
-	if st := buildGuardSnapshot(); !st.Active {
-		t.Fatalf("status should be active after install: %+v", st)
+	if st := buildGuardSnapshot(); !st.Active || st.Tag != l2iso.BuildGuardTag(g) {
+		t.Fatalf("status should be active with the generation's tag after install: %+v", st)
+	}
+}
+
+// A chain that exists with the wrong spec cannot be fixed by `add chain`: it is
+// deleted and recreated. Only the wrong one: the healthy half is rewritten by
+// the same apply script, never deleted on its own.
+func TestEnsureBuildGuardRebuildsAWrongSpecChain(t *testing.T) {
+	g := l2iso.BuildGuard{Mode: l2iso.ModeEnforce, Slice: l2iso.BuildSlice}
+	for _, c := range []struct{ chain, from, to string }{
+		{l2iso.BuildGuardChain, `"hook":"output"`, `"hook":"forward"`},
+		{l2iso.BuildGuardInChain, `"hook":"input"`, `"hook":"prerouting"`},
+	} {
+		t.Run(c.chain, func(t *testing.T) {
+			r := newRecorder()
+			r.install(t)
+			withBuildSlice(t, true)
+			r.tables["inet platinum_filter"] = strings.Replace(buildGuardDocJSON(g), c.from, c.to, 1)
+			oldScript := runNftScript
+			runNftScript = func(script string) ([]byte, error) {
+				r.scripts = append(r.scripts, script)
+				r.tables["inet platinum_filter"] = buildGuardDocJSON(g)
+				return nil, nil
+			}
+			t.Cleanup(func() { runNftScript = oldScript })
+
+			if err := ensureBuildGuard(); err != nil {
+				t.Fatalf("rebuild failed: %v", err)
+			}
+			if want := "delete chain inet platinum_filter " + c.chain; len(r.cmds) != 1 || r.cmds[0] != want {
+				t.Fatalf("want only %q before the apply, got %v", want, r.cmds)
+			}
+			if len(r.scripts) != 1 {
+				t.Fatalf("want exactly one apply script, got %d", len(r.scripts))
+			}
+		})
 	}
 }
 

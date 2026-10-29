@@ -225,6 +225,11 @@ func refreshLaunchMode() {
 // cpu / ramMb may be 0 — paths that don't carry the spec (recovery, older
 // snapshots) get the slice-level controls only.
 func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
+	// With PT_CH_UID, CH opens its jail as the dedicated user: give it the jail
+	// first (rootfs, stop-snap, sockets, volume nodes, clone symlinks). Re-asserted
+	// every launch, so a jail that came from another host or from S3 with foreign
+	// uid numbers is corrected before CH touches it. A no-op when the flag is unset.
+	chownJailForCH(jailDirFor(sandboxID))
 	// chBinary, or chBinary behind the PT_CH_PRIVDROP setpriv drop (ch_privdrop.go).
 	exe := chExecArgv(chArgs)
 	if !useSystemdRun() {
@@ -336,6 +341,14 @@ func verifyLaunchScopeAccepted() error {
 	// `cloud-hypervisor --version`. Proving it with /bin/true is how a CH binary
 	// the dropped exec could not run (file capabilities) passed this check and
 	// then failed every launch.
+	// PT_CH_UID that names no account on this host would silently fall back to a
+	// uid-0 launch (chPrivDropPrefix). Refuse to go ready instead, so the deploy
+	// roll stops rather than ship a host that runs CH as root thinking it does not.
+	if chUIDEnabled() {
+		if _, _, ok := chUIDForDrop(); !ok {
+			return fmt.Errorf("%s=%q but this host has no such user (install it, or unset %s)", chUIDEnv, chUIDValue(), chUIDEnv)
+		}
+	}
 	drop := chPrivDropPrefix(nil)
 	target := []string{"/bin/true"}
 	if drop != nil {

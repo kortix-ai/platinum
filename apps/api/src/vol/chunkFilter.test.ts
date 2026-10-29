@@ -101,12 +101,14 @@ describe('PrefixSet', () => {
     let worst = 0;
     for (const s of shas) { const t = performance.now(); set.add(s); worst = Math.max(worst, performance.now() - t); }
     for (const s of shas) { const t = performance.now(); set.remove(s); worst = Math.max(worst, performance.now() - t); }
-    expect(worst).toBeLessThan(10);
+    // One bucket's merge: a few ms on a workstation; a shared CI runner adds
+    // GC pauses. A merge of the whole set would take seconds.
+    expect(worst).toBeLessThan(100);
     // A 4096-chunk claim's lookups.
     const t0 = performance.now();
     let hit = 0;
     for (let i = 0; i < 4096; i++) if (set.has(sha(`probe${i}`))) hit++;
-    expect(performance.now() - t0).toBeLessThan(50);
+    expect(performance.now() - t0).toBeLessThan(250);
     expect(hit).toBeLessThan(5); // 40 bits: ~1 in 70k of absent shas collide at 16M
   });
 });

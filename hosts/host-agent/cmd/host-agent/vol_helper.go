@@ -93,8 +93,10 @@ func volEnsureHelperListener(sandboxID string) {
 		log.Printf("[host-agent] %s: helper socket: %v", sandboxID, err)
 		return
 	}
-	// CH connects as root; nothing else on the host needs it.
+	// CH connects to this socket; nothing else on the host needs it. Under
+	// PT_CH_UID that connector is the dedicated user, so hand it the socket.
 	_ = os.Chmod(path, 0o600)
+	chownForCH(path)
 	h := &volHelperListener{ln: ln, path: path, tokens: 10, last: time.Now()}
 	volHelpers[sandboxID] = h
 	go h.serve(sandboxID)

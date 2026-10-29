@@ -323,7 +323,12 @@ func volShareEnsureListener(sandboxID string) {
 	defer cancel()
 	if err := c.ShareListen(ctx, volShareSocket(sandboxID)); err != nil {
 		log.Printf("[host-agent] %s: node share socket: %v", sandboxID, err)
+		return
 	}
+	// The vold daemon (root) binds this socket; CH (PT_CH_UID user) connects to
+	// it, so hand it over. A boot-time listener is already covered by the jail
+	// chown; this covers a listener started after launch. No-op when unset.
+	chownForCH(volShareSocket(sandboxID))
 }
 
 // volShareStopListener closes the sandbox's share socket (its VM is down).
