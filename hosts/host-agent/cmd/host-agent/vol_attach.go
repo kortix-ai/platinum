@@ -146,6 +146,15 @@ func volDiskSpecs(sandboxID string, queues int) []string {
 
 // volEnsureNode creates the block node CH opens, at its stable path.
 func volEnsureNode(d vold.Device) error {
+	// CH (PT_CH_UID user) opens this block node with direct=on, so it must own
+	// both the node and the jail/vol dir it sits in (0700, so the user has to own
+	// it to traverse). The node is often pre-made by the vold daemon as root, and
+	// a hotplug add-disk runs with no launch (so no jail chown) — so re-assert
+	// ownership on EVERY path here, including the already-present one. No-op off.
+	defer func() {
+		chownForCH(filepath.Dir(d.NodePath))
+		chownForCH(d.NodePath)
+	}()
 	want := unix.Mkdev(d.Major, d.Minor)
 	var st unix.Stat_t
 	if err := unix.Stat(d.NodePath, &st); err == nil {

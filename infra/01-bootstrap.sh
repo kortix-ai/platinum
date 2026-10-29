@@ -179,6 +179,12 @@ log "6/10 platinum system user"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
 usermod -a -G kvm platinum || true
 ok "user 'platinum' present (in kvm group)"
+# ── BEGIN ch-uid (PT_CH_UID dedicated Cloud Hypervisor user) ──────────────────
+# Self-contained block (another change edits nearby). Create the unprivileged
+# user CH runs as when host.env carries PT_CH_UID; harmless when it does not.
+CH_VMM_SETUP="$(dirname "$0")/scripts/ensure-ch-vmm-user.sh"
+[ -f "$CH_VMM_SETUP" ] && { bash "$CH_VMM_SETUP" || warn "ch-vmm user setup failed"; }
+# ── END ch-uid ───────────────────────────────────────────────────────────────
 
 # root's subordinate ids for template builds whose package-install chroot runs
 # in a user namespace (PT_BUILD_USERNS=1). Inert until that flag is set. The

@@ -1237,6 +1237,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return err
 	}
+	// CH (already running as the PT_CH_UID user) WRITES the memory image into
+	// this dir, so it must own it — the jail chown at launch predates this dir.
+	chownForCH(snapDir)
 
 	t := time.Now()
 	// ch-remote talks to CH over its API socket; CombinedOutput() blocks until
