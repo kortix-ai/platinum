@@ -57,6 +57,19 @@ class InlineExecutor:
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_latency_distribution_preserves_empty_sparse_and_interpolated_tails(self):
+        cases = [
+            ([], {"n": 0, "p50": None, "p90": None, "p99": None, "max": None}),
+            ([6.75], {"n": 1, "p50": 6.8, "p90": 6.8, "p99": 6.8, "max": 6.8}),
+            ([9.0, 1.0, 4.0, 2.0], {"n": 4, "p50": 3.0, "p90": 7.5, "p99": 8.9, "max": 9.0}),
+            ([0] * 99 + [10000], {"n": 100, "p50": 0.0, "p90": 0.0, "p99": 100.0, "max": 10000}),
+        ]
+        for values, expected in cases:
+            with self.subTest(samples=len(values)):
+                original = list(values)
+                self.assertEqual(lk.dist(values), expected)
+                self.assertEqual(values, original)
+
     def test_saturation_keeps_every_arrival_without_product_errors(self):
         now = [100.0]
 

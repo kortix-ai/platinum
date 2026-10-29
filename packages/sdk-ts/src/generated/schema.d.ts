@@ -1502,6 +1502,8 @@ export interface components {
             createdAt: string;
             startedAt?: string | null;
             stoppedAt?: string | null;
+            /** @description Whether the latest stop saved memory. true=the next start resumes memory and processes, false=the stop saved only the disk and the next start cold-boots it (every process is gone), null=unknown (the sandbox has not stopped since it last ran, or its host does not report it). */
+            memory_saved?: boolean | null;
             deletedAt?: string | null;
             /** @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH. */
             autoResume?: boolean;

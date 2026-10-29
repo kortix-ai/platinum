@@ -133,6 +133,8 @@ type chunkWriter struct {
 	ctx context.Context
 	res ChunkedResult
 
+	// mu guards refs, gone, claimed and stored: the uploads write refs
+	// and stored while the planner runs.
 	mu      sync.Mutex
 	refs    map[int]ChunkRef // plan chunk -> where it is stored
 	pending []int
@@ -198,6 +200,11 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 		}
 		return cw.upErrNow()
 	}
+	// The plan stops with the write, and each segment it lays out is
+	// progress: a retry whose chunks are all Known stores nothing while it
+	// plans, and is still at work.
+	in.Ctx = cw.ctx
+	in.Progress = func() { Progressed(cw.ctx) }
 	plan, err := PlanChunks(in)
 	cw.res.PlanDur = time.Since(t0)
 	if err != nil {
@@ -205,12 +212,16 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 	}
 	cw.plan = plan
 	cw.res.Plan = plan.Stats
+	// Packs sealed while planning are still uploading, and each sets the
+	// refs of its chunks when it is stored: refs only ever under mu.
+	cw.mu.Lock()
 	for i, c := range plan.Chunks {
 		if c.Inherited {
 			cw.refs[i] = c.Ref
 			cw.res.DedupChunks++
 		}
 	}
+	cw.mu.Unlock()
 	if err := cw.flushBatch(); err != nil {
 		return err
 	}
@@ -241,7 +252,8 @@ func (cw *chunkWriter) upErrNow() error {
 }
 
 // flushBatch reuses what an earlier try stored, asks the catalog about the
-// rest of the batch, and packs what is this write's to store.
+// rest of the batch, and packs what is this write's to store. A batch that
+// gets here resolved is progress, whatever resolved it.
 func (cw *chunkWriter) flushBatch() error {
 	batch := cw.batch
 	cw.batch, cw.batchBytes = nil, 0
@@ -277,7 +289,11 @@ func (cw *chunkWriter) flushBatch() error {
 			cw.addToPack(c.idx, c.sha, c.raw)
 		}
 	}
-	return cw.upErrNow()
+	if err := cw.upErrNow(); err != nil {
+		return err
+	}
+	Progressed(cw.ctx)
+	return nil
 }
 
 // claim asks the catalog about chunks; anything it cannot answer is this

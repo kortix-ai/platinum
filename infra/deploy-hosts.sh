@@ -218,7 +218,13 @@ for H in "${HOSTS[@]}"; do
     # is already staged, in place, keeping the bzImage beside it, so a roll is
     # all an existing host needs. Idempotent, and never fatal: a host that
     # cannot decompress keeps booting the bzImage exactly as before.
-    if [ -f /var/platinum/data/templates/_kernel/vmlinux ]; then
+    #
+    # sudo test, not [ -f ]: this runs as the deploy user, and on hosts whose
+    # /var/platinum is 0750 that user cannot see the file, so the check was
+    # false and the bzImage stayed. Prod 2026-10-28: 3 of 5 hosts still booted
+    # it on every roll since 09-15; guest-ready 1,280 vs 1,008 ms p50 for the
+    # same template once converted.
+    if sudo test -f /var/platinum/data/templates/_kernel/vmlinux; then
       if sudo file -b /var/platinum/data/templates/_kernel/vmlinux | grep -q '^ELF'; then
         echo \"    guest kernel: already an ELF vmlinux\"
       else

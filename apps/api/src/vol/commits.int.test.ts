@@ -607,7 +607,11 @@ dbTest('a commit carrying removed copies is merged even with the base\'s image, 
   const { submitCommit } = await import('./commits');
   const v = await volume();
   await pg`UPDATE volumes SET sync_mode = 'drive' WHERE id = ${v.id}`;
+  // Its row at '/': dispatch reads the given through it, and a root mount
+  // is given nothing removed copies are checked against.
   const mount = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, generation, base_commit_id, mounted_commit_id, state, unmounted_at)
+           VALUES (${mount}, ${v.id}, ${orgId}, ${'sbx_' + mount.slice(3)}, '/', 1, ${v.head}, NULL, 'unmounted', now())`;
   const base = newCommitId();
   await commit(v.id, { id: base, baseId: v.head, mountId: mount });
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state) VALUES (${newMergeJobId()}, ${v.id}, ${base}, '', 'done')`;

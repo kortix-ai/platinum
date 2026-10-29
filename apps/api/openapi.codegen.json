@@ -1054,6 +1054,13 @@
               "null"
             ]
           },
+          "memory_saved": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the latest stop saved memory. true=the next start resumes memory and processes, false=the stop saved only the disk and the next start cold-boots it (every process is gone), null=unknown (the sandbox has not stopped since it last ran, or its host does not report it)."
+          },
           "deletedAt": {
             "type": [
               "string",

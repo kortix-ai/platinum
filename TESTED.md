@@ -145,17 +145,17 @@ tenant breach).
 | G7c | major | warm-fork (kortix) stopped-evac loops failing every cycle (no S3 refs, no x-DC transport) | only evac sandboxes with snap_refs_rootfs+mem keys (reconciler.ts) | by-construction |
 | G8 | major | recovered VMs (post host-agent restart) had no death-watcher → TAP/IP/GPU leak on later CH death (the update path) | PID-poll watcher (watchCHByPid) for re-adopted CH + shared releaseDeadVM (main.go) | **T12 PASS** — killed recovered CH → "died (recovered pid=…)→releasing", TAP gone, CP failed-start |
 | C4/G3 | catastrophic (narrow) | redelivered delete_dir RemoveAll's a dir the sandbox round-tripped back to (A→B→A) → data loss | stamp delete_dir w/ notAfterMs; host-agent skips RemoveAll if rootfs.ext4 was re-materialized after (main.go + migration.ts) | **T3 PASS** — stale delete (notAfter<rootfs mtime) → "SKIPPED (round-trip guard)"; real migrate → dir cleaned |
+| C6 | major | DELETE during migrate: post-claim writes ignored the tombstone → flip to target, `sandbox.start` queued there (or rollback start on source) for a deleted sandbox | every migrateSandbox write after the claim requires `deleted_at IS NULL`; the flip re-checks it under the row lock DELETE also takes; 'starting' + start commit in one tx; a deleted row aborts with no rollback and a guarded `delete_dir` for the copy DELETE could not see (migration.ts; /resume hand-off in sandboxes.ts). DELETE itself unchanged — it never refuses an in-flight state | **migration.delete-race.int.test.ts** — before/after flip, stopped, via /resume; 4/4 fail on the old code |
 
 ### RESIDUAL RISK — tracked, NOT yet fixed (each has a backstop + a fix plan)
 | ID | Sev | Hazard | Backstop (why not on fire) | Fix plan |
 |---|---|---|---|---|
 | G9 | major | migrate doesn't reserveCapacity on target → overcommit/stampede window | start-on-target capacity gate (#24) refuses + non-destructive rollback | reserveCapacity before flip, release on rollback (migration.ts) |
-| — | major | DELETE during migrate (no row lock on DELETE path) | the migrate atomic claim narrows it; rare | atomic-claim the DELETE handler too, exclude 'migrating' |
 | — | hazardous | host-loss failover doesn't replay egress / pin region | rare (host loss); egress replay shipped for migrate, not failover | thread metadata.egress + region into reconciler failover schedule() |
 | — | minor | leftover `migratingSince`/`maintenance` metadata cruft after success | cosmetic; overwritten next migrate; sweep only acts on live state | optional metadata cleanup on success |
 
 ### Requirements → test traceability (SR = safety requirement)
-SR-1 no cross-tenant image (T1✓) · SR-2 ≤1 live host/sbx (G2 by-construction; fault-inject delete✓) · SR-3 never delete only copy (G3✓, T3) · SR-4 no stuck 'migrating' (G4✓) · SR-5 egress survives migrate (G5✓; failover residual) · SR-6 migrate admin-only/audited (G6✓) · SR-7 concurrent lifecycle safe (C2✓; DELETE residual) · SR-8 drain monotonic, no doomed loop (G7c✓) · SR-9 one bad row ≠ cycle abort (G7a, T9✓) · SR-10 force-stop excludes pool/builder + no-target (G7b✓) · SR-11 recovered-VM watcher (G8✓, T12) · SR-13 no target overcommit (G9 residual, #24 backstop).
+SR-1 no cross-tenant image (T1✓) · SR-2 ≤1 live host/sbx (G2 by-construction; fault-inject delete✓) · SR-3 never delete only copy (G3✓, T3) · SR-4 no stuck 'migrating' (G4✓) · SR-5 egress survives migrate (G5✓; failover residual) · SR-6 migrate admin-only/audited (G6✓) · SR-7 concurrent lifecycle safe (C2✓; DELETE-during-migrate C6✓) · SR-8 drain monotonic, no doomed loop (G7c✓) · SR-9 one bad row ≠ cycle abort (G7a, T9✓) · SR-10 force-stop excludes pool/builder + no-target (G7b✓) · SR-11 recovered-VM watcher (G8✓, T12) · SR-13 no target overcommit (G9 residual, #24 backstop).
 
 ## Ledger
 

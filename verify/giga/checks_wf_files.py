@@ -47,7 +47,7 @@ ATOMIC_COUNTERS = (
     "atomic_mixed_reads", "atomic_unexpected_reads", "atomic_stale_reads",
     "atomic_read_failures", "atomic_write_failures", "atomic_http_failures",
     "atomic_timeouts", "atomic_transport_failures", "atomic_response_failures",
-    "atomic_concurrency_failures", "atomic_worker_failures",
+    "atomic_concurrency_failures", "atomic_worker_failures", "atomic_worker_cancellations",
     "atomic_workers_joined", "atomic_final_checkpoints",
 )
 
@@ -551,7 +551,7 @@ def _atomic_workers(ctx, sid, path, patterns, *, write_limit=24, reads_per_reade
     Reader offers follow actual admitted write dispatches, four per reader/write
     with the default limits. Writers never wait for reader progress or acknowledgements.
     """
-    from dynamic_cases import Guard
+    from dynamic_cases import Guard, Incomplete
     if not (1 <= write_limit <= 24 and 1 <= reads_per_reader <= 96
             and 0 < duration <= 30 and 0 < request_timeout <= 8):
         raise ValueError("atomic worker limits exceed the bounded fixture")
@@ -627,7 +627,14 @@ def _atomic_workers(ctx, sid, path, patterns, *, write_limit=24, reads_per_reade
                 # Seed is A, so the first replacement must be B.
                 request(trace, operation, (index + 1) % 2 if operation == "write" else None)
         except Exception as e:  # noqa: BLE001 — surface worker faults, never lose them in a thread
-            errors.append(f"{operation} worker: {type(e).__name__}: {e}")
+            run_stop = getattr(ctx, "stop", None)
+            if (isinstance(e, Incomplete) and e.category == "cancelled"
+                    and run_stop is not None and run_stop.is_set()):
+                # Only the coordinator's stop is incomplete. Local worker faults
+                # and exhausted request/admission budgets remain failures.
+                errors.append(e)
+            else:
+                errors.append(f"{operation} worker: {type(e).__name__}: {e}")
             stop.set()
         finally:
             if operation == "write":
@@ -666,13 +673,16 @@ def _atomic_evaluate(ctx, sid, writes, reads, worker_errors=()):
     An old inode opened during replacement is legal. A body is stale only when
     its pattern is impossible throughout that read's request interval.
     """
+    from dynamic_cases import Incomplete
+    cancellations = [e for e in worker_errors if isinstance(e, Incomplete) and e.category == "cancelled"]
+    details = [e for e in worker_errors if not (isinstance(e, Incomplete) and e.category == "cancelled")]
     ctx.metric("atomic_write_attempts", len(writes))
     ctx.metric("atomic_read_attempts", len(reads))
-    ctx.metric("atomic_worker_failures", len(worker_errors))
+    ctx.metric("atomic_worker_failures", len(details))
+    ctx.metric("atomic_worker_cancellations", len(cancellations))
     successful_writes = [row for row in writes if row["kind"] == "valid"]
     ctx.metric("atomic_write_successes", len(successful_writes))
     ctx.metric("atomic_read_successes", sum(row.get("status") == 200 for row in reads))
-    details = list(worker_errors)
     for operation, rows in (("write", writes), ("read", reads)):
         for row in rows:
             elapsed = row.get("wall_ms", (row["end"] - row["start"]) * 1000)
@@ -725,9 +735,11 @@ def _atomic_evaluate(ctx, sid, writes, reads, worker_errors=()):
     ctx.metric("atomic_overlap_reads", len(overlapping_reads))
     ctx.metric("atomic_overlap_writes", len(overlapping_writes))
     ctx.metric("atomic_overlap_ms", overlap * 1000)
+    run_stop = getattr(ctx, "stop", None)
+    cancelled = bool(cancellations) or (run_stop is not None and run_stop.is_set())
     enough = (len(valid) >= 8 and len(overlapping_reads) >= 8 and len(overlapping_writes) >= 4
               and ctx.metrics["atomic_pattern_a_reads"] >= 2 and ctx.metrics["atomic_pattern_b_reads"] >= 2)
-    if not enough:
+    if not enough and not cancelled:
         ctx.metric("atomic_concurrency_failures", 1)
         details.append(f"insufficient real overlap: {len(valid)} valid reads, "
                        f"{len(overlapping_reads)} overlapping reads/{len(overlapping_writes)} writes, "
@@ -739,6 +751,10 @@ def _atomic_evaluate(ctx, sid, writes, reads, worker_errors=()):
         _increment(ctx, "verification_failures")
         _increment(ctx, "read_failures", ctx.metrics["atomic_read_failures"])
         raise Fail("atomic visibility not proved: " + "; ".join(details[:6]))
+    if cancelled:
+        # Every observed byte/request/worker failure above wins over cancellation.
+        # An interrupted oracle cannot reach its durability checkpoints or pass.
+        raise cancellations[0] if cancellations else Incomplete("cancelled")
 
 
 def _atomic_finish(ctx, sid, root, manifest, final):

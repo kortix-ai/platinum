@@ -1,81 +1,249 @@
 package volimg
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 )
 
 // MaxPathLen is the longest path an index holds (CleanPath).
 const MaxPathLen = 4096
 
-// MaxWalkPathBytes caps the path bytes one walk of an image may keep. A walk
-// builds each path from its parent's, so the guest that wrote the image picks
-// the cost: a chain of N one-letter directories costs N² bytes, and a few
-// million files under a 4 KiB-deep directory cost gigabytes. Only the paths a
-// walk keeps are charged: a full index keeps every path, a delta (and its
-// full-rescan fallback, which diffs directory by directory) keeps only the
-// paths that changed. A walk holds a few times its path bytes while it runs.
+// A walk keeps every path it emits until the index pages are written, and
+// each kept path costs far more than its bytes: the entry, its op, the
+// sorted and deduplicated copies BuildIndex makes and the encoded pages.
+// Measured as the peak heap of FullIndex and BuildIndex, a kept path of n
+// bytes costs about walkEntryBytes + walkPathFactor*n: 1.46 KB a path for an
+// image of 3 million files under pnpm-style paths of 136 bytes, 1.0 KB at
+// 60-byte paths and 1.5 KB at 200 (2 million synthetic entries).
+const (
+	walkEntryBytes = 900
+	walkPathFactor = 4
+)
+
+// walkCost is what keeping one path of n bytes is charged.
+func walkCost(n int) int64 { return walkEntryBytes + walkPathFactor*int64(n) }
+
+// MinWalkBytes is the least one walk of an image may hold (the budget of a
+// host whose memory is unknown or small). A walk builds each path from its
+// parent's, so the guest that wrote the image picks the cost: a chain of N
+// one-letter directories costs N² bytes, and millions of files cost
+// gigabytes. Only the paths a walk keeps are charged: a full index keeps
+// every path, a delta (and its full-rescan fallback, which diffs directory
+// by directory) keeps only the paths that changed.
 //
-// 1 GiB is about ten million paths of 100 bytes. 256 MiB (the cap before)
-// was 2.7 million: a development box with a few pnpm worktrees, their store
-// and Docker's data (4.2 million files, 2026-10-27) outgrew it and its root
-// disk stopped saving.
-const MaxWalkPathBytes = 1 << 30
+// 12 GiB is about eight million paths of 136 bytes (the mean measured on
+// pnpm-style trees), what the earlier cap of 1 GiB of path bytes let
+// through. That cap counted path bytes only, the same on every host: it let
+// ten times the memory through for short paths and stopped long ones early,
+// so prod hosts with hundreds of GiB failed the commits of a volume of 4.2
+// million files for days (2026-10).
+const MinWalkBytes = 12 << 30
 
-// maxWalkPathBytes is the cap in force: MaxWalkPathBytes unless
-// SetMaxWalkPathBytes (the host's PT_VOL_WALK_MAX_PATH_MIB) or a test set it.
-var maxWalkPathBytes atomic.Int64
+// walkMemoryShare: a host lets its walks hold this share of its memory
+// (SetWalkMemory), never less than MinWalkBytes. It is one pool: the walks
+// that run at once (every mount's commit indexes on its own, the late index
+// runs two) share it rather than each taking it.
+const walkMemoryShare = 8
 
-func init() { maxWalkPathBytes.Store(MaxWalkPathBytes) }
+// smallWalkBytes is what a walk holds before the pool or the host's spare
+// memory can refuse it: a commit that changed a few thousand paths is never
+// held up by a large walk running beside it.
+const smallWalkBytes = 256 << 20
 
-// SetMaxWalkPathBytes sets the cap for walks that start from now on; n <= 0
-// restores MaxWalkPathBytes.
-func SetMaxWalkPathBytes(n int64) {
-	if n <= 0 {
-		n = MaxWalkPathBytes
-	}
-	maxWalkPathBytes.Store(n)
+var (
+	// maxWalkBytes is the most one walk may hold, past which its tree is
+	// too large (ErrWalkTooLarge): MinWalkBytes unless SetWalkMemory,
+	// SetMaxWalkBytes (the host's PT_VOL_WALK_MAX_MIB) or a test set it.
+	maxWalkBytes atomic.Int64
+	// walkPool is what the held walks (WithWalkHold) hold between them, and
+	// walkHeld what they hold now.
+	walkPool atomic.Int64
+	walkHeld atomic.Int64
+	// walkSpare, when set, reads the memory the host can spare now
+	// (MemAvailable); a walk may hold half of what it read when it started.
+	walkSpare atomic.Pointer[func() int64]
+)
+
+func init() {
+	maxWalkBytes.Store(MinWalkBytes)
+	walkPool.Store(MinWalkBytes)
 }
 
-// ErrWalkTooLarge fails a walk whose paths would outgrow MaxWalkPathBytes.
+// SetWalkMemory sizes the budget of walks that start from now on to a host
+// with total bytes of memory: an eighth of it, at least MinWalkBytes, for
+// one walk and for all the held walks together. A 377 GiB host indexes
+// about 28 million paths of 200 bytes.
+func SetWalkMemory(total int64) int64 {
+	n := WalkMemoryBytes(total)
+	SetMaxWalkBytes(n)
+	return n
+}
+
+// WalkMemoryBytes is the budget SetWalkMemory sets for a host with total
+// bytes of memory.
+func WalkMemoryBytes(total int64) int64 { return max(int64(MinWalkBytes), total/walkMemoryShare) }
+
+// SetMaxWalkBytes sets the budget (one walk's and the pool's) for walks that
+// start from now on; n <= 0 restores MinWalkBytes.
+func SetMaxWalkBytes(n int64) {
+	if n <= 0 {
+		n = MinWalkBytes
+	}
+	maxWalkBytes.Store(n)
+	walkPool.Store(n)
+}
+
+// MaxWalkBytes returns the budget in force.
+func MaxWalkBytes() int64 { return maxWalkBytes.Load() }
+
+// SetWalkSpare sets what reads the memory the host can spare now (0 when
+// unknown); nil stops reading it.
+func SetWalkSpare(f func() int64) {
+	if f == nil {
+		walkSpare.Store(nil)
+		return
+	}
+	walkSpare.Store(&f)
+}
+
+// ErrWalkTooLarge fails a walk whose paths would outgrow its budget.
 var ErrWalkTooLarge = errors.New("volimg: the volume's tree is too large to index")
 
-// PathBudget bounds the paths one image walk builds. Join refuses a path the
-// index cannot hold before allocating it, so nothing below it is walked
-// either, and fails the walk once the total would pass MaxWalkPathBytes.
-type PathBudget struct {
-	used    int64
-	limit   int64
-	Skipped int // paths over MaxPathLen that were not built
+// ErrWalkBusy fails a walk the host cannot spare the memory for now: the
+// other walks hold the pool, or the host has little memory free. Unlike
+// ErrWalkTooLarge the tree may well fit; a retry once they finish indexes it.
+var ErrWalkBusy = errors.New("volimg: no memory to spare for the index walk now")
+
+// A WalkHold is what one index build holds in the host's pool: the paths of
+// its walks and the pages it writes, given back together when the build is
+// done with them (WithWalkHold).
+type WalkHold struct{ used atomic.Int64 }
+
+type walkHoldKey struct{}
+
+// WithWalkHold returns ctx carrying a new hold: the walks (BuildDelta,
+// FullIndex) and the page writes (BuildIndex) under it charge the
+// host's pool, and release gives it all back.
+func WithWalkHold(ctx context.Context) (context.Context, func()) {
+	h := &WalkHold{}
+	var once sync.Once
+	return context.WithValue(ctx, walkHoldKey{}, h), func() {
+		once.Do(func() { walkHeld.Add(-h.used.Swap(0)) })
+	}
 }
 
-// NewPathBudget returns the budget for one walk.
-func NewPathBudget() *PathBudget { return &PathBudget{limit: maxWalkPathBytes.Load()} }
+func holdOf(ctx context.Context) *WalkHold {
+	h, _ := ctx.Value(walkHoldKey{}).(*WalkHold)
+	return h
+}
 
-// Charge counts the bytes of a path the walk keeps without building it (one
-// it already holds, from the base index): it fails the walk like Join.
-func (b *PathBudget) Charge(n int) error {
-	if b.used += int64(n); b.used > b.limit {
-		return fmt.Errorf("%w: over %d MiB of paths", ErrWalkTooLarge, b.limit>>20)
+// charge adds n bytes to the hold, and fails with ErrWalkBusy once the held
+// walks together pass the pool. A nil hold is not pooled.
+func (h *WalkHold) charge(n int64) error {
+	if h == nil {
+		return nil
+	}
+	used := h.used.Add(n)
+	if held := walkHeld.Add(n); used > smallWalkBytes && held > walkPool.Load() {
+		return fmt.Errorf("%w: the host's index walks hold %d MiB of %d MiB", ErrWalkBusy, held>>20, walkPool.Load()>>20)
 	}
 	return nil
 }
 
-// Join returns dir/name. ok is false for a path over MaxPathLen, which the
-// caller skips together with its subtree; err is ErrWalkTooLarge once the
-// walk has built more than its budget.
-func (b *PathBudget) Join(dir, name string) (p string, ok bool, err error) {
-	n := len(dir) + len(name)
-	if dir != "" {
-		n++
+func (h *WalkHold) release(n int64) {
+	if h != nil && n > 0 {
+		h.used.Add(-n)
+		walkHeld.Add(-n)
 	}
-	if n > MaxPathLen {
+}
+
+// ChargeHeld counts n bytes an index build under ctx's hold keeps beside its
+// paths (the pages it encodes): it fails with ErrWalkBusy like a walk.
+func ChargeHeld(ctx context.Context, n int64) error { return holdOf(ctx).charge(n) }
+
+// PathBudget bounds the paths one image walk keeps. Join refuses a path the
+// index cannot hold before allocating it, so nothing below it is walked
+// either, and fails the walk once what it keeps would pass the budget.
+type PathBudget struct {
+	used    int64
+	limit   int64
+	spare   int64 // past this the host cannot spare it: ErrWalkBusy (0: no bound)
+	kept    int
+	hold    *WalkHold
+	Skipped int // paths over MaxPathLen that were not built
+}
+
+// NewPathBudget returns the budget for one walk, held in no pool.
+func NewPathBudget() *PathBudget { return newPathBudget(context.Background()) }
+
+// newPathBudget returns the budget for one walk, charged to ctx's hold. A
+// walk may hold half the memory the host could spare when it started.
+func newPathBudget(ctx context.Context) *PathBudget {
+	b := &PathBudget{limit: maxWalkBytes.Load(), hold: holdOf(ctx)}
+	if f := walkSpare.Load(); f != nil {
+		if n := (*f)() / 2; n > 0 {
+			b.spare = max(n, smallWalkBytes)
+		}
+	}
+	return b
+}
+
+// drop gives back what the walk was charged, once the paths it kept are let
+// go (a delta that starts over as a full diff).
+func (b *PathBudget) drop() {
+	b.hold.release(b.used)
+	b.used, b.kept = 0, 0
+}
+
+// Charge counts a path of n bytes the walk keeps without building it (one
+// it already holds, from the base index): it fails the walk like Join.
+func (b *PathBudget) Charge(n int) error {
+	b.kept++
+	c := walkCost(n)
+	b.used += c
+	herr := b.hold.charge(c) // the hold always counts what b.used does
+	if b.used > b.limit {
+		return fmt.Errorf("%w: over %d MiB for %d paths", ErrWalkTooLarge, b.limit>>20, b.kept)
+	}
+	if b.spare > 0 && b.used > b.spare {
+		return fmt.Errorf("%w: %d paths hold %d MiB, the host could spare %d MiB", ErrWalkBusy, b.kept, b.used>>20, b.spare>>20)
+	}
+	return herr
+}
+
+// joinLen is the length of dir/name.
+func joinLen(dir, name string) int {
+	if dir == "" {
+		return len(name)
+	}
+	return len(dir) + 1 + len(name)
+}
+
+// Fits reports whether dir/name is short enough for the index, without
+// building or charging it: a walk that only compares a path, and keeps it
+// only when it changed, charges it then. A path that does not fit is skipped
+// with its subtree (and counted in Skipped).
+func (b *PathBudget) Fits(dir, name string) bool {
+	if joinLen(dir, name) > MaxPathLen {
 		b.Skipped++
+		return false
+	}
+	return true
+}
+
+// Join returns dir/name, charged as kept. ok is false for a path over
+// MaxPathLen, which the caller skips together with its subtree; err is
+// ErrWalkTooLarge once the walk keeps more than its budget. Both are
+// decided before the path is built.
+func (b *PathBudget) Join(dir, name string) (p string, ok bool, err error) {
+	if !b.Fits(dir, name) {
 		return "", false, nil
 	}
-	if b.used += int64(n); b.used > b.limit {
-		return "", false, fmt.Errorf("%w: over %d MiB of paths", ErrWalkTooLarge, b.limit>>20)
+	if err := b.Charge(joinLen(dir, name)); err != nil {
+		return "", false, err
 	}
 	return Join(dir, name), true, nil
 }

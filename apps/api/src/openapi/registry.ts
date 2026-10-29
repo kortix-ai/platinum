@@ -321,6 +321,7 @@ export const COMPONENTS: Record<string, JSON> = {
       createdAt: { type: 'string' },
       startedAt: { type: ['string', 'null'] },
       stoppedAt: { type: ['string', 'null'] },
+      memory_saved: { type: ['boolean', 'null'], description: 'Whether the latest stop saved memory. true=the next start resumes memory and processes, false=the stop saved only the disk and the next start cold-boots it (every process is gone), null=unknown (the sandbox has not stopped since it last ran, or its host does not report it).' },
       deletedAt: { type: ['string', 'null'] },
       autoResume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.' },
       volume_mounts: { type: 'array', items: ref('VolumeMount'), description: 'Present when Volumes are enabled for the org.' },

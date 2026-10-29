@@ -2416,3 +2416,140 @@ async fn a_silent_computer_is_dropped_from_the_list() {
     assert!(t.elapsed() >= 3 * COMPUTER_QUIET - Duration::from_millis(500));
     hold.abort();
 }
+
+/// `ptxp rename` of a linked machine: the daemon takes the new name in
+/// place. Its files move under it, the pin and the record follow, and a
+/// forwarded port and an open terminal carry on through it.
+#[tokio::test]
+async fn a_rename_rekeys_the_link_and_drops_nothing() {
+    use super::daemon::{at, rekey, running_at, Keys};
+    let rig = agent_rig().await;
+    let box_port = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path();
+    // The daemon as `run` leaves it under `main2`.
+    let s = session(Path::new("/"), LinkPolicy::default());
+    s.set_label("main2");
+    let _ = s.state_file.set(at(cfg, "main2", "json"));
+    let _ = s.ports_file.set(at(cfg, "main2", "ports"));
+    let lock = Pidlock::acquire(&at(cfg, "main2", "pid")).unwrap().unwrap();
+    for (ext, body) in [("build", "b1"), ("id", "sbx_1"), ("log", "older lines\n"), ("clean", "{}")] {
+        std::fs::write(at(cfg, "main2", ext), body).unwrap();
+    }
+    std::fs::write(cfg.join("primary"), "main2\n").unwrap();
+    std::fs::write(cfg.join("default-box"), "main2\n").unwrap();
+    s.set_transport(Some(transport(rig.addr, SECRET)));
+    let channels = s.spawn_channels();
+    let (l, token, ep) = super::term::bind(&at(cfg, "main2", "term")).await.unwrap();
+    let t: ptxp_api::ws::LinkTerm = serde_json::from_slice(&std::fs::read(at(cfg, "main2", "term")).unwrap()).unwrap();
+    let serving = tokio::spawn(super::term::serve(s.clone(), l, token));
+    let keys = Mutex::new(Keys { lock, endpoint: Some(ep) });
+    // A forwarded port and an open terminal.
+    *rig.ports.lock().unwrap() = vec![box_port];
+    let local = wait_forwarded(&s, box_port).await;
+    let mut ws = open_term(&t, &t.token, "").await.unwrap();
+    ws.send(Message::Text("echo before-$((40+2))\n".into())).await.unwrap();
+    until_out(&mut ws, "before-42").await;
+
+    assert!(rekey(&s, &keys, cfg, "marko", Some("b1"), "sbx_1"));
+
+    assert_eq!(s.label(), "marko");
+    assert!(running_at(&at(cfg, "marko", "pid")), "the lock is held under the new name");
+    assert!(!at(cfg, "main2", "pid").exists() && !at(cfg, "main2", "build").exists(), "nothing left under the old name");
+    for ext in ["term", "json", "log", "clean", "id"] {
+        assert!(at(cfg, "marko", ext).exists() && !at(cfg, "main2", ext).exists(), "link-*.{ext} moved");
+    }
+    assert_eq!(std::fs::read_to_string(at(cfg, "marko", "log")).unwrap(), "older lines\n", "the log carries on");
+    assert_eq!(std::fs::read_to_string(at(cfg, "marko", "build")).unwrap(), "b1");
+    assert_eq!(std::fs::read_to_string(at(cfg, "marko", "id")).unwrap(), "sbx_1");
+    assert_eq!(std::fs::read_to_string(cfg.join("primary")).unwrap().trim(), "marko");
+    assert_eq!(std::fs::read_to_string(cfg.join("default-box")).unwrap().trim(), "marko");
+    let table: super::table::Table = serde_json::from_slice(&std::fs::read(at(cfg, "marko", "json")).unwrap()).unwrap();
+    assert_eq!(table.box_name, "marko", "the table says the new name");
+    // The endpoint file is the same listener: a new window finds it there.
+    let moved: ptxp_api::ws::LinkTerm = serde_json::from_slice(&std::fs::read(at(cfg, "marko", "term")).unwrap()).unwrap();
+    assert_eq!((moved.port, moved.token.as_str()), (t.port, t.token.as_str()));
+
+    // The open terminal is the same shell.
+    ws.send(Message::Text("echo after-$((40+3))\n".into())).await.unwrap();
+    until_out(&mut ws, "after-43").await;
+    // The forwarded port still carries bytes, on the same local port.
+    assert_eq!(s.table().row(box_port).map(|r| r.local_port), Some(local));
+    let mut c = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    c.write_all(b"ping").await.unwrap();
+    let mut got = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), c.read_exact(&mut got)).await.expect("echoed in time").unwrap();
+    assert_eq!(&got, b"ping");
+    // A new window opens on the moved endpoint.
+    let mut ws2 = open_term(&moved, &moved.token, "").await.unwrap();
+    ws2.send(Message::Text("echo second-$((1+1))\n".into())).await.unwrap();
+    until_out(&mut ws2, "second-2").await;
+
+    // Renamed again while another daemon holds the name: this one stands down.
+    let other = Pidlock::acquire(&at(cfg, "taken", "pid")).unwrap().unwrap();
+    assert!(!rekey(&s, &keys, cfg, "taken", Some("b1"), "sbx_1"));
+    assert_eq!(s.label(), "marko");
+    drop(other);
+    serving.abort();
+    channels.iter().for_each(|c| c.abort());
+}
+
+#[test]
+fn the_daemons_files_are_the_api_paths() {
+    use super::daemon::at;
+    let d = ptxp_api::paths::config_dir();
+    assert_eq!(at(&d, "m", "pid"), ptxp_api::paths::link_pid("m"));
+    assert_eq!(at(&d, "m", "log"), ptxp_api::paths::link_log("m"));
+    assert_eq!(at(&d, "m", "ports"), ptxp_api::paths::link_ports("m"));
+    assert_eq!(at(&d, "m", "clean"), ptxp_api::paths::link_clean("m"));
+    assert_eq!(at(&d, "m", "term"), ptxp_api::paths::link_term("m"));
+    assert_eq!(at(&d, "m", "id"), ptxp_api::paths::link_id("m"));
+    assert_eq!(at(&d, "m", "json"), super::table::path("m"));
+    assert_eq!(at(&d, "m", "build"), super::daemon::build_file("m"));
+}
+
+#[test]
+fn a_reexec_runs_under_the_name_it_has_now() {
+    use std::ffi::OsString;
+    let args = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+    assert_eq!(super::daemon::reexec_args(args(&["link", "main2", "--daemon"]), "main2", "marko"), args(&["link", "marko", "--daemon"]));
+    assert_eq!(super::daemon::reexec_args(args(&["--lane", "dev", "link", "main2", "--daemon"]), "main2", "main2"), args(&["--lane", "dev", "link", "main2", "--daemon"]));
+    assert_eq!(super::daemon::reexec_args(args(&["link", "--daemon"]), "main2", "x"), args(&["link", "--daemon"]), "only the name");
+}
+
+/// Only the case of the name changed (`marko` → `Marko`): on a disk that
+/// ignores case the daemon keeps its lock and renames its files in place;
+/// on one that does not, it is an ordinary re-key. Either way it carries on.
+#[tokio::test]
+async fn a_rename_in_case_only_keeps_the_link() {
+    use super::daemon::{at, rekey, running_at, Keys};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path();
+    let s = session(Path::new("/"), LinkPolicy::default());
+    s.set_label("marko");
+    let _ = s.state_file.set(at(cfg, "marko", "json"));
+    let lock = Pidlock::acquire(&at(cfg, "marko", "pid")).unwrap().unwrap();
+    std::fs::write(at(cfg, "marko", "id"), "sbx_1").unwrap();
+    let (_l, _t, ep) = super::term::bind(&at(cfg, "marko", "term")).await.unwrap();
+    let keys = Mutex::new(Keys { lock, endpoint: Some(ep) });
+    assert!(rekey(&s, &keys, cfg, "Marko", Some("b1"), "sbx_1"), "the link carries on");
+    assert_eq!(s.label(), "Marko");
+    assert!(running_at(&at(cfg, "Marko", "pid")));
+    let names: Vec<String> = std::fs::read_dir(cfg).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(names.iter().any(|n| n == "link-Marko.term") && names.iter().any(|n| n == "link-Marko.pid"), "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("link-marko.")), "{names:?}");
+}
+
+#[test]
+fn a_link_writes_the_machines_name_when_it_differs() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("box");
+    let script = daemon::name_script("marko").replace(ptxp_api::spec::BOX_NAME_FILE, &f.display().to_string());
+    std::fs::write(&f, "main2").unwrap();
+    let run = || std::process::Command::new("/bin/sh").arg("-c").arg(&script).status().unwrap();
+    assert!(run().success());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "marko");
+    assert!(run().success(), "the same name: nothing to do");
+    let n = std::process::Command::new("/bin/sh").arg("-n").arg("-c").arg(daemon::name_script("x")).status().unwrap();
+    assert!(n.success());
+}

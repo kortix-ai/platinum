@@ -70,11 +70,25 @@ func startScoped(sandboxID string, build func() *exec.Cmd, chLog *os.File) (*exe
 	}
 }
 
-// scopeTarget is the program a scope launcher execs: the argument after "--".
-// "" for a direct launch (no scope, nothing to confirm).
+// scopeTarget is the program a scope launcher ends up running: the argument
+// after "--", or, when that is the PT_CH_PRIVDROP setpriv, the program after
+// setpriv's own "--" (setpriv execs it in the same process within a millisecond,
+// so waiting to see setpriv itself would stall to scopeConfirmMax). "" for a
+// direct launch (no scope, nothing to confirm).
 func scopeTarget(args []string) string {
+	if len(args) == 0 || filepath.Base(args[0]) != "systemd-run" {
+		return ""
+	}
 	for i, a := range args {
 		if a == "--" && i+1 < len(args) {
+			if args[i+1] == setprivBinary {
+				for j := i + 2; j+1 < len(args); j++ {
+					if args[j] == "--" {
+						return args[j+1]
+					}
+				}
+				return ""
+			}
 			return args[i+1]
 		}
 	}

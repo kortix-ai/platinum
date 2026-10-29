@@ -276,12 +276,14 @@ pub async fn paste() -> anyhow::Result<String> {
     Ok(v.get("text").and_then(Value::as_str).unwrap_or("").to_string())
 }
 
-/// `PT_BOX`, else the name box setup wrote, else `box`.
+/// The name box setup wrote (a rename rewrites it), else `PT_BOX`, else
+/// `box`: a shell opened before a rename still has the old `PT_BOX`.
 pub(crate) fn box_name() -> String {
-    std::env::var("PT_BOX")
+    std::fs::read_to_string(ptxp_api::spec::BOX_NAME_FILE)
         .ok()
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| std::fs::read_to_string(ptxp_api::spec::BOX_NAME_FILE).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "box".into())
 }
 

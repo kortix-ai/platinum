@@ -387,8 +387,8 @@ dbTest('an exclusive mount commits without its index as a fast-forward, like a r
 async function mergeJob(vid: string, state: string, o: { superseded?: boolean; commandId?: string } = {}) {
   const side = newCommitId();
   const job = 'vj_' + side.slice(3);
-  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
-           VALUES (${side}, ${vid}, ${orgId}, null, false, 'side', 'system', ${sha('3')}, ${sha('4')}, 1073741824, true)`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, base_id, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${side}, ${vid}, ${orgId}, null, false, 'side', (SELECT head_commit_id FROM volumes WHERE id = ${vid}), 'system', ${sha('3')}, ${sha('4')}, 1073741824, true)`;
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state, superseded_at, command_id)
            VALUES (${job}, ${vid}, ${side}, '', ${state}, ${o.superseded ? new Date() : null}, ${o.commandId ?? null})`;
   return job;
