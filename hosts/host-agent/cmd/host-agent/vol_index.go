@@ -118,6 +118,11 @@ func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Dur
 type volIndexer struct{ st volimg.BlockStore }
 
 func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResult, error) {
+	// What the walk keeps and the pages it writes count in the host's pool
+	// of index memory until the build returns: the commits of every mount
+	// and the late index share it.
+	ctx, release := volimg.WithWalkHold(ctx)
+	defer release()
 	// With no base index the delta has nothing to be relative to: it would
 	// list only the changed inodes and drop every unchanged path. Such a
 	// commit indexes the whole filesystem instead.
@@ -142,7 +147,7 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	var stats volimg.DeltaStats
 	t0 := time.Now()
 	if base == nil {
-		if ops, err = volimg.FullIndex(fs, volimg.VidOf(r.CommitID)); err != nil {
+		if ops, err = volimg.FullIndexContext(ctx, fs, volimg.VidOf(r.CommitID)); err != nil {
 			return vold.IndexResult{}, fmt.Errorf("full index: %w", err)
 		}
 		stats.ChangedPaths = len(ops)
@@ -427,4 +432,33 @@ func volChangedFiles(ops []volimg.EntryOp) []vold.FileExtents {
 		out = append(out, fe)
 	}
 	return out
+}
+
+// volWalkBudget sizes the index walk budget of this process (volimg) from
+// host.env and the host's memory, and returns it. Walks also stop at half
+// the memory the host can spare when they start (ErrWalkBusy, retried).
+func volWalkBudget() int64 {
+	n := volWalkBytes(parseEnvInt("PT_VOL_WALK_MAX_MIB", 0), parseEnvInt("PT_VOL_WALK_MAX_PATH_MIB", 0), memTotalBytes())
+	volimg.SetMaxWalkBytes(n)
+	volimg.SetWalkSpare(memAvailableBytes)
+	return n
+}
+
+// volWalkPathFactor maps PT_VOL_WALK_MAX_PATH_MIB, the cap in path bytes
+// the budget replaced, onto the budget: a kept path costs about 16 times its
+// bytes at 64-byte paths, less for longer ones.
+const volWalkPathFactor = 16
+
+// volWalkBytes is the walk budget: PT_VOL_WALK_MAX_MIB as set, else an
+// eighth of the host's memory (volimg.WalkMemoryBytes). An old
+// PT_VOL_WALK_MAX_PATH_MIB, set to save a large tree, only ever raises it.
+func volWalkBytes(walkMiB, pathMiB int, memTotal int64) int64 {
+	if walkMiB > 0 {
+		return int64(walkMiB) << 20
+	}
+	n := volimg.WalkMemoryBytes(memTotal)
+	if pathMiB > 0 {
+		n = max(n, volWalkPathFactor*int64(pathMiB)<<20)
+	}
+	return n
 }

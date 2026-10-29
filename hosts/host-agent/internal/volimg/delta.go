@@ -59,7 +59,7 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 		return nil, st, err
 	}
 	d := &deltaRun{ctx: ctx, fs: fs, base: base, vid: vid, now: map[uint32]*Entry{}, emitted: map[string]bool{},
-		paths: NewPathBudget(), walked: map[uint32]string{}, rescannedAt: map[string]bool{}, hidden: hidden}
+		paths: newPathBudget(ctx), walked: map[uint32]string{}, rescannedAt: map[string]bool{}, hidden: hidden}
 	if len(cands) > 0 {
 		ents, err := fs.IGetN(cands)
 		if err != nil {
@@ -532,7 +532,8 @@ func (r blockRanges) has(b uint64) bool {
 // path budget (a full walk built every path first and outgrew it).
 func (d *deltaRun) fullDiff() error {
 	d.ops = d.ops[:0]
-	d.paths = NewPathBudget()
+	d.paths.drop()
+	d.paths = newPathBudget(d.ctx)
 	root, err := d.fs.Stat("")
 	if err != nil {
 		return err
@@ -928,6 +929,12 @@ func inodesInBlocks(g Geometry, blocks []uint64) []uint32 {
 // It builds the index of an image that has none (a canonical empty image, or
 // a rebuild).
 func FullIndex(fs *Volfs, vid [16]byte) ([]EntryOp, error) {
+	return FullIndexContext(context.Background(), fs, vid)
+}
+
+// FullIndexContext is FullIndex with its paths charged to ctx's hold
+// (WithWalkHold).
+func FullIndexContext(ctx context.Context, fs *Volfs, vid [16]byte) ([]EntryOp, error) {
 	root, err := fs.Stat("")
 	if err != nil {
 		return nil, err
@@ -940,7 +947,7 @@ func FullIndex(fs *Volfs, vid [16]byte) ([]EntryOp, error) {
 	}
 	stack := []item{{"", uint32(root.Ino)}}
 	seen := map[uint32]bool{uint32(root.Ino): true}
-	paths := NewPathBudget()
+	paths := newPathBudget(ctx)
 	for len(stack) > 0 {
 		it := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]

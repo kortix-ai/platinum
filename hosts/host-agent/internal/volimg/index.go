@@ -449,6 +449,15 @@ func BuildIndex(ctx context.Context, st BlockStore, org string, base *Index, ops
 		inoOps = append(inoOps, ino...)
 		for _, chunk := range splitEntries(merged) {
 			raw := EncodePage(chunk)
+			// The pages are held until they go up, and a scattered delta of
+			// a large base rewrites many for few ops: a page that carries
+			// base entries counts in the build's hold beside the paths (the
+			// cost of a kept path already covers its own share of a page).
+			if len(old) > 0 {
+				if err := ChargeHeld(ctx, int64(len(raw))); err != nil {
+					return nil, nil, err
+				}
+			}
 			ref := PageRef{FirstKey: chunk[0].Path, Sha: Sum(raw), Entries: uint32(len(chunk))}
 			uploads = append(uploads, Upload{Kind: KindIdx, Raw: raw})
 			root.Pages = append(root.Pages, ref)

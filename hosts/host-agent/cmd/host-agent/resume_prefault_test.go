@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 func TestMemAvailableBytesFrom(t *testing.T) {
@@ -56,6 +58,31 @@ func TestMemTotalBytes(t *testing.T) {
 		}
 		if got := memTotalBytes(); got != want {
 			t.Fatalf("memTotalBytes(%q) = %d, want %d", text, got, want)
+		}
+	}
+}
+
+// PT_VOL_WALK_MAX_MIB sets the walk budget as given; without it the budget
+// is the host's eighth, which an old PT_VOL_WALK_MAX_PATH_MIB (set to save a
+// large tree) only ever raises.
+func TestVolWalkBytes(t *testing.T) {
+	const gib = int64(1) << 30
+	cases := []struct {
+		walk, path int
+		mem, want  int64
+	}{
+		{0, 0, 377 * gib, 377 * gib / 8},
+		{0, 0, 0, volimg.MinWalkBytes},
+		{0, 0, 32 * gib, volimg.MinWalkBytes},
+		{4096, 0, 377 * gib, 4 * gib},
+		{4096, 8192, 377 * gib, 4 * gib},
+		{0, 2048, 377 * gib, 377 * gib / 8},
+		{0, 4096, 377 * gib, 64 * gib},
+		{0, 2048, 32 * gib, 32 * gib},
+	}
+	for _, c := range cases {
+		if got := volWalkBytes(c.walk, c.path, c.mem); got != c.want {
+			t.Errorf("volWalkBytes(%d, %d, %d GiB) = %d MiB, want %d MiB", c.walk, c.path, c.mem/gib, got>>20, c.want>>20)
 		}
 	}
 }
