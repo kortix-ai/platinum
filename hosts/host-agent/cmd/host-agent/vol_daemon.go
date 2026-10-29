@@ -347,24 +347,12 @@ func runVoldChild() {
 			regionalCacheHTTPConfig = hc
 		}
 	}
+	cfg.DeviceLost = voldFailVM
 	d, err := vold.New(cfg)
 	if err != nil {
 		log.Fatalf("[vold] %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t0 := time.Now()
-	ms, err := d.Recover(ctx)
-	if err != nil {
-		log.Printf("[vold] recover: %v", err)
-	}
-	log.Printf("[vold] v%s pid=%d recovered %d mounts in %s (l1 max %d bytes)", agentVersion, os.Getpid(), len(ms), time.Since(t0).Round(time.Millisecond), cfg.L1MaxBytes)
-	// Node replicas, after Recover brought their devices back: the replicas
-	// an earlier daemon mounted are still mounted, and are re-adopted.
-	if os.Getenv("PT_VOL_REPLICAS") != "0" {
-		if err := d.EnableReplicas(vold.ReplicaConfig{Dir: volReplicaDir(), MntRoot: volReplicaMntRoot()}); err != nil {
-			log.Printf("[vold] node replicas disabled: %v", err)
-		}
-	}
 	srv := vold.NewServer(d, vold.ServerHooks{
 		Version: voldBuildID(agentVersion, os.Getenv(voldEnvKey)),
 		Configure: func(raw json.RawMessage) error {
@@ -395,6 +383,10 @@ func runVoldChild() {
 			os.Exit(0)
 		},
 	})
+	// Served while Recover runs: a device whose previous server takes
+	// minutes to let go must not get this daemon killed as unanswering. Until
+	// Recover returns only version, config and handoff are answered.
+	srv.SetRecovering(true)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
@@ -411,10 +403,48 @@ func runVoldChild() {
 			log.Printf("[vold] legacy socket %s not served: %v", volLegacySocketPath(), err)
 		}
 	}()
-	if err := srv.Serve(ctx, volSocketPath()); err != nil {
-		log.Fatalf("[vold] serve: %v", err)
+	go func() {
+		if err := srv.Serve(ctx, volSocketPath()); err != nil {
+			log.Fatalf("[vold] serve: %v", err)
+		}
+		os.Exit(0)
+	}()
+	t0 := time.Now()
+	ms, err := d.Recover(ctx)
+	if err != nil {
+		log.Printf("[vold] recover: %v", err)
 	}
-	os.Exit(0)
+	log.Printf("[vold] v%s pid=%d recovered %d mounts in %s (l1 max %d bytes)", agentVersion, os.Getpid(), len(ms), time.Since(t0).Round(time.Millisecond), cfg.L1MaxBytes)
+	// Node replicas, after Recover brought their devices back: the replicas
+	// an earlier daemon mounted are still mounted, and are re-adopted.
+	if os.Getenv("PT_VOL_REPLICAS") != "0" {
+		if err := d.EnableReplicas(vold.ReplicaConfig{Dir: volReplicaDir(), MntRoot: volReplicaMntRoot()}); err != nil {
+			log.Printf("[vold] node replicas disabled: %v", err)
+		}
+	}
+	srv.SetRecovering(false)
+	select {}
+}
+
+// voldFailVM kills the hypervisor of a sandbox whose volume device did not
+// come back after a daemon restart (vold.Config.DeviceLost). The guest's disk
+// would never answer again: the VM fails, and the host-agent reports its death
+// as for any hypervisor that dies, instead of the sandbox reading as running
+// on a disk that hangs.
+func voldFailVM(sandboxID string) {
+	procs, ok := scanCHProcs()
+	if !ok {
+		log.Printf("[vold] %s: its volume device is gone, but the hypervisors could not be listed; not failing the VM", sandboxID)
+		return
+	}
+	pid := procs[filepath.Join(jailDirFor(sandboxID), "api.sock")]
+	if pid <= 0 {
+		return
+	}
+	log.Printf("[vold] %s: its volume device is gone; failing the VM (hypervisor pid %d)", sandboxID, pid)
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		log.Printf("[vold] %s: kill hypervisor pid %d: %v", sandboxID, pid, err)
+	}
 }
 
 // volL1Max is PT_VOL_L1_MAX_BYTES, default 20% of the data filesystem.
@@ -454,6 +484,7 @@ func startVolSupervisor(ctx context.Context) {
 		t := time.NewTicker(250 * time.Millisecond)
 		defer t.Stop()
 		fails, tick, checks := 0, 0, 0
+		var recoveringLogged time.Time
 		for {
 			select {
 			case <-ctx.Done():
@@ -471,7 +502,12 @@ func startVolSupervisor(ctx context.Context) {
 			c := volClient()
 			if c == nil {
 				if err := volEnsureDaemon(ctx); err != nil {
-					log.Printf("[host-agent] volumes: daemon not ready: %v", err)
+					if !errors.Is(err, errVoldRecovering) || time.Since(recoveringLogged) > 30*time.Second {
+						log.Printf("[host-agent] volumes: daemon not ready: %v", err)
+						if errors.Is(err, errVoldRecovering) {
+							recoveringLogged = time.Now()
+						}
+					}
 				} else if volClient() != nil {
 					// A new daemon (or one that was unresponsive) serves no
 					// share socket and knows no grant: give it the registry,
@@ -575,7 +611,7 @@ func volEnsureDaemon(ctx context.Context) error {
 	envFP := voldEnvFingerprint(os.Environ())
 	want := voldBuildID(agentVersion, envFP)
 	vctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	ver, pid, err := c.Version(vctx)
+	st, err := c.Status(vctx)
 	cancel()
 	if err != nil {
 		// A daemon started by a build from before the socket moved answers
@@ -595,11 +631,18 @@ func volEnsureDaemon(ctx context.Context) error {
 			// A daemon runs but did not answer: one more, longer chance
 			// before it counts as wedged.
 			vctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			ver, pid, err = c.Version(vctx)
+			st, err = c.Status(vctx)
 			cancel()
 		}
 	}
+	ver, pid := st.Version, st.Pid
+	if err == nil && ver == want && !voldBinaryReplaced(pid) && st.Recovering {
+		// Alive, still bringing back its mounts: adopted once it is done.
+		volDaemonRecovering.Store(true)
+		return errVoldRecovering
+	}
 	if err == nil && ver == want && !voldBinaryReplaced(pid) {
+		volDaemonRecovering.Store(false)
 		log.Printf("[host-agent] volumes: adopted running daemon pid=%d", pid)
 		volDaemonPid.Store(int64(pid))
 		if volHoldsReleased.CompareAndSwap(false, true) {
@@ -633,11 +676,14 @@ func volEnsureDaemon(ctx context.Context) error {
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
 	deadline := time.Now().Add(60 * time.Second)
+	recovering := false
 	for time.Now().Before(deadline) {
 		vctx, cancel := context.WithTimeout(ctx, time.Second)
-		v, _, err := c.Version(vctx)
+		st, err := c.Status(vctx)
 		cancel()
-		if err == nil && v == want {
+		recovering = err == nil && st.Version == want && st.Recovering
+		if err == nil && st.Version == want && !st.Recovering {
+			volDaemonRecovering.Store(false)
 			log.Printf("[host-agent] volumes: daemon pid=%d up", cmd.Process.Pid)
 			volDaemonPid.Store(int64(cmd.Process.Pid))
 			volSetClient(c)
@@ -649,8 +695,23 @@ func volEnsureDaemon(ctx context.Context) error {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+	if recovering {
+		// It answers, and is still waiting for a device to come back (up to
+		// vold's deviceRecoverWait): the supervisor adopts it once done.
+		log.Printf("[host-agent] volumes: daemon pid=%d up, still recovering its mounts", cmd.Process.Pid)
+		volDaemonRecovering.Store(true)
+		return errVoldRecovering
+	}
 	return errors.New("daemon did not answer within 60s")
 }
+
+// errVoldRecovering: the daemon answers but is still recovering the mounts
+// of the one before it. Until it is done it serves no mount call, and the
+// agent installs no client: a mount still recovering must not read as gone.
+var errVoldRecovering = errors.New("the volume daemon is still recovering its mounts")
+
+// volDaemonRecovering: the last volEnsureDaemon found the daemon recovering.
+var volDaemonRecovering atomic.Bool
 
 // voldBinaryReplaced reports whether a daemon runs a binary that has since
 // been replaced on disk (a deploy that kept the version string, as dev builds

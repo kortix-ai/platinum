@@ -798,4 +798,8 @@ var (
 	ErrStoreDisabled  = errors.New("vold: object storage is not configured")
 	// ErrReopening answers a request for a generation an Open is taking over.
 	ErrReopening = &CodedError{Code: "unavailable", Msg: "the mount is being reopened; retry shortly", Retryable: true}
+	// ErrRecovering answers every mount call while the daemon is still
+	// bringing back the mounts an earlier daemon served (Server.SetRecovering):
+	// a mount not back yet must not read as absent.
+	ErrRecovering = &CodedError{Code: "unavailable", Msg: "the volume daemon is recovering its mounts; retry shortly", Retryable: true}
 )

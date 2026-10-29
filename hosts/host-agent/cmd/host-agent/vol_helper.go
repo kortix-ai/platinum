@@ -228,8 +228,53 @@ func volStartup(ctx context.Context) {
 	defer volShareStartup()
 	startVolSupervisor(ctx)
 	if volClient() == nil {
+		if volDaemonRecovering.Load() {
+			// The daemon is still waiting for a device to come back: its
+			// mounts are reconciled once it is done (the supervisor installs
+			// the client then). Command polling does not wait for that; only
+			// the mounts on disk now are this reconcile's (a mount opened
+			// since is a new VM's, in no need of it).
+			onDisk := volMountIDsOnDisk()
+			go func() {
+				defer guard("volStartupReconcile")
+				for start := time.Now(); volClient() == nil; {
+					if time.Since(start) > volStartupReconcileMax {
+						log.Printf("[host-agent] volumes: the daemon did not finish recovering in %s; mounts not reconciled", volStartupReconcileMax)
+						return
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(time.Second):
+					}
+				}
+				volReconcileStartup(onDisk)
+			}()
+		}
 		return
 	}
+	volReconcileStartup(nil)
+}
+
+// volStartupReconcileMax bounds how long the startup reconcile waits for a
+// recovering daemon to be adopted.
+var volStartupReconcileMax = 15 * time.Minute
+
+// volMountIDsOnDisk lists the mounts the daemon keeps on disk.
+func volMountIDsOnDisk() map[string]bool {
+	out := map[string]bool{}
+	ents, _ := os.ReadDir(filepath.Join(volDataDir(), "mounts"))
+	for _, e := range ents {
+		out[e.Name()] = true
+	}
+	return out
+}
+
+// volReconcileStartup takes back the mounts a daemon serves after this agent
+// (re)started: their VMs' helper sockets, the mounts of VMs that died while
+// no agent ran, and guest remounts an interrupted pull left pending. With
+// only set, it considers only those mounts.
+func volReconcileStartup(only map[string]bool) {
 	seen := map[string]bool{}
 	var remount []vold.MountInfo
 	chProcs, chOK := scanCHProcs()
@@ -243,6 +288,9 @@ func volStartup(ctx context.Context) {
 	for _, m := range all {
 		if vold.IsReplicaOwner(m.SandboxID) {
 			continue // a node replica: no VM, the daemon re-adopted it
+		}
+		if only != nil && !only[m.MountID] {
+			continue
 		}
 		volNoteSandbox(m.SandboxID)
 		if m.Closed {

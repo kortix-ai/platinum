@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -77,7 +78,17 @@ type Server struct {
 	mu     sync.Mutex
 	thaws  map[string]func(bool)
 	timers map[string]*time.Timer
+
+	// recovering: Daemon.Recover is still bringing mounts back.
+	recovering atomic.Bool
 }
+
+// SetRecovering has the server answer only version, config and handoff while
+// v (every other call gets ErrRecovering): until Daemon.Recover returns, a
+// mount still waiting for its device is in no listing, and a caller would take
+// it for gone. The version answer says so, so the host-agent knows the daemon
+// is alive but not yet to be used.
+func (s *Server) SetRecovering(v bool) { s.recovering.Store(v) }
 
 // NewServer wraps a daemon.
 func NewServer(d *Daemon, hooks ServerHooks) *Server {
@@ -200,9 +211,14 @@ func (s *Server) mount(id string, gen int) (*Mount, error) {
 // ServeHTTP implements the RPC.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := strings.TrimPrefix(r.URL.Path, "/v1/")
+	recovering := s.recovering.Load()
+	if recovering && p != "version" && p != "config" && p != "handoff" {
+		writeErr(w, ErrRecovering)
+		return
+	}
 	switch {
 	case p == "version":
-		writeJSON(w, 200, map[string]any{"version": s.hooks.Version, "pid": os.Getpid(), "bootId": s.d.bootID})
+		writeJSON(w, 200, map[string]any{"version": s.hooks.Version, "pid": os.Getpid(), "bootId": s.d.bootID, "recovering": recovering})
 	case p == "config" && r.Method == http.MethodPost:
 		var raw json.RawMessage
 		if err := decode(r, &raw); err != nil {
@@ -597,6 +613,23 @@ func (c *Client) Version(ctx context.Context) (version string, pid int, err erro
 	}
 	err = c.do(ctx, http.MethodGet, "version", nil, &v)
 	return v.Version, v.Pid, err
+}
+
+// DaemonStatus is what the daemon answers to a version probe.
+type DaemonStatus struct {
+	Version string `json:"version"`
+	Pid     int    `json:"pid"`
+	// Recovering: alive, but still bringing back its mounts; it serves no
+	// mount call yet.
+	Recovering bool `json:"recovering"`
+}
+
+// Status probes the daemon: its build, pid, and whether it is still
+// recovering.
+func (c *Client) Status(ctx context.Context) (DaemonStatus, error) {
+	var v DaemonStatus
+	err := c.do(ctx, http.MethodGet, "version", nil, &v)
+	return v, err
 }
 
 // Configure passes host-agent state (credentials, L2 topology) to the daemon.

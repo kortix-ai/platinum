@@ -2386,24 +2386,41 @@ func (d *Daemon) alert(where string, err error, tags map[string]string) {
 // uncommitted data (the volume is its last commit), retrying for a while:
 // the daemon recovers before the network or the control plane may be up.
 func (d *Daemon) reportLost(mountID string, gen int) {
+	d.reportEnd(mountID, gen, MountReport{State: "lost", Generation: gen, Error: "the host restarted; uncommitted data is gone"})
+}
+
+// reportEnd sends a report that ends a mount the daemon does not serve
+// (lost), retrying for a while as reportLost does. It reports whether the
+// control plane is done with it: it took the report, refused it for good, or
+// there is no control plane to tell.
+func (d *Daemon) reportEnd(mountID string, gen int, r MountReport) bool {
 	if d.cfg.CP == nil {
-		return
+		return true
 	}
-	r := MountReport{State: "lost", Generation: gen, Error: "the host restarted; uncommitted data is gone"}
 	for i := 0; i < 60; i++ {
 		ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
 		err := d.cfg.CP.ReportMount(ctx, mountID, r)
 		cancel()
-		if err == nil || d.ctx.Err() != nil {
-			return
+		if err == nil {
+			return true
+		}
+		if st := httpStatus(err); st >= 400 && st < 500 && st != 408 && st != 429 {
+			// Refused for good (the row is no longer this host's): there is
+			// nothing left to tell.
+			log.Printf("[vold] %s/g%d: report %s refused: %v", mountID, gen, r.State, err)
+			return true
+		}
+		if d.ctx.Err() != nil {
+			return false
 		}
 		select {
 		case <-d.ctx.Done():
-			return
+			return false
 		case <-time.After(10 * time.Second):
 		}
 	}
-	log.Printf("[vold] %s/g%d: could not report the mount lost", mountID, gen)
+	log.Printf("[vold] %s/g%d: could not report the mount %s", mountID, gen, r.State)
+	return false
 }
 
 // closedReportRetry spaces the attempts of reportClosed, within
