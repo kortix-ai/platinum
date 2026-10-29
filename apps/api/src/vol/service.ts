@@ -716,13 +716,18 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
       -- Like an upload, only weight and a cap: what is billed back is still
       -- the measured rise.
       UNION ALL
+      -- A fork's 'fork' commit is its first, made with the volume: read as
+      -- the volume's first commit, not by scanning all of its commits for
+      -- the kind (a busy volume has tens of thousands).
       SELECT v.id, l.at, c.size_bytes::numeric,
              (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= l.at)
-        FROM v JOIN volume_commits c ON c.volume_id = v.id AND c.kind = 'fork'
+        FROM v CROSS JOIN LATERAL (SELECT f.size_bytes, f.created_at, f.kind FROM volume_commits f
+                                    WHERE f.volume_id = v.id ORDER BY f.created_at, f.id LIMIT 1) c
         LEFT JOIN volumes p ON p.id = v.forked_from_volume_id
         CROSS JOIN LATERAL (SELECT CASE WHEN p.id IS NULL THEN c.created_at
                                         ELSE greatest(p.deleted_at, c.created_at) END AS at) l
-       WHERE (p.id IS NULL OR p.deleted_at IS NOT NULL)
+       WHERE c.kind = 'fork'
+         AND (p.id IS NULL OR p.deleted_at IS NOT NULL)
          AND l.at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND l.at <= ${swept}
          AND l.at < COALESCE(v.deleted_at, 'infinity'::timestamptz)),
     tot AS (SELECT volume_id, sum(u) AS u FROM up GROUP BY volume_id HAVING sum(u) > 0),

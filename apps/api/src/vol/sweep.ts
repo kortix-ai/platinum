@@ -162,6 +162,14 @@ export type SweepOutcome = SweepCounters & {
 
 export const DEFAULT_SHARDS = 256;
 export const DEFAULT_SHARDS_PER_PASS = 16;
+/**
+ * A run's progress is resumed this long after it started. A big org's run is
+ * many calls of ORG_SLICE_MS (gc.ts) across runs a deploy may cut short, and
+ * it must not start over before it can finish. The resumed clock only makes
+ * it more careful: a candidate must be older than the trash window before
+ * that clock, and a trash object a full window older than it.
+ */
+export const DEFAULT_RESUME_MS = 72 * 3_600_000;
 const DEFAULT_MAP_CACHE_SHAS = 524_288;
 const KINDS: ObjKind[] = ['blocks', 'maps', 'idx'];
 const CHUNK_KINDS: ObjKind[] = ['recipes', 'packs'];
@@ -693,7 +701,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let resumed = false;
   if (!opts.dryRun) {
     const p = await io.loadProgress();
-    if (p && p.shards === nShards && opts.now - p.now < (opts.resumeMs ?? 20 * 3_600_000) && p.now <= opts.now) {
+    if (p && p.shards === nShards && opts.now - p.now < (opts.resumeMs ?? DEFAULT_RESUME_MS) && p.now <= opts.now) {
       now = p.now;
       counters = { ...zero(), ...p.counters };
       for (const i of p.done) done.add(i);
@@ -701,11 +709,16 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       resumed = true;
     }
   }
+  // Saved after each shard, in order. Each snapshot holds every shard done so
+  // far with exactly their bill, so a save that fails is made good by the
+  // next one; it must not stop the next ones (a rejected chain skipped every
+  // later save, and a run that finished shards left `done` as it started).
   let saving: Promise<void> = Promise.resolve();
+  let unsaved: unknown = null;
   const save = () => {
     if (opts.dryRun) return saving;
     const snap: SweepProgress = { now, shards: nShards, done: [...done].sort((a, b) => a - b), bill: Object.fromEntries(bill), counters: { ...counters } };
-    saving = saving.then(() => io.saveProgress(snap));
+    saving = saving.then(() => io.saveProgress(snap)).then(() => { unsaved = null; }, (e) => { unsaved = e; });
     return saving;
   };
   if (!resumed && !opts.dryRun) await save();
@@ -1018,6 +1031,9 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     await spill.close().catch(() => {});
   }
   await saving;
+  // A last snapshot that did not land leaves an earlier one, as consistent:
+  // the next call redoes the shards it lacks.
+  if (unsaved) console.warn(`[vol-gc] sweep progress not saved: ${(unsaved as any)?.message ?? unsaved}`);
   return { ...counters, bill: done.size === nShards ? bill : null, complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits };
 }
 

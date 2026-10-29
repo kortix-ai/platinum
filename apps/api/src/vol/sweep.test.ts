@@ -411,8 +411,22 @@ describe('fail closed, resume', () => {
     expect(keys(got)).toEqual(keys(base));
   });
 
+  test('a progress save that fails does not stop the saves after it', async () => {
+    const base = world(9, 12, 20);
+    const got = clone(base);
+    const progress = { p: null as SweepProgress | null };
+    const io = fakeIO(got, progress, { failAfterLists: 8 * 6 });
+    let saves = 0;
+    const save = io.saveProgress.bind(io);
+    // The second shard's save meets a dropped connection; the rest land.
+    io.saveProgress = async (p) => { if (++saves === 3) throw new Error('write CONNECTION_ENDED'); await save(p); };
+    const opts = { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, mapCacheShas: 0, parallel: 1, shardParallel: 1 };
+    await expect(sweepSharded(io, opts)).rejects.toThrow('503');
+    expect(progress.p!.done).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  });
+
   test('stale progress from an older run is not resumed', async () => {
-    const progress = { p: { now: NOW - 30 * H, shards: 16, done: [0, 1, 2], bill: { vol000: 999 }, counters: { live: 1, listed: 1, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } } as SweepProgress };
+    const progress = { p: { now: NOW - 80 * H, shards: 16, done: [0, 1, 2], bill: { vol000: 999 }, counters: { live: 1, listed: 1, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } } as SweepProgress };
     const out = await sweepSharded(fakeIO(world(2, 6, 10), progress), { now: NOW, trashMs: TRASH_MS, shards: 16 });
     expect(out.resumed).toBe(false);
     expect(out.now).toBe(NOW);

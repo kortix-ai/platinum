@@ -141,6 +141,8 @@ describe('the sweep and format 2', () => {
     w.store.set(okey('packs', p5), { size: 8000, mtimeMs: NOW + 50 * H });
     w.store.set(okey('packs', p3), { size: 8000, mtimeMs: NOW - 100 * H });
     seen.recipeReads.length = 0;
+    // The next day's run: the caller dropped the finished run's progress once it was billed (gc.ts).
+    await io.saveProgress(null as unknown as SweepProgress);
     await sweepSharded(io, { now: NOW + 51 * H, trashMs: TRASH_MS, shards: 16, parallel: 4 });
     expect(seen.recipeReads).toContain(sha('b1'));
     expect(has(w, 'packs', p5)).toBe(true);
