@@ -1338,6 +1338,19 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// without one and the index follows (asyncindex.go).
 	async := m.asyncIndexOK(st, e, chunked, adoptSent)
 	indexPending := false
+	// What this try builds is kept should it fail, for the next try of the
+	// same epoch over the same base (idxkeep.go); idxStored is the index
+	// objects stored so far, across those tries.
+	idxKey := keptIndexKey(e, imageSha, st.BaseCommitID, st.BaseRef, adoptSent, st.Policy.DriveLog, chunked)
+	idxStored := e.keptStored(idxKey)
+	idxBuilt, landed := false, false
+	defer func() {
+		if landed {
+			e.dropIndex()
+		} else if idxBuilt {
+			e.keepIndex(m.dir, idxKey, idx, idxStored)
+		}
+	}()
 	enterStage(ctx, "index")
 	idxErr := func() error {
 		defer func() { tIndex = time.Since(t0) }()
@@ -1365,15 +1378,22 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		if e.carrier {
 			pin = &layerSet{base: base}
 		}
-		err := safely(func() error {
-			var berr error
-			idx, berr = m.d.cfg.Index.Build(ctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
-				Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
-				Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked})
-			return berr
-		})
-		if err != nil {
-			return fmt.Errorf("index: %w", err)
+		if kept, k, ok := e.keptIndex(idxKey); ok {
+			idx = kept
+			log.Printf("[vold] %s commit %s: index kept from the try %s ago (%d pages); not built again",
+				m.key(), e.commitID, time.Since(k.at).Round(time.Second), k.pages)
+		} else {
+			err := safely(func() error {
+				var berr error
+				idx, berr = m.d.cfg.Index.Build(ctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
+					Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
+					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked})
+				return berr
+			})
+			if err != nil {
+				return fmt.Errorf("index: %w", err)
+			}
+			idxBuilt = true
 		}
 		indexSha = sum(idx.Root).String()
 		logical, files = idx.LogicalBytes, idx.FileCount
@@ -1422,6 +1442,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		wg.Wait()
 		m.d.commitUploads.Add(-1)
 		uploading = false
+		landed = true
 		m.adoptSettled(adoptSent, idx.Adopted)
 		res.Outcome, res.HeadCommitID, res.Ref = "noop", st.BaseCommitID, ptr(st.BaseRef)
 		return res, nil
@@ -1437,10 +1458,15 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			}
 		}
 		if idx.Root != nil && !idx.RootStored {
+			// An index page or root an earlier try stored goes up once.
 			for _, p := range idx.Pages {
-				objs = append(objs, MetaObject{Kind: MetaIdx, Sha: sum(p).String(), Body: p})
+				if sha := sum(p).String(); !idxStored.fresh(sha) {
+					objs = append(objs, MetaObject{Kind: MetaIdx, Sha: sha, Body: p})
+				}
 			}
-			objs = append(objs, MetaObject{Kind: MetaIndex, Sha: indexSha, Body: idx.Root})
+			if !idxStored.fresh(indexSha) {
+				objs = append(objs, MetaObject{Kind: MetaIndex, Sha: indexSha, Body: idx.Root})
+			}
 		}
 		if inline && metaFits(objs) {
 			meta = objs
@@ -1449,7 +1475,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			go func() {
 				defer wg.Done()
 				defer func() { tMeta = time.Since(t0) }()
-				errs <- m.d.uploadMeta(ctx, org, st.VolumeID, e.commitID, objs)
+				errs <- m.d.uploadMetaNoting(ctx, org, st.VolumeID, e.commitID, objs, func(o MetaObject) {
+					if o.Kind == MetaIdx || o.Kind == MetaIndex {
+						idxStored.note(o.Sha)
+					}
+				})
 			}()
 		}
 	}
@@ -1637,6 +1667,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		tIndex.Round(time.Millisecond), tBlocks.Round(time.Millisecond), tMeta.Round(time.Millisecond), tWave.Round(time.Millisecond),
 		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond))
 	res.Ref = &ref
+	landed = true
 	m.adoptSettled(adoptSent, idx.Adopted)
 	if st.Policy.DriveLog && resp.Outcome != "noop" && len(idx.LogChanges) > 0 {
 		if len(req.PendingBlocks) > 0 {
@@ -1692,6 +1723,13 @@ func metaFits(objs []MetaObject) bool {
 // uploadMeta stores metadata objects in S3, all at once: image.json and
 // index.bin in the commit's directory, map segments and index pages by sha.
 func (d *Daemon) uploadMeta(ctx context.Context, org, volumeID, commitID string, objs []MetaObject) error {
+	return d.uploadMetaNoting(ctx, org, volumeID, commitID, objs, nil)
+}
+
+// uploadMetaNoting is uploadMeta calling stored (when set) for each object
+// stored, failed or not. An index page or root is sent again on a transient
+// failure (putIndexObject).
+func (d *Daemon) uploadMetaNoting(ctx context.Context, org, volumeID, commitID string, objs []MetaObject, stored func(MetaObject)) error {
 	if len(objs) == 0 {
 		return nil
 	}
@@ -1706,16 +1744,20 @@ func (d *Daemon) uploadMeta(ctx context.Context, org, volumeID, commitID string,
 			case MetaImage:
 				err = d.cfg.Objects.PutCommitFile(ctx, org, volumeID, commitID, "image.json", o.Body)
 			case MetaIndex:
-				err = d.cfg.Objects.PutCommitFile(ctx, org, volumeID, commitID, "index.bin", o.Body)
+				err = putIndexObject(ctx, func(ctx context.Context) error {
+					return d.cfg.Objects.PutCommitFile(ctx, org, volumeID, commitID, "index.bin", o.Body)
+				})
 			case MetaMaps:
 				_, err = d.cfg.Objects.PutMap(ctx, org, o.Body)
 			case MetaIdx:
-				err = d.cfg.Objects.PutIdx(ctx, org, o.Body)
+				err = putIndexObject(ctx, func(ctx context.Context) error { return d.cfg.Objects.PutIdx(ctx, org, o.Body) })
 			default:
 				err = fmt.Errorf("unknown metadata kind %q", o.Kind)
 			}
 			if err != nil {
 				errc <- fmt.Errorf("put %s %s: %w", o.Kind, o.Sha, err)
+			} else if stored != nil {
+				stored(o)
 			}
 		}(o)
 	}
