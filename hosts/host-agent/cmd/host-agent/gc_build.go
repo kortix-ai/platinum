@@ -46,9 +46,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 // buildScratchDir is where template-from-docker.sh stages its WORK dir (see the
@@ -65,6 +68,7 @@ const buildScratchGrace = 6 * time.Hour
 // Best-effort and non-fatal — logs what it frees, never aborts the host-agent.
 func gcBuildStore() {
 	reapBuildScratch()
+	reapBuildLeaves(time.Now())
 	// Keep the layer cache unless the disk needs the space. A build that starts
 	// warm is worth hundreds of seconds; a build that ENOSPCs is worth nothing.
 	if free := layerCacheFreePct(); shouldEvictLayerCache(free) {
@@ -73,6 +77,67 @@ func gcBuildStore() {
 	} else {
 		prunePodmanImages()
 	}
+}
+
+// reapBuildLeaves removes the empty per-build cgroup leaves killed builds leave
+// in the build slice. crun removes a rootful build's b-<n> leaf when the build
+// ends, and the agent a rootless build's r-<n>, but a build SIGKILLed by a
+// cancel, a ceiling or an agent restart leaves its leaf behind (26 on one Dev
+// host's old top-level cgroup, 2026-10-29). A leaf is removed only once the
+// time in its own name is past twice buildWallCeiling, so a starting build's
+// still-empty leaf is never raced, and rmdir itself refuses one that holds a
+// process. Nothing else under the slice is touched: systemd's scopes and the
+// rootless launcher's shared leaf do not have that name. The top-level
+// pt-builds.slice cgroup the leaves were made in before 2026-10-29 is swept the
+// same way; nothing creates leaves there any more.
+func reapBuildLeaves(now time.Time) int {
+	n := 0
+	for _, rel := range []string{l2iso.BuildSlice, legacyBuildCgroup} {
+		dir := filepath.Join(buildCgroupRoot, rel)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		removed := 0
+		for _, e := range entries {
+			started, ok := buildLeafTime(e.Name())
+			if !e.IsDir() || !ok || now.Sub(started) < 2*buildWallCeiling {
+				continue
+			}
+			if os.Remove(filepath.Join(dir, e.Name())) == nil {
+				removed++
+			}
+		}
+		if removed > 0 {
+			log.Printf("[build-gc] removed %d empty cgroup leaf(s) killed builds left in %s", removed, dir)
+		}
+		n += removed
+	}
+	return n
+}
+
+// legacyBuildCgroup is the top-level cgroup podman's leaves were made in while
+// --cgroup-parent was "pt-builds.slice/b-<n>" (outside systemd's slice).
+const legacyBuildCgroup = "pt-builds.slice"
+
+// buildLeafTime parses a leaf name podmanCgroupParentArgs or rootlessBuildCgroup
+// made, b-<unix nanos>-<seq> or r-<unix nanos>-<seq>.
+func buildLeafTime(name string) (time.Time, bool) {
+	if !strings.HasPrefix(name, "b-") && !strings.HasPrefix(name, "r-") {
+		return time.Time{}, false
+	}
+	parts := strings.Split(name[2:], "-")
+	if len(parts) != 2 {
+		return time.Time{}, false
+	}
+	ns, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || ns <= 0 {
+		return time.Time{}, false
+	}
+	if _, err := strconv.ParseUint(parts[1], 10, 64); err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(0, ns), true
 }
 
 // reapBuildScratch removes build-tmp/* entries older than the grace window. These

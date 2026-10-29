@@ -27,11 +27,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
@@ -51,8 +54,8 @@ var (
 	buildGuardLogged  string
 )
 
-// buildCgroupRoot is the cgroup v2 mount the `socket cgroupv2 level 1` match
-// resolves its slice under; overridden in tests.
+// buildCgroupRoot is the cgroup v2 mount the `socket cgroupv2` match resolves
+// its slice under; overridden in tests.
 var buildCgroupRoot = "/sys/fs/cgroup"
 
 func buildGuardSnapshot() buildGuardStatus {
@@ -141,6 +144,43 @@ func ensureBuildGuard() error {
 	return err
 }
 
+// startBuildSlice asks systemd to start pt-builds.slice, which creates its
+// cgroup with the slice's CPU and IO limits. The unit has no [Install]: after a
+// reboot nothing starts it until the first build's systemd-run. Idempotent on
+// an active slice. A seam for tests.
+var startBuildSlice = func() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "systemctl", "start", "pt-builds.slice").CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl start pt-builds.slice: %w: %s", err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+// ensureBuildSliceCgroup makes the cgroup the guard matches exist before nft
+// loads a rule naming it. systemd's own slice first, so the cgroup carries the
+// slice's limits from the start; a bare mkdir only if systemd did not make it
+// (systemd adopts an existing directory when it does start the slice). The
+// guard's 30 s re-verify also covers a slice that is ever stopped and started
+// again: the rule would then name a dead cgroup id, which nft lists as a number
+// rather than the path, so verification fails and the chains are rewritten.
+func ensureBuildSliceCgroup(slice string) error {
+	dir := filepath.Join(buildCgroupRoot, slice)
+	if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+		return nil
+	}
+	if err := startBuildSlice(); err != nil {
+		log.Printf("[host-agent] build egress: %v; creating %s directly", err, dir)
+	}
+	if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create build cgroup %s: %w", slice, err)
+	}
+	return nil
+}
+
 func setBuildGuardStatus(st buildGuardStatus) {
 	buildGuardMu.Lock()
 	buildGuardCurrent = st
@@ -158,12 +198,11 @@ func applyBuildGuard(g l2iso.BuildGuard) error {
 			return fmt.Errorf("delete stale %s chain: %w: %s", c, err, bytes.TrimSpace(out))
 		}
 	}
-	// After a reboot the cgroup the rule names does not exist until the first
-	// build's crun mkdirs it, and nft cannot load a `socket cgroupv2` match on a
-	// missing path — so the chain stayed absent and the first build ran with
-	// host-netns egress (prod node-4, 2026-10-23). Create it empty, as crun would.
-	if err := os.MkdirAll(filepath.Join(buildCgroupRoot, g.Slice), 0o755); err != nil {
-		return fmt.Errorf("create build cgroup %s: %w", g.Slice, err)
+	// nft cannot load a `socket cgroupv2` match on a missing path, and the chain
+	// then stays absent, so the first build runs with host-netns egress (prod
+	// node-4, 2026-10-23, when the match was a cgroup only crun made).
+	if err := ensureBuildSliceCgroup(g.Slice); err != nil {
+		return err
 	}
 	if out, err := runNftScript(l2iso.BuildGuardRuleset(g)); err != nil {
 		return fmt.Errorf("apply build egress chain: %w: %s", err, bytes.TrimSpace(out))

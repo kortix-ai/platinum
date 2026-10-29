@@ -49,6 +49,10 @@ func withBuildSlice(t *testing.T, on bool) {
 	oldRoot := buildCgroupRoot
 	buildCgroupRoot = t.TempDir()
 	t.Cleanup(func() { buildCgroupRoot = oldRoot })
+	// Never start a unit on the machine running the tests.
+	oldStart := startBuildSlice
+	startBuildSlice = func() error { return errors.New("no systemd in tests") }
+	t.Cleanup(func() { startBuildSlice = oldStart })
 	// A clean status between tests.
 	setBuildGuardStatus(buildGuardStatus{})
 	buildGuardMu.Lock()
@@ -151,9 +155,9 @@ func TestEnsureBuildGuardInstallsWhenMissing(t *testing.T) {
 		"add set inet platinum_filter " + l2iso.BuildGuardPeerSet + " { typeof ct id . ct mark",
 		"add chain inet platinum_filter " + l2iso.BuildGuardChain + " { type filter hook output priority -10",
 		"add chain inet platinum_filter " + l2iso.BuildGuardInChain + " { type filter hook input priority -10",
-		`socket cgroupv2 level 1 "pt-builds.slice"`,
+		`socket cgroupv2 level 2 "pt.slice/pt-builds.slice"`,
 		"fib daddr type local ct state new ct mark set",
-		"add @" + l2iso.BuildGuardPeerSet + " { ct id . jhash socket cgroupv2 level 2 ",
+		"add @" + l2iso.BuildGuardPeerSet + " { ct id . jhash socket cgroupv2 level 3 ",
 		"@" + l2iso.BuildGuardPeerSet + " ct mark set ct mark | 0x20000000 delete @" + l2iso.BuildGuardPeerSet,
 		"169.254.0.0/16",
 	} {
@@ -199,6 +203,37 @@ func TestEnsureBuildGuardUpgradesTheUnpairedGeneration(t *testing.T) {
 	}
 }
 
+// The roll from #2243's generation (the top-level "pt-builds.slice" match,
+// paired at level 2) is the same single transaction: the peer set keeps its
+// spec, both chains are rewritten for systemd's slice, nothing is deleted.
+func TestEnsureBuildGuardUpgradesTheTopLevelGeneration(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	withBuildSlice(t, true)
+	g := l2iso.BuildGuard{Mode: l2iso.ModeEnforce, Slice: l2iso.BuildSlice}
+	r.tables["inet platinum_filter"] = buildGuardDocJSON(l2iso.BuildGuard{Mode: l2iso.ModeEnforce, Slice: "pt-builds.slice"})
+	oldScript := runNftScript
+	runNftScript = func(script string) ([]byte, error) {
+		r.scripts = append(r.scripts, script)
+		r.tables["inet platinum_filter"] = buildGuardDocJSON(g)
+		return nil, nil
+	}
+	t.Cleanup(func() { runNftScript = oldScript })
+
+	if err := ensureBuildGuard(); err != nil {
+		t.Fatalf("upgrade failed: %v", err)
+	}
+	if len(r.cmds) != 0 || len(r.scripts) != 1 {
+		t.Fatalf("want one apply script and no deletes, got cmds=%v scripts=%d", r.cmds, len(r.scripts))
+	}
+	if !strings.Contains(r.scripts[0], `socket cgroupv2 level 2 "pt.slice/pt-builds.slice"`) || strings.Contains(r.scripts[0], `level 1 "pt-builds.slice"`) {
+		t.Fatalf("the apply must match systemd's slice only:\n%s", r.scripts[0])
+	}
+	if st := buildGuardSnapshot(); !st.Active || st.Tag != l2iso.BuildGuardTag(g) {
+		t.Fatalf("status should be active with the new tag: %+v", st)
+	}
+}
+
 // A chain that exists with the wrong spec cannot be fixed by `add chain`: it is
 // deleted and recreated. Only the wrong one: the healthy half is rewritten by
 // the same apply script, never deleted on its own.
@@ -234,11 +269,51 @@ func TestEnsureBuildGuardRebuildsAWrongSpecChain(t *testing.T) {
 	}
 }
 
-// After a reboot the build cgroup does not exist until the first build's crun
-// mkdirs it, and nft refuses a `socket cgroupv2` rule naming a missing path
-// ("cgroupv2 path fails"). Prod node-4, 2026-10-23: the chain stayed absent
-// after its reboot, so the first build would have run with host-netns egress.
-// The agent now creates the (empty) cgroup itself before installing the chain.
+// After a reboot nothing has started pt-builds.slice (the unit has no
+// [Install]) until the first build's systemd-run, so its cgroup does not exist,
+// and nft refuses a `socket cgroupv2` rule naming a missing path ("cgroupv2 path
+// fails"). Prod node-4, 2026-10-23: the chain stayed absent after its reboot, so
+// the first build would have run with host-netns egress. The agent starts the
+// slice first, so systemd makes the cgroup with its limits; only if that does
+// not produce it does the agent make the directory itself.
+func TestEnsureBuildGuardStartsTheSliceBeforeInstall(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	withBuildSlice(t, true)
+	g := l2iso.BuildGuard{Mode: l2iso.ModeEnforce, Slice: l2iso.BuildSlice}
+	cg := filepath.Join(buildCgroupRoot, l2iso.BuildSlice)
+	starts := 0
+	startBuildSlice = func() error { starts++; return os.MkdirAll(cg, 0o755) } // as systemd would
+	r.tables["inet platinum_filter"] = `{"nftables":[]}`
+	oldScript := runNftScript
+	runNftScript = func(script string) ([]byte, error) {
+		r.scripts = append(r.scripts, script)
+		if fi, err := os.Stat(cg); err != nil || !fi.IsDir() {
+			return []byte("Error: cgroupv2 path fails: No such file or directory"), errors.New("exit status 1")
+		}
+		r.tables["inet platinum_filter"] = buildGuardDocJSON(g)
+		return nil, nil
+	}
+	t.Cleanup(func() { runNftScript = oldScript })
+
+	if err := ensureBuildGuard(); err != nil {
+		t.Fatalf("guard not installed after the slice was started: %v", err)
+	}
+	if starts != 1 {
+		t.Fatalf("started the slice %d times, want once", starts)
+	}
+	// The slice exists now: a later re-apply (a foreign tag, a flush) must not
+	// start it again.
+	r.tables["inet platinum_filter"] = `{"nftables":[]}`
+	if err := ensureBuildGuard(); err != nil {
+		t.Fatal(err)
+	}
+	if starts != 1 {
+		t.Fatalf("started an existing slice again (%d starts)", starts)
+	}
+}
+
+// Without systemd's help the agent still makes the directory, as before.
 func TestEnsureBuildGuardCreatesCgroupBeforeInstall(t *testing.T) {
 	r := newRecorder()
 	r.install(t)

@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 // recordChowns swaps the chown seams for a recorder (tests cannot chown).
@@ -61,7 +63,7 @@ func TestPodmanBuildArgvOffIsTodaysCommandLine(t *testing.T) {
 				t.Fatalf("%s=%q slice=%v: argv %q, want the shape %q", buildRootlessEnv, v, slice, got, want)
 			}
 			for i := range want {
-				if got[i] != want[i] && !(strings.HasSuffix(want[i], "=") && strings.HasPrefix(got[i], want[i]+"pt-builds.slice/b-")) {
+				if got[i] != want[i] && !(strings.HasSuffix(want[i], "=") && strings.HasPrefix(got[i], want[i]+l2iso.BuildSlice+"/b-")) {
 					t.Fatalf("%s=%q slice=%v: argv %q, want %q", buildRootlessEnv, v, slice, got, want)
 				}
 			}
@@ -82,11 +84,11 @@ func TestPodmanBuildArgvOnRunsTheLauncherInTheGuardCgroup(t *testing.T) {
 	recordChowns(t)
 
 	withBuildSlice(t, true) // also points buildCgroupRoot at a temp dir
-	// <root>/pt-builds.slice is the cgroup `socket cgroupv2 level 1
-	// "pt-builds.slice"` resolves to; each build gets its own level-2 leaf
-	// there, as a rootful build's --cgroup-parent does, because pt_build_in
-	// pairs a build only with listeners in its own level-2 cgroup.
-	slice := filepath.Join(buildCgroupRoot, "pt-builds.slice")
+	// <root>/pt.slice/pt-builds.slice is the cgroup the guard's `socket
+	// cgroupv2` match resolves to; each build gets its own leaf there, as a
+	// rootful build's --cgroup-parent does, because pt_build_in pairs a build
+	// only with listeners in its own cgroup one level below the slice.
+	slice := filepath.Join(buildCgroupRoot, l2iso.BuildSlice)
 	seen := map[string]bool{}
 	for i := 0; i < 200; i++ {
 		got, done, err := podmanBuildArgv(t.TempDir())
@@ -238,9 +240,9 @@ func TestRootlessPruneArgs(t *testing.T) {
 // pause.pid, while it is still catatonit. A real orphan is still reaped.
 func TestSpareRootlessPause(t *testing.T) {
 	ps := []procInfo{
-		{pid: 100, ppid: 1, cgroup: "0::/pt-builds.slice/rootless\n", cmd: "catatonit"},
-		{pid: 200, ppid: 1, cgroup: "0::/pt-builds.slice/rootless\n", cmd: "podman"},
-		{pid: 300, ppid: 1, cgroup: "0::/pt-builds.slice/b-1-1\n", cmd: "catatonit"},
+		{pid: 100, ppid: 1, cgroup: "0::/pt.slice/pt-builds.slice/rootless\n", cmd: "catatonit"},
+		{pid: 200, ppid: 1, cgroup: "0::/pt.slice/pt-builds.slice/rootless\n", cmd: "podman"},
+		{pid: 300, ppid: 1, cgroup: "0::/pt.slice/pt-builds.slice/b-1-1\n", cmd: "catatonit"},
 	}
 	orphans := orphanedBuildPids(ps)
 	if !reflect.DeepEqual(orphans, []int{100, 200, 300}) {

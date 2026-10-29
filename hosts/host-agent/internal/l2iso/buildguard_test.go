@@ -14,7 +14,7 @@ func prodBuildGuard(mode Mode) BuildGuard {
 	return BuildGuard{Mode: mode, Slice: BuildSlice}
 }
 
-// Golden fixture. CI (quality.yml nft-syntax) creates /sys/fs/cgroup/pt-builds.slice
+// Golden fixture. CI (quality.yml nft-syntax) creates /sys/fs/cgroup/pt.slice/pt-builds.slice
 // then feeds this to `nft --check -f` on a Linux runner — the only automated
 // proof the kernel accepts the text. `socket cgroupv2` needs the cgroup path to
 // resolve, which is why the CI step makes the slice first.
@@ -38,8 +38,8 @@ func TestBuildGuardDocumentMatchesFixture(t *testing.T) {
 // The whole rule set, in order. Every line is a decision about what a build may
 // reach; adding or reordering one has to change this test on purpose.
 func TestBuildGuardRulesAreExactlyTheAllowlist(t *testing.T) {
-	cg := `socket cgroupv2 level 1 "pt-builds.slice"`
-	key := "ct id . jhash socket cgroupv2 level 2 mod 4294967295 seed 0x70746267"
+	cg := `socket cgroupv2 level 2 "pt.slice/pt-builds.slice"`
+	key := "ct id . jhash socket cgroupv2 level 3 mod 4294967295 seed 0x70746267"
 	g := prodBuildGuard(ModeEnforce)
 	for _, c := range []struct {
 		chain     string
@@ -77,7 +77,7 @@ func TestBuildGuardRulesAreExactlyTheAllowlist(t *testing.T) {
 func TestBuildGuardEveryRuleIsGatedOnTheBuildCgroup(t *testing.T) {
 	for _, m := range []Mode{ModeEnforce, ModeAudit} {
 		for _, r := range BuildGuardRules(prodBuildGuard(m)) {
-			if !strings.HasPrefix(r, `socket cgroupv2 level 1 "pt-builds.slice" `) {
+			if !strings.HasPrefix(r, `socket cgroupv2 level 2 "pt.slice/pt-builds.slice" `) {
 				t.Fatalf("mode %s: a rule is not scoped to the build cgroup: %q", m, r)
 			}
 		}
@@ -145,7 +145,7 @@ func TestBuildGuardInputAdmitsOnlyBuildSliceReceivers(t *testing.T) {
 			}
 			if strings.Contains(r, "| "+buildPeerMark) {
 				admits++
-				if !strings.Contains(r, `ct state new socket cgroupv2 level 1 "pt-builds.slice" `) {
+				if !strings.Contains(r, `ct state new socket cgroupv2 level 2 "pt.slice/pt-builds.slice" `) {
 					t.Errorf("mode %s: the admit must require a new connection received in the build slice: %s", m, r)
 				}
 			}
@@ -166,17 +166,18 @@ func TestBuildGuardInputAdmitsOnlyBuildSliceReceivers(t *testing.T) {
 
 // Concurrent builds share pt-builds.slice, so "the receiver is in the slice"
 // let one build reach another's listener (squat the port its warm-up polls).
-// The pairing: output records `ct id . hash(sender's level-2 cgroup)` in the
+// The pairing: output records `ct id . hash(sender's build cgroup)` in the
 // SAME rule that marks the connection, and the input admit requires the
-// receiver's level-2 cgroup to produce the SAME key. Both sides must use one
+// receiver's build cgroup to produce the SAME key. Both sides must use one
 // key expression (a different level, seed or hash and nothing would ever
 // pair), the lookup must gate the mark, and the mark must precede the delete.
 func TestBuildGuardPairsTheReceiverWithTheSendersBuild(t *testing.T) {
-	if !strings.Contains(buildPeerKey, "socket cgroupv2 level 2 ") || !strings.Contains(buildPeerKey, " seed 0x") || !strings.HasPrefix(buildPeerKey, "ct id . ") {
-		t.Fatalf("the key must be the connection's ct id and a seeded hash of the level-2 cgroup: %s", buildPeerKey)
-	}
 	for _, m := range []Mode{ModeEnforce, ModeAudit} {
 		g := prodBuildGuard(m)
+		buildPeerKey := g.peerKey()
+		if !strings.Contains(buildPeerKey, "socket cgroupv2 level 3 ") || !strings.Contains(buildPeerKey, " seed 0x") || !strings.HasPrefix(buildPeerKey, "ct id . ") {
+			t.Fatalf("the key must be the connection's ct id and a seeded hash of the cgroup one level below the slice: %s", buildPeerKey)
+		}
 		set := "@" + BuildGuardPeerSet
 		records := 0
 		for _, r := range BuildGuardRules(g) {
@@ -204,7 +205,7 @@ func TestBuildGuardPairsTheReceiverWithTheSendersBuild(t *testing.T) {
 				continue
 			}
 			admits++
-			slice := strings.Index(r, `socket cgroupv2 level 1 "pt-builds.slice" `)
+			slice := strings.Index(r, `socket cgroupv2 level 2 "pt.slice/pt-builds.slice" `)
 			lookup := strings.Index(r, buildPeerKey+" "+set+" ")
 			mark := strings.Index(r, "ct mark set ct mark | "+buildPeerMark)
 			del := strings.Index(r, "delete "+set+" { "+buildPeerKey+" }")
@@ -215,6 +216,39 @@ func TestBuildGuardPairsTheReceiverWithTheSendersBuild(t *testing.T) {
 		if admits != 1 {
 			t.Fatalf("mode %s: want one admitting input rule, got %d", m, admits)
 		}
+	}
+}
+
+// The match level is the slice's depth and the pairing level the one below it,
+// whatever the slice. systemd nests a dashed slice name: pt-builds.slice is
+// pt.slice/pt-builds.slice, so the first generations' `level 1
+// "pt-builds.slice"` matched a top-level cgroup only podman's leaves were in,
+// and the wrapper, git and pull ran unfiltered (Dev, 2026-10-29).
+func TestBuildGuardLevelsFollowTheSliceDepth(t *testing.T) {
+	if BuildSlice != "pt.slice/pt-builds.slice" {
+		t.Fatalf("BuildSlice = %q, want systemd's cgroup for pt-builds.slice", BuildSlice)
+	}
+	for _, c := range []struct {
+		slice      string
+		match, key int
+	}{
+		{"pt-builds.slice", 1, 2},
+		{"pt.slice/pt-builds.slice", 2, 3},
+		{"/pt.slice/pt-builds.slice/", 2, 3},
+		{"a.slice/a-b.slice/a-b-c.slice", 3, 4},
+	} {
+		g := BuildGuard{Mode: ModeEnforce, Slice: c.slice}
+		if got, want := g.sliceMatch(), fmt.Sprintf("socket cgroupv2 level %d %q", c.match, c.slice); got != want {
+			t.Errorf("%s: match %q, want %q", c.slice, got, want)
+		}
+		if got, want := g.peerKey(), fmt.Sprintf("ct id . jhash socket cgroupv2 level %d mod 4294967295 seed 0x70746267", c.key); got != want {
+			t.Errorf("%s: key %q, want %q", c.slice, got, want)
+		}
+	}
+	// Moving the match is a new generation: an agent upgraded from #2229/#2243's
+	// chains finds a foreign tag and rewrites both in one transaction.
+	if BuildGuardTag(prodBuildGuard(ModeEnforce)) == BuildGuardTag(BuildGuard{Mode: ModeEnforce, Slice: "pt-builds.slice"}) {
+		t.Fatal("the systemd-slice generation must tag differently from the top-level one")
 	}
 }
 

@@ -32,9 +32,10 @@ import (
 // exports it straight from pt-builder's store: no copy between stores.
 //
 // Network and egress guard are unchanged: still --network=host, and the whole
-// build runs in its own rootlessBuildCgroup() leaf of the top-level
-// pt-builds.slice cgroup that pt_build_out and pt_build_in match, as a rootful
-// build's RUN steps do. from-image builds run no RUN step and stay rootful.
+// build runs in its own rootlessBuildCgroup() leaf of systemd's pt-builds.slice
+// (l2iso.BuildSlice), which pt_build_out and pt_build_in match and whose CPU
+// and IO limits apply, as for every other build process. from-image builds run
+// no RUN step and stay rootful.
 //
 // Unset is byte-for-byte today's argv. A host missing the user, its range, its
 // config or its store mount refuses the build (pt-builder-podman.sh exits 125);
@@ -47,12 +48,13 @@ const rootlessBuildUser = "pt-builder"
 func buildRootless() bool { return os.Getenv(buildRootlessEnv) == "1" }
 
 // rootlessBuildCgroup is a new leaf for one rootless build, at the level a
-// rootful build's --cgroup-parent leaf (pt-builds.slice/b-<n>) sits. Rootless
-// crun cannot create or enter cgroups, so pt-builder-podman.sh moves podman
-// itself here before it drops to pt-builder, and every RUN step stays in it.
-// One leaf per build, never shared: pt_build_in admits a build's connection to
-// a host-local listener only when the listener is in the sender's own level-2
-// cgroup (#2243), so a shared leaf would let concurrent builds reach each other.
+// rootful build's --cgroup-parent leaf (pt.slice/pt-builds.slice/b-<n>) sits.
+// Rootless crun cannot create or enter cgroups, so pt-builder-podman.sh moves
+// podman itself here before it drops to pt-builder, and every RUN step stays in
+// it. One leaf per build, never shared: pt_build_in admits a build's connection
+// to a host-local listener only when the listener is in the sender's own build
+// cgroup, the level below the slice (#2243), so a shared leaf would let
+// concurrent builds reach each other.
 var rootlessLeafSeq atomic.Uint64
 
 func rootlessBuildCgroup() string {
@@ -185,10 +187,10 @@ func rootlessPausePID() int {
 //
 // Rootless podman keeps one long-lived process per user, catatonit, that holds
 // the user and mount namespace every later podman of that user joins.
-// pt-builder-podman.sh starts it in pt-builds.slice/rootless, and it
-// double-forks to init: exactly what orphanedBuildPids looks for. Killing it while a build runs makes the next
-// podman (the wrapper's export) start a second namespace whose mount table the
-// in-flight build cannot see. Only the pid podman recorded, and only while it is
+// pt-builder-podman.sh starts it in pt.slice/pt-builds.slice/rootless, and it
+// double-forks to init: exactly what orphanedBuildPids looks for. Killing it
+// while a build runs makes the next podman (the wrapper's export) start a
+// second namespace whose mount table the in-flight build cannot see. Only the pid podman recorded, and only while it is
 // still catatonit, is spared.
 func spareRootlessPause(pids []int, ps []procInfo, pause int) []int {
 	if pause <= 0 {

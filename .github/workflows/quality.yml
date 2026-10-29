@@ -324,12 +324,13 @@ jobs:
       - name: check the agent-generated guest-to-host input ruleset
         run: sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/guestinput.nft
       - name: check the agent-generated template-build egress ruleset
-        # pt_build_out matches `socket cgroupv2 ... "pt-builds.slice"`, which nft
-        # resolves to a cgroup id even under --check, so the slice cgroup has to
-        # exist on the runner. On a live host it is the systemd-managed build
-        # slice (infra/systemd/pt-builds.slice); here we just make the directory.
+        # pt_build_out matches `socket cgroupv2 ... "pt.slice/pt-builds.slice"`,
+        # which nft resolves to a cgroup id even under --check, so the slice
+        # cgroup has to exist on the runner. On a live host it is the cgroup of the
+        # systemd-managed build slice (infra/systemd/pt-builds.slice); here we
+        # just make the directory.
         run: |
-          sudo mkdir -p /sys/fs/cgroup/pt-builds.slice
+          sudo mkdir -p /sys/fs/cgroup/pt.slice/pt-builds.slice
           sudo nft --check -f hosts/host-agent/internal/l2iso/testdata/buildguard.nft
       - name: check the /etc/nftables.conf base ruleset and the file setup-vsock-rpc.sh persists
         # The base ruleset 01-bootstrap.sh installs, then the same file after

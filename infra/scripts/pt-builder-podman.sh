@@ -9,17 +9,16 @@
 # image a build commits and the image the wrapper exports are the same.
 # Provisioned by ensure-build-rootless.sh.
 #
-# Every call first moves into a leaf of <cgroup root>/pt-builds.slice, when that
-# top-level pt-builds.slice exists. It is the cgroup the build egress guard
-# matches (`socket cgroupv2 level 1 "pt-builds.slice"`, where a rootful build's
-# --cgroup-parent leaves are made), not systemd's pt.slice/pt-builds.slice that
-# the agent's systemd-run scope puts us in. A rootless crun cannot create or
-# enter cgroups, so every RUN step stays where podman starts.
+# Every call first moves into a leaf of systemd's pt-builds.slice, whose cgroup
+# is pt.slice/pt-builds.slice, when it exists. It is the cgroup the build egress
+# guard matches and whose CPU and IO limits apply; the agent's systemd-run scope
+# puts us in it already, but in a scope a rootless crun cannot leave, so every
+# RUN step would share the scope's cgroup with podman itself.
 #   --cgroup <leaf>  the agent's own leaf for one `podman build`
-#                    (pt-builds.slice/r-<n>), mandatory: pt_build_in pairs a
-#                    build only with listeners in its own level-2 cgroup.
-#   otherwise        the shared pt-builds.slice/rootless, best effort (the
-#                    wrapper's export, the prune).
+#                    (pt.slice/pt-builds.slice/r-<n>), mandatory: pt_build_in
+#                    pairs a build only with listeners in its own leaf.
+#   otherwise        the shared pt.slice/pt-builds.slice/rootless, best effort
+#                    (the wrapper's export, the prune).
 # Rootless podman keeps one long-lived pause process per user (catatonit), born
 # wherever the first podman after it is gone runs. When there is none, it is
 # started first in the shared leaf (`podman unshare true`, ~0.1 s), so it never
@@ -38,7 +37,7 @@ user=pt-builder
 home=/var/lib/pt-builder
 etc=${PT_ROOTLESS_ETC:-/etc/pt-builder}
 subid=${PT_SUBID_DIR:-/etc}
-parent=${PT_ROOTLESS_CGROUP_PARENT:-/sys/fs/cgroup/pt-builds.slice}
+parent=${PT_ROOTLESS_CGROUP_PARENT:-/sys/fs/cgroup/pt.slice/pt-builds.slice}
 rundir=${PT_ROOTLESS_RUNDIR:-/run/pt-builder}
 
 die() { echo "ERROR: rootless build: $*. Refusing to build as root (infra/scripts/ensure-build-rootless.sh)." >&2; exit 125; }

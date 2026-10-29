@@ -26,6 +26,17 @@ package l2iso
 // did `RUN curl https://example.com` and resolved names, but every internal
 // target above failed.
 //
+// The slice's cgroup is pt.slice/pt-builds.slice: systemd reads a dash in a
+// slice name as nesting. The first generations matched `level 1
+// "pt-builds.slice"`, a top-level cgroup only podman's cgroupfs
+// --cgroup-parent leaves were ever made in, so only RUN steps were filtered:
+// the wrapper's package-install chroot, `git clone` and `podman pull` ran in
+// the systemd slice and reached 127.0.0.1:18048 and :9100 (Dev, 2026-10-29),
+// and RUN steps ran outside the slice's CPUQuota, CPUWeight and IOWeight.
+// Every build process now runs under the systemd slice (podman's leaves are
+// made inside it, buildio.go podmanCgroupParentArgs), and the match is
+// BuildSlice at its own depth.
+//
 // A build may still reach its OWN listeners on a host-local address. Host netns
 // puts a RUN step's 127.0.0.1 server on the host's loopback, so the first
 // version (drop every `fib daddr type local` packet on output) also cut a build
@@ -43,19 +54,20 @@ package l2iso
 //
 // "In the build slice" is not enough: concurrent builds share the slice, so one
 // build could reach another's listener, e.g. squat the port a second build's
-// warm-up polls and answer it. Each process tree of a build has a level-2
-// cgroup that no other build shares: a RUN step's container is in podman's
-// --cgroup-parent leaf pt-builds.slice/b-<id>-<n>, the template wrapper and
-// its chroot steps in their own systemd-run scope. A server and the client that
-// polls it run in the same tree, so pt_build_in also requires the receiving
-// socket's level-2 cgroup to be the sender's. nft cannot compare two runtime
-// values, and the ct mark is too small for a 64-bit cgroup id, so the sender's
-// identity rides in a dynamic set (BuildGuardPeerSet): pt_build_out adds
-// `ct id . hash(sender's level-2 cgroup)` with the mark, and pt_build_in admits
-// only if `ct id . hash(receiver's level-2 cgroup)` is in it, then deletes the
-// element. The kernel computes both ids when the connection opens, so the agent
-// keeps no per-build state and nothing has to follow crun as it creates and
-// removes a build's leaf.
+// warm-up polls and answer it. Each process tree of a build has a cgroup one
+// level below the slice that no other build shares: a RUN step's container is
+// in podman's --cgroup-parent leaf pt.slice/pt-builds.slice/b-<id>-<n> (a
+// rootless build's in .../r-<n>), the template wrapper and its chroot steps,
+// `git clone` and the rest in their own systemd-run scope. A server and the
+// client that polls it run in the same tree, so pt_build_in also requires the
+// receiving socket's cgroup at that level to be the sender's. nft cannot
+// compare two runtime values, and the ct mark is too small for a 64-bit cgroup
+// id, so the sender's identity rides in a dynamic set (BuildGuardPeerSet):
+// pt_build_out adds `ct id . hash(sender's cgroup)` with the mark, and
+// pt_build_in admits only if `ct id . hash(receiver's cgroup)` is in it, then
+// deletes the element. The kernel computes both ids when the connection
+// opens, so the agent keeps no per-build state and nothing has to follow crun
+// as it creates and removes a build's leaf.
 //
 // Pure, like netguard and the rest of this package: it only builds and verifies
 // rule text. The nft glue lives in cmd/host-agent/buildguard.go.
@@ -88,12 +100,14 @@ const (
 
 	buildGuardCommentPrefix = "pt-bge "
 
-	// BuildSlice is the systemd slice every build subprocess tree runs under
-	// (buildio.go). `socket cgroupv2 level 1` matches a socket whose level-1
-	// cgroup ancestor is this slice, i.e. any podman/buildah/RUN process of a
-	// build, and nothing else on the host (the agent is in its own service
-	// cgroup, CH is in pt-vms.slice).
-	BuildSlice = "pt-builds.slice"
+	// BuildSlice is the cgroup of the systemd slice pt-builds.slice, relative to
+	// the cgroup2 root, that every build process runs under (buildio.go):
+	// systemd nests a dashed slice name, so it is pt.slice/pt-builds.slice.
+	// `socket cgroupv2 level 2` matches a socket whose level-2 ancestor is it,
+	// i.e. any podman/buildah/RUN/wrapper/git process of a build, and nothing
+	// else on the host (the agent is in its own service cgroup, CH is in
+	// pt.slice/pt-vms.slice).
+	BuildSlice = "pt.slice/pt-builds.slice"
 
 	// Loopback resolver addresses. A build whose /etc/resolv.conf points at the
 	// systemd-resolved stub (127.0.0.53, or 127.0.0.54 for the delegated
@@ -109,7 +123,8 @@ const (
 	buildPeerMark  = "0x20000000"
 
 	// BuildGuardPeerSet carries a new host-local connection's sender from
-	// pt_build_out to pt_build_in: `ct id . hash(sender's level-2 cgroup id)`.
+	// pt_build_out to pt_build_in: `ct id . hash(sender's build cgroup id)`, the
+	// cgroup one level below the slice (BuildGuard.peerKey).
 	// An element lives from the SYN leaving to the same SYN arriving (loopback,
 	// microseconds); pt_build_in deletes it on admit, so only refused attempts
 	// wait out the timeout. When the set is full the add fails AFTER the mark
@@ -128,14 +143,30 @@ const (
 	// What VerifyBuildGuard expects `nft -j` to report for that spec.
 	buildPeerSetSize     = 65536
 	buildPeerSetTimeoutS = 5
-	// buildPeerKey is computed the same way on both hooks: on output the socket
-	// is the sender's, on input the one the SYN is delivered to. The explicit
-	// seed is what makes the two rules agree: without one the kernel draws a
-	// random seed per rule. Two different level-2 cgroups collide with
-	// probability 2^-32, and the level-1 check stays, so a collision could at
-	// worst pair two builds, never a build and a host service.
-	buildPeerKey = "ct id . jhash socket cgroupv2 level 2 mod 4294967295 seed 0x70746267"
 )
+
+// sliceLevel is the depth of g.Slice below the cgroup2 root, the level a
+// `socket cgroupv2 level N` match on it names: 2 for pt.slice/pt-builds.slice.
+func (g BuildGuard) sliceLevel() int {
+	return strings.Count(strings.Trim(g.Slice, "/"), "/") + 1
+}
+
+// peerKey is computed the same way on both hooks: on output the socket is the
+// sender's, on input the one the SYN is delivered to, each hashed at the level
+// just below the slice, a build process tree's own cgroup. The explicit seed is
+// what makes the two rules agree: without one the kernel draws a random seed
+// per rule. Two different build cgroups collide with probability 2^-32, and the
+// slice check stays, so a collision could at worst pair two builds, never a
+// build and a host service.
+func (g BuildGuard) peerKey() string {
+	return fmt.Sprintf("ct id . jhash socket cgroupv2 level %d mod 4294967295 seed 0x70746267", g.sliceLevel()+1)
+}
+
+// sliceMatch is the `socket cgroupv2` expression every rule of both chains is
+// gated on.
+func (g BuildGuard) sliceMatch() string {
+	return fmt.Sprintf("socket cgroupv2 level %d %q", g.sliceLevel(), g.Slice)
+}
 
 // BuildGuardIPv4Drops / IPv6Drops are the destination sets a build has no
 // legitimate reason to reach. `fib daddr type local` (emitted separately, and
@@ -159,8 +190,8 @@ const (
 type BuildGuard struct {
 	// Mode: ModeEnforce drops, ModeAudit only counts.
 	Mode Mode
-	// Slice is the cgroup the `socket cgroupv2 level 1` match is keyed to;
-	// BuildSlice in production, overridden in tests.
+	// Slice is the cgroup path the `socket cgroupv2` match is keyed to, at its
+	// own depth; BuildSlice in production, overridden in tests.
 	Slice string
 }
 
@@ -192,7 +223,7 @@ func ParseBuildGuardMode(s string) (Mode, bool) {
 // what the rollout is read from and is the only verdict a non-allowlisted build
 // flow hits.
 func BuildGuardRules(g BuildGuard) []string {
-	cg := fmt.Sprintf("socket cgroupv2 level 1 %q", g.Slice)
+	cg := g.sliceMatch()
 	var rules []string
 	add := func(tail string) { rules = append(rules, cg+" "+tail) }
 	verdict := buildGuardVerdict(g)
@@ -208,7 +239,7 @@ func BuildGuardRules(g BuildGuard) []string {
 	// host-initiated connection, too) is accepted here, so a local address inside
 	// 10/8 or 172.16/12 never meets the private-range drops below.
 	add(fmt.Sprintf("fib daddr type local ct state new ct mark set ct mark | %s add @%s { %s } accept",
-		buildLocalMark, BuildGuardPeerSet, buildPeerKey))
+		buildLocalMark, BuildGuardPeerSet, g.peerKey()))
 	add("fib daddr type local accept")
 	// Cloud metadata / IPv4 link-local.
 	add("ip daddr 169.254.0.0/16 " + verdict)
@@ -229,12 +260,12 @@ func BuildGuardInRules(g BuildGuard) []string {
 		// Admitted at its first packet: the rest is the build talking to itself.
 		has(buildPeerMark) + " accept",
 		// A build's new connection whose receiving socket is in the build slice
-		// AND in the sender's own level-2 cgroup: the peer-set lookup only hits
+		// AND in the sender's own build cgroup: the peer-set lookup only hits
 		// when both ends hash alike. The mark is set before the element is
 		// deleted: if the delete ever failed, this SYN would fall to the drop
 		// below but its retransmit would be admitted by the rule above.
-		fmt.Sprintf("%s ct state new socket cgroupv2 level 1 %q %s @%s ct mark set ct mark | %s delete @%s { %s } accept",
-			has(buildLocalMark), g.Slice, buildPeerKey, BuildGuardPeerSet, buildPeerMark, BuildGuardPeerSet, buildPeerKey),
+		fmt.Sprintf("%s ct state new %s %s @%s ct mark set ct mark | %s delete @%s { %s } accept",
+			has(buildLocalMark), g.sliceMatch(), g.peerKey(), BuildGuardPeerSet, buildPeerMark, BuildGuardPeerSet, g.peerKey()),
 		// Any other host-local destination is a host service or another build.
 		has(buildLocalMark) + " " + buildGuardVerdict(g),
 	}
