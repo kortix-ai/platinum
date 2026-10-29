@@ -42,6 +42,8 @@ test('the create handler marks its phases in order and logs before it waits', ()
     "timing.mark('p_volhome');",
     "timing.mark('p_residency');",
     "timing.mark('p_credit');",
+    // p_mounts, split by step (Kortix: p_mounts p50 316-393 ms, 39% of its create time, 2026-10-29)
+    "timing.mark('pm_tplcaps');",
     "timing.mark('p_mounts');",
     "timing.mark('pre');",
     "timing.mark('slot_begin');",
@@ -51,6 +53,8 @@ test('the create handler marks its phases in order and logs before it waits', ()
     "timing.mark('w_rows');",
     "timing.mark('w_secrets');",
     "timing.mark('w_idem_snap');",
+    "timing.mark('w_mount_rows');",
+    "timing.mark('w_single_writer');",
     "timing.mark('w_mounts');",
     "timing.mark('w_policy');",
     "timing.mark('writes');",
@@ -58,5 +62,23 @@ test('the create handler marks its phases in order and logs before it waits', ()
     "timing.mark('post');",
     'console.log(`[create-timing] ',
   ].map(at);
+  expect([...order].sort((a, b) => a - b)).toEqual(order);
+});
+
+// p_mounts holds only what prepareMounts leaves (template caps, placement
+// affinity) when the handler hands it the clock; prepareMounts charges each
+// step to its own pm_ name, summed over the mounts.
+test('prepareMounts charges its steps in order, on the create clock', () => {
+  const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
+  expect(src).toContain('mark: (phase) => timing.mark(phase)');
+  const mounts = readFileSync(join(import.meta.dir, 'vol/mounts.ts'), 'utf8');
+  const start = mounts.indexOf('export async function prepareMounts(');
+  const body = mounts.slice(start, mounts.indexOf('\n}\n', start));
+  const order = ["mark('pm_resolve')", "mark('pm_pinned')", "mark('pm_departing')", "mark('pm_checks')",
+    "mark('pm_dir')", "mark('pm_head')", "mark('pm_subimage')"].map((m) => {
+    const i = body.indexOf(m);
+    expect(i).toBeGreaterThan(-1);
+    return i;
+  });
   expect([...order].sort((a, b) => a - b)).toEqual(order);
 });

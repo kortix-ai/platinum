@@ -354,11 +354,17 @@ export async function assertNothingMovesHead(vol: { id: string; name: string }, 
   }
 }
 
-export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { subimageWaitMs: number; mayCreateSubdirs: boolean }): Promise<PreparedMount[]> {
+export async function prepareMounts(
+  orgId: string, specs: MountSpec[],
+  opts: { subimageWaitMs: number; mayCreateSubdirs: boolean; mark?: (phase: string) => void },
+): Promise<PreparedMount[]> {
   const out: PreparedMount[] = [];
   const settleBy = Date.now() + DEPARTING_WAIT_MS;
+  // The create handler's [create-timing] clock: each step's time, summed over the specs.
+  const mark = opts.mark ?? (() => {});
   for (const s of specs) {
     let vol = await resolveVolume(orgId, s.volume);
+    mark('pm_resolve');
     if (!vol) {
       await throwIfElsewhere(orgId, s.volume);
       throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
@@ -366,6 +372,7 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
     if (s.ref) {
       await assertMountableBeside(vol, false);
       const pinned = await preparePinned(vol, s, opts.subimageWaitMs);
+      mark('pm_pinned');
       out.push({ ...pinned, ...shareFields(s) });
       continue;
     }
@@ -375,23 +382,28 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
     // then finds nothing in flight while `vol` still holds the older head.
     await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir, { refuse: true });
     vol = (await resolveVolume(orgId, s.volume)) ?? vol;
+    mark('pm_departing');
     if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
     const [rootUse] = await db.execute(sql`
       SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND mount_path = '/' AND unmounted_at IS NULL LIMIT 1
     `) as any[];
     if (rootUse) throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
     await assertMountableBeside(vol, s.exclusive === true);
+    mark('pm_checks');
     if (s.subdir) {
       const { ensureDir } = await import('./files');
       vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs });
+      mark('pm_dir');
     }
     const head = await commitById(vol.headCommitId!);
     if (!head) throw new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`);
+    mark('pm_head');
     let commit: CommitRef = refOf(head);
     if (s.subdir) {
       const derived = await ensureSubimage(vol, head, s.subdir, opts.subimageWaitMs);
       if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
       commit = derived;
+      mark('pm_subimage');
     }
     out.push({
       vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id, ...shareFields(s),

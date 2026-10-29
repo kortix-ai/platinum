@@ -3883,7 +3883,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             `template ${tpl.name ?? tpl.id} was built before volumes were available; build a new template from any image (for example \`pt template build my-template --image ubuntu:24.04 --wait\`) and create the sandbox from it; see the Templates docs`,
             { template_id: tpl.id });
         }
-        preparedMounts = await prepareMounts(auth.orgId, mountSpecs, { subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth) });
+        timing.mark('pm_tplcaps');
+        preparedMounts = await prepareMounts(auth.orgId, mountSpecs, {
+          subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth), mark: (phase) => timing.mark(phase),
+        });
         mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
@@ -4586,8 +4589,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('w_idem_snap');
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
-      if (preparedMounts.length) await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id);
-      if (preparedMounts.length) await (await import('../vol/rootVolume')).assertSingleWriter(tx, preparedMounts, sbxId);
+      if (preparedMounts.length) {
+        await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id);
+        timing.mark('w_mount_rows');
+        await (await import('../vol/rootVolume')).assertSingleWriter(tx, preparedMounts, sbxId);
+        timing.mark('w_single_writer');
+      }
       // The scratch disk's row, on this host. enqueueHostCommand reads it back
       // (same transaction) into the boot payload's `scratch`.
       if (scratchReq) await insertScratchRow(tx, { sandboxId: sbxId, orgId: auth.orgId, createdBy: auth.userId ?? null, sizeGb: scratchReq.sizeGb, hostId: placement.hostId });
