@@ -62,6 +62,10 @@ type Config struct {
 	// CacheAdmit is asked before a block enters the block cache (L1); a
 	// refusal serves the block without keeping it. Optional.
 	CacheAdmit func() bool
+	// Hold gives a commit try one hold of the host's commit memory
+	// (volimg.WithWalkHold): its index build and chunk write charge it,
+	// and release gives it back. Optional.
+	Hold func(ctx context.Context) (context.Context, func())
 }
 
 // startMountDevice brings up a mount's block device (Mount.startDevice); a
@@ -74,6 +78,14 @@ func (d *Daemon) format(ctx context.Context, format int) context.Context {
 		return ctx
 	}
 	return d.cfg.Format(ctx, format)
+}
+
+// hold gives ctx a hold of the host's commit memory (Config.Hold).
+func (d *Daemon) hold(ctx context.Context) (context.Context, func()) {
+	if d.cfg.Hold == nil {
+		return ctx, func() {}
+	}
+	return d.cfg.Hold(ctx)
 }
 
 // lane tags ctx with a store lane.

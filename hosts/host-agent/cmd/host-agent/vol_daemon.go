@@ -317,6 +317,8 @@ func runVoldChild() {
 		// Format 2 volumes read recipes first (volimg/chunkstore.go).
 		Format:   volimg.WithFormat,
 		Progress: volimg.WithProgress,
+		// A commit's index and chunk write share the index walks' pool.
+		Hold: volimg.WithWalkHold,
 		// The block cache yields to running guests and core lifecycle before
 		// any core cache does (disk_reserve.go).
 		CacheAdmit: volumeCacheWriteAllowed,

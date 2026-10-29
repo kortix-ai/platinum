@@ -61,6 +61,13 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	d := &deltaRun{ctx: ctx, fs: fs, base: base, vid: vid, now: map[uint32]*Entry{}, emitted: map[string]bool{},
 		paths: newPathBudget(ctx), walked: map[uint32]string{}, rescannedAt: map[string]bool{}, hidden: hidden}
 	if len(cands) > 0 {
+		// The candidates' entries stay loaded for the whole delta: charged
+		// before they are read, a commit of millions of new files waits
+		// for the host's other walks (ErrWalkBusy) before it loads them.
+		d.candBytes = int64(len(cands)) * candidateBytes
+		if err := holdOf(ctx).charge(d.candBytes); err != nil {
+			return nil, st, err
+		}
 		ents, err := fs.IGetN(cands)
 		if err != nil {
 			return nil, st, err
@@ -238,7 +245,13 @@ type deltaRun struct {
 	ops         []EntryOp
 	paths       *PathBudget
 	hidden      map[uint32]bool // inodes the superblock names (journal, orphan file)
+	candBytes   int64           // what the loaded candidates (now) are charged
 }
+
+// candidateBytes is what one loaded candidate inode is charged: its entry,
+// extents and slot in deltaRun.now (about 230 bytes measured over files of
+// one extent).
+const candidateBytes = 256
 
 func isNotFound(err error) bool {
 	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR)
@@ -539,7 +552,12 @@ func (r blockRanges) has(b uint64) bool {
 // not its size: a tree of millions of unchanged files costs reads, never the
 // path budget (a full walk built every path first and outgrew it).
 func (d *deltaRun) fullDiff() error {
-	d.ops = d.ops[:0]
+	// Nothing of the delta is read again: its candidates (every inode of a
+	// commit of millions of new files) and its ops go before the walk.
+	d.ops = nil
+	d.now, d.emitted, d.walked, d.rescannedAt = nil, nil, nil, nil
+	holdOf(d.ctx).release(d.candBytes)
+	d.candBytes = 0
 	d.paths.drop()
 	d.paths = newPathBudget(d.ctx)
 	root, err := d.fs.Stat("")

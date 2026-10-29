@@ -1149,6 +1149,13 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	if cp == nil || m.d.cfg.Store == nil || m.d.cfg.Objects == nil {
 		return fail(ErrStoreDisabled)
 	}
+	// One hold of the host's commit memory for the try: what the index
+	// build keeps past its walk and what the chunk write plans stay charged
+	// until the try ends, so the large commits of every mount (and the
+	// frozen ones recovery resumes together) take the pool in turn
+	// (ErrWalkBusy, retried) instead of all at once.
+	hctx, releaseHold := m.d.hold(ctx)
+	defer releaseHold()
 	// The records as the epoch was taken, on every attempt: a commit that
 	// failed (the control plane away, S3 down) is retried with its image
 	// unchanged while syncs and the change log go on placing newer copies.
@@ -1367,7 +1374,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		}
 		err := safely(func() error {
 			var berr error
-			idx, berr = m.d.cfg.Index.Build(ctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
+			idx, berr = m.d.cfg.Index.Build(hctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
 				Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
 				Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked})
 			return berr
@@ -1394,7 +1401,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			defer wg.Done()
 			defer func() { tChunks = time.Since(t0) }()
 			var err error
-			chunkRes, err = m.writeChunked(ctx, e, base, newMap, dirty, files)
+			chunkRes, err = m.writeChunked(hctx, e, base, newMap, dirty, files)
 			if err != nil {
 				err = fmt.Errorf("chunked blocks: %w", err)
 			}

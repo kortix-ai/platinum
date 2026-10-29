@@ -133,20 +133,52 @@ var ErrWalkBusy = errors.New("volimg: no memory to spare for the index walk now"
 
 // A WalkHold is what one index build holds in the host's pool: the paths of
 // its walks and the pages it writes, given back together when the build is
-// done with them (WithWalkHold).
-type WalkHold struct{ used atomic.Int64 }
+// done with them (WithWalkHold). A hold made under another (a commit's) is a
+// scope of it: what it charges counts as the outer hold's too, and its
+// release gives back only its own.
+type WalkHold struct {
+	used  atomic.Int64
+	outer *WalkHold // nil for the outermost hold
+}
 
 type walkHoldKey struct{}
 
 // WithWalkHold returns ctx carrying a new hold: the walks (BuildDelta,
-// FullIndex) and the page writes (BuildIndex) under it charge the
-// host's pool, and release gives it all back.
+// FullIndex), the page writes (BuildIndex) and the chunk write
+// (WriteChunked) under it charge the host's pool, and release gives it all
+// back. Under a ctx that already carries a hold the new one is its scope: a
+// commit holds what its index build keeps (KeepHeld) and its chunk write
+// plans past the build, while the build's walk is given back when the build
+// returns.
 func WithWalkHold(ctx context.Context) (context.Context, func()) {
-	h := &WalkHold{}
+	h := &WalkHold{outer: holdOf(ctx)}
 	var once sync.Once
 	return context.WithValue(ctx, walkHoldKey{}, h), func() {
-		once.Do(func() { walkHeld.Add(-h.used.Swap(0)) })
+		once.Do(func() {
+			n := h.used.Swap(0)
+			walkHeld.Add(-n)
+			for o := h.outer; o != nil; o = o.outer {
+				o.used.Add(-n)
+			}
+			walkFirst.CompareAndSwap(h, nil)
+		})
 	}
+}
+
+// walkFirst is the oldest hold past smallWalkBytes still held: the pool
+// never refuses it. Two large commits that start together would otherwise
+// both pass the pool, both fail busy, and both retry together again, for
+// as long as they keep in step (each failed while the other's charges
+// were still counted); the first one goes on instead, and the other waits
+// for it to end.
+var walkFirst atomic.Pointer[WalkHold]
+
+// root is the outermost hold h is a scope of (h itself if none).
+func (h *WalkHold) root() *WalkHold {
+	for h.outer != nil {
+		h = h.outer
+	}
+	return h
 }
 
 func holdOf(ctx context.Context) *WalkHold {
@@ -154,14 +186,33 @@ func holdOf(ctx context.Context) *WalkHold {
 	return h
 }
 
+// add counts n bytes in h and every hold it is a scope of, and returns what
+// the outermost one holds now.
+func (h *WalkHold) add(n int64) int64 {
+	used := h.used.Add(n)
+	for o := h.outer; o != nil; o = o.outer {
+		used = o.used.Add(n)
+	}
+	return used
+}
+
 // charge adds n bytes to the hold, and fails with ErrWalkBusy once the held
-// walks together pass the pool. A nil hold is not pooled.
+// walks together pass the pool. A nil hold is not pooled. A hold of no more
+// than smallWalkBytes (its outermost one's, for a scope) is never refused.
 func (h *WalkHold) charge(n int64) error {
 	if h == nil {
 		return nil
 	}
-	used := h.used.Add(n)
-	if held := walkHeld.Add(n); used > smallWalkBytes && held > walkPool.Load() {
+	used := h.add(n)
+	held := walkHeld.Add(n)
+	if used <= smallWalkBytes {
+		return nil
+	}
+	r := h.root()
+	if walkFirst.CompareAndSwap(nil, r) || walkFirst.Load() == r {
+		return nil
+	}
+	if held > walkPool.Load() {
 		return fmt.Errorf("%w: the host's index walks hold %d MiB of %d MiB", ErrWalkBusy, held>>20, walkPool.Load()>>20)
 	}
 	return nil
@@ -169,10 +220,25 @@ func (h *WalkHold) charge(n int64) error {
 
 func (h *WalkHold) release(n int64) {
 	if h != nil && n > 0 {
-		h.used.Add(-n)
+		h.add(-n)
 		walkHeld.Add(-n)
 	}
 }
+
+// KeepHeld counts n bytes ctx's hold keeps from now on (what a finished
+// index build hands its commit), without failing: the memory is already in
+// use, and the walks and writes that charge after it are what wait for it.
+func KeepHeld(ctx context.Context, n int64) {
+	if h := holdOf(ctx); h != nil && n > 0 {
+		if h.add(n) > smallWalkBytes {
+			walkFirst.CompareAndSwap(nil, h.root())
+		}
+		walkHeld.Add(n)
+	}
+}
+
+// HeldNow is what the host's held walks and writes hold now.
+func HeldNow() int64 { return walkHeld.Load() }
 
 // ChargeHeld counts n bytes an index build under ctx's hold keeps beside its
 // paths (the pages it encodes): it fails with ErrWalkBusy like a walk.
