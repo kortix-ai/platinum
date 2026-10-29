@@ -1296,13 +1296,21 @@ type volPauseState struct {
 // volSandboxMounts lists the sandbox's open mounts. A sandbox this agent
 // never opened a device for is answered without asking the daemon.
 func volSandboxMounts(sandboxID string) []vold.MountInfo {
+	ms, _ := volSandboxMountsErr(sandboxID)
+	return ms
+}
+
+// volSandboxMountsErr is volSandboxMounts that tells a sandbox with no mounts
+// (nil, nil) from a daemon that could not be asked (errVolUnavailable, or the
+// listing's error).
+func volSandboxMountsErr(sandboxID string) ([]vold.MountInfo, error) {
 	mark, known := volKnownMark(sandboxID)
 	if !known {
-		return nil
+		return nil, nil
 	}
 	c := volClient()
 	if c == nil {
-		return nil
+		return nil, errVolUnavailable
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), volListTimeout())
 	defer cancel()
@@ -1310,7 +1318,7 @@ func volSandboxMounts(sandboxID string) []vold.MountInfo {
 	if err != nil {
 		volDaemonSlow.Store(true)
 		log.Printf("[host-agent] %s: list volume mounts: %v", sandboxID, err)
-		return nil
+		return nil, err
 	}
 	volDaemonSlow.Store(false)
 	if len(ms) == 0 {
@@ -1323,7 +1331,7 @@ func volSandboxMounts(sandboxID string) []vold.MountInfo {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].MountPath < out[j].MountPath })
-	return out
+	return out, nil
 }
 
 // volQuiesceForPause freezes every read/write mount's filesystem and switches

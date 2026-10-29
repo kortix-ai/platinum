@@ -1577,6 +1577,9 @@ export async function markHostMountsLost(hostId: string): Promise<number> {
   return rows.length;
 }
 
+/** The most an unmounted report's dirty bytes can be when only thaw noise is left (two 4 KiB units). */
+const CLOSED_NOISE_BYTES = 2 * 4096;
+
 /**
  * Host → CP mount report (contract section 6). `unmounted` ends the mount only
  * when a detach asked for it or the sandbox is gone; a device closed by a stop
@@ -1599,6 +1602,15 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // commit was refused. A mounted report stays authoritative whatever its
   // generation: a memory resume serves the snapshot's.
   if (r.state !== 'mounted' && r.generation && r.generation < row.m.generation) return true;
+  // A closed device that still holds data is not done: its uploads are
+  // still running. An older host reported such a mount unmounted after each
+  // landing of a close with more epochs queued, and the row ended (live
+  // mounts 0, the volume deletable) under them. Thaw noise (a superblock and
+  // a journal superblock, nothing any commit takes) is let through: a clean
+  // mount from such a host can still count it. That same allowance lets an
+  // older host's report end the row while a last epoch of at most that size
+  // is still uploading; the current vold never reports it so (it sends 0).
+  if (r.state === 'unmounted' && Number(r.dirtyBytes) > CLOSED_NOISE_BYTES) r = { ...r, state: 'unflushed' };
   const now = new Date();
   let state: string = r.state;
   if (r.state === 'unmounted' && row.m.state !== 'unmounting' && !row.sbxDeleted && !(await detachRequested(row.m))) state = 'parked';
