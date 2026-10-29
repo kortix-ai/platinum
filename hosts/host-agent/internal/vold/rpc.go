@@ -189,6 +189,11 @@ func (s *Server) mount(id string, gen int) (*Mount, error) {
 	if !ok {
 		return nil, ErrNotFound
 	}
+	if m.reopened.Load() {
+		// An Open is taking this closed generation over: nothing may act on
+		// the Mount it replaces (Daemon.Open).
+		return nil, ErrReopening
+	}
 	return m, nil
 }
 
