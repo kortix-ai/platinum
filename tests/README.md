@@ -274,6 +274,13 @@ need a migrated database, and host tests need Linux capabilities.
     Do not overlap two independent worker budgets and mistake instrumentation
     starvation for a product failure. Preserve every file, per-file isolation,
     cloned database, LCOV report, fixture workload and watchdog.
+46. Local snapshot start tests observe real transfer-gate waiters, occupied slots
+    and restored identity, not a filesystem/proc/scheduler latency cutoff. Reuse
+    the existing gate deadlock guard; release owned slots and join producers
+    before lifecycle release, temporary-directory deletion or global restoration.
+    Counterfactual slow work must pass; an actual queued acquisition must fail.
+    Source-string, comment and wiring guards are not behavior evidence; remove
+    them rather than re-pinning implementation text or counting them as coverage.
 
 ## Running everything against a region
 
