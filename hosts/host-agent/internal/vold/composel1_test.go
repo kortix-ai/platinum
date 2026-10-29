@@ -347,6 +347,58 @@ func TestChunkedComposeL1CloneCap(t *testing.T) {
 	readBack(t, m, model)
 }
 
+// An epoch larger than the clone cap keeps its highest whole blocks, what
+// a disk filling upward wrote last and reads next: a re-read of them on the
+// same host takes nothing from the store, whatever order the workers took
+// the blocks in.
+func TestChunkedComposeL1CloneCapKeepsNewest(t *testing.T) {
+	for _, workers := range []int{1, 8} {
+		const size = 12 * BlockSize
+		ms := volimg.NewMemStore()
+		m, st := budgetMount(t, size, 8, true, &testChunker{st: ms}, ms) // clone cap 4
+		m.d.cfg.Parallelism = workers
+		m.d.raSem = nil
+		var c copyClone
+		m.d.l1.clone = c.clone
+		ctx := context.Background()
+		model := make([]byte, size)
+		rng := rand.New(rand.NewSource(19))
+		for blk := int64(0); blk < 10; blk++ { // written in order, whole
+			b := make([]byte, BlockSize)
+			rng.Read(b)
+			if err := m.writeAt(ctx, b, blk*BlockSize); err != nil {
+				t.Fatal(err)
+			}
+			copy(model[blk*BlockSize:], b)
+		}
+		e := takeEpoch(t, m)
+		if _, err := m.commitEpoch(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+		if n := c.n.Load(); n != 4 {
+			t.Fatalf("workers %d: %d blocks cloned, want the cap of 4", workers, n)
+		}
+		blocks := m.ls.Load().base.Blocks
+		for blk := int64(0); blk < 10; blk++ {
+			if in := m.d.l1.Has("org", blocks[blk].String()); in != (blk >= 6) {
+				t.Fatalf("workers %d: block %d in L1: %v, want only the last 4 written", workers, blk, in)
+			}
+		}
+		st.gets.Store(0)
+		got := make([]byte, 4*BlockSize)
+		if err := m.readAt(ctx, got, 6*BlockSize); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, model[6*BlockSize:10*BlockSize]) {
+			t.Fatalf("workers %d: the last blocks written did not read back", workers)
+		}
+		if n := st.gets.Load(); n != 0 {
+			t.Fatalf("workers %d: re-reading the last blocks written took %d store reads", workers, n)
+		}
+		readBack(t, m, model)
+	}
+}
+
 // A whole block whose overlay range is in too many extents is copied
 // against the budget, not cloned: a clone costs time per extent, all of it
 // holding the overlay's lock.

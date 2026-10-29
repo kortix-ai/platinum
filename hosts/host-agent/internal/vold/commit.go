@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -1402,7 +1403,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	newMap := base.Clone()
 	reused := make([]bool, len(dirty))
 	var nReused atomic.Int64
-	keep := m.composeKeep(e, chunked)
+	keep := m.composeKeep(e, dirty, chunked)
 	if err := m.parallel(ctx, len(dirty), func(i int, buf []byte) error {
 		if sha, ok := m.wbReuse(ctx, e, base, dirty[i], buf); ok && !chunked {
 			newMap.Blocks[dirty[i]] = sha
@@ -1971,8 +1972,12 @@ func (d *Daemon) putMeta(ctx context.Context, org, volumeID, commitID string, o 
 // time; the lock serializes them anyway. A clone costs time per extent of
 // its source range, so a range in more than cloneMaxExtents extents (small
 // random writes) is copied instead, and a copy of it is unfragmented. The
-// clones are capped at half of L1 per epoch, past which a whole block is
-// not kept: one large epoch does not evict every other mount's blocks.
+// clones are capped at half of L1 per epoch, so one large epoch does not
+// evict every other mount's blocks. Past the cap the epoch keeps its highest
+// whole blocks, the cut decided before compose (cloneFrom): a disk fills
+// upward, so they are what it wrote last and reads next, where the order
+// the workers reach the cap in would keep the lowest. A whole block below
+// the cut is not kept.
 // Where the filesystem cannot reflink, and for the fragmented ranges, the
 // whole blocks are copied against a budget of a quarter of L1 per epoch,
 // which spares a large epoch's compose a local write of every byte and the
@@ -1981,42 +1986,66 @@ func (d *Daemon) putMeta(ctx context.Context, org, volumeID, commitID string, o 
 // is always copied in: those are few, mostly filesystem metadata, and the
 // next compose reads them as its base.
 type composeKeep struct {
-	e        *epoch
-	budget   int64 // copied whole blocks; < 0: no budget
-	reflink  bool  // whole blocks are reflinked from the overlay
-	cloneCap int64 // reflinked blocks; < 0: no cap
-	cloneMu  sync.Mutex
-	noClone  atomic.Bool
-	kept     atomic.Int64 // in L1, cloned or copied
-	cloned   atomic.Int64
-	frag     atomic.Int64 // whole blocks copied, not cloned: too many extents
-	dropped  atomic.Int64
+	e       *epoch
+	budget  int64 // copied whole blocks; < 0: no budget
+	reflink bool  // whole blocks are reflinked from the overlay
+	cloneMu sync.Mutex
+	noClone atomic.Bool
+	kept    atomic.Int64 // in L1, cloned or copied
+	cloned  atomic.Int64
+	frag    atomic.Int64 // whole blocks copied, not cloned: too many extents
+	dropped atomic.Int64
+
+	// cloneFrom: the lowest block a whole block is reflinked from; the
+	// whole blocks below it are past the clone cap.
+	cloneFrom int64
 }
 
 // cloneMaxExtents: a whole block whose overlay range is in more extents
 // than this is copied, not reflinked.
 const cloneMaxExtents = 8
 
-func (m *Mount) composeKeep(e *epoch, chunked bool) *composeKeep {
-	k := &composeKeep{e: e, budget: -1, cloneCap: -1, reflink: chunked}
+func (m *Mount) composeKeep(e *epoch, dirty []int64, chunked bool) *composeKeep {
+	k := &composeKeep{e: e, budget: -1, reflink: chunked}
 	if mx := m.d.l1.Max(); chunked && mx > 0 {
 		k.budget = mx / 4 / BlockSize
-		k.cloneCap = mx / 2 / BlockSize
+		k.cloneFrom = e.cloneFrom(dirty, mx/2/BlockSize)
 	}
 	return k
 }
 
-// takeClone reserves one of the epoch's clones against the cap.
-func (k *composeKeep) takeClone() bool {
-	for {
-		n := k.e.l1Cloned.Load()
-		if k.cloneCap >= 0 && n >= k.cloneCap {
-			return false
-		}
-		if k.e.l1Cloned.CompareAndSwap(n, n+1) {
-			return true
+// cloneFrom is the lowest of the epoch's top n whole blocks (dirty in
+// ascending order), so at most n are at or above it: 0 when it has no more
+// than n, past every block when n is 0. The frozen epoch gives every try of
+// its commit the same cut, and a retry clones the same blocks again (L1
+// still holds them) rather than more. A fragmented block counts though it
+// is copied, not cloned.
+func (e *epoch) cloneFrom(dirty []int64, n int64) int64 {
+	if int64(len(dirty)) <= n {
+		return 0
+	}
+	if n <= 0 {
+		return math.MaxInt64
+	}
+	for i := len(dirty) - 1; i >= 0; i-- {
+		if e.wholeBlock(dirty[i]) {
+			if n--; n == 0 {
+				return dirty[i]
+			}
 		}
 	}
+	return 0
+}
+
+// wholeBlock reports whether the epoch wrote every unit of block blk, none
+// of them replayed.
+func (e *epoch) wholeBlock(blk int64) bool {
+	for u := blk * unitsPerBlock; u < (blk+1)*unitsPerBlock; u++ {
+		if e.bm.state(u) != unitWritten || e.replay.Has(u) {
+			return false
+		}
+	}
+	return true
 }
 
 // cloneWhole reflinks whole block blk, hashed to sha, from the epoch's
@@ -2035,7 +2064,7 @@ func (m *Mount) cloneWhole(keep *composeKeep, blk int64, sha Sha) bool {
 		keep.frag.Add(1)
 		return false
 	}
-	if !keep.takeClone() {
+	if blk < keep.cloneFrom {
 		keep.dropped.Add(1)
 		return true
 	}
@@ -2047,12 +2076,10 @@ func (m *Mount) cloneWhole(keep *composeKeep, blk int64, sha Sha) bool {
 			keep.kept.Add(1)
 			keep.cloned.Add(1)
 		} else {
-			keep.e.l1Cloned.Add(-1)
 			keep.dropped.Add(1)
 		}
 		return true
 	}
-	keep.e.l1Cloned.Add(-1)
 	if cloneUnsupported(err) && !keep.noClone.Swap(true) {
 		log.Printf("[vold] %s l1: no reflink from the overlay (%v), copying whole blocks against the budget", m.key(), err)
 	} else if !cloneUnsupported(err) {

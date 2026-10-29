@@ -63,9 +63,6 @@ type epoch struct {
 	// against the format 2 budget (composeKeep) so a retry does not spend it
 	// again.
 	l1Kept atomic.Int64
-	// l1Cloned: the whole blocks reflinked into L1, held against the clone
-	// cap the same way.
-	l1Cloned atomic.Int64
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {

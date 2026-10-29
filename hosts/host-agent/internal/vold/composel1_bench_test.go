@@ -107,12 +107,12 @@ func benchCompose(t *testing.T, gib, l1GiB int64, mode string) {
 	switch mode {
 	case "copy-budget":
 		noReflink(m)
-		keep = m.composeKeep(e, true)
+		keep = m.composeKeep(e, e.bm.dirtyBlocks(), true)
 	case "reflink":
-		keep = m.composeKeep(e, true)
+		keep = m.composeKeep(e, e.bm.dirtyBlocks(), true)
 	case "none": // no whole block kept: the read and hash alone
 		noReflink(m)
-		keep = m.composeKeep(e, true)
+		keep = m.composeKeep(e, e.bm.dirtyBlocks(), true)
 		keep.budget = 0
 	}
 	base := m.ls.Load().base
