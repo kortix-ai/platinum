@@ -2286,11 +2286,21 @@ const canPrepare = () => preparable ??= is(db, PgDatabase);
 const byIdWhere = (crossOrg: boolean) => crossOrg
   ? eq(sandboxes.id, sqlExpr.placeholder('id'))
   : and(eq(sandboxes.id, sqlExpr.placeholder('id')), eq(sandboxes.orgId, sqlExpr.placeholder('orgId')));
+type RunningSandboxRow = Pick<SandboxRow, 'id' | 'state' | 'internalIp' | 'deletedAt'>;
+const RUNNING_SANDBOX_COLUMNS = {
+  id: sandboxes.id, state: sandboxes.state, internalIp: sandboxes.internalIp, deletedAt: sandboxes.deletedAt,
+};
 const prepFull = (crossOrg: boolean) => db.select().from(sandboxes)
   .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_full_any' : 'sbx_by_id_full_org');
 const prepLite = (crossOrg: boolean) => db.select(SANDBOX_LIST_COLUMNS).from(sandboxes)
   .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_lite_any' : 'sbx_by_id_lite_org');
-const sbxByIdQ: { full: Partial<Record<'any' | 'org', ReturnType<typeof prepFull>>>; lite: Partial<Record<'any' | 'org', ReturnType<typeof prepLite>>> } = { full: {}, lite: {} };
+const prepRunning = (crossOrg: boolean) => db.select(RUNNING_SANDBOX_COLUMNS).from(sandboxes)
+  .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_running_any' : 'sbx_by_id_running_org');
+const sbxByIdQ: {
+  full: Partial<Record<'any' | 'org', ReturnType<typeof prepFull>>>;
+  lite: Partial<Record<'any' | 'org', ReturnType<typeof prepLite>>>;
+  running: Partial<Record<'any' | 'org', ReturnType<typeof prepRunning>>>;
+} = { full: {}, lite: {}, running: {} };
 const byIdParams = (auth: AuthCtx, id: string, crossOrg: boolean) => crossOrg ? { id } : { id, orgId: auth.orgId };
 
 /** Every column, env_vars included. */
@@ -2313,6 +2323,17 @@ export async function sandboxLiteRowById(auth: AuthCtx, id: string): Promise<San
   }
   const crossOrg = isCrossOrgActor(auth);
   const q = sbxByIdQ.lite[crossOrg ? 'any' : 'org'] ??= prepLite(crossOrg);
+  const [row] = await q.execute(byIdParams(auth, id, crossOrg));
+  return row;
+}
+
+async function sandboxRunningRowById(auth: AuthCtx, id: string): Promise<RunningSandboxRow | undefined> {
+  if (!canPrepare()) {
+    const [row] = await db.select(RUNNING_SANDBOX_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+    return row;
+  }
+  const crossOrg = isCrossOrgActor(auth);
+  const q = sbxByIdQ.running[crossOrg ? 'any' : 'org'] ??= prepRunning(crossOrg);
   const [row] = await q.execute(byIdParams(auth, id, crossOrg));
   return row;
 }
@@ -2641,14 +2662,11 @@ export function liveUtil(sbx: any): {
   };
 }
 
-// loadRunning fetches a running, owner-checked sandbox or returns a Response (404/409).
-// Also bumps the activity timer — every route that takes loadRunning is, by
-// definition, a user action against the guest, so resetting last_activity_at
-// here covers /files/* + /sessions + /git + /metrics without each handler
-// having to remember. (The terminal WS is intercepted in server.ts before
-// Hono, so it bumps there via touchActivity — not through loadRunning.)
-async function loadRunning(c: any): Promise<any> {
-  const { sbx } = await loadSbx(c);
+// Fresh owner/state/address guard for file and SSH routes. These callers never
+// consume metadata, environment or lifecycle fields; do not load/decode them.
+// Keep the activity bump and immediate state/deletion checks, not the exec cache.
+async function loadRunning(c: any): Promise<RunningSandboxRow | Response> {
+  const sbx = await sandboxRunningRowById(c.get('auth'), c.req.param('id'));
   if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
   if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
   if (!sbx.internalIp) return c.json({ error: 'sandbox has no internal ip' }, 409);
