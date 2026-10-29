@@ -139,6 +139,10 @@ func TestFinalAnswerToARenewalEndsTheTry(t *testing.T) {
 	t.Cleanup(func() { intentRenewFloor = floor })
 	m, cp, idx := finalMount(t, errIntentFenced, 1)
 	cp.lease = 20 * time.Millisecond
+	// The renewal's refusal waits for the walk, as the first test's does: on a
+	// loaded runner the 10 ms renewal could otherwise be refused before the
+	// walk began, leaving no walk to stop (cancelled=0).
+	cp.gate = idx.started
 	t0 := time.Now()
 	_, err := m.commitEpoch(context.Background(), takeEpoch(t, m))
 	if took := time.Since(t0); took > 5*time.Second {
