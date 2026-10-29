@@ -288,6 +288,13 @@ need a migrated database, and host tests need Linux capabilities.
     include near-limit unrelated metadata with conflicting top-level fields.
     A local measurement of this final response-field query is not complete
     lifecycle latency, guest execution or fleet performance evidence.
+48. File and SSH route guards read only sandbox identity, state, deletion and
+    address fields. Keep the existing prepared-query scope predicates and fresh
+    per-request row read; the exec cache must not hide a stop or tombstone.
+    Session administrators and host credentials remain tenant-scoped; only the
+    existing bare-admin predicate bypasses organization scope. Activity updates
+    and request/transfer budgets stay unchanged. Owned PostgreSQL/HTTP guard
+    measurements are not complete file-transfer latency or live fleet evidence.
 
 ## Running everything against a region
 
