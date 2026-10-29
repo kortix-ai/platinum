@@ -151,6 +151,10 @@ export function publicSandbox(s: any): Record<string, unknown> {
   const mounts = pick('volume_mounts', 'volumeMounts');
   if (mounts) out.volume_mounts = mounts;
   if (s?.recoverable) out.recoverable = true;
+  // Whether the latest stop saved memory: false = the next start cold-boots and every
+  // process is gone. Only once a stop reported it, so a running sandbox's view is unchanged.
+  const memorySaved = pick('memory_saved', 'memorySaved');
+  if (typeof memorySaved === 'boolean') out.memory_saved = memorySaved;
   return out;
 }
 
