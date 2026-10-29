@@ -27,6 +27,21 @@ package main
 //   - Every path a running CH holds open on all three Dev hosts is root-owned
 //     with owner bits that allow its access mode, so CAP_DAC_OVERRIDE is unused.
 //
+// THE BINARY IT EXECS IS A CAPABILITY-FREE COPY. infra/ch/install.sh gives
+// /usr/local/bin/cloud-hypervisor `cap_net_admin+ep` (upstream's recipe for a
+// non-root CH; deploy-ch.sh carries it across upgrades). With the bounding set
+// empty the kernel refuses to exec a binary whose forced file capabilities it
+// cannot grant ("capability-dumb binary" check, capabilities(7)): every launch
+// died with `setpriv: failed to execute ...: Operation not permitted`, exit
+// 126. Measured on Dev 2026-10-29 the first time the flag was turned on; the
+// readiness check passed because it exec'd /bin/true. The agent runs CH as root,
+// so that file capability is never what grants CH anything; a plain byte copy
+// without extended attributes (chPrivDropBinary) runs the same CH with no file
+// capability to refuse. It is refreshed whenever the installed binary changes,
+// so a CH upgrade (deploy-ch.sh) reaches the next dropped launch. The copy keeps
+// the basename cloud-hypervisor, which is how procread.go and
+// recovery_pending.go recognise a running CH.
+//
 // The two cases:
 //   - SIOCSIFHWADDR. A stop snapshot's config.json carries the host_mac CH read
 //     from the old TAP; on a stop→start the TAP is recreated with a new kernel
@@ -38,9 +53,13 @@ package main
 //     keeps that one capability. Dev has no GPU host: this case is untested.
 
 import (
+	"fmt"
+	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 )
 
 const chPrivDropEnv = "PT_CH_PRIVDROP"
@@ -74,10 +93,83 @@ func chPrivDropPrefix(chArgs []string) []string {
 	return []string{setprivBinary, "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=" + bset, "--"}
 }
 
-// chExecArgv is the program part of a CH launch: chBinary, behind the setpriv
-// drop when it is enabled.
+// chPrivDropSource is the installed CH a dropped launch copies; a var so tests
+// can point it at a stand-in.
+var chPrivDropSource = chBinary
+
+// chPrivDropBinary is the capability-free copy a dropped launch execs.
+var chPrivDropBinary = "/var/lib/platinum/ch-privdrop/cloud-hypervisor"
+
+var capFreeMu sync.Mutex
+
+// capFreeCH returns chPrivDropBinary, first making it a byte copy of the
+// installed CH when it is missing or no longer matches it (size or mtime). A copy
+// written byte by byte carries no extended attributes, so no file capability.
+func capFreeCH() (string, error) {
+	capFreeMu.Lock()
+	defer capFreeMu.Unlock()
+	src, err := os.Stat(chPrivDropSource)
+	if err != nil {
+		return "", err
+	}
+	if dst, err := os.Stat(chPrivDropBinary); err == nil && dst.Size() == src.Size() && dst.ModTime().Equal(src.ModTime()) {
+		return chPrivDropBinary, nil
+	}
+	dir := filepath.Dir(chPrivDropBinary)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	in, err := os.Open(chPrivDropSource)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(dir, ".cloud-hypervisor-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name()) // a no-op once renamed
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		return "", fmt.Errorf("copy %s: %w", chPrivDropSource, err)
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Chtimes(tmp.Name(), src.ModTime(), src.ModTime()); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp.Name(), chPrivDropBinary); err != nil {
+		return "", err
+	}
+	log.Printf("[host-agent] CH privilege drop: refreshed %s from %s (%d bytes, no file capabilities)",
+		chPrivDropBinary, chPrivDropSource, src.Size())
+	return chPrivDropBinary, nil
+}
+
+// chExecArgv is the program part of a CH launch: chBinary, or, when the drop is
+// enabled, setpriv in front of the capability-free copy. A copy that cannot be
+// made (the readiness check refuses that host first) launches undropped rather
+// than failing every VM on the host.
 func chExecArgv(chArgs []string) []string {
-	return append(chPrivDropPrefix(chArgs), chBinary)
+	drop := chPrivDropPrefix(chArgs)
+	if drop == nil {
+		return []string{chBinary}
+	}
+	bin, err := capFreeCH()
+	if err != nil {
+		log.Printf("[host-agent] CH privilege drop SKIPPED for this launch: no capability-free copy of %s: %v", chPrivDropSource, err)
+		return []string{chBinary}
+	}
+	return append(drop, bin)
 }
 
 // stripNetHostMAC removes host_mac from every net device in a parsed CH config,
@@ -97,6 +189,6 @@ func logCHPrivDrop() {
 		return
 	}
 	p := chPrivDropPrefix(nil)
-	log.Printf("[host-agent] CH privilege drop ENABLED (%s=1): %s %s (VFIO launches keep ipc_lock)",
-		chPrivDropEnv, strings.Join(p, " "), chBinary)
+	log.Printf("[host-agent] CH privilege drop ENABLED (%s=1): %s %s (a capability-free copy of %s; VFIO launches keep ipc_lock)",
+		chPrivDropEnv, strings.Join(p, " "), chPrivDropBinary, chPrivDropSource)
 }

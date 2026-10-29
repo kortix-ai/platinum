@@ -27,6 +27,25 @@ func cat(parts ...[]string) []string {
 	return out
 }
 
+// fakeCH points the privilege drop at a stand-in installed CH (a script that
+// exits 0, so `--version` succeeds) and a copy path under a temp dir.
+func fakeCH(t *testing.T) (src, cp string) {
+	t.Helper()
+	dir := t.TempDir()
+	src = filepath.Join(dir, "installed", "cloud-hypervisor")
+	if err := os.MkdirAll(filepath.Dir(src), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cp = filepath.Join(dir, "ch-privdrop", "cloud-hypervisor")
+	prevSrc, prevCp := chPrivDropSource, chPrivDropBinary
+	chPrivDropSource, chPrivDropBinary = src, cp
+	t.Cleanup(func() { chPrivDropSource, chPrivDropBinary = prevSrc, prevCp })
+	return src, cp
+}
+
 // scopeLaunchArgv rebuilds the exact systemd-run argv launchCH must produce,
 // taking the per-launch unit name from the command itself.
 func scopeLaunchArgv(t *testing.T, cmd *exec.Cmd, cpu, ramMb int, exe, chArgs []string) []string {
@@ -65,6 +84,7 @@ func TestLaunchCHPrivDropOffIsTodaysCommandLine(t *testing.T) {
 
 func TestLaunchCHPrivDropOnWrapsCHInSetpriv(t *testing.T) {
 	snapshotLaunchState(t)
+	_, capFree := fakeCH(t)
 	t.Setenv(chPrivDropEnv, "1")
 	t.Setenv("ADMIN_TOKEN", "must-not-reach-ch")
 	boot := []string{"--api-socket", "/tmp/x.sock", "--net", "tap=pt-tap-1,mac=02:42:00:00:01:02", "--seccomp", "true"}
@@ -82,10 +102,10 @@ func TestLaunchCHPrivDropOnWrapsCHInSetpriv(t *testing.T) {
 		{"vfio", gpu, wantPrivDropVFIO},
 	} {
 		cmd := launchCH("sbx1", 4, 2048, tc.chArgs)
-		if want := scopeLaunchArgv(t, cmd, 4, 2048, cat(tc.drop, []string{chBinary}), tc.chArgs); !reflect.DeepEqual(cmd.Args, want) {
+		if want := scopeLaunchArgv(t, cmd, 4, 2048, cat(tc.drop, []string{capFree}), tc.chArgs); !reflect.DeepEqual(cmd.Args, want) {
 			t.Fatalf("%s: scope launch:\n got %q\nwant %q", tc.name, cmd.Args, want)
 		}
-		if got := scopeTarget(cmd.Args); got != chBinary {
+		if got := scopeTarget(cmd.Args); got != capFree {
 			t.Fatalf("%s: the scope must be confirmed against CH itself, not setpriv; got %q", tc.name, got)
 		}
 		for _, e := range cmd.Env {
@@ -98,7 +118,7 @@ func TestLaunchCHPrivDropOnWrapsCHInSetpriv(t *testing.T) {
 	// Degraded (no pt-vms.slice): still dropped, still a direct launch.
 	setLaunchMode(launchMode{SystemdRun: true, Reason: "pt-vms.slice not loaded"})
 	cmd := launchCH("sbx2", 2, 1024, boot)
-	if want := cat(wantPrivDrop, []string{chBinary}, boot); !reflect.DeepEqual(cmd.Args, want) {
+	if want := cat(wantPrivDrop, []string{capFree}, boot); !reflect.DeepEqual(cmd.Args, want) {
 		t.Fatalf("direct launch:\n got %q\nwant %q", cmd.Args, want)
 	}
 	if cmd.Path != setprivBinary {
@@ -203,6 +223,7 @@ func fakeSetpriv(t *testing.T, fail bool) string {
 
 func TestVerifyLaunchScopeChecksSetpriv(t *testing.T) {
 	snapshotLaunchState(t)
+	src, _ := fakeCH(t)
 	_, statErr := os.Stat("/bin/true")
 	hasTrue := statErr == nil // the hosts have it; macOS does not
 
@@ -222,6 +243,44 @@ func TestVerifyLaunchScopeChecksSetpriv(t *testing.T) {
 		if err := verifyLaunchScopeAccepted(); err != nil {
 			t.Fatalf("direct, drop on: a working setpriv must pass, got %v", err)
 		}
+	}
+
+	// No installed CH to copy: the drop cannot launch anything, so not ready.
+	if hasTrue {
+		t.Setenv(chPrivDropEnv, "1")
+		hidden := src + ".away"
+		if err := os.Rename(src, hidden); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(chPrivDropBinary)
+		if err := verifyLaunchScopeAccepted(); err == nil || !strings.Contains(err.Error(), "capability-free copy") {
+			t.Fatalf("direct, drop on, no CH: readiness must fail, got %v", err)
+		}
+		if err := os.Rename(hidden, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The check must run the CH the drop will exec, not a stand-in: a CH that
+	// cannot run under the drop (the file-capability exec refusal, 2026-10-29)
+	// fails readiness instead of every launch.
+	if hasTrue {
+		t.Setenv(chPrivDropEnv, "1")
+		fakeSetpriv(t, false)
+		good, _ := os.ReadFile(src)
+		if err := os.WriteFile(src, []byte("#!/bin/sh\necho 'failed to execute' >&2\nexit 126\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(2 * time.Hour)
+		_ = os.Chtimes(src, future, future)
+		if err := verifyLaunchScopeAccepted(); err == nil {
+			t.Fatal("direct, drop on: a CH that cannot run under the drop must fail readiness")
+		}
+		if err := os.WriteFile(src, good, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		later := future.Add(time.Hour)
+		_ = os.Chtimes(src, later, later)
 	}
 
 	// Scope launches: setpriv runs inside the same systemd-run scope as CH. A
@@ -309,5 +368,55 @@ func TestScopeTargetSkipsSetpriv(t *testing.T) {
 		if got := scopeTarget(tc.args); got != tc.want {
 			t.Fatalf("scopeTarget(%q) = %q, want %q", tc.args, got, tc.want)
 		}
+	}
+}
+
+// The dropped launch execs a byte copy of the installed CH: same content, mode
+// 0755, no extended attributes (so no file capability for the empty bounding set
+// to refuse), refreshed when the installed binary changes and left alone when
+// it has not.
+func TestCapFreeCHCopiesWithoutXattrsAndTracksSource(t *testing.T) {
+	src, cp := fakeCH(t)
+	xattrOnSrc := setUserXattr(src) // file capabilities are an xattr too; needs root to set those
+	got, err := capFreeCH()
+	if err != nil || got != cp {
+		t.Fatalf("capFreeCH = %q, %v; want %q", got, err, cp)
+	}
+	a, _ := os.ReadFile(src)
+	b, _ := os.ReadFile(cp)
+	if string(a) != string(b) {
+		t.Fatal("the copy must be byte-identical to the installed CH")
+	}
+	st, err := os.Stat(cp)
+	if err != nil || st.Mode().Perm() != 0o755 {
+		t.Fatalf("copy mode %v, %v; want 0755", st.Mode().Perm(), err)
+	}
+	if xattrOnSrc && hasAnyXattr(cp) {
+		t.Fatal("the copy must carry no extended attributes")
+	}
+
+	// Unchanged source: no rewrite (same inode).
+	before, _ := os.Stat(cp)
+	if _, err := capFreeCH(); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.Stat(cp)
+	if !os.SameFile(before, after) {
+		t.Fatal("an unchanged installed CH must not be copied again")
+	}
+
+	// An upgraded CH (new content and mtime) reaches the next launch.
+	if err := os.WriteFile(src, []byte("#!/bin/sh\necho v2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(src, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := capFreeCH(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(cp); string(b) != "#!/bin/sh\necho v2\n" {
+		t.Fatalf("the copy must follow an upgraded CH, got %q", b)
 	}
 }
