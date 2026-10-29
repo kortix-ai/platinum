@@ -316,6 +316,10 @@ for H in "${HOSTS[@]}"; do
     # mq-deadline on NVMe, so the host-agent ionice is honored. Hosts from the
     # served installer ran the none scheduler before 01-bootstrap.sh pinned it.
     { sudo sh /opt/platinum/infra/scripts/pin-io-scheduler.sh 2>&1 || echo 'io scheduler pin skipped on this host (see above)'; } | sed 's/^/    /'
+    # root's subordinate ids for PT_BUILD_USERNS=1 template builds. A roll never
+    # reruns host-install.sh, so hosts installed before it get the range here.
+    # Inert until the flag is set; a flag-on build refuses a host without it.
+    { sudo sh /opt/platinum/infra/scripts/ensure-build-userns.sh 2>&1 || echo 'build userns range skipped on this host (see above)'; } | sed 's/^/    /'
     sudo systemctl reset-failed platinum-edge-proxy || true
     sudo systemctl restart platinum-edge-proxy
     for i in \$(seq 1 20); do

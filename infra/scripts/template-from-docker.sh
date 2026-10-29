@@ -18,6 +18,9 @@
 #                           `runtime` copies the minimal Platinum transport
 #                           set. `container` also copies the complete guest
 #                           module tree for dockerd/Podman inside the VM.
+#   --userns                run the package-install chroot in its own user and
+#                           PID namespace (see _chroot_sh). Same as
+#                           PT_BUILD_USERNS=1, which the host agent passes on.
 #
 # Examples:
 #   sudo template-from-docker.sh python:3.13-slim    aec-python --size-mb 768
@@ -39,6 +42,7 @@ MAX_SIZE_MB=0         # 0 = unlimited; else hard ceiling (e.g. per-org cap)
 ENTRYPOINT_MODE="auto"
 SKIP_PULL=0
 KERNEL_MODULES="runtime"
+USERNS=0; [ "${PT_BUILD_USERNS:-}" = 1 ] && USERNS=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --size-mb)     SIZE_MB="$2"; shift 2;;
@@ -46,6 +50,7 @@ while [ $# -gt 0 ]; do
     --entrypoint)  ENTRYPOINT_MODE="$2"; shift 2;;
     --kernel-modules) KERNEL_MODULES="$2"; shift 2;;
     --skip-pull)   SKIP_PULL=1;   shift;;
+    --userns)      USERNS=1;      shift;;
     *)             echo "unknown flag: $1"; exit 1;;
   esac
 done
@@ -163,6 +168,44 @@ _kfs_ns=0
 unshare --mount --propagation private -- true 2>/dev/null && _kfs_ns=1
 _kfs_mounted=""
 _kfs_devrfs=""
+# --userns (PT_BUILD_USERNS=1): the chroot runs as root of a fresh USER namespace
+# whose ids are an unprivileged host range, in a fresh PID namespace with its own
+# /proc. Off, every path below is exactly what it was. On:
+#   - the rootfs dir is bind-mounted over itself with that range as its idmap, so
+#     a file the install writes as namespace root lands on disk owned by 0, and
+#     what is already there keeps its owner, mode, setuid bit and file capability:
+#     mkfs.ext4 -d copies the same tree it copies today;
+#   - /sys is read-only and the namespace holds no capability over the host's, so
+#     neither /sys nor /proc/sys is writable; /dev is the same synthetic set;
+#   - network and cgroup are unchanged, so pt_build_out still filters the egress.
+# The range is root:2147483647:4194304 in /etc/subuid and /etc/subgid
+# (infra/scripts/ensure-build-userns.sh): 64 slots of 65536 ids. It is root's
+# because `unshare --map-users` writes the map through newuidmap, which grants
+# only the caller's own subordinate ids. A run holds its slot by flock until it
+# exits, so two concurrent builds never share host ids. A host without the range
+# or without unshare refuses the build; the flag never falls back to host root.
+_PT_SUBID_DIR="${PT_SUBID_DIR:-/etc}"
+_PT_USERNS_LOCKS="${PT_USERNS_LOCK_DIR:-/run/pt-build-userns}"
+_PT_USERNS_FIRST=2147483647
+_PT_USERNS_SLOTS=64
+_PT_USERNS=""
+_userns_slot() {
+  local line="root:$_PT_USERNS_FIRST:$((_PT_USERNS_SLOTS * 65536))" i=0
+  # util-linux 2.39 is the first with this --map-users syntax and X-mount.idmap.
+  if [ "$_kfs_ns" != 1 ] || ! unshare --help 2>/dev/null | grep -qF -- '--map-users=<inneruid>:<outeruid>' \
+     || ! grep -qxF "$line" "$_PT_SUBID_DIR/subuid" 2>/dev/null || ! grep -qxF "$line" "$_PT_SUBID_DIR/subgid" 2>/dev/null; then
+    echo "ERROR: --userns needs util-linux >= 2.39 unshare and '$line' in $_PT_SUBID_DIR/subuid and $_PT_SUBID_DIR/subgid (infra/scripts/ensure-build-userns.sh). Refusing to run the package install as host root." >&2
+    exit 1
+  fi
+  mkdir -p "$_PT_USERNS_LOCKS"
+  while [ "$i" -lt "$_PT_USERNS_SLOTS" ]; do
+    exec 9>>"$_PT_USERNS_LOCKS/$i.lock"
+    if flock -n 9; then _PT_USERNS=$((_PT_USERNS_FIRST + i * 65536)); return 0; fi
+    i=$((i + 1))
+  done
+  echo "ERROR: all $_PT_USERNS_SLOTS build user-namespace slots are in use" >&2
+  exit 1
+}
 # Lay the synthetic /dev into rootfs dir $1 WITHOUT mounting anything: just the
 # char nodes (mknod needs only CAP_MKNOD, which root has even where no mount can
 # be made) + the std* symlinks. Used by the no-namespace fallback; the namespaced
@@ -185,6 +228,7 @@ _mk_dev_nodes() {
 mount_chroot_kfs() {
   local rfs="$1"
   mkdir -p "$rfs/proc" "$rfs/sys" "$rfs/dev"
+  if [ "${USERNS:-0}" = 1 ]; then _userns_slot; fi
   # Namespace mode: _chroot_sh mounts /proc + /sys and lays the synthetic /dev
   # per run, inside its own namespace.
   [ "$_kfs_ns" = 1 ] && return 0
@@ -221,7 +265,35 @@ umount_chroot_kfs() {
 # /proc, /sys and a synthetic /dev mounted for that run. Every chroot of the
 # build goes through here.
 _chroot_sh() {
-  if [ "$_kfs_ns" = 1 ]; then
+  if [ -n "$_PT_USERNS" ]; then
+    # --userns (see _userns_slot). The same synthetic /dev as the branch below,
+    # laid by host root before the user namespace exists (mknod is not allowed
+    # inside one). Then, from inside the rootfs: cd + --root=. because the
+    # namespace's root cannot traverse /var/platinum (0750) to look the path up,
+    # and --setuid/--setgid 0 because --map-users leaves the caller's own uid
+    # (host 0) unmapped, and an unmapped uid can create no file. --mount-proc is
+    # the new PID namespace's /proc. fd 9 (the slot lock) stays out of it.
+    unshare --mount --propagation private -- /bin/sh -c '
+      rfs="$1"; cmd="$2"; map="0:$3:65536"
+      mount --bind -o X-mount.idmap="b:$map" "$rfs" "$rfs" || exit 125
+      mount -t sysfs -o ro,nosuid,nodev,noexec sysfs "$rfs/sys" 2>/dev/null
+      mount -t tmpfs -o mode=755,nosuid tmpfs "$rfs/dev" 2>/dev/null
+      set -- $_PT_DEV_NODES
+      while [ $# -ge 5 ]; do
+        mknod -m "$5" "$rfs/dev/$1" "$2" "$3" "$4" 2>/dev/null || true
+        shift 5
+      done
+      mkdir -p "$rfs/dev/pts" "$rfs/dev/shm" 2>/dev/null
+      mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts "$rfs/dev/pts" 2>/dev/null
+      mount -t tmpfs  -o mode=1777,nosuid,nodev   tmpfs  "$rfs/dev/shm" 2>/dev/null
+      ln -sf /proc/self/fd   "$rfs/dev/fd"     2>/dev/null
+      ln -sf /proc/self/fd/0 "$rfs/dev/stdin"  2>/dev/null
+      ln -sf /proc/self/fd/1 "$rfs/dev/stdout" 2>/dev/null
+      ln -sf /proc/self/fd/2 "$rfs/dev/stderr" 2>/dev/null
+      cd "$rfs" || exit 125
+      exec unshare --user --map-users="$map" --map-groups="$map" --setuid 0 --setgid 0 \
+        --pid --fork --kill-child --root=. --mount-proc=/proc -- /bin/sh -c "$cmd"' pt-chroot "$WORK/rfs" "$1" "$_PT_USERNS" 9>&-
+  elif [ "$_kfs_ns" = 1 ]; then
     # /proc + /sys, then a synthetic /dev on a PRIVATE TMPFS (never a bind of the
     # host's /dev — see the whitelist rationale above; this is the twin of
     # _mk_dev_nodes). devpts for /dev/pts and a tmpfs /dev/shm round it out. All
