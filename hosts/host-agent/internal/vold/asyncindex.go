@@ -15,7 +15,9 @@ package vold
 // Rules:
 //   - A failed index never touches the mount: its saves, stop and start go
 //     on. The job retries with a backoff (30 s doubling to 15 min) and alerts
-//     vold.index_failed at most once an hour per volume.
+//     vold.index_failed at most once an hour per volume. A built index
+//     whose report meets a transient control plane answer resends it in
+//     place first (reportIndex), so a 503 neither alerts nor rebuilds it.
 //   - Order per volume: a commit's index is a delta from its parent's, so
 //     jobs run oldest first. A job whose parent's index is not known (the
 //     parent's own job failed or was folded, or a restart lost the chain)
@@ -35,6 +37,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sort"
@@ -408,7 +411,7 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 	indexSha := sum(idx.Root).String()
 	rep := IndexReport{VolumeID: j.VolumeID, IndexSha: indexSha, LogicalBytes: idx.LogicalBytes, FileCount: idx.FileCount,
 		ChangedPaths: idx.ChangedPaths, DeletedPaths: idx.DeletedPaths}
-	if err := cp.CommitIndexed(ctx, j.Ref.CommitID, rep); err != nil {
+	if err := d.reportIndex(ctx, cp, j, rep); err != nil {
 		return fmt.Errorf("report index: %w", err)
 	}
 	ref := j.Ref
@@ -426,6 +429,58 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 		j.Ref.CommitID, j.VolumeID, kind, base.CommitID, idx.FileCount, idx.ChangedPaths, idx.DeletedPaths,
 		time.Since(t0).Round(time.Millisecond), time.Since(j.QueuedAt).Round(time.Millisecond))
 	return nil
+}
+
+// indexReportBudget bounds how long one job resends its report through a
+// control plane that answers transiently (a variable for tests).
+var indexReportBudget = 3 * time.Minute
+
+// reportIndex sends a built index's report, and sends it again in place
+// while the answer is transient (cpTransient: no answer, 429, 502, 503 or
+// 504), at the commit retries' waits (cpRetryFirst doubling to cpRetryMax,
+// jittered, the control plane's retry_after a floor) for indexReportBudget
+// at most and never past ctx. By then the index is built and stored: failing
+// the job over one 503 of a control plane whose database connection reset
+// alerted and built the whole index again at the job's backoff. The report
+// is idempotent on the commit (the same index sha answers as it did). Any
+// other answer returns at once, for finish to settle.
+func (d *Daemon) reportIndex(ctx context.Context, cp IndexCP, j *indexJob, rep IndexReport) error {
+	err := cp.CommitIndexed(ctx, j.Ref.CommitID, rep)
+	if err == nil || !cpTransient(err) {
+		return err
+	}
+	first := time.Now()
+	end := first.Add(indexReportBudget)
+	if dl, ok := ctx.Deadline(); ok {
+		end = minTime(end, dl)
+	}
+	wait, retries := cpRetryFirst, 0
+	for err != nil && cpTransient(err) && ctx.Err() == nil {
+		pause := wait/2 + rand.N(wait/2+1)
+		if a := cpRetryAfter(err); a > 0 {
+			pause = max(pause, a+rand.N(a/4+1))
+		}
+		pause = min(pause, cpRetryMax)
+		wait = min(2*wait, cpRetryMax)
+		if time.Now().Add(pause).After(end) {
+			log.Printf("[vold] late index %s of %s: report: %v; giving up after %d retries in %s", j.Ref.CommitID, j.VolumeID, err, retries, time.Since(first).Round(time.Millisecond))
+			return err
+		}
+		retries++
+		log.Printf("[vold] late index %s of %s: report: %v; retry %d in %s", j.Ref.CommitID, j.VolumeID, err, retries, pause.Round(time.Millisecond))
+		t := time.NewTimer(pause)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return err
+		case <-t.C:
+		}
+		err = cp.CommitIndexed(ctx, j.Ref.CommitID, rep)
+	}
+	if err == nil {
+		log.Printf("[vold] late index %s of %s: the control plane took the report after %d retries in %s", j.Ref.CommitID, j.VolumeID, retries, time.Since(first).Round(time.Millisecond))
+	}
+	return err
 }
 
 // noteIndexed writes a late index into every live mount of the volume whose
