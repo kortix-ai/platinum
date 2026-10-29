@@ -2464,10 +2464,17 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 	for _, name := range []string{"image.json", "index.bin"} {
 		b, err := m.d.cfg.Objects.GetRefFile(ctx, st.OrgID, st.VolumeID, ref, name)
 		if errors.Is(err, fs.ErrNotExist) {
-			// Neither S3 nor the control plane holds the image any more (the
-			// volume was deleted and purged): nothing can ever resend it, and
-			// retrying every 10 s pinned the mount and its overlays for good.
-			return "", m.abandonJobQuietly(failed, fmt.Sprintf("%s; its image %s is gone", why, name))
+			// Neither S3 nor the control plane holds the image any more:
+			// nothing can ever resend it, and retrying every 10 s pinned the
+			// mount and its overlays for good. Quietly only when the volume
+			// is known deleted (and purged); a live volume's mount losing its
+			// own base image is retention gone wrong, and its side commit is
+			// data that will not reach head: an operator must hear of it.
+			gave := fmt.Sprintf("%s; its image %s is gone", why, name)
+			if m.volGone.Load() || strings.Contains(why, "volume was deleted") {
+				return "", m.abandonJobQuietly(failed, gave)
+			}
+			return "", m.abandonJob(failed, gave)
 		}
 		if err != nil {
 			return "", fmt.Errorf("resubmit %s: read %s: %w", failed.CommitID, name, err)

@@ -11,7 +11,7 @@ import { withRetry } from '../db/retry';
 import { hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
-import { capsEvidenceTemplate, ensureSubimage, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
+import { capsEvidenceTemplate, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
@@ -503,6 +503,30 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
       UPDATE volume_mounts m SET dirty_bytes = 0 FROM l WHERE m.id = l.id`);
   }
   if (!rows.length) return 0;
+  // A mount marked lost with its host (markHostMountsLost) that the host
+  // lists again at the same generation, its sandbox still running there: the
+  // host came back with the VM serving it. Left lost, drive sync never moved
+  // it on (it syncs only mounted rows), so every later commit merged against
+  // a given weeks old, which retention had purged: each one parked, and its
+  // host gave it up. Only rows lost for that reason: any other lost row names
+  // the data that went with it.
+  const revived = await db.execute(sql`
+    WITH x AS MATERIALIZED (
+      SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows.map((r) => ({ id: r.id, gen: r.gen })))}::jsonb) AS x(id text, gen int)),
+    l AS MATERIALIZED (
+      SELECT m.id FROM volume_mounts m JOIN x ON x.id = m.id
+        JOIN sandboxes s ON s.id = m.sandbox_id AND s.host_id = ${hostId} AND s.state = 'running' AND s.deleted_at IS NULL
+       WHERE m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL AND m.state = 'lost'
+         AND m.replica_id IS NULL AND (m.error IS NULL OR m.error = ${HOST_LOST_ERROR})
+       ORDER BY m.id FOR NO KEY UPDATE OF m SKIP LOCKED)
+    UPDATE volume_mounts m SET state = 'mounted', error = NULL, updated_at = now()
+      FROM l WHERE m.id = l.id AND m.state = 'lost' AND m.unmounted_at IS NULL
+    RETURNING m.id`) as unknown as Array<{ id: string }>;
+  for (const r of revived) {
+    console.warn(`[vol] mount ${r.id} on host ${hostId} was marked lost with its host, which still serves it; mounted again`);
+    notifyVol(mountKey(r.id));
+    void scheduleMountSync(r.id).catch((e) => console.warn(`[vol] sync of revived mount ${r.id}: ${e?.message ?? e}`));
+  }
   const res = await db.execute(sql`
     WITH x AS MATERIALIZED (
       SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)

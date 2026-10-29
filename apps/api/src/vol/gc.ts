@@ -112,11 +112,15 @@ export async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
     // be merged (its given purged, then missing once the row was reaped).
     // An ended row that still counts dirty bytes may be an orphan its host is
     // draining (its unflushed report was lost and the delete ended the row):
-    // its commits merge against these, so they stay for a while.
+    // its commits merge against these, so they stay for a while. So does one
+    // its host committed through after it ended, whatever dirty bytes it last
+    // reported: that host still holds the mount, and its next commit merges
+    // against the same base and given.
     db.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId, pb: volumeMounts.prevBaseCommitId, pm: volumeMounts.prevMountedCommitId }).from(volumeMounts)
       .where(and(eq(volumeMounts.volumeId, volumeId), sql`(${volumeMounts.unmountedAt} IS NULL
         OR ${volumeMounts.state} NOT IN ('unmounted','lost','failed')
-        OR (${volumeMounts.dirtyBytes} > 0 AND ${volumeMounts.unmountedAt} > now() - interval '14 days'))`)),
+        OR (${volumeMounts.dirtyBytes} > 0 AND ${volumeMounts.unmountedAt} > now() - interval '14 days')
+        OR (${volumeMounts.lastCommitAt} > ${volumeMounts.unmountedAt} AND ${volumeMounts.lastCommitAt} > now() - interval '14 days'))`)),
     // A parked (failed) job's side commit is committed data that is not on
     // the head yet: it stays pinned until an admin retry merges it or the job
     // row reaches its end of life (reapEndedRows). Superseded included: the
@@ -333,8 +337,12 @@ async function reapEndedRows(): Promise<number> {
     // An ended mount stays while a job that can still land has a side commit
     // it wrote: in drive mode that job's given is reached through the row
     // (pinnedCommitIds, dispatch), and a parked job outlives ROW_EOL_DAYS.
+    // So does one its host committed through after it ended, within the
+    // window: deleted, that host's next commit is refused (no such mount)
+    // and retried for good.
     sql`DELETE FROM volume_mounts WHERE id IN (SELECT id FROM volume_mounts
           WHERE unmounted_at IS NOT NULL AND unmounted_at < ${cutoff}
+            AND NOT (last_commit_at IS NOT NULL AND last_commit_at > unmounted_at AND last_commit_at >= ${cutoff})
             AND id NOT IN (SELECT s.mount_id FROM volume_merge_jobs u JOIN volume_commits s ON s.id = u.side_commit_id
                             WHERE ${UNRESOLVED_JOB} AND s.mount_id IS NOT NULL)
           LIMIT 5000)`,

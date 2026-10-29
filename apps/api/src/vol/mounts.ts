@@ -1559,6 +1559,15 @@ async function detachRequested(m: MountRow, ex: Tx = db): Promise<boolean> {
 }
 
 /**
+ * Why markHostMountsLost marked a row lost. Only such a row (or one marked
+ * before it said so, error null) comes back to mounted when its host lists
+ * it again with the sandbox still running there (hostVolSave): every other
+ * lost row (its host restarted, its replica or fast-acked data was lost)
+ * names what was lost, and stays lost.
+ */
+export const HOST_LOST_ERROR = 'its host stopped answering; the mount is lost unless the host comes back with it';
+
+/**
  * Mounts on a host that was declared lost: uncommitted data is gone; the
  * volume is its last commit. Not an unflushed mount: its VM is already down
  * and its overlays were made durable when it closed, so a host that is only
@@ -1569,7 +1578,7 @@ async function detachRequested(m: MountRow, ex: Tx = db): Promise<boolean> {
  * mount lost itself.
  */
 export async function markHostMountsLost(hostId: string): Promise<number> {
-  const rows = await db.update(volumeMounts).set({ state: 'lost', updatedAt: new Date() })
+  const rows = await db.update(volumeMounts).set({ state: 'lost', error: HOST_LOST_ERROR, updatedAt: new Date() })
     .where(and(eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt),
       inArray(volumeMounts.state, [...LIVE_MOUNT_STATES.filter((st) => st !== 'unflushed'), 'parked'])))
     .returning({ id: volumeMounts.id });
