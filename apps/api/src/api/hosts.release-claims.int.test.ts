@@ -14,6 +14,7 @@ import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { hostsRoute } from './hosts';
+import { policyFor } from '../hostCommandPolicy';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '', HOST = '', OTHER = '';
@@ -81,6 +82,23 @@ dbTest('an op with attempts left is re-queued for the new agent, not failed', as
   expect(r.acked_at).toBeNull();
   expect(r.attempts).toBe(1);
 });
+
+// Prod 2026-10-29 22:04:56, a deliberate roll of node-5: a drive mount's volume.sync
+// died with the agent and was failed, leaving the mount behind head until the minute
+// reconcile. A sync (and a change-log apply) is safe to run again, so the policy gives
+// it the attempt the release needs.
+for (const op of ['volume.sync', 'volume.logapply']) {
+  dbTest(`a ${op} the old agent was running is re-queued for the new agent`, async () => {
+    const id = await claim(HOST, op, { maxAttempts: policyFor(op).maxAttempts });
+    const body = await (await release(HOST)).json() as any;
+    expect(body.ops).toContain(op);
+    const r = await row(id);
+    expect(r.status).toBe('pending');
+    expect(r.picked_at).toBeNull();
+    expect(r.acked_at).toBeNull();
+    expect(r.attempts).toBe(1);
+  });
+}
 
 dbTest('an UNACKED claim is left to the poll redelivery, which hands it to the new agent', async () => {
   const create = await claim(HOST, 'sandbox.create', { acked: false });

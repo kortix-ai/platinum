@@ -157,10 +157,20 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.pull':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
   // A drive-mode mount catching up with head (vol/driveSync.ts). The next
   // head move or the minute reconcile sends another.
-  'volume.sync':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  //
+  // sync and logapply get a second attempt: both die with the agent process,
+  // and a restarted agent should just run them again (releasePreviousAgentClaims
+  // re-queues while attempts remain) rather than fail them and leave the mount
+  // behind head until the minute reconcile. Re-running is safe: a sync reads
+  // the newest head when it runs, adopts each file before renaming it in, and a
+  // cut-short one is continued by the next; logapply applies an entry only where
+  // the guest still holds the version its chain started from, so entries
+  // already applied are left alone. A second copy arriving while one runs is
+  // coalesced on the host.
+  'volume.sync':                  { visibilityTimeoutS: 300,  maxAttempts: 2 },
   // A drive mount applying another writer's change log entries (vol/driveLog.ts).
   // Advisory: the next append, or volume.sync, covers one that never ran.
-  'volume.logapply':              { visibilityTimeoutS: 120,  maxAttempts: 1 },
+  'volume.logapply':              { visibilityTimeoutS: 120,  maxAttempts: 2 },
   'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
   'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
   'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },
