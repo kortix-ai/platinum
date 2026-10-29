@@ -12,9 +12,8 @@ func fastVolHelperBackoff(t *testing.T) {
 	t.Cleanup(func() { volHelperBackoffMin = prev })
 }
 
-// A lost connection (the host agent restarting) and a failure the host calls
-// retryable (its volume daemon away) are sent again; the answer after them
-// is the one returned.
+// A lost connection (the host agent restarting) and rate limiting are sent
+// again; the answer after them is the one returned.
 func TestVolHelperRetryTransient(t *testing.T) {
 	fastVolHelperBackoff(t)
 	n := 0
@@ -24,7 +23,7 @@ func TestVolHelperRetryTransient(t *testing.T) {
 		case 1:
 			return volHelperResp{}, errors.New("read reply: EOF")
 		case 2:
-			return volHelperResp{Code: "commit_failed", Error: "volume daemon unavailable on this host", Retryable: true}, nil
+			return volHelperResp{}, volNotSentError{errors.New("connection reset by peer")}
 		case 3:
 			return volHelperResp{Code: "rate_limited"}, nil
 		}
@@ -35,12 +34,13 @@ func TestVolHelperRetryTransient(t *testing.T) {
 	}
 }
 
-// A failure that is not retryable (an old host sends no flag) is answered at
-// once, as before.
+// An answer is final, a retryable one too: the host already waited out its
+// daemon.
 func TestVolHelperRetryFinal(t *testing.T) {
 	fastVolHelperBackoff(t)
 	for _, resp := range []volHelperResp{
 		{Code: "commit_failed", Error: "volume daemon unavailable on this host"},
+		{Code: "commit_failed", Error: "volume daemon unavailable on this host", Retryable: true},
 		{Code: "volume_busy"},
 		{Code: "not_a_volume"},
 	} {
@@ -50,8 +50,50 @@ func TestVolHelperRetryFinal(t *testing.T) {
 			return resp, nil
 		}, time.Minute)
 		if err != nil || out.Code != resp.Code || n != 1 {
-			t.Fatalf("%s: out=%+v err=%v tries=%d", resp.Code, out, err, n)
+			t.Fatalf("%+v: out=%+v err=%v tries=%d", resp, out, err, n)
 		}
+	}
+}
+
+// A pull whose connection broke after it reached the host is not sent
+// again (it may still be remounting the guest's filesystem); one that never
+// reached the host is.
+func TestVolHelperRetryPull(t *testing.T) {
+	fastVolHelperBackoff(t)
+	n := 0
+	_, err := volHelperRetry(volHelperReq{Op: "vol.pull"}, func(volHelperReq) (volHelperResp, error) {
+		n++
+		return volHelperResp{}, errors.New("read reply: EOF")
+	}, time.Minute)
+	if err == nil || n != 1 {
+		t.Fatalf("pull after a lost reply: err=%v tries=%d", err, n)
+	}
+	n = 0
+	out, err := volHelperRetry(volHelperReq{Op: "vol.pull"}, func(volHelperReq) (volHelperResp, error) {
+		if n++; n == 1 {
+			return volHelperResp{}, volNotSentError{errors.New("connection refused")}
+		}
+		return volHelperResp{OK: true}, nil
+	}, time.Minute)
+	if err != nil || !out.OK || n != 2 {
+		t.Fatalf("pull that never reached the host: out=%+v err=%v tries=%d", out, err, n)
+	}
+}
+
+// A commit that ran longer than the window before its connection broke is
+// still sent again: the window counts from the loss.
+func TestVolHelperRetryAfterLongTry(t *testing.T) {
+	fastVolHelperBackoff(t)
+	n := 0
+	out, err := volHelperRetry(volHelperReq{Op: "vol.commit"}, func(volHelperReq) (volHelperResp, error) {
+		if n++; n == 1 {
+			time.Sleep(300 * time.Millisecond)
+			return volHelperResp{}, errors.New("read reply: EOF")
+		}
+		return volHelperResp{OK: true, CommitID: "vc_1"}, nil
+	}, 100*time.Millisecond)
+	if err != nil || !out.OK || n != 2 {
+		t.Fatalf("out=%+v err=%v tries=%d", out, err, n)
 	}
 }
 
@@ -62,7 +104,7 @@ func TestVolHelperRetryBounded(t *testing.T) {
 	start := time.Now()
 	_, err := volHelperRetry(volHelperReq{Op: "vol.commit"}, func(volHelperReq) (volHelperResp, error) {
 		n++
-		return volHelperResp{}, errors.New("connect to host: connection reset by peer")
+		return volHelperResp{}, errors.New("read reply: connection reset by peer")
 	}, 200*time.Millisecond)
 	if err == nil || n < 2 {
 		t.Fatalf("err=%v tries=%d", err, n)

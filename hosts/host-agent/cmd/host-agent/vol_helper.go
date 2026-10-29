@@ -44,7 +44,9 @@ type volHelperResp struct {
 	Code         string           `json:"code,omitempty"`
 	// Retryable: the failure may pass on a later try (the daemon was away).
 	// Older guest helpers ignore it.
-	Retryable    bool          `json:"retryable,omitempty"`
+	Retryable bool `json:"retryable,omitempty"`
+	// TimeoutMs on a commit or pull: the bound the request ran under.
+	TimeoutMs    int64         `json:"timeout_ms,omitempty"`
 	Holders      []vold.Holder `json:"holders,omitempty"`
 	DirtyBytes   int64         `json:"dirty_bytes,omitempty"`
 	LastCommitID string        `json:"last_commit_id,omitempty"`
@@ -173,11 +175,15 @@ func volHelperErr(err error) volHelperResp {
 // longer (timeout_ms on a commit or pull, up to volHelperOpMax): a commit of
 // tens of GB can take longer than the default to land and merge. Within that,
 // a request that finds the daemon away (a restart or a handoff) or a commit
-// that fails with a retryable error is tried again for volHelperRetryWindow,
-// so an older guest helper, which tries once, rides out a daemon restart too.
+// that loses its daemon under it is tried again for volHelperRetryWindow of
+// waiting, so an older guest helper, which tries once, rides out a daemon
+// restart too.
 const (
 	volHelperOpTimeout = 5 * time.Minute
 	volHelperOpMax     = time.Hour
+	// volHelperStatusWindow: a status is a quick look, so it waits only
+	// briefly for a daemon that is away.
+	volHelperStatusWindow = 10 * time.Second
 )
 
 var (
@@ -189,7 +195,13 @@ var (
 func volHelperServe(sandboxID string, req volHelperReq) volHelperResp {
 	ctx, cancel := context.WithTimeout(context.Background(), volHelperOpBound(req))
 	defer cancel()
-	return volHelperServeCtx(ctx, sandboxID, req)
+	resp := volHelperServeCtx(ctx, sandboxID, req)
+	if req.Op == "vol.commit" || req.Op == "vol.pull" {
+		// The bound applied, so a guest that asked for another one can
+		// tell a host that ignores timeout_ms.
+		resp.TimeoutMs = volHelperOpBound(req).Milliseconds()
+	}
+	return resp
 }
 
 // volHelperOpBound is how long req may run. A vol.wait's timeout_ms is its
@@ -204,27 +216,90 @@ func volHelperOpBound(req volHelperReq) time.Duration {
 	return volHelperOpMax
 }
 
+// volHelperWaitFor is how long a vol.wait waits for its commit.
+func volHelperWaitFor(req volHelperReq) time.Duration {
+	d := time.Duration(req.TimeoutMs) * time.Millisecond
+	if d <= 0 {
+		d = 30 * time.Second
+	}
+	return volShorter(d, volHelperWaitMax)
+}
+
+func volShorter(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// volHelperWindow is how long req waits out a daemon that is away: a wait
+// no longer than its own timeout, a status briefly.
+func volHelperWindow(req volHelperReq) time.Duration {
+	switch req.Op {
+	case "vol.wait":
+		return volShorter(volHelperRetryWindow, volHelperWaitFor(req))
+	case "vol.status":
+		return volShorter(volHelperRetryWindow, volHelperStatusWindow)
+	}
+	return volHelperRetryWindow
+}
+
 // volHelperServeCtx answers req, trying again while the failure is one a
 // later try can get past. The answer says whether its failure was such a one
-// (retryable), for a guest helper that keeps trying itself.
+// (retryable), for a guest helper or script that judges trying again itself.
 func volHelperServeCtx(ctx context.Context, sandboxID string, req volHelperReq) volHelperResp {
-	start := time.Now()
+	start, wait := time.Now(), volHelperWaitFor(req)
+	window := volHelperWindow(req)
 	backoff := volHelperBackoffMin
+	// spent is the time the request has spent getting past failures: from
+	// each failure to the next try at the operation, not that try's own run.
+	// A commit that ran for minutes before the daemon died under it still
+	// gets the whole window.
+	var spent time.Duration
+	var failedAt time.Time
 	var last volHelperResp
 	opFailed := false
 	for {
+		if req.Op == "vol.wait" {
+			// The wait's timeout covers the time spent waiting for the
+			// daemon too.
+			left := wait - time.Since(start)
+			req.TimeoutMs = left.Milliseconds()
+			if req.TimeoutMs < 1 {
+				req.TimeoutMs = 1
+			}
+		}
+		tryStart := time.Now()
 		resp, retry, ran := volHelperTry(ctx, sandboxID, req)
 		if opFailed && resp.Code == "not_a_volume" {
 			// The mount went away (its sandbox stopping) after a try at the
-			// operation failed: that failure is the answer.
+			// operation failed: that failure is the answer, and no later
+			// try can get past it.
+			last.Retryable = false
 			return last
 		}
-		if !retry || ctx.Err() != nil || time.Since(start)+backoff > volHelperRetryWindow {
-			resp.Retryable = retry
+		if !retry {
 			return resp
 		}
+		resp.Retryable = true
+		now := time.Now()
+		if !failedAt.IsZero() {
+			if ran {
+				spent += tryStart.Sub(failedAt)
+			} else {
+				spent += now.Sub(failedAt)
+			}
+		}
+		failedAt = now
 		last, opFailed = resp, opFailed || ran
-		last.Retryable = true
+		if ctx.Err() != nil || spent+backoff > window {
+			if req.Op == "vol.wait" && !ran && wait <= window {
+				// The daemon was away for the whole wait: it ends as a
+				// wait does, at its timeout.
+				return volHelperResp{Error: "the volume daemon was unavailable until the timeout", Code: "wait_timeout"}
+			}
+			return resp
+		}
 		select {
 		case <-ctx.Done():
 			return last
@@ -294,16 +369,20 @@ func volHelperTry(ctx context.Context, sandboxID string, req volHelperReq) (resp
 	return volHelperResp{Error: "unknown op " + req.Op, Code: "bad_request"}, false, false
 }
 
-// volHelperRetryable: a commit that failed this way may land on another try.
-// A commit taken again holds every write the failed one would have, so trying
-// again is safe. Busy (open files) is the caller's to resolve, not a wait's.
+// volHelperRetryable: a commit that failed this way may land on another try,
+// because the daemon was away under it (it died, restarted, or was reopening
+// the mount). A commit taken again holds every write the failed one would
+// have, so trying again is safe. Any other failure, coded retryable or not
+// (no object store, the guest would not freeze, a control plane error), is
+// answered at once: the daemon already retries its own commits, and waiting
+// here would only hold the guest up.
 func volHelperRetryable(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	var ce *vold.CodedError
 	if errors.As(err, &ce) {
-		return ce.Retryable && ce.Code != "volume_busy" && ce.Code != "busy"
+		return ce.Code == vold.ErrReopening.Code
 	}
 	// The mount was reopened under the request (a handoff on this host):
 	// the next try finds its new generation, or finds it gone.
@@ -448,9 +527,7 @@ func volHelperWait(ctx context.Context, mountID, commit string, d time.Duration)
 	if d <= 0 {
 		d = 30 * time.Second
 	}
-	if d > volHelperWaitMax {
-		d = volHelperWaitMax
-	}
+	d = volShorter(d, volHelperWaitMax)
 	end := time.Now().Add(d)
 	for {
 		left := time.Until(end)

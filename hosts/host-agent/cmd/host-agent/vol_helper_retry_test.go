@@ -127,14 +127,14 @@ func TestVolHelperDaemonAwayBounded(t *testing.T) {
 	}
 }
 
-// A retryable failure, or the daemon dying under the request (EOF), is
+// A mount being reopened, or the daemon dying under the request (EOF), is
 // tried again inside the one request.
 func TestVolHelperCommitRetriesRetryable(t *testing.T) {
 	rig := newHelperRig(t, true)
 	rig.commit = func(w http.ResponseWriter, r *http.Request, n int32) {
 		switch n {
 		case 1:
-			codedErr(w, "commit_failed", true)
+			codedErr(w, "unavailable", true)
 		case 2:
 			// The daemon dies mid-request: the connection drops unanswered.
 			conn, _, _ := w.(http.Hijacker).Hijack()
@@ -152,13 +152,14 @@ func TestVolHelperCommitRetriesRetryable(t *testing.T) {
 	}
 }
 
-// A failure no wait cures is answered at once: open files (busy), and a
-// commit refused for good.
+// A failure no wait for the daemon cures is answered at once: open files
+// (busy), a commit refused for good, and any other failed commit, which the
+// daemon retries itself (no object store, a guest that would not freeze).
 func TestVolHelperCommitNoRetryOnFinal(t *testing.T) {
 	for _, tc := range []struct {
 		code      string
 		retryable bool
-	}{{"volume_busy", true}, {"mount_fenced", false}} {
+	}{{"volume_busy", true}, {"mount_fenced", false}, {"commit_failed", true}} {
 		t.Run(tc.code, func(t *testing.T) {
 			rig := newHelperRig(t, true)
 			rig.commit = func(w http.ResponseWriter, r *http.Request, n int32) { codedErr(w, tc.code, tc.retryable) }
@@ -181,11 +182,46 @@ func TestVolHelperMountGoneAfterFailure(t *testing.T) {
 		rig.mu.Lock()
 		rig.listed = false
 		rig.mu.Unlock()
-		codedErr(w, "commit_failed", true)
+		codedErr(w, "unavailable", true)
 	}
 	resp := volHelperServe(rig.sbx, rig.commitReq())
-	if resp.OK || resp.Code != "commit_failed" {
-		t.Fatalf("got %+v, want the commit's failure", resp)
+	if resp.OK || resp.Code != "unavailable" || resp.Retryable {
+		t.Fatalf("got %+v, want the commit's failure, not retryable", resp)
+	}
+}
+
+// A commit that ran longer than the retry window before its daemon died
+// under it still gets tried again: the window counts the waiting, not the
+// commit's own run.
+func TestVolHelperCommitRetryAfterLongTry(t *testing.T) {
+	rig := newHelperRig(t, true)
+	volHelperRetryWindow = 300 * time.Millisecond
+	rig.commit = func(w http.ResponseWriter, r *http.Request, n int32) {
+		if n == 1 {
+			time.Sleep(600 * time.Millisecond)
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close()
+			return
+		}
+		_ = json.NewEncoder(w).Encode(vold.CommitResult{CommitID: "vc_2", Outcome: "committed", HeadCommitID: "vc_2"})
+	}
+	resp := volHelperServe(rig.sbx, rig.commitReq())
+	if !resp.OK || resp.CommitID != "vc_2" {
+		t.Fatalf("commit after a long try lost its daemon: %+v", resp)
+	}
+}
+
+// A wait finds the daemon away no longer than its own timeout, and ends as a
+// wait does.
+func TestVolHelperWaitDaemonAwayBoundedByTimeout(t *testing.T) {
+	rig := newHelperRig(t, false)
+	start := time.Now()
+	resp := volHelperServe(rig.sbx, volHelperReq{Op: "vol.wait", Serial: rig.serial, Commit: "vc_1", TimeoutMs: 300})
+	if resp.OK || resp.Code != "wait_timeout" {
+		t.Fatalf("want wait_timeout, got %+v", resp)
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Fatalf("the wait ran %v, past its 300 ms timeout", el)
 	}
 }
 
@@ -202,7 +238,7 @@ func TestVolHelperCommitTimeout(t *testing.T) {
 	}
 	req := rig.commitReq()
 	req.TimeoutMs = 50
-	if resp := volHelperServe(rig.sbx, req); resp.OK || resp.Retryable {
+	if resp := volHelperServe(rig.sbx, req); resp.OK || resp.Retryable || resp.TimeoutMs != 50 {
 		t.Fatalf("a commit past its 50 ms timeout: %+v", resp)
 	}
 	for _, tc := range []struct {
