@@ -287,6 +287,24 @@ fi
 # that blames the agent version. Existing hosts are migrated by hand, after
 # reading their audit counters — see OPS.md 6b.
 #
+# OPERATOR HARDENING SURVIVES A REINSTALL. host.env and edge-proxy.env are
+# rewritten from scratch below, so a reinstalled prod host came back with
+# Cloud Hypervisor unconfined, no per-sandbox limits and its edge open to every
+# peer, without a word. Each key keeps the host's current value, else takes this
+# installer's environment (how a new host starts hardened); unset in both = off.
+carry_keys() {  # $1=file $2..=keys → KEY=value lines, one line per value
+  _f=$1; shift
+  for _k in "$@"; do
+    _v=""
+    if [ -r "$_f" ]; then _v=$(sed -n "s/^$_k=//p" "$_f" | tail -1); fi
+    if [ -z "$_v" ]; then _v=$(printenv "$_k" || true); fi
+    _v=$(printf %s "$_v" | tr -d '\r\n')
+    if [ -n "$_v" ]; then printf '%s=%s\n' "$_k" "$_v"; fi
+  done
+}
+HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS)
+EDGE_CARRY=$(carry_keys /etc/platinum/edge-proxy.env EDGE_PEER_GATE EDGE_TRUSTED_PEERS)
+
 # Kept OUT of the heredoc body: every host.env in the fleet is comment-free, and
 # this file is a systemd EnvironmentFile that gates host boot.
 cat > /etc/platinum/host.env <<HOSTENV
@@ -300,6 +318,7 @@ PROVIDER_REGION=$PROVIDER_REGION
 PROVIDER_ID=$PROVIDER_ID
 PT_L2_ISOLATION=enforce
 HOSTENV
+[ -z "$HOST_CARRY" ] || printf '%s\n' "$HOST_CARRY" >> /etc/platinum/host.env
 
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
@@ -422,6 +441,7 @@ DATABASE_URL=$PT_DATABASE_URL
 EDGE_HMAC_SECRET=$PT_EDGE_HMAC_SECRET
 EDGE_PORT=80
 EDGEENV
+[ -z "$EDGE_CARRY" ] || printf '%s\n' "$EDGE_CARRY" >> /etc/platinum/edge-proxy.env
 chmod 0600 /etc/platinum/edge-proxy.env
 # CONTROL_PLANE_URL + ADMIN_TOKEN, from host.env — without them the edge cannot auto-resume a stopped sandbox.
 "$REPO_DIR/infra/scripts/render-edge-env.sh" /etc/platinum/host.env /etc/platinum/edge-proxy.env
