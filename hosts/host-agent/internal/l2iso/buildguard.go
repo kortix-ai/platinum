@@ -39,8 +39,23 @@ package l2iso
 // drops it otherwise. The verdict is taken once, at the SYN, and carried in the
 // conntrack mark: the handshake's final ACK lands on a request socket, which
 // `socket cgroupv2` cannot match, so a per-packet receiver check breaks every
-// handshake. Builds share the slice, so one build can reach another concurrent
-// build's listener, as it could before this guard existed.
+// handshake.
+//
+// "In the build slice" is not enough: concurrent builds share the slice, so one
+// build could reach another's listener, e.g. squat the port a second build's
+// warm-up polls and answer it. Each process tree of a build has a level-2
+// cgroup that no other build shares: a RUN step's container is in podman's
+// --cgroup-parent leaf pt-builds.slice/b-<id>-<n>, the template wrapper and
+// its chroot steps in their own systemd-run scope. A server and the client that
+// polls it run in the same tree, so pt_build_in also requires the receiving
+// socket's level-2 cgroup to be the sender's. nft cannot compare two runtime
+// values, and the ct mark is too small for a 64-bit cgroup id, so the sender's
+// identity rides in a dynamic set (BuildGuardPeerSet): pt_build_out adds
+// `ct id . hash(sender's level-2 cgroup)` with the mark, and pt_build_in admits
+// only if `ct id . hash(receiver's level-2 cgroup)` is in it, then deletes the
+// element. The kernel computes both ids when the connection opens, so the agent
+// keeps no per-build state and nothing has to follow crun as it creates and
+// removes a build's leaf.
 //
 // Pure, like netguard and the rest of this package: it only builds and verifies
 // rule text. The nft glue lives in cmd/host-agent/buildguard.go.
@@ -48,6 +63,7 @@ package l2iso
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -91,6 +107,34 @@ const (
 	// address. buildPeerMark: its first packet reached a socket in the build slice.
 	buildLocalMark = "0x10000000"
 	buildPeerMark  = "0x20000000"
+
+	// BuildGuardPeerSet carries a new host-local connection's sender from
+	// pt_build_out to pt_build_in: `ct id . hash(sender's level-2 cgroup id)`.
+	// An element lives from the SYN leaving to the same SYN arriving (loopback,
+	// microseconds); pt_build_in deletes it on admit, so only refused attempts
+	// wait out the timeout. When the set is full the add fails AFTER the mark
+	// is set, so the connection is refused, never let through.
+	BuildGuardPeerSet = "pt_build_peer"
+	// buildPeerSetSpec: the key is 32-bit ct id . 32-bit hash. `typeof ct id .
+	// ct mark` only borrows ct mark's 32-bit type for the hash: nft 1.0.9 accepts
+	// `typeof ct id . jhash ...` but then segfaults listing the set. A hash, not
+	// the raw cgroup id: nft prints a cgroupsv2 element by walking /sys/fs/cgroup
+	// for its path, about 1 ms per element, and every `nft -j list table inet
+	// platinum_filter` the agent runs would pay that for each live element (2.8 s
+	// for 3,000 on a Dev host; 0.11 s for 11,000 hashed). `add set` updates an
+	// existing set's size and timeout in place but refuses a different key, so a
+	// key change needs a new set name.
+	buildPeerSetSpec = "typeof ct id . ct mark ; size 65536 ; flags dynamic,timeout ; timeout 5s ;"
+	// What VerifyBuildGuard expects `nft -j` to report for that spec.
+	buildPeerSetSize     = 65536
+	buildPeerSetTimeoutS = 5
+	// buildPeerKey is computed the same way on both hooks: on output the socket
+	// is the sender's, on input the one the SYN is delivered to. The explicit
+	// seed is what makes the two rules agree: without one the kernel draws a
+	// random seed per rule. Two different level-2 cgroups collide with
+	// probability 2^-32, and the level-1 check stays, so a collision could at
+	// worst pair two builds, never a build and a host service.
+	buildPeerKey = "ct id . jhash socket cgroupv2 level 2 mod 4294967295 seed 0x70746267"
 )
 
 // BuildGuardIPv4Drops / IPv6Drops are the destination sets a build has no
@@ -158,11 +202,13 @@ func BuildGuardRules(g BuildGuard) []string {
 	// Every address the host itself holds, on any interface: loopback (agent RPC,
 	// node_exporter, the resolver stub on non-53 ports, the build's own servers),
 	// the bridge gateway, and the host's own public addresses with their edge /
-	// ssh / direct-TCP ports. A new connection is marked for pt_build_in, which
-	// drops it unless a build socket receives it. The rest of the flow (a reply
-	// to a host-initiated connection, too) is accepted here, so a local address
-	// inside 10/8 or 172.16/12 never meets the private-range drops below.
-	add("fib daddr type local ct state new ct mark set ct mark | " + buildLocalMark + " accept")
+	// ssh / direct-TCP ports. A new connection is marked for pt_build_in, and its
+	// sender recorded in the peer set; pt_build_in drops it unless a socket of
+	// the same build receives it. The rest of the flow (a reply to a
+	// host-initiated connection, too) is accepted here, so a local address inside
+	// 10/8 or 172.16/12 never meets the private-range drops below.
+	add(fmt.Sprintf("fib daddr type local ct state new ct mark set ct mark | %s add @%s { %s } accept",
+		buildLocalMark, BuildGuardPeerSet, buildPeerKey))
 	add("fib daddr type local accept")
 	// Cloud metadata / IPv4 link-local.
 	add("ip daddr 169.254.0.0/16 " + verdict)
@@ -182,10 +228,14 @@ func BuildGuardInRules(g BuildGuard) []string {
 	return []string{
 		// Admitted at its first packet: the rest is the build talking to itself.
 		has(buildPeerMark) + " accept",
-		// A build's new connection whose receiving socket is in the build slice.
-		fmt.Sprintf("%s ct state new socket cgroupv2 level 1 %q ct mark set ct mark | %s accept",
-			has(buildLocalMark), g.Slice, buildPeerMark),
-		// Any other host-local destination is a host service.
+		// A build's new connection whose receiving socket is in the build slice
+		// AND in the sender's own level-2 cgroup: the peer-set lookup only hits
+		// when both ends hash alike. The mark is set before the element is
+		// deleted: if the delete ever failed, this SYN would fall to the drop
+		// below but its retransmit would be admitted by the rule above.
+		fmt.Sprintf("%s ct state new socket cgroupv2 level 1 %q %s @%s ct mark set ct mark | %s delete @%s { %s } accept",
+			has(buildLocalMark), g.Slice, buildPeerKey, BuildGuardPeerSet, buildPeerMark, BuildGuardPeerSet, buildPeerKey),
+		// Any other host-local destination is a host service or another build.
 		has(buildLocalMark) + " " + buildGuardVerdict(g),
 	}
 }
@@ -215,11 +265,12 @@ func buildGuardChains(g BuildGuard) []buildGuardChain {
 }
 
 // BuildGuardTag is the comment every rule of one generation carries, in both
-// chains: a hash of their rule text. A new agent, a mode switch or a slice-name
-// change changes it, so verification fails and both chains are replaced in one
-// transaction.
+// chains: a hash of their rule text and the peer set's spec. A new agent, a mode
+// switch or a slice-name change changes it, so verification fails and both
+// chains are replaced in one transaction.
 func BuildGuardTag(g BuildGuard) string {
 	h := sha256.New()
+	fmt.Fprintf(h, "set %s %s\n", BuildGuardPeerSet, buildPeerSetSpec)
 	for _, c := range buildGuardChains(g) {
 		for _, r := range c.rules {
 			fmt.Fprintf(h, "%s %s\n", c.name, r)
@@ -228,15 +279,17 @@ func BuildGuardTag(g BuildGuard) string {
 	return buildGuardCommentPrefix + hex.EncodeToString(h.Sum(nil)[:4])
 }
 
-// BuildGuardRuleset installs both chains as one `nft -f -` script. `add table`,
-// `add counter` and `add chain` are idempotent; each flush shares the
-// transaction with the re-add, so there is no window in which a chain is
-// half-populated or one half runs without the other.
+// BuildGuardRuleset installs the peer set and both chains as one `nft -f -`
+// script. `add table`, `add counter`, `add set` and `add chain` are idempotent;
+// each flush shares the transaction with the re-add, so there is no window in
+// which a chain is half-populated or one half runs without the other. The set
+// comes first because both chains' rules name it.
 func BuildGuardRuleset(g BuildGuard) string {
 	var b strings.Builder
 	p := func(f string, a ...any) { fmt.Fprintf(&b, f+"\n", a...) }
 	p("add table inet %s", FilterTable)
 	p("add counter inet %s %s", FilterTable, CounterBuildEgress)
+	p("add set inet %s %s { %s }", FilterTable, BuildGuardPeerSet, buildPeerSetSpec)
 	tag := BuildGuardTag(g)
 	for _, c := range buildGuardChains(g) {
 		p("add chain inet %s %s { type filter hook %s priority %d ; policy accept ; }",
@@ -249,10 +302,18 @@ func BuildGuardRuleset(g BuildGuard) string {
 	return b.String()
 }
 
-// VerifyBuildGuard reports whether both chains are present and hold exactly the
-// generation g produces. In enforce mode it also checks each chain actually drops.
+// buildPeerSetKeyType is how `nft -j` reports the peer set's key: ct id is a
+// plain integer, the hash takes ct mark's type.
+var buildPeerSetKeyType = []string{"integer", "mark"}
+
+// VerifyBuildGuard reports whether the peer set and both chains are present and
+// the chains hold exactly the generation g produces. In enforce mode it also
+// checks each chain actually drops.
 func VerifyBuildGuard(d *Doc, g BuildGuard) error {
 	tag := BuildGuardTag(g)
+	if err := verifyBuildPeerSet(d); err != nil {
+		return err
+	}
 	for _, c := range buildGuardChains(g) {
 		hook, prio, exists, isBase := d.chainSpec(c.name)
 		if !exists {
@@ -270,6 +331,39 @@ func VerifyBuildGuard(d *Doc, g BuildGuard) error {
 		if n := d.RuleCount(c.name); n != len(c.rules) {
 			return fmt.Errorf("chain inet %s %s holds %d rules, want %d (an untagged rule was added)", FilterTable, c.name, n, len(c.rules))
 		}
+	}
+	return nil
+}
+
+// verifyBuildPeerSet checks the peer set's key, size, timeout and flags. A
+// drifted size or timeout fails verification and the re-apply's `add set`
+// corrects it in place.
+func verifyBuildPeerSet(d *Doc) error {
+	s := d.set(BuildGuardPeerSet)
+	if s == nil {
+		return fmt.Errorf("set inet %s %s missing", FilterTable, BuildGuardPeerSet)
+	}
+	key, _ := d.setKeyType(BuildGuardPeerSet)
+	if strings.Join(key, " . ") != strings.Join(buildPeerSetKeyType, " . ") {
+		return fmt.Errorf("set inet %s %s has key %v, want %v", FilterTable, BuildGuardPeerSet, key, buildPeerSetKeyType)
+	}
+	var size, timeout int
+	_ = json.Unmarshal(s.Size, &size)
+	_ = json.Unmarshal(s.Timeout, &timeout)
+	var flags []string
+	if json.Unmarshal(s.Flags, &flags) != nil {
+		var one string
+		if json.Unmarshal(s.Flags, &one) == nil {
+			flags = []string{one}
+		}
+	}
+	has := map[string]bool{}
+	for _, f := range flags {
+		has[f] = true
+	}
+	if size != buildPeerSetSize || timeout != buildPeerSetTimeoutS || !has["dynamic"] || !has["timeout"] {
+		return fmt.Errorf("set inet %s %s is size %s timeout %s flags %s, want size %d timeout %d flags dynamic,timeout",
+			FilterTable, BuildGuardPeerSet, s.Size, s.Timeout, s.Flags, buildPeerSetSize, buildPeerSetTimeoutS)
 	}
 	return nil
 }

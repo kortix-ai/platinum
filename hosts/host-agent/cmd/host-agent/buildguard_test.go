@@ -16,12 +16,12 @@ import (
 // stale-chain teardown — with the nftRecorder from l2iso_test.go.
 
 // buildGuardDocJSON is the `nft -j list table inet platinum_filter` a host
-// returns once both chains are installed for generation g: the base output and
-// input chains plus their tagged rules, drops carrying a drop verdict so the
-// enforce-mode check passes.
+// returns once the guard is installed for generation g: the peer set as nft
+// 1.0.9 reports it, the base output and input chains plus their tagged rules,
+// drops carrying a drop verdict so the enforce-mode check passes.
 func buildGuardDocJSON(g l2iso.BuildGuard) string {
 	tag := l2iso.BuildGuardTag(g)
-	var items []string
+	items := []string{`{"set":{"family":"inet","name":"` + l2iso.BuildGuardPeerSet + `","table":"platinum_filter","type":["integer","mark"],"handle":2,"size":65536,"flags":["timeout","dynamic"],"timeout":5}}`}
 	for _, c := range []struct {
 		name, hook string
 		rules      []string
@@ -59,7 +59,8 @@ func withBuildSlice(t *testing.T, on bool) {
 // On a host without pt-builds.slice the guard is a no-op: no cgroup to match on,
 // and single-tenant by nature. It must install nothing — and must tear down the
 // chains a previous (sliced) incarnation left, whose cgroup id no longer
-// resolves: the marking output half first, then the input half.
+// resolves: the marking output half first, then the input half, then the peer
+// set they name (nft refuses to delete a set a rule still references).
 func TestEnsureBuildGuardNoSliceIsNoopButTearsDownStaleChain(t *testing.T) {
 	r := newRecorder()
 	r.install(t)
@@ -76,6 +77,7 @@ func TestEnsureBuildGuardNoSliceIsNoopButTearsDownStaleChain(t *testing.T) {
 	want := []string{
 		"delete chain inet platinum_filter " + l2iso.BuildGuardChain,
 		"delete chain inet platinum_filter " + l2iso.BuildGuardInChain,
+		"delete set inet platinum_filter " + l2iso.BuildGuardPeerSet,
 	}
 	if strings.Join(r.cmds, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("stale chains not torn down output-first on a no-slice host:\n got %v\nwant %v", r.cmds, want)
@@ -146,10 +148,13 @@ func TestEnsureBuildGuardInstallsWhenMissing(t *testing.T) {
 	}
 	s := r.scripts[0]
 	for _, want := range []string{
+		"add set inet platinum_filter " + l2iso.BuildGuardPeerSet + " { typeof ct id . ct mark",
 		"add chain inet platinum_filter " + l2iso.BuildGuardChain + " { type filter hook output priority -10",
 		"add chain inet platinum_filter " + l2iso.BuildGuardInChain + " { type filter hook input priority -10",
 		`socket cgroupv2 level 1 "pt-builds.slice"`,
 		"fib daddr type local ct state new ct mark set",
+		"add @" + l2iso.BuildGuardPeerSet + " { ct id . jhash socket cgroupv2 level 2 ",
+		"@" + l2iso.BuildGuardPeerSet + " ct mark set ct mark | 0x20000000 delete @" + l2iso.BuildGuardPeerSet,
 		"169.254.0.0/16",
 	} {
 		if !strings.Contains(s, want) {
@@ -158,6 +163,39 @@ func TestEnsureBuildGuardInstallsWhenMissing(t *testing.T) {
 	}
 	if st := buildGuardSnapshot(); !st.Active || st.Tag != l2iso.BuildGuardTag(g) {
 		t.Fatalf("status should be active with the generation's tag after install: %+v", st)
+	}
+}
+
+// The roll from #2229's generation (both chains, tag c8e4a8f0, no peer set) is
+// one transaction: no chain is deleted, so there is no moment without a guard;
+// the script declares the set, rewrites both chains, and the readback verifies.
+func TestEnsureBuildGuardUpgradesTheUnpairedGeneration(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	withBuildSlice(t, true)
+	g := l2iso.BuildGuard{Mode: l2iso.ModeEnforce, Slice: l2iso.BuildSlice}
+	cur := buildGuardDocJSON(g)
+	set := cur[strings.Index(cur, `{"set"`):strings.Index(cur, `{"chain"`)]
+	r.tables["inet platinum_filter"] = strings.ReplaceAll(strings.Replace(cur, set, "", 1), l2iso.BuildGuardTag(g), "pt-bge c8e4a8f0")
+	oldScript := runNftScript
+	runNftScript = func(script string) ([]byte, error) {
+		r.scripts = append(r.scripts, script)
+		r.tables["inet platinum_filter"] = cur
+		return nil, nil
+	}
+	t.Cleanup(func() { runNftScript = oldScript })
+
+	if err := ensureBuildGuard(); err != nil {
+		t.Fatalf("upgrade failed: %v", err)
+	}
+	if len(r.cmds) != 0 {
+		t.Fatalf("the upgrade must not delete anything first: %v", r.cmds)
+	}
+	if len(r.scripts) != 1 || !strings.Contains(r.scripts[0], "add set inet platinum_filter "+l2iso.BuildGuardPeerSet) {
+		t.Fatalf("want one script that declares the peer set, got %v", r.scripts)
+	}
+	if st := buildGuardSnapshot(); !st.Active || st.Tag != l2iso.BuildGuardTag(g) {
+		t.Fatalf("status should be active with the new tag: %+v", st)
 	}
 }
 

@@ -72,9 +72,9 @@ func buildGuardConfig() (l2iso.BuildGuard, []string) {
 	return l2iso.BuildGuard{Mode: mode, Slice: l2iso.BuildSlice}, skipped
 }
 
-// ensureBuildGuard installs and verifies pt_build_out and pt_build_in.
-// Best-effort: it returns an error for a genuine nft failure so the caller can
-// log it, but the caller does NOT gate scheduling on it.
+// ensureBuildGuard installs and verifies pt_build_out, pt_build_in and the peer
+// set they share. Best-effort: it returns an error for a genuine nft failure so
+// the caller can log it, but the caller does NOT gate scheduling on it.
 func ensureBuildGuard() error {
 	// No slice → no cgroup for the match, and no co-resident tenants to protect.
 	// Record it and tear down any stale chains a previous (sliced) incarnation of
@@ -91,6 +91,12 @@ func ensureBuildGuard() error {
 				}
 				if out, err := runNft("delete", "chain", "inet", l2iso.FilterTable, c); err != nil {
 					st.Error = fmt.Sprintf("remove stale %s: %v: %s", c, err, bytes.TrimSpace(out))
+				}
+			}
+			// The peer set last: nft refuses to delete a set a rule still names.
+			if doc.HasSet(l2iso.BuildGuardPeerSet) && st.Error == "" {
+				if out, err := runNft("delete", "set", "inet", l2iso.FilterTable, l2iso.BuildGuardPeerSet); err != nil {
+					st.Error = fmt.Sprintf("remove stale %s: %v: %s", l2iso.BuildGuardPeerSet, err, bytes.TrimSpace(out))
 				}
 			}
 		}

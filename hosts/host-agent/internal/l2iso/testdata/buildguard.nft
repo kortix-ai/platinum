@@ -1,15 +1,16 @@
 add table inet platinum_filter
 add counter inet platinum_filter c_build_egr
+add set inet platinum_filter pt_build_peer { typeof ct id . ct mark ; size 65536 ; flags dynamic,timeout ; timeout 5s ; }
 add chain inet platinum_filter pt_build_out { type filter hook output priority -10 ; policy accept ; }
 flush chain inet platinum_filter pt_build_out
-add rule inet platinum_filter pt_build_out socket cgroupv2 level 1 "pt-builds.slice" meta l4proto { tcp, udp } th dport 53 ip daddr { 127.0.0.53, 127.0.0.54 } accept comment "pt-bge c8e4a8f0"
-add rule inet platinum_filter pt_build_out socket cgroupv2 level 1 "pt-builds.slice" fib daddr type local ct state new ct mark set ct mark | 0x10000000 accept comment "pt-bge c8e4a8f0"
-add rule inet platinum_filter pt_build_out socket cgroupv2 level 1 "pt-builds.slice" fib daddr type local accept comment "pt-bge c8e4a8f0"
-add rule inet platinum_filter pt_build_out socket cgroupv2 level 1 "pt-builds.slice" ip daddr 169.254.0.0/16 counter name c_build_egr drop comment "pt-bge c8e4a8f0"
-add rule inet platinum_filter pt_build_out socket cgroupv2 level 1 "pt-builds.slice" ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16 } counter name c_build_egr drop comment "pt-bge c8e4a8f0"
-add rule inet platinum_filter pt_build_out socket cgroupv2 level 1 "pt-builds.slice" ip6 daddr { ::1, fc00::/7, fe80::/10, fd00:ec2::/64, 64:ff9b::/96, 2002:a9fe::/32 } counter name c_build_egr drop comment "pt-bge c8e4a8f0"
+add rule inet platinum_filter pt_build_out socket cgroupv2 level 1 "pt-builds.slice" meta l4proto { tcp, udp } th dport 53 ip daddr { 127.0.0.53, 127.0.0.54 } accept comment "pt-bge 656babc8"
+add rule inet platinum_filter pt_build_out socket cgroupv2 level 1 "pt-builds.slice" fib daddr type local ct state new ct mark set ct mark | 0x10000000 add @pt_build_peer { ct id . jhash socket cgroupv2 level 2 mod 4294967295 seed 0x70746267 } accept comment "pt-bge 656babc8"
+add rule inet platinum_filter pt_build_out socket cgroupv2 level 1 "pt-builds.slice" fib daddr type local accept comment "pt-bge 656babc8"
+add rule inet platinum_filter pt_build_out socket cgroupv2 level 1 "pt-builds.slice" ip daddr 169.254.0.0/16 counter name c_build_egr drop comment "pt-bge 656babc8"
+add rule inet platinum_filter pt_build_out socket cgroupv2 level 1 "pt-builds.slice" ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16 } counter name c_build_egr drop comment "pt-bge 656babc8"
+add rule inet platinum_filter pt_build_out socket cgroupv2 level 1 "pt-builds.slice" ip6 daddr { ::1, fc00::/7, fe80::/10, fd00:ec2::/64, 64:ff9b::/96, 2002:a9fe::/32 } counter name c_build_egr drop comment "pt-bge 656babc8"
 add chain inet platinum_filter pt_build_in { type filter hook input priority -10 ; policy accept ; }
 flush chain inet platinum_filter pt_build_in
-add rule inet platinum_filter pt_build_in ct mark & 0x20000000 == 0x20000000 accept comment "pt-bge c8e4a8f0"
-add rule inet platinum_filter pt_build_in ct mark & 0x10000000 == 0x10000000 ct state new socket cgroupv2 level 1 "pt-builds.slice" ct mark set ct mark | 0x20000000 accept comment "pt-bge c8e4a8f0"
-add rule inet platinum_filter pt_build_in ct mark & 0x10000000 == 0x10000000 counter name c_build_egr drop comment "pt-bge c8e4a8f0"
+add rule inet platinum_filter pt_build_in ct mark & 0x20000000 == 0x20000000 accept comment "pt-bge 656babc8"
+add rule inet platinum_filter pt_build_in ct mark & 0x10000000 == 0x10000000 ct state new socket cgroupv2 level 1 "pt-builds.slice" ct id . jhash socket cgroupv2 level 2 mod 4294967295 seed 0x70746267 @pt_build_peer ct mark set ct mark | 0x20000000 delete @pt_build_peer { ct id . jhash socket cgroupv2 level 2 mod 4294967295 seed 0x70746267 } accept comment "pt-bge 656babc8"
+add rule inet platinum_filter pt_build_in ct mark & 0x10000000 == 0x10000000 counter name c_build_egr drop comment "pt-bge 656babc8"
