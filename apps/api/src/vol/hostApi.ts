@@ -455,7 +455,8 @@ export const VOL_SAVE_MAX = 10_000;
  *
  * complete: the host lists every mount it holds (volSaveAll). A live row of
  * this host it no longer lists then has nothing unsaved here, unless it is
- * unflushed: that one is ended by its own report, never by an absence.
+ * unflushed: that one is ended by its own report, or by the reaper once the
+ * host's volUnflushed, newer than the row, leaves it out (orphanedUnflushed).
  * Absence counts only when every entry names its mount and the list fits
  * VOL_SAVE_MAX: a mount past the cap, or an entry that does not parse, is
  * not missing, so it keeps its figures.
@@ -783,6 +784,18 @@ export function volUnflushedList(raw: unknown[]): Array<Record<string, unknown>>
     });
   }
   return out;
+}
+
+/**
+ * The heartbeat's volStatsAt as an ISO time, or null when it is not one. A
+ * host clock ahead of the CP's must not make its list look newer than it is:
+ * a time in the future reads as now.
+ */
+export function volStatsTime(raw: unknown, now = Date.now()): string | null {
+  if (typeof raw !== 'string' || raw.length > 64) return null;
+  const t = Date.parse(raw);
+  if (!Number.isFinite(t)) return null;
+  return new Date(Math.min(t, now)).toISOString();
 }
 
 // ── command completion ────────────────────────────────────────────────────

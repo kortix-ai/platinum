@@ -476,6 +476,45 @@ type Departing = { mounts: string[]; merges: string[]; stuck?: string[] };
 const SAVE_STUCK = ['tree_too_large', 'scratch image over budget'] as const;
 
 /**
+ * How long an unflushed row must stand, and how much later than its last
+ * change the host's daemon stats must be, before a host that no longer lists
+ * the mount is read as holding nothing for it (orphanedUnflushed).
+ */
+export const ORPHAN_UNFLUSHED_GRACE_S = 600;
+const ORPHAN_STATS_AFTER_S = 120;
+export const ORPHAN_UNFLUSHED_ERROR = 'its host no longer holds this mount: nothing left to save there';
+
+/**
+ * An unflushed mount its host no longer holds. The host lists every
+ * generation it still has data for (the heartbeat's volUnflushed) and stamps
+ * the daemon stats that list came from (volStatsAt). Left out of a complete
+ * list read well after the row went unflushed, the mount has nothing left to
+ * save: the close finished after the agent stopped waiting for it (the agent
+ * then reports "final commit failed; retrying"), or its generation was
+ * retired. No report ever ends such a row, since the host has no mount to
+ * report on, and while its host heartbeats it held every head mount of the
+ * volume (409 volume_flushing). node-4, 2026-10-29: a kernel lockup timed out
+ * three stop-time closes and the company drive refused every new Kortix
+ * session for 1.5 h; another host's row had stood since 2026-10-22.
+ *
+ * Fails closed: an agent that predates volStatsAt, a list the CP truncated or
+ * cleaned (hosts.ts drops volStatsAt then), and a daemon whose stats have not
+ * been read since the row changed are never taken for "holds nothing". `m`
+ * and `h` are the volume_mounts and hosts aliases of the query.
+ */
+export function orphanedUnflushed(m = 'm', h = 'h') {
+  const M = sql.raw(m), H = sql.raw(h);
+  const statsAt = sql`CASE WHEN ${H}.metadata->>'volStatsAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$'
+    THEN (${H}.metadata->>'volStatsAt')::timestamptz END`;
+  return sql`(${M}.state = 'unflushed' AND ${M}.unmounted_at IS NULL
+    AND ${H}.state NOT IN ('lost', 'gone') AND ${H}.last_heartbeat > now() - make_interval(secs => ${SAVING_HOST_SILENT_S})
+    AND ${M}.updated_at < now() - make_interval(secs => ${ORPHAN_UNFLUSHED_GRACE_S})
+    AND jsonb_typeof(${H}.metadata->'volUnflushed') = 'array'
+    AND ${statsAt} > ${M}.updated_at + make_interval(secs => ${ORPHAN_STATS_AFTER_S})
+    AND NOT (${H}.metadata->'volUnflushed' @> jsonb_build_array(jsonb_build_object('mountId', ${M}.id))))`;
+}
+
+/**
  * departingWriters by id, narrowed for one new mount:
  * - `subdir`: only writers whose data can land in that folder: whole-volume
  *   writers, and subdir writers at, above or below it. A child leaving
@@ -506,7 +545,8 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
   // only while that teardown's host command is live (the visibility window
   // the reaper uses); past it, a wedged stop holds nothing up, and a deleted
   // sandbox's mount counts for DEPARTING_MAX_AGE_S as before. A mount whose
-  // save failed for good (SAVE_STUCK) is listed apart: waiting cannot land it.
+  // save failed for good (SAVE_STUCK), or whose host no longer holds it
+  // (orphanedUnflushed), is listed apart: waiting cannot land it.
   const departing = sql`m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.read_only = false
           AND m.share_effective IS DISTINCT FROM 'node'
           AND ${overlaps(sql.raw('m.sub_path'))} ${amongMounts}
@@ -521,7 +561,7 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
                     AND hc.op IN ('sandbox.delete', 'sandbox.stop', 'sandbox.archive')
                     AND hc.status IN ('pending', 'in_progress')
                     AND COALESCE(hc.picked_at, hc.created_at) > now() - make_interval(secs => hc.visibility_timeout_s)))))`;
-  const stuck = sql`(m.error LIKE ${SAVE_STUCK[0] + '%'} OR m.error LIKE ${'%' + SAVE_STUCK[1] + '%'})`;
+  const stuck = sql`(m.error LIKE ${SAVE_STUCK[0] + '%'} OR m.error LIKE ${'%' + SAVE_STUCK[1] + '%'} OR ${orphanedUnflushed()})`;
   const [r] = await db.execute(sql`
     SELECT
       (SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
@@ -579,7 +619,7 @@ export async function waitForDepartingWriters(vol: { id: string; name: string },
   const first = await departingWriterIds(vol.id, { subdir });
   if (first.stuck?.length) {
     departingWaits.stuck++;
-    console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead past ${first.stuck.length} departing mount(s) whose save failed for good: ${first.stuck.join(',')}`);
+    console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead past ${first.stuck.length} departing mount(s) whose save failed for good or whose host no longer holds them: ${first.stuck.join(',')}`);
   }
   if (!first.mounts.length && !first.merges.length) return false;
   departingWaits.waited++;

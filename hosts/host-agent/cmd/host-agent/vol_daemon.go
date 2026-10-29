@@ -58,6 +58,11 @@ var (
 	// supervisor: every generation on this host that holds data not yet on
 	// the volume.
 	volUnflushedWire atomic.Pointer[[]volUnflushedMount]
+	// volStatsAt is when the daemon stats behind volUnflushedWire were read
+	// (unix ms, 0 before the first). A daemon too slow to answer leaves the
+	// list as it was; this time is what tells the control plane so, which
+	// ends an unflushed mount row only on a list newer than it.
+	volStatsAt atomic.Int64
 	// volSaveWire is the heartbeat's volSave list (volSaveList): every
 	// writable mount's dirty bytes, and for the single-writer mounts whose
 	// policy asks for it the age of their oldest unsaved write (ptxp-v2 P1,
@@ -554,6 +559,7 @@ func startVolSupervisor(ctx context.Context) {
 				continue
 			}
 			sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			statsAt := time.Now() // before the call: the stats show at least this moment
 			st, err := c.Stats(sctx)
 			cancel()
 			if err != nil {
@@ -611,6 +617,7 @@ func startVolSupervisor(ctx context.Context) {
 			}
 			volUnflushedWire.Store(&unflushed)
 			volSaveWire.Store(&save)
+			volStatsAt.Store(statsAt.UnixMilli())
 			if tick++; tick%30 == 0 {
 				_ = volPushConfig(ctx) // the host credential can be re-minted
 				// A grant push that failed (the daemon was busy) is repaired
@@ -1006,6 +1013,11 @@ func volBeatFields(body map[string]any) {
 		body["volUnflushed"] = *u
 	} else {
 		body["volUnflushed"] = []volUnflushedMount{}
+	}
+	// Absent until the daemon's first stats: the empty list above is then a
+	// default, not the daemon's answer.
+	if t := volStatsAt.Load(); t > 0 {
+		body["volStatsAt"] = time.UnixMilli(t).UTC().Format(time.RFC3339Nano)
 	}
 	// Absent until the daemon's first stats: the control plane keeps what
 	// it had rather than reading every mount as saved.

@@ -601,6 +601,11 @@ const HeartbeatBody = z.object({
   // must not fail the beat (volUnflushedList drops it), and neither may a
   // null list: a 400 here stops the whole heartbeat and ages the host out.
   volUnflushed: z.array(z.unknown()).max(10_000).nullable().optional(),
+  // When the daemon stats behind volUnflushed were read. A daemon too slow to
+  // answer leaves the list as it was, so only a list with a time that moves
+  // can say a mount is no longer held (vol/mounts.ts orphanedUnflushed).
+  // Unknown, never validated, for the reason above.
+  volStatsAt: z.unknown().optional(),
   // Every writable mount's dirty bytes, and the single-writer mounts' unsaved
   // age (ptxp-v2 P1 work RPO); vol/hostApi.ts hostVolSave. volSaveAll: the
   // list holds every mount of the host, so an absent one has nothing unsaved.
@@ -1929,8 +1934,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
       }
       if (body.volUnflushed !== undefined) {
-        const { volUnflushedList } = await import('../vol/hostApi');
+        const { volUnflushedList, volStatsTime } = await import('../vol/hostApi');
         md.volUnflushed = volUnflushedList(body.volUnflushed ?? []);
+        // Only a list kept whole is a complete one: a truncated or cleaned
+        // list, or one with no stats time, never says a mount is gone.
+        const at = md.volUnflushed.length === (body.volUnflushed ?? []).length ? volStatsTime(body.volStatsAt) : null;
+        if (at) md.volStatsAt = at;
+        else delete md.volStatsAt;
       }
       if (body.peering !== undefined) {
         md.peering = body.peering;

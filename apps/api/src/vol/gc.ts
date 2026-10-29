@@ -26,8 +26,8 @@ import { VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type Volum
 import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipePacksRaw } from './format';
 import { forgetPacks, reapPendingChunks } from './chunks';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
-import { mountKey, notifyVol, subimageKey } from './events';
-import { departingWaits, markHostMountsLost } from './mounts';
+import { headKey, mountKey, notifyVol, subimageKey } from './events';
+import { departingWaits, markHostMountsLost, orphanedUnflushed, ORPHAN_UNFLUSHED_ERROR } from './mounts';
 import { deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
@@ -853,6 +853,7 @@ export async function runReapers(): Promise<void> {
     for (const r of lost) await markHostMountsLost(r.host_id);
   });
   await step('deleted-sandboxes', reapDeletedSandboxMounts);
+  await step('orphaned-unflushed', reapOrphanedUnflushed);
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
@@ -885,6 +886,35 @@ export async function reapDeletedSandboxMounts(): Promise<void> {
        AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
                          AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')
   `);
+}
+
+/** Unflushed mounts ended because their host no longer held them (this process, the /metrics scrape). */
+export const orphanedUnflushedEnded = { count: 0 };
+
+/**
+ * An unflushed mount its host no longer holds (mounts.ts orphanedUnflushed)
+ * ends: nothing else ever would, and until it does every head mount of its
+ * volume waits on it. The host is live and its complete list, read well after
+ * the row went unflushed, leaves the mount out, so no data goes with the row.
+ * A row the host still lists, or one on a host that cannot say, stays.
+ */
+export async function reapOrphanedUnflushed(): Promise<void> {
+  const ended = await db.execute(sql`
+    WITH l AS MATERIALIZED (
+      SELECT m.id FROM volume_mounts m JOIN hosts h ON h.id = m.host_id
+       WHERE ${orphanedUnflushed()}
+       ORDER BY m.id FOR NO KEY UPDATE OF m SKIP LOCKED)
+    UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now(),
+           error = ${ORPHAN_UNFLUSHED_ERROR}::text || COALESCE(' (was: ' || left(m.error, 200) || ')', '')
+      FROM l WHERE m.id = l.id AND m.state = 'unflushed' AND m.unmounted_at IS NULL
+    RETURNING m.id, m.volume_id, m.host_id, m.sandbox_id, m.dirty_bytes::bigint AS dirty
+  `) as unknown as Array<{ id: string; volume_id: string; host_id: string; sandbox_id: string | null; dirty: string | number }>;
+  for (const r of ended) {
+    orphanedUnflushedEnded.count++;
+    console.warn(`[vol] unflushed mount ${r.id} (volume ${r.volume_id}, sandbox ${r.sandbox_id ?? '-'}, ${Number(r.dirty)} bytes by its last report) ended: host ${r.host_id} no longer holds it`);
+    notifyVol(mountKey(r.id));
+    notifyVol(headKey(r.volume_id));
+  }
 }
 
 /**
@@ -1177,6 +1207,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...counter('aec_vol_mount_departing_waits_total', 'Mounts that waited for a departing writer\'s last commit to reach the head (this process)', departingWaits.waited),
     ...counter('aec_vol_mount_departing_timeouts_total', 'Of those, mounts that went ahead at the wait bound with the writer still outstanding', departingWaits.timedOut),
     ...counter('aec_vol_mount_departing_refused_total', 'Of those, mounts refused (409 volume_flushing) because the writer\'s last data was still being saved at the wait bound', departingWaits.refused),
-    ...counter('aec_vol_mount_departing_stuck_total', 'Mounts that went ahead past a departing writer whose save failed for good (tree_too_large, scratch image over budget)', departingWaits.stuck),
+    ...counter('aec_vol_mount_departing_stuck_total', 'Mounts that went ahead past a departing writer whose save failed for good (tree_too_large, scratch image over budget) or whose host no longer holds it', departingWaits.stuck),
+    ...counter('aec_vol_mounts_orphan_unflushed_ended_total', 'Unflushed mounts ended because their live host no longer holds them (this process)', orphanedUnflushedEnded.count),
   ];
 }
