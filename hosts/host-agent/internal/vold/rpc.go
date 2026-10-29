@@ -46,21 +46,45 @@ type MountInfo struct {
 	// LogApplied: what the drive change log last did at paths of this mount
 	// that head may not show yet (see Mount.LogApplied).
 	LogApplied []AdoptEntry `json:"logApplied,omitempty"`
+	// Stale: /v1/stats found the mount's state locked (a state.json write in
+	// progress) and reports the state as last published; counters are live.
+	// StaleMs: for how long that lock has kept the report from refreshing,
+	// so a lock held for good (a wedged mount) is told from a slow write.
+	Stale   bool  `json:"stale,omitempty"`
+	StaleMs int64 `json:"staleMs,omitempty"`
 }
 
 // Info describes a mount for the RPC.
 func (m *Mount) Info() MountInfo {
-	s := m.Stats()
-	m.stMu.Lock()
-	defer m.stMu.Unlock()
-	mi := MountInfo{MountStats: s, VolumeID: m.st.VolumeID, OrgID: m.st.OrgID, MountPath: m.st.MountPath,
-		SubPath: m.st.SubPath, BaseRef: m.st.BaseRef, Mounted: m.st.MountedCommit, Policy: m.st.Policy, Orphan: m.st.Orphan,
-		View: m.st.LocalWrites, Drive: m.st.Drive, Toward: append([]CommitRef(nil), m.st.Toward...)}
-	for _, j := range m.st.PendingJobs {
-		mi.PendingJobIDs = append(mi.PendingJobIDs, j.JobID)
+	st, v, _ := m.stats(true)
+	return infoOf(st, v, m.LogApplied())
+}
+
+// InfoNow is Info without waiting on any of the mount's locks: what
+// /v1/stats reports, so one mount stuck in a slow state write never holds up
+// the daemon's health report (see stView).
+func (m *Mount) InfoNow() MountInfo {
+	st, v, stale := m.stats(false)
+	logs, logStale := m.logAppliedNow()
+	mi := infoOf(st, v, logs)
+	mi.Stale = stale || logStale
+	now := time.Now()
+	if stale {
+		mi.StaleMs = now.Sub(v.At).Milliseconds()
 	}
-	mi.LogApplied = m.LogApplied()
+	if t := m.logSeen.Load(); logStale && t > 0 {
+		if age := (now.UnixNano() - t) / int64(time.Millisecond); age > mi.StaleMs {
+			mi.StaleMs = age
+		}
+	}
 	return mi
+}
+
+func infoOf(s MountStats, v *stView, logs []AdoptEntry) MountInfo {
+	return MountInfo{MountStats: s, VolumeID: v.VolumeID, OrgID: v.OrgID, MountPath: v.MountPath,
+		SubPath: v.SubPath, BaseRef: v.BaseRef, Mounted: v.Mounted, Policy: v.Policy, Orphan: v.Orphan,
+		View: v.LocalWrites, Drive: v.Drive, Toward: append([]CommitRef(nil), v.Toward...),
+		PendingJobIDs: append([]string(nil), v.PendingJobIDs...), LogApplied: logs}
 }
 
 // ServerHooks lets the process that embeds the server react to control calls.
@@ -218,6 +242,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case p == "version":
+		// Takes no lock: the supervisor's liveness check.
 		writeJSON(w, 200, map[string]any{"version": s.hooks.Version, "pid": os.Getpid(), "bootId": s.d.bootID, "recovering": recovering})
 	case p == "config" && r.Method == http.MethodPost:
 		var raw json.RawMessage
@@ -244,7 +269,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var ms []MountInfo
 		var overlay int64
 		for _, m := range s.d.All() {
-			mi := m.Info()
+			mi := m.InfoNow() // never waits on a mount's lock
 			overlay += mi.DirtyBytes
 			ms = append(ms, mi)
 		}
@@ -607,12 +632,22 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 
 // Version reports the running daemon's build and pid.
 func (c *Client) Version(ctx context.Context) (version string, pid int, err error) {
-	var v struct {
-		Version string `json:"version"`
-		Pid     int    `json:"pid"`
-	}
-	err = c.do(ctx, http.MethodGet, "version", nil, &v)
+	v, err := c.VersionInfo(ctx)
 	return v.Version, v.Pid, err
+}
+
+// VersionReply is /v1/version's answer.
+type VersionReply struct {
+	Version string `json:"version"`
+	Pid     int    `json:"pid"`
+}
+
+// VersionInfo asks the daemon's build and pid. The daemon takes no lock to
+// answer it, so it answers under any I/O load.
+func (c *Client) VersionInfo(ctx context.Context) (VersionReply, error) {
+	var v VersionReply
+	err := c.do(ctx, http.MethodGet, "version", nil, &v)
+	return v, err
 }
 
 // DaemonStatus is what the daemon answers to a version probe.

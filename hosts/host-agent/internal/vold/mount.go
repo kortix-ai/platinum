@@ -155,6 +155,14 @@ type Mount struct {
 
 	stMu sync.Mutex
 	st   mountState
+	// view: the part of st that Stats and Info report, published whenever
+	// stMu is held to read or save st, so /v1/stats never waits on stMu
+	// (held across a state.json write that a loaded disk can stall).
+	view atomic.Pointer[stView]
+	// logView: LogApplied's last answer, for the same reason (adoptMu);
+	// logSeen: when adoptMu was last seen free (unix ns), which dates it.
+	logView atomic.Pointer[[]AdoptEntry]
+	logSeen atomic.Int64
 
 	dev    *ublk.Device
 	device Device
@@ -393,8 +401,79 @@ func (m *Mount) restorable() bool {
 	return true
 }
 
+// stView is the part of mountState that Stats and Info report.
+type stView struct {
+	MountID, SandboxID, VolumeID, OrgID, MountPath, SubPath string
+	Generation, Epochs                                      int
+	ReadOnly, Unflushed, Closed, Orphan, LocalWrites, Drive bool
+	BaseCommitID, LastCommitID                              string
+	LastCommitAt                                            time.Time
+	BaseRef, Mounted                                        CommitRef
+	Policy                                                  Policy
+	Toward                                                  []CommitRef
+	PendingJobIDs                                           []string
+	// At: when it was published. A view reported stale is as old as the
+	// hold of stMu that keeps it from being refreshed.
+	At time.Time
+}
+
+// viewLocked builds the reported state and publishes it. Callers hold stMu.
+func (m *Mount) viewLocked() *stView {
+	v := &stView{MountID: m.st.MountID, SandboxID: m.st.SandboxID, VolumeID: m.st.VolumeID, OrgID: m.st.OrgID,
+		MountPath: m.st.MountPath, SubPath: m.st.SubPath, Generation: m.st.Generation, Epochs: len(m.st.Epochs),
+		ReadOnly: m.st.ReadOnly, Unflushed: !m.st.UnflushedAt.IsZero(), Closed: m.st.Closed, Orphan: m.st.Orphan,
+		LocalWrites: m.st.LocalWrites, Drive: m.st.Drive, BaseCommitID: m.st.BaseCommitID, LastCommitID: m.st.LastCommitID,
+		LastCommitAt: m.st.LastCommitAt, BaseRef: m.st.BaseRef, Mounted: m.st.MountedCommit, Policy: m.st.Policy,
+		Toward: append([]CommitRef(nil), m.st.Toward...), At: time.Now()}
+	for _, j := range m.st.PendingJobs {
+		v.PendingJobIDs = append(v.PendingJobIDs, j.JobID)
+	}
+	m.view.Store(v)
+	return v
+}
+
+// publishView publishes the reported state of a Mount about to be served.
+func (m *Mount) publishView() {
+	m.stMu.Lock()
+	m.viewLocked()
+	m.stMu.Unlock()
+	m.logSeen.CompareAndSwap(0, time.Now().UnixNano())
+}
+
+// viewNow is the reported state without waiting on stMu: current when the
+// lock is free, else the last one published (stale), which is at most as old
+// as the state.json write that holds the lock.
+func (m *Mount) viewNow() (v *stView, stale bool) {
+	if m.stMu.TryLock() {
+		v = m.viewLocked()
+		m.stMu.Unlock()
+		return v, false
+	}
+	if v = m.view.Load(); v != nil {
+		return v, true
+	}
+	// Never published: a Mount not yet in the registry (publishView runs
+	// before it goes in).
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	return m.viewLocked(), false
+}
+
 // Stats reports the mount's counters.
 func (m *Mount) Stats() MountStats {
+	s, _, _ := m.stats(true)
+	return s
+}
+
+// StatsNow is Stats without waiting on the state lock (see viewNow).
+func (m *Mount) StatsNow() (MountStats, bool) {
+	s, _, stale := m.stats(false)
+	return s, stale
+}
+
+// stats reports the counters and the state view they were built with. With
+// wait false nothing it does takes stMu.
+func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 	ls := m.acquire()
 	defer m.release(ls)
 	var dirty int64
@@ -404,18 +483,28 @@ func (m *Mount) Stats() MountStats {
 	for _, e := range ls.frozen {
 		dirty += e.bm.setUnits.Load() * UnitSize
 	}
+	var v *stView
+	var stale bool
 	var unsaved time.Time
-	if dirty > 0 {
-		unsaved = m.UnsavedSince() // before stMu: it may take it
+	if wait {
+		if dirty > 0 {
+			unsaved = m.UnsavedSince() // before stMu: it may take it
+		}
+		m.stMu.Lock()
+		v = m.viewLocked()
+		m.stMu.Unlock()
+	} else {
+		v, stale = m.viewNow()
+		if dirty > 0 {
+			unsaved = m.unsavedSince(v)
+		}
 	}
-	m.stMu.Lock()
-	defer m.stMu.Unlock()
 	s := MountStats{
-		UnsavedSince: unsaved, ReportSave: m.st.Policy.ReportSave, Backpressure: m.bp.Load(),
-		MountID: m.st.MountID, Generation: m.st.Generation, SandboxID: m.st.SandboxID, ReadOnly: m.st.ReadOnly,
-		DirtyBytes: dirty, Epochs: len(m.st.Epochs), PendingEpochs: len(ls.frozen),
-		BaseCommitID: m.st.BaseCommitID, LastCommitID: m.st.LastCommitID, LastCommitAt: m.st.LastCommitAt,
-		Unflushed: !m.st.UnflushedAt.IsZero(), Closed: m.st.Closed, VolumeDeleted: m.volGone.Load(),
+		UnsavedSince: unsaved, ReportSave: v.Policy.ReportSave, Backpressure: m.bp.Load(),
+		MountID: v.MountID, Generation: v.Generation, SandboxID: v.SandboxID, ReadOnly: v.ReadOnly,
+		DirtyBytes: dirty, Epochs: v.Epochs, PendingEpochs: len(ls.frozen),
+		BaseCommitID: v.BaseCommitID, LastCommitID: v.LastCommitID, LastCommitAt: v.LastCommitAt,
+		Unflushed: v.Unflushed, Closed: v.Closed, VolumeDeleted: m.volGone.Load(),
 		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),
 		Device: m.device,
 		Clean:  len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active)),
@@ -423,7 +512,7 @@ func (m *Mount) Stats() MountStats {
 	if e := m.lastErr.Load(); e != nil {
 		s.LastError = *e
 	}
-	return s
+	return s, v, stale
 }
 
 // saveState writes state.json durably. Callers hold stMu.
@@ -435,6 +524,8 @@ func (m *Mount) saveStateLocked() error {
 	if err != nil {
 		return err
 	}
+	// Published before the write, which is what may stall under the lock.
+	m.viewLocked()
 	return writeFileDurable(filepath.Join(m.dir, "state.json"), b)
 }
 
@@ -996,7 +1087,13 @@ func (m *Mount) loadLogRecs() {
 func (m *Mount) LogApplied() []AdoptEntry {
 	m.adoptMu.Lock()
 	defer m.adoptMu.Unlock()
+	return m.logAppliedLocked()
+}
+
+func (m *Mount) logAppliedLocked() []AdoptEntry {
+	m.logSeen.Store(time.Now().UnixNano())
 	if len(m.logRecs) == 0 {
+		m.logView.Store(nil)
 		return nil
 	}
 	before := len(m.logRecs)
@@ -1008,7 +1105,32 @@ func (m *Mount) LogApplied() []AdoptEntry {
 	for _, e := range m.logRecs {
 		out = append(out, e)
 	}
+	m.logView.Store(&out)
 	return out
+}
+
+// logAppliedNow is LogApplied without waiting on adoptMu: the last answer
+// (stale) while another holds it. It writes nothing.
+func (m *Mount) logAppliedNow() ([]AdoptEntry, bool) {
+	if !m.adoptMu.TryLock() {
+		if p := m.logView.Load(); p != nil {
+			return append([]AdoptEntry(nil), (*p)...), true
+		}
+		return nil, true
+	}
+	defer m.adoptMu.Unlock()
+	m.logSeen.Store(time.Now().UnixNano())
+	if len(m.logRecs) == 0 {
+		return nil, false
+	}
+	cut := time.Now().Add(-logRecKeep).UnixMilli()
+	var out []AdoptEntry
+	for _, e := range m.logRecs {
+		if e.LogAt >= cut {
+			out = append(out, e)
+		}
+	}
+	return out, false
 }
 
 // adoptFile holds a mount generation's adoption records on disk: a host

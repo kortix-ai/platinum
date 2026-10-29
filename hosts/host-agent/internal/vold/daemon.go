@@ -494,6 +494,7 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		}
 		return nil, nil, err
 	}
+	m.publishView() // before it is served: /v1/stats never waits for its state lock
 	d.mu.Lock()
 	if cur := d.mounts[key]; cur != nil && cur != old {
 		d.mu.Unlock()
@@ -1324,6 +1325,7 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 	} else {
 		m.closed.Store(true)
 	}
+	m.publishView()
 	d.mu.Lock()
 	d.mounts[m.key()] = m
 	d.mu.Unlock()
