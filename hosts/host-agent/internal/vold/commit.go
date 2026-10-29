@@ -1263,6 +1263,12 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		m.mergeDown(e, m.ls.Load().base)
 		_ = m.saveState()
 		res.Outcome, res.HeadCommitID, res.Ref = "noop", st.BaseCommitID, ptr(st.BaseRef)
+		if m.closed.Load() {
+			// An empty epoch can be the last one a closed mount holds: an
+			// earlier landing reported it unflushed, and nothing lands after
+			// this one to say it is done.
+			go m.reportClosed()
+		}
 		return res, nil
 	}
 	cp := m.d.cfg.CP
@@ -2468,24 +2474,41 @@ func (d *Daemon) alert(where string, err error, tags map[string]string) {
 // uncommitted data (the volume is its last commit), retrying for a while:
 // the daemon recovers before the network or the control plane may be up.
 func (d *Daemon) reportLost(mountID string, gen int) {
+	d.reportEnd(mountID, gen, MountReport{State: "lost", Generation: gen, Error: "the host restarted; uncommitted data is gone"})
+}
+
+// reportEnd sends a report that ends a mount the daemon does not serve
+// (lost), retrying for a while as reportLost does. It reports whether the
+// control plane is done with it: it took the report, refused it for good, or
+// there is no control plane to tell.
+func (d *Daemon) reportEnd(mountID string, gen int, r MountReport) bool {
 	if d.cfg.CP == nil {
-		return
+		return true
 	}
-	r := MountReport{State: "lost", Generation: gen, Error: "the host restarted; uncommitted data is gone"}
 	for i := 0; i < 60; i++ {
 		ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
 		err := d.cfg.CP.ReportMount(ctx, mountID, r)
 		cancel()
-		if err == nil || d.ctx.Err() != nil {
-			return
+		if err == nil {
+			return true
+		}
+		if st := httpStatus(err); st >= 400 && st < 500 && st != 408 && st != 429 {
+			// Refused for good (the row is no longer this host's): there is
+			// nothing left to tell.
+			log.Printf("[vold] %s/g%d: report %s refused: %v", mountID, gen, r.State, err)
+			return true
+		}
+		if d.ctx.Err() != nil {
+			return false
 		}
 		select {
 		case <-d.ctx.Done():
-			return
+			return false
 		case <-time.After(10 * time.Second):
 		}
 	}
-	log.Printf("[vold] %s/g%d: could not report the mount lost", mountID, gen)
+	log.Printf("[vold] %s/g%d: could not report the mount %s", mountID, gen, r.State)
+	return false
 }
 
 // closedReportRetry spaces the attempts of reportClosed, within
@@ -2495,9 +2518,10 @@ var (
 	closedReportBudget = 30 * time.Second
 )
 
-// reportClosed is report for a closed mount whose commit landed. Nothing else
-// tells the control plane that its drain is done (the host-agent closed it
-// and moved on), and lost, the row stays unflushed for good: the volume's
+// reportClosed is report for a closed mount whose commit landed (or whose
+// empty epoch merged down). Nothing else tells the control plane that its
+// drain is done (the host-agent closed it and moved on), and lost, the row
+// stays unflushed for good: the volume's
 // delete refuses it and the next start waits on it. So a control plane that
 // is down or failing (5xx, timeout, connection) is asked again; a refusal
 // (4xx) is final. Each attempt reports the mount as it stands then.
@@ -2557,8 +2581,18 @@ func (m *Mount) report(ctx context.Context) error {
 		r.State = "mounted"
 	case s.Unflushed:
 		r.State = "unflushed"
+	case s.Closed && !s.Clean:
+		// A landing that leaves frozen epochs still queued: the device is
+		// closed but its data is not all saved. Reported unmounted, the row
+		// ended and the volume read as settled (and could be deleted) under
+		// the uploads still running. The landing of the last one reports
+		// unmounted.
+		r.State = "unflushed"
 	case s.Closed:
 		r.State = "unmounted"
+		// Clean: what is left is thaw noise no commit takes. The control
+		// plane reads a closed mount that still holds bytes as unflushed.
+		r.DirtyBytes = 0
 	default:
 		r.State = "mounted"
 	}

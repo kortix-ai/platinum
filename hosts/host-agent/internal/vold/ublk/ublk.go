@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"runtime"
 	"strconv"
@@ -400,31 +401,30 @@ func Create(cfg Config, h Handler) (*Device, error) {
 	return d, nil
 }
 
+// ErrNotQuiesced is returned by Recover when the device is still served by
+// its previous server (or not yet quiesced by the kernel) when the wait ends.
+var ErrNotQuiesced = errors.New("ublk: device not quiesced")
+
+// ErrDeviceDead is returned by Recover for a device the kernel has stopped:
+// it cannot be recovered.
+var ErrDeviceDead = errors.New("ublk: device is dead")
+
 // Recover re-attaches this process to a device whose previous server died.
-// The device must have been created with Recovery. The kernel reports
-// QUIESCED asynchronously after the old server exits, and START_USER_RECOVERY
-// answers EBUSY until the old char device is released, so both are polled.
+// The device must have been created with Recovery. The kernel quiesces it only
+// once the previous server is gone, which under load can take minutes: a
+// daemon killed while its threads sit in uninterruptible I/O exits only when
+// that I/O ends. START_USER_RECOVERY then answers EBUSY until the old char
+// device is released. Both are polled until wait runs out.
 func Recover(id int, h Handler, wait time.Duration) (*Device, error) {
 	c, err := openCtrl()
 	if err != nil {
 		return nil, err
 	}
-	var info DevInfo
 	deadline := time.Now().Add(wait)
-	for {
-		info, err = c.getInfo(id)
-		if err != nil {
-			c.close()
-			return nil, err
-		}
-		if info.State == StateQuiesced {
-			break
-		}
-		if info.State == StateDead || time.Now().After(deadline) {
-			c.close()
-			return nil, fmt.Errorf("ublk device %d state=%d, not quiesced", id, info.State)
-		}
-		time.Sleep(20 * time.Millisecond)
+	info, err := awaitQuiesced(id, c.getInfo, pidAlive, deadline)
+	if err != nil {
+		c.close()
+		return nil, err
 	}
 	d := &Device{ID: id, ctrl: c, h: h, cfg: Config{DevID: id, Queues: int(info.NrHwQueues), Depth: int(info.QueueDepth), MaxIO: int(info.MaxIOBufBytes), Recovery: true}}
 	t0 := time.Now()
@@ -446,6 +446,61 @@ func Recover(id int, h Handler, wait time.Duration) (*Device, error) {
 	}
 	d.Ready = time.Since(t0)
 	return d, nil
+}
+
+// recoverPoll spaces the polls of awaitQuiesced; recoverLogEvery spaces its
+// progress lines. (Variables for tests.)
+var (
+	recoverPoll     = 20 * time.Millisecond
+	recoverLogEvery = 10 * time.Second
+)
+
+// awaitQuiesced polls a device until the kernel reports it QUIESCED, it is
+// DEAD, or deadline passes. The previous server's pid (SrvPid) says whether
+// that server is still exiting; a LIVE device whose server is still there is
+// waited for, not given up on.
+func awaitQuiesced(id int, get func(int) (DevInfo, error), alive func(int32) bool, deadline time.Time) (DevInfo, error) {
+	start, nextLog := time.Now(), time.Now().Add(recoverLogEvery)
+	for {
+		info, err := get(id)
+		if err != nil {
+			return info, err
+		}
+		switch {
+		case info.State == StateQuiesced:
+			return info, nil
+		case info.State == StateDead:
+			return info, fmt.Errorf("ublk device %d: %w", id, ErrDeviceDead)
+		}
+		now := time.Now()
+		if now.After(deadline) {
+			return info, fmt.Errorf("ublk device %d state=%d after %s, previous server pid %d %s: %w",
+				id, info.State, now.Sub(start).Round(time.Millisecond), info.SrvPid, srvLiveness(alive, info.SrvPid), ErrNotQuiesced)
+		}
+		if now.After(nextLog) {
+			log.Printf("[ublk] dev %d: waiting %s for it to quiesce (state=%d, previous server pid %d %s)",
+				id, now.Sub(start).Round(time.Second), info.State, info.SrvPid, srvLiveness(alive, info.SrvPid))
+			nextLog = now.Add(recoverLogEvery)
+		}
+		time.Sleep(recoverPoll)
+	}
+}
+
+func srvLiveness(alive func(int32) bool, pid int32) string {
+	if alive(pid) {
+		return "still running"
+	}
+	return "gone"
+}
+
+// pidAlive reports whether a process exists (a zombie counts: its threads may
+// still hold the device).
+func pidAlive(pid int32) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(int(pid), 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func (d *Device) attach(recovery bool) error {
