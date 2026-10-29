@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -170,5 +171,35 @@ func TestAsyncIndexReportFinalAnswerIsNotResent(t *testing.T) {
 	}
 	if len(alerts2()) != 0 || m2.d.IndexBacklog()["vol_fast"] != 0 {
 		t.Fatalf("index_settled: alerts %v backlog %v", alerts2(), m2.d.IndexBacklog())
+	}
+}
+
+// A daemon stopping (a rolling host-agent restart) while the report is
+// resent ends the job without alerting: the job is kept on disk for the next
+// start, not failed.
+func TestAsyncIndexReportCutShortByShutdownDoesNotAlert(t *testing.T) {
+	m, cp, _, alerts := newShedIndexMount(t, time.Minute)
+	cp.always = &cpAnswer{status: http.StatusServiceUnavailable, code: "unavailable"}
+	asyncCommit(t, m)
+	go func() {
+		for cp.count() < 2 {
+			time.Sleep(time.Millisecond)
+		}
+		m.d.cancel()
+	}()
+	t0 := time.Now()
+	drainIndex(t, m.d)
+	if el := time.Since(t0); el > 5*time.Second {
+		t.Fatalf("the report kept retrying %s past the daemon's stop", el)
+	}
+	if a := alerts(); len(a) != 0 {
+		t.Fatalf("a job cut short by the daemon's stop alerted: %v", a)
+	}
+	if n := m.d.IndexBacklog()["vol_fast"]; n != 1 {
+		t.Fatalf("backlog %d, want the job kept", n)
+	}
+	ents, _ := os.ReadDir(m.d.indexJobDir())
+	if len(ents) != 1 {
+		t.Fatalf("%d job files, want the job kept for the next start", len(ents))
 	}
 }

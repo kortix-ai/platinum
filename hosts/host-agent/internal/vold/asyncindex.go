@@ -339,6 +339,12 @@ func (q *indexQueue) finish(d *Daemon, j *indexJob, taken []*indexJob, err error
 	b := commitBackoff(q.backoff[v], true)
 	q.backoff[v] = b
 	q.retryAt[v] = time.Now().Add(b)
+	if d.ctx.Err() != nil {
+		// The daemon is stopping (a host-agent restart): the job was cut
+		// short, not failed. Its file stays for the next start; no alert.
+		log.Printf("[vold] late index %s of %s: %v (stopping; kept for the next start)", j.Ref.CommitID, v, err)
+		return
+	}
 	log.Printf("[vold] late index %s of %s: %v (retry in %s)", j.Ref.CommitID, v, err, b)
 	if last := q.alerted[v]; time.Since(last) > time.Hour {
 		q.alerted[v] = time.Now()
@@ -443,7 +449,10 @@ var indexReportBudget = 3 * time.Minute
 // the job over one 503 of a control plane whose database connection reset
 // alerted and built the whole index again at the job's backoff. The report
 // is idempotent on the commit (the same index sha answers as it did). Any
-// other answer returns at once, for finish to settle.
+// other answer returns at once, for finish to settle. While it resends, the
+// worker holds its volume: with indexWorkers busy this way through a control
+// plane outage, other volumes' jobs (an explicit one too) start when a
+// report lands or gives up, and would meet the same answer before then.
 func (d *Daemon) reportIndex(ctx context.Context, cp IndexCP, j *indexJob, rep IndexReport) error {
 	err := cp.CommitIndexed(ctx, j.Ref.CommitID, rep)
 	if err == nil || !cpTransient(err) {
