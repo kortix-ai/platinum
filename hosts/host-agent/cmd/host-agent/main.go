@@ -7177,7 +7177,26 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	if !ok {
 		return
 	}
+	// A tracked child's TAP goes while the kernel tears the killed VM down.
+	// That teardown (unmapping guest RAM, destroying the KVM VM) took 124-270
+	// ms after SIGTERM on prod, and the TAP's ip/nft work (~230 ms) used to
+	// wait behind it (2026-10-29). For a tracked child the Wait inside
+	// killCHAndWait is proof of death, and the only survivor it can report is
+	// one wedged in its own exit with no vCPU left, so taking its TAP early
+	// cannot cut off a running guest. A recovery-rebuilt entry (cmd == nil)
+	// has no such proof and keeps the old order below.
+	var tapGone chan struct{}
+	if v.tapName != "" && v.cmd != nil && v.cmd.Process != nil {
+		tapGone = make(chan struct{})
+		go func() {
+			defer close(tapGone)
+			teardownTAP(v.tapName)
+		}()
+	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
+	if tapGone != nil {
+		<-tapGone
+	}
 	if len(survivors) > 0 {
 		// A hypervisor on this jail outlived SIGKILL, so the VM is still
 		// running. For a tracked child the Wait inside killCHAndWait is proof of
@@ -7192,7 +7211,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "teardown")
 		return
 	}
-	if v.tapName != "" {
+	if v.tapName != "" && tapGone == nil {
 		teardownTAP(v.tapName)
 	}
 	if v.ip != "" {

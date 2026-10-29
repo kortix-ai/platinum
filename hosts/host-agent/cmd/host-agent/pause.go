@@ -1726,7 +1726,7 @@ func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where stri
 		ipMu.Unlock()
 	}
 	log.Printf("[host-agent] sandbox %s: cloud-hypervisor pid(s) %v SURVIVED SIGKILL (%s) — "+
-		"guest IP %q stays reserved and its tap stays up; the VM is still running",
+		"guest IP %q stays reserved; the VM is still running",
 		sandboxID, survivors, where, ip)
 	captureErr(fmt.Errorf("cloud-hypervisor pid(s) %v survived SIGKILL for sandbox %s; its guest IP %q "+
 		"is HELD (not released) because the VM is still running — a stop reported here would free an "+
