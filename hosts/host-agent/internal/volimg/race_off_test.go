@@ -3,5 +3,5 @@
 package volimg
 
 // raceEnabled: the race detector is on, and a test that scales with its
-// change runs a smaller one.
+// change does not run its large size.
 const raceEnabled = false

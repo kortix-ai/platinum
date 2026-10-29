@@ -28,9 +28,12 @@ type blockMap struct {
 	sparse      bool
 	sparse2     bool
 	backups     [2]uint64
-	csum        bool              // metadata_csum: a block bitmap's checksum is checked
-	csumSeed    uint32            // the fs's crc32c seed
-	bitmaps     map[uint64][]byte // group -> bitmap; nil: every block counts as used
+	csum        bool   // metadata_csum: a block bitmap's checksum is checked
+	csumSeed    uint32 // the fs's crc32c seed
+	cur         uint64 // the group bm is the bitmap of, when curOK
+	curOK       bool
+	bm          []byte // group cur's bitmap; nil: every block counts as used
+	buf         []byte // the one block bm is read into
 }
 
 // ext4 superblock feature bits blockMap reads.
@@ -53,7 +56,7 @@ func crc32cRaw(crc uint32, p []byte) uint32 {
 }
 
 func newBlockMap(img ImageIO, blockSize uint32) *blockMap {
-	m := &blockMap{img: img, bitmaps: map[uint64][]byte{}}
+	m := &blockMap{img: img}
 	sb := make([]byte, 1024)
 	if _, err := img.ReadAt(sb, 1024); err != nil {
 		return m
@@ -163,12 +166,17 @@ func (m *blockMap) loc(desc []byte, lo, hi int) uint64 {
 	return v
 }
 
-// bitmap returns group g's block bitmap, nil when it cannot be trusted.
+// bitmap returns group g's block bitmap, nil when it cannot be trusted. The
+// slice is good until the next call for another group.
 func (m *blockMap) bitmap(g uint64) []byte {
-	if bm, ok := m.bitmaps[g]; ok {
-		return bm
+	if m.curOK && m.cur == g {
+		return m.bm
 	}
-	m.bitmaps[g] = nil
+	m.cur, m.curOK, m.bm = g, true, m.readBitmap(g)
+	return m.bm
+}
+
+func (m *blockMap) readBitmap(g uint64) []byte {
 	desc := m.desc(g)
 	if desc == nil {
 		return nil
@@ -181,7 +189,10 @@ func (m *blockMap) bitmap(g uint64) []byte {
 	if loc == 0 || loc >= m.blocks {
 		return nil
 	}
-	bm := make([]byte, m.bs)
+	if m.buf == nil {
+		m.buf = make([]byte, m.bs)
+	}
+	bm := m.buf
 	if _, err := m.img.ReadAt(bm, int64(loc*m.bs)); err != nil {
 		return nil
 	}
@@ -199,7 +210,6 @@ func (m *blockMap) bitmap(g uint64) []byte {
 			return nil
 		}
 	}
-	m.bitmaps[g] = bm
 	return bm
 }
 

@@ -417,3 +417,24 @@ func TestBuildDeltaManyNewDirectories(t *testing.T) {
 		t.Fatalf("not a delta over the new directories' blocks: %+v", st)
 	}
 }
+
+// A commit that allocates across many groups dirties each group's bitmaps
+// and descriptor block, more of them than the dirent scan reads. Those are
+// dropped from the scan, which then reads the rest (the directory blocks a
+// rename changed among them), and the commit stays a delta.
+func TestBuildDeltaDropsGroupMetadata(t *testing.T) {
+	old := maxDirentScan
+	maxDirentScan = 16
+	t.Cleanup(func() { maxDirentScan = old })
+	r := newDeltaRigMkfs(t, 256<<20, "-g", "256", "-O", "meta_bg,^resize_inode")
+	r.checkFullDiff = true
+	r.commit("populate", func(fs *Volfs) { populate(r, fs) })
+	r.commit("a file over many groups, mv a/f1 b/moved", func(fs *Volfs) {
+		mkdata(r, fs, "b/blob", 16384)
+		r.must(fs.Rename("a/f1", "b/moved"))
+	})
+	st := r.stats[len(r.stats)-1]
+	if st.FullRescan || st.DirentBlocks == 0 {
+		t.Fatalf("not a delta once the group metadata was dropped: %+v", st)
+	}
+}
