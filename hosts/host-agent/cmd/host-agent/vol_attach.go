@@ -150,10 +150,13 @@ func volEnsureNode(d vold.Device) error {
 	// both the node and the jail/vol dir it sits in (0700, so the user has to own
 	// it to traverse). The node is often pre-made by the vold daemon as root, and
 	// a hotplug add-disk runs with no launch (so no jail chown) — so re-assert
-	// ownership on EVERY path here, including the already-present one. No-op off.
+	// ownership on EVERY path here, including the already-present one. A hotplug
+	// serves a CH that is already running, so the owner is that CH's own uid
+	// (chOwnerForRunningCH); before a launch it is the configured user.
 	defer func() {
-		chownForCH(filepath.Dir(d.NodePath))
-		chownForCH(d.NodePath)
+		apiSock := filepath.Join(filepath.Dir(filepath.Dir(d.NodePath)), "api.sock")
+		chownForRunningCH(apiSock, filepath.Dir(d.NodePath))
+		chownForRunningCH(apiSock, d.NodePath)
 	}()
 	want := unix.Mkdev(d.Major, d.Minor)
 	var st unix.Stat_t

@@ -94,9 +94,10 @@ func volEnsureHelperListener(sandboxID string) {
 		return
 	}
 	// CH connects to this socket; nothing else on the host needs it. Under
-	// PT_CH_UID that connector is the dedicated user, so hand it the socket.
+	// PT_CH_UID that connector is the dedicated user, so hand it the socket: to
+	// the running CH's own uid on a hotplug, the configured user before a launch.
 	_ = os.Chmod(path, 0o600)
-	chownForCH(path)
+	chownForRunningCH(jailAPISock(sandboxID), path)
 	h := &volHelperListener{ln: ln, path: path, tokens: 10, last: time.Now()}
 	volHelpers[sandboxID] = h
 	go h.serve(sandboxID)

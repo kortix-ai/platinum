@@ -92,13 +92,101 @@ func chUIDForDrop() (uid, gid int, ok bool) {
 	return chUIDLookup(v)
 }
 
+// chLchown is os.Lchown; a var so tests see who a path was handed to without
+// needing root to actually change it.
+var chLchown = os.Lchown
+
 // chownForCH lchowns one path to the CH user; a no-op when PT_CH_UID is unset.
 // Lchown, never Chown, so a symlink in the jail (a clone's memory-ranges points
 // into a shared snapshot) is retargeted, not its shared destination.
+//
+// This is the CONFIGURED user, i.e. the one the NEXT launch will run as. Use it
+// only for paths a CH about to be launched opens. A path an already running CH
+// opens goes through chownForRunningCH: that CH keeps the identity it was
+// launched with, whatever PT_CH_UID says now.
 func chownForCH(path string) {
 	if uid, gid, ok := chUIDForDrop(); ok {
-		_ = os.Lchown(path, uid, gid)
+		_ = chLchown(path, uid, gid)
 	}
+}
+
+// RUNNING CH IDENTITY. PT_CH_UID is read at launch, so every live CH carries the
+// identity of the host.env it was launched under. Adding PT_CH_UID to a host
+// with VMs up (or a canary rollout, or removing it again) leaves the fleet of
+// running CHs split between uid 0 and the dedicated user. A dir the agent makes
+// for a running CH to write into must be owned by THAT CH's uid:
+//
+//   - a uid 0 CH under privdrop has CapEff 0, so no CAP_DAC_OVERRIDE. On a dir
+//     owned by platinum-vmm 0755 it is "other" (r-x) and its snapshot fails with
+//     EACCES. On a root:root 0755 dir it is the OWNER (DAC compares fsuid to the
+//     inode uid before any capability check), so rwx applies without any cap.
+//   - a platinum-vmm CH on a root:root 0755 dir is "other" and fails the same way.
+//
+// So the owner is the running CH's own fsuid/fsgid, read from /proc. Only when
+// no CH is serving the socket (it is about to be launched) does the configured
+// user apply.
+
+// chProcIdentity reads the fsuid/fsgid (the ids the kernel's DAC check uses) of
+// pid from /proc/<pid>/status. A var so tests describe a CH without one.
+var chProcIdentity = func(pid int) (uid, gid int, ok bool) {
+	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+	if err != nil {
+		return 0, 0, false
+	}
+	return parseProcStatusFSIDs(string(b))
+}
+
+// parseProcStatusFSIDs takes the fsuid and fsgid out of a /proc/<pid>/status
+// body. The Uid:/Gid: lines are "real effective saved filesystem".
+func parseProcStatusFSIDs(status string) (uid, gid int, ok bool) {
+	uid, gid = -1, -1
+	for _, line := range strings.Split(status, "\n") {
+		f := strings.Fields(line)
+		if len(f) != 5 || (f[0] != "Uid:" && f[0] != "Gid:") {
+			continue
+		}
+		n, err := strconv.Atoi(f[4])
+		if err != nil || n < 0 {
+			return 0, 0, false
+		}
+		if f[0] == "Uid:" {
+			uid = n
+		} else {
+			gid = n
+		}
+	}
+	if uid < 0 || gid < 0 {
+		return 0, 0, false
+	}
+	return uid, gid, true
+}
+
+// runningCHPid is the CH serving apiSock, or 0. A var so tests pin it.
+var runningCHPid = func(apiSock string) int { return findCHPidForSock(apiSock) }
+
+// chOwnerForRunningCH is who a path for the CH on apiSock must belong to: the
+// running CH's own identity (uid 0 included), else the configured user when
+// none is running, else ok=false (nothing to change).
+func chOwnerForRunningCH(apiSock string) (uid, gid int, ok bool) {
+	if pid := runningCHPid(apiSock); pid > 0 {
+		if uid, gid, ok := chProcIdentity(pid); ok {
+			return uid, gid, true
+		}
+	}
+	return chUIDForDrop()
+}
+
+// chownForRunningCH lchowns path to the identity of the CH serving apiSock (see
+// chOwnerForRunningCH).
+func chownForRunningCH(apiSock, path string) {
+	if uid, gid, ok := chOwnerForRunningCH(apiSock); ok {
+		_ = chLchown(path, uid, gid)
+	}
+}
+
+// jailAPISock is the api socket of the sandbox's CH.
+func jailAPISock(sandboxID string) string {
+	return filepath.Join(jailDirFor(sandboxID), "api.sock")
 }
 
 // chownTreeForCH lchowns a directory and everything under it to the CH user.

@@ -327,8 +327,9 @@ func volShareEnsureListener(sandboxID string) {
 	}
 	// The vold daemon (root) binds this socket; CH (PT_CH_UID user) connects to
 	// it, so hand it over. A boot-time listener is already covered by the jail
-	// chown; this covers a listener started after launch. No-op when unset.
-	chownForCH(volShareSocket(sandboxID))
+	// chown; this covers a listener started after launch, so it goes to the uid
+	// the running CH has (chOwnerForRunningCH).
+	chownForRunningCH(jailAPISock(sandboxID), volShareSocket(sandboxID))
 }
 
 // volShareStopListener closes the sandbox's share socket (its VM is down).

@@ -119,3 +119,82 @@ func TestChownForCHRespectsFlag(t *testing.T) {
 		t.Fatal("chownForCH must consult chUIDForDrop when PT_CH_UID is set")
 	}
 }
+
+// pinRunningCH describes the CH serving apiSock: pid 4242 with the given
+// identity, or no CH at all when pid is 0. It also records every lchown.
+func pinRunningCH(t *testing.T, apiSock string, pid, uid, gid int) *[][3]any {
+	t.Helper()
+	prevPid, prevID, prevLchown := runningCHPid, chProcIdentity, chLchown
+	runningCHPid = func(s string) int {
+		if s != apiSock {
+			t.Fatalf("looked up CH for %q, want %q", s, apiSock)
+		}
+		return pid
+	}
+	chProcIdentity = func(p int) (int, int, bool) {
+		if p != pid {
+			return 0, 0, false
+		}
+		return uid, gid, true
+	}
+	var calls [][3]any
+	chLchown = func(path string, u, g int) error { calls = append(calls, [3]any{path, u, g}); return nil }
+	t.Cleanup(func() { runningCHPid, chProcIdentity, chLchown = prevPid, prevID, prevLchown })
+	return &calls
+}
+
+// Prod 2026-10-29: PT_CH_UID added with VMs up. A CH launched before that is
+// uid 0 with CapEff 0, so the stop snapshot dir must stay root's (it owns it,
+// rwx without CAP_DAC_OVERRIDE), not go to the newly configured platinum-vmm
+// (where it is "other" r-x and the snapshot fails with EACCES).
+func TestRunningUID0CHKeepsSnapDirRootWhenCHUIDSet(t *testing.T) {
+	pinCHUID(t)
+	calls := pinRunningCH(t, "/j/api.sock", 4242, 0, 0)
+	chownForRunningCH("/j/api.sock", "/j/stop-snap")
+	if want := [][3]any{{"/j/stop-snap", 0, 0}}; !reflect.DeepEqual(*calls, want) {
+		t.Fatalf("lchown calls = %v, want %v", *calls, want)
+	}
+}
+
+// The reverse: a CH launched as platinum-vmm, then PT_CH_UID removed. The dir
+// must go to platinum-vmm, not stay root 0755 (no-op chown) where it cannot write.
+func TestRunningCHUserOwnsSnapDirWhenCHUIDUnset(t *testing.T) {
+	t.Setenv(chUIDEnv, "")
+	calls := pinRunningCH(t, "/j/api.sock", 4242, 421, 421)
+	chownForRunningCH("/j/api.sock", "/j/stop-snap")
+	if want := [][3]any{{"/j/stop-snap", 421, 421}}; !reflect.DeepEqual(*calls, want) {
+		t.Fatalf("lchown calls = %v, want %v", *calls, want)
+	}
+}
+
+// No CH serving the socket (about to launch): the configured user, as before;
+// nothing at all when PT_CH_UID is unset.
+func TestNoRunningCHFallsBackToConfiguredUser(t *testing.T) {
+	calls := pinRunningCH(t, "/j/api.sock", 0, 0, 0)
+	t.Setenv(chUIDEnv, "")
+	chownForRunningCH("/j/api.sock", "/j/x")
+	if len(*calls) != 0 {
+		t.Fatalf("PT_CH_UID unset, no CH: want no lchown, got %v", *calls)
+	}
+	pinCHUID(t)
+	chownForRunningCH("/j/api.sock", "/j/x")
+	if want := [][3]any{{"/j/x", 421, 421}}; !reflect.DeepEqual(*calls, want) {
+		t.Fatalf("lchown calls = %v, want %v", *calls, want)
+	}
+}
+
+// The identity is the fsuid/fsgid (4th column), the ids DAC checks.
+func TestParseProcStatusFSIDs(t *testing.T) {
+	st := "Name:\tcloud-hypervisor\nUmask:\t0022\nUid:\t1\t2\t3\t988\nGid:\t5\t6\t7\t989\nGroups:\t988 \n"
+	if u, g, ok := parseProcStatusFSIDs(st); !ok || u != 988 || g != 989 {
+		t.Fatalf("got %d %d %v, want 988 989 true", u, g, ok)
+	}
+	if _, _, ok := parseProcStatusFSIDs("Name:\tx\nUid:\t0\t0\t0\t0\n"); ok {
+		t.Fatal("a status with no Gid line must not parse")
+	}
+	// The real reader agrees with this process's own ids.
+	u, g, ok := chProcIdentity(os.Getpid())
+	if !ok || u != os.Geteuid() || g != os.Getegid() {
+		t.Fatalf("own /proc status: %d %d %v, want %d %d", u, g, ok, os.Geteuid(), os.Getegid())
+	}
+}

@@ -60,9 +60,9 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return nil, err
 	}
-	// Live CH (PT_CH_UID user) writes the snapshot here — this dir is outside the
-	// jail, so chown it explicitly.
-	chownForCH(snapDir)
+	// The live CH writes the snapshot here (outside the jail), so the dir goes to
+	// the uid that CH runs as, not the one configured now (chOwnerForRunningCH).
+	chownForRunningCH(v.apiSock, snapDir)
 
 	start := time.Now()
 	// 0. Optional pre-pause secret scrub. Runs in the guest before we pause so
@@ -761,8 +761,9 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return nil, err
 	}
-	// Live CH (PT_CH_UID user) writes the template snapshot here (outside the jail).
-	chownForCH(snapDir)
+	// The live CH writes the template snapshot here (outside the jail), so the
+	// dir goes to the uid that CH runs as (chOwnerForRunningCH).
+	chownForRunningCH(v.apiSock, snapDir)
 
 	// Pre-snapshot prep inside the guest: sync, drop_caches, zero-touch+madv free RAM.
 	// Drops the unique-per-clone byte count after restore because zeroed pages

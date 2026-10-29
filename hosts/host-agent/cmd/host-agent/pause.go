@@ -1237,9 +1237,12 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return err
 	}
-	// CH (already running as the PT_CH_UID user) WRITES the memory image into
-	// this dir, so it must own it — the jail chown at launch predates this dir.
-	chownForCH(snapDir)
+	// The running CH WRITES the memory image into this dir, so it must own it
+	// (the jail chown at launch predates this dir). Owned by the uid that CH
+	// actually runs as, not the PT_CH_UID configured now: a CH launched before
+	// PT_CH_UID was added is uid 0 with no capabilities and owns only root's
+	// dirs. See chOwnerForRunningCH.
+	chownForRunningCH(v.apiSock, snapDir)
 
 	t := time.Now()
 	// ch-remote talks to CH over its API socket; CombinedOutput() blocks until
