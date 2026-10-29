@@ -900,7 +900,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       const givenById = new Map<string, CommitRecord>(given.map((c: CommitRecord) => [c.id, c]));
       for (const m of mounts as Array<{ id: string; mounted: string | null }>) {
         const c = m.mounted ? givenById.get(m.mounted) : undefined;
-        if (c?.imageSha && c.indexSha) givenByMount.set(m.id, c);
+        if (c?.imageSha && c.indexSha && !c.purgedAt) givenByMount.set(m.id, c);
       }
     }
     const own = await ownCommitsOf(tx, volumeId, sides as CommitRecord[]);
@@ -909,12 +909,14 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     for (const j of jobs) {
       const side = byId.get(j.sideCommitId);
       const base = side?.baseId ? baseById.get(side.baseId) : undefined;
-      if (!side || !base) {
+      if (!side || !base || side.purgedAt || base.purgedAt) {
         // A side commit without a resolvable base cannot be diffed. Park it
-        // rather than wedge the FIFO behind it, and say so loudly.
-        await tx.update(volumeMergeJobs).set({ state: 'failed', error: 'side commit or its base is missing', finishedAt: new Date() })
+        // rather than wedge the FIFO behind it, and say so loudly. A purged
+        // one would only fail on the gateway, every attempt, holding the FIFO.
+        const error = !side || !base ? 'side commit or its base is missing' : 'side commit or its base was purged';
+        await tx.update(volumeMergeJobs).set({ state: 'failed', error, finishedAt: new Date() })
           .where(eq(volumeMergeJobs.id, j.id));
-        parked.push({ jobId: j.id, error: 'side commit or its base is missing' });
+        parked.push({ jobId: j.id, error });
         continue;
       }
       const mine = own.get(side.id);
@@ -1101,7 +1103,8 @@ function alertClampedBase(args: Pick<SubmitArgs, 'volumeId' | 'mountId' | 'commi
 /** A parked job is committed data that is not on the head: page on it, never just log. */
 function alertParkedJob(volumeId: string, jobId: string, error: string): void {
   console.error(`[vol] ALERT merge job ${jobId} of ${volumeId} parked as failed: ${error}. Its side commit stays pinned; `
-    + 'the writing mount reports unflushed and resubmits, and POST /internal/admin/vol/merge-jobs/<id>/retry requeues it.');
+    + `the writing mount reports unflushed and resubmits, POST /internal/admin/vol/merge-jobs/${jobId}/retry requeues it, `
+    + `and POST /internal/admin/vol/merge-jobs/${jobId}/abandon gives it up.`);
   captureMessage('volume merge job parked as failed', 'error', { alertKey: 'vol_merge_job_failed', volumeId, jobId, error });
 }
 
@@ -1287,11 +1290,18 @@ export async function onMergeCommandFailed(commandId: string, error: string | nu
  * versions landed since it was parked. A job its mount already committed
  * again (superseded) is refused: re-applying it could only bring old bytes back.
  */
-export async function retryFailedMergeJob(jobId: string): Promise<'ok' | 'not_found' | 'superseded' | 'exclusive'> {
+export async function retryFailedMergeJob(jobId: string): Promise<'ok' | 'not_found' | 'superseded' | 'exclusive' | 'purged'> {
   // Never under an exclusive mount: the merge would move the head its one
   // writer holds (parkMergesUnderExclusive).
-  const [job0] = await db.select({ volumeId: volumeMergeJobs.volumeId }).from(volumeMergeJobs).where(eq(volumeMergeJobs.id, jobId)).limit(1);
+  const [job0] = await db.select({ volumeId: volumeMergeJobs.volumeId, sideCommitId: volumeMergeJobs.sideCommitId }).from(volumeMergeJobs).where(eq(volumeMergeJobs.id, jobId)).limit(1);
   if (job0 && await exclusiveHolder(db, job0.volumeId)) return 'exclusive';
+  // A side commit or base already purged can only fail again on the gateway.
+  if (job0) {
+    const [gone] = await db.execute(sql`
+      SELECT 1 FROM volume_commits s LEFT JOIN volume_commits b ON b.id = s.base_id
+       WHERE s.id = ${job0.sideCommitId} AND (s.purged_at IS NOT NULL OR b.purged_at IS NOT NULL)`) as any[];
+    if (gone) return 'purged';
+  }
   const rows = await db.update(volumeMergeJobs)
     .set({ state: 'pending', attempts: 0, failures: 0, notBefore: null, error: null, finishedAt: null, commandId: null })
     .where(and(eq(volumeMergeJobs.id, jobId), eq(volumeMergeJobs.state, 'failed'), isNull(volumeMergeJobs.supersededAt)))
@@ -1303,6 +1313,26 @@ export async function retryFailedMergeJob(jobId: string): Promise<'ok' | 'not_fo
   }
   void dispatchMerge(rows[0]!.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${rows[0]!.volumeId}: ${e?.message ?? e}`));
   return 'ok';
+}
+
+/**
+ * Give up a parked job (admin): it is marked superseded, so it stops paging,
+ * no longer blocks an exclusive mount (assertNothingMovesHead) and is never
+ * retried. Its side commit stays pinned for ROW_EOL_DAYS from now, while the
+ * row lives: a restore, fork or tag of it in that time keeps its data.
+ */
+export async function abandonFailedMergeJob(jobId: string, reason: string): Promise<{ volumeId: string; sideCommitId: string } | 'not_found' | 'superseded'> {
+  const rows = await db.update(volumeMergeJobs)
+    .set({ supersededAt: new Date(), finishedAt: new Date(), error: sql`COALESCE(${volumeMergeJobs.error}, 'parked') || ${`; abandoned: ${reason}`}` })
+    .where(and(eq(volumeMergeJobs.id, jobId), eq(volumeMergeJobs.state, 'failed'), isNull(volumeMergeJobs.supersededAt)))
+    .returning({ volumeId: volumeMergeJobs.volumeId, sideCommitId: volumeMergeJobs.sideCommitId });
+  if (!rows.length) {
+    const [job] = await db.select({ state: volumeMergeJobs.state, supersededAt: volumeMergeJobs.supersededAt })
+      .from(volumeMergeJobs).where(eq(volumeMergeJobs.id, jobId)).limit(1);
+    return job?.state === 'failed' && job.supersededAt ? 'superseded' : 'not_found';
+  }
+  notifyVol(headKey(rows[0]!.volumeId));
+  return rows[0]!;
 }
 
 /**
