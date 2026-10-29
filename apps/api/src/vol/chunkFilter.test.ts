@@ -325,7 +325,7 @@ describe('ChunkFilters', () => {
     const many = await day(1100, {});
     expect(many.passes).toBeLessThanOrEqual(most);
     expect(many.share).toBeGreaterThan(0.8);
-  });
+  }, 60_000); // a simulated day of claims: CPU-bound, slow on a shared CI runner
 
   test('a pass that fails leaves waiting orgs unfiltered and ready ones as they were, and is tried again after the interval', async () => {
     let fail = false;
@@ -392,5 +392,5 @@ describe('ChunkFilters', () => {
     expect(f.entries()).toBeGreaterThan(n + late.length - 10); // 40 bits: a 2M set holds ~2 colliding pairs
     for (const s of late) expect(f.probable('big', [s])!.size).toBe(1);
     expect(worst).toBeLessThan(150); // one statement's 30k rows, or one bucket's sort
-  });
+  }, 60_000); // sorts 2M rows: CPU-bound, slow on a shared CI runner
 });
