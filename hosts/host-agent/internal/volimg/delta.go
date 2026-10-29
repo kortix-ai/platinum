@@ -8,6 +8,7 @@ import (
 	"math"
 	"sort"
 	"syscall"
+	"time"
 )
 
 // DeltaStats describes one index delta.
@@ -22,6 +23,10 @@ type DeltaStats struct {
 	// FullRescan is set when the delta could not place every changed inode
 	// and diffed a full walk of the image against the base instead.
 	FullRescan bool
+	// FullDiff is how long the full diff took, and FullImageReads the part
+	// of it spent reading the image's directories and inodes; the rest is
+	// mostly the base index's pages.
+	FullDiff, FullImageReads time.Duration
 }
 
 // maxDirentScan bounds how many dirty blocks outside inode tables and the
@@ -206,7 +211,10 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 // finishFull replaces the ops with a full diff (see fullDiff).
 func (d *deltaRun) finishFull(st DeltaStats) ([]EntryOp, DeltaStats, error) {
 	st.FullRescan = true
-	if err := d.fullDiff(); err != nil {
+	start := time.Now()
+	err := d.fullDiff()
+	st.FullDiff, st.FullImageReads = time.Since(start), d.imageReads
+	if err != nil {
 		return nil, st, err
 	}
 	return d.finish(st)
@@ -236,6 +244,7 @@ type deltaRun struct {
 	paths       *PathBudget
 	hidden      map[uint32]bool // inodes the superblock names (journal, orphan file)
 	warming     chan struct{}   // the full diff's page reads ahead, at most readAheadPages in flight
+	imageReads  time.Duration   // the full diff's time in ReadDir and IGetN
 }
 
 func isNotFound(err error) bool {
@@ -624,11 +633,14 @@ func childLess(a, b string) bool {
 // diffDir compares the directory ino, at dir, with dir's base children and
 // recurses into its subdirectories. seen holds the directory inodes already
 // listed: a directory a damaged image links twice is listed once, as a full
-// walk does.
+// walk does. Which link holds its subtree is the one the walk lists first,
+// in index order: on such an image the serial walk in image order, and
+// FullIndex, can pick another link.
 func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
 	if err := d.ctx.Err(); err != nil {
 		return err
 	}
+	start := time.Now()
 	des, err := d.fs.ReadDir(ino)
 	if err != nil {
 		return err
@@ -638,6 +650,7 @@ func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
 		inos[i] = de.Ino
 	}
 	ents, err := d.fs.IGetN(inos)
+	d.imageReads += time.Since(start)
 	if err != nil {
 		return err
 	}
