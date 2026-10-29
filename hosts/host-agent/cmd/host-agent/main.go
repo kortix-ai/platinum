@@ -7353,12 +7353,18 @@ func bearerToken() string {
 type httpStatusError struct {
 	status int
 	body   string
+	// retryAfter is the wait the answer asked for (Retry-After, or the
+	// body's retry_after), when it asked for one.
+	retryAfter time.Duration
 }
 
 func (e *httpStatusError) Error() string { return fmt.Sprintf("status=%d body=%s", e.status, e.body) }
 
 // HTTPStatus lets packages that cannot name this type read the status.
 func (e *httpStatusError) HTTPStatus() int { return e.status }
+
+// RetryAfter is the wait the answer asked for, or 0.
+func (e *httpStatusError) RetryAfter() time.Duration { return e.retryAfter }
 
 func isHTTPStatus(err error, want int) bool {
 	var statusErr *httpStatusError

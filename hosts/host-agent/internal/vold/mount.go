@@ -177,6 +177,14 @@ type Mount struct {
 	// be queued in the guest (see freezeGuest). Guarded by freezeMu.
 	thawUnconfirmed bool
 	commitMu        sync.Mutex // one commit in flight
+	// cpRetry: the control plane retry schedule of the commit that needed
+	// one (cpRetryState). Under commitMu.
+	cpRetry cpRetryState
+	// retryYield counts callers waiting on a commit try; a background try's
+	// retries end for them, and retryKickCh wakes one pausing (yieldRetries).
+	retryYield    atomic.Int32
+	retryKickOnce sync.Once
+	retryKickCh   chan struct{}
 	// switchMu is held by the commit in flight from its start until its
 	// epoch switch is done (the guest thawed): what a stream step's hold
 	// waits for (StreamHolderPrefix), not the rest of the commit.

@@ -7,8 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -67,19 +72,24 @@ func (m *Mount) Commit(ctx context.Context, g Guest, o CommitOpts) (CommitResult
 		m.d.setGuest(g)
 	}
 	w := &commitWaiter{opts: o, ctx: ctx, at: time.Now(), done: make(chan commitOutcome, 1)}
+	release := m.yieldRetries() // a background try retrying does not hold this one up
 	select {
 	case m.commitCh <- w:
 	case <-ctx.Done():
+		release()
 		return CommitResult{}, ctx.Err()
 	case <-m.stopCh:
+		release()
 		return CommitResult{}, ErrClosed
 	}
 	var r commitOutcome
 	select {
 	case r = <-w.done:
 	case <-ctx.Done():
+		release()
 		return CommitResult{}, ctx.Err()
 	}
+	release()
 	if r.err != nil || !o.WaitMerge || (r.res.Outcome != "queued" && len(m.pendingJobs()) == 0) {
 		return r.res, r.err
 	}
@@ -157,9 +167,16 @@ func (m *Mount) AwaitFlushed(ctx context.Context) (CommitResult, error) {
 	if m.st.ReadOnly {
 		return CommitResult{Outcome: "noop", HeadCommitID: m.BaseRef().CommitID, Ref: ptr(m.BaseRef())}, nil
 	}
-	m.commitMu.Lock()
+	// The wait for a background try's retries ends with them, and the wait
+	// for commitMu with ctx: a stop's flush is not held past its deadline.
+	release := m.yieldRetries()
+	err := m.lockCommit(ctx)
+	release()
+	if err != nil {
+		return CommitResult{}, err
+	}
 	defer m.commitMu.Unlock()
-	return m.drainFrozen(ctx)
+	return m.drainFrozen(withRetryScope(ctx, retryScope{waited: true}))
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -750,6 +767,226 @@ func (ci *commitIntent) keep(ctx context.Context, cp CPClient, r IntentReq) func
 // intentRenewFloor spaces intent renewals (and their retries) at least this far apart.
 var intentRenewFloor = 30 * time.Second
 
+// A try's intent and submit that fail transiently are sent again in place:
+// by then the try has composed, indexed and stored everything, and failing
+// it over one 503 of a busy or redeploying control plane made the next try
+// do all of that again. Both calls are idempotent on the commit id (the
+// intent renews; a commit already recorded answers as it did).
+//
+// The waits start at cpRetryFirst and double to cpRetryMax, jittered; the
+// wait the control plane asked for is a floor under them, never a
+// replacement, so a shedding control plane sees each mount slow down. The
+// schedule belongs to the commit, not the try: a later try of the same
+// commit id picks it up where the last one left it, and the retries end
+// cpRetryBudget after the commit's first transient failure. A commit still
+// failing past that sends each call once per try, at the loop's backoff.
+//
+// commitMu stays held meanwhile, and a round trip is no progress to
+// commitStall, so the budget is what bounds that hold: a retried call runs
+// under the budget's deadline too. A try someone waits on (a stop's flush,
+// an explicit or final commit) retries for cpRetryWaitBudget at most, and a
+// background try's retries end as soon as someone waits for commitMu or for
+// the loop (yieldRetries), its context ends or the mount's loop stops.
+// (Variables for tests.)
+var (
+	cpRetryFirst      = 2 * time.Second
+	cpRetryMax        = 15 * time.Second
+	cpRetryBudget     = 2 * time.Minute
+	cpRetryWaitBudget = 10 * time.Second
+)
+
+// cpTransient reports a failed control plane call that may succeed sent
+// again: no answer (a network error, the client's timeout), or 502, 503,
+// 504 or 429 whatever the code (overloaded, unavailable, shutting_down,
+// merge_pending). Any other answer is final: a 4xx (volume_not_found,
+// mount_fenced, index_required, a refusal) or a 500. So is a bare context
+// error: the call never left, the try's own context having ended.
+func cpTransient(err error) bool {
+	switch httpStatus(err) {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusTooManyRequests:
+		return true
+	case 0:
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return true
+		}
+		var ne net.Error
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return false
+		}
+		return errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF)
+	}
+	return false
+}
+
+// cpRetryAfter is the wait a failed call's answer asked for, or 0.
+func cpRetryAfter(err error) time.Duration {
+	var r interface{ RetryAfter() time.Duration }
+	if errors.As(err, &r) {
+		return r.RetryAfter()
+	}
+	return 0
+}
+
+type retryScopeKey struct{}
+
+// retryScope is what a try's control plane retries end with (cpRetry).
+type retryScope struct {
+	stop   <-chan struct{} // the mount's loop stopping; nil outside the loop
+	waited bool            // someone waits on this try: cpRetryWaitBudget
+	yield  bool            // a background try: its retries end for a waiter
+}
+
+func withRetryScope(ctx context.Context, s retryScope) context.Context {
+	return context.WithValue(ctx, retryScopeKey{}, s)
+}
+
+// cpRetryState is the retry schedule of the newest commit id that needed
+// one, kept across its tries. Under commitMu.
+type cpRetryState struct {
+	commitID string
+	first    time.Time     // the commit's first transient failure
+	wait     time.Duration // the next wait, before jitter
+}
+
+// yieldRetries ends a background try's control plane retries for a caller
+// about to wait on it; the caller calls the result once done waiting.
+func (m *Mount) yieldRetries() func() {
+	m.retryYield.Add(1)
+	select {
+	case m.retryKick() <- struct{}{}:
+	default:
+	}
+	return func() { m.retryYield.Add(-1) }
+}
+
+func (m *Mount) retryKick() chan struct{} {
+	m.retryKickOnce.Do(func() { m.retryKickCh = make(chan struct{}, 1) })
+	return m.retryKickCh
+}
+
+// lockCommit takes commitMu, or gives up when ctx ends first.
+func (m *Mount) lockCommit(ctx context.Context) error {
+	if m.commitMu.TryLock() {
+		return nil
+	}
+	t := time.NewTicker(10 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+			if m.commitMu.TryLock() {
+				return nil
+			}
+		}
+	}
+}
+
+// cpRetry sends one try's control plane calls again (see cpRetryBudget).
+// One goroutine uses it: the try's, under commitMu.
+type cpRetry struct {
+	m        *Mount
+	commitID string
+	scope    retryScope
+	first    time.Time // this try's first transient failure
+	retries  int
+}
+
+func (m *Mount) newCPRetry(ctx context.Context, commitID string) *cpRetry {
+	scope, _ := ctx.Value(retryScopeKey{}).(retryScope)
+	return &cpRetry{m: m, commitID: commitID, scope: scope}
+}
+
+// landed forgets the commit's schedule once the control plane took it.
+func (r *cpRetry) landed() {
+	if r.m.cpRetry.commitID == r.commitID {
+		r.m.cpRetry = cpRetryState{}
+	}
+	if r.retries > 0 {
+		log.Printf("[vold] %s commit %s: the control plane answered after %d retries in %s", r.m.key(), r.commitID, r.retries, time.Since(r.first).Round(time.Millisecond))
+	}
+}
+
+// do sends fn again while err, its last failure, is transient and the
+// budget lasts, and returns its last error: the control plane's last
+// answer, so the loop's handling of a final one is unchanged.
+func (r *cpRetry) do(ctx context.Context, what string, err error, fn func(context.Context) error) error {
+	var kick chan struct{}
+	if r.scope.yield {
+		kick = r.m.retryKick()
+	}
+	key := r.m.key()
+	for err != nil && cpTransient(err) && ctx.Err() == nil {
+		now := time.Now()
+		s := &r.m.cpRetry
+		if s.commitID != r.commitID {
+			*s = cpRetryState{commitID: r.commitID}
+		}
+		if s.first.IsZero() {
+			s.first, s.wait = now, cpRetryFirst
+		}
+		if r.first.IsZero() {
+			r.first = now
+		}
+		end := s.first.Add(cpRetryBudget)
+		if r.scope.waited {
+			end = minTime(end, r.first.Add(cpRetryWaitBudget))
+		}
+		if d, ok := ctx.Deadline(); ok {
+			end = minTime(end, d)
+		}
+		pause := s.wait/2 + rand.N(s.wait/2+1)
+		if a := cpRetryAfter(err); a > 0 {
+			pause = max(pause, a+rand.N(a/4+1))
+		}
+		pause = min(pause, cpRetryMax)
+		s.wait = min(2*s.wait, cpRetryMax)
+		if r.scope.yield && r.m.retryYield.Load() > 0 {
+			log.Printf("[vold] %s commit %s: %s: %v; not retried, a caller waits", key, r.commitID, what, err)
+			return err
+		}
+		if now.Add(pause).After(end) {
+			log.Printf("[vold] %s commit %s: %s: %v; giving up after %d retries (%s since the commit's first failure)", key, r.commitID, what, err, r.retries, now.Sub(s.first).Round(time.Millisecond))
+			return err
+		}
+		r.retries++
+		log.Printf("[vold] %s commit %s: %s: %v; retry %d in %s", key, r.commitID, what, err, r.retries, pause.Round(time.Millisecond))
+		t := time.NewTimer(pause)
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return err
+			case <-r.scope.stop:
+				t.Stop()
+				return err
+			case <-kick:
+				if r.m.retryYield.Load() > 0 {
+					t.Stop()
+					log.Printf("[vold] %s commit %s: %s: retry %d dropped, a caller waits", key, r.commitID, what, r.retries)
+					return err
+				}
+			case <-t.C:
+				break wait
+			}
+		}
+		cctx, cancel := context.WithDeadline(ctx, end)
+		err = fn(cctx)
+		cancel()
+	}
+	return err
+}
+
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
 // A commit try ends once it stops making progress, not at a fixed time: a
 // large format 2 commit behind a slow catalog needed more than the flat 10
 // minutes it was given, failed at the same point on every try and started
@@ -1214,6 +1451,17 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		}
 	}
 	intentID, ierr := intent.wait()
+	cpr := m.newCPRetry(ctx, e.commitID)
+	if ierr != nil {
+		// The intent's own goroutine is done (wait), and its renewals stop
+		// at its error: this is the only BeginIntent of the commit in
+		// flight. What it opens is submitted at once, inside its lease.
+		ierr = cpr.do(ctx, "begin intent", ierr, func(ctx context.Context) error {
+			in, err := cp.BeginIntent(ctx, intentReq)
+			intentID = in.IntentID
+			return err
+		})
+	}
 	tIntent := time.Since(t0)
 	if ierr != nil {
 		m.d.dropMetaPending(e.commitID)
@@ -1232,7 +1480,15 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	req.Stats = stats
 	tCAS0 := time.Now()
 	resp, err := cp.SubmitCommit(ctx, req)
+	err = cpr.do(ctx, "submit commit", err, func(ctx context.Context) error {
+		var serr error
+		resp, serr = cp.SubmitCommit(ctx, req)
+		return serr
+	})
 	tCAS := time.Since(tCAS0)
+	if err == nil {
+		cpr.landed()
+	}
 	if err != nil {
 		m.d.dropMetaPending(e.commitID)
 		if indexPending && indexRequired(err) {
@@ -2172,6 +2428,7 @@ func (m *Mount) loop() {
 		m.viewLoop()
 		return
 	}
+	stop := m.stopCh // startLoop sets it before this loop starts, and again only after it ends
 	var (
 		lastStart  time.Time
 		dirtySince time.Time
@@ -2390,7 +2647,8 @@ func (m *Mount) loop() {
 		flushAt = time.Time{}
 		batch := waiters
 		waiters = nil
-		ctx, cancel := m.d.commitCtx(m.d.lane(m.d.ctx, "c/"+m.key()))
+		scope := retryScope{stop: stop, waited: len(batch) > 0, yield: len(batch) == 0}
+		ctx, cancel := m.d.commitCtx(withRetryScope(m.d.lane(m.d.ctx, "c/"+m.key()), scope))
 		unwatch := m.watchTry(now)
 		res, err := m.runCommit(ctx, o)
 		unwatch()
