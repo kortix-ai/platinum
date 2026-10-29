@@ -15,15 +15,20 @@ package vold
 //   - a lane of its own ("ra/meta/<mount>"): not a demand lane, so it never
 //     takes the slots kept for guest reads, and the store serves it in turn
 //     with every other lane;
-//   - at most metaPrefetchParallel fetches on the host at once (metaSem);
-//     past it a miss prefetches nothing;
+//   - at most metaSlots fetches on the host at once (metaSem), a quarter of
+//     the store's request budget, so most of the store's slots stay for
+//     guest reads, commits and the other lanes; past it a miss prefetches
+//     nothing;
 //   - none while a commit uploads (commitUploads), as the write-behind does,
-//     and none once the cache stops admitting blocks.
+//     none once the cache stops admitting blocks, and none once the mount
+//     closes.
 //
 // The geometry (superblock, descriptors: block 0 for any size a volume
-// has) is read once per image size, in the background. Directory blocks
+// has) is read once per base image, in the background. Directory blocks
 // are only known by reading every used inode table; the mount scans them
 // once its prefetches have made the tables local, and adds them to the set.
+// The image is the guest's, so the parser (ext4meta.go) bounds what it
+// allocates and reads by the kernel's own limits.
 
 import (
 	"context"
@@ -40,9 +45,22 @@ var (
 	// fetched (and a quarter as many before it); 0 turns the prefetch off.
 	metaPrefetchWindow = int(envInt("VOLD_META_PREFETCH_WINDOW", 32))
 	// metaPrefetchParallel bounds the metadata prefetches in flight on the
-	// host: room for one miss's window and a half.
-	metaPrefetchParallel = int(envInt("VOLD_META_PREFETCH_PARALLEL", 64))
+	// host; 0 (the default) is metaSlots of the store's parallelism.
+	metaPrefetchParallel = int(envInt("VOLD_META_PREFETCH_PARALLEL", 0))
 )
+
+// metaSlots is the host's metadata prefetch bound for a store that runs
+// parallelism requests at once: a quarter of them.
+func metaSlots(parallelism int) int {
+	if metaPrefetchParallel > 0 {
+		return metaPrefetchParallel
+	}
+	return max(1, parallelism/4)
+}
+
+// metaDirTries is how many directory scans a mount runs on one base before
+// it keeps what it found.
+const metaDirTries = 3
 
 // metaRetry is how long a mount waits before reading its geometry again
 // after a failure, and between attempts at the directory scan.
@@ -50,11 +68,12 @@ const metaRetry = 5 * time.Second
 
 // mountMeta is a mount's metadata map.
 type mountMeta struct {
-	size   int64
+	base   *ImageMap // the base image the map was read from
 	geom   *ext4Geom // nil: not ext4, or the read failed (retry after retryAt)
 	blocks []int64   // sorted image blocks holding metadata
 	tables []int64   // of those, the used inode tables
 	dirs   bool      // blocks include the directory blocks
+	tries  int       // directory scans run
 	// retryAt: when a failed read, or the next directory scan, may run.
 	retryAt time.Time
 }
@@ -70,7 +89,7 @@ type metaState struct {
 
 // noteMetaMiss runs after a cold base read of image block blk.
 func (m *Mount) noteMetaMiss(blk int64) {
-	if metaPrefetchWindow <= 0 || m.d.metaSem == nil || m.d.ctx.Err() != nil {
+	if metaPrefetchWindow <= 0 || m.d.metaSem == nil || m.d.ctx.Err() != nil || m.closed.Load() {
 		return
 	}
 	ls := m.ls.Load()
@@ -79,7 +98,7 @@ func (m *Mount) noteMetaMiss(blk int64) {
 		return
 	}
 	mm := m.meta.cur.Load()
-	if mm == nil || mm.size != base.SizeBytes {
+	if mm == nil || mm.base != base {
 		m.loadMeta(base, mm)
 		return
 	}
@@ -147,6 +166,9 @@ func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha) bool {
 	ctx := d.format(d.lane(d.ctx, "ra/meta/"+m.key()), m.st.Policy.Format)
 	go func() {
 		defer func() { <-d.metaSem }()
+		if m.closed.Load() || d.commitUploads.Load() > 0 {
+			return
+		}
 		_ = safely(func() error {
 			_, err := d.l1.Ensure(ctx, org, h, func(c context.Context) ([]byte, error) {
 				b, err := d.fetch(c, org, h, useL2)
@@ -166,11 +188,32 @@ func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha) bool {
 }
 
 // metaReader reads the base image through L1, in the mount's metadata lane.
+// A block it has to fetch takes a metaSem slot first, so the background
+// reads stay inside the host's metadata prefetch bound. It stops once the
+// mount closes.
 func (m *Mount) metaReader(ctx context.Context, base *ImageMap) func(off int64, p []byte) error {
 	ctx = m.d.format(m.d.lane(ctx, "ra/meta/"+m.key()), m.st.Policy.Format)
 	org, useL2 := m.org(), m.st.Policy.L2
+	read := func(s Sha, p []byte, in int64) error {
+		if m.d.metaSem != nil && !m.d.l1.Has(org, s.String()) {
+			select {
+			case m.d.metaSem <- struct{}{}:
+				defer func() { <-m.d.metaSem }()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		_, err := m.d.readBlock(ctx, org, s, p, in, useL2)
+		return err
+	}
 	return func(off int64, p []byte) error {
 		for len(p) > 0 {
+			if m.closed.Load() {
+				return ErrClosed
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			blk := off / BlockSize
 			if blk >= int64(len(base.Blocks)) {
 				return errors.New("read past the image")
@@ -179,7 +222,7 @@ func (m *Mount) metaReader(ctx context.Context, base *ImageMap) func(off int64, 
 			n := min(int64(len(p)), BlockSize-in)
 			if s := base.Blocks[blk]; s.IsZero() {
 				clear(p[:n])
-			} else if _, err := m.d.readBlock(ctx, org, s, p[:n], in, useL2); err != nil {
+			} else if err := read(s, p[:n], in); err != nil {
 				return err
 			}
 			p, off = p[n:], off+n
@@ -198,7 +241,7 @@ func (m *Mount) loadMeta(base *ImageMap, prev *mountMeta) {
 		defer m.meta.loading.Store(false)
 		ctx, cancel := context.WithTimeout(m.d.ctx, time.Minute)
 		defer cancel()
-		mm := &mountMeta{size: base.SizeBytes}
+		mm := &mountMeta{base: base}
 		err := safely(func() error {
 			g, err := readExt4Geom(m.metaReader(ctx, base), base.SizeBytes)
 			if err != nil {
@@ -209,7 +252,7 @@ func (m *Mount) loadMeta(base *ImageMap, prev *mountMeta) {
 		})
 		if err != nil {
 			mm.retryAt = time.Now().Add(metaRetry)
-			if prev == nil || prev.geom != nil || prev.size != base.SizeBytes {
+			if prev == nil || prev.geom != nil || prev.base != base {
 				log.Printf("[vold] %s metadata map: %v", m.key(), err)
 			}
 		}
@@ -240,11 +283,11 @@ func (m *Mount) scanDirs(base *ImageMap, mm *mountMeta) {
 		ctx, cancel := context.WithTimeout(m.d.ctx, time.Minute)
 		defer cancel()
 		next := *mm
+		next.tries++
 		err := safely(func() error {
 			dirs, err := mm.geom.dirBlocks(ctx, m.metaReader(ctx, base), 4)
-			if err != nil {
-				return err
-			}
+			// A scan that read part of the tables keeps what it found;
+			// after metaDirTries it stops trying for the rest.
 			set := make(blockSet, len(mm.blocks)+len(dirs))
 			for _, b := range mm.blocks {
 				set[b] = true
@@ -252,12 +295,17 @@ func (m *Mount) scanDirs(base *ImageMap, mm *mountMeta) {
 			for _, b := range dirs {
 				set[b] = true
 			}
-			next.blocks, next.dirs = set.sorted(), true
-			return nil
+			next.blocks = set.sorted()
+			next.dirs = err == nil || next.tries >= metaDirTries
+			return err
 		})
 		if err != nil {
-			next.retryAt = time.Now().Add(metaRetry)
-			log.Printf("[vold] %s directory scan: %v", m.key(), err)
+			if !next.dirs {
+				next.retryAt = time.Now().Add(metaRetry)
+			}
+			if !m.closed.Load() {
+				log.Printf("[vold] %s directory scan: %v", m.key(), err)
+			}
 		}
 		m.meta.cur.CompareAndSwap(mm, &next)
 	}()

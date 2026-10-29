@@ -179,7 +179,7 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	l1.admit = cfg.CacheAdmit
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
-		raSem: make(chan struct{}, 128), metaSem: make(chan struct{}, max(1, metaPrefetchParallel)), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
+		raSem: make(chan struct{}, 128), metaSem: make(chan struct{}, metaSlots(cfg.Parallelism)), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
 		metaQ: make(chan string, 1024), shares: NewShares(nodefs.Config{})}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.l2 = newL2Tier(d.ctx, cfg.L2)

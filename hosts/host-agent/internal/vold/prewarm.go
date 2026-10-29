@@ -54,8 +54,8 @@ type PrewarmReq struct {
 type PrewarmResult struct {
 	ImageSha     string `json:"imageSha"`
 	Blocks       int    `json:"blocks"`     // distinct non-zero blocks in the image
-	MetaBlocks   int    `json:"metaBlocks"` // of those, holding ext4 metadata (directories included)
-	DirBlocks    int    `json:"dirBlocks"`  // of the metadata, holding directories
+	MetaBlocks   int    `json:"metaBlocks"` // of those, holding ext4 metadata (bitmaps, inode tables)
+	DirBlocks    int    `json:"dirBlocks"`  // of those, holding directories (not in MetaBlocks)
 	Local        int    `json:"local"`      // already in L1
 	Fetched      int    `json:"fetched"`
 	FetchedBytes int64  `json:"fetchedBytes"`
@@ -64,7 +64,8 @@ type PrewarmResult struct {
 	// stopped admitting blocks.
 	Skipped   int   `json:"skipped"`
 	Dropped   int   `json:"dropped,omitempty"`
-	MetaMs    int64 `json:"metaMs"` // until every metadata block was local
+	MetaMs    int64 `json:"metaMs"` // until every metadata block was local (-1: some never was)
+	DirMs     int64 `json:"dirMs"`  // until every directory block was local too (-1: some never was)
 	ElapsedMs int64 `json:"elapsedMs"`
 	Joined    bool  `json:"joined,omitempty"`
 }
@@ -98,8 +99,8 @@ func (d *Daemon) prewarmOpened(vm VolMount) {
 		return
 	}
 	if !res.Joined {
-		log.Printf("[vold] prewarm %s/g%d (%s): %d blocks (%d metadata), %d local, %d fetched in %d ms (metadata in %d ms), %d failed, %d skipped",
-			vm.MountID, vm.Generation, vm.Commit.CommitID, res.Blocks, res.MetaBlocks, res.Local, res.Fetched, res.ElapsedMs, res.MetaMs, res.Failed, res.Skipped)
+		log.Printf("[vold] prewarm %s/g%d (%s): %d blocks (%d metadata, %d directory), %d local, %d fetched in %d ms (metadata in %d ms, directories in %d ms), %d failed, %d skipped",
+			vm.MountID, vm.Generation, vm.Commit.CommitID, res.Blocks, res.MetaBlocks, res.DirBlocks, res.Local, res.Fetched, res.ElapsedMs, res.MetaMs, res.DirMs, res.Failed, res.Skipped)
 	}
 }
 
@@ -215,9 +216,9 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		return out
 	}
 	// run fetches order with prewarmParallel workers and returns once every
-	// block is local, failed or skipped.
-	run := func(order []Sha) {
-		var next atomic.Int64
+	// block is local, failed or skipped. It reports whether all are local.
+	run := func(order []Sha) bool {
+		var next, done atomic.Int64
 		var wg sync.WaitGroup
 		for w := 0; w < min(max(1, prewarmParallel), max(1, len(order))); w++ {
 			wg.Add(1)
@@ -231,6 +232,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 					h := order[i].String()
 					if d.l1.Has(req.OrgID, h) {
 						local.Add(1)
+						done.Add(1)
 						continue
 					}
 					if stop.Load() || ctx.Err() != nil || !d.l1.admits() || reserved.Add(BlockSize) > budget {
@@ -251,6 +253,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 						continue
 					}
 					fetched.Add(1)
+					done.Add(1)
 					if raw != nil {
 						fetchedBytes.Add(int64(len(raw)))
 					} else {
@@ -260,21 +263,25 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 			}()
 		}
 		wg.Wait()
+		return done.Load() == int64(len(order))
 	}
 
 	plan := d.prewarmPlanFor(ctx, req, m)
 	meta := pick(plan.meta)
-	run(meta)
 	res.MetaBlocks = len(meta)
+	res.MetaMs, res.DirMs = -1, -1
+	metaOK := run(meta)
+	if metaOK {
+		res.MetaMs = time.Since(start).Milliseconds()
+	}
 	if plan.dirs != nil && !stop.Load() && ctx.Err() == nil {
 		dirs := pick(plan.dirs())
 		res.DirBlocks = len(dirs)
-		res.MetaBlocks += len(dirs)
-		run(dirs)
-	}
-	res.MetaMs = time.Since(start).Milliseconds()
-	if stop.Load() || failed.Load() > 0 || ctx.Err() != nil {
-		res.MetaMs = -1
+		if run(dirs) && metaOK {
+			res.DirMs = time.Since(start).Milliseconds()
+		}
+	} else if plan.dirs == nil && metaOK {
+		res.DirMs = res.MetaMs
 	}
 	all := make([]int64, len(m.Blocks))
 	for i := range all {

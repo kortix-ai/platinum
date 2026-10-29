@@ -181,7 +181,7 @@ func TestPrewarmFillsL1OnceAndJoins(t *testing.T) {
 		t.Fatalf("store read %d times, want each of the 7 distinct blocks once", n)
 	}
 	for _, r := range results {
-		if r.Blocks != 7 || r.MetaBlocks != 6 || r.DirBlocks != 3 || r.MetaMs < 0 || r.Failed != 0 || r.Skipped != 0 || r.Fetched+r.Local != 7 {
+		if r.Blocks != 7 || r.MetaBlocks != 3 || r.DirBlocks != 3 || r.MetaMs < 0 || r.DirMs < r.MetaMs || r.Failed != 0 || r.Skipped != 0 || r.Fetched+r.Local != 7 {
 			t.Fatalf("result %+v", r)
 		}
 	}
@@ -214,8 +214,9 @@ func TestPrewarmStopsAtTheBudget(t *testing.T) {
 	}
 	// readImage pulled block 0 in to read the superblock and the directory
 	// scan block 11 (the tree's leaf); the budget covers 3 of the others:
-	// the tables, the bitmaps and one directory block.
-	if r.Local != 2 || r.Fetched != 3 || r.Skipped != 2 || r.MetaMs != -1 {
+	// the tables, the bitmaps and one directory block. The metadata is all
+	// local, the directories are not.
+	if r.Local != 2 || r.Fetched != 3 || r.Skipped != 2 || r.MetaMs < 0 || r.DirMs != -1 {
 		t.Fatalf("result %+v", r)
 	}
 }

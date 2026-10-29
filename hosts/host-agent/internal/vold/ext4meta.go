@@ -10,6 +10,7 @@ package vold
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -23,6 +24,20 @@ const (
 	ext4IncompatMetaBG = 0x10
 	ext4BGInodeUninit  = 0x1
 	ext4MaxMetaBlocks  = 1 << 16 // 64 GiB of metadata blocks: never in practice
+	// The image is written by the guest, so the geometry is untrusted: a
+	// filesystem with more groups or a larger descriptor table than these
+	// (16 TiB of 4 KiB blocks has 131072 groups, 8 MiB of descriptors) is
+	// refused rather than allocated for.
+	ext4MaxGroups = 1 << 18
+	ext4MaxGDT    = 16 << 20
+	// ext4MinPerGroup is the fewest blocks per group mke2fs makes.
+	ext4MinPerGroup = 256
+	// The directory scan reads at most this many extent tree nodes per
+	// directory, and per scan; a crafted tree stops there.
+	ext4MaxNodesPerDir  = 1024
+	ext4MaxNodesPerScan = 1 << 16
+	// ext4TableChunk is how much of an inode table the scan reads at once.
+	ext4TableChunk = 1 << 20
 
 	ext4InodeExtents    = 0x80000
 	ext4InodeInlineData = 0x10000000
@@ -82,10 +97,24 @@ func readExt4Geom(read func(off int64, p []byte) error, size int64) (*ext4Geom, 
 	perGroup := int64(le32(sb, 0x20))
 	inodesPerGroup := int64(le32(sb, 0x28))
 	inodeSize := int64(le16(sb, 0x58))
-	if perGroup <= 0 || inodeSize < 128 || int64(blocks) <= first || int64(blocks)*bs > size+bs {
+	pow2 := func(v int64) bool { return v > 0 && v&(v-1) == 0 }
+	// The kernel's own checks (ext4_fill_super), plus mke2fs's floor on the
+	// group size: every allocation below is sized from these.
+	if perGroup < ext4MinPerGroup || perGroup > 8*bs || inodesPerGroup <= 0 || inodesPerGroup > 8*bs ||
+		!pow2(inodeSize) || inodeSize < 128 || inodeSize > bs ||
+		int64(blocks) <= first || int64(blocks) > (size+bs)/bs {
 		return nil, fmt.Errorf("ext4: bad superblock")
 	}
+	if incompat&ext4Incompat64Bit != 0 && (!pow2(descSize) || descSize > 1024) {
+		return nil, fmt.Errorf("ext4: bad descriptor size %d", descSize)
+	}
 	groups := (int64(blocks) - first + perGroup - 1) / perGroup
+	if groups > ext4MaxGroups || groups*descSize > ext4MaxGDT {
+		return nil, fmt.Errorf("ext4: %d groups", groups)
+	}
+	if ic := int64(le32(sb, 0x00)); ic != groups*inodesPerGroup {
+		return nil, fmt.Errorf("ext4: inode count %d is not %d groups of %d", ic, groups, inodesPerGroup)
+	}
 	g := &ext4Geom{size: size, bs: bs, inodeSize: inodeSize, gdtOff: (first + 1) * bs, gdtLen: groups * descSize}
 	if g.gdtOff+g.gdtLen > size {
 		return nil, fmt.Errorf("ext4: descriptors past the image")
@@ -160,17 +189,20 @@ func (g *ext4Geom) tableBlocks() []int64 {
 
 // dirBlocks scans the used inode tables for directories and returns the
 // image blocks holding their contents and their extent trees, sorted. It
-// reads the tables with up to parallel groups at a time, so call it once the
-// tables are local (or accept that it fetches them). A group it cannot read
-// is skipped; the error is the first such failure.
+// reads the tables with up to parallel groups at a time, ext4TableChunk at a
+// time, so call it once the tables are local (or accept that it fetches
+// them). A group it cannot read is skipped; the error is the first such
+// failure. A scan past ext4MaxNodesPerScan extent nodes stops with an error.
 func (g *ext4Geom) dirBlocks(ctx context.Context, read func(off int64, p []byte) error, parallel int) ([]int64, error) {
 	var (
 		mu      sync.Mutex
 		set     = blockSet{}
 		firstEr error
 		next    atomic.Int64
+		nodes   atomic.Int64 // the scan's extent node budget
 		wg      sync.WaitGroup
 	)
+	nodes.Store(ext4MaxNodesPerScan)
 	add := func(fsBlock, n int64) {
 		mu.Lock()
 		set.addRange(g.size, fsBlock*g.bs, n*g.bs)
@@ -188,14 +220,16 @@ func (g *ext4Geom) dirBlocks(ctx context.Context, read func(off int64, p []byte)
 		}
 		mu.Unlock()
 	}
+	chunk := max(g.inodeSize, ext4TableChunk/g.inodeSize*g.inodeSize)
 	for w := 0; w < max(1, parallel); w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			var tbl []byte
+			tbl := make([]byte, chunk)
+		groups:
 			for {
 				i := next.Add(1) - 1
-				if i >= int64(len(g.groups)) || ctx.Err() != nil || full() {
+				if i >= int64(len(g.groups)) || ctx.Err() != nil || full() || nodes.Load() <= 0 {
 					return
 				}
 				gr := g.groups[i]
@@ -203,31 +237,37 @@ func (g *ext4Geom) dirBlocks(ctx context.Context, read func(off int64, p []byte)
 				if n <= 0 || gr.inodeTable*g.bs+n > g.size {
 					continue
 				}
-				if int64(cap(tbl)) < n {
-					tbl = make([]byte, n)
-				}
-				tbl = tbl[:n]
-				if err := read(gr.inodeTable*g.bs, tbl); err != nil {
-					fail(err)
-					continue
-				}
-				for off := int64(0); off+g.inodeSize <= n; off += g.inodeSize {
-					ino := tbl[off : off+g.inodeSize]
-					if binary.LittleEndian.Uint16(ino[0x0:])&0xF000 != ext4ModeDir || binary.LittleEndian.Uint16(ino[0x1A:]) == 0 {
-						continue
+				for at := int64(0); at < n; at += chunk {
+					if ctx.Err() != nil {
+						return
 					}
-					flags := binary.LittleEndian.Uint32(ino[0x20:])
-					iblock := ino[0x28 : 0x28+60]
-					switch {
-					case flags&ext4InodeInlineData != 0:
-					case flags&ext4InodeExtents != 0:
-						if err := g.walkExtents(read, iblock, ext4ExtentMaxDepth, add); err != nil {
-							fail(err)
+					p := tbl[:min(chunk, n-at)]
+					if err := read(gr.inodeTable*g.bs+at, p); err != nil {
+						fail(err)
+						continue groups
+					}
+					for off := int64(0); off+g.inodeSize <= int64(len(p)); off += g.inodeSize {
+						ino := p[off : off+g.inodeSize]
+						if binary.LittleEndian.Uint16(ino[0x0:])&0xF000 != ext4ModeDir || binary.LittleEndian.Uint16(ino[0x1A:]) == 0 {
+							continue
 						}
-					default: // block map: the direct blocks (a directory past 12 blocks is rare here)
-						for k := 0; k < 12; k++ {
-							if b := int64(binary.LittleEndian.Uint32(iblock[4*k:])); b > 0 {
-								add(b, 1)
+						flags := binary.LittleEndian.Uint32(ino[0x20:])
+						iblock := ino[0x28 : 0x28+60]
+						switch {
+						case flags&ext4InodeInlineData != 0:
+						case flags&ext4InodeExtents != 0:
+							w := extentWalk{g: g, ctx: ctx, read: read, add: add, scan: &nodes, left: ext4MaxNodesPerDir}
+							if err := w.walk(iblock, -1); err != nil {
+								fail(err)
+								if ctx.Err() != nil || nodes.Load() <= 0 {
+									return
+								}
+							}
+						default: // block map: the direct blocks (a directory past 12 blocks is rare here)
+							for k := 0; k < 12; k++ {
+								if b := int64(binary.LittleEndian.Uint32(iblock[4*k:])); b > 0 {
+									add(b, 1)
+								}
 							}
 						}
 					}
@@ -242,16 +282,34 @@ func (g *ext4Geom) dirBlocks(ctx context.Context, read func(off int64, p []byte)
 	return set.sorted(), firstEr
 }
 
-// walkExtents adds the blocks an extent tree node maps, and its index and
-// leaf blocks, reading child nodes through read.
-func (g *ext4Geom) walkExtents(read func(off int64, p []byte) error, node []byte, depthLeft int, add func(fsBlock, n int64)) error {
+// extentWalk walks one directory's extent tree, adding the blocks it maps
+// and its index and leaf blocks. The tree comes from the guest: each level
+// must be exactly one below its parent, and the walk reads at most left
+// nodes for this directory and whatever is left of the scan's budget.
+type extentWalk struct {
+	g    *ext4Geom
+	ctx  context.Context
+	read func(off int64, p []byte) error
+	add  func(fsBlock, n int64)
+	scan *atomic.Int64
+	left int
+}
+
+var errExtentBudget = errors.New("ext4: extent tree past its read budget")
+
+// walk adds what node maps. want is the depth node must have (-1: the root,
+// at most ext4ExtentMaxDepth-1).
+func (w *extentWalk) walk(node []byte, want int) error {
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
 	if len(node) < 12 || binary.LittleEndian.Uint16(node[0:]) != ext4ExtentMagic {
 		return nil
 	}
 	entries := int(binary.LittleEndian.Uint16(node[2:]))
 	depth := int(binary.LittleEndian.Uint16(node[6:]))
-	if depth > depthLeft {
-		return fmt.Errorf("ext4: extent tree deeper than %d", ext4ExtentMaxDepth)
+	if (want < 0 && depth >= ext4ExtentMaxDepth) || (want >= 0 && depth != want) {
+		return fmt.Errorf("ext4: extent node at depth %d, want %d", depth, want)
 	}
 	var child []byte
 	for k := 0; k < entries && 12+12*(k+1) <= len(node); k++ {
@@ -262,21 +320,24 @@ func (g *ext4Geom) walkExtents(read func(off int64, p []byte) error, node []byte
 				n -= 32768
 			}
 			start := int64(binary.LittleEndian.Uint16(e[6:]))<<32 | int64(binary.LittleEndian.Uint32(e[8:]))
-			add(start, n)
+			w.add(start, n)
 			continue
 		}
 		leaf := int64(binary.LittleEndian.Uint16(e[8:]))<<32 | int64(binary.LittleEndian.Uint32(e[4:]))
-		if leaf <= 0 || (leaf+1)*g.bs > g.size {
+		if leaf <= 0 || (leaf+1)*w.g.bs > w.g.size {
 			continue
 		}
-		add(leaf, 1)
-		if child == nil {
-			child = make([]byte, g.bs)
+		if w.left--; w.left < 0 || w.scan.Add(-1) < 0 {
+			return errExtentBudget
 		}
-		if err := read(leaf*g.bs, child); err != nil {
+		w.add(leaf, 1)
+		if child == nil {
+			child = make([]byte, w.g.bs)
+		}
+		if err := w.read(leaf*w.g.bs, child); err != nil {
 			return err
 		}
-		if err := g.walkExtents(read, child, depth-1, add); err != nil {
+		if err := w.walk(child, depth-1); err != nil {
 			return err
 		}
 	}

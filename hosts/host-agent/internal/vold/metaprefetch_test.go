@@ -164,7 +164,7 @@ func metaMount(t testing.TB, x *synthExt4) *Mount {
 	m.d.cfg.Lane = func(ctx context.Context, lane string) context.Context {
 		return context.WithValue(ctx, testLaneKey{}, lane)
 	}
-	m.d.metaSem = make(chan struct{}, max(1, metaPrefetchParallel))
+	m.d.metaSem = make(chan struct{}, metaSlots(64))
 	// Before the temp dir goes: no prefetch or scan may still be writing.
 	t.Cleanup(func() {
 		m.d.cancel()
@@ -198,6 +198,7 @@ func waitMeta(t testing.TB, what string, cond func() bool) {
 func TestMetaPrefetchFetchesNeighbours(t *testing.T) {
 	x := newSynthExt4(t, 8<<30, 1000, 0) // 64 groups
 	m := metaMount(t, x)
+	m.d.metaSem = make(chan struct{}, 64) // room for the whole window
 	p := make([]byte, 4096)
 	// The first cold read loads the geometry.
 	if err := m.readAt(context.Background(), p, x.inodeOff(10, 0)); err != nil {
@@ -270,6 +271,39 @@ func TestMetaPrefetchYieldsToCommitsAndKnob(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if got := x.store.gets.Load() - before; got != 1 {
 		t.Fatalf("a cold read with the prefetch off cost %d store reads, want 1", got)
+	}
+}
+
+// The prefetch keeps to a quarter of the store's parallelism, and stops
+// with its mount.
+func TestMetaPrefetchStaysInItsShare(t *testing.T) {
+	if got := metaSlots(64); got != 16 {
+		t.Fatalf("metaSlots(64) = %d, want 16", got)
+	}
+	x := newSynthExt4(t, 8<<30, 1000, 300*time.Millisecond)
+	m := metaMount(t, x)
+	p := make([]byte, 4096)
+	if err := m.readAt(context.Background(), p, x.inodeOff(10, 0)); err != nil {
+		t.Fatal(err)
+	}
+	waitMeta(t, "the geometry", func() bool { mm := m.meta.cur.Load(); return mm != nil && mm.geom != nil })
+	waitMeta(t, "the first window", func() bool { return len(m.d.metaSem) == 0 })
+	before := x.store.lane("ra/meta/")
+	if err := m.readAt(context.Background(), p, x.inodeOff(40, 5)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := x.store.lane("ra/meta/") - before; n == 0 || n > 16 {
+		t.Fatalf("%d metadata fetches in flight, want 1..16", n)
+	}
+	// A closed mount issues nothing more.
+	waitMeta(t, "the window", func() bool { return len(m.d.metaSem) == 0 })
+	m.closed.Store(true)
+	before = x.store.lane("ra/meta/")
+	m.noteMetaMiss(x.metaBlock(30))
+	time.Sleep(50 * time.Millisecond)
+	if n := x.store.lane("ra/meta/") - before; n != 0 {
+		t.Fatalf("a closed mount fetched %d metadata blocks", n)
 	}
 }
 
