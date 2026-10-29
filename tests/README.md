@@ -281,6 +281,13 @@ need a migrated database, and host tests need Linux capabilities.
     Counterfactual slow work must pass; an actual queued acquisition must fail.
     Source-string, comment and wiring guards are not behavior evidence; remove
     them rather than re-pinning implementation text or counting them as coverage.
+47. Completed start/resume and stop/pause answers read only their `last_start`
+    or `last_stop` JSON record, not unrelated user metadata. Keep committed
+    restore types, request-time freshness, stop-command identity, unknown/null
+    records and in-flight response semantics unchanged. The real route suites
+    include near-limit unrelated metadata with conflicting top-level fields.
+    A local measurement of this final response-field query is not complete
+    lifecycle latency, guest execution or fleet performance evidence.
 
 ## Running everything against a region
 

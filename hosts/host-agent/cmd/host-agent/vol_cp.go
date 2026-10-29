@@ -58,12 +58,28 @@ func volPost(ctx context.Context, path string, body, out any, timeout time.Durat
 	defer drainClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
-		return &httpStatusError{status: resp.StatusCode, body: string(b)}
+		return &httpStatusError{status: resp.StatusCode, body: string(b), retryAfter: volRetryAfter(resp, b)}
 	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)
 	}
 	return nil
+}
+
+// volRetryAfter is the wait a refusal asked for: the body's retry_after
+// (merge_pending), else the Retry-After header in seconds (a shed or
+// draining control plane), else 0.
+func volRetryAfter(resp *http.Response, body []byte) time.Duration {
+	var e struct {
+		RetryAfter float64 `json:"retry_after"`
+	}
+	if json.Unmarshal(body, &e) == nil && e.RetryAfter > 0 {
+		return time.Duration(e.RetryAfter * float64(time.Second))
+	}
+	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
+		return time.Duration(s) * time.Second
+	}
+	return 0
 }
 
 // volIdemKey names one request: the path and its body.
