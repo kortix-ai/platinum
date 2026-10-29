@@ -31,11 +31,29 @@ func (o volObjects) GetMap(ctx context.Context, org, sha string) ([]byte, error)
 }
 
 func (o volObjects) PutCommitFile(ctx context.Context, org, volumeID, commitID, name string, body []byte) error {
-	return o.st.PutFile(ctx, volimg.CommitDir(org, volumeID, commitID)+"/"+name, body)
+	return volObjectErr(o.st.PutFile(ctx, volimg.CommitDir(org, volumeID, commitID)+"/"+name, body))
 }
 
 func (o volObjects) PutIdx(ctx context.Context, org string, raw []byte) error {
 	_, _, err := o.st.PutMeta(ctx, volimg.KindIdx, org, raw)
+	return volObjectErr(err)
+}
+
+// volObjectError carries the S3 status of a failed PUT to vold, which sends
+// an index object again on a transient one.
+type volObjectError struct {
+	err    error
+	status int
+}
+
+func (e *volObjectError) Error() string     { return e.err.Error() }
+func (e *volObjectError) Unwrap() error     { return e.err }
+func (e *volObjectError) ObjectStatus() int { return e.status }
+
+func volObjectErr(err error) error {
+	if st := volimg.HTTPStatus(err); st != 0 {
+		return &volObjectError{err: err, status: st}
+	}
 	return err
 }
 

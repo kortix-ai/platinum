@@ -83,7 +83,7 @@ func volShareSupported() bool {
 
 // guestCaps is agent_info's caps: vol1.nodefs only where FUSE works.
 func guestCaps() []string {
-	caps := []string{"proc", "upgrade", "resize", "vol1", "vol1.sync", "vol1.roview", "vol1.stage", "clock_set", "cpu_online", scrubCap, "run_env"}
+	caps := []string{"proc", "upgrade", "resize", "vol1", "vol1.sync", "vol1.refreeze", "vol1.roview", "vol1.stage", "clock_set", "cpu_online", scrubCap, "run_env"}
 	if volShareSupported() {
 		caps = append(caps, volShareCap)
 	}

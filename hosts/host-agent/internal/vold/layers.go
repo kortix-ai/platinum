@@ -42,6 +42,9 @@ type epoch struct {
 	// log entries were queued before its commit (commitEpoch). A retry
 	// with the same image sends them again only if its index differs.
 	logEarly string
+	// idxKeep: the file index a failed try built, for the next try of the
+	// same epoch over the same base (idxkeep.go).
+	idxKeep atomic.Pointer[keptIndex]
 	// firstWrite (unix ns): the epoch's first write (noteWrite), the age of
 	// its oldest unsaved byte. 0: none yet, or unknown (see UnsavedSince).
 	firstWrite atomic.Int64
@@ -78,6 +81,7 @@ func openEpoch(dir string, id int, size int64) (*epoch, error) {
 }
 
 func (e *epoch) close() {
+	e.dropIndex()
 	e.bm.close()
 	e.ovl.Close()
 	e.replay.Close()
