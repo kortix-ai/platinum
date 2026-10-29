@@ -164,7 +164,8 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		behind = true
 	}
 	if d, again := volSyncDeferred(err); d != "" {
-		log.Printf("[host-agent] %s: volume.sync %s: %v", p.SandboxID, p.MountID, err)
+		// A log line, not a failure: the command ends done.
+		log.Printf("[host-agent] %s: volume.sync %s deferred (%s): %v", p.SandboxID, p.MountID, d, err)
 		behind = behind || again
 		return map[string]any{"deferred": d}, nil
 	}
@@ -192,6 +193,12 @@ func volSyncDeferred(err error) (deferred string, again bool) {
 		// read's own wait. Head will not move for it, so the host tries again
 		// itself (and the minute reconcile backs that up).
 		return "deriving", true
+	case errors.Is(err, errVolSyncStalled):
+		// A wait before the apply (the commit's merge, the hold behind a
+		// commit in flight, a head read) outlasted its budget: the control
+		// plane or a merge stalled. Nothing was applied, so the host tries
+		// again itself, backing off (and the minute reconcile backs that up).
+		return "stalled", true
 	case errors.Is(err, errVolHeadBusy):
 		// The CP was stalled or shedding load past the head read's budget.
 		// Head need not move for it, so the host tries again itself, backing
@@ -340,6 +347,31 @@ var errVolSyncUnsettled = &vold.CodedError{Code: "commit_failed", Msg: volSyncUn
 // mount before it applied anything: a deferral, never a failure.
 var errVolSyncYielded = &vold.CodedError{Code: "commit_failed", Msg: "sync: yielded the mount to a detach, pull or stop before applying anything", Retryable: true}
 
+// errVolSyncStalled is a sync whose commit, commit hold or head read ran
+// out of its budget before the sync applied anything: a control plane whose
+// database stalled holds the commit's merge, the commit in flight the hold
+// waits behind, and the head read. A deferral, never a failure.
+var errVolSyncStalled = &vold.CodedError{Code: "unavailable", Msg: "sync: a wait before the apply outlasted its budget; retrying", Retryable: true}
+
+// volSyncCommitBudget bounds the sync's commit and its merge wait, and
+// volSyncHoldBudget the hold, which waits out a commit in flight: whatever
+// a stalled control plane holds up, the sync gives up before its own
+// deadline with nothing applied, and leaves the rest of it to the apply.
+// (Variables for tests.)
+var (
+	volSyncCommitBudget = 2 * time.Minute
+	volSyncHoldBudget   = 30 * time.Second
+)
+
+// volSyncStalled is err as errVolSyncStalled when a wait of the sync's own
+// ran out (a budget, or the sync's deadline), else nil.
+func volSyncStalled(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w (%v)", errVolSyncStalled, err)
+	}
+	return nil
+}
+
 // volSyncYieldPoll is how often a waiting sync looks for someone wanting
 // its mount's gate (a variable for tests).
 var volSyncYieldPoll = 25 * time.Millisecond
@@ -457,10 +489,15 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// clean while the guest still holds writes in its page cache, and the
 	// commit's guest sync is what brings them down (a no-op commit is cheap).
 	m := mi.BaseRef
-	res, err := c.Commit(wctx, mountID, mi.Generation, vold.CommitOpts{Reason: "sync", WaitMerge: true})
+	cctx, ccancel := context.WithTimeout(wctx, volSyncCommitBudget)
+	res, err := c.Commit(cctx, mountID, mi.Generation, vold.CommitOpts{Reason: "sync", WaitMerge: true})
+	ccancel()
 	if err != nil {
 		if yielded() {
 			return nil, errVolSyncYielded
+		}
+		if serr := volSyncStalled(err); serr != nil {
+			return nil, serr
 		}
 		return nil, err
 	}
@@ -491,7 +528,19 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	defer unhold()
 	var hr vold.HeadResp
 	for try := 1; ; try++ {
-		if err := c.HoldAs(ctx, mountID, mi.Generation, holder, vold.MaxHold); err != nil {
+		// The hold waits out a commit in flight, which a stalled control
+		// plane can keep in flight for minutes.
+		hctx, hcancel := context.WithTimeout(ctx, volSyncHoldBudget)
+		err := c.HoldAs(hctx, mountID, mi.Generation, holder, vold.MaxHold)
+		hcancel()
+		if err != nil {
+			// The hold the daemon still grants once that commit ends must
+			// not come back: release it (a release never waits).
+			held = true
+			unhold()
+			if serr := volSyncStalled(err); serr != nil {
+				return nil, serr
+			}
 			return nil, fmt.Errorf("sync: hold commits: %w", err)
 		}
 		held = true
@@ -518,6 +567,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if err == nil && hr.Head.ImageSha == "" {
 			err = errors.New("no head image")
 		}
+		if serr := volSyncStalled(err); serr != nil {
+			return nil, serr
+		}
 		if err != nil {
 			return nil, fmt.Errorf("sync: head: %w", err)
 		}
@@ -532,6 +584,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if _, err := (volCP{}).AwaitSettledHead(wctx, mountID, 20*time.Second); err != nil {
 			if yielded() {
 				return nil, errVolSyncYielded
+			}
+			if serr := volSyncStalled(err); serr != nil {
+				return nil, serr
 			}
 			return nil, fmt.Errorf("sync: head: %w", err)
 		}

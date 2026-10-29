@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -159,6 +160,9 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		entries, last, more, err := volReadDriveLog(ctx, p.MountID, after)
 		if err != nil {
 			volLogDefer(p.MountID, pending)
+			if volLogReadBusy(err) {
+				return volLogDeferRun(p.SandboxID, p.MountID, payload, "cp_busy", total, fmt.Errorf("read log: %w", err)), nil
+			}
 			return nil, fmt.Errorf("volume.logapply: read log: %w", err)
 		}
 		effs := volLogFold(pending, entries)
@@ -185,6 +189,7 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			delete(volLogPending, p.MountID)
 			volLogMu.Unlock()
 			volLogCursorDrop(p.MountID)
+			volLogFollowUp(p.MountID, nil)
 			return nil, err
 		}
 		// What was not applied stays in memory: the cursor moves past it,
@@ -197,6 +202,9 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		again := run.again || more || len(rest) > 0
 		volLogMu.Unlock()
 		volLogCursorSave(p.MountID)
+		if errors.Is(err, errVolLogHoldBusy) {
+			return volLogDeferRun(p.SandboxID, p.MountID, payload, "commit_in_flight", total, err), nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -204,7 +212,89 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			break
 		}
 	}
+	volLogFollowUp(p.MountID, nil)
 	return map[string]any{"applied": total["applied"], "kept": total["kept"], "skipped": total["skipped"], "cursor": volLogCursorSave(p.MountID)}, nil
+}
+
+// errVolLogHoldBusy is a batch's commit hold that the daemon did not grant
+// inside volLogHoldWait: a hold waits out the commit in flight, and a
+// control plane whose database stalled keeps that commit in flight.
+var errVolLogHoldBusy = &vold.CodedError{Code: "unavailable", Msg: "logapply: a commit in flight outlasted the batch's hold wait; retrying", Retryable: true}
+
+// volLogHoldWait bounds how long a batch waits for its commit hold (a
+// variable for tests).
+var volLogHoldWait = 20 * time.Second
+
+// volLogReadBusy reports a log read the control plane did not answer in
+// time, or shed (502, 503, 504): transient, unlike any other failure.
+func volLogReadBusy(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var se *httpStatusError
+	return errors.As(err, &se) && (se.status == http.StatusBadGateway || se.status == http.StatusServiceUnavailable || se.status == http.StatusGatewayTimeout)
+}
+
+// A deferred run's follow-ups: the first after volLogRetryMin, doubling to
+// volLogRetryMax, at most volLogRetryTries in a row. Past them the next
+// append's run, or volume.sync, covers what is left. (Variables for tests.)
+var (
+	volLogRetryMu    sync.Mutex
+	volLogRetries    = map[string]*volLogRetry{}
+	volLogRetryMin   = 2 * time.Second
+	volLogRetryMax   = 30 * time.Second
+	volLogRetryTries = 8
+)
+
+// volLogRetryRun runs a follow-up (a variable for tests).
+var volLogRetryRun func(payload json.RawMessage)
+
+func init() {
+	volLogRetryRun = func(payload json.RawMessage) { _, _ = volCmdLogApply(context.Background(), payload) }
+}
+
+type volLogRetry struct {
+	timer *time.Timer
+	delay time.Duration
+	tries int
+}
+
+// volLogDeferRun ends a run that gave up on a stalled control plane or
+// commit: what it did not apply stays deferred, the host runs it again
+// itself, and the command ends done (a failed volume.logapply pages).
+func volLogDeferRun(sandboxID, mountID string, payload json.RawMessage, why string, total map[string]int, err error) map[string]any {
+	log.Printf("[host-agent] %s: volume.logapply %s deferred (%s): %v", sandboxID, mountID, why, err)
+	volLogFollowUp(mountID, payload)
+	return map[string]any{"deferred": why, "applied": total["applied"], "kept": total["kept"], "skipped": total["skipped"], "cursor": volLogCursorSave(mountID)}
+}
+
+// volLogFollowUp schedules the mount's next run after a deferral (payload
+// set), or ends its follow-ups (nil).
+func volLogFollowUp(mountID string, payload json.RawMessage) {
+	volLogRetryMu.Lock()
+	defer volLogRetryMu.Unlock()
+	r := volLogRetries[mountID]
+	if r != nil {
+		r.timer.Stop()
+	}
+	if payload == nil {
+		delete(volLogRetries, mountID)
+		return
+	}
+	if r == nil {
+		r = &volLogRetry{delay: volLogRetryMin}
+		volLogRetries[mountID] = r
+	} else {
+		if r.delay *= 2; r.delay > volLogRetryMax {
+			r.delay = volLogRetryMax
+		}
+	}
+	if r.tries++; r.tries > volLogRetryTries {
+		log.Printf("[host-agent] volume.logapply %s: deferred %d times in a row; the next append or volume.sync goes on", mountID, volLogRetryTries)
+		delete(volLogRetries, mountID)
+		return
+	}
+	r.timer = time.AfterFunc(r.delay, func() { volLogRetryRun(payload) })
 }
 
 // volLogDefer keeps effs for the mount's next round, before anything a round
@@ -824,12 +914,15 @@ func (a *volLogApplier) leftovers() {
 // vold's full MaxHold.
 func (a *volLogApplier) hold(ctx context.Context) (func(), error) {
 	holder := fmt.Sprintf("%s%d", vold.StepHolderPrefix, volLogHolds.Add(1))
-	hctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	hctx, cancel := context.WithTimeout(context.Background(), volLogHoldWait)
 	defer cancel()
 	if err := a.c.HoldAs(hctx, a.mountID, a.gen, holder, volLogHoldLease); err != nil {
 		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = a.c.HoldAs(rctx, a.mountID, a.gen, holder, 0)
 		rcancel()
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return nil, fmt.Errorf("%w (%v)", errVolLogHoldBusy, err)
+		}
 		return nil, fmt.Errorf("logapply: hold commits: %w", err)
 	}
 	return func() {
