@@ -50,6 +50,11 @@ func fakeHelper(t *testing.T, tail string) string {
 	return script
 }
 
+// crashAfterOpen holds a crashing fake until the host's OPEN is in its stdin:
+// one that dies first fails StartVolfs itself ("volfs open: helper gone:
+// ... broken pipe"), not the call the test is about.
+const crashAfterOpen = "/usr/bin/head -c 1 >/dev/null\n"
+
 type zeroIO struct{}
 
 func (zeroIO) ReadAt(p []byte, off int64) (int, error)  { clear(p); return len(p), nil }
@@ -155,7 +160,7 @@ func TestVolfsRealHelperSurvivesSpawningThreadExit(t *testing.T) {
 // A helper that dies fails its call with how it ended and what it last
 // wrote to stderr, not only the pipe error.
 func TestVolfsDeadHelperNamesSignalAndStderr(t *testing.T) {
-	helper := fakeHelper(t, "echo 'pt-volfs: ext2fs_dir_iterate: out of memory' >&2\nkill -SEGV $$")
+	helper := fakeHelper(t, crashAfterOpen+"echo 'pt-volfs: ext2fs_dir_iterate: out of memory' >&2\nkill -SEGV $$")
 	fs, err := StartVolfs(context.Background(), VolfsOptions{Helper: helper}, zeroIO{})
 	if err != nil {
 		t.Fatal(err)
@@ -209,7 +214,7 @@ func TestVolfsKillNamesHost(t *testing.T) {
 // when the context ends.
 func TestVolfsCrashBeforeCancelIsNotHostKill(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	fs, err := StartVolfs(ctx, VolfsOptions{Helper: fakeHelper(t, "/bin/sleep 3 </dev/null >/dev/null 2>&1 &\nkill -SEGV $$")}, zeroIO{})
+	fs, err := StartVolfs(ctx, VolfsOptions{Helper: fakeHelper(t, crashAfterOpen+"/bin/sleep 3 </dev/null >/dev/null 2>&1 &\nkill -SEGV $$")}, zeroIO{})
 	if err != nil {
 		t.Fatal(err)
 	}
