@@ -1825,10 +1825,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // The mounts' dirty bytes and the single-writer mounts' unsaved age, onto
     // their rows (dirty_bytes, root_disk.unsaved_age_s). Off the beat's
-    // critical path: a slow update never fails or delays the heartbeat.
+    // critical path: a slow update never fails or delays the heartbeat, and
+    // one still running from an earlier beat skips this one's.
     if (Array.isArray(body.volSave)) {
-      const { hostVolSave } = await import('../vol/hostApi');
-      void hostVolSave(id, body.volSave, body.volSaveAll === true).catch((e) => console.warn(`[vol] volSave ${id}: ${e?.message ?? e}`));
+      const { startHostVolSave } = await import('../vol/hostApi');
+      startHostVolSave(id, body.volSave, body.volSaveAll === true);
     }
 
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a

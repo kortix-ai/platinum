@@ -12,7 +12,7 @@ import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, vol
 import { cfgBool, cfgNumber, K, volChunkedEnabled, volLimits } from '../config';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, validVolumeName, validTagName } from './paths';
+import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, volumeNameProblem, validTagName } from './paths';
 import { tagsJson, type CommitRef } from './format';
 import { volS3, volStorageFingerprint, commitDir, objKey, platformEmptyDir, tagsKey, copyObject, putObject, withS3Retry, type VolS3 } from './s3';
 import { pickGatewayHost } from './gateway';
@@ -235,9 +235,8 @@ export async function createVolume(orgId: string, opts: {
 }): Promise<VolumeRecord> {
   const temporary = opts.temporary === true;
   const name = temporary ? tempVolumeName() : opts.name;
-  if (!temporary && !validVolumeName(name)) {
-    throw new VolConflict(400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp- or be "limits"');
-  }
+  const nameProblem = temporary ? null : volumeNameProblem(name);
+  if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
   const s3 = requireS3();
   // The empty-image receipt belongs to the host's object store, but the CP
   // performs the copy. Both must name the SAME store and namespace; accepting
@@ -293,7 +292,8 @@ export async function createVolume(orgId: string, opts: {
 
 /** A new volume whose head is a byte copy of `at` in `src`: blocks are shared, nothing is uploaded. */
 export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: string, author: Author, opts: { root?: boolean } = {}): Promise<VolumeRecord> {
-  if (!validVolumeName(name)) throw new VolConflict(400, 'bad_request', 'invalid volume name');
+  const nameProblem = volumeNameProblem(name);
+  if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
   const s3 = requireS3();
   const id = newVolumeId();
   const commitId = newCommitId();
@@ -381,8 +381,9 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
   let name: string | undefined;
   if (patch.name !== undefined && patch.name !== vol.name) {
     if (vol.temporary) throw new VolConflict(400, 'bad_request', 'a temporary volume cannot be renamed');
-    if (!validVolumeName(patch.name)) throw new VolConflict(400, 'bad_request', 'invalid volume name');
-    name = patch.name;
+    const nameProblem = volumeNameProblem(patch.name);
+    if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
+    name = patch.name as string;
   }
   const syncModeChanged = syncMode !== undefined && syncMode !== vol.syncMode;
   if (name === undefined && !syncModeChanged) return { row: vol, renamed: false, syncModeChanged: false };

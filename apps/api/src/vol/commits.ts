@@ -530,7 +530,13 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   let foreignOnly = args.foreignOnly === true && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
   const result: SubmitResult = await db.transaction(async (tx: Tx) => {
     clamped = null; droppedCopies = 0; // a retried transaction decides again
-    const [vol] = await tx.select().from(volumes).where(eq(volumes.id, args.volumeId)).limit(1).for('update');
+    // NO KEY UPDATE, not UPDATE: it still serializes every head mover, but
+    // not the FK KEY SHARE each insert of a volume's child row takes. Under
+    // FOR UPDATE a transaction holding this commit's mount row and then
+    // inserting such a row (a start placing a node replica) deadlocked with
+    // it. The create of a single-writer mount takes this lock itself
+    // (rootVolume.ts assertSingleWriter), so a commit still waits for it.
+    const [vol] = await tx.select().from(volumes).where(eq(volumes.id, args.volumeId)).limit(1).for('no key update');
     if (!vol || vol.driver !== 'vold') throw new VolConflict(404, 'volume_not_found', 'volume not found');
 
     // Every read the decision below needs, sent together once the lock is
@@ -836,7 +842,8 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
   let retryAt: number | null = null;
   const parked: Array<{ jobId: string; error: string }> = [];
   const commandId = await db.transaction(async (tx: Tx) => {
-    const [vol] = await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1).for('update');
+    // NO KEY UPDATE: the head movers' lock (submitCommit), which child-row inserts do not wait on.
+    const [vol] = await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1).for('no key update');
     if (!vol || !vol.headCommitId || vol.deletedAt) return null; // a deleted volume's jobs end in the reaper
     // Reads under the lock go out together: the volume's writers wait on it.
     const [running, pending, head, waits, holder] = await Promise.all([
@@ -1148,7 +1155,9 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
     if (jobs.length !== jobIds.length) throw new VolConflict(404, 'not_found', 'unknown merge job');
     volumeId = jobs[0].volumeId;
     if (jobs.some((j: any) => j.volumeId !== volumeId)) throw new VolConflict(400, 'bad_request', 'merge jobs span volumes');
-    const [vol] = await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1).for('update');
+    // NO KEY UPDATE: the head movers' lock (submitCommit), which child-row
+    // inserts do not wait on. markSubCurrent below updates mount rows under it.
+    const [vol] = await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1).for('no key update');
     if (!vol) throw new VolConflict(404, 'volume_not_found', 'volume not found');
     if (vol.gatewayHostId !== hostId) throw new VolConflict(403, 'forbidden', 'this host is not the volume gateway');
 

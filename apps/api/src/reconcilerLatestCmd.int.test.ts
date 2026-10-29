@@ -9,7 +9,7 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { sql, type SQL } from 'drizzle-orm';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
+import { cleanupOrg, makeHost, makeOrg, makeTemplate } from './test/factories';
 
 const pg = intPg();
 let orgId = '';
@@ -53,15 +53,14 @@ async function seedFixture(): Promise<void> {
   const ops = [...CREATE, ...LIFECYCLE, ...OTHER];
   const historyAt = Date.now();
   for (const state of STATES) {
-    // Prepare each state's four histories in deterministic RNG order before
-    // issuing independent fixture writes. Keep at most four histories in flight.
-    const batch = Array.from({ length: 4 }, (_, k) => {
+    // Prepare each state's four histories in deterministic RNG order, then bulk
+    // insert that bounded batch with the same sandbox/watermark factory values.
+    const batch = Array.from({ length: 4 }, () => {
       const id = `sbx_lchistory_${hostId}_${made.length}`;
       made.push(id);
       const n = 20 + rnd(41);
       const used = new Set<number>();
-      // One bounded INSERT per history, not a round trip for each command.
-      // Keep all 20-60 rows, op/status families and tombstones unchanged.
+      // Keep all 20-60 rows, op/status families and timestamps unchanged.
       const commands = Array.from({ length: n }, (_, i) => {
         let sec = rnd(30 * 86400);
         while (used.has(sec)) sec++;
@@ -80,18 +79,25 @@ async function seedFixture(): Promise<void> {
           error_message: rnd(3) ? null : `err ${i}`,
         };
       });
-      return { id, k, commands };
+      return { id, commands };
     });
-    const results = await Promise.allSettled(batch.map(async ({ id, k, commands }) => {
-      await makeSandbox(pg, { orgId, templateId, hostId }, { id, state });
-      if (k === 3) await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${id}`;
-      await pg`INSERT INTO host_commands ${pg(commands,
-        'id', 'host_id', 'sandbox_id', 'op', 'payload', 'status', 'created_at',
-        'finished_at', 'attempts', 'max_attempts', 'error_message')}`;
-    }));
-    for (const result of results) {
-      if (result.status === 'rejected') throw result.reason;
-    }
+    const ids = batch.map(({ id }) => id);
+    // makeSandbox needs two round trips per row. Keep its explicit defaults and
+    // billing anchors, but write four rows per statement and await every write.
+    await pg`INSERT INTO sandboxes
+               (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_by, created_at, runtime)
+             SELECT id, ${orgId}, ${templateId}, ${hostId}, ${state}, 1, 512, 2, NULL, now(), 'microvm'
+               FROM unnest(${pg.array(ids)}::text[]) AS fixture(id)`;
+    await pg`INSERT INTO sandbox_billing_watermark
+               (sandbox_id, billed_through, storage_billed_through, updated_at)
+             SELECT id, now(), now(), now()
+               FROM unnest(${pg.array(ids)}::text[]) AS fixture(id)
+             ON CONFLICT (sandbox_id) DO NOTHING`;
+    // Retain the UPDATE edge: inserting deleted_at directly skips its ledger trigger.
+    await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${ids[3]}`;
+    await pg`INSERT INTO host_commands ${pg(batch.flatMap(({ commands }) => commands),
+      'id', 'host_id', 'sandbox_id', 'op', 'payload', 'status', 'created_at',
+      'finished_at', 'attempts', 'max_attempts', 'error_message')}`;
   }
   // Bulk history for sandboxes outside the fixture (no FK on sandbox_id), so the
   // planner sees a table where the old shape is a whole-table sort.
