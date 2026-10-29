@@ -220,7 +220,7 @@ func newFullDiffRig(t *testing.T) *fullDiffRig {
 	mkfile(r, fs, "mvsrc/x/y")
 	r.must(fs.Close())
 	fs = r.open(false)
-	ops, err := FullIndex(fs, VidOf(r.commitID()))
+	ops, err := FullIndex(context.Background(), fs, VidOf(r.commitID()))
 	fs.Kill()
 	r.must(err)
 	r.base, err = WriteIndex(r.ctx, r.st, "org", nil, ops)
@@ -247,7 +247,7 @@ func newFullDiffRig(t *testing.T) *fullDiffRig {
 	fs = r.open(false)
 	t.Cleanup(fs.Kill)
 	id := r.commitID()
-	full, err := FullIndex(fs, VidOf(id))
+	full, err := FullIndex(context.Background(), fs, VidOf(id))
 	r.must(err)
 	return &fullDiffRig{r, fs, id, full}
 }
@@ -388,7 +388,7 @@ func TestFullDiffReadAheadBound(t *testing.T) {
 	fs = r.open(false)
 	t.Cleanup(fs.Kill)
 	id := r.commitID()
-	ops, err := FullIndex(fs, VidOf(id))
+	ops, err := FullIndex(context.Background(), fs, VidOf(id))
 	r.must(err)
 	x, err := WriteIndex(r.ctx, r.st, "org", nil, ops)
 	r.must(err)

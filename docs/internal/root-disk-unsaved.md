@@ -16,12 +16,17 @@ answered `root_volume_busy`.
    against the base, building every path of the tree first. It now diffs
    directory by directory (`volimg/delta.go` `fullDiff`), keeping only what
    changed, so a tree of millions of unchanged files costs reads, not the
-   budget. The budget (`volimg.MaxWalkPathBytes`) is 1 GiB of kept paths
-   (about ten million 100-byte paths) and only counts paths a walk keeps.
-   An operator can raise it per host without a build:
-   `PT_VOL_WALK_MAX_PATH_MIB` in `/etc/platinum/host.env` (the vold
+   budget. The budget (`volimg.MaxWalkBytes`) is memory, not path bytes: a
+   kept path costs about 900 bytes plus 4 per path byte, and only paths a
+   walk keeps are charged. It is an eighth of the host's RAM, at least
+   12 GiB (about eight million 136-byte paths), and the walks running at
+   once on a host share it; a walk also stops at half the host's
+   MemAvailable when it started. Those two are retried as transient
+   errors, not `tree_too_large`. An operator can set it per host without a
+   build: `PT_VOL_WALK_MAX_MIB` in `/etc/platinum/host.env` (the vold
    daemon reads it at start; the env fingerprint makes the agent hand off
-   to a new daemon).
+   to a new daemon). The older `PT_VOL_WALK_MAX_PATH_MIB` (path bytes)
+   still counts, times 16, and only ever raises the default.
 2. **A too-large tree never drops writes.** vold keeps a closed mount's
    overlay whatever its commit error, retries at the tree-too-large backoff
    (30 s doubling to 15 min) and reports the mount `unflushed` with code
@@ -53,5 +58,5 @@ answered `root_volume_busy`.
   on the old host. `host-diagnostics.yml` with `mount=vm_...` prints its
   journal trail and what is on disk.
 - To save a stranded mount whose tree is still too large: raise
-  `PT_VOL_WALK_MAX_PATH_MIB` on that host and restart the agent; the next
+  `PT_VOL_WALK_MAX_MIB` on that host and restart the agent; the next
   retry commits it and the sandbox starts.

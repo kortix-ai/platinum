@@ -208,6 +208,9 @@ describe('the host-reported stop', () => {
 describe('the stop\'s own answer', () => {
   dbTest('/stop?wait_for_state=stopped answers memory_saved of its own stop', async () => {
     const sandboxId = await runningBox();
+    await pg!`UPDATE sandboxes SET metadata = ${pg!.json({
+      payload: 'x'.repeat(16_000), memory_saved: true,
+    })} WHERE id = ${sandboxId}`;
     const resP = userApp.request(`/v1/sandboxes/${sandboxId}/stop?wait_for_state=stopped&wait_timeout_ms=5000`, { method: 'POST' });
     const cmd = await claim(sandboxId, 'sandbox.stop');
     await stopped(sandboxId, cmd, { memorySaved: false });

@@ -7,8 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -63,23 +68,33 @@ func (m *Mount) Commit(ctx context.Context, g Guest, o CommitOpts) (CommitResult
 	if m.st.ReadOnly {
 		return CommitResult{}, ErrReadOnly
 	}
+	if m.reopened.Load() || m.gone.Load() {
+		// Its loop is stopping or gone: a waiter queued now would wait for
+		// its ctx.
+		return CommitResult{}, ErrClosed
+	}
 	if g != nil {
 		m.d.setGuest(g)
 	}
 	w := &commitWaiter{opts: o, ctx: ctx, at: time.Now(), done: make(chan commitOutcome, 1)}
+	release := m.yieldRetries() // a background try retrying does not hold this one up
 	select {
 	case m.commitCh <- w:
 	case <-ctx.Done():
+		release()
 		return CommitResult{}, ctx.Err()
 	case <-m.stopCh:
+		release()
 		return CommitResult{}, ErrClosed
 	}
 	var r commitOutcome
 	select {
 	case r = <-w.done:
 	case <-ctx.Done():
+		release()
 		return CommitResult{}, ctx.Err()
 	}
+	release()
 	if r.err != nil || !o.WaitMerge || (r.res.Outcome != "queued" && len(m.pendingJobs()) == 0) {
 		return r.res, r.err
 	}
@@ -136,9 +151,10 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 	thaw = func(thawGuest bool) {
 		defer m.freezeMu.Unlock()
 		if thawGuest {
-			tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			tctx, cancel := context.WithTimeout(context.Background(), thawTimeout)
 			defer cancel()
 			if terr := g.Thaw(tctx, m.st.SandboxID, m.device.Serial); terr != nil {
+				m.thawTimedOut(terr)
 				log.Printf("[vold] %s thaw after pause: %v (the guest watchdog thaws it)", m.key(), terr)
 			}
 			m.lastThaw.Store(time.Now().UnixNano())
@@ -157,9 +173,25 @@ func (m *Mount) AwaitFlushed(ctx context.Context) (CommitResult, error) {
 	if m.st.ReadOnly {
 		return CommitResult{Outcome: "noop", HeadCommitID: m.BaseRef().CommitID, Ref: ptr(m.BaseRef())}, nil
 	}
-	m.commitMu.Lock()
+	// The wait for a background try's retries ends with them, and the wait
+	// for commitMu with ctx: a stop's flush is not held past its deadline.
+	release := m.yieldRetries()
+	err := m.lockCommit(ctx)
+	release()
+	if err != nil {
+		return CommitResult{}, err
+	}
 	defer m.commitMu.Unlock()
-	return m.drainFrozen(ctx)
+	// Checked under commitMu: a caller that waited out the try in flight
+	// must not start another on a Mount a reopen took over, or one whose
+	// caller gave up meanwhile.
+	if m.reopened.Load() {
+		return CommitResult{}, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return CommitResult{}, err
+	}
+	return m.drainFrozen(withRetryScope(ctx, retryScope{waited: true}))
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -311,7 +343,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		m.cleanCut.Store(t0.UnixNano())
 	}
 	tSwitched := time.Since(t0)
-	tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	tctx, cancel := context.WithTimeout(context.Background(), thawTimeout)
 	terr := g.Thaw(tctx, m.st.SandboxID, m.device.Serial)
 	cancel()
 	m.lastThaw.Store(time.Now().UnixNano())
@@ -321,6 +353,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 			tFrozen.Round(time.Millisecond), (tSwitched - tFrozen).Round(time.Millisecond), (pause - tSwitched).Round(time.Millisecond))
 	}
 	if terr != nil {
+		m.thawTimedOut(terr)
 		log.Printf("[vold] %s thaw: %v (the guest watchdog thaws it)", m.key(), terr)
 	}
 	if e != nil {
@@ -342,9 +375,30 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 // leftover: it is thawed and, while the caller still waits, frozen again.
 //
 // That thaw may time out too, and then it can still be queued in the guest,
-// where it would end the next freeze while its epoch is switched. Until a
-// thaw has answered (thawUnconfirmed), every freeze first sends one more and
-// is not sent unless that thaw answers: the guest took the queued one first.
+// where it would end the next freeze while its epoch is switched. So may the
+// thaw that ends a commit's or a pause's freeze, and a refreeze (below) would
+// keep that freeze for the next commit and answer at once, with the old thaw
+// still to come. Until a thaw has answered (thawUnconfirmed), every freeze
+// first sends one more and is not sent unless that thaw answers: the guest
+// took the queued one first.
+//
+// A guest with the refreeze op (GuestRefreezer) gets each freeze tagged
+// with an id of this call's own. A freeze that runs out of time under a
+// sustained writer is still writing back in the guest, and thawing it once
+// it lands threw that writeback away (the retry froze and wrote back again,
+// and timed out the same way). A refreeze naming that id is sent instead,
+// once: it waits in the guest behind that freeze and answers when it has
+// frozen, and the commit goes on with it. Only when that fails too, or the
+// caller has gone, or the agent does not answer at all (guestAnswers), is
+// the guest thawed. The guest keeps only the freeze the refreeze names: one
+// it holds from anything else (a pause, an earlier commit, another vold
+// process) may have a thaw still queued that this Mount never saw, and is
+// refused "already frozen" and thawed as above.
+//
+// The thaws here are bounded by the caller's deadline, with a floor of
+// thawTimeout: a pause's budget is PauseFreezeTimeout, and a thaw
+// that waited GuestFreezeTimeout would outlast the stop that asked for it.
+// A thaw cut short stays unconfirmed.
 //
 // A replica's freeze is the host's FIFREEZE. hostFreezer bounds it and thaws
 // a late one itself, and a FITHAW waits on a stuck FIFREEZE with no limit,
@@ -354,30 +408,89 @@ func (m *Mount) freezeGuest(ctx context.Context, g Guest, hold time.Duration) er
 		return g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
 	}
 	if m.thawUnconfirmed {
-		if terr := m.thawAfterFailedFreeze(g, errors.New("an earlier thaw never answered")); terr != nil {
+		if terr := m.thawAfterFailedFreeze(ctx, g, errors.New("an earlier thaw never answered")); terr != nil {
 			return fmt.Errorf("an earlier thaw of this volume may still be queued in the guest: %w", terr)
 		}
 	}
-	err := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
+	// Nothing sent yet, so nothing to thaw.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	freeze := g.Freeze
+	rf, refreeze := g.(GuestRefreezer)
+	var id string
+	if refreeze = refreeze && m.guestHas(GuestRefreezeCap); refreeze {
+		id = newFreezeID()
+		freeze = func(ctx context.Context, sb, serial string, hold time.Duration) error {
+			return rf.Refreeze(ctx, sb, serial, hold, id)
+		}
+	}
+	t0 := time.Now()
+	err := freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
 	if err == nil {
 		return nil
 	}
-	if terr := m.thawAfterFailedFreeze(g, err); terr != nil || !strings.Contains(err.Error(), "already frozen") || ctx.Err() != nil {
+	if refreeze && isTimeout(err) && ctx.Err() == nil && m.guestAnswers(ctx, g) {
+		log.Printf("[vold] %s freeze: no answer in %s (%v); waiting for the guest's write-back to end", m.key(), time.Since(t0).Round(time.Millisecond), err)
+		if err = freeze(ctx, m.st.SandboxID, m.device.Serial, hold); err == nil {
+			log.Printf("[vold] %s freeze: frozen after %s", m.key(), time.Since(t0).Round(time.Millisecond))
+			return nil
+		}
+	}
+	if terr := m.thawAfterFailedFreeze(ctx, g, err); terr != nil || !strings.Contains(err.Error(), "already frozen") || ctx.Err() != nil {
 		return err
 	}
 	log.Printf("[vold] %s freeze: thawed a freeze left from an earlier attempt; freezing again", m.key())
 	if err = g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold); err != nil {
-		_ = m.thawAfterFailedFreeze(g, err)
+		_ = m.thawAfterFailedFreeze(ctx, g, err)
 	}
 	return err
 }
 
+// thawTimeout bounds the thaw that ends a freeze the host still holds: the
+// guest has nothing queued ahead of it. It is also the least a thaw after a
+// failed freeze is given, whatever the caller has left.
+const thawTimeout = 5 * time.Second
+
+// newFreezeID tags one freezeGuest call's freezes (GuestRefreezer).
+func newFreezeID() string { return fmt.Sprintf("%016x", rand.Uint64()) }
+
+// guestAnswers reports whether the guest's agent answers a call that waits
+// on no freeze (its caps). A freeze that timed out behind write-back leaves
+// the agent answering; one that timed out because the agent is stalled (a
+// guest still resuming, starved of CPU) does not, and a refreeze would only
+// wait out GuestFreezeTimeout again before the thaw, with freezeMu and
+// commitMu held all the while.
+func (m *Mount) guestAnswers(ctx context.Context, g Guest) bool {
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if _, err := g.Caps(cctx, m.st.SandboxID); err != nil {
+		log.Printf("[vold] %s freeze: the guest agent does not answer (%v); thawing instead of waiting", m.key(), err)
+		return false
+	}
+	return true
+}
+
+// thawTimedOut notes a thaw that ended a freeze and timed out: it may still
+// be queued in the guest (see freezeGuest). Callers hold freezeMu.
+func (m *Mount) thawTimedOut(err error) {
+	if isTimeout(err) && !m.replica() {
+		m.thawUnconfirmed = true
+	}
+}
+
 // thawAfterFailedFreeze ends whatever a failed freeze may have left frozen in
-// the guest. It waits as long again as the freeze did: in the guest it
-// queues behind that freeze's syncfs and FIFREEZE. A thaw that times out
-// sets thawUnconfirmed; one that answers clears it. Callers hold freezeMu.
-func (m *Mount) thawAfterFailedFreeze(g Guest, ferr error) error {
-	tctx, cancel := context.WithTimeout(context.Background(), GuestFreezeTimeout)
+// the guest. It waits as long again as the freeze did (in the guest it
+// queues behind that freeze's syncfs and FIFREEZE), but no longer than the
+// caller has left, with a floor of thawTimeout so a freeze sent just
+// before the caller's deadline is still thawed. A thaw that times out sets
+// thawUnconfirmed; one that answers clears it. Callers hold freezeMu.
+func (m *Mount) thawAfterFailedFreeze(ctx context.Context, g Guest, ferr error) error {
+	wait := GuestFreezeTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		wait = min(wait, max(time.Until(dl), thawTimeout))
+	}
+	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 	defer cancel()
 	t0 := time.Now()
 	err := g.Thaw(tctx, m.st.SandboxID, m.device.Serial)
@@ -575,6 +688,9 @@ func (m *Mount) guestHas(c string) bool {
 func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, err error) {
 	m.commitMu.Lock()
 	defer m.commitMu.Unlock()
+	if m.reopened.Load() {
+		return CommitResult{}, ErrClosed
+	}
 	m.switchMu.Lock()
 	switched := sync.OnceFunc(m.switchMu.Unlock)
 	defer switched()
@@ -611,6 +727,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		return res, stuck
 	}
 	t0 := time.Now()
+	enterStage(ctx, "freeze")
 	if !o.cadenceCommit() && !o.NoFreeze && !o.Unmounted && !m.closed.Load() {
 		// A cadence commit never runs under a hold; this one (a sync's, an
 		// API call's) does, so it lets a change-log step in progress end
@@ -677,6 +794,29 @@ type commitIntent struct {
 	done    chan struct{}
 	in      Intent
 	err     error
+	// final is called with an answer that ends the commit for good
+	// (finalAnswer), from the first BeginIntent or a renewal.
+	final func(error)
+	// submitting: the head CAS is in flight and may already have landed.
+	// A renewal's answer no longer ends the try; SubmitCommit's own answer
+	// says what became of it.
+	submitting atomic.Bool
+}
+
+// finalAnswer reports a control plane answer to a commit's intent that no
+// retry of the commit changes: the volume was deleted (404
+// volume_not_found) or this mount generation is no longer the writer (409
+// mount_fenced). These are the two final refusals beginIntent's route sends
+// (apps/api hostApi.ts hostBeginIntent); a mount that only ended
+// (mount_ended, the drive log's answer) still commits what it holds.
+func finalAnswer(err error) bool {
+	return err != nil && (volumeGone(err) || mountFenced(err))
+}
+
+func (ci *commitIntent) answered(err error) {
+	if ci.final != nil && finalAnswer(err) && !ci.submitting.Load() {
+		ci.final(err)
+	}
 }
 
 func (ci *commitIntent) begin(ctx context.Context, cp CPClient, r IntentReq) {
@@ -685,6 +825,7 @@ func (ci *commitIntent) begin(ctx context.Context, cp CPClient, r IntentReq) {
 		go func() {
 			defer close(ci.done)
 			ci.in, ci.err = cp.BeginIntent(ctx, r)
+			ci.answered(ci.err)
 		}()
 	})
 }
@@ -736,6 +877,10 @@ func (ci *commitIntent) keep(ctx context.Context, cp CPClient, r IntentReq) func
 			in, err := cp.BeginIntent(ctx, r)
 			if err != nil {
 				log.Printf("[vold] commit %s: renew intent: %v", r.CommitID, err)
+				if finalAnswer(err) {
+					ci.answered(err)
+					return
+				}
 				continue
 			}
 			if in.LeaseExpiresAt == lease {
@@ -750,12 +895,238 @@ func (ci *commitIntent) keep(ctx context.Context, cp CPClient, r IntentReq) func
 // intentRenewFloor spaces intent renewals (and their retries) at least this far apart.
 var intentRenewFloor = 30 * time.Second
 
+// A try's intent and submit that fail transiently are sent again in place:
+// by then the try has composed, indexed and stored everything, and failing
+// it over one 503 of a busy or redeploying control plane made the next try
+// do all of that again. Both calls are idempotent on the commit id (the
+// intent renews; a commit already recorded answers as it did).
+//
+// The waits start at cpRetryFirst and double to cpRetryMax, jittered; the
+// wait the control plane asked for is a floor under them, never a
+// replacement, so a shedding control plane sees each mount slow down. The
+// schedule belongs to the commit, not the try: a later try of the same
+// commit id picks it up where the last one left it, and the retries end
+// cpRetryBudget after the commit's first transient failure. A commit still
+// failing past that sends each call once per try, at the loop's backoff.
+//
+// commitMu stays held meanwhile, and a round trip is no progress to
+// commitStall, so the budget is what bounds that hold: a retried call runs
+// under the budget's deadline too. A try someone waits on (a stop's flush,
+// an explicit or final commit) retries for cpRetryWaitBudget at most, and a
+// background try's retries end as soon as someone waits for commitMu or for
+// the loop (yieldRetries), its context ends or the mount's loop stops.
+// (Variables for tests.)
+var (
+	cpRetryFirst      = 2 * time.Second
+	cpRetryMax        = 15 * time.Second
+	cpRetryBudget     = 2 * time.Minute
+	cpRetryWaitBudget = 10 * time.Second
+)
+
+// cpTransient reports a failed control plane call that may succeed sent
+// again: no answer (a network error, the client's timeout), or 502, 503,
+// 504 or 429 whatever the code (overloaded, unavailable, shutting_down,
+// merge_pending). Any other answer is final: a 4xx (volume_not_found,
+// mount_fenced, index_required, a refusal) or a 500. So is a bare context
+// error: the call never left, the try's own context having ended.
+func cpTransient(err error) bool {
+	switch httpStatus(err) {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusTooManyRequests:
+		return true
+	case 0:
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return true
+		}
+		var ne net.Error
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return false
+		}
+		return errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF)
+	}
+	return false
+}
+
+// cpRetryAfter is the wait a failed call's answer asked for, or 0.
+func cpRetryAfter(err error) time.Duration {
+	var r interface{ RetryAfter() time.Duration }
+	if errors.As(err, &r) {
+		return r.RetryAfter()
+	}
+	return 0
+}
+
+type retryScopeKey struct{}
+
+// retryScope is what a try's control plane retries end with (cpRetry).
+type retryScope struct {
+	stop   <-chan struct{} // the mount's loop stopping; nil outside the loop
+	waited bool            // someone waits on this try: cpRetryWaitBudget
+	yield  bool            // a background try: its retries end for a waiter
+}
+
+func withRetryScope(ctx context.Context, s retryScope) context.Context {
+	return context.WithValue(ctx, retryScopeKey{}, s)
+}
+
+// cpRetryState is the retry schedule of the newest commit id that needed
+// one, kept across its tries. Under commitMu.
+type cpRetryState struct {
+	commitID string
+	first    time.Time     // the commit's first transient failure
+	wait     time.Duration // the next wait, before jitter
+}
+
+// yieldRetries ends a background try's control plane retries for a caller
+// about to wait on it; the caller calls the result once done waiting.
+func (m *Mount) yieldRetries() func() {
+	m.retryYield.Add(1)
+	select {
+	case m.retryKick() <- struct{}{}:
+	default:
+	}
+	return func() { m.retryYield.Add(-1) }
+}
+
+func (m *Mount) retryKick() chan struct{} {
+	m.retryKickOnce.Do(func() { m.retryKickCh = make(chan struct{}, 1) })
+	return m.retryKickCh
+}
+
+// lockCommit takes commitMu, or gives up when ctx ends first.
+func (m *Mount) lockCommit(ctx context.Context) error {
+	if m.commitMu.TryLock() {
+		return nil
+	}
+	t := time.NewTicker(10 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+			if m.commitMu.TryLock() {
+				return nil
+			}
+		}
+	}
+}
+
+// cpRetry sends one try's control plane calls again (see cpRetryBudget).
+// One goroutine uses it: the try's, under commitMu.
+type cpRetry struct {
+	m        *Mount
+	commitID string
+	scope    retryScope
+	first    time.Time // this try's first transient failure
+	retries  int
+}
+
+func (m *Mount) newCPRetry(ctx context.Context, commitID string) *cpRetry {
+	scope, _ := ctx.Value(retryScopeKey{}).(retryScope)
+	return &cpRetry{m: m, commitID: commitID, scope: scope}
+}
+
+// landed forgets the commit's schedule once the control plane took it.
+func (r *cpRetry) landed() {
+	if r.m.cpRetry.commitID == r.commitID {
+		r.m.cpRetry = cpRetryState{}
+	}
+	if r.retries > 0 {
+		log.Printf("[vold] %s commit %s: the control plane answered after %d retries in %s", r.m.key(), r.commitID, r.retries, time.Since(r.first).Round(time.Millisecond))
+	}
+}
+
+// do sends fn again while err, its last failure, is transient and the
+// budget lasts, and returns its last error: the control plane's last
+// answer, so the loop's handling of a final one is unchanged.
+func (r *cpRetry) do(ctx context.Context, what string, err error, fn func(context.Context) error) error {
+	var kick chan struct{}
+	if r.scope.yield {
+		kick = r.m.retryKick()
+	}
+	key := r.m.key()
+	for err != nil && cpTransient(err) && ctx.Err() == nil {
+		now := time.Now()
+		s := &r.m.cpRetry
+		if s.commitID != r.commitID {
+			*s = cpRetryState{commitID: r.commitID}
+		}
+		if s.first.IsZero() {
+			s.first, s.wait = now, cpRetryFirst
+		}
+		if r.first.IsZero() {
+			r.first = now
+		}
+		end := s.first.Add(cpRetryBudget)
+		if r.scope.waited {
+			end = minTime(end, r.first.Add(cpRetryWaitBudget))
+		}
+		if d, ok := ctx.Deadline(); ok {
+			end = minTime(end, d)
+		}
+		pause := s.wait/2 + rand.N(s.wait/2+1)
+		if a := cpRetryAfter(err); a > 0 {
+			pause = max(pause, a+rand.N(a/4+1))
+		}
+		pause = min(pause, cpRetryMax)
+		s.wait = min(2*s.wait, cpRetryMax)
+		if r.scope.yield && r.m.retryYield.Load() > 0 {
+			log.Printf("[vold] %s commit %s: %s: %v; not retried, a caller waits", key, r.commitID, what, err)
+			return err
+		}
+		if now.Add(pause).After(end) {
+			log.Printf("[vold] %s commit %s: %s: %v; giving up after %d retries (%s since the commit's first failure)", key, r.commitID, what, err, r.retries, now.Sub(s.first).Round(time.Millisecond))
+			return err
+		}
+		r.retries++
+		log.Printf("[vold] %s commit %s: %s: %v; retry %d in %s", key, r.commitID, what, err, r.retries, pause.Round(time.Millisecond))
+		t := time.NewTimer(pause)
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return err
+			case <-r.scope.stop:
+				t.Stop()
+				return err
+			case <-kick:
+				if r.m.retryYield.Load() > 0 {
+					t.Stop()
+					log.Printf("[vold] %s commit %s: %s: retry %d dropped, a caller waits", key, r.commitID, what, r.retries)
+					return err
+				}
+			case <-t.C:
+				break wait
+			}
+		}
+		cctx, cancel := context.WithDeadline(ctx, end)
+		err = fn(cctx)
+		cancel()
+	}
+	return err
+}
+
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
 // A commit try ends once it stops making progress, not at a fixed time: a
 // large format 2 commit behind a slow catalog needed more than the flat 10
 // minutes it was given, failed at the same point on every try and started
-// over. Progress is storage work done: an S3 request answered
-// (Config.Progress) or a block composed or uploaded (parallel). A control
-// plane round trip is not, so a try stuck on one still ends at commitStall.
+// over. Progress is work done: an S3 request answered (Config.Progress), a
+// block composed or uploaded (parallel), or a unit of local commit work the
+// writer and indexer report through the same hook (a segment of the chunk
+// plan laid out, a batch of chunks resolved, a directory diffed or listed,
+// an index page built). A retry whose chunks an earlier try stored plans
+// them without one S3 request, as a warm index rescan reads none; each used
+// to count as stuck. A control plane round trip is not progress, so a try
+// stuck on one still ends at commitStall, as does one behind a wedged
+// pt-volfs or image read: only completed units count.
 //
 // commitCap bounds a try that keeps progressing. Nothing that waits for a
 // commit counted on the old 10 minutes: every caller of Commit and Flush
@@ -766,10 +1137,21 @@ var intentRenewFloor = 30 * time.Second
 // resubmit, a discarding close), and only while that try progresses: a
 // stuck one still frees them at commitStall. The intent lease (2 h unless
 // configured) outlasts the cap, and keep renews a shorter one.
+//
+// commitCap also bounds how long a try trusts a pack it claimed: a pack is
+// taken as live for up to volimg.PackTrustedFor after S3 last touched it,
+// and the head CAS lands up to commitCap later. The sweep keeps a dropped
+// pack in its trash for at least gcTrashFloor, so the sum must stay below
+// it (TestCommitCapKeepsTheGCMargin): a longer cap, or a Known set that
+// outlives one process, needs the claim refreshed first.
 var (
 	commitStall = 10 * time.Minute
 	commitCap   = 90 * time.Minute
 )
+
+// gcTrashFloor is the least time the control plane's sweep keeps a pack in
+// trash before deleting it (VOL_GC_TRASH_HOURS, floored at 48).
+const gcTrashFloor = 48 * time.Hour
 
 var (
 	errCommitStalled = errors.New("vold: commit stalled")
@@ -785,6 +1167,17 @@ func progressed(ctx context.Context) {
 	}
 }
 
+type stageKey struct{}
+
+// enterStage records the stage a commit try's own line of work is in from
+// now on (freeze, replay, compose, index, chunks, upload, submit), so a
+// stall names where it stopped, not where it last progressed.
+func enterStage(ctx context.Context, name string) {
+	if p, ok := ctx.Value(stageKey{}).(*atomic.Pointer[string]); ok {
+		p.Store(&name)
+	}
+}
+
 // commitCtx is one commit try's context: cancelled with errCommitStalled
 // once commitStall passes without progress, and with errCommitCap at
 // commitCap. The returned func releases it.
@@ -796,6 +1189,8 @@ func (d *Daemon) commitCtx(parent context.Context) (context.Context, func()) {
 	last.Store(time.Now().UnixNano())
 	note := func() { last.Store(time.Now().UnixNano()) }
 	ctx = context.WithValue(ctx, progressKey{}, note)
+	var stage atomic.Pointer[string]
+	ctx = context.WithValue(ctx, stageKey{}, &stage)
 	if d.cfg.Progress != nil {
 		ctx = d.cfg.Progress(ctx, note)
 	}
@@ -813,7 +1208,11 @@ func (d *Daemon) commitCtx(parent context.Context) (context.Context, func()) {
 			}
 			idle := time.Since(time.Unix(0, last.Load()))
 			if idle >= stall {
-				cancel(fmt.Errorf("%w: no storage progress in %s", errCommitStalled, stall))
+				where := "commit"
+				if s := stage.Load(); s != nil {
+					where = *s
+				}
+				cancel(fmt.Errorf("%w: no progress in %s for %s", errCommitStalled, where, stall))
 				return
 			}
 			t.Reset(stall - idle)
@@ -845,7 +1244,17 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	st := m.snapshotState()
 	res := CommitResult{CommitID: e.commitID, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}
 	m.setEpochState(e.id, epUploading)
+	// A final answer to the intent (finalAnswer) ends the try at once: the
+	// wave it would otherwise finish first (compose, index, every block and
+	// chunk) can never land, and on a large mount it is what the try spends
+	// its memory and time on. The loop acts on the answer (retires a closed
+	// mount, stops committing an open one).
+	ctx, abort := context.WithCancelCause(ctx)
+	defer abort(nil)
 	fail := func(err error) (CommitResult, error) {
+		if c := context.Cause(ctx); finalAnswer(c) && !finalAnswer(err) {
+			err = fmt.Errorf("%w (control plane: %w)", err, c)
+		}
 		m.setEpochState(e.id, epFrozen)
 		m.noteFailure(err)
 		return res, err
@@ -854,6 +1263,12 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		m.mergeDown(e, m.ls.Load().base)
 		_ = m.saveState()
 		res.Outcome, res.HeadCommitID, res.Ref = "noop", st.BaseCommitID, ptr(st.BaseRef)
+		if m.closed.Load() {
+			// An empty epoch can be the last one a closed mount holds: an
+			// earlier landing reported it unflushed, and nothing lands after
+			// this one to say it is done.
+			go m.reportClosed()
+		}
 		return res, nil
 	}
 	cp := m.d.cfg.CP
@@ -885,7 +1300,10 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// The inline commit: metadata rides in the head CAS instead of an S3
 	// wave of its own, and the intent is lazy.
 	inline := st.Policy.InlineMeta && metaCP != nil
-	intent := &commitIntent{done: make(chan struct{})}
+	intent := &commitIntent{done: make(chan struct{}), final: func(err error) {
+		log.Printf("[vold] %s commit %s: the control plane's answer is final, ending the try: %v", m.key(), e.commitID, err)
+		abort(err)
+	}}
 	intentReq := IntentReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, BaseCommitID: st.BaseCommitID, Generation: st.Generation}
 	if !inline && !e.carrier {
 		// The intent is taken while the blocks hash and upload; only the
@@ -920,6 +1338,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	}()
 	base := m.ls.Load().base
 	if e.crash && e.replay == nil && m.d.cfg.Journal != nil {
+		enterStage(ctx, "replay")
 		// Only ever a VM that is down (freezeSwitch): the replay becomes part
 		// of the base once this commit lands.
 		pin := &layerSet{frozen: []*epoch{e}, base: base}
@@ -955,9 +1374,30 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	chunked := st.Policy.Format >= FormatChunked && m.d.cfg.Chunks != nil
 	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && !chunked
 	org := st.OrgID
+	// One hold of the host's commit memory for the try: what the index
+	// build keeps past its walk and what the chunk write plans stay charged
+	// until the wave ends, so the large commits of every mount (and the
+	// frozen ones recovery resumes together) take the pool in turn
+	// (ErrWalkBusy, retried) instead of all at once. It is taken before
+	// compose: a try the pool cannot hold (its blocks' chunk plan, or what
+	// its last try needed) is refused before it reads anything.
+	if e.holdSince.IsZero() {
+		e.holdSince = t0
+	}
+	hreq := HoldReq{Since: e.holdSince, Need: e.holdNeed}
+	if chunked {
+		hreq.Blocks = len(dirty)
+	}
+	hctx, release, herr := m.d.hold(ctx, hreq)
+	if herr != nil {
+		return failIntent(herr)
+	}
+	releaseHold := func() { e.holdNeed = max(e.holdNeed, release()) }
+	defer releaseHold()
 
 	// 1. Compose and hash every dirty block locally (into L1). A block the
 	// write-behind already stored, and not written since, is taken as is.
+	enterStage(ctx, "compose")
 	newMap := base.Clone()
 	reused := make([]bool, len(dirty))
 	var nReused atomic.Int64
@@ -1047,6 +1487,20 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// without one and the index follows (asyncindex.go).
 	async := m.asyncIndexOK(st, e, chunked, adoptSent)
 	indexPending := false
+	// What this try builds is kept should it fail, for the next try of the
+	// same epoch over the same base (idxkeep.go); idxStored is the index
+	// objects stored so far, across those tries.
+	idxKey := keptIndexKey(e, imageSha, st.BaseCommitID, st.BaseRef, adoptSent, st.Policy.DriveLog, chunked)
+	idxStored := e.keptStored(idxKey)
+	idxBuilt, landed := false, false
+	defer func() {
+		if landed {
+			e.dropIndex()
+		} else if idxBuilt {
+			e.keepIndex(m.dir, idxKey, idx, idxStored)
+		}
+	}()
+	enterStage(ctx, "index")
 	idxErr := func() error {
 		defer func() { tIndex = time.Since(t0) }()
 		if imageSha == st.BaseRef.ImageSha && !e.carrier {
@@ -1073,15 +1527,22 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		if e.carrier {
 			pin = &layerSet{base: base}
 		}
-		err := safely(func() error {
-			var berr error
-			idx, berr = m.d.cfg.Index.Build(ctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
-				Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
-				Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked})
-			return berr
-		})
-		if err != nil {
-			return fmt.Errorf("index: %w", err)
+		if kept, k, ok := e.keptIndex(idxKey); ok {
+			idx = kept
+			log.Printf("[vold] %s commit %s: index kept from the try %s ago (%d pages); not built again",
+				m.key(), e.commitID, time.Since(k.at).Round(time.Second), k.pages)
+		} else {
+			err := safely(func() error {
+				var berr error
+				idx, berr = m.d.cfg.Index.Build(hctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
+					Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
+					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked})
+				return berr
+			})
+			if err != nil {
+				return fmt.Errorf("index: %w", err)
+			}
+			idxBuilt = true
 		}
 		indexSha = sum(idx.Root).String()
 		logical, files = idx.LogicalBytes, idx.FileCount
@@ -1090,20 +1551,25 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	}()
 	var chunkRes ChunkedResult
 	var tChunks time.Duration
+	enterStage(ctx, "upload")
 	if chunked && idxErr == nil {
+		enterStage(ctx, "chunks")
 		// Beside the map and index uploads: the commit is invisible until
-		// the head CAS, so their order is free.
+		// the head CAS, so their order is free. The writer takes the files
+		// over: nothing after it reads them, and a commit of millions of
+		// files holds them for as long as it chunks.
 		wg.Add(1)
-		go func() {
+		go func(files []FileExtents) {
 			defer wg.Done()
 			defer func() { tChunks = time.Since(t0) }()
 			var err error
-			chunkRes, err = m.writeChunked(ctx, e, base, newMap, dirty, idx.Files)
+			chunkRes, err = m.writeChunked(hctx, e, base, newMap, dirty, files)
 			if err != nil {
 				err = fmt.Errorf("chunked blocks: %w", err)
 			}
 			errs <- err
-		}()
+		}(idx.Files)
+		idx.Files = nil
 	}
 	if idxErr == nil && st.Policy.DriveLog && !e.carrier && e.logEarly != indexSha {
 		// The entries a receiver applies from the entry alone (a small
@@ -1128,6 +1594,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		wg.Wait()
 		m.d.commitUploads.Add(-1)
 		uploading = false
+		landed = true
 		m.adoptSettled(adoptSent, idx.Adopted)
 		res.Outcome, res.HeadCommitID, res.Ref = "noop", st.BaseCommitID, ptr(st.BaseRef)
 		return res, nil
@@ -1143,23 +1610,48 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			}
 		}
 		if idx.Root != nil && !idx.RootStored {
+			// An index page or root an earlier try stored goes up once. The
+			// store's known set already skips most such pages; index.bin,
+			// a commit file, it does not.
 			for _, p := range idx.Pages {
-				objs = append(objs, MetaObject{Kind: MetaIdx, Sha: sum(p).String(), Body: p})
+				if sha := sum(p).String(); !idxStored.fresh(sha) {
+					objs = append(objs, MetaObject{Kind: MetaIdx, Sha: sha, Body: p})
+				}
 			}
-			objs = append(objs, MetaObject{Kind: MetaIndex, Sha: indexSha, Body: idx.Root})
+			if !idxStored.fresh(indexSha) {
+				objs = append(objs, MetaObject{Kind: MetaIndex, Sha: indexSha, Body: idx.Root})
+			}
 		}
 		if inline && metaFits(objs) {
 			meta = objs
 		} else if len(objs) > 0 {
+			// The upload owns the pages now, and lets each go once stored:
+			// a commit of millions of paths encodes gigabytes of them, and
+			// held here they outlived their upload by the whole chunk write.
+			// A built index is kept for a retry first (spilled to disk past
+			// idxKeepMemMax): a retry must never reuse it without its pages.
+			if idxBuilt {
+				e.keepIndex(m.dir, idxKey, idx, idxStored)
+			}
+			idx.Pages = nil
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				defer func() { tMeta = time.Since(t0) }()
-				errs <- m.d.uploadMeta(ctx, org, st.VolumeID, e.commitID, objs)
+				errs <- m.d.uploadMetaNoting(ctx, org, st.VolumeID, e.commitID, objs, func(o MetaObject) {
+					if o.Kind == MetaIdx || o.Kind == MetaIndex {
+						idxStored.note(o.Sha)
+					}
+				})
 			}()
 		}
 	}
 	wg.Wait()
+	// Nothing after the wave charges the hold, and what it counted (the
+	// pages, the chunk plan) is let go: the control plane's answer, which
+	// a blip can stretch to minutes, does not keep the host's other large
+	// commits waiting.
+	releaseHold()
 	close(errs)
 	m.d.commitUploads.Add(-1)
 	uploading = false
@@ -1213,7 +1705,19 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			req.Meta, meta = nil, nil
 		}
 	}
+	enterStage(ctx, "submit")
 	intentID, ierr := intent.wait()
+	cpr := m.newCPRetry(ctx, e.commitID)
+	if ierr != nil {
+		// The intent's own goroutine is done (wait), and its renewals stop
+		// at its error: this is the only BeginIntent of the commit in
+		// flight. What it opens is submitted at once, inside its lease.
+		ierr = cpr.do(ctx, "begin intent", ierr, func(ctx context.Context) error {
+			in, err := cp.BeginIntent(ctx, intentReq)
+			intentID = in.IntentID
+			return err
+		})
+	}
 	tIntent := time.Since(t0)
 	if ierr != nil {
 		m.d.dropMetaPending(e.commitID)
@@ -1231,8 +1735,17 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	stats.RemovedCopies = idx.Removed
 	req.Stats = stats
 	tCAS0 := time.Now()
+	intent.submitting.Store(true)
 	resp, err := cp.SubmitCommit(ctx, req)
+	err = cpr.do(ctx, "submit commit", err, func(ctx context.Context) error {
+		var serr error
+		resp, serr = cp.SubmitCommit(ctx, req)
+		return serr
+	})
 	tCAS := time.Since(tCAS0)
+	if err == nil {
+		cpr.landed()
+	}
 	if err != nil {
 		m.d.dropMetaPending(e.commitID)
 		if indexPending && indexRequired(err) {
@@ -1323,6 +1836,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		tIndex.Round(time.Millisecond), tBlocks.Round(time.Millisecond), tMeta.Round(time.Millisecond), tWave.Round(time.Millisecond),
 		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond))
 	res.Ref = &ref
+	landed = true
 	m.adoptSettled(adoptSent, idx.Adopted)
 	if st.Policy.DriveLog && resp.Outcome != "noop" && len(idx.LogChanges) > 0 {
 		if len(req.PendingBlocks) > 0 {
@@ -1344,13 +1858,16 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 // persistBase writes base.bin and its tag behind a commit. A write that a
 // later commit (or makeDurable, or retire) overtook is skipped.
 func (m *Mount) persistBase(img *ImageMap, imageSha string) {
+	if m.superseded.Load() {
+		return
+	}
 	gen := m.baseGen.Add(1)
 	m.baseWG.Add(1)
 	go func() {
 		defer m.baseWG.Done()
 		m.baseMu.Lock()
 		defer m.baseMu.Unlock()
-		if m.baseGen.Load() != gen {
+		if m.baseGen.Load() != gen || m.superseded.Load() {
 			return
 		}
 		if err := writeBase(m.dir, img, imageSha, false); err != nil {
@@ -1372,39 +1889,70 @@ func metaFits(objs []MetaObject) bool {
 	return n <= InlineMetaMaxBytes
 }
 
-// uploadMeta stores metadata objects in S3, all at once: image.json and
-// index.bin in the commit's directory, map segments and index pages by sha.
+// uploadMeta stores metadata objects in S3: image.json and index.bin in the
+// commit's directory, map segments and index pages by sha, Parallelism at a
+// time (one goroutine each held every page of a large commit twice: each
+// encoded its copy before waiting for a slot in the store). It drops each
+// object's body once stored (objs[i].Body = nil): no caller reads them
+// after the upload, and the index pages of a large commit are gigabytes.
 func (d *Daemon) uploadMeta(ctx context.Context, org, volumeID, commitID string, objs []MetaObject) error {
+	return d.uploadMetaNoting(ctx, org, volumeID, commitID, objs, nil)
+}
+
+// uploadMetaNoting is uploadMeta calling stored (when set) for each object
+// stored (before its body is dropped). An index page or root is sent again on a transient
+// failure (putIndexObject).
+func (d *Daemon) uploadMetaNoting(ctx context.Context, org, volumeID, commitID string, objs []MetaObject, stored func(MetaObject)) error {
 	if len(objs) == 0 {
 		return nil
 	}
 	errc := make(chan error, len(objs))
+	next := make(chan int)
 	var wg sync.WaitGroup
-	for _, o := range objs {
+	for w := 0; w < min(len(objs), max(d.cfg.Parallelism, 1)); w++ {
 		wg.Add(1)
-		go func(o MetaObject) {
+		go func() {
 			defer wg.Done()
-			var err error
-			switch o.Kind {
-			case MetaImage:
-				err = d.cfg.Objects.PutCommitFile(ctx, org, volumeID, commitID, "image.json", o.Body)
-			case MetaIndex:
-				err = d.cfg.Objects.PutCommitFile(ctx, org, volumeID, commitID, "index.bin", o.Body)
-			case MetaMaps:
-				_, err = d.cfg.Objects.PutMap(ctx, org, o.Body)
-			case MetaIdx:
-				err = d.cfg.Objects.PutIdx(ctx, org, o.Body)
-			default:
-				err = fmt.Errorf("unknown metadata kind %q", o.Kind)
+			for i := range next {
+				if err := d.putMeta(ctx, org, volumeID, commitID, objs[i]); err != nil {
+					errc <- err
+				} else if stored != nil {
+					stored(objs[i])
+				}
+				objs[i].Body = nil
 			}
-			if err != nil {
-				errc <- fmt.Errorf("put %s %s: %w", o.Kind, o.Sha, err)
-			}
-		}(o)
+		}()
 	}
+	for i := range objs {
+		next <- i
+	}
+	close(next)
 	wg.Wait()
 	close(errc)
 	return <-errc
+}
+
+// putMeta stores one metadata object.
+func (d *Daemon) putMeta(ctx context.Context, org, volumeID, commitID string, o MetaObject) error {
+	var err error
+	switch o.Kind {
+	case MetaImage:
+		err = d.cfg.Objects.PutCommitFile(ctx, org, volumeID, commitID, "image.json", o.Body)
+	case MetaIndex:
+		err = putIndexObject(ctx, func(ctx context.Context) error {
+			return d.cfg.Objects.PutCommitFile(ctx, org, volumeID, commitID, "index.bin", o.Body)
+		})
+	case MetaMaps:
+		_, err = d.cfg.Objects.PutMap(ctx, org, o.Body)
+	case MetaIdx:
+		err = putIndexObject(ctx, func(ctx context.Context) error { return d.cfg.Objects.PutIdx(ctx, org, o.Body) })
+	default:
+		err = fmt.Errorf("unknown metadata kind %q", o.Kind)
+	}
+	if err != nil {
+		return fmt.Errorf("put %s %s: %w", o.Kind, o.Sha, err)
+	}
+	return nil
 }
 
 // composeBlock builds one dirty block (base plus the epoch's units) in buf,
@@ -1727,6 +2275,9 @@ func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool, onl
 // the parked job, so one that held less (an image the mount was given
 // before that commit) would replace the side commit with part of it.
 func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (string, error) {
+	if m.reopened.Load() {
+		return "", ErrClosed // the reopen's Mount follows the job
+	}
 	st := m.snapshotState()
 	tags := map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "jobId": failed.JobID, "commitId": failed.CommitID}
 	if failed.Resubmits >= maxResubmits || m.d.cfg.Objects == nil {
@@ -2024,24 +2575,41 @@ func (d *Daemon) alert(where string, err error, tags map[string]string) {
 // uncommitted data (the volume is its last commit), retrying for a while:
 // the daemon recovers before the network or the control plane may be up.
 func (d *Daemon) reportLost(mountID string, gen int) {
+	d.reportEnd(mountID, gen, MountReport{State: "lost", Generation: gen, Error: "the host restarted; uncommitted data is gone"})
+}
+
+// reportEnd sends a report that ends a mount the daemon does not serve
+// (lost), retrying for a while as reportLost does. It reports whether the
+// control plane is done with it: it took the report, refused it for good, or
+// there is no control plane to tell.
+func (d *Daemon) reportEnd(mountID string, gen int, r MountReport) bool {
 	if d.cfg.CP == nil {
-		return
+		return true
 	}
-	r := MountReport{State: "lost", Generation: gen, Error: "the host restarted; uncommitted data is gone"}
 	for i := 0; i < 60; i++ {
 		ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
 		err := d.cfg.CP.ReportMount(ctx, mountID, r)
 		cancel()
-		if err == nil || d.ctx.Err() != nil {
-			return
+		if err == nil {
+			return true
+		}
+		if st := httpStatus(err); st >= 400 && st < 500 && st != 408 && st != 429 {
+			// Refused for good (the row is no longer this host's): there is
+			// nothing left to tell.
+			log.Printf("[vold] %s/g%d: report %s refused: %v", mountID, gen, r.State, err)
+			return true
+		}
+		if d.ctx.Err() != nil {
+			return false
 		}
 		select {
 		case <-d.ctx.Done():
-			return
+			return false
 		case <-time.After(10 * time.Second):
 		}
 	}
-	log.Printf("[vold] %s/g%d: could not report the mount lost", mountID, gen)
+	log.Printf("[vold] %s/g%d: could not report the mount %s", mountID, gen, r.State)
+	return false
 }
 
 // closedReportRetry spaces the attempts of reportClosed, within
@@ -2051,9 +2619,10 @@ var (
 	closedReportBudget = 30 * time.Second
 )
 
-// reportClosed is report for a closed mount whose commit landed. Nothing else
-// tells the control plane that its drain is done (the host-agent closed it
-// and moved on), and lost, the row stays unflushed for good: the volume's
+// reportClosed is report for a closed mount whose commit landed (or whose
+// empty epoch merged down). Nothing else tells the control plane that its
+// drain is done (the host-agent closed it and moved on), and lost, the row
+// stays unflushed for good: the volume's
 // delete refuses it and the next start waits on it. So a control plane that
 // is down or failing (5xx, timeout, connection) is asked again; a refusal
 // (4xx) is final. Each attempt reports the mount as it stands then.
@@ -2113,8 +2682,18 @@ func (m *Mount) report(ctx context.Context) error {
 		r.State = "mounted"
 	case s.Unflushed:
 		r.State = "unflushed"
+	case s.Closed && !s.Clean:
+		// A landing that leaves frozen epochs still queued: the device is
+		// closed but its data is not all saved. Reported unmounted, the row
+		// ended and the volume read as settled (and could be deleted) under
+		// the uploads still running. The landing of the last one reports
+		// unmounted.
+		r.State = "unflushed"
 	case s.Closed:
 		r.State = "unmounted"
+		// Clean: what is left is thaw noise no commit takes. The control
+		// plane reads a closed mount that still holds bytes as unflushed.
+		r.DirtyBytes = 0
 	default:
 		r.State = "mounted"
 	}
@@ -2129,6 +2708,11 @@ func (m *Mount) report(ctx context.Context) error {
 
 func (m *Mount) startLoop() {
 	m.takeAdoptStash()
+	m.runLoop()
+}
+
+// runLoop starts the commit loop.
+func (m *Mount) runLoop() {
 	m.stopCh = make(chan struct{})
 	m.stopOnce = &sync.Once{}
 	m.loopDone = make(chan struct{})
@@ -2172,6 +2756,7 @@ func (m *Mount) loop() {
 		m.viewLoop()
 		return
 	}
+	stop := m.stopCh // startLoop sets it before this loop starts, and again only after it ends
 	var (
 		lastStart  time.Time
 		dirtySince time.Time
@@ -2390,7 +2975,8 @@ func (m *Mount) loop() {
 		flushAt = time.Time{}
 		batch := waiters
 		waiters = nil
-		ctx, cancel := m.d.commitCtx(m.d.lane(m.d.ctx, "c/"+m.key()))
+		scope := retryScope{stop: stop, waited: len(batch) > 0, yield: len(batch) == 0}
+		ctx, cancel := m.d.commitCtx(withRetryScope(m.d.lane(m.d.ctx, "c/"+m.key()), scope))
 		unwatch := m.watchTry(now)
 		res, err := m.runCommit(ctx, o)
 		unwatch()
@@ -2404,8 +2990,13 @@ func (m *Mount) loop() {
 		waitFrom, heldFor, behindFor = time.Time{}, 0, 0
 		if err != nil {
 			backoff = commitBackoff(backoff, treeTooLarge(err))
-			retryAt = time.Now().Add(backoff)
-			log.Printf("[vold] %s %s commit: %v (retry in %s)", m.key(), reason, err, backoff)
+			wait := backoff
+			if walkBusy(err) {
+				// Commits refused together would retry together.
+				wait += rand.N(backoff/2 + 1)
+			}
+			retryAt = time.Now().Add(wait)
+			log.Printf("[vold] %s %s commit: %v (retry in %s)", m.key(), reason, err, wait.Round(time.Millisecond))
 		} else {
 			backoff, retryAt = 0, time.Time{}
 		}
@@ -2456,7 +3047,7 @@ func (m *Mount) loop() {
 			// retrying at the backoff; the control plane holds the mount
 			// unflushed, so the sandbox's next start waits for them rather
 			// than boot without them. Said once, loudly: an operator raises
-			// the walk budget (PT_VOL_WALK_MAX_PATH_MIB) or rescues them.
+			// the walk budget (PT_VOL_WALK_MAX_MIB) or rescues them.
 			st := m.snapshotState()
 			m.d.alert("vold.mount_stranded", fmt.Errorf("a closed volume mount holds writes no commit can save (tree too large to index); they are kept on this host and retried: %w", err),
 				map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation), "lastCommitId": st.LastCommitID, "dir": m.dir})
@@ -2529,6 +3120,13 @@ var ErrTreeTooLarge = coded(TreeTooLargeCode, "the volume's folder tree is too l
 // too large to walk (volimg.ErrWalkTooLarge, whose text crosses the index).
 func treeTooLarge(err error) bool {
 	return err != nil && (errors.Is(err, ErrTreeTooLarge) || strings.Contains(err.Error(), "too large to index"))
+}
+
+// walkBusy reports a commit refused for the host's commit memory, which
+// its other commits hold now (volimg.ErrWalkBusy, whose text crosses the
+// index).
+func walkBusy(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "no memory to spare")
 }
 
 // commitBackoff is the wait before retrying a failed commit: up to 30 s,
@@ -2680,6 +3278,9 @@ func (m *Mount) settled() bool { return m.isClean() && len(m.pendingJobs()) == 0
 // stable storage and marks it Synced. Its epochs no longer need a VM, only
 // the object store, so they must outlive a reboot (Recover keeps them).
 func (m *Mount) makeDurable() error {
+	if m.superseded.Load() {
+		return ErrClosed // the directory is a reopen's Mount's
+	}
 	ls := m.acquire()
 	defer m.release(ls)
 	eps := append([]*epoch(nil), ls.frozen...)
@@ -2719,6 +3320,13 @@ func (m *Mount) makeDurable() error {
 // Close stops the device. A clean (or discarded) mount's state is removed;
 // a dirty one keeps its overlays and its commit loop until it flushes.
 func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
+	m.closeMu.Lock()
+	defer m.closeMu.Unlock()
+	if m.reopened.Load() {
+		// A reopen holds the generation: its directory is not this Mount's
+		// to retire.
+		return ErrClosed
+	}
 	// A mount whose tree is too large to index keeps its overlays through
 	// the close like any other dirty mount: they are the only copy of the
 	// guest's last writes. (They used to be dropped here, and a stop lost a
@@ -2808,18 +3416,26 @@ func (m *Mount) reopenLocked(spec MountSpec) error {
 }
 
 // retire forgets a mount and removes its state once no reader can reach it.
+// A Mount a reopen took over is not retired: the reopen loads its directory,
+// whose state holds whatever its last commit landed (retired, the reopen
+// found no generation and opened the next one at an older head).
 func (d *Daemon) retire(m *Mount) {
-	m.retireOnce.Do(func() { d.retireOnce(m) })
-}
-
-func (d *Daemon) retireOnce(m *Mount) {
+	d.mu.Lock()
+	if m.reopened.Load() || m.gone.Load() {
+		d.mu.Unlock()
+		return
+	}
+	m.gone.Store(true)
 	m.stashAdopt()
 	m.dropFlushHead()
-	d.mu.Lock()
 	if d.mounts[m.key()] == m {
 		delete(d.mounts, m.key())
 	}
 	d.mu.Unlock()
+	d.retireOnce(m)
+}
+
+func (d *Daemon) retireOnce(m *Mount) {
 	m.lsMu.Lock()
 	cur := m.ls.Load()
 	m.publish(&layerSet{base: cur.base})

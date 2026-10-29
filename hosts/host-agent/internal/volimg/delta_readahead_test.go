@@ -72,12 +72,7 @@ func spreadDelta(t *testing.T, n int) (r *deltaRig, fs *Volfs, root *Root, dirty
 	}
 	mkfile(r, fs, "sub/new")
 	r.must(fs.Close())
-	now := r.read()
-	for off := 0; off < len(now); off += 4096 {
-		if !bytes.Equal(now[off:off+4096], r.prev[off:off+4096]) {
-			dirty = append(dirty, uint64(off/4096))
-		}
-	}
+	dirty = append(dirty, dirtyBlocks(r.prev, r.sums())...)
 	fs = r.open(false)
 	t.Cleanup(fs.Kill)
 	return r, fs, root, dirty, r.commitID()
