@@ -35,10 +35,24 @@ test('the create handler marks its phases in order and logs before it waits', ()
   };
   const order = [
     'const timing = createPhaseClock();',
+    // pre, split by what it waits on (Kortix creates: pre p50 715 ms against 49 ms for VULCAN)
+    "timing.mark('p_request');",
+    "timing.mark('p_body');",
+    "timing.mark('p_template');",
+    "timing.mark('p_volhome');",
+    "timing.mark('p_residency');",
+    "timing.mark('p_credit');",
+    "timing.mark('p_mounts');",
     "timing.mark('pre');",
     "timing.mark('slot_begin');",
     "timing.mark('lock');",
     "timing.mark('schedule');",
+    // writes, split the same way (Kortix: writes p50 631 ms against 169 ms)
+    "timing.mark('w_rows');",
+    "timing.mark('w_secrets');",
+    "timing.mark('w_idem_snap');",
+    "timing.mark('w_mounts');",
+    "timing.mark('w_policy');",
     "timing.mark('writes');",
     "timing.mark('commit');",
     "timing.mark('post');",

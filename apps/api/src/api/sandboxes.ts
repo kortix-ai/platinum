@@ -3173,6 +3173,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const regional = await regionalCreate(c, raw.region ?? undefined, !!raw.image);
     if (regional) return regional;
 
+    timing.mark('p_request');
     // Volumes: parsed and validated before anything is reserved. Resolving them
     // to images (and building a sub_path image) happens just before the spawn
     // transaction, once the cheap refusals below have had their say.
@@ -3492,6 +3493,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ error: 'one of `template`, `templateID`, or `image` is required' }, 400);
     }
 
+    timing.mark('p_body');
     // Resolve template by name OR id (E2B SDK passes templateID, which may be either).
     // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
     // never a different org's same-named template (per-org names, #88).
@@ -3708,6 +3710,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // region: no host here can mount it. Unasked, the create goes there (the
     // forward below); asked for a different region, it is refused with where
     // the volume is rather than a not-found the caller cannot fix by retrying.
+    timing.mark('p_template');
     const volHome = mountSpecs.length ? await mountsHomeElsewhere(auth.orgId, mountSpecs) : null;
     if (volHome) {
       const asked = normalizeToPublicRegion(body.region);
@@ -3791,6 +3794,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // there until it has been copied (templateResidency.ts). Refuse here with
     // the fix in the message, rather than place a sandbox that dies at
     // materialize. Inert until a region declares its own bucket.
+    timing.mark('p_volhome');
     const residency = await residencyFor(
       { id: tpl.id, manifestS3Key: tpl.manifestS3Key ?? null, manifestS3Bucket: tpl.manifestS3Bucket ?? null, region: tpl.region ?? null },
       effectiveRegion,
@@ -3850,6 +3854,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // 40001/40P01) surfaced a 500. Outside the tx the fail-open is genuinely
     // open, and the gate needs no lock — the reaper's grace window covers the
     // gate-then-debit race. Strict at <= 0 for NEW spend; admin exempt;
+    timing.mark('p_residency');
     // internal orgs + allowlist scoping live inside creditGateBlockReason,
 // which also refuses a soft-deleted org outright.
     // A deleted organization must not be told it is short of credits: that
@@ -3863,6 +3868,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
     }
 
+    timing.mark('p_credit');
     // Each mount resolved to the image it will serve. Before the transaction:
     // it may take a gateway round trip (a missing subdir, a sub_path image).
     let preparedMounts: PreparedMount[] = [];
@@ -3920,6 +3926,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Scratch disk (scratchDisk.ts): validated before placement so a copy from
     // another sandbox (scratch_from, a fork) prefers that sandbox's host, the
     // only place its file can be copied from.
+    timing.mark('p_mounts');
     let scratchReq: Awaited<ReturnType<typeof parseScratchCreate>> = null;
     try { scratchReq = await parseScratchCreate(auth.orgId, raw); }
     catch (e: any) {
@@ -4418,6 +4425,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // capacity claim together, so a create that cannot honour its `secrets:`
       // leaves nothing behind. The catch around the transaction turns it into
       // the same 404/409 the pre-check would have produced.
+      timing.mark('w_rows');
       if (attachSet.length) {
         const locked = await resolveAttachSet(tx, auth.orgId, attachSpecs, { forUpdate: true });
         assertAttachSetPlaceable(netPolicy, locked, attachPlaceholders);
@@ -4442,6 +4450,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // reconciler could only adopt later at now(), forfeiting everything it had
       // already run. A sandbox row and its meter are now one write.
 
+      timing.mark('w_secrets');
       // Idempotency record, in the SAME transaction as the sandbox row and in
       // the success arm ONLY. Every soft-failure outcome above returns before
       // this point, so a failed create never poisons the key and a retry
@@ -4574,6 +4583,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const createVisTimeoutS = tpl.manifestS3Key
         ? spawnVisibilityTimeoutS(tpl.totalSizeBytes)
         : undefined;
+      timing.mark('w_idem_snap');
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
       if (preparedMounts.length) await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id);
@@ -4581,6 +4591,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // The scratch disk's row, on this host. enqueueHostCommand reads it back
       // (same transaction) into the boot payload's `scratch`.
       if (scratchReq) await insertScratchRow(tx, { sandboxId: sbxId, orgId: auth.orgId, createdBy: auth.userId ?? null, sizeGb: scratchReq.sizeGb, hostId: placement.hostId });
+      timing.mark('w_mounts');
       // The `egress` bytes the host applies to the TAP before the VM starts.
       //
       // The EFFECTIVE policy, not the tenant's: the transform rules and domains
@@ -4650,6 +4661,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // holds it, and starts empty otherwise.
               ...(scratchReq?.from ? { scratch: { sizeGb: scratchReq.sizeGb, from: scratchReq.from } } : {}) },
       }, tx);
+      timing.mark('w_policy');
       // On the collapsed plain path the sandbox INSERT + watermark were deferred
       // above; await them together with the enqueue so all three travel as one
       // pipelined round trip. Otherwise the inserts already completed and this is
