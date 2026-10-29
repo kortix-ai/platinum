@@ -73,12 +73,10 @@ type ChunkedWrite struct {
 	Plan    ChunkPlanIn  // Plan.New is the writer's
 	// Shas are the planned blocks' shas, the keys their recipes go under.
 	Shas map[int64]SHA
-	// PackParallel bounds the pack PUTs in flight; RecipeParallel the
-	// recipes (and whole blocks) being checked and stored. Unset, each
-	// follows the store's share of its request budget (see packWidth);
-	// Parallel, when set, stands in for both and for the catalog reports.
-	PackParallel, RecipeParallel int
-	Parallel                     int
+	// Parallel bounds the write's pack PUTs, its store requests and its
+	// catalog reports. Unset, they follow the store's share of its request
+	// budget (see packWidth and putWidth), host-wide across every writer.
+	Parallel int
 	// PendingWait bounds the wait for chunks another upload is storing
 	// (default 30 s); past it the writer stores them itself.
 	PendingWait time.Duration
@@ -125,19 +123,22 @@ const (
 	claimFailMax = 2
 )
 
-// The writer's widths. A pack PUT of 8 MiB is bandwidth: the host's uplink
-// fills at about 16 of them (fr-par, 2026-10-29: 363-385 MB/s at 8 and 16,
-// a stall at 24), so packs take half the store's share, at most 16, and
-// drop to 8 while snapshot uploads have lowered the share. A recipe PUT is a
-// few KiB, latency: the bucket's small PUT rate rises to c=24-32 and only
-// its latency rises past, so recipes also take half the share, at most 32,
-// which leaves a quarter of the store's slots free for other mounts' hedges
-// (fairSem.tryAcquireSpare). Reports are the catalog's: as wide as main's
-// in-slot reports were, so the database sees the same load.
+// The writers' widths, host-wide: every format 2 write on the host shares
+// them, so two large commits at once (a mass stop, a drain) take no more of
+// the store than one. All their store requests together take half the
+// store's share, at most 32, which leaves a quarter of its slots free for
+// other mounts' hedges (fairSem.tryAcquireSpare) and queues none of the
+// other lanes behind them. A recipe PUT is a few KiB, latency: the bucket's
+// small PUT rate rises to c=24-32 and only its latency rises past. A pack
+// PUT of 8 MiB is bandwidth: the host's uplink fills at about 16 of them
+// (fr-par, 2026-10-29: 363-385 MB/s at 8 and 16, a stall at 24), so packs
+// take at most 16 of those. Both drop to 8 while snapshot uploads have
+// lowered the share. Reports are the catalog's, per write: as wide as
+// main's in-slot reports were, so the database sees the same load.
 const (
-	packWidthMax   = 16
-	recipeWidthMax = 32
-	reportWidth    = 8
+	packWidthMax = 16
+	putWidthMax  = 32
+	reportWidth  = 8
 	// packsAheadMax bounds one write's packs sealed and not yet stored:
 	// those compressing, waiting on a PUT slot or being PUT.
 	packsAheadMax = 24
@@ -149,34 +150,37 @@ const (
 // check buffer. A mass stop of many committing mounts shares it instead of
 // each holding its own packs ahead; 32 packs in flight still fill the
 // uplink. Tests lower it.
-var writeMem = newWeightGate(func() int64 { return writeMemMax })
+var writeMem = newWeightGate()
 
 var writeMemMax int64 = 512 << 20
+
+// packPuts and writePuts are the host's format 2 pack PUTs and store
+// requests in flight, at packWidth and putWidth. A host has one volume
+// store, so its share sets them.
+var packPuts, writePuts = newWeightGate(), newWeightGate()
 
 // packCompress bounds, host-wide, the packs being compressed at once, so
 // many writers do not take every core from the guests and the planners.
 var packCompress = make(chan struct{}, max(1, min(runtime.GOMAXPROCS(0), planWorkersMax)))
 
 // weightGate admits work while what is in flight, plus its weight, stays at
-// or under a limit that may change at run time (it is read at every admit).
-// Work over the limit on its own is admitted when nothing else is in
-// flight, so it can never wait forever.
+// or under the caller's limit, which may change at run time (it is read at
+// every admit). Work over the limit on its own is admitted when nothing
+// else is in flight, so it can never wait forever.
 type weightGate struct {
-	mu    sync.Mutex
-	used  int64
-	limit func() int64
-	wake  chan struct{} // closed, and replaced, at every release
+	mu   sync.Mutex
+	used int64
+	wake chan struct{} // closed, and replaced, at every release
 }
 
-func newWeightGate(limit func() int64) *weightGate {
-	return &weightGate{limit: limit, wake: make(chan struct{})}
-}
+func newWeightGate() *weightGate { return &weightGate{wake: make(chan struct{})} }
 
-// acquire takes n, waiting until it fits; waited says whether it had to.
-func (g *weightGate) acquire(ctx context.Context, n int64) (waited bool, err error) {
+// acquire takes n, waiting until it fits under limit; waited says whether
+// it had to.
+func (g *weightGate) acquire(ctx context.Context, n int64, limit func() int64) (waited bool, err error) {
 	for {
 		g.mu.Lock()
-		if g.used == 0 || g.used+n <= g.limit() {
+		if g.used == 0 || g.used+n <= limit() {
 			g.used += n
 			g.mu.Unlock()
 			return waited, nil
@@ -236,8 +240,6 @@ type chunkWriter struct {
 	uploads sync.WaitGroup
 	// packsAhead: this write's packs sealed and not yet stored.
 	packsAhead chan struct{}
-	// packSlots: this write's pack PUTs in flight, at packWidth.
-	packSlots *weightGate
 	// memWaited: the write has waited on writeMem (logged once).
 	memWaited atomic.Bool
 	upErr     atomic.Pointer[error]
@@ -276,7 +278,6 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	cw := &chunkWriter{w: &w, ctx: ctx, refs: map[int]ChunkRef{}, gone: map[SHA]bool{}, claimed: map[SHA]error{},
 		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, packsAhead: make(chan struct{}, packsAheadMax)}
 	cw.repCond = sync.NewCond(&cw.repMu)
-	cw.packSlots = newWeightGate(func() int64 { return int64(cw.packWidth()) })
 	if w.Catalog != nil {
 		n := reportWidth
 		if w.Parallel > 0 {
@@ -287,6 +288,10 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 			go cw.reporter()
 		}
 	}
+	// A panic out of the write (vold recovers it and retries the commit)
+	// must not leave the reporters waiting, each holding the writer: they
+	// exit, and a pack stored after that goes unreported, a lost hint.
+	defer cw.closeReports()
 	err := cw.write(t0)
 	cw.uploads.Wait()
 	cw.closeReports()
@@ -305,39 +310,37 @@ func (cw *chunkWriter) storeShare() (int, bool) {
 	return 0, false
 }
 
-// packWidth is how many pack PUTs the write keeps in flight. It is read at
-// every PUT, so a lowered share (a snapshot upload running) narrows the
-// packs that start after it.
-func (cw *chunkWriter) packWidth() int {
-	switch {
-	case cw.w.PackParallel > 0:
-		return cw.w.PackParallel
-	case cw.w.Parallel > 0:
+// packWidth is how many pack PUTs the host's writers keep in flight. It
+// is read at every PUT, so a lowered share (a snapshot upload running)
+// narrows the packs that start after it.
+func (cw *chunkWriter) packWidth() int64 { return int64(cw.width(packWidthMax)) }
+
+// putWidth is how many store requests, packs and recipes and whole blocks,
+// the host's writers keep in flight; it is read at every request.
+func (cw *chunkWriter) putWidth() int64 { return int64(cw.width(putWidthMax)) }
+
+func (cw *chunkWriter) width(most int) int {
+	if cw.w.Parallel > 0 {
 		return cw.w.Parallel
 	}
 	if n, ok := cw.storeShare(); ok {
-		return min(max(n/2, 1), packWidthMax)
+		return min(max(n/2, 1), most)
 	}
-	return packWidthMax
+	return most
 }
 
-// recipeWidth is how many blocks the write checks and stores at once.
-func (cw *chunkWriter) recipeWidth() int {
-	switch {
-	case cw.w.RecipeParallel > 0:
-		return cw.w.RecipeParallel
-	case cw.w.Parallel > 0:
-		return cw.w.Parallel
+// put runs one store request of the write under writePuts.
+func (cw *chunkWriter) put(ctx context.Context, fn func() error) error {
+	if _, err := writePuts.acquire(ctx, 1, cw.putWidth); err != nil {
+		return err
 	}
-	if n, ok := cw.storeShare(); ok {
-		return min(max(n/2, 1), recipeWidthMax)
-	}
-	return recipeWidthMax
+	defer writePuts.release(1)
+	return fn()
 }
 
 // memWait takes n bytes of writeMem, logging the first time a write waits.
 func (cw *chunkWriter) memWait(n int64) error {
-	waited, err := writeMem.acquire(cw.ctx, n)
+	waited, err := writeMem.acquire(cw.ctx, n, func() int64 { return writeMemMax })
 	if waited && cw.memWaited.CompareAndSwap(false, true) {
 		cw.w.Logf("waited on the host's write memory (%d MiB, shared by every committing mount)", writeMemMax>>20)
 	}
@@ -560,12 +563,12 @@ func (cw *chunkWriter) finishPack() {
 			mem = keep
 		}
 		cw.uploadedBytes.Add(int64(len(body)))
-		if _, err := cw.packSlots.acquire(cw.ctx, 1); err != nil {
+		if _, err := packPuts.acquire(cw.ctx, 1, cw.packWidth); err != nil {
 			cw.upFail(err)
 			return
 		}
-		err := cw.w.Store.PutPack(cw.ctx, cw.w.Org, sha, body)
-		cw.packSlots.release(1)
+		err := cw.put(cw.ctx, func() error { return cw.w.Store.PutPack(cw.ctx, cw.w.Org, sha, body) })
+		packPuts.release(1)
 		if err != nil {
 			cw.upFail(fmt.Errorf("put pack %s: %w", sha, err))
 			return
@@ -591,7 +594,9 @@ func (cw *chunkWriter) queueReport(refs []ChunkRef) {
 		return
 	}
 	cw.repMu.Lock()
-	cw.repQ = append(cw.repQ, refs)
+	if !cw.repClosed {
+		cw.repQ = append(cw.repQ, refs)
+	}
 	cw.repMu.Unlock()
 	cw.repCond.Signal()
 }
@@ -723,7 +728,7 @@ func (cw *chunkWriter) writeRecipes() error {
 	var mu sync.Mutex
 	var bytesUp int64
 	var raws, recs int
-	g, gctx := newGroup(cw.ctx, cw.recipeWidth())
+	g, gctx := newGroup(cw.ctx, int(cw.putWidth()))
 	for _, b := range blocks {
 		g.Go(func() error {
 			sha, ok := cw.w.Shas[b.Blk]
@@ -749,7 +754,7 @@ func (cw *chunkWriter) writeRecipes() error {
 				if Sum(buf) != sha {
 					return fmt.Errorf("volimg: block %d changed under the commit", b.Blk)
 				}
-				if _, _, perr := cw.w.Store.Put(gctx, cw.w.Org, buf); perr != nil {
+				if perr := cw.put(gctx, func() error { _, _, err := cw.w.Store.Put(gctx, cw.w.Org, buf); return err }); perr != nil {
 					return perr
 				}
 				mu.Lock()
@@ -758,7 +763,7 @@ func (cw *chunkWriter) writeRecipes() error {
 				mu.Unlock()
 				return nil
 			}
-			if err := cw.w.Store.PutRecipe(gctx, cw.w.Org, sha.String(), rec); err != nil {
+			if err := cw.put(gctx, func() error { return cw.w.Store.PutRecipe(gctx, cw.w.Org, sha.String(), rec) }); err != nil {
 				return fmt.Errorf("put recipe of block %d: %w", b.Blk, err)
 			}
 			mu.Lock()
