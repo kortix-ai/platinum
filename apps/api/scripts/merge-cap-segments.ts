@@ -24,9 +24,18 @@
 // Use a direct (non-pooler) DATABASE_URL. The statement timeout is raised with
 // set_config(..., true) inside each chunk's transaction only.
 //
-// DELETE marks rows dead; autovacuum makes the space reusable by the table.
-// No VACUUM FULL is needed for the readers to benefit: with fewer rows per org
-// the planner goes back to the (org_id, period_start) index.
+// THE READERS ONLY GET FASTER ONCE THE HEAP IS COMPACTED. DELETE marks rows
+// dead and autovacuum makes the space reusable, which stops the table growing,
+// but an org's surviving rows still sit on every page they sat on before, so a
+// month-to-date read touches the same pages. Measured on a prod-shaped copy
+// (2.4 M rows, 4 ms per read): the founder org's read was 47 k blocks before the
+// merge, 47 k after it, and 14.5 k (warm: 7.8 s -> 0.11 s) only after the table
+// was rewritten. On a live database that rewrite is pg_repack; VACUUM FULL takes
+// an ACCESS EXCLUSIVE lock for its whole duration and blocks every settlement.
+//
+// Budget: ~100-140 s and ~200 MB of WAL per 200-sandbox chunk on that copy,
+// almost all of it full-page images of the scattered heap and index pages. Pass
+// --statement-timeout-ms above the slowest statement you see in a dry run.
 
 import postgres from 'postgres';
 import { mergeCapSegmentsChunk } from '../src/billingSegmentMerge';
