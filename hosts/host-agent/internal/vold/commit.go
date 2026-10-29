@@ -348,6 +348,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	cancel()
 	m.lastThaw.Store(time.Now().UnixNano())
 	pause := time.Since(t0)
+	m.lastPause.Store(int64(pause))
 	if pause > 30*time.Millisecond {
 		log.Printf("[vold] %s pause %s: freeze=%s switch=%s thaw=%s", m.key(), pause.Round(time.Millisecond),
 			tFrozen.Round(time.Millisecond), (tSwitched - tFrozen).Round(time.Millisecond), (pause - tSwitched).Round(time.Millisecond))
@@ -2894,7 +2895,11 @@ func (m *Mount) stopLoop() {
 //     background commit of half of it;
 //   - flush: at max(now+flushDebounce, lastStart+minInterval), which makes
 //     `sync` commit within about 25 ms when idle (a burst of flushes still
-//     lands in one commit);
+//     lands in one commit). A guest FLUSH (not a probe or a merge landing),
+//     on a mount that is not a drive-log one and not under backpressure, also
+//     waits until the guest has run unfrozen for as long as the last freeze
+//     held it (flushPaceUntil, at most the background interval); waiters and
+//     the background cadence ignore that;
 //   - explicit: as soon as minInterval allows (waiting, never failing);
 //   - failed epochs retry with backoff 1 s, 2 s, ... capped at 30 s.
 //
@@ -2938,14 +2943,6 @@ func (m *Mount) loop() {
 		heldFor, behindFor time.Duration
 		// rpoAt is when the RPO limits were last checked (backpressure.go).
 		rpoAt time.Time
-		// flushPaceAt: a guest FLUSH commits no earlier than this, the last
-		// commit's end plus as long again as it ran (at most bgEvery), so a
-		// guest that flushes all the time is frozen at most half the time
-		// and the number of commits does not grow as commits get faster. A
-		// drive-log mount's flushes are spaced by its merges instead
-		// (driveLogFlushGap). A waiter (the API, a sync, a stop or close)
-		// and the background cadence do not look at it.
-		flushPaceAt time.Time
 	)
 	bgEvery := func() time.Duration {
 		if ms := m.st.Policy.BackgroundMs; ms > 0 {
@@ -2973,8 +2970,12 @@ func (m *Mount) loop() {
 			if next := lastStart.Add(minInterval()); next.After(at) {
 				at = next
 			}
-			if !m.st.Policy.DriveLog && flushPaceAt.After(at) {
-				at = flushPaceAt
+			// Only a guest FLUSH is paced (flushPaceUntil); a merge landing or a
+			// probe wakes the loop without it.
+			if m.guestFlush.Swap(false) && !m.st.Policy.DriveLog && !m.bp.Load() {
+				if p := m.flushPaceUntil(bgEvery()); p.After(at) {
+					at = p
+				}
 			}
 			if next := lastStart.Add(m.driveLogFlushGap()); m.st.Policy.DriveLog && next.After(at) {
 				at = next
@@ -3172,14 +3173,11 @@ func (m *Mount) loop() {
 		}
 		if err == nil && res.Outcome != "noop" {
 			lastRes, lastResAt = res, time.Now()
-			ran := min(lastResAt.Sub(now), bgEvery())
-			flushPaceAt = lastResAt.Add(ran)
 		}
 		if err == nil && res.Outcome == "noop" {
 			// The minimum interval paces commits that store something; a
 			// noop stored nothing, so the next caller need not wait for it.
 			lastStart = prevStart
-			flushPaceAt = time.Time{}
 		}
 		for _, w := range batch {
 			r := res
@@ -3710,5 +3708,24 @@ func (m *Mount) viewLoop() {
 			m.d.retire(m)
 			return
 		}
+	}
+}
+
+// flushPaceUntil is the earliest a guest-FLUSH commit may freeze the guest
+// again: as long after the last thaw as that freeze held the guest (at most
+// max), so a guest that flushes all the time runs unfrozen at least half the
+// time. Only the freeze counts, not the upload or the head CAS, which run
+// with the guest already thawed.
+func (m *Mount) flushPaceUntil(max time.Duration) time.Time {
+	p := min(time.Duration(m.lastPause.Load()), max)
+	return time.Unix(0, m.lastThaw.Load()).Add(p)
+}
+
+// signalGuestFlush wakes the commit loop for a guest FLUSH.
+func (m *Mount) signalGuestFlush() {
+	m.guestFlush.Store(true)
+	select {
+	case m.flushCh <- struct{}{}:
+	default:
 	}
 }

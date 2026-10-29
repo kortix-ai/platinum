@@ -239,14 +239,18 @@ type Mount struct {
 	// placing copies now (see awaitCopySteps). Under holdMu.
 	stepping map[string]bool
 
-	flushCh  chan struct{}
-	probing  atomic.Bool // a guest writeback probe is running (probeGuest)
-	awaiting atomic.Bool // a follower waits for the oldest merge (awaitOldestJob)
-	commitCh chan *commitWaiter
-	stopCh   chan struct{}
-	stopOnce *sync.Once
-	loopDone chan struct{}
-	closed   atomic.Bool
+	flushCh chan struct{}
+	// guestFlush: the pending flushCh signal is a guest FLUSH (paced).
+	guestFlush atomic.Bool
+	// lastPause: how long the last commit freeze held the guest.
+	lastPause atomic.Int64
+	probing   atomic.Bool // a guest writeback probe is running (probeGuest)
+	awaiting  atomic.Bool // a follower waits for the oldest merge (awaitOldestJob)
+	commitCh  chan *commitWaiter
+	stopCh    chan struct{}
+	stopOnce  *sync.Once
+	loopDone  chan struct{}
+	closed    atomic.Bool
 	// reopened: a later Open took this closed generation over with a new
 	// Mount. This one's reports are stale from then on (an "unmounted" from
 	// its drain would park the live mount the reopen just reported), it is
@@ -610,10 +614,7 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		if m.freezing.Load() {
 			return 0
 		}
-		select {
-		case m.flushCh <- struct{}{}:
-		default:
-		}
+		m.signalGuestFlush()
 		return 0
 	case ublk.OpDiscard, ublk.OpWriteZeroes:
 		m.throttle(ctx)

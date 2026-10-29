@@ -28,15 +28,40 @@ func (c *slowSubmitCP) SubmitCommit(ctx context.Context, r CommitReq) (CommitRes
 	return resp, err
 }
 
+// freezeGuest is a guest whose freeze takes a fixed time and that records
+// when each freeze began and when it was thawed.
+type freezeGuest struct {
+	syncGuest
+	hold         time.Duration
+	fmu          sync.Mutex
+	froze, thawd []time.Time
+}
+
+func (g *freezeGuest) Freeze(context.Context, string, string, time.Duration) error {
+	g.fmu.Lock()
+	g.froze = append(g.froze, time.Now())
+	g.fmu.Unlock()
+	time.Sleep(g.hold)
+	return nil
+}
+
+func (g *freezeGuest) Thaw(context.Context, string, string) error {
+	g.fmu.Lock()
+	g.thawd = append(g.thawd, time.Now())
+	g.fmu.Unlock()
+	return nil
+}
+
 // flushStorm writes and FLUSHes every 10 ms for d (a guest running bolt or
-// docker load) and returns how many commits ran and the shortest idle time
-// between one commit's answer and the next one's head CAS.
-func flushStorm(t *testing.T, cas, d time.Duration) (int, time.Duration) {
+// docker load) with a freeze of hold and a head CAS of cas. It returns how
+// many commits ran and the shortest time the guest ran thawed between a
+// thaw and the next freeze.
+func flushStorm(t *testing.T, hold, cas, d time.Duration) (int, time.Duration) {
 	m, fcp, _ := newFastMount(t, 4*BlockSize, true)
 	cp := &slowSubmitCP{fastCP: fcp, delay: cas}
-	m.d.cfg.CP = cp
-	m.d.cfg.Guest = &syncGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, GuestSyncCap}}}
-	m.st.Policy.MinIntervalMs = 100 // t2/t3: 600 commits a minute
+	g := &freezeGuest{syncGuest: syncGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, GuestSyncCap}}}, hold: hold}
+	m.d.cfg.CP, m.d.cfg.Guest = cp, g
+	m.st.Policy.MinIntervalMs = 100
 	m.st.Policy.BackgroundMs = 5000
 	m.startLoop()
 	ctx := context.Background()
@@ -44,38 +69,65 @@ func flushStorm(t *testing.T, cas, d time.Duration) (int, time.Duration) {
 		if err := m.writeAt(ctx, []byte("bolt page"), int64(i%64)*UnitSize); err != nil {
 			t.Fatal(err)
 		}
-		select {
-		case m.flushCh <- struct{}{}:
-		default:
-		}
+		m.signalGuestFlush()
 		time.Sleep(10 * time.Millisecond)
 	}
 	m.stopLoop()
-	cp.tmu.Lock()
-	defer cp.tmu.Unlock()
-	idle := time.Hour
-	for i := 1; i < len(cp.start); i++ {
-		idle = min(idle, cp.start[i].Sub(cp.end[i-1]))
+	g.fmu.Lock()
+	defer g.fmu.Unlock()
+	run := time.Hour
+	for i := 1; i < len(g.froze) && i <= len(g.thawd); i++ {
+		run = min(run, g.froze[i].Sub(g.thawd[i-1]))
 	}
-	return len(cp.start), idle
+	return len(g.froze), run
 }
 
-// A guest that FLUSHes all the time gets a commit right after the previous
-// one ends: how many it gets is set by how long each takes, so a faster
-// commit means more freezes of the guest. A flush-driven commit waits as long
-// after one ends as that one ran, so the guest runs unfrozen at least half the
-// time whatever the commit costs.
-func TestFlushCommitsArePacedByCommitTime(t *testing.T) {
+// A guest that FLUSHes all the time is frozen again right after a thaw unless
+// the flush commit waits: it waits as long as the last freeze held the guest.
+// A slow upload or head CAS (the guest is already thawed for it) adds no
+// wait, so unsaved data does not age by it.
+func TestFlushCommitsArePacedByFreezeTime(t *testing.T) {
 	const window = 3 * time.Second
-	for _, cas := range []time.Duration{50 * time.Millisecond, 400 * time.Millisecond} {
-		n, idle := flushStorm(t, cas, window)
-		t.Logf("head CAS %s: %d commits in %s, shortest idle %s", cas, n, window, idle)
-		if n < 2 {
-			t.Errorf("head CAS %s: a guest writing all the time got %d commits in %s", cas, n, window)
+	n, run := flushStorm(t, 300*time.Millisecond, 0, window)
+	t.Logf("freeze 300ms: %d freezes, shortest unfrozen run %s", n, run)
+	if n < 2 {
+		t.Errorf("a guest writing all the time got %d freezes in %s", n, window)
+	}
+	if run < 300*time.Millisecond*8/10 {
+		t.Errorf("the guest ran unfrozen %s between freezes; want >= ~300ms", run)
+	}
+	// A slow head CAS with a fast freeze: commits stay back to back.
+	n, _ = flushStorm(t, 0, 400*time.Millisecond, window)
+	t.Logf("freeze 0, head CAS 400ms: %d commits", n)
+	if n < 5 {
+		t.Errorf("a slow head CAS paced the flush commits: %d in %s", n, window)
+	}
+}
+
+// Under backpressure the flush path is not paced.
+func TestFlushPaceSkippedUnderBackpressure(t *testing.T) {
+	const window = 2 * time.Second
+	m, fcp, _ := newFastMount(t, 4*BlockSize, true)
+	g := &freezeGuest{syncGuest: syncGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, GuestSyncCap}}}, hold: 300 * time.Millisecond}
+	m.d.cfg.CP, m.d.cfg.Guest = fcp, g
+	m.st.Policy.MinIntervalMs = 100
+	m.st.Policy.BackgroundMs = 5000
+	m.st.Policy.BackpressureBytes = 1 // any dirty byte is over the limit
+	m.startLoop()
+	ctx := context.Background()
+	for i, end := 0, time.Now().Add(window); time.Now().Before(end); i++ {
+		if err := m.writeAt(ctx, []byte("bolt page"), int64(i%64)*UnitSize); err != nil {
+			t.Fatal(err)
 		}
-		if idle < cas*8/10 {
-			t.Errorf("head CAS %s: a flush commit started %s after the last one ended; want >= ~%s", cas, idle, cas)
-		}
+		m.signalGuestFlush()
+		time.Sleep(10 * time.Millisecond)
+	}
+	m.stopLoop()
+	g.fmu.Lock()
+	defer g.fmu.Unlock()
+	// Unpaced: a freeze every ~hold+100ms, so at least 5 in 2s; paced it would be ~3.
+	if len(g.froze) < 5 {
+		t.Errorf("flush commits were paced under backpressure: %d freezes in %s", len(g.froze), window)
 	}
 }
 
@@ -95,7 +147,7 @@ func TestExplicitCommitIsNotFlushPaced(t *testing.T) {
 	if err := m.writeAt(ctx, []byte("first"), 3*UnitSize); err != nil {
 		t.Fatal(err)
 	}
-	m.flushCh <- struct{}{}
+	m.signalGuestFlush()
 	ended := func() int {
 		cp.tmu.Lock()
 		defer cp.tmu.Unlock()
@@ -109,11 +161,8 @@ func TestExplicitCommitIsNotFlushPaced(t *testing.T) {
 	if err := m.writeAt(ctx, []byte("second"), 5*UnitSize); err != nil {
 		t.Fatal(err)
 	}
-	// A FLUSH queued too: it must not hold the explicit commit back.
-	select {
-	case m.flushCh <- struct{}{}:
-	default:
-	}
+	// A guest FLUSH queued too: it must not hold the explicit commit back.
+	m.signalGuestFlush()
 	asked := time.Now()
 	if _, err := m.Commit(ctx, nil, CommitOpts{Reason: "api"}); err != nil {
 		t.Fatal(err)
