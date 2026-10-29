@@ -43,6 +43,10 @@ type L1 struct {
 	// InsertDurable never asks: a fast-acked block it stores is one of only
 	// two copies.
 	admit func() bool
+	// clone, when set, replaces the reflink insertClone makes (tests).
+	clone func(dst, src *os.File, off, n int64) error
+	// extents, when set, replaces the FIEMAP count cloneWhole makes (tests).
+	extents func(f *os.File, off, n int64, max int) (int, error)
 
 	Hits, Misses, Fetches, Evictions, Refused atomic.Int64
 }

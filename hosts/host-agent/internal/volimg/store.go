@@ -366,6 +366,14 @@ func (s *S3Store) SetShare(n int) { s.sem.setLimit(n) }
 // Parallelism is the store's full request budget.
 func (s *S3Store) Parallelism() int { return s.sem.size }
 
+// Share is the requests the store keeps in flight now: its Parallelism, or
+// less while SetShare has lowered it.
+func (s *S3Store) Share() int {
+	s.sem.mu.Lock()
+	defer s.sem.mu.Unlock()
+	return s.sem.limit
+}
+
 func isNoSuchKey(err error) bool {
 	if err == nil {
 		return false

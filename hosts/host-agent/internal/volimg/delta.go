@@ -8,6 +8,7 @@ import (
 	"math"
 	"sort"
 	"syscall"
+	"time"
 )
 
 // DeltaStats describes one index delta.
@@ -22,13 +23,22 @@ type DeltaStats struct {
 	// FullRescan is set when the delta could not place every changed inode
 	// and diffed a full walk of the image against the base instead.
 	FullRescan bool
+	// Why names what sent the delta to the full walk: "dirent_cap" (more
+	// dirty blocks to read for directory entries than maxDirentScan) or
+	// "unplaced:N" (a changed inode in use that no rescan put at a path).
+	Why string
+	// FullDiff is how long the full diff took, and FullImageReads the part
+	// of it spent reading the image's directories and inodes; the rest is
+	// mostly the base index's pages.
+	FullDiff, FullImageReads time.Duration
 }
 
-// maxDirentScan bounds how many dirty blocks outside inode tables and the
-// changed files' extents one delta reads to look for directory blocks. Past
-// it the delta diffs a full walk instead: the placement check alone cannot
-// see a rename or a new link of an inode that stays at its old path too.
-var maxDirentScan = 16384 // a var for the test that lowers it
+// maxDirentScan, plus one per candidate inode, bounds how many dirty blocks
+// in use outside inode tables, bitmaps and the changed files' extents one
+// delta reads to look for directory blocks. Past it the delta diffs a full
+// walk instead: the placement check alone cannot see a rename or a new link
+// of an inode that stays at its old path too.
+var maxDirentScan = 16384 // a var for the tests that lower it
 
 // BuildDelta turns the fs blocks a commit dirtied into index ops against the
 // base index (contract 7.3 step 6). fs is a read-only helper over the new
@@ -61,6 +71,13 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	d := &deltaRun{ctx: ctx, fs: fs, base: base, vid: vid, now: map[uint32]*Entry{}, emitted: map[string]bool{},
 		paths: newPathBudget(ctx), walked: map[uint32]string{}, rescannedAt: map[string]bool{}, hidden: hidden}
 	if len(cands) > 0 {
+		// The candidates' entries stay loaded for the whole delta: charged
+		// before they are read, a commit of millions of new files waits
+		// for the host's other walks (ErrWalkBusy) before it loads them.
+		d.candBytes = int64(len(cands)) * candidateBytes
+		if err := holdOf(ctx).charge(d.candBytes); err != nil {
+			return nil, st, err
+		}
 		ents, err := fs.IGetN(cands)
 		if err != nil {
 			return nil, st, err
@@ -103,6 +120,7 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	}
 	st.DirentBlocks = scanned
 	if !complete {
+		st.Why = "dirent_cap"
 		return d.finishFull(st)
 	}
 
@@ -196,11 +214,12 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 		}
 	}
 
-	ok, err := d.placed(cands)
+	miss, err := d.placed(cands)
 	if err != nil {
 		return nil, st, err
 	}
-	if !ok {
+	if miss != 0 {
+		st.Why = fmt.Sprintf("unplaced:%d", miss)
 		return d.finishFull(st)
 	}
 	return d.finish(st)
@@ -209,7 +228,10 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 // finishFull replaces the ops with a full diff (see fullDiff).
 func (d *deltaRun) finishFull(st DeltaStats) ([]EntryOp, DeltaStats, error) {
 	st.FullRescan = true
-	if err := d.fullDiff(); err != nil {
+	start := time.Now()
+	err := d.fullDiff()
+	st.FullDiff, st.FullImageReads = time.Since(start), d.imageReads
+	if err != nil {
 		return nil, st, err
 	}
 	return d.finish(st)
@@ -238,7 +260,15 @@ type deltaRun struct {
 	ops         []EntryOp
 	paths       *PathBudget
 	hidden      map[uint32]bool // inodes the superblock names (journal, orphan file)
+	candBytes   int64           // what the loaded candidates (now) are charged
+	warming     chan struct{}   // the full diff's page reads ahead, at most readAheadPages in flight
+	imageReads  time.Duration   // the full diff's time in ReadDir and IGetN
 }
+
+// candidateBytes is what one loaded candidate inode is charged: its entry,
+// extents and slot in deltaRun.now (about 230 bytes measured over files of
+// one extent).
+const candidateBytes = 256
 
 func isNotFound(err error) bool {
 	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR)
@@ -456,10 +486,10 @@ func (d *deltaRun) addNew(dir string, des []DirEnt) error {
 	return nil
 }
 
-// placed reports whether every changed inode still in use is at some path in
-// the base with the ops applied. A miss means a directory changed that no
-// rescan found.
-func (d *deltaRun) placed(cands []uint32) (bool, error) {
+// placed returns the first changed inode still in use that is at no path in
+// the base with the ops applied, 0 when there is none. A miss means a
+// directory changed that no rescan found.
+func (d *deltaRun) placed(cands []uint32) (uint32, error) {
 	final := make(map[string]*EntryOp, len(d.ops))
 	for i := range d.ops {
 		final[d.ops[i].key()] = &d.ops[i]
@@ -474,7 +504,7 @@ func (d *deltaRun) placed(cands []uint32) (bool, error) {
 	}
 	sfs, err := d.fs.StatFS()
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	var check []uint32
 	for _, ino := range cands {
@@ -491,7 +521,7 @@ func (d *deltaRun) placed(cands []uint32) (bool, error) {
 		atIno(ino)
 		rows, err := d.base.ByIno(d.ctx, uint64(ino))
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		kept := false
 		for _, r := range rows {
@@ -501,10 +531,10 @@ func (d *deltaRun) placed(cands []uint32) (bool, error) {
 			}
 		}
 		if !kept {
-			return false, nil
+			return ino, nil
 		}
 	}
-	return true, nil
+	return 0, nil
 }
 
 const rootIno = 2
@@ -539,7 +569,12 @@ func (r blockRanges) has(b uint64) bool {
 // not its size: a tree of millions of unchanged files costs reads, never the
 // path budget (a full walk built every path first and outgrew it).
 func (d *deltaRun) fullDiff() error {
-	d.ops = d.ops[:0]
+	// Nothing of the delta is read again: its candidates (every inode of a
+	// commit of millions of new files) and its ops go before the walk.
+	d.ops = nil
+	d.now, d.emitted, d.walked, d.rescannedAt = nil, nil, nil, nil
+	holdOf(d.ctx).release(d.candBytes)
+	d.candBytes = 0
 	d.paths.drop()
 	d.paths = newPathBudget(d.ctx)
 	root, err := d.fs.Stat("")
@@ -563,23 +598,91 @@ func (d *deltaRun) keep(path string, e *Entry) {
 }
 
 // delBelow deletes every base path under dir, and dir itself with self.
+// The subtree's pages, from dir's to the one after its last path, are read
+// ahead.
 func (d *deltaRun) delBelow(dir string, self bool) error {
-	return d.base.Walk(d.ctx, dir, func(e *Entry) bool {
+	var plan []int
+	if a, b := d.base.pageOf(dir), d.base.pageOf(dir+"0"); a < b {
+		for pi := a; pi <= b; pi++ {
+			plan = append(plan, pi)
+		}
+	}
+	before, stop := d.warmPages(plan)
+	defer stop()
+	return d.base.walk(d.ctx, dir, func(e *Entry) bool {
 		if self || e.Path != dir {
 			d.ops = append(d.ops, EntryOp{Del: true, Path: e.Path})
 		}
 		return true
+	}, before)
+}
+
+// warmPages reads the pages of plan ahead into the page cache, for a
+// reader that calls before(pi) ahead of each page it reads (Iter.before).
+// The read-aheads of every directory the walk is in share one bound of
+// readAheadPages reads in flight. No result changes: the reader still reads
+// every page through the cache and loads one itself that is not there (see
+// warmAhead). A page the cache holds is not read again, which is decided as
+// the read-ahead comes to it. before is nil when the cache holds all but
+// one of the pages: nothing is left to overlap. stop cancels the loads
+// still running and waits for them.
+func (d *deltaRun) warmPages(plan []int) (before func(pi int), stop func()) {
+	plan = pagePlan(plan)
+	cold := 0
+	for _, pi := range plan {
+		if _, ok := pageCache.get(d.base.Root.Pages[pi].Sha.String()); !ok {
+			if cold++; cold == 2 {
+				break
+			}
+		}
+	}
+	if cold < 2 {
+		return nil, func() {}
+	}
+	if d.warming == nil {
+		d.warming = make(chan struct{}, readAheadPages)
+	}
+	// The pages land in the cache; the read-ahead holds none of them.
+	return warmAhead(d.ctx, plan, func(ctx context.Context, pi int) (struct{}, error) {
+		select {
+		case d.warming <- struct{}{}:
+		case <-ctx.Done():
+			return struct{}{}, ctx.Err()
+		}
+		defer func() { <-d.warming }()
+		_, err := d.base.loadPage(ctx, pi)
+		return struct{}{}, err
 	})
+}
+
+// childLess orders paths of one directory's children as the index orders
+// their subtrees: by path + "/", in which "b/" sorts after "b-c/" and "b.d/".
+func childLess(a, b string) bool {
+	n := min(len(a), len(b))
+	if a[:n] != b[:n] {
+		return a[:n] < b[:n]
+	}
+	switch {
+	case len(a) == len(b):
+		return false
+	case len(a) < len(b):
+		return '/' < b[n]
+	default:
+		return a[n] < '/'
+	}
 }
 
 // diffDir compares the directory ino, at dir, with dir's base children and
 // recurses into its subdirectories. seen holds the directory inodes already
 // listed: a directory a damaged image links twice is listed once, as a full
-// walk does.
+// walk does. Which link holds its subtree is the one the walk lists first,
+// in index order: on such an image the serial walk in image order, and
+// FullIndex, can pick another link.
 func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
 	if err := d.ctx.Err(); err != nil {
 		return err
 	}
+	start := time.Now()
 	des, err := d.fs.ReadDir(ino)
 	if err != nil {
 		return err
@@ -589,10 +692,35 @@ func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
 		inos[i] = de.Ino
 	}
 	ents, err := d.fs.IGetN(inos)
+	d.imageReads += time.Since(start)
 	if err != nil {
 		return err
 	}
-	baseKids, err := d.base.Children(d.ctx, dir, "", 0)
+	// The base children are read off the pages the listing says they are
+	// in: dir's first, each name's, and for a directory the one after its
+	// subtree, where the listing goes on. They are read ahead when dir's
+	// subtree spans more than one page.
+	prefix := childPrefix(dir)
+	var plan []int
+	a, b := d.base.pageOf(prefix), d.base.pageOf(dir+"0")
+	if dir == "" {
+		b = len(d.base.Root.Pages) - 1
+	}
+	if a < b {
+		plan = append(plan, a)
+		for i, de := range des {
+			if ents[i] == nil {
+				continue
+			}
+			plan = append(plan, d.base.pageOf(prefix+de.Name))
+			if ents[i].Type == TypeDir {
+				plan = append(plan, d.base.pageOf(prefix+de.Name+"0"))
+			}
+		}
+	}
+	before, stop := d.warmPages(plan)
+	baseKids, err := d.base.children(d.ctx, dir, "", 0, before)
+	stop()
 	if err != nil {
 		return err
 	}
@@ -659,8 +787,20 @@ func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
 	}
 	// The listing goes before the recursion: only the subdirectories stay
 	// held while the tree below is walked.
-	des, ents, baseKids, byName, present = nil, nil, nil, nil, nil
+	des, ents, baseKids, byName, present, plan = nil, nil, nil, nil, nil, nil
+	// The subdirectories go in the index's order, so the walk reads the
+	// base's pages front to back, and the page each one's listing starts in
+	// is read ahead.
+	sort.Slice(subs, func(i, j int) bool { return childLess(subs[i].path, subs[j].path) })
 	for _, s := range subs {
+		plan = append(plan, d.base.pageOf(childPrefix(s.path)))
+	}
+	before, stop = d.warmPages(plan)
+	defer stop()
+	for _, s := range subs {
+		if before != nil {
+			before(d.base.pageOf(childPrefix(s.path)))
+		}
 		if err := d.diffDir(s.path, s.ino, seen); err != nil {
 			return err
 		}
@@ -668,14 +808,14 @@ func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
 	return nil
 }
 
-// direntOwners reads the dirty blocks that are neither inode tables nor the
-// changed files' data, and adds to dirs the base path of each directory one
+// direntOwners reads the dirty blocks in use that are neither inode tables
+// nor the changed files' data, and adds to dirs the base path of each directory one
 // of them is a directory block of. pt-volfs and some guests change a
 // directory's entries without its inode; this is how such a directory is
 // found. The owner is read off the block's own entries: "." in a first
 // block, else the base path of an entry still there, else of a removed one
 // whose bytes the block still holds. It returns how many blocks it read, and
-// false when there were more than maxDirentScan to read and it read none.
+// false when there were more than its bound to read and it read none.
 func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs map[string]bool) (int, bool, error) {
 	if g.BlockSize == 0 || len(dirty) == 0 {
 		return 0, true, nil
@@ -717,13 +857,38 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		}
 	}
 	skip.sort()
+	// A block free in the image's bitmap is in no directory: a directory
+	// whose blocks were freed changed its own inode, which is a candidate.
+	// The guest mounts with discard, so a commit that deletes files dirties
+	// every block they held; those are most of what is left here.
+	bm := newBlockMap(d.fs.img, g.BlockSize)
 	var todo []uint64
 	for _, b := range dirty {
-		if !skip.has(b) {
+		if !skip.has(b) && bm.used(b) {
 			todo = append(todo, b)
 		}
 	}
-	if len(todo) > maxDirentScan {
+	// The bound grows with the change: a commit of many new directories
+	// (an image layer unpacked) dirties a directory block for each, and
+	// each is a candidate too. A bound of 0 or less (tests) reads none.
+	limit := maxDirentScan
+	if limit > 0 {
+		limit += len(cands)
+	}
+	if len(todo) > limit {
+		// Allocations across many groups dirty each one's bitmaps and
+		// descriptor block. Those are found by reading every descriptor,
+		// so only when the scan would otherwise give up.
+		meta := bm.metadata()
+		kept := todo[:0]
+		for _, b := range todo {
+			if !meta.has(b) {
+				kept = append(kept, b)
+			}
+		}
+		todo = kept
+	}
+	if len(todo) > limit {
 		return 0, false, nil
 	}
 	// The blocks go a batch at a time: each batch's blocks are parsed, the

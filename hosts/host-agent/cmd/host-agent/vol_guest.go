@@ -26,6 +26,11 @@ type volGuestReq struct {
 	MountPath       string `json:"mount_path,omitempty"`
 	ReadOnly        bool   `json:"read_only,omitempty"`
 	FreezeTimeoutMs int    `json:"freeze_timeout_ms,omitempty"`
+	// vol_freeze: tag the freeze FreezeID, and keep a freeze of the volume
+	// the guest already holds under that id (cap vol1.refreeze, see
+	// Refreeze).
+	Refreeze bool   `json:"refreeze,omitempty"`
+	FreezeID string `json:"freeze_id,omitempty"`
 	// agent_upgrade: the staged binary and its digest (platform_boot.go).
 	// vol_rename (exec path): from Path to MountPath, chmod'ed to Mode.
 	Mode   uint32 `json:"mode,omitempty"`
@@ -144,7 +149,18 @@ func (volGuest) nativeCaps(ctx context.Context, sandboxID string) ([]string, err
 }
 
 func (volGuest) Freeze(ctx context.Context, sandboxID, serial string, hold time.Duration) error {
-	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: int(hold.Milliseconds())}, vold.GuestFreezeTimeout)
+	return volGuestFreeze(ctx, sandboxID, volGuestReq{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: int(hold.Milliseconds())})
+}
+
+// Refreeze is Freeze tagged id that keeps a freeze the guest already holds
+// of the volume under id, its watchdog re-armed for hold (cap
+// vol1.refreeze).
+func (volGuest) Refreeze(ctx context.Context, sandboxID, serial string, hold time.Duration, id string) error {
+	return volGuestFreeze(ctx, sandboxID, volGuestReq{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: int(hold.Milliseconds()), Refreeze: true, FreezeID: id})
+}
+
+func volGuestFreeze(ctx context.Context, sandboxID string, req volGuestReq) error {
+	r, err := volGuestVerb(ctx, sandboxID, req, vold.GuestFreezeTimeout)
 	if err != nil {
 		return err
 	}

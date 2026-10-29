@@ -1,11 +1,12 @@
 package volimg
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +24,7 @@ type deltaRig struct {
 	img    string
 	st     *MemStore
 	base   *Index
-	prev   []byte
+	prev   []blockSum
 	n      int
 	stats  []DeltaStats
 	// only, when set, drops the dirty blocks it is false for: a commit
@@ -34,9 +35,29 @@ type deltaRig struct {
 	// deltaErr is the error that delta must then fail with.
 	deltaCap int64
 	deltaErr error
+	// raw, when a change sets it, changes the image after the helper that
+	// made the change has closed it (debugfs, e2fsck).
+	raw func()
+	// checkFullDiff also diffs every commit's image in full and requires
+	// an index equal to a full walk.
+	checkFullDiff bool
 }
 
-func newDeltaRig(t *testing.T) *deltaRig {
+func newDeltaRig(t *testing.T) *deltaRig { return newDeltaRigSized(t, 64<<20, 0) }
+
+// newDeltaRigSized makes the image size bytes, with inodes inodes when that
+// is not 0 (more than pt-volfs mkfs gives an image that small).
+func newDeltaRigSized(t *testing.T, size int64, inodes int) *deltaRig {
+	t.Helper()
+	if inodes == 0 {
+		return newDeltaRigMkfs(t, size)
+	}
+	return newDeltaRigMkfs(t, size, "-N", fmt.Sprint(inodes))
+}
+
+// newDeltaRigMkfs makes the image size bytes: with pt-volfs mkfs when there
+// are no mkfs args, else with mke2fs, pt-volfs mkfs's options and these.
+func newDeltaRigMkfs(t *testing.T, size int64, mkfsArgs ...string) *deltaRig {
 	t.Helper()
 	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
 	if helper == "" {
@@ -46,8 +67,32 @@ func newDeltaRig(t *testing.T) *deltaRig {
 		t.Skip("mke2fs is not installed")
 	}
 	img := filepath.Join(t.TempDir(), "img")
-	if out, err := exec.Command(helper, "mkfs", "--size", "67108864", "--out", img).CombinedOutput(); err != nil {
-		t.Fatalf("mkfs: %v %s", err, out)
+	if len(mkfsArgs) == 0 {
+		if out, err := exec.Command(helper, "mkfs", "--size", fmt.Sprint(size), "--out", img).CombinedOutput(); err != nil {
+			t.Fatalf("mkfs: %v %s", err, out)
+		}
+	} else {
+		if err := os.WriteFile(img, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(img, size); err != nil {
+			t.Fatal(err)
+		}
+		// mke2fs keeps the last -E only: extended options go after these.
+		ext := "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0"
+		args := []string{"-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0"}
+		for i := 0; i < len(mkfsArgs); i++ {
+			if mkfsArgs[i] == "-E" && i+1 < len(mkfsArgs) {
+				ext += "," + mkfsArgs[i+1]
+				i++
+				continue
+			}
+			args = append(args, mkfsArgs[i])
+		}
+		args = append(args, "-E", ext)
+		if out, err := exec.Command("mke2fs", append(args, img, fmt.Sprintf("%dk", size/1024))...).CombinedOutput(); err != nil {
+			t.Fatalf("mke2fs %q: %v %s", mkfsArgs, err, out)
+		}
 	}
 	f, err := os.OpenFile(img, os.O_RDWR, 0)
 	if err != nil {
@@ -61,7 +106,7 @@ func newDeltaRig(t *testing.T) *deltaRig {
 	r.must(err)
 	r.base, err = WriteIndex(r.ctx, r.st, "org", nil, ops)
 	r.must(err)
-	r.prev = r.read()
+	r.prev = r.sums()
 	return r
 }
 
@@ -84,11 +129,40 @@ func (r *deltaRig) open(rw bool) *Volfs {
 	return fs
 }
 
-func (r *deltaRig) read() []byte {
+// blockSum is the sha256 of one 4 KiB block of the image.
+type blockSum = [sha256.Size]byte
+
+// sums reads the image a MiB at a time and returns each block's sum: what
+// the next commit's dirty blocks are found against, without a copy of the
+// image held in memory (several hundred MiB under the race detector).
+func (r *deltaRig) sums() []blockSum {
 	r.t.Helper()
-	b, err := os.ReadFile(r.img)
+	f, err := os.Open(r.img)
 	r.must(err)
-	return b
+	defer f.Close()
+	var out []blockSum
+	buf := make([]byte, 1<<20)
+	for {
+		n, err := io.ReadFull(f, buf)
+		for off := 0; off+4096 <= n; off += 4096 {
+			out = append(out, sha256.Sum256(buf[off:off+4096]))
+		}
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return out
+		}
+		r.must(err)
+	}
+}
+
+// dirtyBlocks lists the blocks whose sums differ between two reads.
+func dirtyBlocks(prev, now []blockSum) []uint64 {
+	var dirty []uint64
+	for i := range now {
+		if i >= len(prev) || now[i] != prev[i] {
+			dirty = append(dirty, uint64(i))
+		}
+	}
+	return dirty
 }
 
 // commit applies change through pt-volfs, indexes the changed fs blocks
@@ -99,13 +173,12 @@ func (r *deltaRig) commit(name string, change func(fs *Volfs)) {
 	fs := r.open(true)
 	change(fs)
 	r.must(fs.Close())
-	now := r.read()
-	var dirty []uint64
-	for off := 0; off < len(now); off += 4096 {
-		if !bytes.Equal(now[off:off+4096], r.prev[off:off+4096]) {
-			dirty = append(dirty, uint64(off/4096))
-		}
+	if r.raw != nil {
+		r.raw()
+		r.raw = nil
 	}
+	now := r.sums()
+	dirty := dirtyBlocks(r.prev, now)
 	r.prev = now
 	fs = r.open(false)
 	defer fs.Kill()
@@ -143,6 +216,9 @@ func (r *deltaRig) commit(name string, change func(fs *Volfs)) {
 	}
 	if err := DiffFullIndex(r.ctx, next, full, nil); err != nil {
 		r.t.Fatalf("%s: %v", name, err)
+	}
+	if r.checkFullDiff {
+		r.checkFull(name, fs, id, full)
 	}
 	r.base = next
 }

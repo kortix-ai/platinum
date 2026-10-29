@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -72,7 +73,9 @@ type ChunkedWrite struct {
 	Plan    ChunkPlanIn  // Plan.New is the writer's
 	// Shas are the planned blocks' shas, the keys their recipes go under.
 	Shas map[int64]SHA
-	// Parallel bounds pack and recipe uploads (default 8).
+	// Parallel bounds the write's pack PUTs, its store requests and its
+	// catalog reports. Unset, they follow the store's share of its request
+	// budget (see packWidth and putWidth), host-wide across every writer.
 	Parallel int
 	// PendingWait bounds the wait for chunks another upload is storing
 	// (default 30 s); past it the writer stores them itself.
@@ -120,6 +123,90 @@ const (
 	claimFailMax = 2
 )
 
+// The writers' widths, host-wide: every format 2 write on the host shares
+// them, so two large commits at once (a mass stop, a drain) take no more of
+// the store than one. All their store requests together take half the
+// store's share, at most 32, which leaves a quarter of its slots free for
+// other mounts' hedges (fairSem.tryAcquireSpare) and queues none of the
+// other lanes behind them. A recipe PUT is a few KiB, latency: the bucket's
+// small PUT rate rises to c=24-32 and only its latency rises past. A pack
+// PUT of 8 MiB is bandwidth: the host's uplink fills at about 16 of them
+// (fr-par, 2026-10-29: 363-385 MB/s at 8 and 16, a stall at 24), so packs
+// take at most 16 of those. Both drop to 8 while snapshot uploads have
+// lowered the share. Reports are the catalog's, per write: as wide as
+// main's in-slot reports were, so the database sees the same load.
+const (
+	packWidthMax = 16
+	putWidthMax  = 32
+	reportWidth  = 8
+	// packsAheadMax bounds one write's packs sealed and not yet stored:
+	// those compressing, waiting on a PUT slot or being PUT.
+	packsAheadMax = 24
+)
+
+// writeMem bounds, host-wide, the bytes format 2 writers hold outside their
+// planners: packs from the moment they are sealed until their PUT returns
+// (raw and compressed while compressing, then the body), and each recipe's
+// check buffer. A mass stop of many committing mounts shares it instead of
+// each holding its own packs ahead; 32 packs in flight still fill the
+// uplink. Tests lower it.
+var writeMem = newWeightGate()
+
+var writeMemMax int64 = 512 << 20
+
+// packPuts and writePuts are the host's format 2 pack PUTs and store
+// requests in flight, at packWidth and putWidth. A host has one volume
+// store, so its share sets them.
+var packPuts, writePuts = newWeightGate(), newWeightGate()
+
+// packCompress bounds, host-wide, the packs being compressed at once, so
+// many writers do not take every core from the guests and the planners.
+var packCompress = make(chan struct{}, max(1, min(runtime.GOMAXPROCS(0), planWorkersMax)))
+
+// weightGate admits work while what is in flight, plus its weight, stays at
+// or under the caller's limit, which may change at run time (it is read at
+// every admit). Work over the limit on its own is admitted when nothing
+// else is in flight, so it can never wait forever.
+type weightGate struct {
+	mu   sync.Mutex
+	used int64
+	wake chan struct{} // closed, and replaced, at every release
+}
+
+func newWeightGate() *weightGate { return &weightGate{wake: make(chan struct{})} }
+
+// acquire takes n, waiting until it fits under limit; waited says whether
+// it had to.
+func (g *weightGate) acquire(ctx context.Context, n int64, limit func() int64) (waited bool, err error) {
+	for {
+		g.mu.Lock()
+		if g.used == 0 || g.used+n <= limit() {
+			g.used += n
+			g.mu.Unlock()
+			return waited, nil
+		}
+		ch := g.wake
+		g.mu.Unlock()
+		waited = true
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return waited, ctx.Err()
+		}
+	}
+}
+
+func (g *weightGate) release(n int64) {
+	if n == 0 {
+		return
+	}
+	g.mu.Lock()
+	g.used -= n
+	close(g.wake)
+	g.wake = make(chan struct{})
+	g.mu.Unlock()
+}
+
 // catalogBudget bounds the time one write spends waiting on the catalog,
 // claims and reports apart. A catalog that answers slowly but within its
 // timeout never trips claimFailMax, and a large commit asks it once per
@@ -127,6 +214,41 @@ const (
 // ~10 s a batch on it, ~1000 batches, and no try finished. Past the budget
 // the write stores what is left without asking; the catalog is a hint.
 var catalogBudget = 60 * time.Second
+
+// The claim gate. Fresh data finds almost nothing in the catalog (a 50 GB
+// rig commit, 2026-10-29: 1,258,563 new chunks, 34 found), yet a write
+// claimed every batch, on the planner's path, until catalogBudget ran out.
+// So a write judges each claimGateWindow chunks it asks about: if fewer
+// than one in claimGateDiv was stored or pending, it claims only a sample
+// from then on, one claim of at most catalogClaimMax chunks after
+// claimGapMin batches, then after twice as many, up to claimGapMax. Any
+// sample that finds a chunk resumes claiming every batch. A chunk not
+// asked about is the writer's to store, as when the catalog is down: it
+// costs dedup, never data. Known lookups, Stored reports and the claims
+// of resolvePending are never gated.
+//
+// While sampling, the chunks a batch does not ask about are still claimed,
+// off the planner's path (register): a claim is what makes the chunk
+// pending to another upload committing the same data at the same moment,
+// which then waits for this write's packs instead of storing a copy, and
+// what tells this write a run of chunks the catalog holds has started (any
+// found resumes claiming every batch). Their answers are not used for this
+// write's chunks, which are packed already; a catalog too slow to keep up
+// has the registrations it cannot take dropped, at most registerQueue
+// batches waiting, so the planner never waits on it.
+const (
+	claimGateWindow = 4096
+	claimGateDiv    = 64 // ~1.6%
+	claimGapMin     = 16
+	claimGapMax     = 32 // 1 GiB of batches between samples
+	// claimEmptyMax: claims of chunks answered with nothing, in a row,
+	// before a write takes this upload's catalog budget for spent.
+	claimEmptyMax = 2
+)
+
+// registerQueue: batches of chunks waiting to be registered; 0 registers
+// none (tests of the sampled claims alone).
+var registerQueue = 4
 
 type chunkWriter struct {
 	w   *ChunkedWrite
@@ -136,7 +258,7 @@ type chunkWriter struct {
 	// mu guards refs, gone, claimed and stored: the uploads write refs
 	// and stored while the planner runs.
 	mu      sync.Mutex
-	refs    map[int]ChunkRef // plan chunk -> where it is stored
+	refs    chunkRefs // plan chunk -> where it is stored
 	pending []int
 	gone    map[SHA]bool
 	claimed map[SHA]error // packs claimed for this write
@@ -146,6 +268,28 @@ type chunkWriter struct {
 	claimFails int
 	// claimSpent: time spent in claims (the planner's goroutine only).
 	claimSpent time.Duration
+	// The claim gate (the planner's goroutine only). claimAnswered: chunks
+	// the catalog answered a claim about. claimAsked and claimHits: chunks
+	// batches asked about, and found stored or pending, in this window.
+	// claimGap > 0: sampling, one claim after claimGap batches
+	// (claimSkipped so far).
+	claimAnswered, claimAsked, claimHits int
+	claimGap, claimSkipped               int
+	// claimCalls: claims made on the planner's path.
+	claimCalls int
+	// catalogSpent: the catalog answered nothing to claimEmptyMax claims of
+	// chunks in a row (claimEmpty so far), as it does once this upload has
+	// spent its budget there; the write asks it nothing more. The budget is
+	// held by each control-plane process, so one answering nothing while
+	// another would still answer (a blue-green deploy serves from both)
+	// costs this write the dedup of what is left, never data.
+	claimEmpty   int
+	catalogSpent bool
+	// The registrar (register): regCh is nil until the write first samples.
+	// regHit: a registered chunk was stored or pending.
+	regCh   chan []CatalogChunk
+	regDone chan struct{}
+	regHit  atomic.Bool
 
 	batch      []batchChunk
 	batchBytes int
@@ -153,15 +297,57 @@ type chunkWriter struct {
 	pbIdx      map[SHA][]int
 
 	uploads sync.WaitGroup
-	upSem   chan struct{}
-	upErr   atomic.Pointer[error]
-	catErrs atomic.Int64
+	// packsAhead: this write's packs sealed and not yet stored.
+	packsAhead chan struct{}
+	// memWaited: the write has waited on writeMem (logged once).
+	memWaited atomic.Bool
+	upErr     atomic.Pointer[error]
+
+	// reports: packs stored and not yet reported to the catalog, served
+	// by reportWidth reporters off the upload slots.
+	repMu     sync.Mutex
+	repCond   *sync.Cond
+	repQ      [][]ChunkRef
+	repClosed bool
+	reporters sync.WaitGroup
+	catErrs   atomic.Int64
 	// storedFails: Stored reports failed in a row, across uploads.
 	storedFails atomic.Int64
 	// storedSpent: nanoseconds spent in Stored reports, across uploads.
 	storedSpent atomic.Int64
 	// uploadedBytes: pack bytes, counted as the uploads seal them.
 	uploadedBytes atomic.Int64
+}
+
+// chunkRefs is where each plan chunk is stored, by plan index, in pages: a
+// plan of millions of chunks neither pays a map entry for each (~210 bytes,
+// against the 89 here) nor regrows one array of all of them.
+type chunkRefs struct{ pages []*chunkRefsPage }
+
+const chunkRefsPageLen = 1024
+
+type chunkRefsPage struct {
+	ref [chunkRefsPageLen]ChunkRef
+	ok  [chunkRefsPageLen]bool
+}
+
+func (t *chunkRefs) set(i int, r ChunkRef) {
+	p := i / chunkRefsPageLen
+	for len(t.pages) <= p {
+		t.pages = append(t.pages, nil)
+	}
+	if t.pages[p] == nil {
+		t.pages[p] = new(chunkRefsPage)
+	}
+	t.pages[p].ref[i%chunkRefsPageLen], t.pages[p].ok[i%chunkRefsPageLen] = r, true
+}
+
+func (t *chunkRefs) get(i int) (ChunkRef, bool) {
+	p := i / chunkRefsPageLen
+	if i < 0 || p >= len(t.pages) || t.pages[p] == nil {
+		return ChunkRef{}, false
+	}
+	return t.pages[p].ref[i%chunkRefsPageLen], t.pages[p].ok[i%chunkRefsPageLen]
 }
 
 type batchChunk struct {
@@ -173,21 +359,117 @@ type batchChunk struct {
 // WriteChunked stores one commit's changed blocks in format 2.
 func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	t0 := time.Now()
-	if w.Parallel <= 0 {
-		w.Parallel = 8
-	}
 	if w.PendingWait <= 0 {
 		w.PendingWait = 30 * time.Second
 	}
 	if w.Logf == nil {
 		w.Logf = func(string, ...any) {}
 	}
-	cw := &chunkWriter{w: &w, ctx: ctx, refs: map[int]ChunkRef{}, gone: map[SHA]bool{}, claimed: map[SHA]error{},
-		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, upSem: make(chan struct{}, w.Parallel)}
+	// What the plan and its refs will hold is charged to the commit's hold
+	// before anything is read. Most of it was charged ahead (the commit's
+	// dirty blocks before it composed them, its files as its index build
+	// handed them over), so only a plan larger than that can still be
+	// refused here (ErrWalkBusy, retried).
+	charged := plannedChunks(w.Plan) * plannedChunkBytes
+	if err := chargePlan(ctx, charged); err != nil {
+		return ChunkedResult{}, err
+	}
+	cw := &chunkWriter{w: &w, ctx: ctx, gone: map[SHA]bool{}, claimed: map[SHA]error{},
+		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, packsAhead: make(chan struct{}, packsAheadMax)}
+	cw.repCond = sync.NewCond(&cw.repMu)
+	if w.Catalog != nil {
+		n := reportWidth
+		if w.Parallel > 0 {
+			n = w.Parallel
+		}
+		for range n {
+			cw.reporters.Add(1)
+			go cw.reporter()
+		}
+	}
+	// A panic out of the write (vold recovers it and retries the commit)
+	// must not leave the reporters waiting, each holding the writer: they
+	// exit, and a pack stored after that goes unreported, a lost hint.
+	defer cw.closeReports()
 	err := cw.write(t0)
+	if h := holdOf(ctx); h != nil && cw.plan != nil {
+		// The plan's own count, for the rest of the commit.
+		if d := int64(len(cw.plan.Chunks))*plannedChunkBytes - charged; d > 0 {
+			KeepHeld(ctx, d)
+		} else {
+			h.root().release(-d)
+		}
+	}
+	cw.stopRegister()
 	cw.uploads.Wait()
+	cw.closeReports()
+	cw.reporters.Wait()
 	cw.res.Stored = cw.stored
+	cw.res.CatalogErrors = int(cw.catErrs.Load())
 	return cw.res, err
+}
+
+// plannedChunkBytes is what one planned chunk holds until the write ends:
+// its plan entry, its ref, its stored ref and the caller's copy of that
+// (measured at about 0.6 KB a chunk over millions of small files).
+const plannedChunkBytes = 640
+
+// chunksPerBlock is about how many chunks a block of large files' data is
+// cut into.
+var chunksPerBlock = int64(BlockSize / FileCDC.Avg)
+
+// plannedChunks is about how many chunks a plan of in lays out: a small
+// file is one chunk, and a block of large files' data chunksPerBlock. A
+// commit mixes both, so the two are added: a block a small file sits in is
+// counted twice, which errs on the side of holding more.
+func plannedChunks(in ChunkPlanIn) int64 {
+	return int64(len(in.Files)) + int64(len(in.Blocks))*chunksPerBlock
+}
+
+// storeShare is the store's share of its request budget right now (a
+// store without one has its full budget).
+func (cw *chunkWriter) storeShare() (int, bool) {
+	if s, ok := cw.w.Store.(interface{ Share() int }); ok {
+		return s.Share(), true
+	}
+	return 0, false
+}
+
+// packWidth is how many pack PUTs the host's writers keep in flight. It
+// is read at every PUT, so a lowered share (a snapshot upload running)
+// narrows the packs that start after it.
+func (cw *chunkWriter) packWidth() int64 { return int64(cw.width(packWidthMax)) }
+
+// putWidth is how many store requests, packs and recipes and whole blocks,
+// the host's writers keep in flight; it is read at every request.
+func (cw *chunkWriter) putWidth() int64 { return int64(cw.width(putWidthMax)) }
+
+func (cw *chunkWriter) width(most int) int {
+	if cw.w.Parallel > 0 {
+		return cw.w.Parallel
+	}
+	if n, ok := cw.storeShare(); ok {
+		return min(max(n/2, 1), most)
+	}
+	return most
+}
+
+// put runs one store request of the write under writePuts.
+func (cw *chunkWriter) put(ctx context.Context, fn func() error) error {
+	if _, err := writePuts.acquire(ctx, 1, cw.putWidth); err != nil {
+		return err
+	}
+	defer writePuts.release(1)
+	return fn()
+}
+
+// memWait takes n bytes of writeMem, logging the first time a write waits.
+func (cw *chunkWriter) memWait(n int64) error {
+	waited, err := writeMem.acquire(cw.ctx, n, func() int64 { return writeMemMax })
+	if waited && cw.memWaited.CompareAndSwap(false, true) {
+		cw.w.Logf("waited on the host's write memory (%d MiB, shared by every committing mount)", writeMemMax>>20)
+	}
+	return err
 }
 
 func (cw *chunkWriter) write(t0 time.Time) error {
@@ -217,7 +499,7 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 	cw.mu.Lock()
 	for i, c := range plan.Chunks {
 		if c.Inherited {
-			cw.refs[i] = c.Ref
+			cw.refs.set(i, c.Ref)
 			cw.res.DedupChunks++
 		}
 	}
@@ -225,6 +507,7 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 	if err := cw.flushBatch(); err != nil {
 		return err
 	}
+	cw.stopRegister()
 	cw.finishPack()
 	cw.uploads.Wait()
 	if err := cw.upErrNow(); err != nil {
@@ -239,7 +522,6 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 		return err
 	}
 	cw.res.TotalDur = time.Since(t0)
-	cw.res.CatalogErrors = int(cw.catErrs.Load())
 	cw.res.UploadedBytes += cw.uploadedBytes.Load()
 	return nil
 }
@@ -272,28 +554,149 @@ func (cw *chunkWriter) flushBatch() error {
 		}
 		batch = rest
 	}
-	req := make([]CatalogChunk, len(batch))
-	for i, c := range batch {
+	req := make([]CatalogChunk, cw.claimable(len(batch)))
+	for i, c := range batch[:len(req)] {
 		req[i] = CatalogChunk{Sha: c.sha, Raw: uint32(len(c.raw))}
 	}
+	if cw.claimGap > 0 && len(req) < len(batch) {
+		cw.register(batch[len(req):])
+	}
+	answered := cw.claimAnswered
 	states := cw.claim(req)
+	hits := 0
 	for _, c := range batch {
 		e, ok := states[c.sha]
 		switch {
 		case ok && e.State == CatalogStored && e.Ref.Raw == uint32(len(c.raw)) && e.Ref.validate() == nil && cw.claimPack(e.Ref.Pack) == nil:
 			cw.setRef(c.idx, e.Ref)
 			cw.res.DedupChunks++
+			hits++
 		case ok && e.State == CatalogPending:
 			cw.pending = append(cw.pending, c.idx)
+			hits++
 		default:
 			cw.addToPack(c.idx, c.sha, c.raw)
 		}
 	}
+	cw.claimYield(cw.claimAnswered-answered, hits)
 	if err := cw.upErrNow(); err != nil {
 		return err
 	}
 	Progressed(cw.ctx)
 	return nil
+}
+
+// claimable is how many of a batch's n chunks (after Known) the write asks
+// the catalog about: all of them, or, while sampling, none or one claim's.
+func (cw *chunkWriter) claimable(n int) int {
+	if cw.w.Catalog == nil || cw.catalogSpent || n == 0 {
+		return 0
+	}
+	if cw.claimGap > 0 && cw.regHit.Swap(false) {
+		cw.w.Logf("chunk catalog: a registered chunk was stored or pending; claiming every batch again")
+		cw.claimGap, cw.claimSkipped, cw.claimAsked, cw.claimHits = 0, 0, 0, 0
+	}
+	if cw.claimGap == 0 {
+		return n
+	}
+	if cw.claimSkipped++; cw.claimSkipped < cw.claimGap {
+		return 0
+	}
+	cw.claimSkipped = 0
+	return min(n, catalogClaimMax)
+}
+
+// claimYield takes what a batch's claims found: of asked chunks the
+// catalog answered, hits were stored or pending.
+func (cw *chunkWriter) claimYield(asked, hits int) {
+	if asked == 0 {
+		return
+	}
+	if cw.claimGap > 0 {
+		if hits > 0 {
+			cw.w.Logf("chunk catalog: a sampled claim found %d of %d chunks; claiming every batch again", hits, asked)
+			cw.claimGap, cw.claimSkipped, cw.claimAsked, cw.claimHits = 0, 0, 0, 0
+		} else {
+			cw.claimGap = min(2*cw.claimGap, claimGapMax)
+		}
+		return
+	}
+	cw.claimAsked += asked
+	cw.claimHits += hits
+	if cw.claimAsked < claimGateWindow {
+		return
+	}
+	if cw.claimHits*claimGateDiv < cw.claimAsked {
+		cw.w.Logf("chunk catalog: %d of the last %d chunks claimed were stored or pending; sampling claims from now on", cw.claimHits, cw.claimAsked)
+		cw.claimGap = claimGapMin
+		cw.regHit.Store(false)
+	}
+	cw.claimAsked, cw.claimHits = 0, 0
+}
+
+// register claims a batch's chunks the write did not ask about, off the
+// planner's path; a full queue drops them.
+func (cw *chunkWriter) register(batch []batchChunk) {
+	if registerQueue <= 0 || cw.catalogSpent {
+		return
+	}
+	req := make([]CatalogChunk, len(batch))
+	for i, c := range batch {
+		req[i] = CatalogChunk{Sha: c.sha, Raw: uint32(len(c.raw))}
+	}
+	if cw.regCh == nil {
+		cw.regCh, cw.regDone = make(chan []CatalogChunk, registerQueue), make(chan struct{})
+		go cw.registrar(cw.regCh, cw.regDone)
+	}
+	select {
+	case cw.regCh <- req:
+	default:
+	}
+}
+
+// registrar claims what register queues, within the same bounds as the
+// planner's claims (catalogBudget, claimFailMax, claimEmptyMax, its own),
+// and says when a chunk it claimed was stored or pending.
+func (cw *chunkWriter) registrar(ch <-chan []CatalogChunk, done chan<- struct{}) {
+	defer close(done)
+	var spent time.Duration
+	fails, empty := 0, 0
+	for req := range ch {
+		for len(req) > 0 && fails < claimFailMax && empty < claimEmptyMax && spent < catalogBudget && cw.ctx.Err() == nil {
+			n := min(len(req), catalogClaimMax)
+			t0 := time.Now()
+			got, err := cw.w.Catalog.Claim(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, req[:n], cw.goneList())
+			spent += time.Since(t0)
+			req = req[n:]
+			switch {
+			case err != nil:
+				fails++
+				cw.catErrs.Add(1)
+				continue
+			case len(got) == 0:
+				empty++
+				continue
+			}
+			fails, empty = 0, 0
+			for _, e := range got {
+				if e.State == CatalogStored || e.State == CatalogPending {
+					cw.regHit.Store(true)
+					break
+				}
+			}
+		}
+	}
+}
+
+// stopRegister waits for the registrations queued; the write's planning is
+// done.
+func (cw *chunkWriter) stopRegister() {
+	if cw.regCh == nil {
+		return
+	}
+	close(cw.regCh)
+	<-cw.regDone
+	cw.regCh = nil
 }
 
 // claim asks the catalog about chunks; anything it cannot answer is this
@@ -303,9 +706,10 @@ func (cw *chunkWriter) claim(req []CatalogChunk) map[SHA]CatalogEntry {
 	if cw.w.Catalog == nil {
 		return out
 	}
-	for len(req) > 0 && cw.claimFails < claimFailMax && cw.claimSpent < catalogBudget {
+	for len(req) > 0 && !cw.catalogSpent && cw.claimFails < claimFailMax && cw.claimSpent < catalogBudget {
 		n := min(len(req), catalogClaimMax)
 		t0 := time.Now()
+		cw.claimCalls++
 		got, err := cw.w.Catalog.Claim(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, req[:n], cw.goneList())
 		cw.claimSpent += time.Since(t0)
 		if cw.claimSpent >= catalogBudget {
@@ -321,6 +725,20 @@ func (cw *chunkWriter) claim(req []CatalogChunk) map[SHA]CatalogEntry {
 			}
 		} else {
 			cw.claimFails = 0
+			if len(got) == 0 {
+				// The catalog answers every chunk it is asked about unless
+				// it answered without its database: this upload's budget
+				// there is spent, and every later claim would be answered
+				// the same way, a round trip each. A second answer of
+				// nothing in a row says so; one alone may be a timeout.
+				if cw.claimEmpty++; cw.claimEmpty >= claimEmptyMax {
+					cw.catalogSpent = true
+					cw.w.Logf("chunk catalog: answered nothing to %d claims in a row (its budget for this upload is spent); storing the rest of this write without asking it", cw.claimEmpty)
+				}
+			} else {
+				cw.claimEmpty = 0
+				cw.claimAnswered += n
+			}
 		}
 		for _, e := range got {
 			out[e.Sha] = e
@@ -363,7 +781,7 @@ func (cw *chunkWriter) claimPack(p SHA) error {
 
 func (cw *chunkWriter) setRef(idx int, r ChunkRef) {
 	cw.mu.Lock()
-	cw.refs[idx] = r
+	cw.refs.set(idx, r)
 	cw.mu.Unlock()
 }
 
@@ -378,24 +796,57 @@ func (cw *chunkWriter) addToPack(idx int, sha SHA, raw []byte) {
 }
 
 // finishPack hands the open pack to an upload, which compresses and stores
-// it in the background.
+// it in the background. The planner waits here while the write has
+// packsAheadMax packs ahead, or the host's write memory is spent.
 func (cw *chunkWriter) finishPack() {
 	if cw.pb.Count() == 0 {
 		return
 	}
 	pb, idx := cw.pb, cw.pbIdx
 	cw.pb, cw.pbIdx = NewPackBuilder(), map[SHA][]int{}
+	select {
+	case cw.packsAhead <- struct{}{}:
+	case <-cw.ctx.Done():
+		cw.upFail(cw.ctx.Err())
+		return
+	}
+	// The raw frames and, while compressing, as much again for the body.
+	mem := 2 * int64(pb.Len())
+	if err := cw.memWait(mem); err != nil {
+		<-cw.packsAhead
+		cw.upFail(err)
+		return
+	}
 	cw.res.Packs++
 	cw.uploads.Add(1)
-	cw.upSem <- struct{}{}
 	go func() {
 		defer cw.uploads.Done()
-		defer func() { <-cw.upSem }()
+		defer func() { <-cw.packsAhead }()
+		defer func() { writeMem.release(mem) }()
+		// Compressing takes a core, not an upload slot.
+		select {
+		case packCompress <- struct{}{}:
+		case <-cw.ctx.Done():
+			cw.upFail(cw.ctx.Err())
+			return
+		}
 		body, sha, refs := pb.Finish()
+		<-packCompress
+		pb = nil
+		// Only the body is held from here on.
+		if keep := int64(len(body)); keep < mem {
+			writeMem.release(mem - keep)
+			mem = keep
+		}
 		cw.uploadedBytes.Add(int64(len(body)))
-		if err := cw.w.Store.PutPack(cw.ctx, cw.w.Org, sha, body); err != nil {
-			err = fmt.Errorf("put pack %s: %w", sha, err)
-			cw.upErr.CompareAndSwap(nil, &err)
+		if _, err := packPuts.acquire(cw.ctx, 1, cw.packWidth); err != nil {
+			cw.upFail(err)
+			return
+		}
+		err := cw.put(cw.ctx, func() error { return cw.w.Store.PutPack(cw.ctx, cw.w.Org, sha, body) })
+		packPuts.release(1)
+		if err != nil {
+			cw.upFail(fmt.Errorf("put pack %s: %w", sha, err))
 			return
 		}
 		for _, r := range refs {
@@ -406,24 +857,78 @@ func (cw *chunkWriter) finishPack() {
 		cw.mu.Lock()
 		cw.stored = append(cw.stored, refs...)
 		cw.mu.Unlock()
-		if cw.w.Catalog != nil && cw.storedFails.Load() < claimFailMax && time.Duration(cw.storedSpent.Load()) < catalogBudget {
-			t0 := time.Now()
-			err := cw.w.Catalog.Stored(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, refs)
-			d := int64(time.Since(t0))
-			if after := cw.storedSpent.Add(d); time.Duration(after-d) < catalogBudget && time.Duration(after) >= catalogBudget {
-				cw.w.Logf("chunk catalog: reports took %s of this write; storing the rest without reporting it", catalogBudget)
-			}
-			if err != nil {
-				cw.catErrs.Add(1)
-				cw.w.Logf("chunk catalog: record pack %s: %v", sha, err)
-				if cw.storedFails.Add(1) == claimFailMax {
-					cw.w.Logf("chunk catalog: %d reports failed in a row; storing the rest of this write without reporting it", claimFailMax)
-				}
-			} else {
-				cw.storedFails.Store(0)
-			}
-		}
+		cw.queueReport(refs)
 	}()
+}
+
+func (cw *chunkWriter) upFail(err error) { cw.upErr.CompareAndSwap(nil, &err) }
+
+// queueReport hands a stored pack's chunks to the reporters. Only packs
+// whose PUT returned are reported: a report sends other writers to the pack.
+func (cw *chunkWriter) queueReport(refs []ChunkRef) {
+	if cw.w.Catalog == nil {
+		return
+	}
+	cw.repMu.Lock()
+	if !cw.repClosed {
+		cw.repQ = append(cw.repQ, refs)
+	}
+	cw.repMu.Unlock()
+	cw.repCond.Signal()
+}
+
+// closeReports lets the reporters finish once the queue is empty.
+func (cw *chunkWriter) closeReports() {
+	cw.repMu.Lock()
+	cw.repClosed = true
+	cw.repMu.Unlock()
+	cw.repCond.Broadcast()
+}
+
+// reporter tells the catalog where stored packs' chunks are, in the order
+// they were stored, while the budget and the breaker allow; past them the
+// queue is dropped. A report is a hint for other writers, so it runs off
+// the upload slots: a slow catalog costs dedup, not the PUTs. The write
+// waits for its reporters before it returns; what is left for them then is
+// bounded by catalogBudget over the reporters.
+func (cw *chunkWriter) reporter() {
+	defer cw.reporters.Done()
+	for {
+		cw.repMu.Lock()
+		for len(cw.repQ) == 0 && !cw.repClosed {
+			cw.repCond.Wait()
+		}
+		if len(cw.repQ) == 0 {
+			cw.repMu.Unlock()
+			return
+		}
+		refs := cw.repQ[0]
+		cw.repQ[0] = nil
+		cw.repQ = cw.repQ[1:]
+		cw.repMu.Unlock()
+		cw.report(refs)
+	}
+}
+
+func (cw *chunkWriter) report(refs []ChunkRef) {
+	if cw.storedFails.Load() >= claimFailMax || time.Duration(cw.storedSpent.Load()) >= catalogBudget {
+		return
+	}
+	t0 := time.Now()
+	err := cw.w.Catalog.Stored(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, refs)
+	d := int64(time.Since(t0))
+	if after := cw.storedSpent.Add(d); time.Duration(after-d) < catalogBudget && time.Duration(after) >= catalogBudget {
+		cw.w.Logf("chunk catalog: reports took %s of this write; storing the rest without reporting it", catalogBudget)
+	}
+	if err != nil {
+		cw.catErrs.Add(1)
+		cw.w.Logf("chunk catalog: record pack %s: %v", refs[0].Pack, err)
+		if cw.storedFails.Add(1) == claimFailMax {
+			cw.w.Logf("chunk catalog: %d reports failed in a row; storing the rest of this write without reporting it", claimFailMax)
+		}
+	} else {
+		cw.storedFails.Store(0)
+	}
 }
 
 // resolvePending waits for chunks another upload is storing, and stores
@@ -499,13 +1004,18 @@ func (cw *chunkWriter) writeRecipes() error {
 	var mu sync.Mutex
 	var bytesUp int64
 	var raws, recs int
-	g, gctx := newGroup(cw.ctx, cw.w.Parallel)
+	g, gctx := newGroup(cw.ctx, int(cw.putWidth()))
 	for _, b := range blocks {
 		g.Go(func() error {
 			sha, ok := cw.w.Shas[b.Blk]
 			if !ok {
 				return fmt.Errorf("volimg: no sha for planned block %d", b.Blk)
 			}
+			// The check buffer (and a whole block's, on the rare fallback).
+			if err := cw.memWait(BlockSize); err != nil {
+				return err
+			}
+			defer writeMem.release(BlockSize)
 			rec, err := cw.recipe(b)
 			if err == nil {
 				err = cw.check(b, rec)
@@ -520,7 +1030,7 @@ func (cw *chunkWriter) writeRecipes() error {
 				if Sum(buf) != sha {
 					return fmt.Errorf("volimg: block %d changed under the commit", b.Blk)
 				}
-				if _, _, perr := cw.w.Store.Put(gctx, cw.w.Org, buf); perr != nil {
+				if perr := cw.put(gctx, func() error { _, _, err := cw.w.Store.Put(gctx, cw.w.Org, buf); return err }); perr != nil {
 					return perr
 				}
 				mu.Lock()
@@ -529,7 +1039,7 @@ func (cw *chunkWriter) writeRecipes() error {
 				mu.Unlock()
 				return nil
 			}
-			if err := cw.w.Store.PutRecipe(gctx, cw.w.Org, sha.String(), rec); err != nil {
+			if err := cw.put(gctx, func() error { return cw.w.Store.PutRecipe(gctx, cw.w.Org, sha.String(), rec) }); err != nil {
 				return fmt.Errorf("put recipe of block %d: %w", b.Blk, err)
 			}
 			mu.Lock()
@@ -554,7 +1064,7 @@ func (cw *chunkWriter) recipe(b PlannedBlock) (*Recipe, error) {
 	for _, s := range b.Spans {
 		ci, ok := at[s.Chunk]
 		if !ok {
-			ref, located := cw.refs[s.Chunk]
+			ref, located := cw.refs.get(s.Chunk)
 			if !located {
 				return nil, fmt.Errorf("chunk %s was never stored", cw.plan.Chunks[s.Chunk].Sha)
 			}

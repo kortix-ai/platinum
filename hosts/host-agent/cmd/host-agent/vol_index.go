@@ -31,11 +31,29 @@ func (o volObjects) GetMap(ctx context.Context, org, sha string) ([]byte, error)
 }
 
 func (o volObjects) PutCommitFile(ctx context.Context, org, volumeID, commitID, name string, body []byte) error {
-	return o.st.PutFile(ctx, volimg.CommitDir(org, volumeID, commitID)+"/"+name, body)
+	return volObjectErr(o.st.PutFile(ctx, volimg.CommitDir(org, volumeID, commitID)+"/"+name, body))
 }
 
 func (o volObjects) PutIdx(ctx context.Context, org string, raw []byte) error {
 	_, _, err := o.st.PutMeta(ctx, volimg.KindIdx, org, raw)
+	return volObjectErr(err)
+}
+
+// volObjectError carries the S3 status of a failed PUT to vold, which sends
+// an index object again on a transient one.
+type volObjectError struct {
+	err    error
+	status int
+}
+
+func (e *volObjectError) Error() string     { return e.err.Error() }
+func (e *volObjectError) Unwrap() error     { return e.err }
+func (e *volObjectError) ObjectStatus() int { return e.status }
+
+func volObjectErr(err error) error {
+	if st := volimg.HTTPStatus(err); st != 0 {
+		return &volObjectError{err: err, status: st}
+	}
 	return err
 }
 
@@ -107,9 +125,23 @@ func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Dur
 	if base == nil {
 		stage = "full"
 	}
-	log.Printf("[vold] index %s/%s: %s %s (candidates=%d full_rescan=%t rescanned_dirs=%d dirent_blocks=%d changed=%d deleted=%d) build %s err=%v",
-		r.VolumeID, r.CommitID, stage, diff.Round(time.Millisecond), st.CandidateInodes, st.FullRescan, st.RescannedDirs, st.DirentBlocks,
+	full := ""
+	if st.FullRescan {
+		// The full diff's split: image reads through pt-volfs, the rest
+		// mostly base index pages.
+		full = fmt.Sprintf(" full_diff=%s image_reads=%s", st.FullDiff.Round(time.Millisecond), st.FullImageReads.Round(time.Millisecond))
+	}
+	log.Printf("[vold] index %s/%s: %s %s (candidates=%d full_rescan=%t%s rescanned_dirs=%d dirent_blocks=%d changed=%d deleted=%d) build %s err=%v",
+		r.VolumeID, r.CommitID, stage, diff.Round(time.Millisecond), st.CandidateInodes, st.FullRescan, volRescanWhy(st)+full, st.RescannedDirs, st.DirentBlocks,
 		st.ChangedPaths, st.DeletedPaths, build.Round(time.Millisecond), err)
+}
+
+// volRescanWhy is the full_rescan reason for the stage line.
+func volRescanWhy(st volimg.DeltaStats) string {
+	if st.Why == "" {
+		return ""
+	}
+	return " why=" + st.Why
 }
 
 // volIndexer builds a commit's file index: pt-volfs reads the changed inodes
@@ -120,9 +152,25 @@ type volIndexer struct{ st volimg.BlockStore }
 func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResult, error) {
 	// What the walk keeps and the pages it writes count in the host's pool
 	// of index memory until the build returns: the commits of every mount
-	// and the late index share it.
+	// and the late index share it. Under a commit's hold (vold
+	// Config.Hold) what the result keeps past the build stays charged to
+	// the commit (volKeptBytes).
+	outer := ctx
 	ctx, release := volimg.WithWalkHold(ctx)
 	defer release()
+	return x.build(ctx, outer, r)
+}
+
+func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold.IndexResult, err error) {
+	defer func() {
+		if err == nil {
+			// Kept before the walk is given back: the changed files go
+			// from the walk's charge to their chunk plan's (KeepPlan)
+			// with nothing that can refuse them in between.
+			volimg.KeepHeld(outer, volKeptBytes(res))
+			volimg.KeepPlan(outer, len(res.Files))
+		}
+	}()
 	// With no base index the delta has nothing to be relative to: it would
 	// list only the changed inodes and drop every unchanged path. Such a
 	// commit indexes the whole filesystem instead.
@@ -193,7 +241,7 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	}
 	adopted = append(adopted, settled...)
 	_, lfErr := fs.Stat(volimg.LostFound)
-	res := vold.IndexResult{Adopted: adopted, Removed: removed, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
+	res = vold.IndexResult{Adopted: adopted, Removed: removed, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
 	if base != nil && len(r.Adopt) > 0 {
 		res.ForeignOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt)
@@ -226,6 +274,21 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	}
 	res.RootStored = true
 	return res, nil
+}
+
+// volKeptBytes is about what an index result holds past its build: the
+// pages it hands back unstored, the changed files' extents a format 2 commit
+// chunks from, and the drive log's changes.
+func volKeptBytes(r vold.IndexResult) int64 {
+	n := int64(len(r.Root))
+	for _, p := range r.Pages {
+		n += int64(len(p))
+	}
+	for _, f := range r.Files {
+		n += 48 + 24*int64(len(f.Extents))
+	}
+	n += 256 * int64(len(r.LogChanges))
+	return n
 }
 
 // volJournal replays the ext4 journal of an epoch taken without a guest

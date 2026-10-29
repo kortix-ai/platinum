@@ -568,6 +568,9 @@ jobs:
           sudo mount -o loop "$RUNNER_TEMP/reflink.img" /mnt/reflink
           sudo chown "$(id -u):$(id -g)" /mnt/reflink
           TMPDIR=/mnt/reflink go test -race -v ./internal/cas/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          # vold reflinks a format 2 commit's whole blocks from the overlay
+          # into L1; on ext4 those tests skip.
+          TMPDIR=/mnt/reflink go test -race -v -run 'ComposeL1|InsertClone|RangeExtents' ./internal/vold/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
