@@ -232,6 +232,9 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	// content-addressing. Both run at once (see above).
 	rootfsPath := filepath.Join(jailDir, "rootfs.ext4")
 	memPath := filepath.Join(jailDir, "stop-snap", "memory-ranges")
+	// The staged clone (stageSnapUnderFence) is deleted after this upload, so
+	// its page cache is only a second copy of the live image: drop it as read.
+	dropClone := filepath.Clean(jailDir) == filepath.Clean(snapUploadStagingDir(sandboxID))
 	var rootErr, memErr error
 	var wg sync.WaitGroup
 	if fi, err := os.Stat(rootfsPath); err == nil && fi.Size() > 0 {
@@ -243,6 +246,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 				ManifestKey:               mkey,
 				ProducerEncodedChunkCache: regionalProducerCache(),
 				Class:                     chunkclass.SnapRootfs,
+				DropReadCache:             dropClone,
 			})
 			if uerr != nil {
 				rootErr = fmt.Errorf("rootfs cas upload: %w", uerr)
@@ -260,6 +264,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 				ManifestKey:               mkey,
 				ProducerEncodedChunkCache: regionalProducerCache(),
 				Class:                     chunkclass.SnapMem,
+				DropReadCache:             dropClone,
 			})
 			if uerr != nil {
 				memErr = fmt.Errorf("memory cas upload: %w", uerr)

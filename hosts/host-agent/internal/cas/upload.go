@@ -162,6 +162,15 @@ type UploadOptions struct {
 	// producer PUTs carry to L2, so a node can tell what it holds. Empty
 	// sends none, as before.
 	Class string
+	// DropReadCache drops each chunk from the page cache once it is read. Set
+	// for a stop snapshot's upload, which reads a reflink clone that is deleted
+	// after it: a clone shares extents, not page cache, so every byte read came
+	// in as a second cached copy of an image the host already holds. Prod
+	// 2026-10-29: uploads read 453 GiB/h through the cache on one host (395 of
+	// it snapshot clones) against ~144 GB of page cache, so a stopped sandbox's
+	// own memory image was gone from the cache 26-57 s after its stop (12 GB
+	// cached -> 4 MB) and every resume past ~10 min read it back from disk.
+	DropReadCache bool
 }
 
 // ChunkAndUpload reads localPath, splits it into 1 MiB chunks, uploads
@@ -332,6 +341,9 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			if rerr != nil && rerr != io.EOF {
 				readErr = fmt.Errorf("cas.upload read chunk %d: %w", i, rerr)
 				break
+			}
+			if opts.DropReadCache {
+				dropReadCache(f, offset, int64(n))
 			}
 			chunk = buf[:n]
 			if len(chunk) == 0 {
