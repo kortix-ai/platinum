@@ -299,8 +299,9 @@ type Mount struct {
 	// so the host reports the mount ended instead of unflushed.
 	dropped atomic.Pointer[string]
 
-	ra readahead
-	wb mountWB
+	ra   readahead
+	meta metaState
+	wb   mountWB
 
 	// fdur: the dirty-since-flush set, made by the first flush under the
 	// node or peer level (flushdur.go). nil under commit.
@@ -556,6 +557,7 @@ func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off 
 	miss, err := m.d.readBlock(m.d.format(m.d.lane(ctx, "r/"+m.key()), m.st.Policy.Format), m.org(), sha, p, off, m.st.Policy.L2)
 	if miss {
 		m.coldReads.Add(1)
+		m.noteMetaMiss(blk)
 	}
 	m.noteBaseRead(blk)
 	return err

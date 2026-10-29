@@ -101,6 +101,11 @@ type Daemon struct {
 	l2      *l2Tier
 	s3Queue chan fastAckPut
 
+	// metaSem bounds the metadata prefetches in flight (metaprefetch.go;
+	// nil: none), and metaPrefetched counts the blocks they brought in.
+	metaSem        chan struct{}
+	metaPrefetched atomic.Int64
+
 	// Fast-acked commits whose blocks still wait for S3, and the flushed
 	// blocks not yet reported (fastack.go).
 	faMu      sync.Mutex
@@ -174,7 +179,7 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	l1.admit = cfg.CacheAdmit
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
-		raSem: make(chan struct{}, 128), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
+		raSem: make(chan struct{}, 128), metaSem: make(chan struct{}, max(1, metaPrefetchParallel)), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
 		metaQ: make(chan string, 1024), shares: NewShares(nodefs.Config{})}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.l2 = newL2Tier(d.ctx, cfg.L2)
