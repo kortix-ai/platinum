@@ -190,6 +190,8 @@ function refOf(r: Row): ChunkRef | null {
  * The pool is imported on use, so a unit test's mock of the client need not
  * carry it.
  */
+/** A text[] literal whose elements are quoted, so an org id with a comma or brace is one element. */
+const textArray = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/[\\"]/g, '\\$&')}"`).join(',')}}`;
 const ctl = async () => (await import('../db/client')).sqlControl;
 export const chunkFilter = new ChunkFilters({
   async pages() {
@@ -203,7 +205,7 @@ export const chunkFilter = new ChunkFilters({
     return sqlControl<{ o: string; p: string }[]>`
       SELECT org_id AS o, substr(sha, 1, 10) AS p FROM volume_chunks
        WHERE ctid >= ${`(${from},0)`}::tid AND ctid < ${`(${to},0)`}::tid
-         AND org_id = ANY(${`{${orgIds.join(',')}}`}::text[])`;
+         AND org_id = ANY(${textArray(orgIds)}::text[])`;
   },
 });
 

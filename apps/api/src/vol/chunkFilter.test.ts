@@ -3,7 +3,7 @@
 // over a fake table, catch-up, rebuild, and its bounds.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { ChunkFilters, PrefixSet, type FilterSource } from './chunkFilter';
+import { ChunkFilters, FILTER_REBUILD_MS, PrefixSet, type FilterSource } from './chunkFilter';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const key = (s: string) => s.slice(0, 10);
@@ -204,7 +204,7 @@ describe('ChunkFilters', () => {
     expect(t.scans.length).toBe(11); // pages 92..101: one statement
     expect(t.scans[10]!.from).toBe(92);
     expect(f.probable('org_a', [sha('p3'), sha('p100'), sha('p101')])).toEqual(new Set([sha('p3'), sha('p101')]));
-    now += 60 * 60_000;
+    now += FILTER_REBUILD_MS;
     f.probable('org_a', []);
     await f.settled();
     expect(f.passes).toBe(2);
@@ -258,6 +258,33 @@ describe('ChunkFilters', () => {
     expect(f.state('old')).toBe('off');
     expect(f.state('new')).toBe('ready');
     expect(f.entries()).toBe(8);
+  });
+
+  test('an org a bound dropped is not read again until the next rebuild is due, so orgs that do not fit together do not make every claim a pass', async () => {
+    const t = table();
+    for (let i = 0; i < 6; i++) t.insert('org_a', sha(`a${i}`));
+    for (let i = 0; i < 6; i++) t.insert('org_b', sha(`b${i}`));
+    let now = 0;
+    const f = new ChunkFilters(t.src, { maxEntries: 10, pauseMs: 0, passMinMs: 0, rebuildMs: 1_000, catchupMs: 1e9, now: () => now });
+    f.probable('org_a', []);
+    await f.settled();
+    f.probable('org_b', []);
+    await f.settled();
+    expect(f.state('org_a')).toBe('off');
+    const passes = f.passes;
+    for (let i = 0; i < 3; i++) {
+      expect(f.probable('org_a', [sha('a0')])).toBeNull();
+      await f.settled();
+    }
+    expect(f.passes).toBe(passes);
+    expect(f.state('org_a')).toBe('off');
+    expect(f.state('org_b')).toBe('ready');
+    now = 1_000;
+    f.probable('org_a', []);
+    await f.settled();
+    expect(f.passes).toBe(passes + 1);
+    expect(f.state('org_a')).toBe('ready');
+    expect(f.state('org_b')).toBe('off');
   });
 
   test('the org bound drops the least recently claimed org', async () => {

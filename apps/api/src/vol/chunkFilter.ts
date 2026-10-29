@@ -51,8 +51,13 @@ export const FILTER_SCAN_PAGES = 1024;
 export const FILTER_SCAN_PAUSE_MS = 50;
 /** Least time between the starts of two passes: an org first claimed meanwhile waits for the next. */
 export const FILTER_PASS_MIN_MS = 10 * 60_000;
-/** How often a pass rebuilds every org's filter. */
-export const FILTER_REBUILD_MS = 60 * 60_000;
+/**
+ * How often a pass rebuilds every org's filter. Every pass reads the whole
+ * heap through shared buffers (a TID range scan takes no bulk-read ring), so
+ * rebuilds are rare: catch-ups and this process's own changes keep a filter
+ * current in between, and what they miss costs dedup, never data.
+ */
+export const FILTER_REBUILD_MS = 6 * 60 * 60_000;
 /** How often the filters read the pages the table grew by. */
 export const FILTER_CATCHUP_MS = 10 * 60_000;
 /** Pages before the end of the last read that a catch-up reads again (their free space took rows since). */
@@ -260,6 +265,8 @@ type Entry = {
   large: boolean;
   /** Being read by the running pass. */
   gather: Gather | null;
+  /** 'off' by a bound: a claim before this does not queue it again (no pass per claim when the bound cannot hold every org). */
+  offUntil: number;
 };
 
 export type FilterOptions = {
@@ -316,9 +323,9 @@ export class ChunkFilters {
   probable(orgId: string, shas: string[]): Set<string> | null {
     let e = this.orgs.get(orgId);
     if (e) this.orgs.delete(orgId);
-    else e = { state: 'loading', set: null, large: false, gather: null };
+    else e = { state: 'loading', set: null, large: false, gather: null, offUntil: -Infinity };
     this.orgs.set(orgId, e);
-    if (e.state === 'off' && !e.large) e.state = 'loading';
+    if (e.state === 'off' && !e.large && this.o.now() >= e.offUntil) e.state = 'loading';
     this.bound();
     this.kick();
     if (e.state !== 'ready' || !e.set) return null;
@@ -494,7 +501,9 @@ export class ChunkFilters {
     this.fitAll();
   }
 
+  /** Unfiltered until the next rebuild is due: orgs that do not fit the bounds together never make a pass a claim. */
   private evict(e: Entry): void {
+    e.offUntil = this.o.now() + this.o.rebuildMs;
     e.state = 'off';
     e.set = null;
     e.gather = null;
