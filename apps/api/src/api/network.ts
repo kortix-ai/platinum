@@ -3,7 +3,7 @@ import { and, eq, inArray, isNull, sql as sqlExpr } from 'drizzle-orm';
 import { egressCidr } from './egressCidr';
 import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
 import { isPlaceholder } from '../orgSecrets/placeholder';
-import { RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyAvailable } from '../residentialProxy';
+import { RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyConfigured } from '../residentialProxy';
 
 // Per-sandbox network policy — the E2B-shaped surface (allow_out / deny_out /
 // rules / allow_internet_access) normalized into ONE canonical wire shape the
@@ -409,7 +409,7 @@ export function normalizeNetwork(input: unknown): NetworkPolicy | null {
 
 function normalizeResidential(raw: z.infer<typeof ResidentialZ> | undefined): NetworkPolicy['residential'] | undefined {
   if (raw === undefined || raw === false) return undefined;
-  if (!residentialProxyAvailable()) throw new ResidentialProxyUnavailable();
+  if (!residentialProxyConfigured()) throw new ResidentialProxyUnavailable();
   const opts = raw === true ? {} : raw;
   const country = opts.country?.trim().toLowerCase() || null;
   if (country !== null && !/^[a-z]{2}$/.test(country)) {

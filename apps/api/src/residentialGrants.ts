@@ -6,7 +6,14 @@ import { db } from './db/client';
 import { sandboxes } from './db/schema';
 import { storedPolicy } from './api/network';
 import { creditGateBlockReason } from './billingGate';
-import { residentialProxyAvailable, residentialProxyUrl } from './residentialProxy';
+import { cfgBool, K } from './config';
+import { residentialProxyConfigured, residentialProxyUrl } from './residentialProxy';
+
+/** A credential is configured AND flags.residential_proxy_enabled is on. */
+export function residentialProxyEnabled(): boolean {
+  if (!residentialProxyConfigured()) return false;
+  try { return cfgBool(K.RESIDENTIAL_PROXY); } catch { return true; }
+}
 
 /**
  * The proxy URL for each of `sandboxIds` that is placed on `hostId`, has the
@@ -14,7 +21,7 @@ import { residentialProxyAvailable, residentialProxyUrl } from './residentialPro
  * spend. Every other id is left out, which the host reads as a refusal.
  */
 export async function residentialGrants(hostId: string, sandboxIds: string[]): Promise<Array<{ sandboxId: string; url: string }>> {
-  if (!residentialProxyAvailable() || sandboxIds.length === 0) return [];
+  if (!residentialProxyEnabled() || sandboxIds.length === 0) return [];
   const rows = await db.select({ id: sandboxes.id, orgId: sandboxes.orgId, metadata: sandboxes.metadata })
     .from(sandboxes)
     .where(and(inArray(sandboxes.id, sandboxIds), eq(sandboxes.hostId, hostId)));

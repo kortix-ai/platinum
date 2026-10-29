@@ -12,8 +12,10 @@
 // A provider is one function from (sandbox, options) to a proxy URL. Adding a
 // provider is adding one entry to PROVIDERS; the host does not change.
 
+// Pure on purpose: no config, no db. api/network.ts imports it, and network.ts is
+// imported by modules whose tests mock the db client; a transitive config import
+// would load the real client first. The kill switch is read in residentialGrants.ts.
 import { createHash } from 'node:crypto';
-import { cfgBool, K } from './config';
 
 export interface ResidentialOptions {
   /** ISO 3166-1 alpha-2, lowercase. null = the provider's pool, any country. */
@@ -58,10 +60,9 @@ export class ResidentialProxyUnavailable extends Error {
   constructor() { super('residential proxies are not available on this deployment'); }
 }
 
-/** A provider credential is configured and flags.residential_proxy_enabled is on. */
-export function residentialProxyAvailable(): boolean {
-  if (!provider()?.configured()) return false;
-  try { return cfgBool(K.RESIDENTIAL_PROXY); } catch { return true; }
+/** A provider credential is configured for this deployment. */
+export function residentialProxyConfigured(): boolean {
+  return !!provider()?.configured();
 }
 
 export function residentialProxyUrl(sandboxId: string, opts: ResidentialOptions): string {

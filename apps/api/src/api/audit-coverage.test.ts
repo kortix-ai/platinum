@@ -84,6 +84,9 @@ const EXEMPT: Record<string, string> = {
   // mutates nothing; a row per recovery batch would bury the log for a
   // credentialless read the host could equally have made 256 times as a GET.
   'hosts.ts:POST:/:id/egress-policies': 'machine channel — read-only batch fetch, mutates nothing',
+  // The residential proxy URL for sandboxes the calling host runs, fetched on
+  // first use and every 5 minutes after (residentialGrants.ts). Reads only.
+  'hosts.ts:POST:/:id/residential-proxy': 'machine channel — read-only grant fetch, mutates nothing',
   // The host edge's direct-tcp poll, every few seconds per host (directTcp.ts).
   // It reads the host's own bindings and records only what the CP ingress records
   // per connection (activity, one metered request per opened connection), neither
