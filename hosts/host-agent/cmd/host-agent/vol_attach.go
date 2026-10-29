@@ -1329,9 +1329,16 @@ func volSandboxMounts(sandboxID string) []vold.MountInfo {
 // volQuiesceForPause freezes every read/write mount's filesystem and switches
 // its epoch, holding the freeze through the CH pause and snapshot. A read-only
 // view is frozen too (its device takes writes), without an epoch.
+//
+// Every mount's gates are taken before any mount is frozen, and the freezes
+// then run back to back. A pause freeze lasts only PauseFreezeHold: frozen
+// first and then left waiting behind a later mount's pull (up to
+// volStopGateWait per gate), a mount could thaw before the CH pause, and the
+// writes it took after that were in the memory image and in no commit.
 func volQuiesceForPause(sandboxID string) *volPauseState {
 	s := &volPauseState{sandboxID: sandboxID, mounts: volSandboxMounts(sandboxID), notFrozen: map[string]bool{}}
 	c := volClient()
+	var ready []int
 	for i := range s.mounts {
 		m := s.mounts[i]
 		if m.ReadOnly && !m.View {
@@ -1366,9 +1373,13 @@ func volQuiesceForPause(sandboxID string) *volPauseState {
 			continue
 		}
 		s.gates = append(s.gates, release)
-		// The pull this waited for (a resume's catch-up, typically) moved the
-		// mount to its next generation: freezing the one listed before the
-		// wait found no such mount, and the memory image was thrown away.
+		ready = append(ready, i)
+	}
+	for _, i := range ready {
+		m := s.mounts[i]
+		// The pull a gate waited for (a resume's catch-up, typically) moved
+		// the mount to its next generation: freezing the one listed before
+		// the wait found no such mount, and the memory image was thrown away.
 		if cur, ok := volCurrentMount(c, m); ok {
 			m = cur
 			s.mounts[i] = cur
@@ -1460,6 +1471,13 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 			} else if res.Ref != nil {
 				ref = *res.Ref
 			}
+			if err == nil && !s.notFrozen[m.MountID] {
+				var late bool
+				ref, late, flushed = s.commitLateWrites(c, m, ref)
+				if late {
+					portable = false
+				}
+			}
 		}
 		if m.View {
 			// The memory image holds the view's filesystem as its overlay
@@ -1527,6 +1545,49 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		}
 	}
 	return report
+}
+
+// commitLateWrites looks, with the VM down and every frozen epoch committed,
+// for writes the device took after the pause froze m: a guest that thawed
+// before the CH pause (its watchdog, or vold's hold timer) wrote on into the
+// next epoch, and its memory image expects those blocks. Every unit counts,
+// the superblock a thaw rewrites included: the device at ref is the frozen
+// filesystem, not the one in guest memory. Such a mount's memory image is not
+// portable (a resume that cannot reopen these overlays cold-boots), and its
+// writes are committed now, without a freeze, so that commit is head before
+// the stop completes and no later boot opens a head missing them. It returns
+// the ref the mount ends at, whether it took late writes, and whether they
+// are all committed.
+func (s *volPauseState) commitLateWrites(c *vold.Client, m vold.MountInfo, ref vold.CommitRef) (vold.CommitRef, bool, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	cur, err := c.Mount(ctx, m.MountID, m.Generation)
+	cancel()
+	if err != nil {
+		log.Printf("[host-agent] %s: volume %s after its final commit at stop: %v; its memory image is not portable", s.sandboxID, m.MountID, err)
+		return ref, true, true
+	}
+	if cur.DirtyBytes == 0 {
+		return ref, false, true
+	}
+	log.Printf("[host-agent] %s: volume %s took %d bytes after its pause freeze (thawed before the VM paused); its memory image is not portable, committing them", s.sandboxID, m.MountID, cur.DirtyBytes)
+	// The pause freeze still holds the mount's freeze lock, and a commit
+	// takes no epoch while it does.
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	if err := c.ThawStopped(ctx, m.MountID, m.Generation); err != nil {
+		log.Printf("[host-agent] %s: end the pause freeze of %s: %v", s.sandboxID, m.MountID, err)
+	}
+	cancel()
+	ctx, cancel = context.WithTimeout(context.Background(), 90*time.Second)
+	res, err := c.Commit(ctx, m.MountID, m.Generation, vold.CommitOpts{Reason: "final", NoFreeze: true})
+	cancel()
+	if err != nil {
+		log.Printf("[host-agent] %s: commit of the writes %s took after its pause freeze: %v; overlay kept, retrying", s.sandboxID, m.MountID, err)
+		return ref, true, false
+	}
+	if res.Ref != nil {
+		ref = *res.Ref
+	}
+	return ref, true, true
 }
 
 // volFinalCommit is the final commit of a stop that keeps no memory image,

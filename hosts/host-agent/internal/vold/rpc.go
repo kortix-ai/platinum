@@ -703,6 +703,11 @@ func (c *Client) Thaw(ctx context.Context, id string, gen int) error {
 	return c.do(ctx, http.MethodPost, "mounts/"+id+"/thaw", genReq{Gen: gen}, nil)
 }
 
+// ThawStopped ends a pause freeze without calling the guest: its VM is down.
+func (c *Client) ThawStopped(ctx context.Context, id string, gen int) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/thaw", genReq{Gen: gen, NoGuest: true}, nil)
+}
+
 // Flush commits every frozen epoch.
 func (c *Client) Flush(ctx context.Context, id string, gen int) (CommitResult, error) {
 	var res CommitResult
