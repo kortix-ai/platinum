@@ -282,6 +282,13 @@ func (c *heldStoredCatalog) Stored(ctx context.Context, org, vol, upload string,
 // while no report has returned. The write still waits for its reports,
 // which run side by side, and every one lands.
 func TestChunkedSlowReportsHoldNoPackSlot(t *testing.T) {
+	// Every report here waits until all packs are stored, so on a slow
+	// runner their summed wait passes the write's catalog budget and the
+	// last reports are skipped by design. This test is about slots, not
+	// that budget.
+	oldBudget := catalogBudget
+	catalogBudget = 10 * time.Minute
+	t.Cleanup(func() { catalogBudget = oldBudget })
 	const packs = 20
 	f := newRetryFixture(packs*PackTarget, 6)
 	st := newWidthStore(2) // one pack PUT at a time
