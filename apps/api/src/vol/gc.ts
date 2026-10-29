@@ -105,11 +105,17 @@ export async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
   const add = (v: string | null | undefined) => { if (v) pins.add(v); };
   const [tags, mounts, jobs, subs, intents] = await Promise.all([
     db.select({ c: volumeTags.commitId }).from(volumeTags).where(eq(volumeTags.volumeId, volumeId)),
+    // Every row not ended, whatever its state: a mount marked lost with its
+    // host (markHostMountsLost) is not ended, and the host may come back with
+    // the VM still writing. Pinned by state, its base and given were thinned
+    // and purged under it, and its next commit, days or weeks on, could not
+    // be merged (its given purged, then missing once the row was reaped).
     // An ended row that still counts dirty bytes may be an orphan its host is
     // draining (its unflushed report was lost and the delete ended the row):
     // its commits merge against these, so they stay for a while.
     db.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId, pb: volumeMounts.prevBaseCommitId, pm: volumeMounts.prevMountedCommitId }).from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, volumeId), sql`(${volumeMounts.state} NOT IN ('unmounted','lost','failed')
+      .where(and(eq(volumeMounts.volumeId, volumeId), sql`(${volumeMounts.unmountedAt} IS NULL
+        OR ${volumeMounts.state} NOT IN ('unmounted','lost','failed')
         OR (${volumeMounts.dirtyBytes} > 0 AND ${volumeMounts.unmountedAt} > now() - interval '14 days'))`)),
     // A parked (failed) job's side commit is committed data that is not on
     // the head yet: it stays pinned until an admin retry merges it or the job

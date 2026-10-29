@@ -348,3 +348,41 @@ dbTest('a parked job whose base row was reaped cannot be retried', async () => {
   expect(await retryFailedMergeJob(j)).toBe('purged');
   await abandonFailedMergeJob(j, 'cleanup');
 });
+
+dbTest('drive mode: a mount whose host was declared lost keeps what it was given and its base', async () => {
+  // A host silent for five minutes is declared lost and its mounts are marked
+  // lost but not ended (markHostMountsLost): the host may come back with the
+  // VM still writing, and nothing reports such a mount mounted again until it
+  // next closes. Its side commit, made days later, merges against both.
+  const v = await busyVolume('drive');
+  const lostHost = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE volume_mounts SET state = 'mounted', unmounted_at = NULL, host_id = ${lostHost} WHERE id = ${v.mount}`;
+  await pg`UPDATE hosts SET state = 'lost' WHERE id = ${lostHost}`;
+  const { markHostMountsLost } = await import('./mounts');
+  expect(await markHostMountsLost(lostHost)).toBe(1);
+  expect((await pg`SELECT state, unmounted_at FROM volume_mounts WHERE id = ${v.mount}`)[0]).toEqual({ state: 'lost', unmounted_at: null });
+
+  // Retention now, and again past the trash window: the purge would delete
+  // whatever the first pass expired.
+  const { runRetention, retainVolume } = await import('./gc');
+  const only = async (id: string, now: number, opts: { keepLast: number; days: number }) => (id === v.id ? retainVolume(id, now, opts) : 0);
+  await runRetention(Date.now(), only);
+  await runRetention(Date.now() + 3 * 86_400_000, only);
+  const rows = await pg<{ id: string; e: boolean; p: boolean }[]>`
+    SELECT id, expired_at IS NOT NULL AS e, purged_at IS NOT NULL AS p FROM volume_commits WHERE id IN (${v.base}, ${v.given})`;
+  expect(Object.fromEntries(rows.map((r) => [r.id, [r.e, r.p]]))).toEqual({ [v.base]: [false, false], [v.given]: [false, false] });
+
+  // The host's commit then merges, given and all, instead of parking.
+  const s = await side(v.id, v.mount, v.base, {}, { daysAgo: 0 });
+  const j = await job(v.id, s, 'pending');
+  const { dispatchMerge, abandonFailedMergeJob } = await import('./commits');
+  await dispatchMerge(v.id);
+  const [row] = await pg`SELECT state, error FROM volume_merge_jobs WHERE id = ${j}`;
+  expect(row).toEqual({ state: 'running', error: null });
+  expect((await mergeCommands(v.id)).find((x) => x.jobId === j)?.given?.commitId).toBe(v.given);
+  await pg`UPDATE volume_merge_jobs SET state = 'failed', finished_at = now() WHERE id = ${j}`;
+  await abandonFailedMergeJob(j, 'cleanup');
+  await pg`DELETE FROM host_commands WHERE host_id = ${lostHost}`;
+  await pg`UPDATE volume_mounts SET host_id = NULL WHERE id = ${v.mount}`;
+  await pg`DELETE FROM hosts WHERE id = ${lostHost}`;
+});
