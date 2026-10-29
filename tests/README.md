@@ -251,10 +251,11 @@ need a migrated database, and host tests need Linux capabilities.
     one test watchdog. Seed three historical JSON files with distinct mtimes;
     keep the four-candidate/keep-three boundary and assert exact survivors plus
     the new snapshot's real JSC format. Existing deadlines remain unchanged.
-42. Latest-command fixtures allocate sandboxes in joined batches of four, with
-    histories generated in deterministic order before concurrent SQL. Preserve
-    all 44 sandboxes, the 40000-command background, query/plan comparisons and
-    default five-second setup watchdog; join every producer before cleanup.
+42. Latest-command fixtures generate histories in deterministic batches of four,
+    then bulk-insert their sandbox, billing-anchor and command rows. Preserve
+    all 44 sandboxes, 11 tombstone UPDATEs and their deletion-ledger triggers,
+    the 40000-command background, query/plan comparisons and five-second setup
+    watchdog; await every producer before cleanup.
 43. Full-server host-resume checks own an instrumented child through readiness,
     request/audit drain and physical exit before deleting SQL fixtures. Boot and
     independent fixture roots share the unchanged setup watchdog; child LCOV
@@ -262,6 +263,12 @@ need a migrated database, and host tests need Linux capabilities.
     certificate-verified HTTPS proxy on an ephemeral loopback port, rather than
     racing the real health worker with unreachable example addresses. Preserve
     all six authentication, host-confinement, scope and resume/read consumers.
+    Batch independent host/key INSERTs without dropping factory defaults,
+    credential identities or cleanup ownership.
+44. Crash-test readiness files publish only after a complete write and atomic
+    same-directory rename. Existence alone does not prove complete JSON. Join
+    the killed child even if readiness parsing fails; retain exact journal,
+    receipt and lost-request assertions and remove unpublished temporary files.
 
 ## Running everything against a region
 
