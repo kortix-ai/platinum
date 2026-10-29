@@ -1331,10 +1331,12 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		return fail(err)
 	}
 	m.d.commitUploads.Add(1)
+	m.uploads.Add(1)
 	uploading := true
 	defer func() {
 		if uploading {
 			m.d.commitUploads.Add(-1)
+			m.uploads.Add(-1)
 		}
 	}()
 	base := m.ls.Load().base
@@ -1595,6 +1597,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		// The guest still has every copy: settled, and nothing to carry.
 		wg.Wait()
 		m.d.commitUploads.Add(-1)
+		m.uploads.Add(-1)
 		uploading = false
 		landed = true
 		m.adoptSettled(adoptSent, idx.Adopted)
@@ -1656,6 +1659,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	releaseHold()
 	close(errs)
 	m.d.commitUploads.Add(-1)
+	m.uploads.Add(-1)
 	uploading = false
 	tWave := time.Since(t0)
 	for err := range errs {
@@ -3529,8 +3533,11 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 		}
 		return nil
 	}
-	// The guest is done reading: what it read first is the hot set.
+	// The guest is done reading: what it read first is the hot set. It
+	// follows the commit the mount closes on (and any its overlays land
+	// after this, hotCommitted).
 	m.finishHot()
+	m.hotCommitted(m.BaseRef().ImageSha)
 	var err error
 	if m.dev != nil {
 		err = stopDevice(m.dev)

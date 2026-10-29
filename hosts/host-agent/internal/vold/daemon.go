@@ -169,8 +169,12 @@ type Daemon struct {
 	metaSem        chan struct{}
 	metaPrefetched atomic.Int64
 
-	// hotWG: the hot set replays and saves in flight (hotset.go).
-	hotWG sync.WaitGroup
+	// hotWG: the hot set replays and saves in flight; hotSaves: the saves
+	// alone; hotBlocks: the blocks the running replays admitted to L1
+	// (hotset.go).
+	hotWG     sync.WaitGroup
+	hotSaves  atomic.Int64
+	hotBlocks atomic.Int64
 
 	// Fast-acked commits whose blocks still wait for S3, and the flushed
 	// blocks not yet reported (fastack.go).
@@ -1374,6 +1378,9 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 // Shutdown stops serving without touching devices: they quiesce, and the next
 // daemon recovers them. Used for an upgrade handoff.
 func (d *Daemon) Shutdown() {
+	// The next daemon adopts the mounts without recording them: what they
+	// recorded so far is saved now.
+	d.finishAllHot()
 	for _, m := range d.All() {
 		m.freezeMu.Lock() // never leave mid-freeze
 	}

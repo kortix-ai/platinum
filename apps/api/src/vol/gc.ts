@@ -468,7 +468,7 @@ async function leaseRequest(holder: string): Promise<boolean> {
 
 const GC_PARALLEL = 32;
 
-export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean };
+export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; hotDeleted?: number };
 
 export { trashAction };
 
@@ -600,6 +600,35 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
   };
 }
 
+/**
+ * Hot lists (`<org>/hot/<sha[:2]>/<image sha>`, host-agent vold hotset.go):
+ * the blocks a guest booting on an image read first, which the next mount of
+ * that image fetches ahead. Hints, never referenced by any commit. A host
+ * rewrites a list it replays every two days, so one not written for a week
+ * is no longer in use.
+ */
+export const HOT_LIST_TTL_MS = 7 * 24 * HOUR;
+
+export function staleHotLists(listed: ListedObject[], now: number): string[] {
+  return listed.filter((o) => Number.isFinite(o.mtimeMs) && now - o.mtimeMs > HOT_LIST_TTL_MS).map((o) => o.key);
+}
+
+async function sweepHotLists(s3: VolS3, org: string, now: number): Promise<number> {
+  let deleted = 0;
+  let page: ListedObject[] = [];
+  const drop = async () => {
+    const keys = staleHotLists(page, now);
+    page = [];
+    await eachLimit(keys, GC_PARALLEL, async (k) => { await deleteObject(s3, k); deleted++; });
+  };
+  for await (const o of listObjects(s3, `${orgPrefix(s3.cfg, org)}hot/`)) {
+    page.push(o);
+    if (page.length >= 1000) await drop();
+  }
+  await drop();
+  return deleted;
+}
+
 const reachKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.cfg, org)}${volumeId}/sweep-reach.bin`;
 
 /**
@@ -645,6 +674,9 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
         await recordSweep(page.map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 })), sweptAt);
       }
       await db.delete(regionState).where(eq(regionState.key, sweepProgressKey(org)));
+      // Hints only: a failure here never fails the sweep.
+      try { res.hotDeleted = await sweepHotLists(s3, org, out.now); }
+      catch (e: any) { console.warn(`[vol-gc] sweep ${org}: hot lists: ${e?.message ?? e}`); }
     }
     res.ran = true;
     return res;

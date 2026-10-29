@@ -11,32 +11,41 @@ package vold
 // metadata prefetch (metaprefetch.go) does not see them: they are data.
 //
 // So a mount records the base blocks its guest touches first: every base
-// block the guest reads (served from L1 or not) in the order of its first
-// read, during the first hotWindow after open, up to hotMaxBlocks. When the
-// window ends (or the mount closes first), the list goes to the store as a
-// small object keyed by the base image's sha (HotLists), and to a local
-// copy. Every fork of the same commit shares that image sha, so the next
-// fork's open finds the list and fetches those blocks into L1 in recorded
-// order, hotParallel at a time, while the guest boots. Its first reads then
-// find them local.
+// block the guest reads (served from L1 or not; commits and helper views
+// reading the same base are not the guest and are not recorded), in the
+// order of its first read, during the first hotWindow after open, up to
+// hotMaxBlocks. When the window ends (or the mount closes first), the list
+// goes to the store as a small object keyed by the base image's sha
+// (HotLists). Every fork of the same commit shares that image sha, so the
+// next fork's open finds the list and fetches those blocks into L1 in
+// recorded order, hotParallel at a time, while the guest boots. Its first
+// reads then find them local.
 //
-// The list moves forward with the lineage: a mount that recorded (or
-// replayed) one writes it again under the image of its last commit (at the
-// close, or at most every hotForwardEvery), so a later mount of that commit
-// finds it too. A recording that adds little to the list the mount replayed
-// is not written again.
+// The list moves forward with the lineage once, at the close: a mount that
+// recorded writes its list again under the image of the commit it closed on
+// (and of any commit its closed overlays land later), so a fork of that
+// commit finds it too. An open mount never writes more than its one
+// recording. A list is what one guest read, never a union of boots: a mount
+// that replayed a list writes its own recording in its place when it read
+// much the list lacked, skipped much of the list, or the list is old. The
+// control plane's sweep deletes lists older than a week (vol/gc.ts), so a
+// list in use is rewritten every hotRefreshAge by the mounts replaying it.
 //
 // It is only a hint. Entries are (block number, content sha); the replay
 // fetches whatever the mount's base holds at that block now, by content sha,
 // through the same single-flight L1 path the guest's reads use. A wrong or
 // stale list costs fetches, never a wrong byte. Bounds:
-//   - the open never waits for it, nor does any guest read;
+//   - the open never waits for it, nor does any guest read: a guest read
+//     that finds the replay fetching its block waits hintJoinGrace for it,
+//     then fetches in its own demand lane (l1.go Ensure);
 //   - a lane of its own ("ra/hot/<mount>"), never the demand lanes, and at
-//     most hotSlots fetches on the host at once; while a commit uploads only
-//     a few workers per mount keep going;
+//     most hotSlots fetches on the host at once; while this mount's own
+//     commit uploads only a few of its workers go on (other mounts' commits
+//     share the store with it round-robin by lane);
 //   - blocks already in L1, or entirely written over in the mount's
-//     overlays, are skipped; at most an eighth of L1 per replay, and it stops
-//     when the cache stops admitting blocks or the mount closes;
+//     overlays, are skipped; the replays running on a host together admit at
+//     most an eighth of L1, and one stops when the cache stops admitting
+//     blocks or the mount closes;
 //   - hosts that do not know the object never read it (rolling deploys).
 
 import (
@@ -46,7 +55,6 @@ import (
 	"io/fs"
 	"log"
 	"os"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -54,8 +62,8 @@ import (
 )
 
 // HotLists is implemented by an ObjectStore that keeps hot lists: small
-// objects keyed by (org, image sha). A store without it records and replays
-// through the local copy only.
+// objects keyed by (org, image sha). Without it there is no recording and
+// no replay.
 type HotLists interface {
 	PutHotList(ctx context.Context, org, imageSha string, body []byte) error
 	GetHotList(ctx context.Context, org, imageSha string) ([]byte, error)
@@ -76,14 +84,18 @@ var (
 const (
 	// hotMinBlocks: a shorter recording is not worth an object.
 	hotMinBlocks = 8
-	// hotCommitWorkers keep fetching while a commit uploads.
+	// hotCommitWorkers keep fetching while the mount's own commit uploads.
 	hotCommitWorkers = 4
-	// hotForwardEvery spaces the lists an open mount writes under its
-	// commits (its close always writes one).
-	hotForwardEvery = 10 * time.Minute
+	// hotRefreshAge: a replayed list older than this is rewritten by the
+	// mount's recording, so the sweep's week-old cutoff spares lists in use.
+	hotRefreshAge = 48 * time.Hour
 	// hotReplayTimeout bounds one replay.
 	hotReplayTimeout = 5 * time.Minute
-	hotMagic         = "PTHOT1\n"
+	// hotSaveTimeout bounds one save; hotShutdownWait is how long a daemon
+	// shutdown waits for the saves in flight.
+	hotSaveTimeout  = 30 * time.Second
+	hotShutdownWait = 5 * time.Second
+	hotMagic        = "PTHOT1\n"
 )
 
 func envSeconds(name string, def time.Duration) time.Duration {
@@ -99,9 +111,12 @@ type hotEntry struct {
 	Sha Sha
 }
 
-func encodeHotList(list []hotEntry) []byte {
-	b := make([]byte, 0, len(hotMagic)+binary.MaxVarintLen64+len(list)*(binary.MaxVarintLen64+32))
+// encodeHotList is magic, the unix second it was recorded, the count, then
+// (block, sha) per entry.
+func encodeHotList(list []hotEntry, at time.Time) []byte {
+	b := make([]byte, 0, len(hotMagic)+2*binary.MaxVarintLen64+len(list)*(binary.MaxVarintLen64+32))
 	b = append(b, hotMagic...)
+	b = binary.AppendUvarint(b, uint64(max(at.Unix(), 0)))
 	b = binary.AppendUvarint(b, uint64(len(list)))
 	for _, e := range list {
 		b = binary.AppendUvarint(b, uint64(e.Blk))
@@ -112,21 +127,27 @@ func encodeHotList(list []hotEntry) []byte {
 
 // decodeHotList parses a list. It came from the store: every count and
 // block number is bounded before it is used.
-func decodeHotList(b []byte) ([]hotEntry, error) {
+func decodeHotList(b []byte) ([]hotEntry, time.Time, error) {
 	if len(b) < len(hotMagic) || string(b[:len(hotMagic)]) != hotMagic {
-		return nil, errors.New("hot list: bad magic")
+		return nil, time.Time{}, errors.New("hot list: bad magic")
 	}
 	b = b[len(hotMagic):]
+	sec, k := binary.Uvarint(b)
+	if k <= 0 || sec > 1<<40 {
+		return nil, time.Time{}, errors.New("hot list: bad time")
+	}
+	at := time.Unix(int64(sec), 0)
+	b = b[k:]
 	n, k := binary.Uvarint(b)
 	if k <= 0 || n > uint64(4*max(hotMaxBlocks, 1024)) {
-		return nil, errors.New("hot list: bad count")
+		return nil, time.Time{}, errors.New("hot list: bad count")
 	}
 	b = b[k:]
 	out := make([]hotEntry, 0, n)
 	for i := uint64(0); i < n; i++ {
 		blk, k := binary.Uvarint(b)
 		if k <= 0 || blk > 1<<40 || len(b) < k+32 {
-			return nil, errors.New("hot list: truncated")
+			return nil, time.Time{}, errors.New("hot list: truncated")
 		}
 		var e hotEntry
 		e.Blk = int64(blk)
@@ -134,7 +155,7 @@ func decodeHotList(b []byte) ([]hotEntry, error) {
 		b = b[k+32:]
 		out = append(out, e)
 	}
-	return out, nil
+	return out, at, nil
 }
 
 // hotState is a mount's part (Mount.hot).
@@ -146,23 +167,39 @@ type hotState struct {
 	seen    map[int64]struct{}
 	list    []hotEntry
 	timer   *time.Timer
-	// final: the list this mount carries forward (recorded, or replayed
-	// and not improved on); nil until the recording ended.
+	// final: the list this mount carries forward at its close (its own
+	// recording); nil until the recording ended, or when it was too short.
 	final     []hotEntry
-	forwarded map[string]bool // image shas it wrote a list under
-	lastFwd   time.Time
+	forwarded map[string]bool // image shas it wrote (or found) a list under
 	// replayed: the list the open replayed (nil: none).
-	replayed atomic.Pointer[[]hotEntry]
+	replayed atomic.Pointer[hotReplayed]
 	// replayDone is closed when the replay (or the look for a list) ends.
 	replayDone chan struct{}
 	// replay counters, for the log and tests.
 	fetched, local, skipped atomic.Int64
 }
 
+type hotReplayed struct {
+	list []hotEntry
+	at   time.Time // when it was recorded
+}
+
+// guestReadKey tags the context of the guest's own reads (Mount.readAt and
+// a write's read-modify-write) while the mount records: only those are its
+// hot set, not a commit or helper view reading the same base.
+type guestReadKey struct{}
+
+func (m *Mount) guestCtx(ctx context.Context) context.Context {
+	if !m.hot.rec.Load() {
+		return ctx
+	}
+	return context.WithValue(ctx, guestReadKey{}, true)
+}
+
 // startHot begins recording and the replay of a mount a guest boots on.
 func (m *Mount) startHot() {
 	m.hot.replayDone = make(chan struct{})
-	if hotWindow <= 0 || m.d.ctx.Err() != nil {
+	if _, ok := m.d.cfg.Objects.(HotLists); !ok || hotWindow <= 0 || m.d.ctx.Err() != nil {
 		close(m.hot.replayDone)
 		return
 	}
@@ -186,9 +223,9 @@ func (m *Mount) startHot() {
 }
 
 // noteHot records a guest read of base block blk.
-func (m *Mount) noteHot(blk int64, sha Sha) {
+func (m *Mount) noteHot(ctx context.Context, blk int64, sha Sha) {
 	h := &m.hot
-	if !h.rec.Load() {
+	if !h.rec.Load() || ctx.Value(guestReadKey{}) == nil {
 		return
 	}
 	h.mu.Lock()
@@ -205,8 +242,8 @@ func (m *Mount) noteHot(blk int64, sha Sha) {
 	}
 }
 
-// finishHot ends the recording and writes the list under the base image
-// unless the list replayed at open already says as much.
+// finishHot ends the recording and writes it under the base image, unless
+// the list replayed at open already says about as much.
 func (m *Mount) finishHot() {
 	h := &m.hot
 	if !h.rec.CompareAndSwap(true, false) {
@@ -218,122 +255,108 @@ func (m *Mount) finishHot() {
 	}
 	list, base := h.list, h.baseSha
 	h.list, h.seen = nil, nil
-	var prev []hotEntry
-	if p := h.replayed.Load(); p != nil {
-		prev = *p
+	if len(list) >= hotMinBlocks {
+		h.final = list
 	}
-	final, novel := mergeHot(list, prev)
-	h.final, h.lastFwd = final, time.Now()
+	prev := h.replayed.Load()
 	if h.forwarded == nil {
 		h.forwarded = map[string]bool{}
 	}
-	write := len(list) >= hotMinBlocks && (prev == nil || novel*4 > len(list))
-	if write {
+	novel, dropped := 0, 0
+	write := h.final != nil
+	if write && prev != nil {
+		novel, dropped = hotDiff(list, prev.list)
+		write = novel*4 > len(list) || dropped*4 > len(prev.list) || time.Since(prev.at) > hotRefreshAge
+	}
+	if write || prev != nil {
 		h.forwarded[base] = true
-	} else if prev != nil {
-		h.forwarded[base] = true // already there
 	}
 	h.mu.Unlock()
 	if write {
-		log.Printf("[vold] %s hot set: %d blocks first read (%d not in the list replayed), saved for image %.12s", m.key(), len(list), novel, base)
-		m.d.saveHotAsync(m.org(), base, final)
+		log.Printf("[vold] %s hot set: %d blocks first read (%d not in the list replayed, %d of it unread), saved for image %.12s",
+			m.key(), len(list), novel, dropped, base)
+		m.d.saveHotAsync(m.org(), base, list)
 	}
 }
 
-// mergeHot is list followed by the entries of prev it does not hold (by
-// block), capped, and how many blocks of list prev lacked.
-func mergeHot(list, prev []hotEntry) ([]hotEntry, int) {
+// hotDiff counts the blocks of list that prev lacks (novel) and of prev
+// that list lacks (dropped).
+func hotDiff(list, prev []hotEntry) (novel, dropped int) {
 	in := make(map[int64]bool, len(prev))
 	for _, e := range prev {
 		in[e.Blk] = true
 	}
-	novel := 0
-	have := make(map[int64]bool, len(list))
-	out := make([]hotEntry, 0, min(len(list)+len(prev), hotMaxBlocks))
+	read := make(map[int64]bool, len(list))
 	for _, e := range list {
 		if !in[e.Blk] {
 			novel++
 		}
-		have[e.Blk] = true
-		out = append(out, e)
+		read[e.Blk] = true
 	}
-	for _, e := range prev {
-		if len(out) >= hotMaxBlocks {
-			break
-		}
-		if !have[e.Blk] {
-			have[e.Blk] = true
-			out = append(out, e)
+	for blk := range in {
+		if !read[blk] {
+			dropped++
 		}
 	}
-	if len(out) > hotMaxBlocks {
-		out = out[:hotMaxBlocks]
-	}
-	return out, novel
+	return novel, dropped
 }
 
-// hotCommitted carries the mount's list forward to the image a commit of it
-// just landed: at the close, or at most every hotForwardEvery.
+// hotCommitted carries a closed mount's recording forward to the image a
+// commit of it just landed (or it closed on). An open mount writes nothing
+// here: one list per recording, and one per image its close leaves.
 func (m *Mount) hotCommitted(imageSha string) {
 	h := &m.hot
-	if validSha(imageSha) != nil {
+	if !m.closed.Load() || validSha(imageSha) != nil {
 		return
 	}
 	h.mu.Lock()
-	if h.final == nil || len(h.final) < hotMinBlocks || h.forwarded[imageSha] ||
-		(!m.closed.Load() && time.Since(h.lastFwd) < hotForwardEvery) {
+	if h.final == nil || h.forwarded[imageSha] {
 		h.mu.Unlock()
 		return
 	}
-	h.forwarded[imageSha], h.lastFwd = true, time.Now()
+	h.forwarded[imageSha] = true
 	final := h.final
 	h.mu.Unlock()
 	m.d.saveHotAsync(m.org(), imageSha, final)
 }
 
-// hotPath is the local copy of an image's list.
-func (d *Daemon) hotPath(org, imageSha string) string {
-	return filepath.Join(d.cfg.DataDir, "hot", org, imageSha)
-}
-
+// saveHotAsync writes a list to the store. It outlives the daemon's context
+// (a list recorded up to a shutdown is still worth keeping), bounded by
+// hotSaveTimeout; Shutdown waits for it a little (waitHotSaves).
 func (d *Daemon) saveHotAsync(org, imageSha string, list []hotEntry) {
-	if validID(org) != nil || validSha(imageSha) != nil || d.ctx.Err() != nil {
+	hs, ok := d.cfg.Objects.(HotLists)
+	if !ok || validID(org) != nil || validSha(imageSha) != nil {
 		return
 	}
-	body := encodeHotList(list)
+	body := encodeHotList(list, time.Now())
 	d.hotWG.Add(1)
+	d.hotSaves.Add(1)
 	go func() {
 		defer d.hotWG.Done()
-		p := d.hotPath(org, imageSha)
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err == nil {
-			_ = writeFile(p, body)
-		}
-		hs, ok := d.cfg.Objects.(HotLists)
-		if !ok {
-			return
-		}
-		ctx, cancel := context.WithTimeout(d.ctx, 30*time.Second)
+		defer d.hotSaves.Add(-1)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(d.ctx), hotSaveTimeout)
 		defer cancel()
-		if err := hs.PutHotList(d.lane(ctx, "hot"), org, imageSha, body); err != nil && ctx.Err() == nil {
+		if err := hs.PutHotList(d.lane(ctx, "hot"), org, imageSha, body); err != nil {
 			log.Printf("[vold] hot set of image %.12s: store: %v", imageSha, err)
 		}
 	}()
 }
 
-// loadHot finds an image's list: the local copy, else the store's (kept
-// locally then). nil: none.
-func (d *Daemon) loadHot(ctx context.Context, org, imageSha string) []hotEntry {
-	if validID(org) != nil || validSha(imageSha) != nil {
-		return nil
+// finishAllHot ends every recording and waits (bounded) for the saves: a
+// shutdown hands the mounts to the next daemon, which does not record them.
+func (d *Daemon) finishAllHot() {
+	for _, m := range d.All() {
+		m.finishHot()
 	}
-	p := d.hotPath(org, imageSha)
-	if b, err := os.ReadFile(p); err == nil {
-		if l, err := decodeHotList(b); err == nil {
-			return l
-		}
+	for deadline := time.Now().Add(hotShutdownWait); d.hotSaves.Load() > 0 && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// loadHot reads an image's list from the store. nil: none.
+func (d *Daemon) loadHot(ctx context.Context, org, imageSha string) *hotReplayed {
 	hs, ok := d.cfg.Objects.(HotLists)
-	if !ok {
+	if !ok || validID(org) != nil || validSha(imageSha) != nil {
 		return nil
 	}
 	b, err := hs.GetHotList(d.lane(ctx, "hot"), org, imageSha)
@@ -343,15 +366,12 @@ func (d *Daemon) loadHot(ctx context.Context, org, imageSha string) []hotEntry {
 		}
 		return nil
 	}
-	l, err := decodeHotList(b)
+	l, at, err := decodeHotList(b)
 	if err != nil {
 		log.Printf("[vold] hot set of image %.12s: %v", imageSha, err)
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err == nil {
-		_ = writeFile(p, b)
-	}
-	return l
+	return &hotReplayed{list: l, at: at}
 }
 
 // shadowed reports whether every unit of block blk is held by an overlay,
@@ -368,23 +388,30 @@ func (ls *layerSet) shadowed(blk int64) bool {
 	return true
 }
 
+// hotBudget is how many blocks the replays running on the host may admit
+// to L1 together: an eighth of it.
+func (d *Daemon) hotBudget() int64 {
+	if mx := d.l1.Max(); mx > 0 {
+		return max(1, mx/8/BlockSize)
+	}
+	return 1 << 40
+}
+
 // replayHot fetches the blocks of base's list into L1, in list order.
 func (m *Mount) replayHot(baseSha string) {
 	d, h := m.d, &m.hot
 	ctx, cancel := context.WithTimeout(d.ctx, hotReplayTimeout)
 	defer cancel()
 	start := time.Now()
-	list := d.loadHot(ctx, m.org(), baseSha)
-	if len(list) == 0 {
+	r := d.loadHot(ctx, m.org(), baseSha)
+	if r == nil || len(r.list) == 0 {
 		return
 	}
-	h.replayed.Store(&list)
+	h.replayed.Store(r)
+	list := r.list
 	org, useL2 := m.org(), m.st.Policy.L2
-	lctx := d.format(d.lane(ctx, "ra/hot/"+m.key()), m.st.Policy.Format)
-	budget := int64(len(list))
-	if mx := d.l1.Max(); mx > 0 {
-		budget = min(budget, max(1, mx/8/BlockSize))
-	}
+	lctx := withHint(d.format(d.lane(ctx, "ra/hot/"+m.key()), m.st.Policy.Format))
+	budget := d.hotBudget()
 	var (
 		next, taken atomic.Int64
 		seenMu      sync.Mutex
@@ -392,6 +419,9 @@ func (m *Mount) replayHot(baseSha string) {
 		stop        atomic.Bool
 		wg          sync.WaitGroup
 	)
+	// What this replay admitted counts against the host's budget only
+	// while it runs: by then the guest has read (or not) what it fetched.
+	defer func() { d.hotBlocks.Add(-taken.Load()) }()
 	stopped := func() bool {
 		return stop.Load() || ctx.Err() != nil || m.closed.Load()
 	}
@@ -425,12 +455,19 @@ func (m *Mount) replayHot(baseSha string) {
 				h.local.Add(1)
 				continue
 			}
-			if !d.l1.admits() || taken.Add(1) > budget {
+			if !d.l1.admits() {
 				stop.Store(true)
 				return
 			}
-			// While a commit uploads, only the first few workers go on.
-			for w >= hotCommitWorkers && d.commitUploads.Load() > 0 && !stopped() {
+			if d.hotBlocks.Add(1) > budget {
+				d.hotBlocks.Add(-1)
+				stop.Store(true)
+				return
+			}
+			taken.Add(1)
+			// While this mount's own commit uploads, only the first few
+			// workers go on: its upload is the guest's durability.
+			for w >= hotCommitWorkers && m.uploads.Load() > 0 && !stopped() {
 				time.Sleep(10 * time.Millisecond)
 			}
 			select {

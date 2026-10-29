@@ -3,7 +3,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { attributeUniqueBytes, computeRetained, loopDue, sweepCandidates, trashAction, type Listed, type RetentionCommit } from './gc';
+import { attributeUniqueBytes, computeRetained, HOT_LIST_TTL_MS, loopDue, staleHotLists, sweepCandidates, trashAction, type Listed, type RetentionCommit } from './gc';
 
 const H = 3_600_000;
 const NOW = Date.UTC(2026, 8, 24, 12, 0, 0);
@@ -119,5 +119,17 @@ describe('the template CAS sweep cannot reach volume objects', () => {
     for (const p of lists) expect(['chunkPrefix', 'trashPrefix']).toContain(p);
     expect(src).toContain("`${cfg.prefix}/chunks/`");
     expect(src).not.toMatch(/\/vol\//);
+  });
+});
+
+describe('staleHotLists', () => {
+  test('a hot list not rewritten for a week goes; a fresh or undated one stays', () => {
+    const k = (n: string) => `vol/org/hot/ab/${n}`;
+    const got = staleHotLists([
+      { key: k('old'), size: 100, mtimeMs: NOW - HOT_LIST_TTL_MS - 1 },
+      { key: k('fresh'), size: 100, mtimeMs: NOW - 2 * 24 * H },
+      { key: k('undated'), size: 100, mtimeMs: NaN },
+    ], NOW);
+    expect(got).toEqual([k('old')]);
   });
 });

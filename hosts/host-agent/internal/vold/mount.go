@@ -314,6 +314,9 @@ type Mount struct {
 	ra   readahead
 	meta metaState
 	hot  hotState
+	// uploads: this mount's commits in their upload wave (the host-wide
+	// count is Daemon.commitUploads).
+	uploads atomic.Int32
 	wb   mountWB
 
 	// fdur: the dirty-since-flush set, made by the first flush under the
@@ -640,7 +643,7 @@ func (m *Mount) ioErr(op string, off int64, n int, err error) {
 func (m *Mount) readAt(ctx context.Context, p []byte, off int64) error {
 	ls := m.acquire()
 	defer m.release(ls)
-	return ls.readAt(ctx, m, p, off, false)
+	return ls.readAt(m.guestCtx(ctx), m, p, off, false)
 }
 
 // readBase implements blockReader for the mount's own reads. Their lane is
@@ -652,7 +655,7 @@ func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off 
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)
 	}
-	m.noteHot(blk, sha)
+	m.noteHot(ctx, blk, sha)
 	m.noteBaseRead(blk)
 	return err
 }
@@ -716,10 +719,11 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 	partial := func(u int64) bool { return u*UnitSize < off || (u+1)*UnitSize > end }
 	// rmw completes a unit this write covers only in part, the first time
 	// the unit is written in this epoch, from the layers below.
+	rctx := m.guestCtx(ctx)
 	rmw := func(u int64) error {
 		buf := make([]byte, UnitSize)
 		if a.bm.state(u) != unitZero {
-			if err := ls.readAt(ctx, m, buf, u*UnitSize, true); err != nil {
+			if err := ls.readAt(rctx, m, buf, u*UnitSize, true); err != nil {
 				return err
 			}
 		}

@@ -49,6 +49,8 @@ type L1 struct {
 	extents func(f *os.File, off, n int64, max int) (int, error)
 
 	Hits, Misses, Fetches, Evictions, Refused atomic.Int64
+	// Beside: demand reads that fetched a block a hint was already fetching.
+	Beside atomic.Int64
 }
 
 type l1Entry struct {
@@ -63,6 +65,9 @@ type l1Entry struct {
 type l1Call struct {
 	done chan struct{}
 	err  error
+	// hint: the fetch is speculative (a hot set replay), queued in a lane
+	// below the demand reserve.
+	hint bool
 	// raw is set when the fetched block was not stored (admit refused), so
 	// callers that joined this fetch can still serve it.
 	raw []byte
@@ -346,6 +351,16 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 		l.mu.Lock()
 		if other := l.flight[key]; other != nil {
 			l.mu.Unlock()
+			// A demand read that joins a speculative fetch gives it
+			// hintJoinGrace (it is usually already at the store), then
+			// fetches in its own lane: the speculative one may sit queued
+			// behind commits, outside the reserve kept for demand reads.
+			var grace <-chan time.Time
+			if other.hint && !isHint(ctx) {
+				t := time.NewTimer(hintJoinGrace)
+				defer t.Stop()
+				grace = t.C
+			}
 			select {
 			case <-other.done:
 				if other.err == nil && other.raw != nil {
@@ -355,11 +370,13 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 					return nil, other.err
 				}
 				continue
+			case <-grace:
+				return l.fetchBeside(ctx, org, sha, fetch)
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
 		}
-		c = &l1Call{done: make(chan struct{})}
+		c = &l1Call{done: make(chan struct{}), hint: isHint(ctx)}
 		l.flight[key] = c
 		l.mu.Unlock()
 		break
@@ -389,6 +406,37 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 	if err != nil {
 		return nil, err
 	}
+	return raw, nil
+}
+
+// hintKey tags the context of a speculative fetch (a hot set replay): a demand
+// read that finds one in flight for its block does not wait on it long
+// (Ensure).
+type hintKey struct{}
+
+func withHint(ctx context.Context) context.Context { return context.WithValue(ctx, hintKey{}, true) }
+
+func isHint(ctx context.Context) bool { return ctx.Value(hintKey{}) != nil }
+
+// hintJoinGrace is how long a demand read waits on a speculative fetch of
+// its block before it fetches the block itself.
+const hintJoinGrace = 100 * time.Millisecond
+
+// fetchBeside fetches a block another call is already fetching, outside
+// the single flight: a demand read that will not wait on a hint's fetch.
+func (l *L1) fetchBeside(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
+	l.Beside.Add(1)
+	raw, err := fetch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) != BlockSize {
+		return nil, fmt.Errorf("block %s: %d bytes", sha, len(raw))
+	}
+	if _, err := l.insert(org, sha, raw); err != nil {
+		return nil, err
+	}
+	l.Fetches.Add(1)
 	return raw, nil
 }
 
