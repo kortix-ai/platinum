@@ -192,9 +192,8 @@ func (c *stuckStoredCatalog) Stored(context.Context, string, string, string, []C
 	return errors.New("Client.Timeout exceeded")
 }
 
-// Each upload reports its pack while it holds an upload slot, so a catalog
-// that times out on Stored would gate every pack on its timeout: the write
-// stops reporting after a couple of failures.
+// A catalog that times out on Stored would cost every report its timeout:
+// the write stops reporting after a couple of failures.
 func TestChunkedStoredBreaker(t *testing.T) {
 	f := newRetryFixture(6*PackTarget, 3)
 	cat := &stuckStoredCatalog{delay: 200 * time.Millisecond}
