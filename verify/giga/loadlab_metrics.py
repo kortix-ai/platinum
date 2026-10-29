@@ -18,7 +18,8 @@ FILE_COUNTERS = (
     "atomic_empty_reads", "atomic_partial_reads", "atomic_mixed_reads", "atomic_unexpected_reads",
     "atomic_stale_reads", "atomic_read_failures", "atomic_write_failures", "atomic_http_failures",
     "atomic_timeouts", "atomic_transport_failures", "atomic_response_failures",
-    "atomic_concurrency_failures", "atomic_worker_failures", "atomic_workers_joined", "atomic_final_checkpoints",
+    "atomic_concurrency_failures", "atomic_worker_failures", "atomic_worker_cancellations",
+    "atomic_workers_joined", "atomic_final_checkpoints",
 )
 
 

@@ -31,7 +31,6 @@ func newSynthWrite(cat ChunkCatalog, total int64, avg int, logf func(string, ...
 	}
 	w := &ChunkedWrite{Org: "org", VolumeID: "vol", Upload: "vc_synth", Store: NewMemStore(), Catalog: cat,
 		Parallel: 8, PendingWait: time.Millisecond, Logf: logf}
-	cw := &chunkWriter{w: w, ctx: context.Background(), refs: map[int]ChunkRef{}, gone: map[SHA]bool{}, claimed: map[SHA]error{},
 		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, upSem: make(chan struct{}, w.Parallel)}
 	return &synthWrite{cw: cw, perBat: chunkBatchBytes / avg, n: int(total / int64(avg))}
 }
