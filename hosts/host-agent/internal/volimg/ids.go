@@ -113,6 +113,13 @@ func TrashKey(org string, kind Kind, sha string) string {
 	return org + "/trash/" + string(kind) + "/" + sha
 }
 
+// HotKey is where an image's hot list lives: the blocks a guest booting on
+// it read first, which the next mount of the image fetches ahead. A hint,
+// rewritten in place; nothing references it.
+func HotKey(org, imageSha string) string {
+	return org + "/hot/" + shard(imageSha)
+}
+
 // PlatformOrg is the pseudo-org holding the canonical empty images.
 const PlatformOrg = "_platform"
 

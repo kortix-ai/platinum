@@ -1813,6 +1813,9 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// base.bin follows behind: a restart that finds it older than the state
 	// rebuilds it from the image (see load).
 	m.persistBase(newMap, baseImage)
+	if resp.Outcome != "noop" {
+		m.hotCommitted(ref.ImageSha)
+	}
 	m.lastErr.Store(nil)
 	if m.closed.Load() {
 		go m.reportClosed()
@@ -3526,6 +3529,8 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 		}
 		return nil
 	}
+	// The guest is done reading: what it read first is the hot set.
+	m.finishHot()
 	var err error
 	if m.dev != nil {
 		err = stopDevice(m.dev)

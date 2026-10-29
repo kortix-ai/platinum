@@ -169,6 +169,9 @@ type Daemon struct {
 	metaSem        chan struct{}
 	metaPrefetched atomic.Int64
 
+	// hotWG: the hot set replays and saves in flight (hotset.go).
+	hotWG sync.WaitGroup
+
 	// Fast-acked commits whose blocks still wait for S3, and the flushed
 	// blocks not yet reported (fastack.go).
 	faMu      sync.Mutex
@@ -566,6 +569,11 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		}
 	}
 	m.startLoop()
+	if !spec.Restore {
+		// A guest boots on it: record what it reads first, and fetch what
+		// the last boot on this image read first (hotset.go).
+		m.startHot()
+	}
 	if serr != nil && spec.Policy.Prewarm && !spec.Root && !spec.Reopen {
 		go d.prewarmOpened(spec.VolMount)
 	}

@@ -313,6 +313,7 @@ type Mount struct {
 
 	ra   readahead
 	meta metaState
+	hot  hotState
 	wb   mountWB
 
 	// fdur: the dirty-since-flush set, made by the first flush under the
@@ -651,6 +652,7 @@ func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off 
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)
 	}
+	m.noteHot(blk, sha)
 	m.noteBaseRead(blk)
 	return err
 }

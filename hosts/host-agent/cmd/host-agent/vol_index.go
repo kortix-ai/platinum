@@ -72,6 +72,15 @@ func (o volObjects) GetRefFile(ctx context.Context, org, volumeID string, ref vo
 	return o.st.GetFile(ctx, key)
 }
 
+// PutHotList and GetHotList keep an image's hot list (vold.HotLists).
+func (o volObjects) PutHotList(ctx context.Context, org, imageSha string, body []byte) error {
+	return o.st.PutFile(ctx, volimg.HotKey(org, imageSha), body)
+}
+
+func (o volObjects) GetHotList(ctx context.Context, org, imageSha string) ([]byte, error) {
+	return o.st.GetFile(ctx, volimg.HotKey(org, imageSha))
+}
+
 func volimgRef(r vold.CommitRef) volimg.CommitRef {
 	return volimg.CommitRef{CommitID: r.CommitID, ImageSha: r.ImageSha, IndexSha: r.IndexSha, SizeBytes: r.SizeBytes, SubPath: r.SubPath}
 }
