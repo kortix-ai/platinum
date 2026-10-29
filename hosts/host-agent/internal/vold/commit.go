@@ -1628,6 +1628,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			// The upload owns the pages now, and lets each go once stored:
 			// a commit of millions of paths encodes gigabytes of them, and
 			// held here they outlived their upload by the whole chunk write.
+			// A built index is kept for a retry first (spilled to disk past
+			// idxKeepMemMax): a retry must never reuse it without its pages.
+			if idxBuilt {
+				e.keepIndex(m.dir, idxKey, idx, idxStored)
+			}
 			idx.Pages = nil
 			wg.Add(1)
 			go func() {
