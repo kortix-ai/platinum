@@ -336,3 +336,25 @@ func TestResidentialCountersReportUnderTheirOwnEpochAndSpoolAFinal(t *testing.T)
 		t.Fatalf("spooled final = %+v, want the last count", final)
 	}
 }
+
+func TestPolicyReapplyDropsTheCachedGrant(t *testing.T) {
+	const sbx = "sbx_resi_reapply"
+	prev := upstreamFetchFn
+	t.Cleanup(func() { upstreamFetchFn = prev; proxyUnregister("10.42.200.7") })
+	us, _ := url.Parse("http://u:p_country-us@203.0.113.30:12321")
+	de, _ := url.Parse("http://u:p_country-de@203.0.113.30:12321")
+	grant := us
+	upstreamFetchFn = func(string) (*url.URL, error) { return grant, nil }
+
+	proxyRegister("10.42.200.7", "tap-resi-reapply", sbx, upstreamPolicy(t), nil, false)
+	if got, _ := upstreamURLFor(sbx); got != us {
+		t.Fatalf("first grant = %v, want the us grant", got)
+	}
+	// The tenant switches the exit country: the control plane now grants de,
+	// and the host re-applies the policy.
+	grant = de
+	proxyRegister("10.42.200.7", "tap-resi-reapply", sbx, upstreamPolicy(t), nil, false)
+	if got, _ := upstreamURLFor(sbx); got != de {
+		t.Fatalf("grant after a policy re-apply = %v, want the new de grant at once, not after the cache TTL", got)
+	}
+}

@@ -407,6 +407,10 @@ func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandbo
 		secretLog("closed %d spliced and %d parsed connection(s) for %s: egress policy generation changed",
 			closedSplices, closedParsed, sandboxID)
 	}
+	// The residential grant (its URL carries the exit country) was issued for
+	// the previous policy. Drop it so the next connection fetches one for this
+	// policy, instead of exiting with the old settings until the cache expires.
+	forgetUpstreamURL(sandboxID)
 	// A policy re-apply can narrow the domain list or drop a transform rule out
 	// from under a credential that is already armed. Re-validate here rather
 	// than at the next request: an armed binding whose host no longer forces
