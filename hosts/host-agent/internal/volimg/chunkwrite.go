@@ -128,6 +128,24 @@ const (
 // the write stores what is left without asking; the catalog is a hint.
 var catalogBudget = 60 * time.Second
 
+// The claim gate. Fresh data finds almost nothing in the catalog (a 50 GB
+// rig commit, 2026-10-29: 1,258,563 new chunks, 34 found), yet a write
+// claimed every batch, on the planner's path, until catalogBudget ran out.
+// So a write judges each claimGateWindow chunks it asks about: if fewer
+// than one in claimGateDiv was stored or pending, it claims only a sample
+// from then on, one claim of at most catalogClaimMax chunks after
+// claimGapMin batches, then after twice as many, up to claimGapMax. Any
+// sample that finds a chunk resumes claiming every batch. A chunk not
+// asked about is the writer's to store, as when the catalog is down: it
+// costs dedup, never data. Known lookups, Stored reports and the claims
+// of resolvePending are never gated.
+const (
+	claimGateWindow = 4096
+	claimGateDiv    = 64 // ~1.6%
+	claimGapMin     = 16
+	claimGapMax     = 256
+)
+
 type chunkWriter struct {
 	w   *ChunkedWrite
 	ctx context.Context
@@ -144,6 +162,17 @@ type chunkWriter struct {
 	claimFails int
 	// claimSpent: time spent in claims (the planner's goroutine only).
 	claimSpent time.Duration
+	// The claim gate (the planner's goroutine only). claimAnswered: chunks
+	// the catalog answered a claim about. claimAsked and claimHits: chunks
+	// batches asked about, and found stored or pending, in this window.
+	// claimGap > 0: sampling, one claim after claimGap batches
+	// (claimSkipped so far).
+	claimAnswered, claimAsked, claimHits int
+	claimGap, claimSkipped               int
+	// catalogSpent: the catalog answered nothing to a claim of chunks, as
+	// it does once this upload has spent its budget there; the write asks
+	// it nothing more.
+	catalogSpent bool
 
 	batch      []batchChunk
 	batchBytes int
@@ -266,28 +295,76 @@ func (cw *chunkWriter) flushBatch() error {
 		}
 		batch = rest
 	}
-	req := make([]CatalogChunk, len(batch))
-	for i, c := range batch {
+	req := make([]CatalogChunk, cw.claimable(len(batch)))
+	for i, c := range batch[:len(req)] {
 		req[i] = CatalogChunk{Sha: c.sha, Raw: uint32(len(c.raw))}
 	}
+	answered := cw.claimAnswered
 	states := cw.claim(req)
+	hits := 0
 	for _, c := range batch {
 		e, ok := states[c.sha]
 		switch {
 		case ok && e.State == CatalogStored && e.Ref.Raw == uint32(len(c.raw)) && e.Ref.validate() == nil && cw.claimPack(e.Ref.Pack) == nil:
 			cw.setRef(c.idx, e.Ref)
 			cw.res.DedupChunks++
+			hits++
 		case ok && e.State == CatalogPending:
 			cw.pending = append(cw.pending, c.idx)
+			hits++
 		default:
 			cw.addToPack(c.idx, c.sha, c.raw)
 		}
 	}
+	cw.claimYield(cw.claimAnswered-answered, hits)
 	if err := cw.upErrNow(); err != nil {
 		return err
 	}
 	Progressed(cw.ctx)
 	return nil
+}
+
+// claimable is how many of a batch's n chunks (after Known) the write asks
+// the catalog about: all of them, or, while sampling, none or one claim's.
+func (cw *chunkWriter) claimable(n int) int {
+	if cw.w.Catalog == nil || cw.catalogSpent || n == 0 {
+		return 0
+	}
+	if cw.claimGap == 0 {
+		return n
+	}
+	if cw.claimSkipped++; cw.claimSkipped < cw.claimGap {
+		return 0
+	}
+	cw.claimSkipped = 0
+	return min(n, catalogClaimMax)
+}
+
+// claimYield takes what a batch's claims found: of asked chunks the
+// catalog answered, hits were stored or pending.
+func (cw *chunkWriter) claimYield(asked, hits int) {
+	if asked == 0 {
+		return
+	}
+	if cw.claimGap > 0 {
+		if hits > 0 {
+			cw.w.Logf("chunk catalog: a sampled claim found %d of %d chunks; claiming every batch again", hits, asked)
+			cw.claimGap, cw.claimSkipped, cw.claimAsked, cw.claimHits = 0, 0, 0, 0
+		} else {
+			cw.claimGap = min(2*cw.claimGap, claimGapMax)
+		}
+		return
+	}
+	cw.claimAsked += asked
+	cw.claimHits += hits
+	if cw.claimAsked < claimGateWindow {
+		return
+	}
+	if cw.claimHits*claimGateDiv < cw.claimAsked {
+		cw.w.Logf("chunk catalog: %d of the last %d chunks claimed were stored or pending; sampling claims from now on", cw.claimHits, cw.claimAsked)
+		cw.claimGap = claimGapMin
+	}
+	cw.claimAsked, cw.claimHits = 0, 0
 }
 
 // claim asks the catalog about chunks; anything it cannot answer is this
@@ -297,7 +374,7 @@ func (cw *chunkWriter) claim(req []CatalogChunk) map[SHA]CatalogEntry {
 	if cw.w.Catalog == nil {
 		return out
 	}
-	for len(req) > 0 && cw.claimFails < claimFailMax && cw.claimSpent < catalogBudget {
+	for len(req) > 0 && !cw.catalogSpent && cw.claimFails < claimFailMax && cw.claimSpent < catalogBudget {
 		n := min(len(req), catalogClaimMax)
 		t0 := time.Now()
 		got, err := cw.w.Catalog.Claim(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, req[:n], cw.goneList())
@@ -315,6 +392,16 @@ func (cw *chunkWriter) claim(req []CatalogChunk) map[SHA]CatalogEntry {
 			}
 		} else {
 			cw.claimFails = 0
+			if len(got) == 0 {
+				// The catalog answers every chunk it is asked about unless
+				// it answered without its database: this upload's budget
+				// there is spent, and every later claim would be answered
+				// the same way, a round trip each.
+				cw.catalogSpent = true
+				cw.w.Logf("chunk catalog: answered nothing to a claim of %d chunks (its budget for this upload is spent); storing the rest of this write without asking it", n)
+			} else {
+				cw.claimAnswered += n
+			}
 		}
 		for _, e := range got {
 			out[e.Sha] = e
