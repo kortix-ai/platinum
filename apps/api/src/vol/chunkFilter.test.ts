@@ -3,7 +3,7 @@
 // over a fake table, catch-up, rebuild, and its bounds.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { ChunkFilters, FILTER_REBUILD_MS, PrefixSet, type FilterSource } from './chunkFilter';
+import { ChunkFilters, FILTER_EARLY_PASSES, FILTER_REBUILD_MS, PrefixSet, type FilterOptions, type FilterSource } from './chunkFilter';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const key = (s: string) => s.slice(0, 10);
@@ -297,6 +297,34 @@ describe('ChunkFilters', () => {
     expect(f.state('o2')).toBe('off');
     expect(f.state('o1')).toBe('ready');
     expect(f.state('o3')).toBe('ready');
+  });
+
+  test('more orgs than the bound holds, claiming in rotation for a day, cost a pass per rebuild plus a few for new orgs, not a pass per claim', async () => {
+    const src: FilterSource = { pages: async () => 100, scan: async () => [] };
+    const day = async (n: number, opts: FilterOptions) => {
+      let now = 0;
+      const f = new ChunkFilters(src, { pauseMs: 0, scanPages: 1000, now: () => now, log: () => {}, ...opts });
+      let claims = 0, filtered = 0;
+      for (let m = 0; m < 24 * 60; m++) {
+        now = m * 60_000;
+        // Each org claims once an hour, spread over the hour.
+        for (let o = 0; o < n; o++) {
+          if (((o * 60) / n | 0) !== m % 60) continue;
+          claims++;
+          if (f.probable(`org${o}`, [sha('x')]) !== null) filtered++;
+          await f.settled();
+        }
+        await f.settled();
+      }
+      return { passes: f.passes, share: filtered / claims };
+    };
+    // 4 rebuilds a day, and at most FILTER_EARLY_PASSES more per rebuild interval.
+    const most = 4 * (1 + FILTER_EARLY_PASSES) + 1;
+    const over = await day(200, { maxOrgs: 64 });
+    expect(over.passes).toBeLessThanOrEqual(most);
+    const many = await day(1100, {});
+    expect(many.passes).toBeLessThanOrEqual(most);
+    expect(many.share).toBeGreaterThan(0.8);
   });
 
   test('a pass that fails leaves waiting orgs unfiltered and ready ones as they were, and is tried again after the interval', async () => {

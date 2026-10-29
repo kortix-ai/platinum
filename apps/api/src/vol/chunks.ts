@@ -18,6 +18,14 @@
 // are still answered pending until their claim goes stale, resolved by the
 // report, and reaped after PENDING_REAP_MS.
 //
+// Concurrent sessions committing the same new files store them once when
+// their claims reach the same process: it remembers which upload a chunk was
+// answered mine to until a report records it or PENDING_TAKEOVER_MS passes,
+// and answers another upload pending meanwhile. Claims that reach different
+// processes (the other blue-green colour) may both be answered mine, and both
+// store the chunk: the second report counts it as already stored. That costs
+// one extra copy until GC, never data.
+//
 // The catalog is only a hint. A recipe names its own packs and GC follows
 // recipes, never this table, so a stale row can cost a writer an extra
 // upload but can never keep or lose data: a writer that finds a named pack
@@ -271,10 +279,15 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
   const found = new Map(got.rows.map((r) => [r.sha, r]));
   const out: ChunkAnswer[] = [];
   let stored = 0, pending = 0;
+  const now = Date.now();
+  const mine = (s: string) => {
+    if (claimedByAnother(orgId, s, upload, now)) { out.push({ sha: s, state: 'pending' }); pending++; }
+    else out.push({ sha: s, state: 'mine' });
+  };
   for (const s of shas) {
     const r = found.get(s);
     const ref = r && refOf(r);
-    if (!r) out.push({ sha: s, state: 'mine' });
+    if (!r) mine(s);
     else if (ref) {
       // A stored row of another length is not this chunk: the writer stores
       // its own copy (left out = mine) and its report does not replace the row.
@@ -287,11 +300,40 @@ export async function claimChunks(orgId: string, upload: string, chunks: Array<{
     } else if (r.state === 'pending') {
       // Its own claim, or a stale one: the writer stores it, and its report
       // resolves the row.
-      out.push({ sha: s, state: 'mine' });
+      mine(s);
     }
   }
   count({ claims: 1, chunks: shas.length, probed: probe.length, stored, pending, unfiltered: filtered ? 0 : 1 });
   return out;
+}
+
+/** Chunks claimed mine on this process and not yet recorded: `${org}/${sha}` -> who and when. */
+const claimed = new Map<string, { upload: string; at: number }>();
+/** Claims remembered at most (~150 bytes each); past it the oldest go, and their chunks may be stored twice. */
+export const CLAIMED_MAX = 200_000;
+
+/**
+ * Whether another live upload on this process was answered mine for this
+ * chunk; if not, it is now this upload's (an upload's own claim keeps its
+ * first time, as its pending row did).
+ */
+function claimedByAnother(orgId: string, sha: string, upload: string, now: number): boolean {
+  const k = `${orgId}/${sha}`;
+  const c = claimed.get(k);
+  if (c && now - c.at < PENDING_TAKEOVER_MS) return c.upload !== upload;
+  claimed.delete(k);
+  claimed.set(k, { upload, at: now });
+  // Oldest first: the map is in claim order.
+  for (const key of claimed.keys()) {
+    if (claimed.size <= CLAIMED_MAX) break;
+    claimed.delete(key);
+  }
+  return false;
+}
+
+/** Tests: forget every claim this process remembers. */
+export function resetClaimed(): void {
+  claimed.clear();
 }
 
 /** Refs per INSERT of a report: each new chunk's PK check reads a cold index page, so one statement of a 512-ref report could pass CATALOG_CALL_MS. */
@@ -343,6 +385,7 @@ export async function chunksStored(orgId: string, upload: string, refs: ChunkRef
     }, { callMs: left, slackMs: STORED_SLACK_MS, spendAll: false });
     if (n == null) break;
     chunkFilter.stored(orgId, part.map((r) => r.sha));
+    for (const r of part) claimed.delete(`${orgId}/${r.sha}`);
     recorded += n;
     already += part.length - n;
     done += part.length;

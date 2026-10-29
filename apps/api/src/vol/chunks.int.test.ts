@@ -50,16 +50,19 @@ async function volume(format: number, gateway: string | null): Promise<string> {
 
 const ref = (s: string, pack: string, raw = 1000) => ({ sha: s, pack, off: 0, stored: 300, frameRaw: raw, at: 0, raw });
 
-dbTest('a claim writes nothing: every new chunk is mine, the first report wins and is inserted stored', async () => {
-  const { claimChunks, chunksStored } = await import('./chunks');
+dbTest('a claim writes nothing: every new chunk is mine, a concurrent claim on this process waits, the first report wins and is inserted stored', async () => {
+  const { claimChunks, chunksStored, resetClaimed } = await import('./chunks');
+  resetClaimed();
   const [c1, c2, c3] = ['c1', 'c2', 'c3'].map(sha);
   const p1 = sha('p1'), p2 = sha('p2');
   const a = await claimChunks(orgId, 'vc_up1', [{ sha: c1, raw: 1000 }, { sha: c2, raw: 1000 }], []);
   expect(new Map(a.map((x) => [x.sha, x.state]))).toEqual(new Map([[c1, 'mine'], [c2, 'mine']]));
-  // Claimed again by the same upload (a retried commit), or by another: still mine; no row either way.
+  // Claimed again by the same upload (a retried commit): still mine. By
+  // another while the first has not reported: pending, as a pending row was,
+  // but nothing is written.
   expect((await claimChunks(orgId, 'vc_up1', [{ sha: c1, raw: 1000 }], []))[0]!.state).toBe('mine');
   const b = await claimChunks(orgId, 'vc_up2', [{ sha: c1, raw: 1000 }, { sha: c3, raw: 1000 }], []);
-  expect(new Map(b.map((x) => [x.sha, x.state]))).toEqual(new Map([[c1, 'mine'], [c3, 'mine']]));
+  expect(new Map(b.map((x) => [x.sha, x.state]))).toEqual(new Map([[c1, 'pending'], [c3, 'mine']]));
   expect((await pg`SELECT count(*)::int AS n FROM volume_chunks WHERE org_id = ${orgId} AND sha IN (${c1}, ${c2}, ${c3})`)[0]!.n).toBe(0);
   expect(await chunksStored(orgId, 'vc_up1', [ref(c1, p1)])).toBe(1);
   // One tuple per chunk: the row went in stored, not pending and then updated.

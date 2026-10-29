@@ -21,14 +21,23 @@
 // range scan per range, a short statement each, on the control pool, never on
 // a request connection). One pass reads every org this process claims for at
 // once, so its cost is one read of the heap whatever the number of orgs. A
-// pass starts on the first claim of an org the filter does not hold, at most
-// once per FILTER_PASS_MIN_MS, and again every FILTER_REBUILD_MS, which
-// replaces every org's filter: rows other processes added in reused space,
-// rows they dropped, and the stale positives this one gathered go no later
-// than that. In between, a catch-up every FILTER_CATCHUP_MS reads the pages
-// the table grew by, and this process's own reports and drops apply at once.
-// Until an org is read, its claims ask the database about every chunk, as
-// before.
+// pass starts every FILTER_REBUILD_MS, which replaces every org's filter:
+// rows other processes added in reused space, rows they dropped, and the
+// stale positives this one gathered go no later than that. The first claim
+// of an org this process has not seen starts one sooner, at most once per
+// FILTER_PASS_MIN_MS and FILTER_EARLY_PASSES times per FILTER_REBUILD_MS (a
+// deploy brings every org at once). An org a bound dropped is read again by
+// the next rebuild, never sooner, so orgs that do not fit together cost no
+// more passes than orgs that do. In between, a catch-up every
+// FILTER_CATCHUP_MS reads the pages the table grew by, and this process's
+// own reports and drops apply at once. Until an org is read, its claims ask
+// the database about every chunk, as before.
+//
+// Rows another process adds in reused space below the end of the last read
+// (the other blue-green colour, a second control plane, space a sweep freed)
+// are missed until the next rebuild: their chunks are stored again, and their
+// reports count them as already stored. That is dedup, never data, and the
+// catalog line's `already stored` shows how much.
 //
 // Each org's filter is 256 sorted Uint32Array buckets keyed by the sha's
 // first byte, with a few hundred unmerged changes per bucket: a change merges
@@ -43,14 +52,22 @@ const BUCKETS = 256;
 export const FILTER_MERGE_AT = 256;
 /** Entries held across every org (4 bytes each), and again while a pass builds. An org past it alone is not filtered. */
 export const FILTER_MAX_ENTRIES = 16_000_000;
-/** Orgs filtered at once; the least recently claimed is dropped past it. */
-export const FILTER_MAX_ORGS = 64;
+/**
+ * Orgs filtered at once; the least recently claimed is dropped past it. An
+ * org without a filter costs a few KB, so the entry bound is what holds
+ * memory; this one only bounds the org list a pass sends.
+ */
+export const FILTER_MAX_ORGS = 1024;
+/** Orgs remembered past the filtered ones (a few bytes each), so an org a bound dropped is not new again. */
+const MARKERS_PER_ORG = 4;
 /** Heap pages read per statement (8 MB). */
 export const FILTER_SCAN_PAGES = 1024;
 /** Pause between two statements of a pass. */
 export const FILTER_SCAN_PAUSE_MS = 50;
 /** Least time between the starts of two passes: an org first claimed meanwhile waits for the next. */
 export const FILTER_PASS_MIN_MS = 10 * 60_000;
+/** Passes new orgs may start per FILTER_REBUILD_MS, besides the rebuild: past it they wait for the rebuild. */
+export const FILTER_EARLY_PASSES = 4;
 /**
  * How often a pass rebuilds every org's filter. Every pass reads the whole
  * heap through shared buffers (a TID range scan takes no bulk-read ring), so
@@ -265,8 +282,8 @@ type Entry = {
   large: boolean;
   /** Being read by the running pass. */
   gather: Gather | null;
-  /** 'off' by a bound: a claim before this does not queue it again (no pass per claim when the bound cannot hold every org). */
-  offUntil: number;
+  /** 'off' by a bound and claimed since: the next rebuild reads it (no pass of its own, so orgs a bound cannot hold together never make a claim a pass). */
+  want: boolean;
 };
 
 export type FilterOptions = {
@@ -275,6 +292,7 @@ export type FilterOptions = {
   scanPages?: number;
   pauseMs?: number;
   passMinMs?: number;
+  earlyPasses?: number;
   rebuildMs?: number;
   catchupMs?: number;
   mergeAt?: number;
@@ -293,6 +311,8 @@ export class ChunkFilters {
   private running: Promise<void> | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private passAt = -Infinity;
+  /** Starts of the passes new orgs started, within the last rebuildMs. */
+  private early: number[] = [];
   private caughtUpAt = -Infinity;
   /** Heap pages read so far: a catch-up reads from here (less the overlap). */
   private pages = 0;
@@ -306,6 +326,7 @@ export class ChunkFilters {
       scanPages: FILTER_SCAN_PAGES,
       pauseMs: FILTER_SCAN_PAUSE_MS,
       passMinMs: FILTER_PASS_MIN_MS,
+      earlyPasses: FILTER_EARLY_PASSES,
       rebuildMs: FILTER_REBUILD_MS,
       catchupMs: FILTER_CATCHUP_MS,
       mergeAt: FILTER_MERGE_AT,
@@ -318,15 +339,15 @@ export class ChunkFilters {
   /**
    * The shas of `shas` the org probably holds, or null when its filter is
    * not read yet (ask the database about all of them). The first ask queues
-   * the org for the next pass.
+   * the org for the next pass; an org a bound dropped, for the next rebuild.
    */
   probable(orgId: string, shas: string[]): Set<string> | null {
     let e = this.orgs.get(orgId);
     if (e) this.orgs.delete(orgId);
-    else e = { state: 'loading', set: null, large: false, gather: null, offUntil: -Infinity };
+    else e = { state: 'loading', set: null, large: false, gather: null, want: false };
     this.orgs.set(orgId, e);
-    if (e.state === 'off' && !e.large && this.o.now() >= e.offUntil) e.state = 'loading';
-    this.bound();
+    if (e.state === 'off' && !e.large) e.want = true;
+    this.bound(e);
     this.kick();
     if (e.state !== 'ready' || !e.set) return null;
     const out = new Set<string>();
@@ -383,28 +404,41 @@ export class ChunkFilters {
   reset(): void {
     this.orgs.clear();
     this.passAt = -Infinity;
+    this.early = [];
     this.caughtUpAt = -Infinity;
     this.pages = 0;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
   }
 
-  /** Start what is due: a pass for orgs waiting or a rebuild, else a catch-up. */
+  /** Start what is due: a rebuild, or a pass for new orgs waiting, else a catch-up. */
   private kick(): void {
     if (this.running) return;
     const now = this.o.now();
-    let waiting = false, ready = false;
+    let waiting = false, ready = false, wanted = false;
     for (const e of this.orgs.values()) {
       if (e.state === 'loading') waiting = true;
       else if (e.state === 'ready') ready = true;
+      else if (e.want) wanted = true;
     }
-    const passDue = this.passAt + this.o.passMinMs;
+    while (this.early.length && this.early[0]! <= now - this.o.rebuildMs) this.early.shift();
+    const rebuildDue = this.passAt + this.o.rebuildMs;
+    // New orgs start a pass at most once per passMinMs, and earlyPasses times
+    // per rebuildMs; past that they wait for the rebuild.
+    const earlyDue = this.early.length < this.o.earlyPasses
+      ? this.passAt + this.o.passMinMs
+      : Math.max(this.passAt + this.o.passMinMs, this.early[0]! + this.o.rebuildMs);
+    const passDue = Math.min(rebuildDue, earlyDue);
     let job: (() => Promise<void>) | null = null;
-    if ((waiting && now >= passDue) || (ready && now >= this.passAt + this.o.rebuildMs)) job = () => this.pass();
-    else if (ready && now >= this.caughtUpAt + this.o.catchupMs) job = () => this.catchUp();
+    if ((ready || wanted || waiting) && now >= rebuildDue) job = () => this.pass();
+    else if (waiting && now >= earlyDue) {
+      this.early.push(now);
+      job = () => this.pass();
+    } else if (ready && now >= this.caughtUpAt + this.o.catchupMs) job = () => this.catchUp();
     if (!job) {
-      if (waiting && !this.timer) {
-        this.timer = setTimeout(() => { this.timer = null; this.kick(); }, Math.max(0, passDue - now));
+      if ((waiting || wanted) && !this.timer) {
+        const at = waiting ? passDue : rebuildDue;
+        this.timer = setTimeout(() => { this.timer = null; this.kick(); }, Math.max(0, at - now));
         (this.timer as { unref?: () => void }).unref?.();
       }
       return;
@@ -430,7 +464,11 @@ export class ChunkFilters {
       // Every org claimed by now is read: the orgs a burst of claims brings
       // share the pass.
       for (const [k, e] of this.orgs) {
-        if (e.state === 'off') continue;
+        if (e.state === 'off') {
+          if (!e.want || e.large) continue;
+          e.state = 'loading';
+          e.want = false;
+        }
         e.gather = new Gather();
         taking.set(k, e);
       }
@@ -501,9 +539,9 @@ export class ChunkFilters {
     this.fitAll();
   }
 
-  /** Unfiltered until the next rebuild is due: orgs that do not fit the bounds together never make a pass a claim. */
+  /** Unfiltered until a rebuild reads it again (if it is claimed by then): orgs that do not fit the bounds together never make a claim a pass. */
   private evict(e: Entry): void {
-    e.offUntil = this.o.now() + this.o.rebuildMs;
+    e.want = false;
     e.state = 'off';
     e.set = null;
     e.gather = null;
@@ -515,21 +553,25 @@ export class ChunkFilters {
     this.o.log(`[vol] chunk filter for ${orgId} holds more than ${this.o.maxEntries} chunks: its claims ask the database about every chunk`);
   }
 
-  /** At most maxOrgs filtered orgs (least recently claimed go first), and a bounded number of markers. */
-  private bound(): void {
+  /**
+   * At most maxOrgs filtered orgs (least recently claimed go first, never
+   * `keep`, the one claiming), and a bounded number of markers: an org whose
+   * marker goes is new again.
+   */
+  private bound(keep: Entry): void {
     let live = 0;
     for (const e of this.orgs.values()) if (e.state !== 'off') live++;
     for (const e of this.orgs.values()) {
       if (live <= this.o.maxOrgs) break;
-      if (e.state === 'off') continue;
+      if (e.state === 'off' || e === keep) continue;
       this.evict(e);
       live--;
     }
-    const markersMax = this.o.maxOrgs * 16;
+    const markersMax = this.o.maxOrgs * MARKERS_PER_ORG;
     if (this.orgs.size <= markersMax) return;
     for (const [k, e] of this.orgs) {
       if (this.orgs.size <= markersMax) break;
-      if (e.state === 'off') this.orgs.delete(k);
+      if (e.state === 'off' && e !== keep) this.orgs.delete(k);
     }
   }
 
