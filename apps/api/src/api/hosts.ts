@@ -11,7 +11,7 @@ import { dbGlobal } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
-import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
+import { eq, and, or, sql, ne, isNull, inArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
@@ -28,7 +28,10 @@ import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats'
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
-import { LAST_START_KEY, lastStartRecord, startRestoreFromResult, type StartRestoreInfo } from '../startRestore';
+import {
+  LAST_START_KEY, LAST_STOP_KEY, lastStartRecord, lastStopRecord, startRestoreFromResult, stopMemorySavedFromResult,
+  type StartRestoreInfo,
+} from '../startRestore';
 import { rateAllow } from '../rateLimit';
 import { peerGroupsForHost, resetPeerGroupCache } from '../peerGroups';
 import { RUNNER_KINDS } from '../runtimes';
@@ -67,6 +70,12 @@ import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { markUnflushedOnDelete } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
+
+// Every sandboxes column but env_vars (~17 KB a row on prod, TOASTed). The
+// command-completion path locks and reads one sandbox row per lifecycle
+// completion across the fleet and never uses the environment.
+const { envVars: _omitEnvVars, ...SANDBOX_NO_ENV } = getTableColumns(sandboxes);
+type LockedSandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
 
 // Ceiling on how long the CP will hold a command poll open. It must stay under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
@@ -1816,10 +1825,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // The mounts' dirty bytes and the single-writer mounts' unsaved age, onto
     // their rows (dirty_bytes, root_disk.unsaved_age_s). Off the beat's
-    // critical path: a slow update never fails or delays the heartbeat.
+    // critical path: a slow update never fails or delays the heartbeat, and
+    // one still running from an earlier beat skips this one's.
     if (Array.isArray(body.volSave)) {
-      const { hostVolSave } = await import('../vol/hostApi');
-      void hostVolSave(id, body.volSave, body.volSaveAll === true).catch((e) => console.warn(`[vol] volSave ${id}: ${e?.message ?? e}`));
+      const { startHostVolSave } = await import('../vol/hostApi');
+      startHostVolSave(id, body.volSave, body.volSaveAll === true);
     }
 
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
@@ -3225,6 +3235,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let snapshotEpochMismatch: SnapshotEpochMismatch | null = null;
     // What a sandbox.start this completion records restored (startRestore.ts).
     let startRestored: { sandboxId: string; info: StartRestoreInfo } | null = null;
+    // What a sandbox.stop this completion records saved (startRestore.ts): set
+    // only for a stop that reached `stopped`, null when its host did not say.
+    let stopMemorySaved: boolean | null | undefined;
     if (willRetry) {
       // The retry gets a FRESH id. The host-agent dedupes deliveries by command
       // id and keeps each id for 30s AFTER completion (inflightCmds grace), and
@@ -3424,7 +3437,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Set inside the transaction, read after it: the committed transition (for
     // the waiters' event) and the row the completion locked (for the audit).
     let appliedStateRow: { state: string } | undefined;
-    let lockedSandboxRow: typeof sandboxes.$inferSelect | undefined;
+    let lockedSandboxRow: LockedSandboxRow | undefined;
     // An archive the host completed WITHOUT a tarball supersedes whatever
     // tarball an earlier archive of this sandbox left behind. Captured inside
     // the transaction, deleted after the commit (storageReclaim.ts).
@@ -3452,8 +3465,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           sql`${hostCommands.finishedAt} IS NULL`,
         )).returning({ id: hostCommands.id }),
         lockSandboxId
-          ? tx.select().from(sandboxes).where(eq(sandboxes.id, lockSandboxId)).limit(1).for('update')
-          : Promise.resolve([] as Array<typeof sandboxes.$inferSelect>),
+          ? tx.select(SANDBOX_NO_ENV).from(sandboxes).where(eq(sandboxes.id, lockSandboxId)).limit(1).for('update')
+          : Promise.resolve([] as LockedSandboxRow[]),
       ]);
       if (!finalized.length && !lateStop) { duplicateRace = true; return; }
 
@@ -3527,7 +3540,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // rows. Preserve that global order here too: completion used to update
       // create-time Local attachments first and then the sandbox, which could
       // deadlock against restore/clone admission (sandbox -> attachments).
-      let lockedSandbox: typeof sandboxes.$inferSelect | undefined;
+      let lockedSandbox: LockedSandboxRow | undefined;
       if (body.sandboxStateUpdate?.sandboxId) {
         // The whole row, not two columns: the terminal-state branch below used
         // to SELECT this same locked row again for capacity release and the
@@ -3697,6 +3710,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             startRestored = { sandboxId: u.sandboxId, info };
             upd.metadata = sql`jsonb_set(COALESCE(${sandboxes.metadata}, '{}'::jsonb), ${'{' + LAST_START_KEY + '}'}::text[], ${JSON.stringify(lastStartRecord(info, body.commandId))}::jsonb)`;
           }
+        }
+        // What this stop saved, memory or the disk only, kept on the row in the
+        // same write that makes it stopped so GET and the stop's own answer carry
+        // it. A host that does not say (an older agent) leaves no record, which
+        // reads as unknown: never as disk-only, and never as an earlier stop's.
+        if (u.state === 'stopped' && origCmd?.op === 'sandbox.stop') {
+          stopMemorySaved = stopMemorySavedFromResult(body.result);
+          const meta = upd.metadata ?? sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb)`;
+          upd.metadata = stopMemorySaved === null
+            ? sql`(${meta}) - ${LAST_STOP_KEY}::text`
+            : sql`jsonb_set(${meta}, ${'{' + LAST_STOP_KEY + '}'}::text[], ${JSON.stringify(lastStopRecord(stopMemorySaved, body.commandId))}::jsonb)`;
+        }
+        // Running again ends the stop that record describes.
+        if (u.state === 'running' && (lockedSandbox?.metadata as any)?.[LAST_STOP_KEY] !== undefined) {
+          upd.metadata = sql`(${upd.metadata ?? sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb)`}) - ${LAST_STOP_KEY}::text`;
         }
         // The guest runs again, so the disk moves on from the stop the refs were
         // published under. Mark that epoch consumed: 'ran:<token>' never equals
@@ -4158,6 +4186,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           sandbox_id: body.sandboxStateUpdate.sandboxId,
           state: body.sandboxStateUpdate.state,
           internal_ip: body.sandboxStateUpdate.internalIp,
+          ...(stopMemorySaved !== undefined ? { memory_saved: stopMemorySaved } : {}),
         });
       } catch {}
     }

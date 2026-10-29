@@ -162,11 +162,43 @@ jobs:
     if: ${{ vars.PT_TESTS_RECEIPT == '' }}
     uses: ./.github/workflows/tests.yml
 
+  # NEVER ROLL THE FLEET BACKWARDS. The group above never cancels an in-flight
+  # roll, and a push run that queued behind one can start after a NEWER push run
+  # has already rolled: on 2026-10-29 the 531316dbd run (queued 23:35) rolled all
+  # three Development hosts back from cad2f5193 at 00:11. A push run whose commit
+  # a newer host-path commit on main supersedes skips the roll; that commit's
+  # own run deploys it. Explicit dispatches always roll what they name.
+  freshness:
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    outputs:
+      superseded_by: ${{ steps.check.outputs.superseded_by }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Is a newer host-path commit already on main?
+        id: check
+        run: |
+          set -u
+          git fetch -q origin main
+          # Paths are read from this workflow's on.push.paths, so the check matches the trigger.
+          if newer=$(bash infra/scripts/host-roll-superseded.sh "$GITHUB_SHA" origin/main .github/workflows/deploy-hosts.yml); then
+            echo "::notice::not rolling $GITHUB_SHA: $newer on main also changes host paths and supersedes it; its own run deploys it"
+            echo "superseded_by=$newer" >> "$GITHUB_OUTPUT"
+          else
+            rc=$?
+            [ "$rc" = 1 ] || { echo "::error::freshness check failed (exit $rc)"; exit "$rc"; }
+            echo "$GITHUB_SHA is the newest host-path commit on main: rolling"
+          fi
+
   roll:
-    needs: tests
+    needs: [tests, freshness]
     # Explicit because a skipped `needs` would skip this job by default. Red or
-    # cancelled tests still stop the roll; skipped tests need a receipt.
-    if: ${{ !cancelled() && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && vars.PT_TESTS_RECEIPT != '')) }}
+    # cancelled tests still stop the roll; skipped tests need a receipt. A failed
+    # freshness check stops it; a skipped one (dispatch) does not.
+    if: ${{ !cancelled() && needs.freshness.result != 'failure' && needs.freshness.outputs.superseded_by == '' && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && vars.PT_TESTS_RECEIPT != '')) }}
     runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     environment: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
     # A host may deliberately drain a long backup/archive before restart. Keep

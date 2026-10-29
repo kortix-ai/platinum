@@ -270,12 +270,23 @@ const CACHED_ID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// `want`: a new window looking for its box never waits on the cache's other
 /// (stopped or stale) entries.
 async fn list_until(ctx: &Ctx, want: Option<&str>) -> Result<Vec<DevBox>> {
-    let (out, gone) = list_from(ctx, want, &super::cache::all()).await?;
+    let cached = super::cache::all();
+    let (out, gone) = list_from(ctx, want, &cached).await?;
     // Deleted since (stale cache entries): forgotten, so no listing asks again.
     for name in gone {
         super::cache::forget(&name);
     }
+    // Renamed since (the web page, another computer, the machine itself):
+    // this computer's pin, record and cache follow the new name.
+    for (from, to) in renames(&cached, &out) {
+        super::renamed::follow(&from, &to);
+    }
     Ok(out)
+}
+
+/// (old name, new name) of each cached machine listed under another name.
+pub fn renames(cached: &[DevBox], listed: &[DevBox]) -> Vec<(String, String)> {
+    cached.iter().filter_map(|c| listed.iter().find(|b| b.id == c.id && b.name != c.name).map(|b| (c.name.clone(), b.name.clone()))).collect()
 }
 
 /// [`list_until`] over the given cache entries: the boxes, and the names of
@@ -1218,6 +1229,17 @@ pub async fn settle_work(ctx: &Ctx, b: &DevBox) -> WorkMount {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_listing_sees_a_rename_made_elsewhere() {
+        let b = |name: &str, id: &str| DevBox::from_sandbox(&json!({"id": id, "name": format!("box-{name}"), "state": "running", "metadata": {"pt.experience": "box", "pt.box": "main2"}})).unwrap();
+        let cached = [b("main2", "sbx_1"), b("other", "sbx_2"), b("gone", "sbx_3")];
+        // Renamed on the web page: the sandbox name wins over the pt.box it was made with.
+        let listed = [b("marko", "sbx_1"), b("other", "sbx_2")];
+        assert_eq!(listed[0].name, "marko");
+        assert_eq!(renames(&cached, &listed), vec![("main2".to_string(), "marko".to_string())]);
+        assert!(renames(&listed, &listed).is_empty());
+    }
 
     #[test]
     fn a_create_with_no_room_steps_down_to_a_smaller_box() {

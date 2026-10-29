@@ -435,7 +435,7 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 	var full []volimg.EntryOp
 	if s.checkIndex {
 		var err error
-		if full, err = volimg.FullIndex(s.fs, vid); err != nil {
+		if full, err = volimg.FullIndex(s.ctx, s.fs, vid); err != nil {
 			if s.g.cfg.IndexCheckEnforce {
 				return out, fmt.Errorf("volgw: index check: %w", err)
 			}

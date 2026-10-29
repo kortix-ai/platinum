@@ -4,10 +4,16 @@ Status: building, October 2026. Owner: Marko. PTXP is the consumer/developer
 product on Platinum for cloud-first development: run `ptxp`, get onboarded by
 your own coding agent, and from then on every terminal you open is on your box,
 your box's ports are on your `localhost`, and 1 box or 30 boxes are the same
-machine to you. It is advertised on platinum.dev and runs on platinum.dev.
+machine to you. It runs on platinum.dev as a private internal beta: off and
+invisible (404) for every org but the internal ones an admin enables. The
+founder's intent, the gate and the decisions behind this spec are in
+[`ptxp/CONTEXT.md`](../../ptxp/CONTEXT.md); the v2 design is
+[`ptxp-v2.md`](ptxp-v2.md), whose §12 is the north star: a volume-first,
+autoscaling cloud dev computer with a local developer experience, shared
+by a team as one compute pool with a Desktop per person.
 
 This page is the spec. `ptxp` (a Rust workspace in `ptxp/`, one static
-binary), the web app and public page (`apps/web/app/ptxp/`), the skill
+binary), the web app and gated pages (`apps/web/app/ptxp/`), the skill
 (`skills/platinum-experience/`, installed as `ptxp`) and the end-to-end suite
 (`verify/experience/`) all build against it. The TypeScript prototype in
 `packages/cli/src/commands/box/` (`pt box …`) is **superseded** by the Rust
@@ -399,7 +405,7 @@ tags outlive any box (a box's own `root-…` volume dies with the box):
 | New box, `scale`, replacement | `POST /v1/volumes/ptxp-machine/fork {at:"ref", name:"root-box-<n>"}` → `POST /v1/sandboxes {root_volume:{volume, delete_with_sandbox:true}, volumes:{home}, metadata}` |
 | `ptxp rm` | the box's root volume read, `DELETE /v1/sandboxes/:id`, then `DELETE /v1/volumes/<root>?missing_ok=true` retried for 60 s while its mount ends — only for a root the box owns (`root-box-…`, or the API's `root-` + 20 `[a-z0-9]`), never `ptxp-machine` or a home. The API alone reaps an owned root about a minute later (live, 2026-10-26: 24–63 s, so a fork's volume showed in `pt vol ls` after `rm`), and never one whose create failed (no owner yet), which `boot_from` now also deletes with the same retry |
 | `ptxp restore <vK>` | move `ref` to `ref-vK`; for main itself: stop → `POST /v1/volumes/ptxp-machine/restore {to:"ref-vK"}` → start |
-| `ptxp rename <a> <b>` | `PATCH /v1/sandboxes/:id {name:"box-<b>"}`; the box's name is its sandbox name (`pt.box` is the name it was made with: the API cannot change metadata yet); the cache, the default box, the link and `/etc/pt-experience/box` follow. Volumes are named by id and do not move |
+| `ptxp rename [<a>] <b>` (and the web page's rename) | `PATCH /v1/sandboxes/:id {name:"box-<b>"}`; no `<a>`: your computer (the primary). The box's name is its sandbox name (`pt.box` is the name it was made with: the API cannot change metadata yet). Names: letters, digits, `-`, `_`, up to 48, not `retired-…` or `auto`, unique without case. The pin, the primary record, the cache, `term-paths.json` and `shares.json` follow (`ptxp-api` `renamed`); the link daemon re-keys `link-<a>.*` to `link-<b>.*` in place (SIGUSR1 from `rename`, else its 60 s name check), so forwarded ports and open terminals stay; the machine's `/etc/pt-experience/box`, `~/.pt/sessions/<b>` (moved; a running session writes there from then on) and its context follow. Volumes are named by id and do not move |
 | `ptxp retire <a>` / `ptxp repoint <a> --to <b>` | retire = stop, then rename to `retired-<a>-<yyyymmdd>`; repoint = retire `a`, rename `b` to `a`, make it the default. A `retired-` box is in no listing, picker or default (`ptxp status --all` lists it); nothing is deleted ([`ptxp-v2.md`](ptxp-v2.md) §5) |
 
 The box key needs `volumes:write` (fork, tag, boot an existing volume). A

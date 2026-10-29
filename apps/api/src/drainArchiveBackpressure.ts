@@ -28,7 +28,7 @@ export async function openArchiveCommands(hostId: string): Promise<number> {
   const [row] = await db.execute(sql`
     SELECT count(*)::int AS n FROM ${hostCommands}
      WHERE host_id = ${hostId} AND op = 'sandbox.archive'
-       AND status IN ('pending', 'in_progress')
+       AND status IN ('pending', 'in_progress') AND finished_at IS NULL
   `) as Array<{ n: number }>;
   return Number(row?.n ?? 0);
 }

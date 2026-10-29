@@ -55,7 +55,7 @@ function remoteArg(s: unknown, what = 'path'): RemoteRef {
 
 function volumeArg(s: unknown): string {
   const v = String(s ?? '');
-  if (!VOLUME_NAME.test(v)) throw new CliError(`invalid volume name ${JSON.stringify(v)}`, 'names are 1-63 of [A-Za-z0-9._-], starting with a letter or digit');
+  if (!VOLUME_NAME.test(v)) throw new CliError(`invalid volume name ${JSON.stringify(v)}`, 'volume names are 1-63 letters, numbers, dots, dashes or underscores, starting with a letter or number');
   return v;
 }
 

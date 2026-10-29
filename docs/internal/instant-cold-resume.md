@@ -43,14 +43,19 @@ The complete restore was about 190 seconds. These are historical measurements, n
 current production SLO. See
 [`perf-2026-05-28-uffd-zstd.md`](../../reports/perf-2026-05-28-uffd-zstd.md).
 
-Platinum also already has a true fast path. After a stop snapshot upload, the control
-plane sends `sandbox.warm_chunks` to as many as two same-family peers. Despite its
-name, the host fully materializes rootfs, memory, and sidecar data. Resume then prefers
-a host with that full replica.
+Platinum also has the code for a fast path, but it is **disabled**. After a stop
+snapshot upload, the control plane can send `sandbox.warm_chunks` to same-family
+peers. Despite its name, the host fully materializes rootfs, memory, and sidecar data,
+and resume prefers a host with that full replica. Fan-out is hard-capped at zero
+(`DEFAULT_PEER_REPLICA_FANOUT = 0` and `PEER_REPLICA_FANOUT_HARD_MAX = 0` in
+[`peerReplicaPolicy.ts`](../../apps/api/src/peerReplicaPolicy.ts)), so no peer replica
+is created and no runtime setting can turn one on (`storage.peer_replica_fanout` is
+fenced to 0). Today a resume either uses the copy still on the source host or
+fetches the snapshot from remote storage and materializes it first.
 
-That mechanism can be fast, but it is not bounded correctly today:
+The mechanism was fenced off because it was not bounded correctly:
 
-- Fan-out is fixed at two peers.
+- Fan-out was fixed at two peers before the cap.
 - A measured Kortix replica is approximately 24 GiB, so one stopped sandbox can use
   approximately 48 GiB across two peer hosts.
 - Replica cleanup is manual and byte-bounded LRU is not complete.
@@ -426,7 +431,8 @@ Each PR merges disabled and backward-compatible.
 ### PR 2: bound the existing full-replica path
 
 - Account replica bytes per sandbox, host, and region.
-- Replace fixed fan-out two with zero or one predicted target by default.
+- Replace fixed fan-out two with zero or one predicted target by default. (Done for
+  zero: fan-out is hard-capped at 0 until the byte ledger and eviction exist.)
 - Add byte quota, LRU, reuse score, region checks, and deletion on supersede.
 - Keep a manual emergency purge path with audit output.
 

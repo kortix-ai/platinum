@@ -111,7 +111,23 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/backup" -H "Authorization: Bearer $P
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/restore-from-backup" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Backups run automatically every 60 minutes. Call `backup` yourself for a tighter cadence.
+Call `backup` yourself when you need a fresher copy than the automatic schedule gives.
+
+### Know what a backup protects
+
+| Property | Automatic backups |
+|---|---|
+| When | Only while the sandbox is `running`. The first one about 3 minutes after the sandbox is created, then whenever the last completed backup is older than `backup_interval_min` (default `60`). `0` turns automatic backups off; a manual `backup` still works. |
+| What | The root disk. Memory and running processes are not backed up. |
+| How many | One per sandbox. Each backup overwrites the last, so there is no backup history. Use [snapshots](#take-list-restore-and-delete-snapshots) for points in time. |
+| Not covered | Sandboxes whose root disk is a [volume](volumes.md) (the volume keeps its own copy), and runtimes without snapshot support. |
+
+When a host is lost:
+
+- After the host has been silent for 10 minutes, each of its running sandboxes is restored on another host from its backup. This happens only when that backup is at most 1.5 × `backup_interval_min` old (90 minutes at the default). With `backup_interval_min: 0`, a manual backup is restored whatever its age.
+- Disk writes made after that backup are lost, and so is all memory. At the default interval that can be up to about 90 minutes of disk writes.
+- With an older backup, or none, the sandbox goes to `failed-start` instead. Its disk stays on the lost host, and any backup stays in storage. Call `restore-from-backup` to accept the older copy.
+- A `stop` answers before its snapshot has finished copying off the host. If the host is lost before that copy completes, `start` answers `503` with `code: "relocation_snapshot_unavailable"`. Call `restore-from-backup` to boot the last backup (disk only) on another host.
 
 ## Compare what survives what
 

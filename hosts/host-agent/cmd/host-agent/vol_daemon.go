@@ -291,13 +291,7 @@ func runVoldChild() {
 	} else {
 		log.Printf("[vold] ublk device cap %d", n)
 	}
-	// The walk budget of a commit's index (volimg.MaxWalkPathBytes): an
-	// operator raises it in host.env for a tree that outgrows it, without a
-	// build.
-	if mib := parseEnvInt("PT_VOL_WALK_MAX_PATH_MIB", 0); mib > 0 {
-		volimg.SetMaxWalkPathBytes(int64(mib) << 20)
-		log.Printf("[vold] index walk budget %d MiB of paths", mib)
-	}
+	log.Printf("[vold] index walk budget %d MiB", volWalkBudget()>>20)
 	cfg := vold.Config{
 		DataDir:     volDataDir(),
 		L1Dir:       filepath.Join(dataRoot, "vol-blocks"),

@@ -360,6 +360,62 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.root.stop()
         self.tmp.cleanup()
 
+    def test_live_point_preserves_half_open_windows_sources_and_failed_outcomes(self):
+        # Completion order is not timestamp order: a clock correction or a
+        # delayed lock acquisition must not truncate the selected cohort.
+        self.run.tap.events = [
+            (109.8, "load", "exec", 200, 30.08),
+            (99.99, "load", "exec", 200, 99999),
+            (100, "load", "exec", 200, 10.04),
+            (109, "load", "exec", 200, 20.06),
+            (110, "load", "exec", 200, 99999),
+            (109.4, "load", "exec", 429, 9000),
+            (109.5, "load", "get", 503, 8000),
+            (109.6, "load", "get", 500, 7000),
+            (109.7, "load", "get", 0, 6000),
+            (109.2, "victim", "exec", 200, 99999),
+            (109.3, "case", "create", 200, 99999),
+            (101, "load", "get", 200, 5),
+        ]
+        point = self.run._point(110, None)
+        self.assertEqual(point["load"], {
+            "ops_s": 6, "by_op": {"exec": 3, "get": 3},
+            "p50_ms": {"exec": 20.1, "get": 5},
+            "p99_ms": {"exec": 29.9, "get": 5},
+            "shed_s": {"429": 1, "503": 1}, "err_s": 2,
+        })
+        self.assertEqual(point["cp"]["req_s"], 8)
+        self.run.tap.events = [(109.5, "load", "exec", 500, 9000)]
+        error_only = self.run._point(110, None)["load"]
+        self.assertEqual(error_only["ops_s"], 1)
+        self.assertEqual(error_only["err_s"], 1)
+        self.assertEqual(error_only["p50_ms"], {})
+        self.assertEqual(error_only["p99_ms"], {})
+
+    def test_live_point_counters_and_tails_share_the_same_completion_snapshot(self):
+        self.run.tap.events = [(109.1, "load", "read", 200, 10)]
+        client = self.run.tap.wrap(SimpleNamespace(req=Mock(return_value=(200, {}, 0))), "load")
+        snapshot = self.run.tap.window
+        completed = False
+
+        def capture_then_complete(*args, **kwargs):
+            nonlocal completed
+            rows = snapshot(*args, **kwargs)
+            if not completed:
+                completed = True
+                with patch.object(eng.time, "time", return_value=109.5):
+                    client.req("GET", "/late-completion")
+            return rows
+
+        with patch.object(self.run.tap, "window", side_effect=capture_then_complete):
+            point = self.run._point(110, None)
+        self.assertEqual(point["load"]["ops_s"], 1)
+        self.assertEqual(point["load"]["p50_ms"], {"read": 10})
+        self.assertEqual(point["load"]["p99_ms"], {"read": 10})
+        self.assertEqual(point["cp"]["req_s"], 1)
+        # The later completion is retained for later observations, not lost.
+        self.assertEqual(len(self.run.tap.window(109, 110)), 2)
+
     def test_run_evidence_passes_live_attempts_separately_from_logical_completions(self):
         self.run.t_run0, self.run.t_run1 = 100, 110
         self.run.tap.wrap(core.Ctx(core.Target("fixture", "http://unused.invalid", "unused"), "fixture"), "load")
