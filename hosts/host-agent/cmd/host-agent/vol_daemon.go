@@ -485,15 +485,38 @@ func startVolSupervisor(ctx context.Context) {
 			st, err := c.Stats(sctx)
 			cancel()
 			if err != nil {
-				fails++
-				if fails >= 3 {
-					log.Printf("[host-agent] volumes: daemon unresponsive (%v); restarting it", err)
-					volSetClient(nil)
-					fails = 0
+				if fails++; fails == 1 {
+					// The baseline a wedge judgement compares the daemon's
+					// CPU and disk work with.
+					volLive.failing(volDaemonWork([]int{int(volDaemonPid.Load())}))
 				}
+				if fails < 3 {
+					continue
+				}
+				fails = 0
+				// Stats is slow, which a busy disk explains: restart only a
+				// daemon that answers nothing and does nothing.
+				restart, why := volJudgeSlowStats(ctx, c, int(volDaemonPid.Load()))
+				if !restart {
+					log.Printf("[host-agent] volumes: daemon slow to report stats (%v); keeping it: %s", err, why)
+					continue
+				}
+				log.Printf("[host-agent] volumes: daemon unresponsive (%v; %s); restarting it", err, why)
+				// The client stays until a daemon answers (volEnsureDaemon
+				// installs it); only a failed restart leaves none.
+				if eerr := volEnsureDaemon(ctx); eerr != nil {
+					log.Printf("[host-agent] volumes: daemon not ready: %v", eerr)
+					if pid := volDaemonPid.Load(); pid <= 0 || syscall.Kill(int(pid), 0) == syscall.ESRCH {
+						volSetClient(nil) // gone: the next tick starts one
+					}
+				} else if volClient() != nil {
+					go volShareResync()
+				}
+				volRefreshCapability()
 				continue
 			}
 			fails = 0
+			volLive.answered(st.Progress)
 			volL1Bytes.Store(st.L1Bytes)
 			volL1MaxBytes.Store(st.L1MaxBytes)
 			volOverlay.Store(st.OverlayBytes)
@@ -591,13 +614,25 @@ func volEnsureDaemon(ctx context.Context) error {
 			_ = lc.Handoff(hctx)
 			cancel()
 			waitPidGone(lpid, 30*time.Second)
-		} else if len(voldPids()) > 0 {
+		} else if pids := voldPids(); len(pids) > 0 {
 			// A daemon runs but did not answer: one more, longer chance
 			// before it counts as wedged.
+			before, beforeOK := volDaemonWork(pids)
 			vctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			ver, pid, err = c.Version(vctx)
 			cancel()
+			if err != nil {
+				// Never kill a daemon that is still working: it may be
+				// mid-commit on a loaded disk (volUnansweredMax bounds it).
+				after, afterOK := volDaemonWork(pids)
+				if keep, why := volLive.keepUnanswered(time.Now(), before, beforeOK, after, afterOK); keep {
+					return fmt.Errorf("daemon pids %v not answering (%v), but %s; not restarting it yet", pids, err, why)
+				}
+			}
 		}
+	}
+	if err == nil {
+		volLive.heard()
 	}
 	if err == nil && ver == want && !voldBinaryReplaced(pid) {
 		log.Printf("[host-agent] volumes: adopted running daemon pid=%d", pid)

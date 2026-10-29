@@ -89,6 +89,8 @@ type Daemon struct {
 	cfg    Config
 	l1     *L1
 	bootID string
+	// progress counts mount state writes (see Progress).
+	progress atomic.Int64
 
 	mu     sync.Mutex
 	mounts map[string]*Mount // mountId/gN
@@ -253,6 +255,18 @@ func (d *Daemon) ForSandbox(sandboxID string) []*Mount {
 }
 
 // All lists every mount the daemon holds, including closed unflushed ones.
+// Progress is a counter that moves while the daemon does work: the block
+// requests its mounts serve plus the mount state writes (a commit makes about
+// ten). Compare for change, not growth: a mount leaving takes its requests
+// out of the sum.
+func (d *Daemon) Progress() int64 {
+	n := d.progress.Load()
+	for _, m := range d.All() {
+		n += m.reads.Load() + m.writes.Load() + m.flushes.Load()
+	}
+	return n
+}
+
 func (d *Daemon) All() []*Mount {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -456,6 +470,7 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		}
 		return nil, nil, err
 	}
+	m.publishView() // before it is served: /v1/stats never waits for its state lock
 	d.mu.Lock()
 	if cur := d.mounts[key]; cur != nil && cur != old {
 		d.mu.Unlock()
@@ -1177,6 +1192,7 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 	} else {
 		m.closed.Store(true)
 	}
+	m.publishView()
 	d.mu.Lock()
 	d.mounts[m.key()] = m
 	d.mu.Unlock()
