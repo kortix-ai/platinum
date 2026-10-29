@@ -2640,6 +2640,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (res === 'exclusive') {
       return c.json({ error: 'the volume is mounted exclusively; its one writer only fast-forwards the head, so a merge cannot land until that mount ends', code: 'volume_in_use' }, 409);
     }
+    if (res === 'purged') {
+      return c.json({ error: 'a commit its merge reads (the side commit, its base or the commit its mount was given) was already purged or is gone; the merge cannot run. Abandon it (POST .../abandon)', code: 'conflict' }, 409);
+    }
     const auth = c.get('auth');
     await auditRaw({
       orgId: null, apiKeyId: auth?.apiKeyId ?? null,
@@ -2648,6 +2651,32 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: { actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
     return c.json({ id: c.req.param('id'), state: 'pending' });
+  })
+
+  // POST /internal/admin/vol/merge-jobs/:id/abandon  {"reason": "..."}: give
+  // up a parked merge job that will never land (one that fails the same way
+  // on every retry). It is marked superseded: it stops paging, stops blocking
+  // an exclusive mount of its volume, and can no longer be retried. Its side
+  // commit stays pinned for ROW_EOL_DAYS more; restore, fork or tag it in that
+  // time to keep its data.
+  .post('/vol/merge-jobs/:id/abandon', async (c) => {
+    const body = await c.req.json().catch(() => ({})) as { reason?: unknown };
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+    if (!reason) return c.json({ error: 'reason is required', code: 'bad_request' }, 400);
+    const { abandonFailedMergeJob } = await import('../vol/commits');
+    const { ROW_EOL_DAYS } = await import('../vol/gc');
+    const res = await abandonFailedMergeJob(c.req.param('id'), reason);
+    if (res === 'not_found') return c.json({ error: 'no failed merge job with that id', code: 'not_found' }, 404);
+    if (res === 'superseded') return c.json({ error: 'the job is already superseded', code: 'conflict' }, 409);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'volume.merge.abandon', resourceType: 'volume', resourceId: res.volumeId,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { actor_role: auth?.role ?? 'unknown', job_id: c.req.param('id'), side_commit_id: res.sideCommitId, reason },
+    }, { sync: true });
+    return c.json({ id: c.req.param('id'), state: 'abandoned', volume_id: res.volumeId, side_commit_id: res.sideCommitId,
+      note: `the side commit stays pinned for ${ROW_EOL_DAYS} days; restore, fork or tag it to keep its data` });
   })
 
   // PUT /internal/admin/config/:key  {"value": <number|boolean|string>}

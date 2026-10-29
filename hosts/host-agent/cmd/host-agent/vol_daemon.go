@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -291,12 +292,10 @@ func runVoldChild() {
 	} else {
 		log.Printf("[vold] ublk device cap %d", n)
 	}
-	// The walk budget of a commit's index (volimg.MaxWalkPathBytes): an
-	// operator raises it in host.env for a tree that outgrows it, without a
-	// build.
-	if mib := parseEnvInt("PT_VOL_WALK_MAX_PATH_MIB", 0); mib > 0 {
-		volimg.SetMaxWalkPathBytes(int64(mib) << 20)
-		log.Printf("[vold] index walk budget %d MiB of paths", mib)
+	log.Printf("[vold] index walk budget %d MiB", volWalkBudget()>>20)
+	if n := voldMemoryLimit(os.Getenv("GOMEMLIMIT"), memTotalBytes()); n > 0 {
+		debug.SetMemoryLimit(n)
+		log.Printf("[vold] soft memory limit %d MiB", n>>20)
 	}
 	cfg := vold.Config{
 		DataDir:     volDataDir(),
@@ -318,6 +317,10 @@ func runVoldChild() {
 		// Format 2 volumes read recipes first (volimg/chunkstore.go).
 		Format:   volimg.WithFormat,
 		Progress: volimg.WithProgress,
+		// A commit's index and chunk write share the index walks' pool.
+		Hold: func(ctx context.Context, r vold.HoldReq) (context.Context, func() int64, error) {
+			return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks)
+		},
 		// The block cache yields to running guests and core lifecycle before
 		// any core cache does (disk_reserve.go).
 		CacheAdmit: volumeCacheWriteAllowed,
@@ -353,24 +356,12 @@ func runVoldChild() {
 			regionalCacheHTTPConfig = hc
 		}
 	}
+	cfg.DeviceLost = voldFailVM
 	d, err := vold.New(cfg)
 	if err != nil {
 		log.Fatalf("[vold] %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t0 := time.Now()
-	ms, err := d.Recover(ctx)
-	if err != nil {
-		log.Printf("[vold] recover: %v", err)
-	}
-	log.Printf("[vold] v%s pid=%d recovered %d mounts in %s (l1 max %d bytes)", agentVersion, os.Getpid(), len(ms), time.Since(t0).Round(time.Millisecond), cfg.L1MaxBytes)
-	// Node replicas, after Recover brought their devices back: the replicas
-	// an earlier daemon mounted are still mounted, and are re-adopted.
-	if os.Getenv("PT_VOL_REPLICAS") != "0" {
-		if err := d.EnableReplicas(vold.ReplicaConfig{Dir: volReplicaDir(), MntRoot: volReplicaMntRoot()}); err != nil {
-			log.Printf("[vold] node replicas disabled: %v", err)
-		}
-	}
 	srv := vold.NewServer(d, vold.ServerHooks{
 		Version: voldBuildID(agentVersion, os.Getenv(voldEnvKey)),
 		Configure: func(raw json.RawMessage) error {
@@ -401,6 +392,10 @@ func runVoldChild() {
 			os.Exit(0)
 		},
 	})
+	// Served while Recover runs: a device whose previous server takes
+	// minutes to let go must not get this daemon killed as unanswering. Until
+	// Recover returns only version, config and handoff are answered.
+	srv.SetRecovering(true)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
@@ -417,10 +412,64 @@ func runVoldChild() {
 			log.Printf("[vold] legacy socket %s not served: %v", volLegacySocketPath(), err)
 		}
 	}()
-	if err := srv.Serve(ctx, volSocketPath()); err != nil {
-		log.Fatalf("[vold] serve: %v", err)
+	go func() {
+		if err := srv.Serve(ctx, volSocketPath()); err != nil {
+			log.Fatalf("[vold] serve: %v", err)
+		}
+		os.Exit(0)
+	}()
+	t0 := time.Now()
+	ms, err := d.Recover(ctx)
+	if err != nil {
+		log.Printf("[vold] recover: %v", err)
 	}
-	os.Exit(0)
+	log.Printf("[vold] v%s pid=%d recovered %d mounts in %s (l1 max %d bytes)", agentVersion, os.Getpid(), len(ms), time.Since(t0).Round(time.Millisecond), cfg.L1MaxBytes)
+	// Node replicas, after Recover brought their devices back: the replicas
+	// an earlier daemon mounted are still mounted, and are re-adopted.
+	if os.Getenv("PT_VOL_REPLICAS") != "0" {
+		if err := d.EnableReplicas(vold.ReplicaConfig{Dir: volReplicaDir(), MntRoot: volReplicaMntRoot()}); err != nil {
+			log.Printf("[vold] node replicas disabled: %v", err)
+		}
+	}
+	srv.SetRecovering(false)
+	select {}
+}
+
+// voldFailVM kills the hypervisor of a sandbox whose volume device did not
+// come back after a daemon restart (vold.Config.DeviceLost). The guest's disk
+// would never answer again: the VM fails, and the host-agent reports its death
+// as for any hypervisor that dies, instead of the sandbox reading as running
+// on a disk that hangs.
+func voldFailVM(sandboxID string) {
+	procs, ok := scanCHProcs()
+	if !ok {
+		log.Printf("[vold] %s: its volume device is gone, but the hypervisors could not be listed; not failing the VM", sandboxID)
+		return
+	}
+	pid := procs[filepath.Join(jailDirFor(sandboxID), "api.sock")]
+	if pid <= 0 {
+		return
+	}
+	log.Printf("[vold] %s: its volume device is gone; failing the VM (hypervisor pid %d)", sandboxID, pid)
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		log.Printf("[vold] %s: kill hypervisor pid %d: %v", sandboxID, pid, err)
+	}
+}
+
+// voldMemoryShare: without GOMEMLIMIT the daemon's heap is held to this
+// share of the host's memory. The limit is soft: past it the collector runs
+// more often, never fails an allocation. Without one, the heap of a commit
+// of a few million files grew to about twice what it kept live before each
+// collection, and a 30 GiB host's daemon was OOM-killed at 15 GiB.
+const voldMemoryShare = 4
+
+// voldMemoryLimit is the soft memory limit the daemon sets: none when
+// GOMEMLIMIT is set (the runtime read it) or the host's memory is unknown.
+func voldMemoryLimit(env string, memTotal int64) int64 {
+	if env != "" || memTotal <= 0 {
+		return 0
+	}
+	return memTotal / voldMemoryShare
 }
 
 // volL1Max is PT_VOL_L1_MAX_BYTES, default 20% of the data filesystem.
@@ -460,6 +509,18 @@ func startVolSupervisor(ctx context.Context) {
 		t := time.NewTicker(250 * time.Millisecond)
 		defer t.Stop()
 		fails, tick, checks := 0, 0, 0
+		var keptPush time.Time
+		// restart replaces a daemon judged wedged.
+		restart := func(why string) {
+			log.Printf("[host-agent] volumes: %s; restarting the daemon", why)
+			if err := volRestartDaemon(ctx); err != nil {
+				log.Printf("[host-agent] volumes: daemon not ready: %v", err)
+			} else if volClient() != nil {
+				go volShareResync()
+			}
+			volRefreshCapability()
+		}
+		var recoveringLogged time.Time
 		for {
 			select {
 			case <-ctx.Done():
@@ -477,7 +538,12 @@ func startVolSupervisor(ctx context.Context) {
 			c := volClient()
 			if c == nil {
 				if err := volEnsureDaemon(ctx); err != nil {
-					log.Printf("[host-agent] volumes: daemon not ready: %v", err)
+					if !errors.Is(err, errVoldRecovering) || time.Since(recoveringLogged) > 30*time.Second {
+						log.Printf("[host-agent] volumes: daemon not ready: %v", err)
+						if errors.Is(err, errVoldRecovering) {
+							recoveringLogged = time.Now()
+						}
+					}
 				} else if volClient() != nil {
 					// A new daemon (or one that was unresponsive) serves no
 					// share socket and knows no grant: give it the registry,
@@ -491,15 +557,40 @@ func startVolSupervisor(ctx context.Context) {
 			st, err := c.Stats(sctx)
 			cancel()
 			if err != nil {
-				fails++
-				if fails >= 3 {
-					log.Printf("[host-agent] volumes: daemon unresponsive (%v); restarting it", err)
-					volSetClient(nil)
-					fails = 0
+				if fails++; fails == 1 {
+					// The baseline a wedge judgement compares the daemon's
+					// disk work with.
+					w, ok := volDaemonWork([]int{int(volDaemonPid.Load())})
+					volLive.failing(time.Now(), w, ok)
 				}
+				if fails < 3 {
+					continue
+				}
+				fails = 0
+				// Stats is slow, which a busy disk explains: restart only a
+				// daemon that answers nothing and does nothing, or whose
+				// stats have failed far longer than a disk stalls.
+				wedged, why := volJudgeSlowStats(ctx, c, int(volDaemonPid.Load()))
+				if !wedged {
+					log.Printf("[host-agent] volumes: daemon slow to report stats (%v); keeping it: %s", err, why)
+					if time.Since(keptPush) >= time.Minute {
+						// What the stats branch does every minute: the host
+						// credential can be re-minted meanwhile.
+						keptPush = time.Now()
+						_ = volPushConfig(ctx)
+						go volSharePushNoted()
+					}
+					continue
+				}
+				restart(fmt.Sprintf("daemon unresponsive (%v; %s)", err, why))
 				continue
 			}
 			fails = 0
+			volLive.answered()
+			if why, stuck := volStuckMount(st.Mounts); stuck {
+				restart(why)
+				continue
+			}
 			volL1Bytes.Store(st.L1Bytes)
 			volL1MaxBytes.Store(st.L1MaxBytes)
 			volOverlay.Store(st.OverlayBytes)
@@ -581,7 +672,7 @@ func volEnsureDaemon(ctx context.Context) error {
 	envFP := voldEnvFingerprint(os.Environ())
 	want := voldBuildID(agentVersion, envFP)
 	vctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	ver, pid, err := c.Version(vctx)
+	st, err := c.Status(vctx)
 	cancel()
 	if err != nil {
 		// A daemon started by a build from before the socket moved answers
@@ -597,15 +688,34 @@ func volEnsureDaemon(ctx context.Context) error {
 			_ = lc.Handoff(hctx)
 			cancel()
 			waitPidGone(lpid, 30*time.Second)
-		} else if len(voldPids()) > 0 {
+		} else if pids := voldPids(); len(pids) > 0 {
 			// A daemon runs but did not answer: one more, longer chance
 			// before it counts as wedged.
+			before, beforeOK := volDaemonWork(pids)
 			vctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			ver, pid, err = c.Version(vctx)
+			st, err = c.Status(vctx)
 			cancel()
+			if err != nil {
+				// Never kill a daemon that is still working: it may be
+				// mid-commit on a loaded disk (volUnansweredMax bounds it).
+				after, afterOK := volDaemonWork(pids)
+				if keep, why := volLive.keepUnanswered(time.Now(), before, beforeOK, after, afterOK); keep {
+					return fmt.Errorf("daemon pids %v not answering (%v), but %s; not restarting it yet", pids, err, why)
+				}
+			}
 		}
 	}
+	if err == nil {
+		volLive.heard()
+	}
+	ver, pid := st.Version, st.Pid
+	if err == nil && ver == want && !voldBinaryReplaced(pid) && st.Recovering {
+		// Alive, still bringing back its mounts: adopted once it is done.
+		volDaemonRecovering.Store(true)
+		return errVoldRecovering
+	}
 	if err == nil && ver == want && !voldBinaryReplaced(pid) {
+		volDaemonRecovering.Store(false)
 		log.Printf("[host-agent] volumes: adopted running daemon pid=%d", pid)
 		volDaemonPid.Store(int64(pid))
 		if volHoldsReleased.CompareAndSwap(false, true) {
@@ -620,6 +730,11 @@ func volEnsureDaemon(ctx context.Context) error {
 		_ = c.Handoff(hctx)
 		cancel()
 		waitPidGone(pid, 30*time.Second)
+	}
+	if len(voldPids()) > 0 {
+		// Until another daemon answers, volume calls get the retryable
+		// errVolUnavailable and the host is not offered for volumes.
+		volSetClient(nil)
 	}
 	if err := volKillStrayDaemons(); err != nil {
 		return err
@@ -639,11 +754,14 @@ func volEnsureDaemon(ctx context.Context) error {
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
 	deadline := time.Now().Add(60 * time.Second)
+	recovering := false
 	for time.Now().Before(deadline) {
 		vctx, cancel := context.WithTimeout(ctx, time.Second)
-		v, _, err := c.Version(vctx)
+		st, err := c.Status(vctx)
 		cancel()
-		if err == nil && v == want {
+		recovering = err == nil && st.Version == want && st.Recovering
+		if err == nil && st.Version == want && !st.Recovering {
+			volDaemonRecovering.Store(false)
 			log.Printf("[host-agent] volumes: daemon pid=%d up", cmd.Process.Pid)
 			volDaemonPid.Store(int64(cmd.Process.Pid))
 			volSetClient(c)
@@ -655,8 +773,37 @@ func volEnsureDaemon(ctx context.Context) error {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+	if recovering {
+		// It answers, and is still waiting for a device to come back (up to
+		// vold's deviceRecoverWait): the supervisor adopts it once done.
+		log.Printf("[host-agent] volumes: daemon pid=%d up, still recovering its mounts", cmd.Process.Pid)
+		volDaemonRecovering.Store(true)
+		return errVoldRecovering
+	}
 	return errors.New("daemon did not answer within 60s")
 }
+
+// volRestartDaemon replaces a daemon judged wedged, which may still answer
+// /v1/version (so volEnsureDaemon alone would adopt it): it is killed, which
+// the kernel's user recovery quiesces its devices for, and a new one
+// re-attaches them, as after a crash.
+func volRestartDaemon(ctx context.Context) error {
+	volSetClient(nil)
+	volDaemonPid.Store(0)
+	if err := volKillStrayDaemons(); err != nil {
+		return err
+	}
+	volLive.answered() // a new daemon: nothing is known against it
+	return volEnsureDaemon(ctx)
+}
+
+// errVoldRecovering: the daemon answers but is still recovering the mounts
+// of the one before it. Until it is done it serves no mount call, and the
+// agent installs no client: a mount still recovering must not read as gone.
+var errVoldRecovering = errors.New("the volume daemon is still recovering its mounts")
+
+// volDaemonRecovering: the last volEnsureDaemon found the daemon recovering.
+var volDaemonRecovering atomic.Bool
 
 // voldBinaryReplaced reports whether a daemon runs a binary that has since
 // been replaced on disk (a deploy that kept the version string, as dev builds

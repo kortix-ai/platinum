@@ -9,7 +9,7 @@ import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
-import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
+import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { resolveRef, resolveVolume, LIVE_MOUNT_STATES, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
 import { clearSubCurrent } from './driveSync';
 import type { CommitRef } from './format';
@@ -326,17 +326,22 @@ export async function assertNothingMovesHead(vol: { id: string; name: string }, 
   // Anything that could still move the head under the new writer: a merge
   // queued or running, a parked (failed) merge an admin may retry, or a node
   // replica not yet closed (it commits as a writer of its own).
+  // A parked job whose side, base or given commit is purged cannot land
+  // (dispatch parks it again, retry refuses it), so it does not count.
   const [jobs] = await ex.execute(sql`
-    SELECT count(*) FILTER (WHERE state IN ('pending', 'running'))::int AS queued,
-           count(*) FILTER (WHERE state = 'failed' AND superseded_at IS NULL)::int AS parked
-      FROM volume_merge_jobs WHERE volume_id = ${vol.id} AND state IN ('pending', 'running', 'failed')
+    SELECT count(*) FILTER (WHERE j.state IN ('pending', 'running'))::int AS queued,
+           count(*) FILTER (WHERE j.state = 'failed' AND j.superseded_at IS NULL AND ${mergeInputsLive(sql`j`)})::int AS parked
+      FROM volume_merge_jobs j WHERE j.volume_id = ${vol.id} AND j.state IN ('pending', 'running', 'failed')
   `) as Array<{ queued: number; parked: number }>;
   if (Number(jobs?.queued ?? 0) > 0) {
     throw new VolConflict(409, 'volume_busy', `volume ${vol.name} still has a merge queued; retry once it lands`, { retry_after: 5 });
   }
   if (Number(jobs?.parked ?? 0) > 0) {
+    // The tenant cannot reach the admin endpoints; the operator reads this.
+    console.warn(`[vol] exclusive mount of ${vol.id} refused: ${jobs!.parked} parked merge job(s); GET /internal/admin/vol/volumes/${vol.id}/merge-queue lists them, `
+      + 'POST /internal/admin/vol/merge-jobs/<id>/retry or .../abandon settles each');
     throw new VolConflict(409, 'volume_busy',
-      `volume ${vol.name} has ${jobs!.parked} failed merge job(s) that could still land on its head; retry or settle them (GET /internal/admin/vol/volumes/${vol.id}/merge-queue) before mounting it exclusively`,
+      `volume ${vol.name} has ${jobs!.parked} unmerged change(s) waiting on support to be settled; it cannot be mounted exclusively until then`,
       { parked_merge_jobs: Number(jobs!.parked) });
   }
   const [replica] = await ex.execute(sql`
@@ -1572,6 +1577,9 @@ export async function markHostMountsLost(hostId: string): Promise<number> {
   return rows.length;
 }
 
+/** The most an unmounted report's dirty bytes can be when only thaw noise is left (two 4 KiB units). */
+const CLOSED_NOISE_BYTES = 2 * 4096;
+
 /**
  * Host → CP mount report (contract section 6). `unmounted` ends the mount only
  * when a detach asked for it or the sandbox is gone; a device closed by a stop
@@ -1594,6 +1602,15 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // commit was refused. A mounted report stays authoritative whatever its
   // generation: a memory resume serves the snapshot's.
   if (r.state !== 'mounted' && r.generation && r.generation < row.m.generation) return true;
+  // A closed device that still holds data is not done: its uploads are
+  // still running. An older host reported such a mount unmounted after each
+  // landing of a close with more epochs queued, and the row ended (live
+  // mounts 0, the volume deletable) under them. Thaw noise (a superblock and
+  // a journal superblock, nothing any commit takes) is let through: a clean
+  // mount from such a host can still count it. That same allowance lets an
+  // older host's report end the row while a last epoch of at most that size
+  // is still uploading; the current vold never reports it so (it sends 0).
+  if (r.state === 'unmounted' && Number(r.dirtyBytes) > CLOSED_NOISE_BYTES) r = { ...r, state: 'unflushed' };
   const now = new Date();
   let state: string = r.state;
   if (r.state === 'unmounted' && row.m.state !== 'unmounting' && !row.sbxDeleted && !(await detachRequested(row.m))) state = 'parked';

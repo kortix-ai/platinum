@@ -42,6 +42,9 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 		}
 		files = append(files, fe)
 	}
+	// The caller's copy goes as soon as this one is made (r escapes into
+	// the closures below): a commit of millions of files held both.
+	r.Files = nil
 	var cat volimg.ChunkCatalog
 	if c.cat != nil {
 		cat = c.cat(r.VolumeID)

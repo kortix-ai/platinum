@@ -42,6 +42,9 @@ type epoch struct {
 	// log entries were queued before its commit (commitEpoch). A retry
 	// with the same image sends them again only if its index differs.
 	logEarly string
+	// idxKeep: the file index a failed try built, for the next try of the
+	// same epoch over the same base (idxkeep.go).
+	idxKeep atomic.Pointer[keptIndex]
 	// firstWrite (unix ns): the epoch's first write (noteWrite), the age of
 	// its oldest unsaved byte. 0: none yet, or unknown (see UnsavedSince).
 	firstWrite atomic.Int64
@@ -49,6 +52,13 @@ type epoch struct {
 	// a try that fails part way leaves the next less to upload. In memory
 	// only, under commitMu.
 	chunks map[Sha]ChunkRef
+	// chunksFull: chunks reached epochChunksMax (logged once).
+	chunksFull bool
+	// holdSince is the first try to commit the epoch, and holdNeed the
+	// most a try held of the host's commit memory (Config.Hold). In memory
+	// only, under commitMu.
+	holdSince time.Time
+	holdNeed  int64
 	// l1Kept: the composed blocks the epoch's commit tries put in L1, held
 	// against the format 2 budget (composeKeep) so a retry does not spend it
 	// again.
@@ -83,6 +93,7 @@ func openEpoch(dir string, id int, size int64) (*epoch, error) {
 }
 
 func (e *epoch) close() {
+	e.dropIndex()
 	e.bm.close()
 	e.ovl.Close()
 	e.replay.Close()

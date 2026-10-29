@@ -1019,7 +1019,8 @@ func mappedFrom(path, devField string) []string {
 // One per frozen serial. The watchdog compares pointers, so a watchdog that
 // outlives its freeze can never thaw a later one.
 type volFreezeState struct {
-	f *os.File
+	f  *os.File
+	id string // the host's freeze_id, if it sent one (see doVolFreeze)
 }
 
 var (
@@ -1075,6 +1076,30 @@ func doVolSync(r req) resp {
 	return resp{OK: true}
 }
 
+// Seams over the freeze's syscalls, for tests: a real FIFREEZE in a test
+// would freeze a filesystem of the host running it.
+var (
+	volFreezeMountPoint = volMountPointForSerial
+	volSyncfs           = func(f *os.File) error { return unix.Syncfs(int(f.Fd())) }
+	volFIFreeze         = func(f *os.File) syscall.Errno {
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(fiFreeze), uintptr(unsafe.Pointer(new(int))))
+		return errno
+	}
+)
+
+// doVolFreeze freezes one volume. A volume this agent holds frozen already
+// is refused "already frozen", unless the host asks to keep that freeze
+// (refreeze, cap vol1.refreeze) and names it: the freeze_id it sent with the
+// freeze whose answer it stopped waiting for. That freeze is then the one
+// that holds the volume, and nothing reached the filesystem since its
+// FIFREEZE, so it serves as this freeze too (once FIFREEZE confirms the
+// filesystem is still frozen). A freeze under any other id, or none (one
+// left from a pause, or from another host process), is refused as before:
+// a thaw the host sent to end it may still be queued here, and keeping it
+// would let that thaw end it in the middle of the host's switch. Freezes
+// of a volume run one at a time (volFreezeMu), so a refreeze sent while
+// that freeze still writes back waits for it here and answers once the
+// volume is frozen.
 func doVolFreeze(r req) resp {
 	if !isVolSerial(r.Serial) {
 		return volFail(volErrBadRequest, "invalid serial")
@@ -1083,15 +1108,28 @@ func doVolFreeze(r req) resp {
 	if hold <= 0 || hold > freezeMaxHold {
 		hold = freezeMaxHold
 	}
-	mp, fail, ok := volMountPointForSerial(r.Serial)
+	mp, fail, ok := volFreezeMountPoint(r.Serial)
 	if !ok {
 		return fail
 	}
 
 	volFreezeMu.Lock()
 	defer volFreezeMu.Unlock()
-	if volFrozen[r.Serial] != nil {
-		return volFail(volErrFreezeFailed, "already frozen")
+	if held := volFrozen[r.Serial]; held != nil {
+		if !r.Refreeze || r.FreezeID == "" || held.id != r.FreezeID {
+			return volFail(volErrFreezeFailed, "already frozen")
+		}
+		// The record is not the filesystem: something in the guest may have
+		// thawed it since (fsfreeze -u). FIFREEZE on a frozen one is EBUSY;
+		// on a thawed one it writes back and freezes it again.
+		if errno := volFIFreeze(held.f); errno != 0 && errno != syscall.EBUSY {
+			return volFail(volErrFreezeFailed, fmt.Sprintf("FIFREEZE %s: %v", mp, errno))
+		}
+		// A new state: the old freeze's watchdog no longer matches it.
+		st := &volFreezeState{f: held.f, id: held.id}
+		volFrozen[r.Serial] = st
+		volFreezeWatchdog(r.Serial, mp, st, hold)
+		return resp{OK: true}
 	}
 	// A freeze made through --vol-exec before this agent took over may still
 	// have a watchdog waiting; it must not thaw this one.
@@ -1100,18 +1138,23 @@ func doVolFreeze(r req) resp {
 	if err != nil {
 		return volFail(volErrFreezeFailed, "open "+mp+": "+err.Error())
 	}
-	if err := unix.Syncfs(int(f.Fd())); err != nil {
+	if err := volSyncfs(f); err != nil {
 		f.Close()
 		return volFail(volErrFreezeFailed, "syncfs "+mp+": "+err.Error())
 	}
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(fiFreeze), uintptr(unsafe.Pointer(new(int)))); errno != 0 {
+	if errno := volFIFreeze(f); errno != 0 {
 		f.Close()
 		return volFail(volErrFreezeFailed, fmt.Sprintf("FIFREEZE %s: %v", mp, errno))
 	}
-	st := &volFreezeState{f: f}
+	st := &volFreezeState{f: f, id: r.FreezeID}
 	volFrozen[r.Serial] = st
+	volFreezeWatchdog(r.Serial, mp, st, hold)
+	return resp{OK: true}
+}
 
-	serial := r.Serial
+// volFreezeWatchdog thaws serial after hold unless st no longer holds it by
+// then (thawed, or taken over by a later freeze).
+func volFreezeWatchdog(serial, mp string, st *volFreezeState, hold time.Duration) {
 	go func() {
 		time.Sleep(hold)
 		volFreezeMu.Lock()
@@ -1126,7 +1169,6 @@ func doVolFreeze(r req) resp {
 		}
 		log.Printf("[invm-agent] vol_freeze: watchdog thawed %s at %s after %s — the host never thawed it", serial, mp, hold)
 	}()
-	return resp{OK: true}
 }
 
 func doVolThaw(r req) resp {

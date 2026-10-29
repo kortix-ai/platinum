@@ -55,6 +55,9 @@ func volGatewayInit() {
 		}
 		return c.Block(ctx, org, sha)
 	})
+	// The gateway's walks (a moved or copied folder, a subimage, a merge
+	// without a base index) take the same budget as the daemon's.
+	log.Printf("[host-agent] volume gateway index walk budget %d MiB", volWalkBudget()>>20)
 	gw, err := volgw.New(volgw.Config{
 		HostID:      hostID,
 		Store:       st,

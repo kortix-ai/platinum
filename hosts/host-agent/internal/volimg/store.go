@@ -228,6 +228,13 @@ type knownKey struct {
 	sha SHA
 }
 
+// PackTrustedFor is the longest a writer takes a pack for live without
+// asking S3: a claim that finds it touched within dedupRefreshAge does not
+// touch it again, and the known set then trusts it for knownTTL more. A
+// commit that reuses it lands up to its own time bound later, and the sum
+// must stay below the sweep's trash window (vold's commitCap check).
+const PackTrustedFor = dedupRefreshAge + knownTTL
+
 const (
 	dedupRefreshAge = 24 * time.Hour
 	knownTTL        = 12 * time.Hour
@@ -358,6 +365,14 @@ func (s *S3Store) SetShare(n int) { s.sem.setLimit(n) }
 
 // Parallelism is the store's full request budget.
 func (s *S3Store) Parallelism() int { return s.sem.size }
+
+// Share is the requests the store keeps in flight now: its Parallelism, or
+// less while SetShare has lowered it.
+func (s *S3Store) Share() int {
+	s.sem.mu.Lock()
+	defer s.sem.mu.Unlock()
+	return s.sem.limit
+}
 
 func isNoSuchKey(err error) bool {
 	if err == nil {

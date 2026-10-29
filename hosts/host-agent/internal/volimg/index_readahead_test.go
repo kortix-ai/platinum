@@ -16,9 +16,23 @@ type slowMeta struct {
 	delay          time.Duration
 	fail           string
 	inFlight, peak atomic.Int64
+	gets           atomic.Int64
+	// after, when set, is called with the count of reads so far as each
+	// read starts.
+	after func(n int64)
+	// delayOf, when set, is the delay of a read of sha, in place of delay.
+	delayOf func(sha string) time.Duration
 }
 
 func (s *slowMeta) GetMeta(ctx context.Context, kind Kind, org, sha string) ([]byte, error) {
+	g := s.gets.Add(1)
+	if s.after != nil {
+		s.after(g)
+	}
+	delay := s.delay
+	if s.delayOf != nil {
+		delay = s.delayOf(sha)
+	}
 	n := s.inFlight.Add(1)
 	defer s.inFlight.Add(-1)
 	for p := s.peak.Load(); n > p && !s.peak.CompareAndSwap(p, n); p = s.peak.Load() {
@@ -26,7 +40,7 @@ func (s *slowMeta) GetMeta(ctx context.Context, kind Kind, org, sha string) ([]b
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-time.After(s.delay):
+	case <-time.After(delay):
 	}
 	if sha == s.fail {
 		return nil, errors.New("read failed")
