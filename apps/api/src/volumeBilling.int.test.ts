@@ -716,7 +716,10 @@ dbTest('a head move does not wait on a settlement pass holding the volume interv
     await blocker`BEGIN`;
     await blocker`INSERT INTO volume_billing_usage (org_id, resource_kind, resource_id, usage_day, started_at, settled_through)
                   VALUES (${org}, 'volume', ${vol}, ${new Date(open.settled_through).toISOString().slice(0, 10)}, now(), now())`;
-    pass = sampleVolumeBilling({ now: new Date(Date.now() + HOUR) });
+    // An hour ahead, but never past this UTC day: a pass that crosses midnight
+    // settles two days and writes two receipts (CI ran this at 23:09 UTC).
+    const dayEnd = new Date(new Date().toISOString().slice(0, 10) + 'T23:59:00Z').getTime();
+    pass = sampleVolumeBilling({ now: new Date(Math.min(Date.now() + HOUR, dayEnd)) });
     const deadline = Date.now() + 20_000;
     for (;;) {
       const [w] = await pg!`SELECT count(*)::int AS n FROM pg_stat_activity
