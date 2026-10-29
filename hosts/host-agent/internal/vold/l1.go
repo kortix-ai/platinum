@@ -471,18 +471,38 @@ func (l *L1) Evict(org, sha string) bool {
 // blocks it replaced: its own lineage no longer reads them, so when the cache
 // is full they go before a block written earlier that is still live. A read
 // of a demoted block moves it back to the front.
+//
+// The LRU order is rebuilt from file mtimes at start, so each demoted file's
+// mtime is also set to demotedMtime, in the background and best effort: a
+// restart, or a start scan still running, then keeps them at the back too.
 func (l *L1) Demote(org string, shas []Sha) int {
 	n := 0
+	scanned := l.scanned.Load()
+	var paths []string
 	l.mu.Lock()
 	for _, s := range shas {
-		if e := l.entries[l1Key(org, s.String())]; e != nil {
+		key := l1Key(org, s.String())
+		if e := l.entries[key]; e != nil {
 			l.lru.MoveToBack(e.elem)
 			n++
+		} else if scanned {
+			continue
 		}
+		paths = append(paths, l.path(key))
 	}
 	l.mu.Unlock()
+	if len(paths) > 0 {
+		go func() {
+			for _, p := range paths {
+				_ = os.Chtimes(p, demotedMtime, demotedMtime)
+			}
+		}()
+	}
 	return n
 }
+
+// demotedMtime sorts a demoted block before every block written since.
+var demotedMtime = time.Unix(1, 0)
 
 func (l *L1) maybeEvict() {
 	if l.max <= 0 {
