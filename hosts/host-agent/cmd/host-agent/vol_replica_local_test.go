@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -414,5 +415,53 @@ func TestReplicaJailDropsPrivileges(t *testing.T) {
 	}
 	if st, err := os.Stat(filepath.Join(root, "g")); err != nil || st.Sys().(*syscall.Stat_t).Uid != 1234 {
 		t.Fatalf("chown in the jail: %v %+v", err, st)
+	}
+}
+
+// A replica exec is not killed by an unrelated goroutine ending its OS thread
+// (a ublk queue when its device stops). The jail carries Pdeathsig, which
+// follows the thread that forked it: forked from a pooled thread that a
+// locked goroutine later took and ended, it came back exit -1, no timeout.
+func TestReplicaExecSurvivesThreadChurn(t *testing.T) {
+	jailOK(t)
+	_, root, _ := replicaFS(t)
+	stop := make(chan struct{})
+	churned := make(chan struct{})
+	go func() {
+		defer close(churned)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			var wg sync.WaitGroup
+			for range 4 * runtime.GOMAXPROCS(0) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					runtime.LockOSThread()
+					_ = syscall.Getpid()
+				}()
+			}
+			wg.Wait()
+		}
+	}()
+	defer func() { close(stop); <-churned }()
+	var wg sync.WaitGroup
+	res := make([]volGuestFileResp, 16)
+	errs := make([]error, len(res))
+	for i := range res {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res[i], errs[i] = volLocalExec(context.Background(), root, []string{"sh", "-c", "sleep 2; echo ok"}, 20_000)
+		}()
+	}
+	wg.Wait()
+	for i, r := range res {
+		if errs[i] != nil || !r.OK || r.ExitCode != 0 || r.Stdout != "ok\n" {
+			t.Errorf("exec %d: %+v %v", i, r, errs[i])
+		}
 	}
 }

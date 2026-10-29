@@ -135,6 +135,15 @@ and rollback. State loss is explicit. They prove API cleanup, not physical recla
 they do not claim archive, remote eviction, shared-volume, sparse-file, xattr or
 crash-consistency coverage. Those need their own fixtures and saved load evidence.
 
+`wf.files.atomic_visibility` joins every started worker before classifying its
+observations. An authoritative coordinator stop remains nonpassing incomplete
+execution, including when its wire-overlap stage finished but its durability
+checkpoints did not. `atomic_worker_cancellations` records cancelled workers
+separately from `atomic_worker_failures`. Observed wrong bytes, HTTP/transport
+failures and unexpected worker faults take precedence over cancellation; request
+and admission deadlines remain failures. Cancellation never earns overlap or
+durability credit, forgives cleanup failure, or reclassifies saved historical runs.
+
 Create/flood aggressors require both exact exec output and exit code zero.
 The stop-storm aggressor verifies that its RAM fixture was actually written before
 stopping any guest; dirty bytes are capped at a quarter of the guest's RAM and
