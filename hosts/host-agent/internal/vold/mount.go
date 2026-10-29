@@ -244,6 +244,9 @@ type Mount struct {
 	// reopenSeq counts the Opens that took this Mount over (under d.mu),
 	// so a parked reopen knows whether another took it since (parkReopen).
 	reopenSeq int
+	// closeMu is held for the whole of Close: a reopen waits for it
+	// (Daemon.quiesce).
+	closeMu sync.Mutex
 	// reportMu serializes report.
 	reportMu sync.Mutex
 	// fenced: the control plane refused this generation's commits for good

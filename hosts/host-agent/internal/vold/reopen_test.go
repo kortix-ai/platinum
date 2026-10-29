@@ -345,3 +345,104 @@ func TestFailedReopenReinstatesTheClosedMount(t *testing.T) {
 	}
 	t.Cleanup(func() { rm.stopLoop(); rm.closeFiles(); rm.baseWG.Wait() })
 }
+
+// freshSpec is the rig's generation 3, opened fresh (no reopen).
+func (r *reopenRig) freshSpec() MountSpec {
+	return MountSpec{VolMount: *r.spec.Fallback, SandboxID: "sbx3", JailDir: r.spec.JailDir}
+}
+
+// devAs7 stands in for startDevice: it records device id 7 in the state, as
+// startDevice does once the kernel hands it out, then runs then.
+func devAs7(seen *[]int, then func() error) func(*Mount, bool) error {
+	return func(m *Mount, _ bool) error {
+		m.stMu.Lock()
+		*seen = append(*seen, m.st.DevID)
+		m.st.DevID = 7
+		err := m.saveStateLocked()
+		m.stMu.Unlock()
+		if err != nil {
+			return err
+		}
+		return then()
+	}
+}
+
+// A fresh Open whose caller gives up while it starts the device is
+// published all the same: its retry reattaches to it. Abandoned, its
+// directory kept an id the kernel hands the next device, another mount's,
+// which a later load would delete or recover onto these overlays.
+func TestFreshOpenOutlivingItsCallerIsPublished(t *testing.T) {
+	r := newReopenRig(t)
+	close(r.cp.release)
+	var seen []int
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	startMountDevice = devAs7(&seen, func() error { <-short.Done(); return nil })
+	spec := r.freshSpec()
+	m, err := r.d.Open(short, spec)
+	if err != nil || m == nil {
+		t.Fatalf("open = %v, %v", m, err)
+	}
+	t.Cleanup(func() { m.stopLoop(); m.closeFiles(); m.baseWG.Wait() })
+	if cur, _ := r.d.GetGen("vm_rt", 3); cur != m {
+		t.Fatal("the Open was not published")
+	}
+	again, err := r.d.Open(context.Background(), spec)
+	if err != nil || again != m {
+		t.Fatalf("the retry = %p, %v; want the published %p", again, err, m)
+	}
+	if len(seen) != 1 {
+		t.Fatalf("%d device starts, want one", len(seen))
+	}
+}
+
+// An Open that fails after its device started leaves no device id in the
+// directory it keeps: the next load creates a device, it does not delete
+// (or recover) whatever the kernel gave that id to since.
+func TestFailedOpenClearsItsDeviceID(t *testing.T) {
+	r := newReopenRig(t)
+	close(r.cp.release)
+	var seen []int
+	startMountDevice = devAs7(&seen, func() error { return errors.New("node") })
+	spec := r.freshSpec()
+	if _, err := r.d.Open(context.Background(), spec); err == nil {
+		t.Fatal("open succeeded")
+	}
+	if st := readState(t, r.d.mountDir("vm_rt", 3)); st.DevID != -1 {
+		t.Fatalf("state.json keeps device id %d", st.DevID)
+	}
+	startMountDevice = devAs7(&seen, func() error { return nil })
+	m, err := r.d.Open(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.stopLoop(); m.closeFiles(); m.baseWG.Wait() })
+	if len(seen) != 2 || seen[1] != -1 {
+		t.Fatalf("device starts saw ids %v, want the retry to see none", seen)
+	}
+}
+
+// A reopen given up on while its device starts stops that device and
+// leaves no id for it: a retry, or a restart's recovery, creates a new one.
+func TestGivenUpReopenClearsItsDeviceID(t *testing.T) {
+	r := newReopenRig(t)
+	close(r.cp.release)
+	var seen []int
+	short, cancel := context.WithCancel(context.Background())
+	startMountDevice = devAs7(&seen, func() error { cancel(); return nil })
+	if o := await(t, r.open(short)); !errors.Is(o.err, context.Canceled) {
+		t.Fatalf("open = %v", o.err)
+	}
+	if st := readState(t, r.m.dir); st.DevID != -1 || !st.Closed {
+		t.Fatalf("state after the given-up reopen: devId=%d closed=%v", st.DevID, st.Closed)
+	}
+	startMountDevice = devAs7(&seen, func() error { r.devices.Add(1); return nil })
+	o := await(t, r.open(context.Background()))
+	if o.err != nil {
+		t.Fatal(o.err)
+	}
+	if len(seen) != 2 || seen[1] != -1 {
+		t.Fatalf("device starts saw ids %v, want the retry to see none", seen)
+	}
+	r.checkReopened(t, o.m)
+}

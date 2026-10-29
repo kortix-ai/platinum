@@ -2708,6 +2708,9 @@ func (m *Mount) settled() bool { return m.isClean() && len(m.pendingJobs()) == 0
 // stable storage and marks it Synced. Its epochs no longer need a VM, only
 // the object store, so they must outlive a reboot (Recover keeps them).
 func (m *Mount) makeDurable() error {
+	if m.superseded.Load() {
+		return ErrClosed // the directory is a reopen's Mount's
+	}
 	ls := m.acquire()
 	defer m.release(ls)
 	eps := append([]*epoch(nil), ls.frozen...)
@@ -2747,6 +2750,8 @@ func (m *Mount) makeDurable() error {
 // Close stops the device. A clean (or discarded) mount's state is removed;
 // a dirty one keeps its overlays and its commit loop until it flushes.
 func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
+	m.closeMu.Lock()
+	defer m.closeMu.Unlock()
 	if m.reopened.Load() {
 		// A reopen holds the generation: its directory is not this Mount's
 		// to retire.

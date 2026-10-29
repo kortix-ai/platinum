@@ -372,7 +372,6 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		// answered "retry".
 		old.reopened.Store(true)
 		old.reopenSeq++
-		old.stashAdopt()
 	}
 	d.mu.Unlock()
 	if old != nil {
@@ -380,6 +379,11 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 			keep = true // the gate goes with the wait
 			return nil, nil, err
 		}
+		// Its adoption records go to the new Mount as the try just waited
+		// out left them: one that landed settled some (a copy stashed
+		// before it would bring them back).
+		adoptStash.Delete(old.adoptStashKey())
+		old.stashAdopt()
 		// The base.bin write queued behind its last commit lands before the
 		// load reads it, and from here the directory is the new Mount's:
 		// nothing of the old one writes to it.
@@ -446,25 +450,29 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		return nil, nil, err
 	}
 	if err := startMountDevice(m, false); err != nil {
-		m.closeFiles()
+		m.abandon(false) // a device it created before failing goes too
 		if old != nil {
 			d.reinstate(old)
 		}
 		return nil, nil, err
 	}
 	d.mu.Lock()
-	if cur := d.mounts[key]; ctx.Err() != nil || cur != nil && cur != old {
-		// The caller gave up (and retries): a Mount published now would be
-		// one nobody attaches, beside the one the retry opens.
+	if cur := d.mounts[key]; cur != nil && cur != old {
 		d.mu.Unlock()
-		m.abandon()
+		m.abandon(true)
 		if old != nil {
 			d.parkReopen(old, key)
 		}
-		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
-		}
 		return nil, nil, fmt.Errorf("vold: open %s: another Mount holds the generation", key)
+	}
+	if old != nil && ctx.Err() != nil {
+		// The caller gave up on the reopen (and retries): a Mount published
+		// now would be one nobody attaches, beside the one the retry opens.
+		// A fresh Open is published as it always was; its retry reattaches.
+		d.mu.Unlock()
+		m.abandon(false)
+		d.parkReopen(old, key)
+		return nil, nil, ctx.Err()
 	}
 	d.mounts[key] = m
 	var stale []*Mount
@@ -502,7 +510,10 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 
 // quiesce stops a closed Mount's commit loop for a reopen and waits, under
 // ctx, until neither the loop nor a commit outside it (a stop's flush, a
-// merge follower's resubmit) runs on it; none starts after (reopened). When
+// merge follower's resubmit) nor its Close runs on it; none starts after
+// (reopened). A Close still stopping the device would remove the node the
+// reopen creates at the same path, and write its state over the new
+// Mount's. When
 // ctx ends first the wait goes on behind, with the open gate, and the
 // generation is parked for the caller's retry (parkReopen).
 func (d *Daemon) quiesce(ctx context.Context, m *Mount, key string, release func()) error {
@@ -515,6 +526,8 @@ func (d *Daemon) quiesce(ctx context.Context, m *Mount, key string, release func
 		}
 		m.commitMu.Lock()
 		m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
+		m.closeMu.Lock()
+		m.closeMu.Unlock() //nolint:staticcheck // and a Close in progress
 		close(idle)
 	}()
 	select {
@@ -583,16 +596,30 @@ func (d *Daemon) reinstate(m *Mount) {
 }
 
 // abandon tears down a Mount built by an Open that does not publish it: its
-// device (when started) and its overlays' files. Its directory stays.
-func (m *Mount) abandon() {
+// device (when started) and its overlays' files. Its directory stays, with
+// no device id: the kernel hands a freed id to the next device it creates,
+// another mount's, and a later load of the directory would delete that
+// device (or recover it onto these overlays). shared: another Mount holds
+// the generation, and its node and state are left alone.
+func (m *Mount) abandon(shared bool) {
 	if m.dev != nil {
 		if err := stopDevice(m.dev); err != nil {
 			log.Printf("[vold] %s stop the unpublished device: %v", m.key(), err)
 		}
 		m.dev = nil
 	}
-	if m.device.NodePath != "" {
-		_ = os.Remove(m.device.NodePath)
+	if !shared {
+		if m.device.NodePath != "" {
+			_ = os.Remove(m.device.NodePath)
+		}
+		m.stMu.Lock()
+		if m.st.DevID >= 0 {
+			m.st.DevID = -1
+			if err := m.saveStateLocked(); err != nil {
+				log.Printf("[vold] %s clear the unpublished device id: %v", m.key(), err)
+			}
+		}
+		m.stMu.Unlock()
 	}
 	m.closeFiles()
 }
