@@ -752,7 +752,8 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 var zeroUnit = make([]byte, UnitSize)
 
 // zeroRange handles DISCARD and WRITE_ZEROES: whole units become holes in the
-// overlay and read as zero; partial units are written with zeros.
+// overlay and read as zero, unless they already do; partial units are written
+// with zeros.
 func (m *Mount) zeroRange(ctx context.Context, off, n int64) error {
 	end := off + n
 	for off < end {
@@ -785,16 +786,37 @@ func (m *Mount) punch(u0, u1 int64) error {
 	if a == nil {
 		return syscall.EROFS
 	}
-	m.noteWrite(a)
 	unlock := m.lockBlocks(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
 	defer unlock()
-	off, n := u0*UnitSize, (u1-u0)*UnitSize
-	if err := unix.Fallocate(int(a.ovl.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, n); err != nil {
-		return err
+	// Units that already read as zeros are left alone: zeroing them changes
+	// nothing, and marking them would make the next commit compose, hash
+	// and record each of their blocks as the hole it already was. A guest's
+	// first fstrim discards every free extent of its filesystem (ext4 keeps
+	// what it trimmed in memory only), and on a fresh fork nearly all of
+	// them are holes in the base. A unit that holds data is still zeroed:
+	// Cloud Hypervisor sends a guest discard as WRITE_ZEROES.
+	zeroRun := func(u int64) int64 { return 0 }
+	if !ls.replayPending() {
+		zeroRun = func(u int64) int64 { return ls.zeroRun(u, u1) }
 	}
-	a.bm.setZero(u0, u1)
-	a.bm.bump(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
-	m.markFlushDirty(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
+	for u := u0; u < u1; {
+		if n := zeroRun(u); n > 0 {
+			u += n
+			continue
+		}
+		v := ls.dataEnd(u, u1)
+		for v < u1 && zeroRun(v) == 0 {
+			v = ls.dataEnd(v, u1)
+		}
+		m.noteWrite(a)
+		if err := unix.Fallocate(int(a.ovl.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, u*UnitSize, (v-u)*UnitSize); err != nil {
+			return err
+		}
+		a.bm.setZero(u, v)
+		a.bm.bump(u/unitsPerBlock, (v-1)/unitsPerBlock)
+		m.markFlushDirty(u/unitsPerBlock, (v-1)/unitsPerBlock)
+		u = v
+	}
 	return nil
 }
 

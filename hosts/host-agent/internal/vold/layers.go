@@ -163,6 +163,75 @@ func (ls *layerSet) unitSource(u int64, skipActive bool) unitSrc {
 	return unitSrc{}
 }
 
+// zeroRun reports how many units from u on, up to lim and within u's block,
+// already read as zeros through the whole stack, so zeroing them would change
+// nothing: 0 when u itself does not. A block untouched in every layer over a
+// hole in the base answers for all its units at once. The caller has checked
+// replayPending.
+func (ls *layerSet) zeroRun(u, lim int64) int64 {
+	blk := u / unitsPerBlock
+	if blk >= ls.base.NBlocks() {
+		return 0
+	}
+	if ls.base.Blocks[blk].IsZero() && !ls.blockTouched(blk) {
+		return min(lim, (blk+1)*unitsPerBlock) - u
+	}
+	if ls.readsZero(u) {
+		return 1
+	}
+	return 0
+}
+
+// dataEnd returns the unit after u up to which u's data status is known
+// without asking per unit: the end of u's block (capped at lim) when no layer
+// touched it and the base holds data there, else u+1. The caller has checked
+// that u does not read as zero.
+func (ls *layerSet) dataEnd(u, lim int64) int64 {
+	blk := u / unitsPerBlock
+	if blk < ls.base.NBlocks() && !ls.base.Blocks[blk].IsZero() && !ls.blockTouched(blk) {
+		return min(lim, (blk+1)*unitsPerBlock)
+	}
+	return u + 1
+}
+
+// replayPending reports whether a frozen crash epoch has not had its journal
+// replayed. The replay goes into that epoch when it is committed and can put
+// data in any unit, so until then no unit is taken to read as zero. (An
+// epoch is only ever frozen as a crash epoch under the write lock, so a layer
+// set that has none never gains one.)
+func (ls *layerSet) replayPending() bool {
+	for _, e := range ls.frozen {
+		if e.crash && e.replay == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// blockTouched reports whether any epoch holds a unit of block blk (a
+// replayed unit marks its epoch's block too).
+func (ls *layerSet) blockTouched(blk int64) bool {
+	if ls.active != nil && ls.active.bm.blockTouched(blk) {
+		return true
+	}
+	for _, e := range ls.frozen {
+		if e.bm.blockTouched(blk) {
+			return true
+		}
+	}
+	return false
+}
+
+// readsZero reports whether unit u reads as zeros: zeroed in the epoch that
+// holds it, or held by none over a hole in the base.
+func (ls *layerSet) readsZero(u int64) bool {
+	s := ls.unitSource(u, false)
+	if s.zero {
+		return true
+	}
+	return s.ep == nil && ls.base.Blocks[u/unitsPerBlock].IsZero()
+}
+
 // blockReader fetches base blocks: L1, then L2 when enabled, then S3.
 type blockReader interface {
 	readBase(ctx context.Context, sha Sha, blk int64, p []byte, off int64) error
