@@ -233,6 +233,7 @@ export async function createVolume(orgId: string, opts: {
   /** Created to take over a legacy volume's data: its billing ends the instant this one's starts (see handoffLegacyBilling). */
   legacyHandoff?: LegacyHandoff;
 }): Promise<VolumeRecord> {
+  const t0 = Date.now();
   const temporary = opts.temporary === true;
   const name = temporary ? tempVolumeName() : opts.name;
   const nameProblem = temporary ? null : volumeNameProblem(name);
@@ -273,6 +274,7 @@ export async function createVolume(orgId: string, opts: {
         sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: opts.syncMode ?? 'drive',
         storageConfigFingerprint: gw.fingerprint, region: gw.region, gatewayHostId: gw.id,
         temporary, tempHeartbeatAt: temporary ? now : null, volFormat: format, createdBy: opts.author.userId ?? null, updatedAt: now,
+        createMs: Date.now() - t0,
       }).returning();
       init = await appendHead(tx, v, {
         id: commitId, kind: 'init', ref: { ...empty, commitId }, logicalBytes: 0, fileCount: 0,
@@ -292,6 +294,7 @@ export async function createVolume(orgId: string, opts: {
 
 /** A new volume whose head is a byte copy of `at` in `src`: blocks are shared, nothing is uploaded. */
 export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: string, author: Author, opts: { root?: boolean } = {}): Promise<VolumeRecord> {
+  const t0 = Date.now();
   const nameProblem = volumeNameProblem(name);
   if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
   const s3 = requireS3();
@@ -329,6 +332,7 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
         // A fork shares its source's blocks, recipes included: it is read,
         // and swept, as its source is (vol/sweep.ts SweepVolume.chunked).
         forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: volumeFormat(src), createdBy: author.userId ?? null, updatedAt: now,
+        createMs: Date.now() - t0,
       }).returning();
       head = await appendHead(tx, v, {
         id: commitId, kind: 'fork', ref: { ...ref, commitId }, logicalBytes: Number(at.logicalBytes), fileCount: Number(at.fileCount),

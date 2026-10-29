@@ -1441,6 +1441,10 @@ export const volumes = pgTable('volumes', {
   region: text('region'),
   forkedFromVolumeId: text('forked_from_volume_id'),
   forkedFromCommitId: text('forked_from_commit_id'),
+  // How long createVolume / forkVolume took, request work up to this row's
+  // insert. The public status page's volume create and fork medians read it
+  // (status.ts). NULL: made before the column, or by another path.
+  createMs: integer('create_ms'),
   volFormat: integer('vol_format'),
   // How mounts stay in step: 'drive' syncs both ways on its own and keeps
   // both versions of a file two writers changed; 'git' is explicit commit and
