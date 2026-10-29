@@ -65,6 +65,9 @@ id "$user" >/dev/null 2>&1 || die "no $user user"
 grep -q "^$user:" "$subid/subuid" && grep -q "^$user:" "$subid/subgid" || die "no $user range in $subid/subuid and $subid/subgid"
 [ -r "$etc/containers.conf" ] && [ -r "$etc/storage.conf" ] || die "no $etc/containers.conf or storage.conf"
 mountpoint -q "$home" || die "$home is not mounted (its image store would land on the OS root disk)"
+# Rootless podman maps the range through these setuid helpers; host-install.sh installs podman
+# without its Recommends, which is where they come from.
+command -v newuidmap >/dev/null && command -v newgidmap >/dev/null || die "no newuidmap/newgidmap (apt-get install uidmap)"
 # /run is a tmpfs: tmpfiles.d recreates this at boot; recreate it here too.
 [ -d "$rundir" ] || install -d -m 0700 -o "$user" -g "$user" "$rundir"
 # podman re-execs itself into its user namespace and fails if it cannot chdir

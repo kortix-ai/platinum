@@ -97,6 +97,7 @@ cat > "$S/mountpoint" <<'EOF'
 [ "${FAKE_NOMOUNT:-0}" = 1 ] && exit 1; exit 0
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$S/install"
+printf '#!/bin/sh\nexit 0\n' > "$S/newuidmap"; printf '#!/bin/sh\nexit 0\n' > "$S/newgidmap"
 cat > "$S/setpriv" <<'EOF'
 #!/bin/sh
 { echo ">>> setpriv cwd=$PWD procs=$(cat "$CG/cgroup.procs" 2>/dev/null)"; for a in "$@"; do printf '%s\n' "$a"; done; } >> "$LOG"
@@ -183,6 +184,10 @@ refuse "no pt-builder user" FAKE_NOUSER=1
 refuse "store not mounted (it would fill the OS root disk)" FAKE_NOMOUNT=1
 refuse "no subordinate range" PT_SUBID_DIR="$T/nowhere"
 refuse "no config" PT_ROOTLESS_ETC="$T/nowhere"
+chk=$(grep -n 'command -v newuidmap >/dev/null && command -v newgidmap >/dev/null || die' "$LAUNCH" | cut -d: -f1)
+call=$(grep -n 'as_builder' "$LAUNCH" | grep -v 'as_builder() {' | head -1 | cut -d: -f1)
+[ -n "$chk" ] && [ -n "$call" ] && [ "$chk" -lt "$call" ] && pass "refuses before the drop when newuidmap/newgidmap are missing (uidmap is a podman Recommends)" || bad "no newuidmap check before the first as_builder call (check=$chk call=$call)"
+grep -q 'aardvark-dns uidmap' scripts/host-install.sh && pass "host-install.sh installs uidmap explicitly (podman goes in --no-install-recommends)" || bad "host-install.sh does not install uidmap"
 : > "$T/l/cgfile"
 rm -f "$T/l/log"; launch -- --cgroup "$T/l/cgfile/x" build /ctx > "$T/l/out" 2>&1; rc=$?
 [ "$rc" = 125 ] && [ ! -e "$T/l/log" ] && pass "refuses (125) when it cannot enter the guard cgroup" || bad "cgroup failure: rc=$rc $(cat "$T/l/out")"
