@@ -11,10 +11,14 @@ import { AuthOverloadedError, AuthUnavailableError } from './authSemaphore';
 import { brakeShed, shedRetryAfterSeconds } from './sheddingBrake';
 import { captureException } from './observability';
 import { isReadOnlyDbError, isDatabaseUnavailableError } from './dbErrors';
+import { maybeLogDbBlockers } from './dbBlockers';
 
 // ASYNC. The overload branch below awaits the shed brake; Hono resolves a
 // promise returned from onError exactly as it does from a handler.
 export async function apiOnError(err: any, c: any): Promise<Response> {
+  // Statement timeout / lock timeout: snapshot what was blocking (background,
+  // rate-limited, never throws).
+  maybeLogDbBlockers(err);
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();
   if (err?.name === 'ZodError') {
     // All 400-class responses now share the same shape: {error, code, ...}.
