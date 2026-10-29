@@ -59,10 +59,12 @@ func TestVolRefreezeWaitsForSlowFreeze(t *testing.T) {
 	const serial = "pvslowfreeze-1"
 	release, entered, calls, _ := fakeVolFreeze(t, serial)
 	first, second := make(chan resp, 1), make(chan resp, 1)
-	go func() { first <- doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000}) }()
+	go func() {
+		first <- doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000, FreezeID: "a1"})
+	}()
 	<-entered
 	go func() {
-		second <- doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000, Refreeze: true})
+		second <- doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000, Refreeze: true, FreezeID: "a1"})
 	}()
 	select {
 	case r := <-second:
@@ -93,10 +95,10 @@ func TestVolRefreezeRearmsWatchdog(t *testing.T) {
 	const serial = "pvrearm-1"
 	release, _, _, _ := fakeVolFreeze(t, serial)
 	close(release)
-	if r := doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 150}); !r.OK {
+	if r := doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 150, FreezeID: "b1"}); !r.OK {
 		t.Fatalf("freeze: %+v", r)
 	}
-	if r := doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000, Refreeze: true}); !r.OK {
+	if r := doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000, Refreeze: true, FreezeID: "b1"}); !r.OK {
 		t.Fatalf("refreeze: %+v", r)
 	}
 	time.Sleep(400 * time.Millisecond)
@@ -115,14 +117,41 @@ func TestVolRefreezeAfterOutOfBandThaw(t *testing.T) {
 	const serial = "pvoob-1"
 	release, _, calls, kfrozen := fakeVolFreeze(t, serial)
 	close(release)
-	if r := doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000}); !r.OK {
+	if r := doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000, FreezeID: "c1"}); !r.OK {
 		t.Fatalf("freeze: %+v", r)
 	}
 	kfrozen.Store(false)
-	if r := doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000, Refreeze: true}); !r.OK {
+	if r := doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000, Refreeze: true, FreezeID: "c1"}); !r.OK {
 		t.Fatalf("refreeze: %+v", r)
 	}
 	if !kfrozen.Load() || calls.Load() != 2 {
 		t.Fatalf("frozen=%v freezes=%d, want the refreeze to freeze the thawed filesystem again", kfrozen.Load(), calls.Load())
+	}
+}
+
+// A refreeze keeps only the freeze it names. A freeze held under another id,
+// or none (a pause's, or one from another host process), may have a thaw
+// still queued to end it: it is refused "already frozen", so the host thaws
+// and freezes again, and nothing reaches the filesystem's FIFREEZE.
+func TestVolRefreezeKeepsOnlyItsOwnFreeze(t *testing.T) {
+	const serial = "pvown-1"
+	release, _, calls, _ := fakeVolFreeze(t, serial)
+	close(release)
+	if r := doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000}); !r.OK {
+		t.Fatalf("untagged freeze: %+v", r)
+	}
+	for _, id := range []string{"", "other"} {
+		if r := doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000, Refreeze: true, FreezeID: id}); r.OK || r.Stderr != "already frozen" {
+			t.Fatalf("refreeze %q of an untagged freeze: %+v, want refused already frozen", id, r)
+		}
+	}
+	volFreezeMu.Lock()
+	volFrozen[serial].id = "d1"
+	volFreezeMu.Unlock()
+	if r := doVolFreeze(req{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: 60_000, Refreeze: true, FreezeID: "d2"}); r.OK || r.Stderr != "already frozen" {
+		t.Fatalf("refreeze under another id: %+v, want refused already frozen", r)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("FIFREEZE froze %d times, want once", n)
 	}
 }

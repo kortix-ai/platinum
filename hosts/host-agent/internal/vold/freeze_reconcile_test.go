@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -268,12 +269,24 @@ func (g *cancelOnFreeze) Freeze(ctx context.Context, sb, serial string, hold tim
 
 // writebackGuest is a guest with the refreeze op whose freezes may outlast
 // the host's wait: FIFREEZE behind a sustained writer's write-back. A freeze
-// it answers late still freezes, and a refreeze keeps whatever freeze the
-// volume holds (one queued behind a late freeze answers once it lands).
+// it answers late still freezes, and a refreeze keeps the freeze the volume
+// holds under its id (one queued behind a late freeze answers once it
+// lands); a freeze under another id, or none, is refused "already frozen".
 type writebackGuest struct {
 	lateGuest
 	refreezes int
+	heldID    string
+	ids       []string
 	mute      bool // the agent answers nothing, not even its caps
+}
+
+func (g *writebackGuest) Freeze(ctx context.Context, sb, serial string, hold time.Duration) error {
+	wasFrozen := g.frozen
+	err := g.lateGuest.Freeze(ctx, sb, serial, hold)
+	if !wasFrozen {
+		g.heldID = ""
+	}
+	return err
 }
 
 func (g *writebackGuest) Caps(context.Context, string) ([]string, error) {
@@ -283,11 +296,15 @@ func (g *writebackGuest) Caps(context.Context, string) ([]string, error) {
 	return g.caps, nil
 }
 
-func (g *writebackGuest) Refreeze(ctx context.Context, _, _ string, _ time.Duration) error {
+func (g *writebackGuest) Refreeze(ctx context.Context, _, _ string, _ time.Duration, id string) error {
 	g.refreezes++
 	g.order = append(g.order, "refreeze")
+	g.ids = append(g.ids, id)
 	g.freezeCtx = ctx.Err()
-	g.frozen = true
+	if g.frozen && (id == "" || g.heldID != id) {
+		return errors.New("guest vol_freeze: freeze_failed already frozen")
+	}
+	g.frozen, g.heldID = true, id
 	if g.lateFreezes > 0 {
 		g.lateFreezes--
 		return vsockTimeout()
@@ -321,15 +338,93 @@ func TestSlowFreezeUnderWritebackIsWaitedFor(t *testing.T) {
 		t.Fatalf("frozen=%v thaws=%d refreezes=%d freezes=%d calls=%v, want refreeze, refreeze, one thaw after the switch",
 			g.frozen, g.thaws, g.refreezes, g.freezes, g.order)
 	}
-	// A freeze still held from an earlier attempt is kept, not thawed and
-	// taken again: "already frozen" is no failure when the freeze is ours.
+	if g.ids[0] == "" || g.ids[0] != g.ids[1] {
+		t.Fatalf("refreeze ids %q, want the late freeze's own id named again", g.ids)
+	}
+	// A freeze the guest holds from anything but this call (a pause, an
+	// earlier commit, another vold process) is not kept: a thaw sent to end
+	// it may still be queued in the guest, and would end it mid-switch. It
+	// is thawed and frozen afresh, as for a guest without the refreeze op.
 	m2, g2 := newWritebackMount(t, 0)
-	g2.frozen = true
+	g2.frozen, g2.heldID = true, "pause"
 	if e, _, err := m2.freezeSwitch(context.Background(), CommitOpts{Reason: "background"}); err != nil || e == nil {
 		t.Fatalf("leftover freeze: epoch=%v err=%v", e, err)
 	}
-	if g2.frozen || g2.thaws != 1 || g2.refreezes != 1 {
-		t.Fatalf("leftover freeze: frozen=%v thaws=%d refreezes=%d calls=%v, want kept and thawed once", g2.frozen, g2.thaws, g2.refreezes, g2.order)
+	if want := []string{"refreeze", "thaw", "freeze", "thaw"}; !slices.Equal(g2.order, want) || g2.frozen {
+		t.Fatalf("leftover freeze: frozen=%v calls=%v, want %v", g2.frozen, g2.order, want)
+	}
+	// Each call tags its freezes afresh: the next commit's refreeze does not
+	// name the previous one's.
+	g.order, g.ids = nil, nil
+	g.frozen, g.heldID = true, "stale"
+	if err := m.writeAt(context.Background(), []byte("more"), 5*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	if e, _, err := m.freezeSwitch(context.Background(), CommitOpts{Reason: "background"}); err != nil || e == nil {
+		t.Fatalf("second commit: epoch=%v err=%v", e, err)
+	}
+	if want := []string{"refreeze", "thaw", "freeze", "thaw"}; !slices.Equal(g.order, want) {
+		t.Fatalf("second commit: calls=%v ids=%q, want %v", g.order, g.ids, want)
+	}
+}
+
+// thawWaitGuest records how long each thaw is given and answers none of them.
+type thawWaitGuest struct {
+	*writebackGuest
+	waits []time.Duration
+}
+
+func (g *thawWaitGuest) Thaw(ctx context.Context, sb, serial string) error {
+	if dl, ok := ctx.Deadline(); ok {
+		g.waits = append(g.waits, time.Until(dl))
+	}
+	g.writebackGuest.thaws++
+	g.writebackGuest.order = append(g.writebackGuest.order, "thaw")
+	return vsockTimeout()
+}
+
+// The thaws a freeze sends on its own account are bounded by the caller's
+// deadline: a pause's gate thaw does not wait GuestFreezeTimeout past the
+// stop that asked for it, and a freeze the caller has no time left for is
+// not sent, so there is nothing to thaw after it.
+func TestFreezeThawsKeepToTheCallersDeadline(t *testing.T) {
+	m, wg := newWritebackMount(t, 0)
+	g := &thawWaitGuest{writebackGuest: wg}
+	m.d.cfg.Guest = g
+	m.thawUnconfirmed = true
+	_, frozen, err := m.FreezeForPause(context.Background(), g)
+	if err != nil || frozen {
+		t.Fatalf("pause: frozen=%v err=%v, want no epoch", frozen, err)
+	}
+	if len(g.waits) != 1 || g.waits[0] > PauseFreezeTimeout || wg.freezes+wg.refreezes != 0 {
+		t.Fatalf("thaw waits %v, freezes %d, refreezes %d: want one thaw within the pause's %s and no freeze",
+			g.waits, wg.freezes, wg.refreezes, PauseFreezeTimeout)
+	}
+	if !m.thawUnconfirmed {
+		t.Fatal("a thaw cut short must stay unconfirmed")
+	}
+	// A caller already gone: no freeze, no thaw.
+	m2, g2 := newWritebackMount(t, 0)
+	if !m2.hasCap(context.Background(), g2) {
+		t.Fatal("caps")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := m2.freezeGuest(ctx, g2, CommitFreezeHold); err == nil || len(g2.order) != 0 {
+		t.Fatalf("err=%v calls=%v, want the caller's error and nothing sent", err, g2.order)
+	}
+	// A thaw after a freeze sent just before the deadline still gets its floor.
+	m3, wg3 := newWritebackMount(t, 1)
+	g3 := &thawWaitGuest{writebackGuest: wg3}
+	if !m3.hasCap(context.Background(), wg3) {
+		t.Fatal("caps")
+	}
+	wg3.mute = true
+	ctx3, cancel3 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel3()
+	_ = m3.freezeGuest(ctx3, g3, CommitFreezeHold)
+	if len(g3.waits) != 1 || g3.waits[0] < thawTimeout-time.Second || g3.waits[0] > thawTimeout {
+		t.Fatalf("thaw waits %v, want the %s floor", g3.waits, thawTimeout)
 	}
 }
 
@@ -364,9 +459,9 @@ type cancelOnRefreeze struct {
 	cancel func()
 }
 
-func (g *cancelOnRefreeze) Refreeze(ctx context.Context, sb, serial string, hold time.Duration) error {
+func (g *cancelOnRefreeze) Refreeze(ctx context.Context, sb, serial string, hold time.Duration, id string) error {
 	defer g.cancel()
-	return g.writebackGuest.Refreeze(ctx, sb, serial, hold)
+	return g.writebackGuest.Refreeze(ctx, sb, serial, hold, id)
 }
 
 // A freeze that timed out with the agent not answering at all (a stalled

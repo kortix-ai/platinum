@@ -482,13 +482,15 @@ type GuestSyncer interface {
 // GuestRefreezeCap is the guest capability for the refreeze op.
 const GuestRefreezeCap = "vol1.refreeze"
 
-// GuestRefreezer is a Guest whose freeze may find the volume frozen already
-// and keep that freeze: it re-arms the guest's watchdog for hold and answers
-// as a freeze does, where Freeze refuses "already frozen". The guest runs one
-// freeze of a volume at a time, so a refreeze sent while an earlier freeze
-// is still in its syncfs or FIFREEZE answers once that freeze has frozen.
+// GuestRefreezer is a Guest whose freezes can be tagged with an id and kept.
+// Refreeze is Freeze tagged id; a volume the guest holds frozen under the
+// same id keeps that freeze, its watchdog re-armed for hold, and answers as
+// a freeze does. A freeze held under any other id, or none, is refused
+// "already frozen" as Freeze refuses it. The guest runs one freeze of a
+// volume at a time, so a refreeze sent while the freeze it names is still
+// in its syncfs or FIFREEZE answers once that freeze has frozen.
 type GuestRefreezer interface {
-	Refreeze(ctx context.Context, sandboxID, serial string, hold time.Duration) error
+	Refreeze(ctx context.Context, sandboxID, serial string, hold time.Duration, id string) error
 }
 
 // Guest is implemented by host-agent over the in-VM agent's vsock.

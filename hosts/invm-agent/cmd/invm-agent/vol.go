@@ -1019,7 +1019,8 @@ func mappedFrom(path, devField string) []string {
 // One per frozen serial. The watchdog compares pointers, so a watchdog that
 // outlives its freeze can never thaw a later one.
 type volFreezeState struct {
-	f *os.File
+	f  *os.File
+	id string // the host's freeze_id, if it sent one (see doVolFreeze)
 }
 
 var (
@@ -1088,12 +1089,17 @@ var (
 
 // doVolFreeze freezes one volume. A volume this agent holds frozen already
 // is refused "already frozen", unless the host asks to keep that freeze
-// (refreeze, cap vol1.refreeze): its freeze whose answer it stopped waiting
-// for is the one that holds it, and nothing reached the filesystem since
-// its FIFREEZE, so it serves as this freeze too (once FIFREEZE confirms the
-// filesystem is still frozen). Freezes of a volume run one
-// at a time (volFreezeMu), so a refreeze sent while that freeze still writes
-// back waits for it here and answers once the volume is frozen.
+// (refreeze, cap vol1.refreeze) and names it: the freeze_id it sent with the
+// freeze whose answer it stopped waiting for. That freeze is then the one
+// that holds the volume, and nothing reached the filesystem since its
+// FIFREEZE, so it serves as this freeze too (once FIFREEZE confirms the
+// filesystem is still frozen). A freeze under any other id, or none (one
+// left from a pause, or from another host process), is refused as before:
+// a thaw the host sent to end it may still be queued here, and keeping it
+// would let that thaw end it in the middle of the host's switch. Freezes
+// of a volume run one at a time (volFreezeMu), so a refreeze sent while
+// that freeze still writes back waits for it here and answers once the
+// volume is frozen.
 func doVolFreeze(r req) resp {
 	if !isVolSerial(r.Serial) {
 		return volFail(volErrBadRequest, "invalid serial")
@@ -1110,7 +1116,7 @@ func doVolFreeze(r req) resp {
 	volFreezeMu.Lock()
 	defer volFreezeMu.Unlock()
 	if held := volFrozen[r.Serial]; held != nil {
-		if !r.Refreeze {
+		if !r.Refreeze || r.FreezeID == "" || held.id != r.FreezeID {
 			return volFail(volErrFreezeFailed, "already frozen")
 		}
 		// The record is not the filesystem: something in the guest may have
@@ -1120,7 +1126,7 @@ func doVolFreeze(r req) resp {
 			return volFail(volErrFreezeFailed, fmt.Sprintf("FIFREEZE %s: %v", mp, errno))
 		}
 		// A new state: the old freeze's watchdog no longer matches it.
-		st := &volFreezeState{f: held.f}
+		st := &volFreezeState{f: held.f, id: held.id}
 		volFrozen[r.Serial] = st
 		volFreezeWatchdog(r.Serial, mp, st, hold)
 		return resp{OK: true}
@@ -1140,7 +1146,7 @@ func doVolFreeze(r req) resp {
 		f.Close()
 		return volFail(volErrFreezeFailed, fmt.Sprintf("FIFREEZE %s: %v", mp, errno))
 	}
-	st := &volFreezeState{f: f}
+	st := &volFreezeState{f: f, id: r.FreezeID}
 	volFrozen[r.Serial] = st
 	volFreezeWatchdog(r.Serial, mp, st, hold)
 	return resp{OK: true}
