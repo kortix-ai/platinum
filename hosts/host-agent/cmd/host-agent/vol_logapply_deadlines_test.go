@@ -75,13 +75,13 @@ func TestVolLogApplyDeferredRunFollowsUp(t *testing.T) {
 	}
 }
 
-// The sync's own budgets end a stalled commit merge or hold well inside the
+// The sync's own budgets end a stalled commit merge or hold inside the
 // command's deadline, and release the hold the daemon would grant late.
 func TestVolSyncBudgetsEndStalledWaits(t *testing.T) {
-	prevRun, prevC, prevH := volSyncRetryRun, volSyncCommitBudget, volSyncHoldBudget
+	prevRun, prevC, prevR := volSyncRetryRun, volSyncCommitBudget, volSyncApplyReserve
 	volSyncRetryRun = func(string, string) {}
-	volSyncCommitBudget, volSyncHoldBudget = 200*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { volSyncRetryRun, volSyncCommitBudget, volSyncHoldBudget = prevRun, prevC, prevH })
+	volSyncCommitBudget, volSyncApplyReserve = 200*time.Millisecond, time.Second
+	t.Cleanup(func() { volSyncRetryRun, volSyncCommitBudget, volSyncApplyReserve = prevRun, prevC, prevR })
 	stall := func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
 
 	rig := newSettleRig(t, "sbx_budget", "vm_budget_commit", false)
@@ -101,7 +101,7 @@ func TestVolSyncBudgetsEndStalledWaits(t *testing.T) {
 		return false
 	}
 	start := time.Now()
-	if r, msg := rig.run(); msg != "" || r["deferred"] != "stalled" {
+	if r, msg := rig.runWithin(6 * time.Second); msg != "" || r["deferred"] != "stalled" {
 		t.Fatalf("stalled hold: result = %v (failure %q), want deferred=stalled", r, msg)
 	}
 	if !released.Load() {

@@ -120,11 +120,14 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	run := &volSyncRun{sandboxID: p.SandboxID, cancel: cancel}
 	volSyncRuns[p.MountID] = run
 	volSyncMu.Unlock()
-	behind := false
+	behind, stalled := false, false
 	defer func() {
 		volSyncMu.Lock()
 		delete(volSyncRuns, p.MountID)
 		volSyncMu.Unlock()
+		if !stalled {
+			volSyncStallEnd(p.MountID)
+		}
 		volSyncFollowUp(p.SandboxID, p.MountID, behind)
 	}()
 	var res map[string]any
@@ -144,7 +147,10 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 			// recorded, and the resume (or the next head move) goes on.
 			return map[string]any{"skipped": "sandbox_stopping"}, nil
 		}
-		if !again {
+		if d, retry := volSyncDeferred(err); !again || d != "" && retry {
+			// A deferral this host retries itself ends the run: the
+			// follow-up covers the sync that coalesced, and another pass
+			// now runs into the same stall.
 			break
 		}
 	}
@@ -162,6 +168,14 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		// its own catch-ups settles them (head may never move again), so a
 		// failed one is retried like one that came back behind.
 		behind = true
+	}
+	if errors.Is(err, errVolSyncStalled) {
+		if since, giveUp := volSyncStall(p.MountID); giveUp {
+			// A stall that does not end is a failure after all: it pages
+			// once, and the minute reconcile goes on from here.
+			return nil, fmt.Errorf("sync: stalled for %s of syncs in a row; the last: %v", since.Round(time.Second), err)
+		}
+		stalled = true
 	}
 	if d, again := volSyncDeferred(err); d != "" {
 		// A log line, not a failure: the command ends done.
@@ -351,17 +365,27 @@ var errVolSyncYielded = &vold.CodedError{Code: "commit_failed", Msg: "sync: yiel
 // out of its budget before the sync applied anything: a control plane whose
 // database stalled holds the commit's merge, the commit in flight the hold
 // waits behind, and the head read. A deferral, never a failure.
-var errVolSyncStalled = &vold.CodedError{Code: "unavailable", Msg: "sync: a wait before the apply outlasted its budget; retrying", Retryable: true}
+var errVolSyncStalled = &vold.CodedError{Code: "unavailable", Msg: "sync: a wait before the apply outlasted its budget", Retryable: true}
 
-// volSyncCommitBudget bounds the sync's commit and its merge wait, and
-// volSyncHoldBudget the hold, which waits out a commit in flight: whatever
-// a stalled control plane holds up, the sync gives up before its own
-// deadline with nothing applied, and leaves the rest of it to the apply.
+// volSyncCommitBudget bounds the sync's commit and its merge wait. The
+// hold, which waits out a commit in flight, waits until volSyncApplyReserve
+// before the sync's deadline: a healthy commit uploading gigabytes can take
+// minutes, while one a stalled control plane keeps in flight makes the sync
+// give up with nothing applied and the reserve still left for the apply.
 // (Variables for tests.)
 var (
 	volSyncCommitBudget = 2 * time.Minute
-	volSyncHoldBudget   = 30 * time.Second
+	volSyncApplyReserve = time.Minute
 )
+
+// volSyncHoldCtx bounds the sync's hold: up to volSyncApplyReserve before
+// the sync's deadline.
+func volSyncHoldCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if dl, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(ctx, dl.Add(-volSyncApplyReserve))
+	}
+	return context.WithCancel(ctx)
+}
 
 // volSyncStalled is err as errVolSyncStalled when a wait of the sync's own
 // ran out (a budget, or the sync's deadline), else nil.
@@ -370,6 +394,42 @@ func volSyncStalled(err error) error {
 		return fmt.Errorf("%w (%v)", errVolSyncStalled, err)
 	}
 	return nil
+}
+
+// volSyncStallFor: syncs of a mount deferred "stalled" in a row for this
+// long fail instead, once (a variable for tests). A stall that long (a
+// merge that never lands, a commit stuck behind a guest that does not
+// answer) is not the control plane catching its breath.
+var volSyncStallFor = 5 * time.Minute
+
+var (
+	volSyncStallMu sync.Mutex
+	volSyncStalls  = map[string]time.Time{} // mountID -> its first stall in a row
+)
+
+// volSyncStall records a stalled sync of mountID: how long the mount has
+// stalled, and whether that is past volSyncStallFor (which starts it over).
+func volSyncStall(mountID string) (time.Duration, bool) {
+	volSyncStallMu.Lock()
+	defer volSyncStallMu.Unlock()
+	first, ok := volSyncStalls[mountID]
+	if !ok {
+		volSyncStalls[mountID] = time.Now()
+		return 0, false
+	}
+	since := time.Since(first)
+	if since < volSyncStallFor {
+		return since, false
+	}
+	delete(volSyncStalls, mountID)
+	return since, true
+}
+
+// volSyncStallEnd ends mountID's stalls in a row: a sync ended otherwise.
+func volSyncStallEnd(mountID string) {
+	volSyncStallMu.Lock()
+	delete(volSyncStalls, mountID)
+	volSyncStallMu.Unlock()
 }
 
 // volSyncYieldPoll is how often a waiting sync looks for someone wanting
@@ -530,7 +590,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	for try := 1; ; try++ {
 		// The hold waits out a commit in flight, which a stalled control
 		// plane can keep in flight for minutes.
-		hctx, hcancel := context.WithTimeout(ctx, volSyncHoldBudget)
+		hctx, hcancel := volSyncHoldCtx(ctx)
 		err := c.HoldAs(hctx, mountID, mi.Generation, holder, vold.MaxHold)
 		hcancel()
 		if err != nil {

@@ -120,6 +120,7 @@ func newSettleRig(t *testing.T, sbx, mount string, driveLog bool) *settleRig {
 			delete(volSyncRetries, mount)
 		}
 		volSyncRetryMu.Unlock()
+		volSyncStallEnd(mount)
 	})
 	return rig
 }

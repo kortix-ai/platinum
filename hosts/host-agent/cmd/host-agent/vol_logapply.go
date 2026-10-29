@@ -119,11 +119,16 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 	run := &volLogRun{}
 	volLogRuns[p.MountID] = run
 	volLogMu.Unlock()
-	handoff := false
+	handoff, deferred := false, false
 	defer func() {
 		volLogMu.Lock()
 		delete(volLogRuns, p.MountID)
 		volLogMu.Unlock()
+		if !deferred {
+			// Ended any other way (applied, failed, or the mount ended):
+			// no follow-up holds on to the mount.
+			volLogFollowUp(p.MountID, nil)
+		}
 		if handoff {
 			go func() {
 				b, _ := json.Marshal(map[string]any{"sandboxId": p.SandboxID, "mountId": p.MountID})
@@ -159,10 +164,22 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		volLogMu.Unlock()
 		entries, last, more, err := volReadDriveLog(ctx, p.MountID, after)
 		if err != nil {
-			volLogDefer(p.MountID, pending)
 			if volLogReadBusy(err) {
+				volLogDefer(p.MountID, pending)
+				deferred = true
 				return volLogDeferRun(p.SandboxID, p.MountID, payload, "cp_busy", total, fmt.Errorf("read log: %w", err)), nil
 			}
+			gen := 0
+			if st.a != nil {
+				gen = st.a.gen
+			}
+			if volMountEnded(p.SandboxID, p.MountID, gen) {
+				// The mount ended (its sandbox deleted, say): nothing it had
+				// pending will be applied.
+				volLogCursorDrop(p.MountID)
+				return nil, fmt.Errorf("%w (volume.logapply: read log: %v)", errVolMountGone, err)
+			}
+			volLogDefer(p.MountID, pending)
 			return nil, fmt.Errorf("volume.logapply: read log: %w", err)
 		}
 		effs := volLogFold(pending, entries)
@@ -189,7 +206,6 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			delete(volLogPending, p.MountID)
 			volLogMu.Unlock()
 			volLogCursorDrop(p.MountID)
-			volLogFollowUp(p.MountID, nil)
 			return nil, err
 		}
 		// What was not applied stays in memory: the cursor moves past it,
@@ -203,6 +219,7 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		volLogMu.Unlock()
 		volLogCursorSave(p.MountID)
 		if errors.Is(err, errVolLogHoldBusy) {
+			deferred = true
 			return volLogDeferRun(p.SandboxID, p.MountID, payload, "commit_in_flight", total, err), nil
 		}
 		if err != nil {
@@ -212,7 +229,6 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			break
 		}
 	}
-	volLogFollowUp(p.MountID, nil)
 	return map[string]any{"applied": total["applied"], "kept": total["kept"], "skipped": total["skipped"], "cursor": volLogCursorSave(p.MountID)}, nil
 }
 
