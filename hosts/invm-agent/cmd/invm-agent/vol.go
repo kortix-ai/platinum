@@ -1090,7 +1090,8 @@ var (
 // is refused "already frozen", unless the host asks to keep that freeze
 // (refreeze, cap vol1.refreeze): its freeze whose answer it stopped waiting
 // for is the one that holds it, and nothing reached the filesystem since
-// its FIFREEZE, so it serves as this freeze too. Freezes of a volume run one
+// its FIFREEZE, so it serves as this freeze too (once FIFREEZE confirms the
+// filesystem is still frozen). Freezes of a volume run one
 // at a time (volFreezeMu), so a refreeze sent while that freeze still writes
 // back waits for it here and answers once the volume is frozen.
 func doVolFreeze(r req) resp {
@@ -1111,6 +1112,12 @@ func doVolFreeze(r req) resp {
 	if held := volFrozen[r.Serial]; held != nil {
 		if !r.Refreeze {
 			return volFail(volErrFreezeFailed, "already frozen")
+		}
+		// The record is not the filesystem: something in the guest may have
+		// thawed it since (fsfreeze -u). FIFREEZE on a frozen one is EBUSY;
+		// on a thawed one it writes back and freezes it again.
+		if errno := volFIFreeze(held.f); errno != 0 && errno != syscall.EBUSY {
+			return volFail(volErrFreezeFailed, fmt.Sprintf("FIFREEZE %s: %v", mp, errno))
 		}
 		// A new state: the old freeze's watchdog no longer matches it.
 		st := &volFreezeState{f: held.f}
