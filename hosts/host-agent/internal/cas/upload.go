@@ -415,7 +415,7 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 					case ctx.Err() != nil:
 						// The upload was abandoned mid-refresh; the chunk is not
 						// suspect, and a read-back would fail for the same reason.
-						firstErr.CompareAndSwap(nil, fmt.Errorf("cas.upload cancelled: %w", ctx.Err()))
+						firstErr.CompareAndSwap(nil, fmt.Errorf("cas.upload abandoned: %w", ctx.Err()))
 						return
 					default:
 						// Anything else — throttle, 5xx, timeout — USUALLY leaves the
