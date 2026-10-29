@@ -198,7 +198,8 @@ dbTest('a parked job blocks an exclusive mount until it is abandoned; a purged o
   const j = await job(v.id, await side(v.id, v.mount, v.base), 'failed');
   const err = await assertNothingMovesHead({ id: v.id, name: v.id }).then(() => null, (e) => e);
   expect(err?.code).toBe('volume_busy');
-  expect(String(err?.message)).toContain('/abandon');
+  expect(String(err?.message)).toContain('waiting on support');
+  expect(String(err?.message)).not.toContain('/internal/admin');
   expect(await abandonFailedMergeJob(j, 'operator gave up')).toEqual({ volumeId: v.id, sideCommitId: expect.any(String) });
   await assertNothingMovesHead({ id: v.id, name: v.id });
 
@@ -310,4 +311,40 @@ dbTest('drive mode: a purged commit the mount was given parks the job rather tha
   expect(row).toEqual({ state: 'failed', error: 'the commit its mount was given was purged' });
   expect(await mergeCommands(v.id)).toEqual([]);
   expect(await retryFailedMergeJob(j)).toBe('purged');
+});
+
+dbTest('drive mode: an ended mount stays while its parked job can land; without it the job is not merged', async () => {
+  const v = await busyVolume('drive');
+  await pg`UPDATE volume_mounts SET unmounted_at = now() - interval '31 days' WHERE id = ${v.mount}`;
+  const j = await job(v.id, await side(v.id, v.mount, v.base), 'failed', { finishedDaysAgo: 31 });
+  await retentionPass([v.id]);
+  expect((await pg`SELECT 1 FROM volume_mounts WHERE id = ${v.mount}`).length).toBe(1);
+  expect((await expired([v.given]))[v.given]).toBe(false);
+  const { abandonFailedMergeJob, dispatchMerge, retryFailedMergeJob } = await import('./commits');
+  await abandonFailedMergeJob(j, 'test');
+  await retentionPass([v.id]);
+  expect((await pg`SELECT 1 FROM volume_mounts WHERE id = ${v.mount}`).length).toBe(0);
+
+  // A row lost anyway: the given cannot be read, so the job parks.
+  const w = await busyVolume('drive');
+  const k = await job(w.id, await side(w.id, w.mount, w.base), 'pending');
+  await pg`DELETE FROM volume_mounts WHERE id = ${w.mount}`;
+  expect(await dispatchMerge(w.id)).toBeNull();
+  const [row] = await pg`SELECT state, error FROM volume_merge_jobs WHERE id = ${k}`;
+  expect(row).toEqual({ state: 'failed', error: 'the commit its mount was given is missing' });
+  expect(await mergeCommands(w.id)).toEqual([]);
+  expect(await retryFailedMergeJob(k)).toBe('purged');
+  const { assertNothingMovesHead } = await import('./mounts');
+  await assertNothingMovesHead({ id: w.id, name: w.id });
+  await abandonFailedMergeJob(k, 'cleanup');
+});
+
+dbTest('a parked job whose base row was reaped cannot be retried', async () => {
+  const v = await busyVolume();
+  const j = await job(v.id, await side(v.id, v.mount, v.base), 'failed', { finishedDaysAgo: 25 });
+  await pg`UPDATE volume_mounts SET base_commit_id = NULL WHERE id = ${v.mount}`;
+  await pg`DELETE FROM volume_commits WHERE id = ${v.base}`;
+  const { abandonFailedMergeJob, retryFailedMergeJob } = await import('./commits');
+  expect(await retryFailedMergeJob(j)).toBe('purged');
+  await abandonFailedMergeJob(j, 'cleanup');
 });

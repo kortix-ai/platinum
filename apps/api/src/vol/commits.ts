@@ -896,11 +896,21 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     // connection then checkpointed; compared with this version, the gateway
     // sees that no transaction was made and drops it.
     const givenByMount = new Map<string, CommitRecord>();
+    // Drive mode: a side whose mount row, or the given that row names, is
+    // gone. Its given cannot be read, and merging without it is the unsafe
+    // case the purged check below parks.
+    const givenLost = new Set<string>();
     if (drive) {
       const givenById = new Map<string, CommitRecord>(given.map((c: CommitRecord) => [c.id, c]));
-      for (const m of mounts as Array<{ id: string; mounted: string | null }>) {
+      const rows = mounts as Array<{ id: string; mounted: string | null }>;
+      for (const m of rows) {
         const c = m.mounted ? givenById.get(m.mounted) : undefined;
         if (c?.imageSha && c.indexSha) givenByMount.set(m.id, c);
+        if (m.mounted && !c) givenLost.add(m.id);
+      }
+      const found = new Set(rows.map((m) => m.id));
+      for (const s of sides as CommitRecord[]) {
+        if (s.mountId && !isReplica(s.mountId) && !found.has(s.mountId)) givenLost.add(s.mountId);
       }
     }
     const own = await ownCommitsOf(tx, volumeId, sides as CommitRecord[]);
@@ -910,13 +920,15 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       const side = byId.get(j.sideCommitId);
       const base = side?.baseId ? baseById.get(side.baseId) : undefined;
       const given = side?.mountId ? givenByMount.get(side.mountId) : undefined;
-      if (!side || !base || side.purgedAt || base.purgedAt || given?.purgedAt) {
+      const lost = !!side?.mountId && givenLost.has(side.mountId);
+      if (!side || !base || side.purgedAt || base.purgedAt || given?.purgedAt || lost) {
         // A side commit without a resolvable base cannot be diffed. Park it
         // rather than wedge the FIFO behind it, and say so loudly. A purged
         // one would only fail on the gateway, every attempt, holding the FIFO.
         // Nor is a purged given dropped: without it the gateway applies the
         // sync's copies of a directory or a symlink as the mount's changes.
         const error = !side || !base ? 'side commit or its base is missing'
+          : lost ? 'the commit its mount was given is missing'
           : given?.purgedAt ? 'the commit its mount was given was purged' : 'side commit or its base was purged';
         await tx.update(volumeMergeJobs).set({ state: 'failed', error, finishedAt: new Date() })
           .where(eq(volumeMergeJobs.id, j.id));
@@ -965,19 +977,22 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
 }
 
 /**
- * SQL: no commit merge job `j` (an alias of volume_merge_jobs) reads is
- * purged: its side commit, its base, and in drive mode the commit its mount
- * was given. Dispatch parks a job with a purged one, so such a parked job can
- * never land: it is not retried, and does not hold an exclusive mount off.
+ * SQL: every commit merge job `j` (an alias of volume_merge_jobs) reads is
+ * still there and unpurged: its side commit, its base, and in drive mode the
+ * mount row its side was written by (a replica's side has none) and the
+ * commit that row says the mount was given. Dispatch parks a job missing one,
+ * so such a parked job can never land: it is not retried, and does not hold
+ * an exclusive mount off.
  */
 export function mergeInputsLive(j: SQL): SQL {
-  return sql`NOT EXISTS (SELECT 1 FROM volume_commits s
-      LEFT JOIN volume_commits b ON b.id = s.base_id
-      LEFT JOIN volumes v ON v.id = s.volume_id
-      LEFT JOIN volume_mounts m ON m.id = s.mount_id AND v.sync_mode = 'drive'
+  return sql`EXISTS (SELECT 1 FROM volume_commits s
+      JOIN volume_commits b ON b.id = s.base_id AND b.purged_at IS NULL
+      JOIN volumes v ON v.id = s.volume_id
+      LEFT JOIN volume_mounts m ON m.id = s.mount_id
       LEFT JOIN volume_commits g ON g.id = m.mounted_commit_id
-     WHERE s.id = ${j}.side_commit_id
-       AND (s.purged_at IS NOT NULL OR b.purged_at IS NOT NULL OR g.purged_at IS NOT NULL))`;
+     WHERE s.id = ${j}.side_commit_id AND s.purged_at IS NULL
+       AND (v.sync_mode IS DISTINCT FROM 'drive' OR s.mount_id IS NULL OR left(s.mount_id, 4) = 'vnr_'
+            OR (m.id IS NOT NULL AND (m.mounted_commit_id IS NULL OR (g.id IS NOT NULL AND g.purged_at IS NULL)))))`;
 }
 
 /** Most commits one merge job names as its side's own (ownCommitsOf). */
@@ -1122,7 +1137,7 @@ function alertClampedBase(args: Pick<SubmitArgs, 'volumeId' | 'mountId' | 'commi
 /** A parked job is committed data that is not on the head: page on it, never just log. */
 function alertParkedJob(volumeId: string, jobId: string, error: string): void {
   // A job parked on a purged commit cannot be retried (retryFailedMergeJob).
-  const retry = error.endsWith(' purged') ? '' : `POST /internal/admin/vol/merge-jobs/${jobId}/retry requeues it, `;
+  const retry = error.endsWith(' purged') || error.endsWith(' missing') ? '' : `POST /internal/admin/vol/merge-jobs/${jobId}/retry requeues it, `;
   console.error(`[vol] ALERT merge job ${jobId} of ${volumeId} parked as failed: ${error}. Its side commit stays pinned; `
     + `the writing mount reports unflushed and resubmits, ${retry}`
     + `and POST /internal/admin/vol/merge-jobs/${jobId}/abandon gives it up.`);
@@ -1317,7 +1332,7 @@ export async function retryFailedMergeJob(jobId: string): Promise<'ok' | 'not_fo
   const [job0] = await db.execute(sql`
     SELECT j.volume_id, ${mergeInputsLive(sql`j`)} AS live FROM volume_merge_jobs j WHERE j.id = ${jobId}`) as Array<{ volume_id: string; live: boolean }>;
   if (job0 && await exclusiveHolder(db, job0.volume_id)) return 'exclusive';
-  // A side commit, base or given already purged would only park it again.
+  // A side commit, base or given already purged or gone would only park it again.
   if (job0 && !job0.live) return 'purged';
   const rows = await db.update(volumeMergeJobs)
     .set({ state: 'pending', attempts: 0, failures: 0, notBefore: null, error: null, finishedAt: null, commandId: null })

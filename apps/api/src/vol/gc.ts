@@ -199,7 +199,13 @@ export async function runRetention(now = Date.now(), retain: typeof retainVolume
   const purged = await purgeExpired(now - trashMs, new Set(failed));
   await reapPendingChunks(now).catch((e) => console.warn(`[vol-gc] reap pending chunk claims: ${e?.message ?? e}`));
   await dropIdleSubimages(now - (days * DAY));
-  const reaped = await reapEndedRows();
+  // Row reaping is housekeeping: a slow batch must not fail the pass (its
+  // purge already ran) nor keep the stale-job page below from running.
+  const reaped = await reapEndedRows().catch((e) => {
+    console.warn(`[vol-gc] reap ended rows: ${e?.message ?? e}`);
+    captureMessage('volume retention row reap failed', 'warning', { alertKey: 'vol_gc_reap_failed', error: String(e?.message ?? e) });
+    return 0;
+  });
   // On the real clock: a gc/run at another one (now_ms) must not move the
   // daily page's state, nor age the jobs it names.
   await alertStaleParkedJobs(Date.now()).catch((e) => console.warn(`[vol-gc] stale parked merge jobs: ${e?.message ?? e}`));
@@ -228,7 +234,7 @@ export async function alertStaleParkedJobs(now: number): Promise<string[]> {
     const left = Math.max(0, PARKED_EOL_DAYS - ageDays);
     const msg = `[vol] ALERT merge job ${j.id} of ${j.volume_id} parked ${ageDays} day(s) ago (${j.error ?? 'no error'}); its side commit ${j.side_commit_id} `
       + `is unmerged and stops being pinned in ${left} day(s). `
-      + (j.live ? `POST /internal/admin/vol/merge-jobs/${j.id}/retry merges it, ` : 'It cannot be retried (a commit its merge reads was purged): restore, fork or tag its side commit to keep it, then ')
+      + (j.live ? `POST /internal/admin/vol/merge-jobs/${j.id}/retry merges it, ` : 'It cannot be retried (a commit its merge reads was purged or is gone): restore, fork or tag its side commit to keep it, then ')
       + `POST /internal/admin/vol/merge-jobs/${j.id}/abandon gives it up`;
     const level = left <= PARKED_FINAL_DAYS ? 'error' : 'warning';
     if (level === 'error') console.error(msg); else console.warn(msg);
@@ -261,6 +267,9 @@ const PARKED_FINAL_DAYS = 14;
  * through the 0112 partial indexes, so the tables stop growing with every
  * background commit.
  */
+/** SQL: merge job `u` can still land (queued, running, or parked and not superseded). */
+const UNRESOLVED_JOB = sql.raw(`(u.state IN ('pending','running') OR (u.state = 'failed' AND u.superseded_at IS NULL))`);
+
 async function reapEndedRows(): Promise<number> {
   const cutoff = sql`now() - make_interval(days => ${ROW_EOL_DAYS})`;
   // Parked jobs past PARKED_EOL_DAYS, apart, to say which: each held data
@@ -293,22 +302,36 @@ async function reapEndedRows(): Promise<number> {
     // commit there already merged (without it, its old versions are
     // re-applied over newer ones), and a failed job keeps the commit row the
     // window is read from.
-    sql`DELETE FROM volume_merge_jobs WHERE id IN (SELECT j.id FROM volume_merge_jobs j
+    //
+    // The windows are worked out once, from the jobs that can still land and
+    // carry a resubmit_of (normally a handful fleet-wide), not per candidate:
+    // per candidate it walked every unresolved job of the volume, and a few
+    // hundred queued merges took the batch past the statement timeout.
+    sql`DELETE FROM volume_merge_jobs WHERE id IN (WITH spans AS MATERIALIZED (
+            SELECT u.id AS uid, u.volume_id, us.mount_id, o.created_at AS lo, us.created_at AS hi
+              FROM volume_merge_jobs u
+              JOIN volume_commits us ON us.id = u.side_commit_id
+              JOIN volume_commits o ON o.id = us.stats->>'resubmit_of'
+             WHERE ${UNRESOLVED_JOB})
+          SELECT j.id FROM volume_merge_jobs j
           WHERE j.state IN ('done','failed') AND j.finished_at < ${cutoff}
             AND (NOT EXISTS (SELECT 1 FROM volume_commits c WHERE c.id = j.side_commit_id AND c.purged_at IS NULL)
               OR (j.state = 'failed' AND j.superseded_at IS NOT NULL))
-            AND NOT EXISTS (SELECT 1 FROM volume_commits s
-                  JOIN volume_merge_jobs u ON u.volume_id = j.volume_id AND u.id <> j.id
-                   AND (u.state IN ('pending','running') OR (u.state = 'failed' AND u.superseded_at IS NULL))
-                  JOIN volume_commits us ON us.id = u.side_commit_id AND us.mount_id = s.mount_id
-                   AND us.created_at >= s.created_at
-                  JOIN volume_commits o ON o.id = us.stats->>'resubmit_of' AND o.created_at <= s.created_at
-                 WHERE s.id = j.side_commit_id)
+            AND (j.volume_id NOT IN (SELECT volume_id FROM spans)
+              OR NOT EXISTS (SELECT 1 FROM spans p JOIN volume_commits s ON s.id = j.side_commit_id
+                 WHERE p.volume_id = j.volume_id AND p.uid <> j.id AND p.mount_id = s.mount_id
+                   AND s.created_at BETWEEN p.lo AND p.hi))
           LIMIT 5000)`,
     sql`DELETE FROM volume_commit_intents WHERE id IN (SELECT id FROM volume_commit_intents
           WHERE state <> 'active' AND finished_at < ${cutoff} LIMIT 5000)`,
+    // An ended mount stays while a job that can still land has a side commit
+    // it wrote: in drive mode that job's given is reached through the row
+    // (pinnedCommitIds, dispatch), and a parked job outlives ROW_EOL_DAYS.
     sql`DELETE FROM volume_mounts WHERE id IN (SELECT id FROM volume_mounts
-          WHERE unmounted_at IS NOT NULL AND unmounted_at < ${cutoff} LIMIT 5000)`,
+          WHERE unmounted_at IS NOT NULL AND unmounted_at < ${cutoff}
+            AND id NOT IN (SELECT s.mount_id FROM volume_merge_jobs u JOIN volume_commits s ON s.id = u.side_commit_id
+                            WHERE ${UNRESOLVED_JOB} AND s.mount_id IS NOT NULL)
+          LIMIT 5000)`,
     // A purged commit may still be named by a live merge job or tag only if
     // something is badly wrong; those rows stay, the rest go.
     sql`DELETE FROM volume_commits c WHERE c.id IN (SELECT id FROM volume_commits

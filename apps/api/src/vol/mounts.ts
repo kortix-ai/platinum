@@ -336,8 +336,11 @@ export async function assertNothingMovesHead(vol: { id: string; name: string }, 
     throw new VolConflict(409, 'volume_busy', `volume ${vol.name} still has a merge queued; retry once it lands`, { retry_after: 5 });
   }
   if (Number(jobs?.parked ?? 0) > 0) {
+    // The tenant cannot reach the admin endpoints; the operator reads this.
+    console.warn(`[vol] exclusive mount of ${vol.id} refused: ${jobs!.parked} parked merge job(s); GET /internal/admin/vol/volumes/${vol.id}/merge-queue lists them, `
+      + 'POST /internal/admin/vol/merge-jobs/<id>/retry or .../abandon settles each');
     throw new VolConflict(409, 'volume_busy',
-      `volume ${vol.name} has ${jobs!.parked} failed merge job(s) that could still land on its head; retry (POST /internal/admin/vol/merge-jobs/<id>/retry) or abandon (POST /internal/admin/vol/merge-jobs/<id>/abandon) them, listed by GET /internal/admin/vol/volumes/${vol.id}/merge-queue, before mounting it exclusively`,
+      `volume ${vol.name} has ${jobs!.parked} unmerged change(s) waiting on support to be settled; it cannot be mounted exclusively until then`,
       { parked_merge_jobs: Number(jobs!.parked) });
   }
   const [replica] = await ex.execute(sql`
