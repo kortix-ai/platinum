@@ -222,14 +222,15 @@ test('a streamed upstream that sends no headers in time is skipped; the last ups
   }
 });
 
-test('/models answers within the box timeout when the GPU box never responds', async () => {
+test('/models answers at once when the GPU box never responds', async () => {
   const hung = Bun.serve({ port: 0, fetch: () => new Promise<Response>(() => {}) });
   process.env.PT_INFERENCE_UPSTREAM_URL = `http://127.0.0.1:${hung.port}`;
   try {
     const t0 = Date.now();
     const res = await app.request('/v1/inference/models');
     expect(res.status).toBe(200);
-    expect(Date.now() - t0).toBeLessThan(5_000);
+    // The box is asked in the background; the request never waits on it.
+    expect(Date.now() - t0).toBeLessThan(500);
     expect(((await res.json()) as any).data.map((m: any) => m.id)).toContain('deepseek-v4.1-flash');
   } finally {
     delete process.env.PT_INFERENCE_UPSTREAM_URL;

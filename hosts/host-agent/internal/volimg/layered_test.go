@@ -3,6 +3,7 @@ package volimg
 import (
 	"bytes"
 	"context"
+	"maps"
 	"math/rand"
 	"testing"
 )
@@ -36,7 +37,10 @@ func TestLayeredPendingWritesMatchEagerCopyUp(t *testing.T) {
 	shaOf, _ := ParseSHA(otherSha)
 
 	for round := 0; round < 200; round++ {
-		img := NewLayered(ctx, st, "org", base, 1<<30)
+		// Each round starts from base, not the previous published image. Share
+		// its immutable seed blocks without retaining every earlier round's CAS.
+		roundStore := &MemStore{objs: maps.Clone(st.objs)}
+		img := NewLayered(ctx, roundStore, "org", base, 1<<30)
 		want := append([]byte(nil), ref...)
 		for op := 0; op < 40; op++ {
 			off := rnd.Int63n(size)
@@ -85,7 +89,7 @@ func TestLayeredPendingWritesMatchEagerCopyUp(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := make([]byte, size)
-		if _, err := NewLayered(ctx, st, "org", m, 0).ReadAt(got, 0); err != nil {
+		if _, err := NewLayered(ctx, roundStore, "org", m, 0).ReadAt(got, 0); err != nil {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(got, want) {

@@ -49,6 +49,8 @@ type epoch struct {
 	// a try that fails part way leaves the next less to upload. In memory
 	// only, under commitMu.
 	chunks map[Sha]ChunkRef
+	// chunksFull: chunks reached epochChunksMax (logged once).
+	chunksFull bool
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {

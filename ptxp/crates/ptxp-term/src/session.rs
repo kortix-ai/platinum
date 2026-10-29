@@ -56,6 +56,11 @@ pub(crate) trait Remote: Sync {
     fn link_ready(&self, _b: &DevBox) -> impl Future<Output = bool> + Send {
         std::future::ready(false)
     }
+    /// The name `b` has now, when this computer saw it renamed (the box
+    /// cache follows a rename): the window title and the link follow it.
+    fn renamed(&self, _b: &DevBox) -> Option<String> {
+        None
+    }
     fn remember(&self, b: &DevBox);
     fn forget(&self, b: &DevBox);
     /// A note in the Dim tone.
@@ -410,6 +415,7 @@ pub(crate) async fn run_timed_gated<R: Remote>(
         ctrl_c_at: None,
         cost: None,
         cost_shown: None,
+        cost_usd: None,
         went_down: false,
     };
     let r = s.run().await;
@@ -434,6 +440,9 @@ const ASLEEP_CHECK: Duration = Duration::from_secs(30);
 /// back within seconds of it running again.
 const WENT_DOWN_CHECK: Duration = Duration::from_secs(2);
 const WENT_DOWN_FAST: Duration = Duration::from_secs(180);
+/// How often an open window looks whether its machine was renamed (a read
+/// of the box cache, which a rename on this computer updates at once).
+const RENAME_CHECK: Duration = Duration::from_secs(2);
 /// Two Ctrl-C this close during a reconnect leave the window.
 const CTRL_C_TWICE: Duration = Duration::from_secs(2);
 /// Plain terminal state: main screen, cursor shown, no mouse/focus/paste modes, attributes reset.
@@ -491,6 +500,8 @@ struct Session<'a, R: Remote> {
     went_down: bool,
     /// The cost title shown (pushed once on the title stack, popped at the end).
     cost_shown: Option<String>,
+    /// What the box cost today, last heard (the title again after a rename).
+    cost_usd: Option<f64>,
 }
 
 impl<R: Remote> Session<'_, R> {
@@ -530,6 +541,7 @@ impl<R: Remote> Session<'_, R> {
     /// the first time, so the window gets its own title back at the end).
     /// Only when it changed, and never over the reconnect title.
     fn cost_title(&mut self, usd: f64) {
+        self.cost_usd = Some(usd);
         if !self.term.tty || self.titled {
             return;
         }
@@ -542,6 +554,18 @@ impl<R: Remote> Session<'_, R> {
         }
         self.term.out.write(format!("\x1b]2;{t}\x07").as_bytes());
         self.cost_shown = Some(t);
+    }
+
+    /// The machine was renamed under this window: it goes by the new name
+    /// from now on (the title, the link's endpoint, every message).
+    fn follow_rename(&mut self) {
+        if let Some(to) = self.remote.renamed(&self.b) {
+            self.b.sandbox_name = ptxp_api::spec::sandbox_name(&to);
+            self.b.name = to;
+            if let Some(usd) = self.cost_usd {
+                self.cost_title(usd);
+            }
+        }
     }
 
     fn uncost(&mut self) {
@@ -952,6 +976,7 @@ impl<R: Remote> Session<'_, R> {
         let mut resize_at: Option<tokio::time::Instant> = None;
         let mut resizing: Option<BoxFut<'_, Option<String>>> = None;
         let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + tune.ping, tune.ping);
+        let mut names = tokio::time::interval_at(tokio::time::Instant::now() + RENAME_CHECK, RENAME_CHECK);
         let mut last_rx = Instant::now();
         let mut pong_seen = false;
         let mut idle_at = self.stdin_ended.then(|| tokio::time::Instant::now() + tune.idle);
@@ -1114,6 +1139,7 @@ impl<R: Remote> Session<'_, R> {
                 },
                 _ = sleep_until(self.slow_at) => self.slow(),
                 Some(usd) = next_cost(&mut self.cost) => self.cost_title(usd),
+                _ = names.tick() => self.follow_rename(),
                 _ = &mut reveal_at, if !reveal.is_open() => {
                     let o = reveal.flush();
                     ready!(self);

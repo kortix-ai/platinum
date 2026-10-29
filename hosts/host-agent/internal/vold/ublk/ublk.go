@@ -630,8 +630,18 @@ func (q *queue) run(ready chan<- error) {
 
 	live := q.depth
 	for live > 0 {
-		if _, err := q.ring.Submit(1); err != nil {
+		// Submit, then sleep in poll(2) rather than in io_uring_enter (see
+		// uring.Ring.WaitReady). The FETCH commands are always in flight, and
+		// on kernel 6.8 an enter wait made every queue thread of every mounted
+		// volume read as a task stalled on I/O: /proc/pressure/io sat at
+		// 72-99 % with idle disks (prod 2026-10-28, 80 queue threads =
+		// procs_blocked 80), and placement de-rates hosts by that number.
+		if _, err := q.ring.Submit(0); err != nil {
 			fmt.Fprintf(os.Stderr, "ublk dev%d q%d: submit: %v\n", q.dev.ID, q.id, err)
+			return
+		}
+		if err := q.ring.WaitReady(); err != nil {
+			fmt.Fprintf(os.Stderr, "ublk dev%d q%d: wait: %v\n", q.dev.ID, q.id, err)
 			return
 		}
 		for {

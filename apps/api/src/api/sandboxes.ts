@@ -4,7 +4,7 @@
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
 import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot } from './guestFileErrors';
-import { restoreFieldsFromRecord, LAST_START_KEY } from '../startRestore';
+import { restoreFieldsFromRecord, LAST_START_KEY, LAST_STOP_KEY, memorySavedFromRow, stopFieldsFromRecord } from '../startRestore';
 import { sedSubstExpr } from './sedExpr';
 import { parsePortParam } from '../portParam';
 import { publicSnapshot } from './publicShape';
@@ -370,7 +370,7 @@ export function childRegion(sbx: { hostId: string | null; region: string | null 
 // column for size (SANDBOX_LIST_COLUMNS). Nothing in this repo reads the value
 // back — the SDKs and CLI only SEND env on create — so the response carries
 // the names alone, which is what a caller legitimately needs to know.
-const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T, 'envVars' | 'envVarKeys' | 'envVersion'> & { env_var_keys: string[]; datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
+const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T, 'envVars' | 'envVarKeys' | 'envVersion'> & { env_var_keys: string[]; datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null; memory_saved: boolean | null } => {
   // env_var_keys and env_version are the trigger-derived columns (drizzle 0137): the
   // names come from env_var_keys when the row has them, and the version is internal.
   // A row the backfill did not reach (keys NULL) still answers from env_vars when
@@ -386,7 +386,9 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // regional DNS exists), but shipping the FIELD now means SDKs can pin to it
   // before a second region exists — so deployed clients already route correctly
   // on the day it appears, instead of needing a coordinated upgrade.
-  return { ...s, env_var_keys, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason } as any;
+  // memory_saved: whether the latest stop saved memory (startRestore.ts). false
+  // means the next start cold-boots the disk: every process is gone.
+  return { ...s, env_var_keys, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any) } as any;
 };
 
 /**
@@ -522,6 +524,18 @@ const NON_ROOT_RAM_MAX_MB = 32768;
 /** A root-volume sandbox's: a stop is a commit of its disk, never a memory image. */
 const ROOT_RAM_SCHEMA_MAX_MB = 65536;
 
+// Strip RESERVED keys the control plane writes and trusts. 'pool' exempts
+// a VM from the usage sampler AND the negative-balance reaper (perpetual
+// free, unstoppable compute if user-settable — audit finding); maintenance,
+// vmDisk and diskGrow drive drain force-stops and disk-pressure events; and
+// last_start / last_stop are the records behind a sandbox's restore and
+// memory_saved fields, which a caller must not be able to forge. Silent strip,
+// not 400: SDKs pass metadata through opaquely and a reject would break them.
+export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
+  const { pool, maintenance, vmDisk, diskGrow, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, ...rest } = m;
+  return rest;
+}
+
 const CreateBody = z.object({
   template: z.string().optional(),
   // A cell's Worker: one plain path segment, its folder under the org prefix.
@@ -556,13 +570,7 @@ const CreateBody = z.object({
     (m) => JSON.stringify(m).length <= 16 * 1024,
     { message: 'metadata too large (16 KiB max)' },
   ).transform((m) => {
-    // Strip RESERVED keys the control plane writes and trusts. 'pool' exempts
-    // a VM from the usage sampler AND the negative-balance reaper (perpetual
-    // free, unstoppable compute if user-settable — audit finding); the others
-    // drive drain force-stops and disk-pressure events. Silent strip, not 400:
-    // SDKs pass metadata through opaquely and a reject would break them.
-    const { pool, maintenance, vmDisk, diskGrow, ...rest } = m as Record<string, unknown>;
-    return rest;
+    return stripReservedMetadata(m as Record<string, unknown>);
   }),
   envVars: z.record(z.string()).default({}),
   env: z.record(z.string()).optional(),   // E2B-style key
@@ -1684,7 +1692,7 @@ const UNCARRIED_METADATA = new Set([
   'pool', 'maintenance', 'vmDisk', 'diskGrow',
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
-  'migratingSince', 'last_start', 'restore_fallback', 'resize_prev', 'nodeShareMove',
+  'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
   'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts',
 ]);
 
@@ -1723,7 +1731,7 @@ const ROOT_GROW_WAIT_MS = 45_000;
  * when the box next starts), 'pending' when the host has not answered yet
  * (the reconciler sends it again).
  */
-async function growRootDiskLive(c: any, auth: AuthCtx, sbx: typeof sandboxes.$inferSelect, newDisk: number) {
+async function growRootDiskLive(c: any, auth: AuthCtx, sbx: SandboxRow, newDisk: number) {
   const id = sbx.id;
   const meta = (sbx.metadata ?? {}) as any;
   if (meta?.diskGrow?.unsupported) {
@@ -1772,7 +1780,7 @@ async function growRootDiskLive(c: any, auth: AuthCtx, sbx: typeof sandboxes.$in
  * owns. Created through the create route itself, so every admission rule of a
  * create applies.
  */
-async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxes.$inferSelect, via: 'clone' | 'fork', opts: RootForkOpts = {}) {
+async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via: 'clone' | 'fork', opts: RootForkOpts = {}) {
   const rootVol = await import('../vol/rootVolume');
   const m = await rootVol.sandboxRootMount(sbx.id);
   if (!m) return err(c, 409, 'conflict', 'sandbox has no root volume');
@@ -2165,8 +2173,17 @@ async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?:
 // yet, or when its host agent does not report it.
 async function startRestoreFields(id: string, state: string, since: number) {
   if (state !== 'running') return {};
-  const [r] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
-  return restoreFieldsFromRecord((r?.metadata as any)?.[LAST_START_KEY], since);
+  const [r] = await db.select({ record: sqlExpr<unknown>`${sandboxes.metadata} -> ${LAST_START_KEY}` }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+  return restoreFieldsFromRecord(r?.record, since);
+}
+
+// memory_saved of this request's stop once the box is stopped (startRestore.ts):
+// false when the host could save only the disk. null when its host agent does
+// not report it. Absent while the box is still stopping.
+async function stopMemoryFields(id: string, state: string, commandId: string) {
+  if (state !== 'stopped') return {};
+  const [r] = await db.select({ record: sqlExpr<unknown>`${sandboxes.metadata} -> ${LAST_STOP_KEY}` }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+  return stopFieldsFromRecord(r?.record, commandId);
 }
 
 // The answer to a lifecycle call after its optional wait. A caller that asked to
@@ -2305,7 +2322,20 @@ export async function sandboxLiteRowById(auth: AuthCtx, id: string): Promise<San
 // logged-in operator browsing as themselves should see what their current org
 // sees, not every org's data. ADMIN_TOKEN bearer still bypasses (ops scripts /
 // SDK need cross-org access). Both rules live in orgScope()/isCrossOrgActor().
+//
+// WITHOUT env_vars. It averages ~17 KB a row on prod and is TOASTed, so reading
+// it on every lifecycle and /files request was the largest share of the
+// sandboxes table's disk reads; only start, resume, fork and run-code pass the
+// values on, and those use loadSbxWithEnv.
 async function loadSbx(c: any) {
+  const auth = c.get('auth');
+  const id = c.req.param('id');
+  const sbx = await sandboxLiteRowById(auth, id);
+  return { sbx, auth, id };
+}
+
+// loadSbx WITH env_vars, for the routes that hand the values to the guest.
+async function loadSbxWithEnv(c: any) {
   const auth = c.get('auth');
   const id = c.req.param('id');
   const sbx = await sandboxRowById(auth, id);
@@ -6884,13 +6914,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // (same long-poll create has had; /stop and /start were the odd ones out
     // and every client ended up hand-rolling the poll).
     const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
-    return waitedLifecycleResponse(c, { id, state: finalState }, ['stopping']);
+    return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, stopCommandId)) }, ['stopping']);
   })
   .post('/:id/start', async (c) => {
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
     const id = c.req.param('id');
-    const loaded = await loadSbx(c);
+    const loaded = await loadSbxWithEnv(c);
     let sbx = loaded.sbx;
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // pause() then start() back to back: the pause is still `stopping`. Let the
@@ -6898,7 +6928,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.state === 'stopping') {
       await waitForSandboxTarget(id, 'stopping', 'stopped', RESUME_SETTLE_WAIT_MS);
       invalidateSbx(id);
-      sbx = (await loadSbx(c)).sbx;
+      sbx = (await loadSbxWithEnv(c)).sbx;
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     }
     // failed-start is retryable IF the sandbox has previously run (startedAt
@@ -8323,7 +8353,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .post('/:id/fork', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const { sbx } = await loadSbx(c);
+    const { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
       const gate = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
@@ -8504,7 +8534,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       language: z.enum(['python', 'bash', 'node', 'sh']).optional(),
       timeout_ms: z.number().int().min(100).max(300000).default(30000),
     }).parse(await c.req.json());
-    const { sbx } = await loadSbx(c);
+    const { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
@@ -8598,7 +8628,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Same opt-in hold as /stop: ?wait_for_state=stopped (or =paused) returns
     // once the host confirms. A paused sandbox IS a stopped one.
     const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
-    return waitedLifecycleResponse(c, { id, state: finalState }, ['stopping']);
+    return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, pauseCommandId)) }, ['stopping']);
   })
 
   // POST /:id/resume — alias for /start. E2B SDK calls this.
@@ -8613,7 +8643,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // controls outright. Any other sandbox is not found, as for a stranger.
     const loadResumeTarget = async () => auth?.role === 'host'
       ? (await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), eq(sandboxes.hostId, auth.hostId ?? '__no_host__'))).limit(1))[0]
-      : (await loadSbx(c)).sbx;
+      : (await loadSbxWithEnv(c)).sbx;
     let sbx = await loadResumeTarget();
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // pause() then resume() back to back: the pause is still `stopping`. That
@@ -9049,33 +9079,49 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             invalidateSbx(id);
             try {
               await migrateSandbox(id, { targetHostId: target, keepStopped: true });
-              await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
+              // 'starting' and the start commit together, and only onto a live
+              // row: a DELETE after the migrate returned must not be answered by
+              // booting the box on the target (migration.ts, the same race).
+              const queued = await db.transaction(async (tx) => {
+                const r = await tx.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` })
+                  .where(and(eq(sandboxes.id, id), sqlExpr`deleted_at IS NULL`)).returning({ id: sandboxes.id });
+                if (!r.length) return false;
+                // No egress payload spread here: `sandbox.start` is classified
+                // fresh-TAP, so enqueueHostCommand replays the policy itself. The
+                // branch this merged with still spread it by hand, which is now
+                // the one way to get a policy that is one read out of date.
+                // Same fields as the in-place start above — this is the
+                // CROSS-HOST arm, which is precisely where they matter.
+                // Refs only when they are complete and describe the current stop
+                // (moveHasOffHostSnapshot); otherwise the migrated local capture is
+                // the only copy the target may resume.
+                await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
+                  payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
+                    ...(moveHasOffHostSnapshot ? { snapRefs: {
+                      rootfsManifestKey: moveRow.snapRefsRootfsKey, rootfsSizeBytes: moveRow.snapRefsRootfsSize ?? 0,
+                      memManifestKey: moveRow.snapRefsMemKey, memSizeBytes: moveRow.snapRefsMemSize ?? 0,
+                      sidecarS3Key: moveRow.snapRefsSidecarKey ?? '', sidecarSizeBytes: moveRow.snapRefsSidecarSize ?? 0,
+                      s3Bucket: moveRow.snapRefsBucket ?? '', descriptorKey: moveRow.snapRefsDescriptorKey ?? '',
+                      descriptorETag: moveRow.snapRefsDescriptorEtag ?? '', generation: moveRow.snapRefsGeneration ?? '',
+                      captureToken: moveRow.snapCaptureToken ?? '',
+                    } } : {}) } }, tx);
+                return true;
+              });
               invalidateSbx(id);
-              // No egress payload spread here: `sandbox.start` is classified
-              // fresh-TAP, so enqueueHostCommand replays the policy itself. The
-              // branch this merged with still spread it by hand, which is now
-              // the one way to get a policy that is one read out of date.
-              // Same fields as the in-place start above — this is the
-              // CROSS-HOST arm, which is precisely where they matter.
-              // Refs only when they are complete and describe the current stop
-              // (moveHasOffHostSnapshot); otherwise the migrated local capture is
-              // the only copy the target may resume.
-              await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
-                payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
-                  ...(moveHasOffHostSnapshot ? { snapRefs: {
-                    rootfsManifestKey: moveRow.snapRefsRootfsKey, rootfsSizeBytes: moveRow.snapRefsRootfsSize ?? 0,
-                    memManifestKey: moveRow.snapRefsMemKey, memSizeBytes: moveRow.snapRefsMemSize ?? 0,
-                    sidecarS3Key: moveRow.snapRefsSidecarKey ?? '', sidecarSizeBytes: moveRow.snapRefsSidecarSize ?? 0,
-                    s3Bucket: moveRow.snapRefsBucket ?? '', descriptorKey: moveRow.snapRefsDescriptorKey ?? '',
-                    descriptorETag: moveRow.snapRefsDescriptorEtag ?? '', generation: moveRow.snapRefsGeneration ?? '',
-                    captureToken: moveRow.snapCaptureToken ?? '',
-                  } } : {}) } });
+              if (!queued) {
+                console.warn(`[resume] ${id}: deleted after the migrate, start not queued; releasing capacity on ${target}`);
+                await unbookTarget();
+                return;
+              }
+              wakeHost(target);
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               // migrateSandbox's rollback is non-destructive — the box is back on
               // (or never left) the source, stopped and startable there — so the
               // target is holding a reservation for a VM it will never run.
-              await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
+              // Never over a tombstone: a delete mid-migrate owns the row.
+              await db.update(sandboxes).set({ state: 'stopped' })
+                .where(and(eq(sandboxes.id, id), sqlExpr`deleted_at IS NULL`)).catch(() => {});
               invalidateSbx(id);
               await unbookTarget();
             }

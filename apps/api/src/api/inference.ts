@@ -748,6 +748,59 @@ function logPhases(model: string, upstream: string, p: Phases): void {
     + `gate=${p.gate} prep=${p.prep} headers=${p.upstreamHeaders} peek=${p.peek ?? '-'} ttft=${p.ttft}`);
 }
 
+// The GPU box's own model list, cached per process. It is the same for every
+// caller (one global upstream, one global token), so one fetch serves them all.
+// The request path never waits on the box: it answers from the cache and, when
+// the cache is older than BOX_FRESH_MS, starts one background refresh (at most
+// one in flight, at most one try per BOX_RETRY_MS). A failed refresh keeps the
+// last good list until it is BOX_MAX_STALE_MS old; past that the box's models
+// drop out, as they do when the box is down.
+const BOX_FRESH_MS = 60_000;
+const BOX_RETRY_MS = 15_000;
+const BOX_MAX_STALE_MS = 10 * 60_000;
+type BoxCache = { base: string; data: unknown[]; at: number };
+let boxCache: BoxCache | null = null;
+let boxRefresh: Promise<void> | null = null;
+let boxTriedAt = 0;
+
+async function fetchBoxModels(base: string): Promise<void> {
+  try {
+    // Bounded: a box that does not answer must not hold a refresh open.
+    const r = await fetch(`${base}/v1/models`, {
+      headers: upstreamToken() ? { authorization: `Bearer ${upstreamToken()}` } : {},
+      signal: AbortSignal.timeout(3_000),
+    });
+    const j = await r.json() as { data?: unknown[] };
+    if (r.ok && Array.isArray(j?.data)) boxCache = { base, data: j.data, at: Date.now() };
+  } catch { /* the box is down: keep the last good list */ }
+}
+
+/** Fetch the box's /v1/models once (single-flight); keep the previous list on any failure. */
+export function refreshBoxModels(): Promise<void> {
+  if (boxRefresh) return boxRefresh;
+  const base = upstreamBase();
+  if (!base) return Promise.resolve();
+  boxTriedAt = Date.now();
+  const run: Promise<void> = fetchBoxModels(base).finally(() => { if (boxRefresh === run) boxRefresh = null; });
+  boxRefresh = run;
+  return run;
+}
+
+/** The box's models from the cache, refreshing in the background when due. Never waits. */
+function boxModels(now = Date.now()): unknown[] {
+  const base = upstreamBase();
+  if (!base) return [];
+  const cached = boxCache?.base === base ? boxCache : null;
+  if ((!cached || now - cached.at >= BOX_FRESH_MS) && now - boxTriedAt >= BOX_RETRY_MS) void refreshBoxModels();
+  return cached && now - cached.at < BOX_MAX_STALE_MS ? cached.data : [];
+}
+
+export function __resetBoxModelsForTest(): void {
+  boxCache = null;
+  boxRefresh = null;
+  boxTriedAt = 0;
+}
+
 /** OpenAI's model list: the named models, then whatever the GPU box serves. */
 async function listModels(c: any): Promise<Response> {
   const auth = c.get('auth') as AuthCtx;
@@ -766,20 +819,7 @@ async function listModels(c: any): Promise<Response> {
       // USD per 1M tokens.
       pricing: { input: m.price.input / 1e6, cached_input: m.price.cachedInput / 1e6, output: m.price.output / 1e6 },
     }));
-  let box: unknown[] = [];
-  const base = upstreamBase();
-  if (base) {
-    try {
-      // Bounded: a box that does not answer must not hold the named models hostage.
-      const r = await fetch(`${base}/v1/models`, {
-        headers: upstreamToken() ? { authorization: `Bearer ${upstreamToken()}` } : {},
-        signal: AbortSignal.timeout(3_000),
-      });
-      const j = await r.json() as { data?: unknown[] };
-      if (Array.isArray(j?.data)) box = j.data;
-    } catch { /* the box is down: list the named models */ }
-  }
-  return c.json({ object: 'list', data: [...box, ...named] });
+  return c.json({ object: 'list', data: [...boxModels(), ...named] });
 }
 
 type UsageTotals = { requests: number; input_tokens: number; cached_input_tokens: number; output_tokens: number; cost_usd: number };

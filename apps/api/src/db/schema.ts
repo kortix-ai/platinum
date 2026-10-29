@@ -3979,11 +3979,12 @@ export const billingUsagePeriodUser = pgTable('billing_usage_period_user', {
 //   * a resume whose compute base moved past settled_through
 //   * a resize or a price change
 //   * a month rollover (so `period_start` stays exact — see below)
-//   * AN INTERVAL THAT HIT THE MAX_SAMPLE_SECS CAP — a control-plane outage
-//     longer than the cap bills less wall-clock than it spans, and no state
+//   * A TRUNCATED SETTLEMENT — one the cap clipped, or whose base the arrears
+//     write-off moved, bills less wall-clock than it spans, and no state
 //     change marks it. This is the discontinuity that has no other signal, so
-//     the writer isolates a capped settlement into its OWN segment, opened and
-//     closed by that one settlement.
+//     the writer isolates such a settlement into its OWN segment, opened and
+//     closed by that one settlement. A long settlement that billed its whole
+//     span is not one of these, and extends its segment like any other.
 //
 // APPORTIONMENT IS BY SPAN, NOT BY billed_secs:
 //

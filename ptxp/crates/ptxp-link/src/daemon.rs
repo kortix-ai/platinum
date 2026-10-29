@@ -138,6 +138,15 @@ impl Pidlock {
     }
 }
 
+/// `a` and `b` name one file (a disk that ignores case).
+fn same_path(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
 /// `f` is what `path` names now (same device and inode).
 fn same_file(f: &File, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -177,6 +186,15 @@ pub fn ensure_with(box_name: &str, profile: Option<&str>) -> io::Result<bool> {
             return Ok(false);
         }
         let _ = stop(box_name);
+    } else if let Some(id) = ptxp_api::cache::cached(Some(box_name)).map(|b| b.id) {
+        // Renamed, its daemon still under the old name: that one re-keys
+        // (two daemons for one machine take each other's link, #2068).
+        if let Some(old) = serving_elsewhere(&id, box_name) {
+            if ask_rekey(&old) && wait_running(box_name, Duration::from_secs(5)) {
+                return Ok(false);
+            }
+            let _ = stop(&old);
+        }
     }
     let log = ptxp_api::paths::link_log(box_name);
     spawn_daemon(&std::env::current_exe()?, box_name, profile, &log)?;
@@ -374,6 +392,13 @@ exit 1
     )
 }
 
+/// Root on the box: its name file says `name` (a machine renamed while it
+/// slept, or from the web page, takes the name the next time it links).
+pub(crate) fn name_script(name: &str) -> String {
+    let (n, f) = (ptxp_api::exec::sh_quote(name), ptxp_api::spec::BOX_NAME_FILE);
+    format!("[ \"$(cat {f} 2>/dev/null)\" = {n} ] || {{ [ -d \"$(dirname {f})\" ] && printf %s {n} > {f} && chmod 644 {f}; }} || true")
+}
+
 /// The line [`secret_script`] prints the secret it made on.
 const SECRET_LINE: &str = "ptxp-link-secret ";
 
@@ -410,7 +435,7 @@ pub async fn prepare(ctx: &Ctx, b: &DevBox, span: &mut ptxp_api::metrics::Span) 
     let agent = async {
         // A managed process, not an exec: the box reaps whatever an exec
         // started (setsid or not) when it answers, the agent included.
-        let script = format!("{}\n{}", secret_script(&tmp), prepare_script(&tmp));
+        let script = format!("{}\n{}\n{}", name_script(&b.name), secret_script(&tmp), prepare_script(&tmp));
         let r = exec::run_long(ctx, b, &script, &|_| {}, Duration::from_secs(30)).await?;
         if !r.ok() {
             return Err(anyhow::Error::new(CliError::new(format!("the link agent did not start on {}: {}", b.name, r.tail(300)))));
@@ -488,7 +513,8 @@ fn proc_label(l: &Listener) -> Option<String> {
 
 /// One link to one box, without the API: tests run it against a local agent.
 pub(crate) struct Session {
-    pub label: String,
+    /// The machine's name: it follows a rename ([`Session::set_label`]).
+    label: Mutex<String>,
     transport: watch::Sender<Option<Transport>>,
     forwards: Mutex<BTreeMap<u16, Forward>>,
     policy: PolicyFn,
@@ -506,11 +532,11 @@ pub(crate) struct Session {
     /// Where `port.forward` goes (the daemon's; tests record nothing).
     metrics: OnceLock<Metrics>,
     /// Where the forwarded ports are written for `ptxp status` (the daemon's only).
-    pub ports_file: OnceLock<PathBuf>,
+    pub ports_file: Slot,
     /// Where the box's cleanup record is written for `ptxp status` (the daemon's only).
-    pub clean_file: OnceLock<PathBuf>,
+    pub clean_file: Slot,
     /// The table (`link-<box>.json`): what `ptxp ports` reads (the daemon's only).
-    pub state_file: OnceLock<PathBuf>,
+    pub state_file: Slot,
     ports: Mutex<PortsState>,
     /// One evaluation of the port list at a time.
     eval: tokio::sync::Mutex<()>,
@@ -582,14 +608,37 @@ pub(crate) fn close_code(why: &str) -> Option<u16> {
     why.split(' ').next()?.parse().ok()
 }
 
+/// A file the daemon writes, which moves when the machine is renamed.
+#[derive(Default)]
+pub struct Slot(Mutex<Option<PathBuf>>);
+
+impl Slot {
+    pub fn get(&self) -> Option<PathBuf> {
+        self.0.lock().unwrap().clone()
+    }
+    pub fn set(&self, p: PathBuf) -> Result<(), PathBuf> {
+        *self.0.lock().unwrap() = Some(p);
+        Ok(())
+    }
+}
+
 impl Session {
+    /// The machine's name now.
+    pub fn label(&self) -> String {
+        self.label.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_label(&self, to: &str) {
+        *self.label.lock().unwrap() = to.to_string();
+    }
+
     pub fn new(label: impl Into<String>, policy: PolicyFn, home: PathBuf, notify: bool) -> Arc<Session> {
         Session::with_liveness(label, policy, home, notify, Liveness::default())
     }
 
     pub fn with_liveness(label: impl Into<String>, policy: PolicyFn, home: PathBuf, notify: bool, live: Liveness) -> Arc<Session> {
         Arc::new(Session {
-            label: label.into(),
+            label: Mutex::new(label.into()),
             transport: watch::channel(None).0,
             forwards: Mutex::default(),
             policy,
@@ -601,9 +650,9 @@ impl Session {
             beating: Default::default(),
             ports_live: Default::default(),
             metrics: OnceLock::new(),
-            ports_file: OnceLock::new(),
-            clean_file: OnceLock::new(),
-            state_file: OnceLock::new(),
+            ports_file: Slot::default(),
+            clean_file: Slot::default(),
+            state_file: Slot::default(),
             ports: Mutex::default(),
             eval: tokio::sync::Mutex::new(()),
             timing: Mutex::new(Timing::default()),
@@ -678,7 +727,7 @@ impl Session {
     fn record(&self, mut span: ptxp_api::metrics::Span, ok: bool, error: Option<&str>) {
         if let Some(m) = self.metrics.get() {
             let id = m.id.lock().unwrap().clone();
-            span.on_box(&self.label, &id, m.region.as_deref());
+            span.on_box(&self.label(), &id, m.region.as_deref());
             m.client.record(span.end(ok, error));
         }
     }
@@ -996,7 +1045,7 @@ impl Session {
                 }
                 r = boots.changed() => {
                     if r.is_ok() && pulse.outlived(boots.borrow_and_update().as_deref()) {
-                        return format!("{} restarted (a new boot id on another connection)", self.label);
+                        return format!("{} restarted (a new boot id on another connection)", self.label());
                     }
                 }
                 _ = check.tick() => {
@@ -1043,7 +1092,7 @@ impl Session {
         let mut cur = self.agent_build.lock().unwrap();
         if cur.as_deref() != Some(b.as_str()) {
             let me = ptxp_api::build::Build::this().label();
-            log(&format!("{} runs ptxp {b}{}", self.label, if b == me { String::new() } else { format!(" (this computer: {me})") }));
+            log(&format!("{} runs ptxp {b}{}", self.label(), if b == me { String::new() } else { format!(" (this computer: {me})") }));
             *cur = Some(b);
             drop(cur);
             self.publish();
@@ -1054,14 +1103,14 @@ impl Session {
     fn saw_boot(&self, boot: String) {
         let mut cur = self.boot.lock().unwrap();
         if cur.as_ref().is_some_and(|c| *c != boot && !boot.is_empty()) {
-            log(&format!("{} restarted", self.label));
+            log(&format!("{} restarted", self.label()));
         }
         *cur = Some(boot);
     }
 
     fn on_request(&self, text: String, out: mpsc::UnboundedSender<Message>, bulk: mpsc::UnboundedSender<Message>) {
         let (policy, ports, home) = ((self.policy)(), self.port_map(), self.home.clone());
-        let (sharer, label, notify, recheck) = (self.sharer.get().cloned(), self.label.clone(), self.notify, self.recheck.clone());
+        let (sharer, label, notify, recheck) = (self.sharer.get().cloned(), self.label(), self.notify, self.recheck.clone());
         tokio::spawn(async move {
             let res = match serde_json::from_str::<Request>(&text) {
                 // A share link is minted here, with this computer's login; a
@@ -1331,7 +1380,7 @@ impl Session {
                 tokio::time::sleep(wait).await;
                 let all = std::mem::take(&mut s.ports.lock().unwrap().shifts);
                 if !all.is_empty() {
-                    answer::notify_open(&format!("Platinum · {}: ports shifted", s.label), &all.join("; "), None);
+                    answer::notify_open(&format!("Platinum · {}: ports shifted", s.label()), &all.join("; "), None);
                 }
             });
         }
@@ -1385,7 +1434,7 @@ impl Session {
             })
             .collect();
         let url = rows.iter().find(|r| r.2).map(|(_, l, _)| format!("http://localhost:{l}"));
-        answer::notify_open(&format!("Platinum · {}", self.label), &format!("{} ready", parts.join(", ")), url.as_deref());
+        answer::notify_open(&format!("Platinum · {}", self.label()), &format!("{} ready", parts.join(", ")), url.as_deref());
     }
 
     /// The warnings now: an HTTP app whose pages call a box port that is
@@ -1421,7 +1470,7 @@ impl Session {
         for w in new {
             log(&w.text);
             if self.notify && self.cfg().notify != table::NotifyMode::None {
-                answer::notify_open(&format!("Platinum · {}: port {} is not the box's", self.label, w.port), &w.text, None);
+                answer::notify_open(&format!("Platinum · {}: port {} is not the box's", self.label(), w.port), &w.text, None);
             }
         }
     }
@@ -1468,7 +1517,7 @@ impl Session {
                     old.iter().for_each(JoinHandle::abort);
                     log(&format!("box port {p} is on localhost:{target} now ({target} came free here; it was on localhost:{was})"));
                     if self.notify && cfg.notify != table::NotifyMode::None {
-                        answer::notify_open(&format!("Platinum · {}", self.label), &format!("box :{p} now at localhost:{target}"), None);
+                        answer::notify_open(&format!("Platinum · {}", self.label()), &format!("box :{p} now at localhost:{target}"), None);
                     }
                     self.ports.lock().unwrap().warned.retain(|(_, r)| *r != p);
                     changed = true;
@@ -1514,7 +1563,7 @@ impl Session {
             })
             .collect();
         table::Table {
-            box_name: self.label.clone(),
+            box_name: self.label(),
             running: true,
             connected: self.ports_out.lock().unwrap().is_some(),
             computer: Some(ptxp_api::util::hostname()),
@@ -1524,7 +1573,7 @@ impl Session {
             ignored: st.ignored.clone(),
             warnings,
             remembered: st.remembered.clone(),
-            shares: if self.state_file.get().is_some() { super::share::for_box(&self.label).into_iter().map(|(p, s)| (p, s.url)).collect() } else { BTreeMap::new() },
+            shares: if self.state_file.get().is_some() { super::share::for_box(&self.label()).into_iter().map(|(p, s)| (p, s.url)).collect() } else { BTreeMap::new() },
             competing: self.competing.lock().unwrap().clone(),
             agent_build: self.agent_build.lock().unwrap().clone(),
         }
@@ -1535,7 +1584,7 @@ impl Session {
         if self.state_file.get().is_none() {
             return;
         }
-        let want: Vec<u16> = super::share::for_box(&self.label).into_keys().collect();
+        let want: Vec<u16> = super::share::for_box(&self.label()).into_keys().collect();
         let mut st = self.ports.lock().unwrap();
         if st.relayed.as_ref() == Some(&want) {
             return;
@@ -1553,7 +1602,7 @@ impl Session {
     pub(crate) fn publish(&self) {
         let t = self.table();
         if let Some(p) = self.state_file.get() {
-            let _ = table::write(p, &t);
+            let _ = table::write(&p, &t);
         }
         self.write_ports();
         if let Some(out) = self.ports_out.lock().unwrap().as_ref() {
@@ -1618,7 +1667,7 @@ impl Session {
     fn write_clean(&self, r: &super::cleanup::Record) {
         let Some(p) = self.clean_file.get() else { return };
         if let Ok(t) = serde_json::to_vec(r) {
-            let _ = ptxp_api::config::write_atomic(p, &t, 0o600);
+            let _ = ptxp_api::config::write_atomic(&p, &t, 0o600);
         }
     }
 
@@ -1627,7 +1676,7 @@ impl Session {
         let Some(p) = self.ports_file.get() else { return };
         let m: BTreeMap<String, u16> = self.forwards.lock().unwrap().iter().map(|(k, f)| (k.to_string(), f.local)).collect();
         if let Ok(t) = serde_json::to_vec(&m) {
-            let _ = ptxp_api::config::write_atomic(p, &t, 0o600);
+            let _ = ptxp_api::config::write_atomic(&p, &t, 0o600);
         }
     }
 }
@@ -1705,6 +1754,151 @@ pub(crate) fn close_on_exec_all() {
     }
 }
 
+/// How often the daemon asks the API for its machine's name: a rename made
+/// elsewhere (the web page, another computer, the machine itself) re-keys
+/// the link within this long. `ptxp rename` here asks at once (SIGUSR1).
+const NAME_CHECK: Duration = Duration::from_secs(60);
+
+/// The files this daemon holds under its machine's name.
+pub(crate) struct Keys {
+    pub(crate) lock: Pidlock,
+    pub(crate) endpoint: Option<super::term::Endpoint>,
+}
+
+/// `<dir>/link-<name>.<ext>`: the daemon's files ([`ptxp_api::paths`]'s
+/// `link_*` under the config dir; a test passes its own dir).
+pub(crate) fn at(dir: &Path, name: &str, ext: &str) -> PathBuf {
+    dir.join(format!("link-{name}.{ext}"))
+}
+
+/// The files of `name`'s daemon that move with a rename (the pidfile and
+/// the build are written fresh; the log is the open stdout's, moved).
+const MOVING: [&str; 5] = ["ports", "clean", "json", "log", "id"];
+
+/// The build and the box id for the daemon under `name`.
+fn write_marks(dir: &Path, name: &str, build: Option<&str>, id: &str) {
+    if let Some(b) = build {
+        let _ = ptxp_api::config::write_atomic(&at(dir, name, "build"), b.as_bytes(), 0o600);
+    }
+    let _ = ptxp_api::config::write_atomic(&at(dir, name, "id"), id.as_bytes(), 0o600);
+}
+
+/// The machine is now `to`: the daemon's files under `dir` move to the new
+/// name and the session takes it, while the connections, the forwarded
+/// ports and every open terminal carry on. False when another daemon
+/// already holds `to` (this one then ends; that one serves the machine).
+pub(crate) fn rekey(s: &Session, keys: &Mutex<Keys>, dir: &Path, to: &str, build: Option<&str>, id: &str) -> bool {
+    let from = s.label();
+    if from == to {
+        return true;
+    }
+    // Only the case changed, on a disk that ignores case (macOS): the
+    // files are ours already; each is renamed to the new spelling in place.
+    if from.eq_ignore_ascii_case(to) && same_path(&at(dir, &from, "pid"), &at(dir, to, "pid")) {
+        for ext in MOVING.iter().chain(&["pid", "build", "term"]) {
+            let _ = std::fs::rename(at(dir, &from, ext), at(dir, to, ext));
+        }
+        s.set_label(to);
+        let _ = s.ports_file.set(at(dir, to, "ports"));
+        let _ = s.clean_file.set(at(dir, to, "clean"));
+        let _ = s.state_file.set(at(dir, to, "json"));
+        if let Some(ep) = keys.lock().unwrap().endpoint.as_mut() {
+            ep.set_path(at(dir, to, "term"));
+        }
+        ptxp_api::renamed::follow_in(dir, &from, to);
+        s.publish();
+        log(&format!("{from} is now {to}: the link carries on"));
+        return true;
+    }
+    if running_at(&at(dir, to, "pid")) {
+        log(&format!("{from} is now {to}, and a link for {to} already runs: this one stops"));
+        return false;
+    }
+    // The build first: a window that finds `to` running checks it before
+    // anything else, and would stop a daemon it does not recognise.
+    write_marks(dir, to, build, id);
+    let lock = match Pidlock::acquire(&at(dir, to, "pid")) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            log(&format!("{from} is now {to}, and a link for {to} already runs: this one stops"));
+            return false;
+        }
+        Err(e) => {
+            log(&format!("{from} is now {to}, but its pidfile failed ({e}): the link stays under {from}"));
+            let _ = std::fs::remove_file(at(dir, to, "build"));
+            let _ = std::fs::remove_file(at(dir, to, "id"));
+            return true;
+        }
+    };
+    for ext in MOVING {
+        let a = at(dir, &from, ext);
+        if a.exists() {
+            let _ = std::fs::rename(&a, at(dir, to, ext));
+        }
+    }
+    s.set_label(to);
+    let _ = s.ports_file.set(at(dir, to, "ports"));
+    let _ = s.clean_file.set(at(dir, to, "clean"));
+    let _ = s.state_file.set(at(dir, to, "json"));
+    {
+        let mut k = keys.lock().unwrap();
+        if let Some(ep) = k.endpoint.as_mut() {
+            if let Err(e) = ep.move_to(at(dir, to, "term")) {
+                log(&format!("the terminal endpoint did not move ({e}): new windows use the platform's terminal"));
+            }
+        }
+        // The old pidfile goes with the old lock.
+        drop(std::mem::replace(&mut k.lock, lock));
+    }
+    let _ = std::fs::remove_file(at(dir, &from, "build"));
+    write_marks(dir, to, build, id);
+    ptxp_api::renamed::follow_in(dir, &from, to);
+    s.publish();
+    let open = s.terms.open();
+    log(&format!("{from} is now {to}: the link carries on (its forwarded ports and {open} open terminal(s) stay)"));
+    true
+}
+
+/// Asks the running daemon for `from` to look up its machine's name now
+/// (after `ptxp rename`): it re-keys itself without dropping anything.
+/// False when none runs, or it is another build (whose SIGUSR1 would end
+/// it): the caller restarts it instead.
+pub fn ask_rekey(from: &str) -> bool {
+    let pidfile = ptxp_api::paths::link_pid(from);
+    if !running_at(&pidfile) || !is_current(from) {
+        return false;
+    }
+    let Some(pid) = std::fs::read_to_string(&pidfile).ok().and_then(|p| p.trim().parse::<libc::pid_t>().ok()).filter(|p| *p > 1) else { return false };
+    // SAFETY: plain syscall.
+    unsafe { libc::kill(pid, libc::SIGUSR1) == 0 }
+}
+
+/// Waits up to `wait` for a daemon to run under `name`.
+pub fn wait_running(name: &str, wait: Duration) -> bool {
+    let until = Instant::now() + wait;
+    loop {
+        if running(name) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A daemon running under another name for the sandbox `id` (the machine
+/// was renamed and it has not re-keyed yet): its name.
+pub fn serving_elsewhere(id: &str, except: &str) -> Option<String> {
+    let rd = std::fs::read_dir(ptxp_api::paths::config_dir()).ok()?;
+    rd.flatten().find_map(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let name = n.strip_prefix("link-")?.strip_suffix(".id")?.to_string();
+        let same = std::fs::read_to_string(e.path()).ok().is_some_and(|v| v.trim() == id);
+        (same && name != except && running(&name)).then_some(name)
+    })
+}
+
 /// Run until killed: write the pidfile, keep /ports and /link connected
 /// (each reconnects on its own with backoff; a 401/403/404 re-prepares),
 /// bind every box port on 127.0.0.1 and ::1 (same port, else the next
@@ -1712,22 +1906,25 @@ pub(crate) fn close_on_exec_all() {
 ///
 /// A box that went to sleep is not woken (that would keep it up forever):
 /// the daemon waits for it to run again (the next attach wakes it). A
-/// deleted box ends the daemon.
+/// deleted box ends the daemon. A renamed box keeps its link: the daemon
+/// re-keys its files under the new name ([`rekey`]).
 pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     if ptxp_api::spec::on_machine() {
         log(&format!("the link to {} does not run here: {}", b.name, ptxp_api::spec::on_machine_text()));
         return Err(CliError::new(ptxp_api::spec::on_machine_text()).code(2).into());
     }
-    let Some(_lock) = Pidlock::acquire(&ptxp_api::paths::link_pid(&b.name))? else {
+    let Some(lock) = Pidlock::acquire(&ptxp_api::paths::link_pid(&b.name))? else {
         log(&format!("the link to {} is already running", b.name));
         return Ok(());
     };
+    // Before the build is written: `ptxp rename` signals only a daemon of
+    // this build, and a SIGUSR1 with no handler would end it.
+    let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
     // The build this daemon is, for `ensure` to compare against.
     let exe = std::env::current_exe().ok();
     let started_as = exe.as_deref().and_then(build_id_of);
-    if let Some(id) = &started_as {
-        let _ = ptxp_api::config::write_atomic(&build_file(&b.name), id.as_bytes(), 0o600);
-    }
+    let dir = ptxp_api::paths::config_dir();
+    write_marks(&dir, &b.name, started_as.as_deref(), &b.id);
     let home = ptxp_api::paths::home();
     let s = Session::new(b.name.clone(), Arc::new(policy::read), home, true);
     let _ = s.metrics.set(Metrics { client: ctx.client.clone(), id: Mutex::new(b.id.clone()), region: b.region.clone() });
@@ -1741,10 +1938,12 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     let _ = s.state_file.set(tpath);
     s.set_config(Arc::new(table::read_config));
     {
-        let (c, name) = (ctx.clone(), b.name.clone());
+        let (c, sess) = (ctx.clone(), Arc::downgrade(&s));
         let f: ShareFn = Arc::new(move |port, ttl| {
-            let (c, name) = (c.clone(), name.clone());
+            let (c, sess) = (c.clone(), sess.clone());
             Box::pin(async move {
+                // The name now: the machine may have been renamed since.
+                let name = sess.upgrade().map(|s| s.label()).ok_or("the link stopped")?;
                 let b = boxes::must(&c, Some(&name)).await.map_err(|e| e.to_string())?;
                 let sh = super::share::share(&c, &b, port, false, ttl).await.map_err(|e| format!("{e:#}"))?;
                 Ok(serde_json::json!({ "url": sh.url, "expires": sh.expires, "public": false }))
@@ -1756,7 +1955,7 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     log(&format!("link to {} ({})", b.name, b.id));
     let mut channels = s.spawn_channels();
     // Terminals over the link (term.rs); attach uses the platform's without it.
-    let _endpoint = match super::term::bind(&ptxp_api::paths::link_term(&b.name)).await {
+    let endpoint = match super::term::bind(&ptxp_api::paths::link_term(&b.name)).await {
         Ok((l, token, ep)) => {
             channels.push(tokio::spawn(super::term::serve(s.clone(), l, token)));
             Some(ep)
@@ -1766,8 +1965,10 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
             None
         }
     };
+    let keys = Mutex::new(Keys { lock, endpoint });
+    // The sandbox behind the name (a first `ptxp save` replaces it).
+    let id = Mutex::new(b.id.clone());
 
-    let mut id = b.id.clone();
     let preparer = async {
         let mut rx = s.transport.subscribe();
         let mut waiting_for: Option<BoxState> = None;
@@ -1776,26 +1977,31 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
             let _ = rx.wait_for(Option::is_none).await;
             let mut tries = 0u32;
             loop {
-                let b = match boxes::get(ctx, &id).await {
+                let cur = id.lock().unwrap().clone();
+                let b = match boxes::get(ctx, &cur).await {
                     // The box by its name: a first `ptxp save` replaces the
                     // sandbox under it. Gone only when no box has the name.
-                    Err(e) if e.is_not_found() => match boxes::find(ctx, Some(&s.label)).await {
-                        Ok(Some(nb)) if nb.name == s.label && nb.id != id => {
-                            log(&format!("{} is now {}", s.label, nb.id));
-                            id = nb.id.clone();
-                            if let Some(m) = s.metrics.get() {
-                                *m.id.lock().unwrap() = nb.id.clone();
+                    Err(e) if e.is_not_found() => {
+                        let label = s.label();
+                        match boxes::find(ctx, Some(&label)).await {
+                            Ok(Some(nb)) if nb.name == label && nb.id != cur => {
+                                log(&format!("{label} is now {}", nb.id));
+                                *id.lock().unwrap() = nb.id.clone();
+                                write_marks(&dir, &label, None, &nb.id);
+                                if let Some(m) = s.metrics.get() {
+                                    *m.id.lock().unwrap() = nb.id.clone();
+                                }
+                                continue;
                             }
-                            continue;
+                            Ok(_) => return anyhow::Ok(()),
+                            Err(e) => {
+                                log(&format!("link: {e}"));
+                                tries += 1;
+                                tokio::time::sleep(backoff(tries, 1000, Duration::from_secs(30))).await;
+                                continue;
+                            }
                         }
-                        Ok(_) => return anyhow::Ok(()),
-                        Err(e) => {
-                            log(&format!("link: {e}"));
-                            tries += 1;
-                            tokio::time::sleep(backoff(tries, 1000, Duration::from_secs(30))).await;
-                            continue;
-                        }
-                    },
+                    }
                     Err(e) => {
                         log(&format!("link: {e}"));
                         tries += 1;
@@ -1838,6 +2044,45 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
             }
         }
     };
+    // The machine's name, looked up every NAME_CHECK and at once on SIGUSR1
+    // (`ptxp rename` here). Ends only when another daemon holds the new name.
+    let renamer = async {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + NAME_CHECK, NAME_CHECK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let asked = tokio::select! {
+                _ = usr1.recv() => true,
+                _ = tick.tick() => false,
+            };
+            // Asked: the rename was just made; a read may lag it for a moment.
+            for attempt in 0..if asked { 6 } else { 1 } {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                let cur = id.lock().unwrap().clone();
+                match boxes::get(ctx, &cur).await {
+                    Ok(nb) if !nb.name.is_empty() && nb.name != s.label() => {
+                        let from = s.label();
+                        if !rekey(&s, &keys, &dir, &nb.name, started_as.as_deref(), &cur) {
+                            return;
+                        }
+                        // The machine takes its name too (a rename on the web
+                        // page or another computer never reached it).
+                        if nb.state == BoxState::Running {
+                            let script = ptxp_api::renamed::on_box_script(&from, &nb.name);
+                            if let Err(e) = ptxp_api::exec::exec(ctx, &nb, &script, Duration::from_secs(20)).await {
+                                log(&format!("{} did not take its new name now ({e}): it does when the link next prepares", nb.name));
+                            }
+                        }
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) if asked => log(&format!("the machine's name: {e}")),
+                    Err(_) => {}
+                }
+            }
+        }
+    };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     // The daily update check (`ptxp update --auto`, its own process): a
@@ -1867,35 +2112,51 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     };
     let (gone, reexec) = tokio::select! {
         r = preparer => { r?; (true, false) }
+        _ = renamer => (false, false),
         _ = term.recv() => (false, false),
         _ = tokio::signal::ctrl_c() => (false, false),
         _ = async { loop { hup.recv().await; } } => (false, false),
         _ = replaced => (false, true),
     };
+    let name = s.label();
     if gone {
-        log(&format!("{} is gone: the link stops", b.name));
+        log(&format!("{name} is gone: the link stops"));
     }
     // Open terminals first, each told why (attach reconnects at once, to the
     // new build's endpoint): nothing is left to an exec to tear down.
-    let why = if reexec { format!("the link to {} restarts as a new build", b.name) } else { format!("the link to {} stopped", b.name) };
+    let why = if reexec { format!("the link to {name} restarts as a new build") } else { format!("the link to {name} stopped") };
     if s.terms.open() > 0 {
         log(&format!("ending {} open terminal(s): {why}", s.terms.open()));
     }
     s.terms.close_all(&why, Duration::from_secs(2)).await;
     channels.iter().for_each(JoinHandle::abort);
     s.stop_all();
+    let keys = keys.into_inner().unwrap_or_else(|e| e.into_inner());
+    drop(keys.endpoint);
+    let _ = std::fs::remove_file(ptxp_api::paths::link_id(&name));
+    let _ = std::fs::remove_file(build_file(&name));
     if reexec {
         log("this binary was replaced: the new build takes over");
-        drop(_lock);
-        let _ = std::fs::remove_file(build_file(&b.name));
+        drop(keys.lock);
         if let Some(e) = &exe {
             use std::os::unix::process::CommandExt;
             // No socket of this process survives into the new build, where
             // nothing would read it (a window on it would wait forever).
             close_on_exec_all();
-            let err = std::process::Command::new(e).args(std::env::args_os().skip(1)).exec();
+            let err = std::process::Command::new(e).args(reexec_args(std::env::args_os().skip(1).collect(), &b.name, &name)).exec();
             log(&format!("restarting as the new build failed: {err}"));
         }
     }
     Ok(())
+}
+
+/// The daemon's arguments for its new build, under the name it has now
+/// (`link <old> --daemon` → `link <new> --daemon` after a rename).
+pub(crate) fn reexec_args(mut args: Vec<std::ffi::OsString>, started: &str, now: &str) -> Vec<std::ffi::OsString> {
+    if let Some(i) = args.iter().position(|a| a == "link") {
+        if let Some(a) = args.get_mut(i + 1).filter(|a| *a == started) {
+            *a = now.into();
+        }
+    }
+    args
 }

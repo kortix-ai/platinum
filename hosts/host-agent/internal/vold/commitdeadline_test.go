@@ -6,9 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // slowStore stores each block after delay, the way a busy bucket does; hang
@@ -171,5 +174,108 @@ func TestLongCommitAlertsWhileItRuns(t *testing.T) {
 	}
 	if m.Stats().Unflushed {
 		t.Fatalf("the mount stayed unflushed after the commit landed")
+	}
+}
+
+// localIndex builds an index for run, reporting progress every step while
+// report is set, the way an index that reads only local state (a warm full
+// rescan, a first full index) does; forever runs until the try ends.
+type localIndex struct {
+	fakeIndex
+	run, step time.Duration
+	report    bool
+	forever   bool
+}
+
+func (x localIndex) Build(ctx context.Context, r IndexReq) (IndexResult, error) {
+	t := time.NewTicker(x.step)
+	defer t.Stop()
+	end := time.After(x.run)
+	if x.forever {
+		end = nil
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return IndexResult{}, ctx.Err()
+		case <-end:
+			return x.fakeIndex.Build(ctx, r)
+		case <-t.C:
+			if x.report {
+				volimg.Progressed(ctx)
+			}
+		}
+	}
+}
+
+func localIndexMount(t *testing.T, x localIndex, limit time.Duration) (*Mount, *fastCP) {
+	t.Helper()
+	m, cp := deadlineMount(t, 2, &slowStore{}, 200*time.Millisecond, limit)
+	m.d.cfg.Progress = volimg.WithProgress
+	x.fakeIndex = fakeIndex{pageBytes: 64}
+	m.d.cfg.Index = x
+	return m, cp
+}
+
+// A stage that asks the store nothing but reports the local work it does
+// outlasts the stall window and lands; the same stage reporting nothing is
+// cut at the window, and the error names the stage it stopped in.
+func TestLocalWorkCountsAsCommitProgress(t *testing.T) {
+	m, cp := localIndexMount(t, localIndex{run: time.Second, step: 50 * time.Millisecond, report: true}, 10*time.Second)
+	took, err := commitOnce(t, m)
+	if err != nil {
+		t.Fatalf("an index reporting progress every 50 ms failed after %s: %v", took.Round(time.Millisecond), err)
+	}
+	if took < time.Second {
+		t.Fatalf("the commit took %s, less than its index: the test proves nothing", took)
+	}
+	cp.mu.Lock()
+	if len(cp.reqs) != 1 {
+		t.Errorf("submits=%d, want 1", len(cp.reqs))
+	}
+	cp.mu.Unlock()
+
+	m, _ = localIndexMount(t, localIndex{run: time.Second, step: 50 * time.Millisecond}, 10*time.Second)
+	took, err = commitOnce(t, m)
+	if !errors.Is(err, errCommitStalled) {
+		t.Fatalf("err = %v after %s, want the stalled cause", err, took.Round(time.Millisecond))
+	}
+	if !strings.Contains(err.Error(), "no progress in index for ") {
+		t.Fatalf("the stall does not name its stage: %v", err)
+	}
+	if took > 900*time.Millisecond {
+		t.Fatalf("a silent index held the try for %s", took)
+	}
+}
+
+// A stage that reports progress forever still ends at the cap, and frees
+// commitMu with it.
+func TestLocalWorkStillEndsAtTheCap(t *testing.T) {
+	m, _ := localIndexMount(t, localIndex{step: 50 * time.Millisecond, report: true, forever: true}, 600*time.Millisecond)
+	took, err := commitOnce(t, m)
+	if !errors.Is(err, errCommitCap) {
+		t.Fatalf("err = %v after %s, want the cap's cause", err, took.Round(time.Millisecond))
+	}
+	if took > 2*time.Second {
+		t.Fatalf("the cap of %s held for %s", commitCap, took)
+	}
+	deadline := time.Now().Add(time.Second)
+	for !m.commitMu.TryLock() {
+		if time.Now().After(deadline) {
+			t.Fatal("commitMu still held a second after the try ran out of time")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	m.commitMu.Unlock()
+}
+
+// A pack a try reuses is trusted for up to volimg.PackTrustedFor and the
+// head CAS lands up to commitCap later: together they must stay inside the
+// sweep's trash window, or a reused pack could be gone by the time the
+// commit that names it lands.
+func TestCommitCapKeepsTheGCMargin(t *testing.T) {
+	if sum := volimg.PackTrustedFor + commitCap; sum >= gcTrashFloor {
+		t.Fatalf("a pack trusted for %s plus a try of up to %s is %s, not inside the %s trash window",
+			volimg.PackTrustedFor, commitCap, sum, gcTrashFloor)
 	}
 }

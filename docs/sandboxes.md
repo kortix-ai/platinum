@@ -54,7 +54,7 @@ Common create fields:
 | `pool_fallback` | `any` | With `pool`: `any` places on the general fleet when the pool has no room, `none` fails with the usual `503 no capacity`. The sandbox reports where it landed as `placedPool` (`placed_pool` on the create response) — `pool: "fast"` with `placedPool: "general"` is a spillover. |
 | `runtime` | `microvm` | Execution backend. See [Runtimes](runtimes.md). |
 | `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB), echoed back on reads. |
-| `backup_interval_min` | `60` | Automatic recovery-backup interval. Set `0` for disposable workloads that should not receive periodic backups. This is independent of stop/archive/delete timers. |
+| `backup_interval_min` | `60` | Automatic recovery-backup interval. Set `0` for disposable workloads that should not receive periodic backups. This is independent of stop/archive/delete timers. Automatic backups run only while the sandbox is running, cover the root disk only (no memory), and keep one copy that each backup overwrites. See [what a backup protects](snapshots.md#know-what-a-backup-protects). |
 
 The create body also accepts `ssh_keys` ([Terminal](terminal.md)) and `gpus`. Full options, with types and validation rules, are in the reference for your surface:
 
@@ -351,6 +351,8 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Au
 
 A start that must copy the snapshot to another host can take longer than one request. It answers `202` with `code: "relocating"` and finishes in the background. Poll `state` or call `/start` again: the call joins the copy in flight.
 
+A stop answers before its snapshot has finished copying off the host. Until that copy completes, the sandbox can start only on its own host. If that host is lost first, `/start` answers `503` with `code: "relocation_snapshot_unavailable"`. `POST /restore-from-backup` then boots the sandbox's last backup (disk only) on another host, if it has one. See [what a backup protects](snapshots.md#know-what-a-backup-protects).
+
 A wait that runs out before the target state is never a `200`. `/start` or `/resume` with `?wait_for_state=running`, and `/stop` or `/pause` with `?wait_for_state=stopped`, answer `202` with `wait_timed_out: true`, `Retry-After: 5` and the state the sandbox is still in (`starting`, `stopping`). Call again, or poll `state`. A call without `wait_for_state` answers as before.
 
 When a committed readiness notification arrives during a state read, the wait rechecks the state before sleeping again, even when notifications share a wall-clock tick. Rechecks keep the original deadline; backstop polling still covers other writers and lost notifications.
@@ -366,6 +368,24 @@ Starting a stopped sandbox while its host is busy. A `/start` of a box that alre
 A start the queue cannot admit is relocated through its S3 stop-snapshot when that is safe (`placement.start_relocate_on_capacity`). Otherwise it answers `503` with `code: "capacity"`, `Retry-After: 5`, `reason: "start_queue_timeout"` or `"start_queue_full"`, and `queued_ms`. The box stays `stopped`, so call again after `Retry-After`. Creates are not queued.
 
 Create follows the same rule. `POST /v1/sandboxes` with `?wait_for_state=running` or `"wait": true` whose wait runs out while the sandbox is still `provisioning` answers `202` with `wait_timed_out: true` and `Retry-After: 5`, not `201`. The body names the sandbox, so poll it by `id` and do not create it again. A create that did not ask to wait answers `201` as before. The E2B-compatible create, whose `Sandbox.create()` promises a ready sandbox, answers a retryable `503 sandbox_not_ready` in that case and deletes the sandbox it made.
+
+### What a stop saved
+
+`stop` saves memory where it can. Sometimes the host can save only the disk: for example a guest that stopped responding, a guest filesystem that would not freeze, a host low on disk, or a sandbox that was itself resumed moments ago and whose memory had not finished loading. The stop still succeeds, and says so:
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `memory_saved` | `true` | The stop saved memory. The next start resumes processes and memory as they were. |
+| | `false` | The stop saved only the disk. Files are intact. **The next start cold-boots it: every process, and anything held only in memory, is gone.** |
+| | `null` | Unknown: the sandbox has not stopped since it last ran, or its host does not report it yet. |
+
+`memory_saved` is on `GET /v1/sandboxes/:id` and every sandbox in `GET /v1/sandboxes` for the latest stop, and goes back to `null` when the sandbox runs again. `/stop` and `/pause` with `?wait_for_state=stopped` carry it for their own stop once the answer is `stopped`, and so does the `sandbox.state_updated` [webhook](webhooks.md) for a stop. Sandboxes that boot from a volume (`root_volume`) never save memory, so their stops are always `false`. The latest value is also kept on the sandbox as `metadata.last_stop`.
+
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Authorization: Bearer $PT_TOKEN"
+# {"id":"sbx_01K…","state":"stopped","memory_saved":false}
+# memory_saved=false: the next start cold-boots; plan to restart what the sandbox runs
+```
 
 ### What a start restored
 

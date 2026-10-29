@@ -618,7 +618,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<i32> {
 async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
     match cmd {
         Command::Status { wide, all, machines } => status(g, wide, all, machines).await,
-        Command::Rename { from, to } => crate::handles::rename(g, &from, &to).await,
+        Command::Rename { first, second } => crate::handles::rename(g, &first, second.as_deref()).await,
         Command::Retire { name, yes } => crate::handles::retire(g, &name, yes).await,
         Command::Repoint { name, to, yes } => crate::handles::repoint(g, &name, &to, yes).await,
         Command::Cleanup(a) => crate::cleanup::run(g, a).await,
