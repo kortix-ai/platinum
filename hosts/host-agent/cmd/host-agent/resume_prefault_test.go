@@ -35,6 +35,31 @@ func TestMemAvailableBytesUnreadable(t *testing.T) {
 	}
 }
 
+// The index walk budget is sized from MemTotal; an unreadable or odd
+// meminfo reads 0 (the budget then stays at its floor).
+func TestMemTotalBytes(t *testing.T) {
+	orig := meminfoPath
+	t.Cleanup(func() { meminfoPath = orig })
+	dir := t.TempDir()
+	meminfoPath = filepath.Join(dir, "no-such-file")
+	if got := memTotalBytes(); got != 0 {
+		t.Fatalf("unreadable: %d", got)
+	}
+	meminfoPath = filepath.Join(dir, "meminfo")
+	for text, want := range map[string]int64{
+		"MemTotal:       395575156 kB\nMemAvailable:    104857600 kB\n": 395575156 * 1024,
+		"MemFree: 50 kB\n": 0,
+		"":                 0,
+	} {
+		if err := os.WriteFile(meminfoPath, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := memTotalBytes(); got != want {
+			t.Fatalf("memTotalBytes(%q) = %d, want %d", text, got, want)
+		}
+	}
+}
+
 func TestReadaheadBudget(t *testing.T) {
 	const gib = int64(1) << 30
 	cases := []struct {

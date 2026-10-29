@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -148,5 +149,55 @@ func TestPathBudget(t *testing.T) {
 	}
 	if !errors.Is(err, ErrWalkTooLarge) {
 		t.Fatalf("budget: %v", err)
+	}
+}
+
+// The budget is what a walk holds, not its path bytes: every kept path pays
+// for its entry too, so a tree of many short paths stops as early as its
+// memory says. Fits only checks the length; nothing is charged until a path
+// is kept.
+func TestPathBudgetChargesKeptPaths(t *testing.T) {
+	b := &PathBudget{limit: 3 * walkCost(len("d/f"))}
+	for i := 0; i < 100; i++ {
+		if !b.Fits("d", "f") {
+			t.Fatal("a short path does not fit")
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if p, ok, err := b.Join("d", "f"); err != nil || !ok || p != "d/f" {
+			t.Fatalf("join %d: %q %v %v", i, p, ok, err)
+		}
+	}
+	if _, _, err := b.Join("d", "f"); !errors.Is(err, ErrWalkTooLarge) {
+		t.Fatalf("fourth path: %v", err)
+	}
+	if b.Fits(strings.Repeat("d", MaxPathLen), "f") || b.Skipped != 1 {
+		t.Fatalf("an over-long path fits (skipped %d)", b.Skipped)
+	}
+}
+
+// A host's budget follows its memory: an eighth of it, never under the
+// floor. Five million paths of 200 bytes fit the floor; a 377 GiB host
+// holds over 25 million.
+func TestWalkBudgetFollowsMemory(t *testing.T) {
+	t.Cleanup(func() { SetMaxWalkBytes(0) })
+	if n := SetWalkMemory(0); n != MinWalkBytes || MaxWalkBytes() != MinWalkBytes {
+		t.Fatalf("unknown memory: %d", n)
+	}
+	if n := SetWalkMemory(16 << 30); n != MinWalkBytes {
+		t.Fatalf("16 GiB host: %d", n)
+	}
+	if n := SetWalkMemory(377 << 30); n != (377<<30)/8 || NewPathBudget().limit != n {
+		t.Fatalf("377 GiB host: %d", n)
+	}
+	if got := MinWalkBytes / walkCost(200); got < 5_000_000 {
+		t.Fatalf("the floor holds %d paths of 200 bytes", got)
+	}
+	if got := MaxWalkBytes() / walkCost(200); got < 25_000_000 {
+		t.Fatalf("a 377 GiB host holds %d paths of 200 bytes", got)
+	}
+	SetMaxWalkBytes(0)
+	if MaxWalkBytes() != MinWalkBytes {
+		t.Fatal("reset")
 	}
 }

@@ -189,6 +189,9 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	}
 	for i, pe := range stayed {
 		if changed[i] {
+			if err := d.paths.Charge(len(pe.path)); err != nil {
+				return nil, st, err
+			}
 			d.put(pe.path, pe.e)
 		}
 	}
@@ -348,18 +351,20 @@ func (d *deltaRun) rescan(dir string, ino uint32) error {
 			return err
 		}
 		if !ok || !self.SameContent(old) {
+			if err := d.paths.Charge(len(dir)); err != nil {
+				return err
+			}
 			d.put(dir, self)
 		}
 	}
+	// Only the children that changed are kept, and charged: an unchanged
+	// child is compared at its base path, never built. A directory of a
+	// million files rescanned for one new file costs the one.
 	seen := make(map[string]bool, len(cur))
 	var fresh []DirEnt
 	for _, de := range cur {
 		seen[de.Name] = true
-		p, ok, err := d.paths.Join(dir, de.Name)
-		if err != nil {
-			return err
-		}
-		if !ok {
+		if !d.paths.Fits(dir, de.Name) {
 			continue // too long for the index, which never held it
 		}
 		old := byName[de.Name]
@@ -367,13 +372,16 @@ func (d *deltaRun) rescan(dir string, ino uint32) error {
 		if old != nil && uint64(de.Ino) == old.Ino && (!known || (e != nil && e.Igen == old.Igen)) {
 			// The same object. The inode itself may still have changed.
 			if known && e != nil && !e.SameContent(old) {
-				d.put(p, e)
+				if err := d.paths.Charge(len(old.Path)); err != nil {
+					return err
+				}
+				d.put(old.Path, e)
 			}
 			continue
 		}
 		if old != nil {
-			// Replaced: whatever the base had below p is gone.
-			if err := d.delTree(p); err != nil {
+			// Replaced: whatever the base had below it is gone.
+			if err := d.delTree(old.Path); err != nil {
 				return err
 			}
 		}

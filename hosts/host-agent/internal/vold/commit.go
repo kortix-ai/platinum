@@ -2456,7 +2456,7 @@ func (m *Mount) loop() {
 			// retrying at the backoff; the control plane holds the mount
 			// unflushed, so the sandbox's next start waits for them rather
 			// than boot without them. Said once, loudly: an operator raises
-			// the walk budget (PT_VOL_WALK_MAX_PATH_MIB) or rescues them.
+			// the walk budget (PT_VOL_WALK_MAX_MIB) or rescues them.
 			st := m.snapshotState()
 			m.d.alert("vold.mount_stranded", fmt.Errorf("a closed volume mount holds writes no commit can save (tree too large to index); they are kept on this host and retried: %w", err),
 				map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation), "lastCommitId": st.LastCommitID, "dir": m.dir})
