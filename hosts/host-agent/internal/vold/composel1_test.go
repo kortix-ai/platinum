@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -265,10 +266,12 @@ func TestComposeL1WholeBlockFormats(t *testing.T) {
 	}
 }
 
-// reflinkDir skips the test unless dir's filesystem can reflink (XFS with
-// reflink=1: run with TMPDIR there).
-func reflinkDir(t *testing.T, dir string) {
+// reflinkDir skips the test unless the filesystem of $TMPDIR can reflink
+// (XFS with reflink=1: run with TMPDIR there). Its probe files go in a test
+// temp dir.
+func reflinkDir(t *testing.T) {
 	t.Helper()
+	dir := t.TempDir()
 	a, err := os.Create(filepath.Join(dir, "probe-a"))
 	if err != nil {
 		t.Fatal(err)
@@ -283,7 +286,140 @@ func reflinkDir(t *testing.T, dir string) {
 	}
 	defer b.Close()
 	if err := cloneRange(b, a, 0, 64<<10); err != nil {
-		t.Skipf("no reflink in %s (%v); set TMPDIR to an XFS reflink=1 directory", dir, err)
+		t.Skipf("no reflink in %s (%v); set TMPDIR to an XFS reflink=1 directory", os.TempDir(), err)
+	}
+}
+
+// copyClone stands in for a reflink on any filesystem: it copies the range.
+// It counts the clones and the most ever in flight at once.
+type copyClone struct {
+	n, inflight, maxInflight atomic.Int64
+}
+
+func (c *copyClone) clone(dst, src *os.File, off, n int64) error {
+	c.n.Add(1)
+	in := c.inflight.Add(1)
+	defer c.inflight.Add(-1)
+	for {
+		mx := c.maxInflight.Load()
+		if in <= mx || c.maxInflight.CompareAndSwap(mx, in) {
+			break
+		}
+	}
+	time.Sleep(2 * time.Millisecond) // long enough for the workers to overlap
+	b := make([]byte, n)
+	if _, err := src.ReadAt(b, off); err != nil {
+		return err
+	}
+	_, err := dst.WriteAt(b, 0)
+	return err
+}
+
+// The clones of one commit run one at a time (each holds the overlay's
+// inode lock, and readers of the epoch queue behind them), and stop at
+// half of L1: the whole blocks past the cap are neither cloned nor copied,
+// so one epoch does not evict the rest of the cache.
+func TestChunkedComposeL1CloneCap(t *testing.T) {
+	const size = 12 * BlockSize
+	ms := volimg.NewMemStore()
+	m, _ := budgetMount(t, size, 8, true, &testChunker{st: ms}, ms) // clone cap 4, copy budget 2
+	m.d.cfg.Parallelism = 8
+	m.d.raSem = nil
+	var c copyClone
+	m.d.l1.clone = c.clone
+	model, whole := commitModel(t, m, size, 18)
+	e := takeEpoch(t, m)
+	if _, err := m.commitEpoch(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	if n := c.n.Load(); n != 4 {
+		t.Fatalf("%d blocks cloned, want the cap of 4", n)
+	}
+	if n := c.maxInflight.Load(); n != 1 {
+		t.Fatalf("%d clones in flight at once, want 1", n)
+	}
+	if n := e.l1Kept.Load(); n != 3 {
+		t.Fatalf("%d copies counted against the budget, want the 3 not written whole", n)
+	}
+	if w, other := inL1(m, whole); w != 4 || other != 3 {
+		t.Fatalf("in L1: %d whole, %d not; want 4 and 3", w, other)
+	}
+	readBack(t, m, model)
+}
+
+// A whole block whose overlay range is in too many extents is copied
+// against the budget, not cloned: a clone costs time per extent, all of it
+// holding the overlay's lock.
+func TestChunkedComposeL1Fragmented(t *testing.T) {
+	const size = 12 * BlockSize
+	ms := volimg.NewMemStore()
+	m, st := budgetMount(t, size, 32, true, &testChunker{st: ms}, ms) // copy budget 8, clone cap 16
+	m.d.raSem = nil
+	var c copyClone
+	m.d.l1.clone = c.clone
+	frag := map[int64]bool{3: true, 4: true}
+	m.d.l1.extents = func(f *os.File, off, n int64, max int) (int, error) {
+		if frag[off/BlockSize] {
+			return max, nil
+		}
+		return 1, nil
+	}
+	model, whole := commitModel(t, m, size, 19)
+	e := takeEpoch(t, m)
+	if _, err := m.commitEpoch(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	if n := c.n.Load(); n != 5 {
+		t.Fatalf("%d blocks cloned, want the 5 whole ones not fragmented", n)
+	}
+	if n := e.l1Kept.Load(); n != 5 {
+		t.Fatalf("%d copies counted against the budget, want 3 not whole and 2 fragmented", n)
+	}
+	if w, other := inL1(m, whole); w != 7 || other != 3 {
+		t.Fatalf("in L1: %d whole, %d not; want 7 and 3", w, other)
+	}
+	st.gets.Store(0)
+	readBack(t, m, model)
+	if n := st.gets.Load(); n != 0 {
+		t.Fatalf("reading the image took %d store reads", n)
+	}
+}
+
+// rangeExtents sees a block written in one go as one extent, and one
+// written 4 KiB at a time backwards, with writeback in between, as more
+// than cloneMaxExtents.
+func TestRangeExtents(t *testing.T) {
+	reflinkDir(t)
+	f, err := os.Create(filepath.Join(t.TempDir(), "ovl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	b := make([]byte, BlockSize)
+	rand.New(rand.NewSource(20)).Read(b)
+	if _, err := f.WriteAt(b, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Sized first: a write inside the file gets no preallocation past it.
+	if err := f.Truncate(2 * BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := rangeExtents(f, 0, BlockSize, cloneMaxExtents+1); err != nil || n > cloneMaxExtents {
+		t.Fatalf("one write: %d extents, %v", n, err)
+	}
+	for u := int64(unitsPerBlock - 1); u >= 0; u-- {
+		if _, err := f.WriteAt(b[u*UnitSize:(u+1)*UnitSize], BlockSize+u*UnitSize); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Fdatasync(int(f.Fd())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := rangeExtents(f, BlockSize, BlockSize, cloneMaxExtents+1); err != nil || n <= cloneMaxExtents {
+		t.Fatalf("4 KiB writes backwards: %d extents, %v", n, err)
 	}
 }
 
@@ -291,7 +427,7 @@ func reflinkDir(t *testing.T, dir string) {
 // copy budget, and copies the rest: the next reads take nothing from the
 // store, and no whole block counts against the budget.
 func TestChunkedComposeL1Reflink(t *testing.T) {
-	reflinkDir(t, os.TempDir())
+	reflinkDir(t)
 	const size = 12 * BlockSize
 	ms := volimg.NewMemStore()
 	m, st := budgetMount(t, size, 16, true, &testChunker{st: ms}, ms) // copy budget: 4 blocks
@@ -326,8 +462,8 @@ func TestChunkedComposeL1Reflink(t *testing.T) {
 // the source afterwards: overwritten in place, punched, truncated, removed
 // and its number reused.
 func TestL1InsertCloneCopyOnWrite(t *testing.T) {
+	reflinkDir(t)
 	dir := t.TempDir()
-	reflinkDir(t, dir)
 	l1, err := NewL1(filepath.Join(dir, "l1"), 0)
 	if err != nil {
 		t.Fatal(err)

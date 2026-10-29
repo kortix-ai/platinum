@@ -8,9 +8,39 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
+
+// fsIocFiemap is FS_IOC_FIEMAP, _IOWR('f', 11, struct fiemap).
+const fsIocFiemap = 0xc020660b
+
+// fiemapReq is struct fiemap with room for cloneMaxExtents+1 extents.
+type fiemapReq struct {
+	start, length                  uint64
+	flags, mapped, count, reserved uint32
+	extents                        [cloneMaxExtents + 1]struct {
+		logical, physical, length uint64
+		reserved64                [2]uint64
+		flags                     uint32
+		reserved                  [3]uint32
+	}
+}
+
+// rangeExtents counts the extents f's range [off, off+n) is in, up to max
+// (at most cloneMaxExtents+1), delayed-allocation ones included. It does
+// not write anything back (no FIEMAP_FLAG_SYNC), and on XFS it takes the
+// inode's lock shared only.
+func rangeExtents(f *os.File, off, n int64, max int) (int, error) {
+	var req fiemapReq
+	req.start, req.length = uint64(off), uint64(n)
+	req.count = uint32(min(max, len(req.extents)))
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), fsIocFiemap, uintptr(unsafe.Pointer(&req))); errno != 0 {
+		return 0, errno
+	}
+	return int(req.mapped), nil
+}
 
 // cloneRange points dst's first n bytes at src's extents from off
 // (FICLONERANGE). On XFS with reflink=1 it is a metadata update: no data is

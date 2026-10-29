@@ -1318,11 +1318,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			m.key(), e.commitID, chunkRes.Recipes, chunkRes.RawBlocks, chunkRes.Packs, chunkRes.NewChunks, chunkRes.NewBytes, chunkRes.DedupChunks,
 			chunkRes.WaitedChunks, chunkRes.UploadedBytes, chunkRes.CatalogErrors, chunkRes.PlanMs, chunkRes.WaitMs, tChunks.Round(time.Millisecond))
 	}
-	log.Printf("[vold] %s commit %s %s: dirty=%d uploaded=%d reused=%d pending=%d inline=%d sync=%s pause=%s replay=%s compose=%s index=%s blocks=%s meta=%s wave=%s intent=%s cas=%s total=%s l1_kept=%d l1_cloned=%d l1_dropped=%d",
+	log.Printf("[vold] %s commit %s %s: dirty=%d uploaded=%d reused=%d pending=%d inline=%d sync=%s pause=%s replay=%s compose=%s index=%s blocks=%s meta=%s wave=%s intent=%s cas=%s total=%s l1_kept=%d l1_cloned=%d l1_frag=%d l1_dropped=%d",
 		m.key(), e.commitID, resp.Outcome, len(dirty), stats.UploadedBlocks, nReused.Load(), len(req.PendingBlocks), len(meta),
 		e.sync.Round(time.Millisecond), e.pause.Round(time.Millisecond), tReplay.Round(time.Millisecond), tCompose.Round(time.Millisecond),
 		tIndex.Round(time.Millisecond), tBlocks.Round(time.Millisecond), tMeta.Round(time.Millisecond), tWave.Round(time.Millisecond),
-		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), keep.kept.Load(), keep.cloned.Load(), keep.dropped.Load())
+		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), keep.kept.Load(), keep.cloned.Load(), keep.frag.Load(), keep.dropped.Load())
 	res.Ref = &ref
 	m.adoptSettled(adoptSent, idx.Adopted)
 	if st.Policy.DriveLog && resp.Outcome != "noop" && len(idx.LogChanges) > 0 {
@@ -1416,29 +1416,100 @@ func (d *Daemon) uploadMeta(ctx context.Context, org, volumeID, commitID string,
 // whole is byte for byte its range of the frozen overlay, so format 2
 // reflinks that range into L1 (FICLONERANGE), which writes no data; the
 // extents stay shared copy-on-write, so the overlay's later fate never
-// changes the cached block. Where the filesystem cannot reflink, the whole
-// blocks are copied against a budget of a quarter of L1 per epoch, which
-// spares a large epoch's compose a local write of every byte and the other
-// mounts their cached blocks; past it a whole block is not kept and reads
-// from the store after the merge. A block with base, zero or replayed units
+// changes the cached block. A clone holds the overlay inode's lock
+// exclusively (XFS), and a reader of the frozen epoch (the guest, the other
+// compose workers) waits behind every queued one, so one clone runs at a
+// time; the lock serializes them anyway. A clone costs time per extent of
+// its source range, so a range in more than cloneMaxExtents extents (small
+// random writes) is copied instead, and a copy of it is unfragmented. The
+// clones are capped at half of L1 per epoch, past which a whole block is
+// not kept: one large epoch does not evict every other mount's blocks.
+// Where the filesystem cannot reflink, and for the fragmented ranges, the
+// whole blocks are copied against a budget of a quarter of L1 per epoch,
+// which spares a large epoch's compose a local write of every byte and the
+// other mounts their cached blocks; past it a whole block is not kept and
+// reads from the store after the merge. A block with base, zero or replayed units
 // is always copied in: those are few, mostly filesystem metadata, and the
 // next compose reads them as its base.
 type composeKeep struct {
-	e       *epoch
-	budget  int64 // blocks; < 0: no budget
-	reflink bool  // whole blocks are reflinked from the overlay
-	noClone atomic.Bool
-	kept    atomic.Int64 // in L1, cloned or copied
-	cloned  atomic.Int64
-	dropped atomic.Int64
+	e        *epoch
+	budget   int64 // copied whole blocks; < 0: no budget
+	reflink  bool  // whole blocks are reflinked from the overlay
+	cloneCap int64 // reflinked blocks; < 0: no cap
+	cloneMu  sync.Mutex
+	noClone  atomic.Bool
+	kept     atomic.Int64 // in L1, cloned or copied
+	cloned   atomic.Int64
+	frag     atomic.Int64 // whole blocks copied, not cloned: too many extents
+	dropped  atomic.Int64
 }
 
+// cloneMaxExtents: a whole block whose overlay range is in more extents
+// than this is copied, not reflinked.
+const cloneMaxExtents = 8
+
 func (m *Mount) composeKeep(e *epoch, chunked bool) *composeKeep {
-	k := &composeKeep{e: e, budget: -1, reflink: chunked}
+	k := &composeKeep{e: e, budget: -1, cloneCap: -1, reflink: chunked}
 	if mx := m.d.l1.Max(); chunked && mx > 0 {
 		k.budget = mx / 4 / BlockSize
+		k.cloneCap = mx / 2 / BlockSize
 	}
 	return k
+}
+
+// takeClone reserves one of the epoch's clones against the cap.
+func (k *composeKeep) takeClone() bool {
+	for {
+		n := k.e.l1Cloned.Load()
+		if k.cloneCap >= 0 && n >= k.cloneCap {
+			return false
+		}
+		if k.e.l1Cloned.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+// cloneWhole reflinks whole block blk, hashed to sha, from the epoch's
+// overlay into L1. It reports whether the block is settled: cloned, refused
+// by L1, or past the clone cap (not kept). Otherwise the caller copies it
+// against the budget: the range is fragmented or the clone failed.
+func (m *Mount) cloneWhole(keep *composeKeep, blk int64, sha Sha) bool {
+	off := blk * BlockSize
+	extents := rangeExtents
+	if m.d.l1.extents != nil {
+		extents = m.d.l1.extents
+	}
+	// No extent count (no FIEMAP there): the clone itself says whether it
+	// can reflink.
+	if n, err := extents(keep.e.ovl, off, BlockSize, cloneMaxExtents+1); err == nil && n > cloneMaxExtents {
+		keep.frag.Add(1)
+		return false
+	}
+	if !keep.takeClone() {
+		keep.dropped.Add(1)
+		return true
+	}
+	keep.cloneMu.Lock()
+	ok, err := m.d.l1.insertClone(m.org(), sha.String(), keep.e.ovl, off, BlockSize)
+	keep.cloneMu.Unlock()
+	if err == nil {
+		if ok {
+			keep.kept.Add(1)
+			keep.cloned.Add(1)
+		} else {
+			keep.e.l1Cloned.Add(-1)
+			keep.dropped.Add(1)
+		}
+		return true
+	}
+	keep.e.l1Cloned.Add(-1)
+	if cloneUnsupported(err) && !keep.noClone.Swap(true) {
+		log.Printf("[vold] %s l1: no reflink from the overlay (%v), copying whole blocks against the budget", m.key(), err)
+	} else if !cloneUnsupported(err) {
+		log.Printf("[vold] %s l1 reflink block %d: %v", m.key(), blk, err)
+	}
+	return false
 }
 
 // clones reports whether a whole block is to be reflinked into L1.
@@ -1532,22 +1603,8 @@ func (m *Mount) composeBlockL1(ctx context.Context, e *epoch, base *ImageMap, bl
 		return Sha{}, nil
 	}
 	sha := sum(buf)
-	if whole && keep.clones() {
-		ok, err := m.d.l1.insertClone(m.org(), sha.String(), e.ovl, blk*BlockSize, BlockSize)
-		if err == nil {
-			if ok {
-				keep.kept.Add(1)
-				keep.cloned.Add(1)
-			} else {
-				keep.dropped.Add(1)
-			}
-			return sha, nil
-		}
-		if cloneUnsupported(err) && !keep.noClone.Swap(true) {
-			log.Printf("[vold] %s l1: no reflink from the overlay (%v), copying whole blocks against the budget", m.key(), err)
-		} else if !cloneUnsupported(err) {
-			log.Printf("[vold] %s l1 reflink block %d: %v", m.key(), blk, err)
-		}
+	if whole && keep.clones() && m.cloneWhole(keep, blk, sha) {
+		return sha, nil
 	}
 	if !keep.take(whole) {
 		return sha, nil
