@@ -26,6 +26,10 @@ need a migrated database, and host tests need Linux capabilities.
    Volume-gateway reads also cover mapped zero image blocks mixed with stored
    bytes and true file holes, range/EOF boundaries and immediate output failure.
    Their discard benchmark reports allocation/dispatch cost, never wire throughput.
+   Sparse-file holes do not evict a cached block before its next mapped piece:
+   byte-exact range tests also bound object fetches, including nonzero image
+   blocks and hole-only reads. Keep read-ahead bounded rather than caching the
+   whole file to avoid duplicate fetches.
    Independent randomized image rounds own separate in-memory CAS maps, sharing
    only immutable seed objects; keep every round and publication byte check
    without retaining unreachable commits from earlier rounds.
