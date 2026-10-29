@@ -803,7 +803,28 @@ export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sand
   }
 }
 
+/** A preview forward slower than this logs where its time went (`[proxy-slow]`). */
+export const PROXY_SLOW_LOG_MS = 1000;
+
+/**
+ * One `[proxy-slow]` line: milliseconds spent in each step before the edge's
+ * response headers, so a stalled preview names its own cause. Prelude steps
+ * hit Postgres (route lookup, revocation check, hint); `connect` is the fresh
+ * TCP dial to the host edge (one per request, Connection: close); `headers` is
+ * the edge and guest answering. Lane 2026-10-29: one 5.2 s preview stall
+ * failed a benchmark load while both hosts and the CP were idle, and nothing
+ * logged which of these it was.
+ */
+export function proxySlowLine(sbxId: string, host: string, marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number }, outcome: string): string {
+  const d = (a?: number, b?: number) => (a !== undefined && b !== undefined ? `${Math.round(b - a)}` : '-');
+  const end = marks.headers ?? performance.now();
+  return `[proxy-slow] ${sbxId} host=${host} route=${d(marks.start, marks.route)}ms denial=${d(marks.route, marks.denial)}ms ` +
+    `hint=${d(marks.denial, marks.hint)}ms connect=${d(marks.dial, marks.connected)}ms headers=${d(marks.connected ?? marks.dial, marks.headers)}ms ` +
+    `total=${Math.round(end - marks.start)}ms ${outcome}`;
+}
+
 export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void): Promise<Response> {
+  const marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number } = { start: performance.now() };
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
   const appHost = matchAppHost(incomingHost);
@@ -817,9 +838,11 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     if (!(e instanceof RouteUnavailableError)) throw e;
     return routeUnavailable(e);
   }
+  marks.route = performance.now();
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  marks.denial = performance.now();
   if (denial) return denial;
   // The route lookups above hit Postgres before we dial. A client that gave
   // up during that window has an ALREADY-aborted signal, and addEventListener
@@ -887,6 +910,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   // Pre-resolved route hint so the host edge can skip its own Postgres lookup
   // (the CP's Postgres is bound to localhost, not reachable from sandbox hosts).
   const hint = await buildRouteHint(route);
+  marks.hint = performance.now();
   if (hint) {
     fwdHeaders.set('x-pt-route', hint.payload);
     fwdHeaders.set('x-pt-route-sig', hint.sig);
@@ -957,8 +981,10 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       status: 503, headers: { 'retry-after': '1', 'content-type': 'text/plain; charset=utf-8' },
     });
   }
+  const timing: { connectedAt?: number } = {};
+  marks.dial = performance.now();
   try {
-    return await forwardOverTcp({
+    const res = await forwardOverTcp({
       hostname: route.publicIp!,
       port: EDGE_PORT,
       onServed: () => reservation.served(),
@@ -970,8 +996,15 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       onTransferSettled: releaseTransfer,
       signal,
       idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: SERVER_IDLE_TIMEOUT_S * 1000 },
+      timing,
     });
+    marks.headers = performance.now();
+    marks.connected = timing.connectedAt;
+    if (marks.headers - marks.start > PROXY_SLOW_LOG_MS) console.warn(proxySlowLine(route.sbxId, route.publicIp!, marks, `status=${res.status}`));
+    return res;
   } catch (e) {
+    marks.connected = timing.connectedAt;
+    if (performance.now() - marks.start > PROXY_SLOW_LOG_MS) console.warn(proxySlowLine(route.sbxId, route.publicIp!, marks, `error=${(e as Error)?.message ?? e}`));
     releaseTransfer();
     throw e;
   } finally {
@@ -1053,6 +1086,8 @@ export function forwardOverTcp(opts: {
   signal?: AbortSignal;
   /** Replace the server idle timeout with body-level limits while the body is open. */
   idle?: ProxyIdleControl;
+  /** Stamped with performance.now() when the TCP connect to the edge completes. */
+  timing?: { connectedAt?: number };
 }): Promise<Response> {
   const { hostname, port, reqBytes, reqBodyBytes, signal, onServed } = opts;
   let requestBytesReleased = false;
@@ -1425,6 +1460,7 @@ export function forwardOverTcp(opts: {
       socket: {
         open(s) {
           sock = s;
+          if (opts.timing) opts.timing.connectedAt = performance.now();
           // Aborted while the SYN was still outstanding: Bun.connect can't be
           // cancelled, so the socket arrives after we are already dead.
           if (dead) { try { s.end(); } catch {} return; }

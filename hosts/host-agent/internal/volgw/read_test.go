@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -121,5 +122,105 @@ func BenchmarkReadZeroImage(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+type sparseReadStore struct {
+	*volimg.MemStore
+	gets atomic.Int64
+}
+
+func (s *sparseReadStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
+	s.gets.Add(1)
+	return s.MemStore.Get(ctx, org, sha)
+}
+
+func sparseReadCase(t testing.TB, blockNumber int64, fragments int) (*Gateway, *volimg.ImageMap, *volimg.Entry, []byte, *sparseReadStore) {
+	t.Helper()
+	store := &sparseReadStore{MemStore: volimg.NewMemStore()}
+	g, err := New(Config{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := make([]byte, volimg.BlockSize)
+	for i := range block {
+		block[i] = byte(i%251 + 1)
+	}
+	sha, _, err := store.Put(context.Background(), "org", block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, _ := volimg.NewEmptyMap((blockNumber+1)*volimg.BlockSize, volimg.FSInfo{}).With(map[int64]string{blockNumber: sha})
+	const fragment = 4096
+	entry := &volimg.Entry{Path: "fragmented", Size: uint64(fragments * 2 * fragment)}
+	want := make([]byte, entry.Size)
+	for i := 0; i < fragments; i++ {
+		fileOff := uint64(i * 2 * fragment)
+		imageOff := uint64(i * fragment)
+		entry.Extents = append(entry.Extents, volimg.Extent{
+			FileOff: fileOff, ImageOff: uint64(blockNumber)*volimg.BlockSize + imageOff, Len: fragment,
+		})
+		copy(want[fileOff:fileOff+fragment], block[imageOff:imageOff+fragment])
+	}
+	return g, image, entry, want, store
+}
+
+func TestReadRetainsImageBlockAcrossFileHoles(t *testing.T) {
+	for _, location := range []struct {
+		name  string
+		block int64
+	}{{"block-zero", 0}, {"block-two", 2}} {
+		t.Run(location.name, func(t *testing.T) {
+			g, image, entry, want, store := sparseReadCase(t, location.block, 256)
+			for _, tc := range []struct {
+				name string
+				off  int64
+				n    int64
+				gets int64
+			}{
+				{"whole sparse file", 0, int64(entry.Size), 1},
+				{"data hole data", 4080, 4096 + 32, 1},
+				{"hole only", 4096, 4096, 0},
+				{"last data through EOF", int64(entry.Size) - 8192 + 11, 8192, 1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					store.gets.Store(0)
+					var got bytes.Buffer
+					if err := g.Read(context.Background(), "org", image, entry, tc.off, tc.n, &got); err != nil {
+						t.Fatal(err)
+					}
+					end := min(tc.off+tc.n, int64(entry.Size))
+					if !bytes.Equal(got.Bytes(), want[tc.off:end]) {
+						t.Fatalf("range [%d,%d) differs from sparse file contents", tc.off, end)
+					}
+					if gets := store.gets.Load(); gets != tc.gets {
+						t.Fatalf("range [%d,%d): fetched the same immutable block %d times, want %d", tc.off, end, gets, tc.gets)
+					}
+				})
+			}
+		})
+	}
+}
+
+// The discard writer isolates read dispatch and object-fetch amplification,
+// not download throughput. File contents are checked by the tests above.
+func BenchmarkReadSparseImageBlock(b *testing.B) {
+	for _, tc := range []struct {
+		name      string
+		fragments int
+	}{{"1-fragment", 1}, {"64-fragments", 64}, {"256-fragments", 256}} {
+		b.Run(tc.name, func(b *testing.B) {
+			g, image, entry, _, store := sparseReadCase(b, 2, tc.fragments)
+			store.gets.Store(0)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := g.Read(context.Background(), "org", image, entry, 0, int64(entry.Size), io.Discard); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(store.gets.Load())/float64(b.N), "block-get/op")
+		})
 	}
 }

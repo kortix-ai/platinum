@@ -126,6 +126,9 @@ export async function markSubCurrent(tx: any, volumeId: string, oldHead: string,
   `) as Array<{ id: string; sub_path: string }>;
   const ids = rows.filter((r) => !changed.some((c) => subPathsOverlap(r.sub_path, c))).map((r) => r.id);
   if (!ids.length) return 0;
+  // Locked in id order, as the heartbeat's volSave takes them (hostApi.ts
+  // hostVolSave), so the two never wait on each other in a cycle.
+  await tx.execute(sql`SELECT 1 FROM volume_mounts WHERE id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR NO KEY UPDATE`);
   const done = await tx.execute(sql`
     UPDATE volume_mounts SET sub_current_commit_id = ${newHead}
      WHERE id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)}) AND unmounted_at IS NULL
