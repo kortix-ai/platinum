@@ -37,8 +37,13 @@ export const GUEST_CONTRACT = 2;
  *  instead of a bind of the host's (security hardening). That is entirely
  *  build-host-side — the final rootfs /dev is empty before and after, and the
  *  installed package set is unchanged — so nothing new lands in a guest and
+ *  GUEST_CONTRACT does not move.
+ *  Digest-only bump 2026-10-29: --userns (PT_BUILD_USERNS=1) runs that chroot in
+ *  a user and PID namespace through an idmapped bind. Off it is unchanged; on,
+ *  the built rootfs is identical in owner, group, mode and type for every entry
+ *  (measured on Dev against node:22, debian:12 and fedora:40), so
  *  GUEST_CONTRACT does not move. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = 'd06f771eb036893fd914ff3d9e919a7beed1e4d1552972cd615e9217ff6419a3';
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '7d92d8f85672c82679ac73ef11ba5b22b2885353d437b0f0631ea6c08ec5139c';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {
