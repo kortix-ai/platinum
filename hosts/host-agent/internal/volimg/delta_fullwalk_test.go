@@ -169,15 +169,20 @@ func TestBuildDeltaOverlayChurn(t *testing.T) {
 	}
 }
 
-// A directory of 100k files: created, then thinned and refilled with
-// renames from another directory.
+// A directory of 100k files (20k under the race detector, which makes the
+// 100k too slow and too large for CI): created, then thinned and refilled
+// with renames from another directory. The files are empty, so the image
+// holds little beyond inode tables and the directory itself.
 func TestBuildDeltaHugeDirectory(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
 	}
-	r := newDeltaRigSized(t, 1<<30, 120_000)
+	n := 100_000
+	if raceEnabled {
+		n = 20_000
+	}
+	r := newDeltaRigSized(t, 128<<20, n+n/5)
 	r.checkFullDiff = true
-	const n = 100_000
 	r.commit("100k files", func(fs *Volfs) {
 		populate(r, fs)
 		mkdir(r, fs, "big")
