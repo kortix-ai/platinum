@@ -189,6 +189,11 @@ func (s *Server) mount(id string, gen int) (*Mount, error) {
 	if !ok {
 		return nil, ErrNotFound
 	}
+	if m.reopened.Load() {
+		// An Open is taking this closed generation over: nothing may act on
+		// the Mount it replaces (Daemon.Open).
+		return nil, ErrReopening
+	}
 	return m, nil
 }
 
@@ -701,6 +706,11 @@ const adoptBatchBytes = 256 << 10
 // Thaw ends a pause freeze.
 func (c *Client) Thaw(ctx context.Context, id string, gen int) error {
 	return c.do(ctx, http.MethodPost, "mounts/"+id+"/thaw", genReq{Gen: gen}, nil)
+}
+
+// ThawStopped ends a pause freeze without calling the guest: its VM is down.
+func (c *Client) ThawStopped(ctx context.Context, id string, gen int) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/thaw", genReq{Gen: gen, NoGuest: true}, nil)
 }
 
 // Flush commits every frozen epoch.
