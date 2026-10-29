@@ -66,9 +66,11 @@ export const DURABLE_SEQ_SQL = (volumeId: string) => sql`LEAST(commit_seq, COALE
 export async function recomputeDurableSeq(volumeId: string, ex: Tx = db): Promise<void> {
   // The row lock first: a commit that is inserting its own pending rows holds
   // it, so the pending-rows read below sees them once that commit is done
-  // (otherwise the recompute could count its seq as durable).
+  // (otherwise the recompute could count its seq as durable). NO KEY UPDATE,
+  // as every head mover takes it (commits.ts submitCommit): child-row inserts
+  // of the volume do not wait on it.
   const run = async (tx: Tx) => {
-    await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${volumeId} FOR UPDATE`);
+    await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${volumeId} FOR NO KEY UPDATE`);
     await tx.execute(sql`UPDATE volumes SET durable_seq = ${DURABLE_SEQ_SQL(volumeId)}
       WHERE id = ${volumeId} AND durable_seq IS DISTINCT FROM ${DURABLE_SEQ_SQL(volumeId)}`);
   };
@@ -179,7 +181,7 @@ export async function reconcileFastAck(): Promise<{ dispatched: number }> {
   let dispatched = 0;
   for (const g of groups) {
     const [busy] = await db.execute(sql`
-      SELECT 1 FROM host_commands WHERE op = 'volume.flush_l2' AND status IN ('pending', 'in_progress')
+      SELECT 1 FROM host_commands WHERE op = 'volume.flush_l2' AND status IN ('pending', 'in_progress') AND finished_at IS NULL
          AND payload->>'volumeId' = ${g.volume_id} AND payload->>'fromHostId' = ${g.host_id}
          AND payload->>'l2Node' IS NOT DISTINCT FROM ${g.l2_node} LIMIT 1
     `) as any[];

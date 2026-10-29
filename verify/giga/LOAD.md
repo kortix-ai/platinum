@@ -635,11 +635,15 @@ Each scenario lists:
   - refusals are 503 with a code and later succeed.
 
 - **Isolated read calibration:** from `hosts/host-agent`, run
-  `go test ./internal/volgw -run '^TestRead' -bench '^BenchmarkReadZeroImage$' -benchmem`.
+  `go test ./internal/volgw -run '^TestRead' -bench '^BenchmarkRead(ZeroImage|SparseImageBlock)$' -benchmem`.
   Mixed stored data, omitted all-zero image blocks, true file holes and range/EOF
   boundaries must remain byte-exact; output errors stop the read. The discard
   benchmark measures allocation/dispatch cost, **not download throughput**.
   It does not replace real HTTP or live under-load correctness evidence.
+  Sparse-read `block-get/op` counts immutable-block fetches: file holes must not
+  evict a block reused by the next mapped piece. Check block-zero and nonzero
+  image offsets, data/hole crossings and hole-only ranges without changing the
+  bounded read-ahead window.
 - **Twin:** pending. The 2026-10-17 00:13 runs are INVALID: every create was refused `cpu_saturated` right after L12. A settle gate is now in. **Dev smoke:** 2 clients × 20 MB, up 24 MB/s solo / 52 MB/s aggregate, every sha correct.
 
 **L14 `load.memory_pressure`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results below)
