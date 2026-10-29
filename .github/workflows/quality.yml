@@ -139,25 +139,24 @@ jobs:
           done
       - name: apps/api per-file coverage
         working-directory: apps/api
-        # The two blocking lanes of tests.yml, run side by side with coverage
-        # on: one bun process per file (mock.module is process-global and leaks
-        # across files), unit files with no database like api-unit, integration
-        # files cloned afresh from the migrated template like api-int. One
-        # lcov.info per file; failures warn here — tests.yml gates correctness.
+        # Keep the two blocking lanes and every per-file process/LCOV report,
+        # but share one CPU budget. The old 2-unit/4-integration admission
+        # oversubscribed a 2-CPU runner while setup watchdogs expired.
+        # Run banks in sequence, each bounded by the same CPU count. Integration
+        # files still clone the migrated template; failures remain informational.
         run: |
           cov="$RUNNER_TEMP/cov"
           jobs=$(nproc); [ "$jobs" -le 8 ] || jobs=8
+          int_jobs=$jobs; [ "$int_jobs" -le 4 ] || int_jobs=4
           find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | \
             env -u DATABASE_URL TEST_COVERAGE_DIR="$cov" \
-            bash scripts/test-files.sh "$RUNNER_TEMP/unit" "$jobs" > "$RUNNER_TEMP/unit.log" 2>&1 &
-          unit=$!
+            bash scripts/test-files.sh "$RUNNER_TEMP/unit" "$jobs" > "$RUNNER_TEMP/unit.log" 2>&1 || true
           find src scripts -name '*.int.test.ts' | sort | \
             TEST_COVERAGE_DIR="$cov" \
             TEST_DATABASE_TEMPLATE_URL="$DATABASE_URL" \
             TEST_SLOT_DATABASE_URL="${DATABASE_URL%/*}/platinum_test_w{slot}" \
             TEST_SERIAL_FILES="src/selfHeal.reuseport.int.test.ts" \
-            bash scripts/test-files.sh "$RUNNER_TEMP/int" 4 > "$RUNNER_TEMP/int.log" 2>&1 || true
-          wait "$unit" || true
+            bash scripts/test-files.sh "$RUNNER_TEMP/int" "$int_jobs" > "$RUNNER_TEMP/int.log" 2>&1 || true
           cat "$RUNNER_TEMP/unit.log" "$RUNNER_TEMP/int.log"
           grep -h '^  FAIL ' "$RUNNER_TEMP/unit.log" "$RUNNER_TEMP/int.log" | sed 's/^  FAIL /::warning::tests failed in /' || true
       - name: merge lcov + check MIN_COVERAGE
