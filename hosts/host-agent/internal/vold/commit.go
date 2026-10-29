@@ -63,6 +63,11 @@ func (m *Mount) Commit(ctx context.Context, g Guest, o CommitOpts) (CommitResult
 	if m.st.ReadOnly {
 		return CommitResult{}, ErrReadOnly
 	}
+	if m.reopened.Load() || m.gone.Load() {
+		// Its loop is stopping or gone: a waiter queued now would wait for
+		// its ctx.
+		return CommitResult{}, ErrClosed
+	}
 	if g != nil {
 		m.d.setGuest(g)
 	}
@@ -159,6 +164,15 @@ func (m *Mount) AwaitFlushed(ctx context.Context) (CommitResult, error) {
 	}
 	m.commitMu.Lock()
 	defer m.commitMu.Unlock()
+	// Checked under commitMu: a caller that waited out the try in flight
+	// must not start another on a Mount a reopen took over, or one whose
+	// caller gave up meanwhile.
+	if m.reopened.Load() {
+		return CommitResult{}, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return CommitResult{}, err
+	}
 	return m.drainFrozen(ctx)
 }
 
@@ -575,6 +589,9 @@ func (m *Mount) guestHas(c string) bool {
 func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, err error) {
 	m.commitMu.Lock()
 	defer m.commitMu.Unlock()
+	if m.reopened.Load() {
+		return CommitResult{}, ErrClosed
+	}
 	m.switchMu.Lock()
 	switched := sync.OnceFunc(m.switchMu.Unlock)
 	defer switched()
@@ -1344,13 +1361,16 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 // persistBase writes base.bin and its tag behind a commit. A write that a
 // later commit (or makeDurable, or retire) overtook is skipped.
 func (m *Mount) persistBase(img *ImageMap, imageSha string) {
+	if m.superseded.Load() {
+		return
+	}
 	gen := m.baseGen.Add(1)
 	m.baseWG.Add(1)
 	go func() {
 		defer m.baseWG.Done()
 		m.baseMu.Lock()
 		defer m.baseMu.Unlock()
-		if m.baseGen.Load() != gen {
+		if m.baseGen.Load() != gen || m.superseded.Load() {
 			return
 		}
 		if err := writeBase(m.dir, img, imageSha, false); err != nil {
@@ -1727,6 +1747,9 @@ func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool, onl
 // the parked job, so one that held less (an image the mount was given
 // before that commit) would replace the side commit with part of it.
 func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (string, error) {
+	if m.reopened.Load() {
+		return "", ErrClosed // the reopen's Mount follows the job
+	}
 	st := m.snapshotState()
 	tags := map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "jobId": failed.JobID, "commitId": failed.CommitID}
 	if failed.Resubmits >= maxResubmits || m.d.cfg.Objects == nil {
@@ -2129,6 +2152,11 @@ func (m *Mount) report(ctx context.Context) error {
 
 func (m *Mount) startLoop() {
 	m.takeAdoptStash()
+	m.runLoop()
+}
+
+// runLoop starts the commit loop.
+func (m *Mount) runLoop() {
 	m.stopCh = make(chan struct{})
 	m.stopOnce = &sync.Once{}
 	m.loopDone = make(chan struct{})
@@ -2719,6 +2747,11 @@ func (m *Mount) makeDurable() error {
 // Close stops the device. A clean (or discarded) mount's state is removed;
 // a dirty one keeps its overlays and its commit loop until it flushes.
 func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
+	if m.reopened.Load() {
+		// A reopen holds the generation: its directory is not this Mount's
+		// to retire.
+		return ErrClosed
+	}
 	// A mount whose tree is too large to index keeps its overlays through
 	// the close like any other dirty mount: they are the only copy of the
 	// guest's last writes. (They used to be dropped here, and a stop lost a
@@ -2808,18 +2841,26 @@ func (m *Mount) reopenLocked(spec MountSpec) error {
 }
 
 // retire forgets a mount and removes its state once no reader can reach it.
+// A Mount a reopen took over is not retired: the reopen loads its directory,
+// whose state holds whatever its last commit landed (retired, the reopen
+// found no generation and opened the next one at an older head).
 func (d *Daemon) retire(m *Mount) {
-	m.retireOnce.Do(func() { d.retireOnce(m) })
-}
-
-func (d *Daemon) retireOnce(m *Mount) {
+	d.mu.Lock()
+	if m.reopened.Load() || m.gone.Load() {
+		d.mu.Unlock()
+		return
+	}
+	m.gone.Store(true)
 	m.stashAdopt()
 	m.dropFlushHead()
-	d.mu.Lock()
 	if d.mounts[m.key()] == m {
 		delete(d.mounts, m.key())
 	}
 	d.mu.Unlock()
+	d.retireOnce(m)
+}
+
+func (d *Daemon) retireOnce(m *Mount) {
 	m.lsMu.Lock()
 	cur := m.ls.Load()
 	m.publish(&layerSet{base: cur.base})
