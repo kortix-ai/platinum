@@ -3,6 +3,8 @@
 package main
 
 import (
+	"bytes"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -55,6 +57,43 @@ func stopSnapSyncWarmBudget() time.Duration {
 		}
 	}
 	return 3 * time.Second
+}
+
+// chHasHotReplay reports whether the installed cloud-hypervisor replays a
+// memory image's wake-up pages before the guest runs (infra/ch/patches/0008).
+// Replaced in tests.
+var chHasHotReplay = sync.OnceValue(func() bool {
+	data, err := os.ReadFile(chBinary)
+	return err == nil && bytes.Contains(data, []byte("hot replay stopped at"))
+})
+
+// hasHotPages reports whether snapDir carries the wake-up pages a 0008 CH
+// wrote when it took the snapshot (memory-hot, magic PTHOT001).
+func hasHotPages(snapDir string) bool {
+	f, err := os.Open(filepath.Join(snapDir, "memory-hot"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	magic := make([]byte, 8)
+	_, err = io.ReadFull(f, magic)
+	return err == nil && string(magic) == "PTHOT001"
+}
+
+// resumeSyncWarmBudget is stopSnapSyncWarmBudget, except that an image that
+// carries its wake-up pages, on a CH that replays them, gets no pre-spawn read
+// unless PT_RESUME_SYNC_WARM_MS asks for one. CH replays those pages before
+// the vCPUs run, and its own prefault thread (0007) reads the rest. Dev
+// 2026-10-29, cold 3 GB image, CH 0001-0008: guest ready in 17-48 ms either
+// way, the resume 129-200 ms without the read against ~1.5 s with it. An
+// image from an older CH has no memory-hot and keeps the read: without the
+// replay its guest faults its working set in 4 KiB at a time (the 2026-10-16
+// regression the read was added for).
+func resumeSyncWarmBudget(snapDir string) time.Duration {
+	if _, set := os.LookupEnv("PT_RESUME_SYNC_WARM_MS"); !set && chHasHotReplay() && hasHotPages(snapDir) {
+		return 0
+	}
+	return stopSnapSyncWarmBudget()
 }
 
 // residentDataFraction reports the share of the file's DATA bytes that are in

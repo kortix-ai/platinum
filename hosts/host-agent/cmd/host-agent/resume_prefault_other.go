@@ -23,3 +23,6 @@ func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (in
 
 // stopSnapSyncWarmBudget mirrors the Linux knob so callers build everywhere.
 func stopSnapSyncWarmBudget() time.Duration { return 0 }
+
+// resumeSyncWarmBudget mirrors the Linux choice so callers build everywhere.
+func resumeSyncWarmBudget(snapDir string) time.Duration { return 0 }

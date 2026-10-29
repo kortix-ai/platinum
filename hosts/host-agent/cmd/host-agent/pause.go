@@ -2231,7 +2231,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// (resume_warm_sync_linux.go). Read the cold image's data first, within a
 	// budget; the async WILLNEED below covers whatever the budget leaves.
 	timing.begin("memory_pagecache_warm")
-	warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
+	warmStopSnapMemorySync(sandboxID, snapDir, resumeSyncWarmBudget(snapDir))
 	warmStopSnapMemoryAsync(sandboxID, snapDir)
 	timing.begin("hypervisor_spawn")
 	cmd, err := startCH(sandboxID, meta.Cpu, meta.RamMb, args, openLogShared(jailDir, "ch.log"))
