@@ -715,6 +715,10 @@ type commitIntent struct {
 	// final is called with an answer that ends the commit for good
 	// (finalAnswer), from the first BeginIntent or a renewal.
 	final func(error)
+	// submitting: the head CAS is in flight and may already have landed.
+	// A renewal's answer no longer ends the try; SubmitCommit's own answer
+	// says what became of it.
+	submitting atomic.Bool
 }
 
 // finalAnswer reports a control plane answer to a commit's intent that no
@@ -728,7 +732,7 @@ func finalAnswer(err error) bool {
 }
 
 func (ci *commitIntent) answered(err error) {
-	if ci.final != nil && finalAnswer(err) {
+	if ci.final != nil && finalAnswer(err) && !ci.submitting.Load() {
 		ci.final(err)
 	}
 }
@@ -1574,6 +1578,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	stats.RemovedCopies = idx.Removed
 	req.Stats = stats
 	tCAS0 := time.Now()
+	intent.submitting.Store(true)
 	resp, err := cp.SubmitCommit(ctx, req)
 	err = cpr.do(ctx, "submit commit", err, func(ctx context.Context) error {
 		var serr error

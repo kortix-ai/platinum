@@ -28,10 +28,16 @@ type finalIntentCP struct {
 	gate    <-chan struct{} // a refusal waits for it (the walk under way)
 	begins  atomic.Int32
 	submits atomic.Int32
+	// refusing refuses every BeginIntent from now on; refused counts them.
+	refusing atomic.Bool
+	refused  atomic.Int32
+	// onSubmit runs before a submit is answered; its error is the answer.
+	onSubmit func(context.Context) error
 }
 
 func (c *finalIntentCP) BeginIntent(ctx context.Context, r IntentReq) (Intent, error) {
-	if c.begins.Add(1) > c.ok {
+	if c.begins.Add(1) > c.ok || c.refusing.Load() {
+		defer c.refused.Add(1)
 		if c.gate != nil {
 			select {
 			case <-c.gate:
@@ -47,6 +53,11 @@ func (c *finalIntentCP) BeginIntent(ctx context.Context, r IntentReq) (Intent, e
 
 func (c *finalIntentCP) SubmitCommit(ctx context.Context, r CommitReq) (CommitResp, error) {
 	c.submits.Add(1)
+	if c.onSubmit != nil {
+		if err := c.onSubmit(ctx); err != nil {
+			return CommitResp{}, err
+		}
+	}
 	return c.fastCP.SubmitCommit(ctx, r)
 }
 
@@ -135,6 +146,44 @@ func TestFinalAnswerToARenewalEndsTheTry(t *testing.T) {
 	}
 	if !mountFenced(err) || idx.cancelled.Load() != 1 || cp.submits.Load() != 0 {
 		t.Fatalf("err=%v cancelled=%d submits=%d: want the fenced answer, the walk stopped, nothing submitted", err, idx.cancelled.Load(), cp.submits.Load())
+	}
+}
+
+// A renewal refused for good while the head CAS is in flight does not cancel
+// it: the commit may already have landed, and SubmitCommit's own answer says
+// what became of it.
+func TestFinalAnswerToARenewalDuringSubmitKeepsTheSubmit(t *testing.T) {
+	floor := intentRenewFloor
+	intentRenewFloor = 10 * time.Millisecond
+	t.Cleanup(func() { intentRenewFloor = floor })
+	m, cp, idx := finalMount(t, errIntentFenced, 1<<30)
+	idx.full = 50 * time.Millisecond
+	cp.lease = 20 * time.Millisecond
+	cp.onSubmit = func(ctx context.Context) error {
+		if cp.submits.Load() > 1 {
+			return nil
+		}
+		cp.refusing.Store(true)
+		deadline := time.Now().Add(3 * time.Second)
+		for cp.refused.Load() == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		select { // the refusal handled; a cancelled submit fails here
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if cp.refused.Load() == 0 {
+			return errors.New("no renewal was refused while the submit was in flight")
+		}
+		return ctx.Err()
+	}
+	res, err := m.commitEpoch(context.Background(), takeEpoch(t, m))
+	if err != nil || res.Outcome != "fast" {
+		t.Fatalf("commit = %+v, %v: a renewal refused during submit must not cancel it", res, err)
+	}
+	if n := cp.submits.Load(); n != 1 {
+		t.Fatalf("%d submits, want 1", n)
 	}
 }
 
