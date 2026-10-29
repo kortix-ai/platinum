@@ -1460,6 +1460,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 	for _, m := range s.mounts {
 		portable := true
 		flushed := true
+		late := false
 		ref := m.BaseRef
 		if !m.ReadOnly && c != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -1472,7 +1473,6 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 				ref = *res.Ref
 			}
 			if err == nil && !s.notFrozen[m.MountID] {
-				var late bool
 				ref, late, flushed = s.commitLateWrites(c, m, ref)
 				if late {
 					portable = false
@@ -1497,6 +1497,12 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 				dropped = cr.Dropped
 				if cr.DirtyBytes > 0 {
 					dirty = cr.DirtyBytes
+				}
+				// A late commit the stop gave up on runs on in vold: landed
+				// before the close, the close retired the generation, and an
+				// unflushed report now would never be cleared.
+				if err == nil && late && cr.Flushed && cr.Dropped == "" {
+					flushed = true
 				}
 			}
 			cancel()
@@ -1555,9 +1561,10 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 // filesystem, not the one in guest memory. Such a mount's memory image is not
 // portable (a resume that cannot reopen these overlays cold-boots), and its
 // writes are committed now, without a freeze, so that commit is head before
-// the stop completes and no later boot opens a head missing them. It returns
-// the ref the mount ends at, whether it took late writes, and whether they
-// are all committed.
+// the stop completes and no later boot opens a head missing them. One not
+// committed in time is reported unflushed, and the next start waits on it
+// (the closed mount commits it). It returns the ref the mount ends at,
+// whether it took late writes, and whether they are all committed.
 func (s *volPauseState) commitLateWrites(c *vold.Client, m vold.MountInfo, ref vold.CommitRef) (vold.CommitRef, bool, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	cur, err := c.Mount(ctx, m.MountID, m.Generation)
@@ -1571,13 +1578,16 @@ func (s *volPauseState) commitLateWrites(c *vold.Client, m vold.MountInfo, ref v
 	}
 	log.Printf("[host-agent] %s: volume %s took %d bytes after its pause freeze (thawed before the VM paused); its memory image is not portable, committing them", s.sandboxID, m.MountID, cur.DirtyBytes)
 	// The pause freeze still holds the mount's freeze lock, and a commit
-	// takes no epoch while it does.
+	// takes no epoch while it does: it would answer at ref with the writes
+	// still pending. So a thaw that failed leaves them to the closed mount.
 	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
-	if err := c.ThawStopped(ctx, m.MountID, m.Generation); err != nil {
-		log.Printf("[host-agent] %s: end the pause freeze of %s: %v", s.sandboxID, m.MountID, err)
-	}
+	err = c.ThawStopped(ctx, m.MountID, m.Generation)
 	cancel()
-	ctx, cancel = context.WithTimeout(context.Background(), 90*time.Second)
+	if err != nil {
+		log.Printf("[host-agent] %s: end the pause freeze of %s: %v; its late writes are left to the closed mount", s.sandboxID, m.MountID, err)
+		return ref, true, false
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), volLateCommitWait)
 	res, err := c.Commit(ctx, m.MountID, m.Generation, vold.CommitOpts{Reason: "final", NoFreeze: true})
 	cancel()
 	if err != nil {
@@ -1587,8 +1597,23 @@ func (s *volPauseState) commitLateWrites(c *vold.Client, m vold.MountInfo, ref v
 	if res.Ref != nil {
 		ref = *res.Ref
 	}
+	// A commit that took no epoch (the freeze lock still held: vold's hold
+	// timer thawing the guest as the thaw above came in) succeeds at ref with
+	// the writes pending. Only a mount with nothing left is flushed.
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	cur, err = c.Mount(ctx, m.MountID, m.Generation)
+	cancel()
+	if err != nil || !cur.Clean {
+		log.Printf("[host-agent] %s: volume %s after committing its late writes: clean=%v err=%v; left to the closed mount", s.sandboxID, m.MountID, cur.Clean, err)
+		return ref, true, false
+	}
 	return ref, true, true
 }
+
+// volLateCommitWait bounds how long a stop waits for the commit of a mount's
+// late writes. One still running is finished by the closed mount, which
+// clears the unflushed report when it lands; the stop does not wait it out.
+var volLateCommitWait = 20 * time.Second
 
 // volFinalCommit is the final commit of a stop that keeps no memory image,
 // and of a delete. With the guest alive it freezes; otherwise the epoch is

@@ -22,6 +22,9 @@ type pauseTestVold struct {
 	mounts []vold.MountInfo
 	dirty  map[string]int64 // mount id -> DirtyBytes after the final flush
 	fail   map[string]bool  // mount id -> its commit fails
+	noop   map[string]bool  // mount id -> its commit takes no epoch (freeze lock held)
+	thawNo map[string]bool  // mount id -> its thaw fails
+	slow   map[string]bool  // mount id -> its commit lands after the stop gave up on it
 	calls  []string         // "<mount> <action>[ noGuest|noFreeze]"
 	// firstFreeze is when the first freeze came in.
 	firstFreeze time.Time
@@ -68,6 +71,7 @@ func (f *pauseTestVold) serve(t *testing.T) {
 		switch action {
 		case "":
 			mi.DirtyBytes = f.dirty[id]
+			mi.Clean = mi.DirtyBytes == 0
 			_ = json.NewEncoder(w).Encode(mi)
 		case "freeze":
 			if f.firstFreeze.IsZero() {
@@ -76,7 +80,26 @@ func (f *pauseTestVold) serve(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"frozen": true})
 		case "flush":
 			_ = json.NewEncoder(w).Encode(vold.CommitResult{Ref: &vold.CommitRef{CommitID: "c_paused"}})
+		case "thaw":
+			if f.thawNo[id] {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"busy","retryable":true}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
 		case "commit":
+			if f.noop[id] {
+				_ = json.NewEncoder(w).Encode(vold.CommitResult{Outcome: "noop", Ref: &vold.CommitRef{CommitID: "c_paused"}})
+				return
+			}
+			if f.slow[id] {
+				f.dirty[id] = 0
+				f.mu.Unlock()
+				time.Sleep(500 * time.Millisecond) // past the test's volLateCommitWait
+				f.mu.Lock()
+				_ = json.NewEncoder(w).Encode(vold.CommitResult{Outcome: "committed", Ref: &vold.CommitRef{CommitID: "c_late"}})
+				return
+			}
 			if f.fail[id] {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = w.Write([]byte(`{"error":"object store unavailable","code":"commit_failed","retryable":true}`))
@@ -245,5 +268,55 @@ func TestVolQuiesceTakesEveryGateBeforeFreezing(t *testing.T) {
 	}
 	if f.firstFreeze.Before(released) {
 		t.Fatalf("a was frozen %s before b's gate was free", released.Sub(f.firstFreeze))
+	}
+}
+
+// A late commit that did not take the mount's writes is not a flush: a thaw
+// that failed, or a commit that answered without an epoch, leaves the mount
+// reported unflushed. One that landed in vold after the stop stopped waiting
+// is flushed when the close finds nothing left.
+func TestVolStopLateCommitFlushedOnlyWhenClean(t *testing.T) {
+	const sbx = "sbx_pauselate2"
+	f := &pauseTestVold{
+		dirty:  map[string]int64{"vm_thaw": 1 << 20, "vm_noop": 2 << 20, "vm_slow": 3 << 20},
+		thawNo: map[string]bool{"vm_thaw": true},
+		noop:   map[string]bool{"vm_noop": true},
+		slow:   map[string]bool{"vm_slow": true},
+	}
+	prevWait := volLateCommitWait
+	volLateCommitWait = 50 * time.Millisecond
+	t.Cleanup(func() { volLateCommitWait = prevWait })
+	f.serve(t)
+	var mu sync.Mutex
+	reports := map[string]vold.MountReport{}
+	prevReport := volReportFn
+	volReportFn = func(_ context.Context, id string, r vold.MountReport) error {
+		mu.Lock()
+		defer mu.Unlock()
+		reports[id] = r
+		return nil
+	}
+	t.Cleanup(func() { volReportFn = prevReport })
+
+	thaw, noop, slow := pauseTestMount(sbx, "vm_thaw", 1), pauseTestMount(sbx, "vm_noop", 2), pauseTestMount(sbx, "vm_slow", 3)
+	s := &volPauseState{sandboxID: sbx, mounts: []vold.MountInfo{thaw, noop, slow}, frozen: []vold.MountInfo{thaw, noop, slow},
+		notFrozen: map[string]bool{}}
+	report := s.finish(t.TempDir())
+	flushed := map[string]any{}
+	for _, r := range report {
+		flushed[r["mountId"].(string)] = r["flushed"]
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(f.callsOf("vm_thaw"), ","); got != "flush,thaw noGuest,close noGuest" {
+		t.Errorf("mount whose thaw failed: calls = %q, want no commit", got)
+	}
+	for id, want := range map[string]int64{"vm_thaw": 1 << 20, "vm_noop": 2 << 20} {
+		if flushed[id] != false || reports[id].State != "unflushed" || reports[id].DirtyBytes != want {
+			t.Errorf("%s: flushed=%v report=%+v, want unflushed with its bytes", id, flushed[id], reports[id])
+		}
+	}
+	if _, ok := reports["vm_slow"]; ok || flushed["vm_slow"] != true {
+		t.Errorf("mount whose late commit landed before the close: flushed=%v report=%+v, want flushed, no report", flushed["vm_slow"], reports["vm_slow"])
 	}
 }
