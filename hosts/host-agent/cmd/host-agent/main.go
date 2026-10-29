@@ -791,6 +791,7 @@ func main() {
 	// that cannot run systemctl records the host as having no VM slice.
 	ensureCoreCharNodes()
 	tuneKSM()
+	tuneGuestRAMHugePages()
 	initLaunchMode()
 	var err error
 	// Unconditional: this used to be nil unless PT_REGIONAL_CACHE_ENABLED=1,
