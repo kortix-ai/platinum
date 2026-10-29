@@ -2938,6 +2938,14 @@ func (m *Mount) loop() {
 		heldFor, behindFor time.Duration
 		// rpoAt is when the RPO limits were last checked (backpressure.go).
 		rpoAt time.Time
+		// flushPaceAt: a guest FLUSH commits no earlier than this, the last
+		// commit's end plus as long again as it ran (at most bgEvery), so a
+		// guest that flushes all the time is frozen at most half the time
+		// and the number of commits does not grow as commits get faster. A
+		// drive-log mount's flushes are spaced by its merges instead
+		// (driveLogFlushGap). A waiter (the API, a sync, a stop or close)
+		// and the background cadence do not look at it.
+		flushPaceAt time.Time
 	)
 	bgEvery := func() time.Duration {
 		if ms := m.st.Policy.BackgroundMs; ms > 0 {
@@ -2964,6 +2972,9 @@ func (m *Mount) loop() {
 			at := time.Now().Add(m.flushDebounce())
 			if next := lastStart.Add(minInterval()); next.After(at) {
 				at = next
+			}
+			if !m.st.Policy.DriveLog && flushPaceAt.After(at) {
+				at = flushPaceAt
 			}
 			if next := lastStart.Add(m.driveLogFlushGap()); m.st.Policy.DriveLog && next.After(at) {
 				at = next
@@ -3161,11 +3172,14 @@ func (m *Mount) loop() {
 		}
 		if err == nil && res.Outcome != "noop" {
 			lastRes, lastResAt = res, time.Now()
+			ran := min(lastResAt.Sub(now), bgEvery())
+			flushPaceAt = lastResAt.Add(ran)
 		}
 		if err == nil && res.Outcome == "noop" {
 			// The minimum interval paces commits that store something; a
 			// noop stored nothing, so the next caller need not wait for it.
 			lastStart = prevStart
+			flushPaceAt = time.Time{}
 		}
 		for _, w := range batch {
 			r := res
