@@ -1273,6 +1273,45 @@ export function phantomsAfterSustainedAbsence(
 }
 export function _resetPhantomTrackingForTests(): void { ownedLastListedAt.clear(); firstMissedAt.clear(); }
 
+// ── The stale list never names a sandbox its own host is booting ──────────────
+//
+// Prod node-5, 2026-10-29: sandbox.start resumed sbx_01M63SFM… at 13:07:51 and
+// was still remounting its volumes when the 13:08:04 beat listed it as stale.
+// The agent committed the volumes and killed the VM under the start, which then
+// failed with volume_mount_failed.
+//
+// A row leaves the live set mid-boot on more than one road: a delete accepted
+// while the start runs stamps deleted_at at once and queues its sandbox.delete
+// behind the start; a CH-death report or a reconciler pass flips it to
+// failed-start. Each is answered by something that runs after the boot (the
+// queued delete, the boot's own completion, a later beat), and none of them
+// needs the VM killed while the host is still building it. So an id with a boot
+// command in flight ON THIS HOST is held back and named again on the first beat
+// after that command ends. Bounded by the command's own visibility timeout; a
+// boot on another host (a restore_from_backup that moved it) shields nothing.
+// Kept in step with the agent's own guard (vmLifecycleOps, host-agent).
+export const STALE_DEFER_OPS = [
+  'sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore',
+  'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone',
+] as const;
+const STALE_DEFER_OPS_SQL = sql.raw(`(${STALE_DEFER_OPS.map(o => `'${o}'`).join(',')})`);
+
+async function withoutBootInFlight(hostId: string, stale: string[]): Promise<string[]> {
+  const arrLit = `{${stale.join(',')}}`;
+  const rows = await db.execute(sql`
+    SELECT DISTINCT sandbox_id AS id FROM ${hostCommands}
+     WHERE sandbox_id = ANY(${arrLit}::text[])
+       AND host_id = ${hostId}
+       AND status = 'in_progress'
+       AND op IN ${STALE_DEFER_OPS_SQL}
+  `) as any[];
+  if (!rows.length) return stale;
+  const booting = new Set(rows.map(r => r.id));
+  console.log(`[hosts] ${hostId}: stale reap deferred for ${booting.size} sandbox(es) with a boot in flight: `
+    + [...booting].slice(0, 5).join(','));
+  return stale.filter(s => !booting.has(s));
+}
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -2261,6 +2300,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         `);
         const live = new Set((rows as any[]).map(r => r.id));
         stale = owned.filter(sid => !live.has(sid));
+        if (stale.length) stale = await withoutBootInFlight(id, stale);
       }
     }
     // Inverse direction: reap PHANTOMS — sandboxes the DB thinks are running

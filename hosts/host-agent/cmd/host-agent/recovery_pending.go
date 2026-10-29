@@ -546,3 +546,81 @@ func sandboxBusyElsewhere(id string) bool {
 	defer sbxBusyMu.Unlock()
 	return sbxBusy[id] > 1
 }
+
+// vmLifecycleOps are the commands that bring a sandbox's VM up: from the moment
+// one is dispatched until it returns, the VM it is building is not the control
+// plane's to kill. Kept in step with STALE_DEFER_OPS (apps/api, api/hosts.ts),
+// which holds the same ids back on the control plane's side.
+var vmLifecycleOps = map[string]bool{
+	"sandbox.create":              true,
+	"sandbox.start":               true,
+	"sandbox.resume":              true,
+	"sandbox.restore":             true,
+	"sandbox.restore_from_backup": true,
+	"sandbox.restore_clone":       true,
+	"sandbox.resize_boot":         true,
+	"sandbox.clone":               true,
+}
+
+var (
+	sbxBootingMu sync.Mutex
+	sbxBooting   = map[string]int{} // sandboxID → in-flight vmLifecycleOps count
+)
+
+// markSandboxBooting holds a sandbox against the heartbeat's stale reap while a
+// vmLifecycleOps command runs on it. Refcounted like markSandboxBusy.
+func markSandboxBooting(id string) {
+	if id == "" {
+		return
+	}
+	sbxBootingMu.Lock()
+	sbxBooting[id]++
+	sbxBootingMu.Unlock()
+}
+
+func clearSandboxBooting(id string) {
+	if id == "" {
+		return
+	}
+	sbxBootingMu.Lock()
+	if n := sbxBooting[id] - 1; n > 0 {
+		sbxBooting[id] = n
+	} else {
+		delete(sbxBooting, id)
+	}
+	sbxBootingMu.Unlock()
+}
+
+// sandboxBooting reports whether a command that brings this sandbox's VM up is
+// running here. Like sandboxBusy it can only delay a reap, never cancel one: the
+// control plane names a stale sandbox on every beat until it is gone.
+func sandboxBooting(id string) bool {
+	sbxBootingMu.Lock()
+	defer sbxBootingMu.Unlock()
+	return sbxBooting[id] > 0
+}
+
+// staleReap is volReapStaleVM; a variable so the stale-list guard can be tested
+// without a VM.
+var staleReap = volReapStaleVM
+
+// applyStaleList reaps the sandboxes the control plane says this host no longer
+// owns, except one this host is in the middle of booting.
+//
+// Prod node-5, 2026-10-29: sandbox.start resumed sbx_01M63SFM… at 13:07:51 and
+// was remounting its volumes when the 13:08:04 beat listed it as stale. The reap
+// committed its volumes and killed the VM under the start; the remount hit a
+// closed vsock and the start failed with volume_mount_failed. Whatever made the
+// row stale (a delete accepted mid-start, a failed-start flip) is answered after
+// the boot by the boot's own completion or the queued command, and the control
+// plane names the sandbox again on the next beat, so skipping is a deferral.
+func applyStaleList(ids []string) {
+	for _, sid := range ids {
+		if sandboxBooting(sid) {
+			log.Printf("[host-agent] heartbeat: control plane says %s is stale — NOT reaping, a boot is in flight on it (re-checked next beat)", sid)
+			continue
+		}
+		log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
+		staleReap(sid)
+	}
+}

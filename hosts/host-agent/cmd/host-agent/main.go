@@ -2212,10 +2212,7 @@ func heartbeatLoop(ctx context.Context) {
 			}
 			casWarm.Enqueue(targets)
 		}
-		for _, sid := range resp.Stale {
-			log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
-			volReapStaleVM(sid)
-		}
+		applyStaleList(resp.Stale)
 		reaped := 0
 		for _, sid := range resp.ReapDisk {
 			// NEVER delete a jail dir we are actively working in.
@@ -2743,6 +2740,12 @@ func handle(ctx context.Context, c hostCommand) {
 	if sbxLabel != "" {
 		markSandboxBusy(sbxLabel)
 		defer clearSandboxBusy(sbxLabel)
+		// And against the heartbeat's stale reap while this command builds
+		// the VM (applyStaleList).
+		if vmLifecycleOps[c.Op] {
+			markSandboxBooting(sbxLabel)
+			defer clearSandboxBooting(sbxLabel)
+		}
 	}
 	// Record a disk marker for long-running reconcilable ops (template.build*,
 	// sandbox.archive/backup) so that if THIS agent is killed mid-op by a restart,
