@@ -178,6 +178,16 @@ type Iter struct {
 	pos  int
 	page []Entry
 	err  error
+	// before, when set, is called with each page's number before the page
+	// is read: a read-ahead that keeps pace with the iterator.
+	before func(pi int)
+}
+
+func (it *Iter) load(pi int) {
+	if it.before != nil {
+		it.before(pi)
+	}
+	it.page, it.err = it.x.loadPage(it.ctx, pi)
 }
 
 // Seek positions an iterator at the first entry >= from.
@@ -196,7 +206,7 @@ func (it *Iter) seek(from string) {
 	pi := it.x.pageFor(from)
 	if pi != it.pi || it.page == nil {
 		it.pi = pi
-		it.page, it.err = it.x.loadPage(it.ctx, pi)
+		it.load(pi)
 		if it.err != nil {
 			return
 		}
@@ -217,7 +227,7 @@ func (it *Iter) Next() *Entry {
 		}
 		it.pi++
 		it.pos = 0
-		it.page, it.err = it.x.loadPage(it.ctx, it.pi)
+		it.load(it.pi)
 	}
 	return nil
 }
@@ -269,12 +279,18 @@ func childPrefix(dir string) string {
 // "" to start), at most limit (<=0: all). Descendant subtrees are skipped by
 // seeking, so a listing costs O(children) lookups, not O(subtree).
 func (x *Index) Children(ctx context.Context, dir, after string, limit int) ([]Entry, error) {
+	return x.children(ctx, dir, after, limit, nil)
+}
+
+// children is Children calling before(pi) ahead of each page it reads.
+func (x *Index) children(ctx context.Context, dir, after string, limit int, before func(int)) ([]Entry, error) {
 	prefix := childPrefix(dir)
 	from := prefix
 	if after != "" {
 		from = after + "\x00"
 	}
-	it := x.Seek(ctx, from)
+	it := &Iter{x: x, ctx: ctx, before: before}
+	it.seek(from)
 	var out []Entry
 	for {
 		e := it.Next()
@@ -304,7 +320,13 @@ func (x *Index) Children(ctx context.Context, dir, after string, limit int) ([]E
 // Walk visits dir itself (when present) and every descendant in path order.
 // Returning false from fn stops the walk.
 func (x *Index) Walk(ctx context.Context, dir string, fn func(*Entry) bool) error {
-	it := x.Seek(ctx, dir)
+	return x.walk(ctx, dir, fn, nil)
+}
+
+// walk is Walk calling before(pi) ahead of each page it reads.
+func (x *Index) walk(ctx context.Context, dir string, fn func(*Entry) bool, before func(int)) error {
+	it := &Iter{x: x, ctx: ctx, before: before}
+	it.seek(dir)
 	for {
 		e := it.Next()
 		if e == nil {

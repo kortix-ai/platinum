@@ -235,6 +235,7 @@ type deltaRun struct {
 	ops         []EntryOp
 	paths       *PathBudget
 	hidden      map[uint32]bool // inodes the superblock names (journal, orphan file)
+	warming     chan struct{}   // the full diff's page reads ahead, at most readAheadPages in flight
 }
 
 func isNotFound(err error) bool {
@@ -546,13 +547,78 @@ func (d *deltaRun) keep(path string, e *Entry) {
 }
 
 // delBelow deletes every base path under dir, and dir itself with self.
+// The subtree's pages, from dir's to the one after its last path, are read
+// ahead.
 func (d *deltaRun) delBelow(dir string, self bool) error {
-	return d.base.Walk(d.ctx, dir, func(e *Entry) bool {
+	var plan []int
+	if a, b := d.base.pageOf(dir), d.base.pageOf(dir+"0"); a < b {
+		for pi := a; pi <= b; pi++ {
+			plan = append(plan, pi)
+		}
+	}
+	before, stop := d.warmPages(plan)
+	defer stop()
+	return d.base.walk(d.ctx, dir, func(e *Entry) bool {
 		if self || e.Path != dir {
 			d.ops = append(d.ops, EntryOp{Del: true, Path: e.Path})
 		}
 		return true
+	}, before)
+}
+
+// warmPages reads the pages of plan ahead into the page cache, for a
+// reader that calls before(pi) ahead of each page it reads (Iter.before).
+// The read-aheads of every directory the walk is in share one bound of
+// readAheadPages reads in flight. No result changes: the reader still reads
+// every page through the cache and loads one itself that is not there (see
+// warmAhead). A page the cache holds is not read again, which is decided as
+// the read-ahead comes to it. before is nil when the cache holds all but
+// one of the pages: nothing is left to overlap. stop cancels the loads
+// still running and waits for them.
+func (d *deltaRun) warmPages(plan []int) (before func(pi int), stop func()) {
+	plan = pagePlan(plan)
+	cold := 0
+	for _, pi := range plan {
+		if _, ok := pageCache.get(d.base.Root.Pages[pi].Sha.String()); !ok {
+			if cold++; cold == 2 {
+				break
+			}
+		}
+	}
+	if cold < 2 {
+		return nil, func() {}
+	}
+	if d.warming == nil {
+		d.warming = make(chan struct{}, readAheadPages)
+	}
+	// The pages land in the cache; the read-ahead holds none of them.
+	return warmAhead(d.ctx, plan, func(ctx context.Context, pi int) (struct{}, error) {
+		select {
+		case d.warming <- struct{}{}:
+		case <-ctx.Done():
+			return struct{}{}, ctx.Err()
+		}
+		defer func() { <-d.warming }()
+		_, err := d.base.loadPage(ctx, pi)
+		return struct{}{}, err
 	})
+}
+
+// childLess orders paths of one directory's children as the index orders
+// their subtrees: by path + "/", in which "b/" sorts after "b-c/" and "b.d/".
+func childLess(a, b string) bool {
+	n := min(len(a), len(b))
+	if a[:n] != b[:n] {
+		return a[:n] < b[:n]
+	}
+	switch {
+	case len(a) == len(b):
+		return false
+	case len(a) < len(b):
+		return '/' < b[n]
+	default:
+		return a[n] < '/'
+	}
 }
 
 // diffDir compares the directory ino, at dir, with dir's base children and
@@ -575,7 +641,31 @@ func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
 	if err != nil {
 		return err
 	}
-	baseKids, err := d.base.Children(d.ctx, dir, "", 0)
+	// The base children are read off the pages the listing says they are
+	// in: dir's first, each name's, and for a directory the one after its
+	// subtree, where the listing goes on. They are read ahead when dir's
+	// subtree spans more than one page.
+	prefix := childPrefix(dir)
+	var plan []int
+	a, b := d.base.pageOf(prefix), d.base.pageOf(dir+"0")
+	if dir == "" {
+		b = len(d.base.Root.Pages) - 1
+	}
+	if a < b {
+		plan = append(plan, a)
+		for i, de := range des {
+			if ents[i] == nil {
+				continue
+			}
+			plan = append(plan, d.base.pageOf(prefix+de.Name))
+			if ents[i].Type == TypeDir {
+				plan = append(plan, d.base.pageOf(prefix+de.Name+"0"))
+			}
+		}
+	}
+	before, stop := d.warmPages(plan)
+	baseKids, err := d.base.children(d.ctx, dir, "", 0, before)
+	stop()
 	if err != nil {
 		return err
 	}
@@ -638,8 +728,20 @@ func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
 	}
 	// The listing goes before the recursion: only the subdirectories stay
 	// held while the tree below is walked.
-	des, ents, baseKids, byName, present = nil, nil, nil, nil, nil
+	des, ents, baseKids, byName, present, plan = nil, nil, nil, nil, nil, nil
+	// The subdirectories go in the index's order, so the walk reads the
+	// base's pages front to back, and the page each one's listing starts in
+	// is read ahead.
+	sort.Slice(subs, func(i, j int) bool { return childLess(subs[i].path, subs[j].path) })
 	for _, s := range subs {
+		plan = append(plan, d.base.pageOf(childPrefix(s.path)))
+	}
+	before, stop = d.warmPages(plan)
+	defer stop()
+	for _, s := range subs {
+		if before != nil {
+			before(d.base.pageOf(childPrefix(s.path)))
+		}
 		if err := d.diffDir(s.path, s.ino, seen); err != nil {
 			return err
 		}

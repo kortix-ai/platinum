@@ -16,9 +16,16 @@ type slowMeta struct {
 	delay          time.Duration
 	fail           string
 	inFlight, peak atomic.Int64
+	gets           atomic.Int64
+	// after, when set, is called with the count of reads so far as each
+	// read starts.
+	after func(n int64)
 }
 
 func (s *slowMeta) GetMeta(ctx context.Context, kind Kind, org, sha string) ([]byte, error) {
+	if g := s.gets.Add(1); s.after != nil {
+		s.after(g)
+	}
 	n := s.inFlight.Add(1)
 	defer s.inFlight.Add(-1)
 	for p := s.peak.Load(); n > p && !s.peak.CompareAndSwap(p, n); p = s.peak.Load() {
