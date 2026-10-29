@@ -269,6 +269,11 @@ need a migrated database, and host tests need Linux capabilities.
     same-directory rename. Existence alone does not prove complete JSON. Join
     the killed child even if readiness parsing fails; retain exact journal,
     receipt and lost-request assertions and remove unpublished temporary files.
+45. Coverage banks share the runner's CPU budget: run unit and integration banks
+    in sequence, each bounded by the detected CPU count and its existing cap.
+    Do not overlap two independent worker budgets and mistake instrumentation
+    starvation for a product failure. Preserve every file, per-file isolation,
+    cloned database, LCOV report, fixture workload and watchdog.
 
 ## Running everything against a region
 
