@@ -330,7 +330,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	if entrypoint != "" {
 		args = append(args, "--entrypoint", entrypoint)
 	}
-	args = maybeSudo(args)
+	args = maybeSudo(append(args, builderUsernsArgs()...))
 	log.Printf("[host-agent] template-build: %s template=%s image=%s", script, templateName, image)
 	cmd := lowPrioBuildCommand(args...)
 	// INVM_AGENT path is normally root-only (/var/platinum/data/builds/...). Forward
@@ -568,7 +568,7 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
-	sargs = maybeSudo(sargs)
+	sargs = maybeSudo(append(sargs, builderUsernsArgs()...))
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
@@ -699,7 +699,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
-	sargs = maybeSudo(sargs)
+	sargs = maybeSudo(append(sargs, builderUsernsArgs()...))
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
@@ -873,7 +873,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	if script == "" {
 		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
 	}
-	sargs := maybeSudo(append([]string{"bash", script, localTag, name}, append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull")...))
+	sargs := maybeSudo(append([]string{"bash", script, localTag, name}, append(append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull"), builderUsernsArgs()...)...))
 	scmd := lowPrioBuildCommand(sargs...)
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
