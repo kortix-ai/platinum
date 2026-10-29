@@ -43,7 +43,9 @@ func fakeHelper(t *testing.T, tail string) string {
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Reachable by the uid the helper runs as when the test runs as root.
+	// Reachable by the uid the helper runs as when the test runs as root:
+	// t.TempDir makes its parent 0700 too.
+	_ = os.Chmod(filepath.Dir(dir), 0o755)
 	_ = os.Chmod(dir, 0o755)
 	return script
 }
@@ -139,7 +141,7 @@ func TestVolfsRealHelperSurvivesSpawningThreadExit(t *testing.T) {
 	if exited(fs.cmd.Process.Pid, time.Second) {
 		t.Fatal("the helper died with the thread that started it")
 	}
-	if _, err := FullIndex(fs, [16]byte{1}); err != nil {
+	if _, err := FullIndex(context.Background(), fs, [16]byte{1}); err != nil {
 		t.Fatalf("full index: %v", err)
 	}
 	if _, err := fs.StatFS(); err != nil {
