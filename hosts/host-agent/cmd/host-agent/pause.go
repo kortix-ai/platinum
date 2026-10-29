@@ -2310,9 +2310,12 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// ready inside the CP's window — start it inline now that the guest is up,
 	// same as restoreClone/restoreVM do. guestSyncClock corrects the frozen
 	// wall clock the restore leaves behind. Both best-effort.
-	// Before anything thaws: a volume the image should have mounted and does
-	// not must not leave the guest writing into its root disk in its place.
-	// The stop-snap stays for a retried /start, and the mounts are parked.
+	// Before the root disk thaws: a volume the image should have mounted and
+	// does not must not leave the guest writing into its root disk in its
+	// place. The stop-snap stays for a retried /start, and the mounts are
+	// parked. The volumes themselves thaw first, or an older guest agent's
+	// vol_mount waits out their freeze (volThawBeforeMountCheck).
+	volThawBeforeMountCheck(sandboxID, snapDir)
 	if err := volEnsureMountedAfterRestore(sandboxID, snapDir); err != nil {
 		stopVMKeepDisk(sandboxID)
 		volCloseAll(sandboxID, false)

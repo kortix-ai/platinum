@@ -1850,7 +1850,50 @@ func volReadMetas(snapDir string) []volMeta {
 	return metas
 }
 
-// volEnsureMountedAfterRestore checks, before anything in the guest is
+// volPreThawFn thaws one volume in the guest (replaced in tests).
+var volPreThawFn = func(ctx context.Context, sandboxID, serial string) error {
+	return volGuest{}.Thaw(ctx, sandboxID, serial)
+}
+
+// volThawBeforeMountCheck thaws each volume the stop froze before
+// volEnsureMountedAfterRestore asks the guest to mount it again. A guest agent
+// built between #1784 and #1912 grows an already-mounted volume's filesystem on
+// vol_mount, and that ioctl waits out the freeze: both mount attempts timed out
+// and the resume took ~45 s (prod 2026-10-29: 80 of 433 memory resumes, 27
+// sandboxes). A memory resume keeps the agent its image carries, so those
+// guests never pick up the fix.
+//
+// The root disk stays frozen until the mount check passes, so a volume that is
+// missing still cannot have its writes land in the empty directory beneath it.
+// A volume with another volume mounted beneath it stays frozen for the same
+// reason, and so does a root mount. A failed thaw costs only the wait it was
+// meant to save; volAfterRestore thaws every volume again.
+func volThawBeforeMountCheck(sandboxID, snapDir string) {
+	metas := volReadMetas(snapDir)
+	for _, m := range metas {
+		if m.Serial == "" || m.Mount.Root || (m.ReadOnly && !m.View) || volHasMountBeneath(m, metas) {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := volPreThawFn(ctx, sandboxID, m.Serial); err != nil {
+			log.Printf("[host-agent] %s: thaw volume %s before the mount check: %v", sandboxID, m.Mount.MountID, err)
+		}
+		cancel()
+	}
+}
+
+// volHasMountBeneath reports whether another volume in metas mounts below m.
+func volHasMountBeneath(m volMeta, metas []volMeta) bool {
+	parent := strings.TrimSuffix(filepath.Clean(m.Mount.MountPath), "/") + "/"
+	for _, o := range metas {
+		if o.Serial != m.Serial && strings.HasPrefix(filepath.Clean(o.Mount.MountPath), parent) {
+			return true
+		}
+	}
+	return false
+}
+
+// volEnsureMountedAfterRestore checks, before the guest's root disk is
 // thawed, that every volume the memory image carries is still mounted where it
 // belongs, and mounts it again if not. The image is trusted to have it, but a
 // guest that lost it (an older stop cut a pull mid-way) would run on writing
