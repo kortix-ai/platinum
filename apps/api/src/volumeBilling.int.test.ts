@@ -684,3 +684,80 @@ dbTest('a volume debit counts once after a lost ack, and is pending, not debited
     await cleanupOrg(pg!, org);
   }
 }, 60_000);
+
+// A head move must not wait for the meter. Every UPDATE of a volumes row fires
+// volume_billing_record, and a settlement pass holds its intervals FOR UPDATE
+// until it commits. Prod 2026-10-29: commits waited 26 s behind a 34 s pass and
+// hit the 30 s statement_timeout. A row whose billing inputs did not change has
+// nothing to record, so it must not take the interval lock at all.
+dbTest('a head move does not wait on a settlement pass holding the volume interval', async () => {
+  const { sampleVolumeBilling } = await import('./volumeMetering');
+  const org = await makeOrg(pg!);
+  await makeCreditAccount(pg!, org, 100_000_000);
+  const vol = `vol_vb_head_${RUN}`;
+  let blocker: any = null;
+  let pass: Promise<unknown> = Promise.resolve();
+  const release = async () => {
+    if (!blocker) return;
+    const b = blocker; blocker = null;
+    await b`ROLLBACK`; b.release();
+  };
+  try {
+    await billVolumes();
+    await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes, swept_bytes, swept_at)
+              VALUES (${vol}, ${org}, ${'head-' + RUN.slice(-8)}, 10, 'available', 'vol', 'vold', ${GIB}, ${GIB}, now())`;
+    const [open] = await pg!`SELECT id::text, settled_through FROM volume_billing_intervals
+                              WHERE resource_id = ${vol} AND ended_at IS NULL` as any[];
+    expect(open).toBeTruthy();
+
+    // Stall the pass mid-way: it has locked the interval and waits on our
+    // uncommitted receipt for the same day, as a slow pass sits in prod.
+    blocker = await pg!.reserve();
+    await blocker`BEGIN`;
+    await blocker`INSERT INTO volume_billing_usage (org_id, resource_kind, resource_id, usage_day, started_at, settled_through)
+                  VALUES (${org}, 'volume', ${vol}, ${new Date(open.settled_through).toISOString().slice(0, 10)}, now(), now())`;
+    pass = sampleVolumeBilling({ now: new Date(Date.now() + HOUR) });
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      const [w] = await pg!`SELECT count(*)::int AS n FROM pg_stat_activity
+                             WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO volume_billing_usage%'` as any[];
+      if (w.n > 0) break;
+      if (Date.now() > deadline) throw new Error('the settlement pass never reached the receipt');
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    // A commit's head move, bounded so main's behaviour fails fast instead of hanging.
+    const t0 = Date.now();
+    await pg!.begin(async (t) => {
+      await t`SET LOCAL lock_timeout = '5s'`;
+      await t`UPDATE volumes SET commit_seq = commit_seq + 1, durable_seq = commit_seq + 1 WHERE id = ${vol}`;
+    });
+    expect(Date.now() - t0).toBeLessThan(2_000);
+
+    // The pass then settles as it always did: one receipt, the interval still open.
+    await release();
+    await pass;
+    const [u] = await pg!`SELECT count(*)::int AS n, COALESCE(SUM(amount_micros), 0)::bigint AS m
+                            FROM volume_billing_usage WHERE resource_id = ${vol}` as any[];
+    expect(u.n).toBe(1);
+    expect(Number(u.m)).toBeGreaterThan(0);
+    const intervals = await pg!`SELECT ended_at FROM volume_billing_intervals WHERE resource_id = ${vol}` as any[];
+    expect(intervals.length).toBe(1);
+    expect(intervals[0].ended_at).toBeNull();
+
+    // A change that does move the bill still records under the lock.
+    await pg!`UPDATE volumes SET unique_bytes = ${2 * GIB} WHERE id = ${vol}`;
+    const after = await pg!`SELECT billable_bytes::text AS b, ended_at FROM volume_billing_intervals
+                             WHERE resource_id = ${vol} ORDER BY id` as any[];
+    expect(after.length).toBe(2);
+    expect(after[0].ended_at).not.toBeNull();
+    expect(after[1]).toMatchObject({ b: String(2 * GIB), ended_at: null });
+  } finally {
+    await release();
+    await pass.catch(() => {});
+    await pg!`DELETE FROM volume_billing_usage WHERE org_id = ${org}`;
+    await pg!`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`;
+    await pg!`DELETE FROM volumes WHERE org_id = ${org}`;
+    await cleanupOrg(pg!, org);
+  }
+}, 60_000);
