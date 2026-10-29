@@ -338,6 +338,10 @@ func (d *deltaRun) rescan(dir string, ino uint32) error {
 	if err != nil {
 		return err
 	}
+	// The directory is read on both sides: progress, for a watchdog over a
+	// warm diff that asks the store nothing. A wedged pt-volfs never gets
+	// here.
+	Progressed(d.ctx)
 	byName := make(map[string]*Entry, len(baseKids))
 	for i := range baseKids {
 		byName[BaseOf(baseKids[i].Path)] = &baseKids[i]
@@ -402,6 +406,9 @@ func (d *deltaRun) addNew(dir string, des []DirEnt) error {
 	if len(des) == 0 {
 		return nil
 	}
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
 	var missing []uint32
 	for _, de := range des {
 		if _, ok := d.now[de.Ino]; !ok {
@@ -441,6 +448,7 @@ func (d *deltaRun) addNew(dir string, des []DirEnt) error {
 		if err != nil {
 			return err
 		}
+		Progressed(d.ctx) // a new subtree is walked locally, as diffDir's is
 		if err := d.addNew(p, kids); err != nil {
 			return err
 		}
@@ -588,6 +596,10 @@ func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
 	if err != nil {
 		return err
 	}
+	// The directory is read on both sides: progress, for a watchdog over a
+	// warm diff that asks the store nothing. A wedged pt-volfs never gets
+	// here.
+	Progressed(d.ctx)
 	byName := make(map[string]*Entry, len(baseKids))
 	for i := range baseKids {
 		byName[BaseOf(baseKids[i].Path)] = &baseKids[i]
@@ -752,14 +764,22 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 				return 0, false, err
 			}
 		}
+		if end := i + direntBatch; end%direntProgress == 0 || end >= len(todo) {
+			Progressed(d.ctx)
+		}
 	}
 	return len(todo), true, nil
 }
 
-// direntBatch is how many dirty blocks direntOwners parses before it reads
-// their owners' ino pages ahead: few enough that those pages stay in the ino
-// page cache until each block is decided.
-const direntBatch = 4 * readAheadPages
+const (
+	// direntBatch is how many dirty blocks direntOwners parses before it
+	// reads their owners' ino pages ahead: few enough that those pages stay
+	// in the ino page cache until each block is decided.
+	direntBatch = 4 * readAheadPages
+	// direntProgress: direntOwners reports progress once per this many
+	// blocks decided.
+	direntProgress = 256
+)
 
 // direntOwner adds to dirs the base path of the directory a block with these
 // entries belongs to (see direntOwners).
@@ -927,14 +947,10 @@ func inodesInBlocks(g Geometry, blocks []uint64) []uint32 {
 
 // FullIndex lists every entry of an image from the root, with the given vid.
 // It builds the index of an image that has none (a canonical empty image, or
-// a rebuild).
-func FullIndex(fs *Volfs, vid [16]byte) ([]EntryOp, error) {
-	return FullIndexContext(context.Background(), fs, vid)
-}
-
-// FullIndexContext is FullIndex with its paths charged to ctx's hold
-// (WithWalkHold).
-func FullIndexContext(ctx context.Context, fs *Volfs, vid [16]byte) ([]EntryOp, error) {
+// a rebuild). It stops once ctx is done, reports progress (WithProgress)
+// once per directory listed (it asks the store nothing), and charges its
+// paths to ctx's hold (WithWalkHold).
+func FullIndex(ctx context.Context, fs *Volfs, vid [16]byte) ([]EntryOp, error) {
 	root, err := fs.Stat("")
 	if err != nil {
 		return nil, err
@@ -949,6 +965,9 @@ func FullIndexContext(ctx context.Context, fs *Volfs, vid [16]byte) ([]EntryOp, 
 	seen := map[uint32]bool{uint32(root.Ino): true}
 	paths := newPathBudget(ctx)
 	for len(stack) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		it := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		des, err := fs.ReadDir(it.ino)
@@ -963,6 +982,7 @@ func FullIndexContext(ctx context.Context, fs *Volfs, vid [16]byte) ([]EntryOp, 
 		if err != nil {
 			return nil, err
 		}
+		Progressed(ctx)
 		for i, d := range des {
 			e := ents[i]
 			if e == nil {

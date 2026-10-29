@@ -151,7 +151,7 @@ func (r *mergeRig) genesis(size int64, fill func(fs *volimg.Volfs, img *volimg.L
 	fs, err = volimg.StartVolfs(r.ctx, volimg.VolfsOptions{Helper: r.helper}, img)
 	r.must(err)
 	id := r.commitID()
-	ops, err := volimg.FullIndex(fs, volimg.VidOf(id))
+	ops, err := volimg.FullIndex(context.Background(), fs, volimg.VidOf(id))
 	r.must(err)
 	fs.Kill()
 	idx, err := volimg.WriteIndex(r.ctx, r.st, r.org, nil, ops)

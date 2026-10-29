@@ -125,7 +125,7 @@ type WalkHold struct{ used atomic.Int64 }
 type walkHoldKey struct{}
 
 // WithWalkHold returns ctx carrying a new hold: the walks (BuildDelta,
-// FullIndexContext) and the page writes (BuildIndex) under it charge the
+// FullIndex) and the page writes (BuildIndex) under it charge the
 // host's pool, and release gives it all back.
 func WithWalkHold(ctx context.Context) (context.Context, func()) {
 	h := &WalkHold{}

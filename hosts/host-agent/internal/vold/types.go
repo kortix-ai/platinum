@@ -796,4 +796,6 @@ var (
 	ErrClosed         = errors.New("vold: mount closed")
 	ErrNoIndexer      = errors.New("vold: no index builder configured")
 	ErrStoreDisabled  = errors.New("vold: object storage is not configured")
+	// ErrReopening answers a request for a generation an Open is taking over.
+	ErrReopening = &CodedError{Code: "unavailable", Msg: "the mount is being reopened; retry shortly", Retryable: true}
 )

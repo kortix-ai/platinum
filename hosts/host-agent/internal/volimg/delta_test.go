@@ -56,7 +56,7 @@ func newDeltaRig(t *testing.T) *deltaRig {
 	t.Cleanup(func() { f.Close() })
 	r := &deltaRig{t: t, ctx: context.Background(), helper: helper, f: f, img: img, st: NewMemStore()}
 	fs := r.open(false)
-	ops, err := FullIndex(fs, VidOf(r.commitID()))
+	ops, err := FullIndex(context.Background(), fs, VidOf(r.commitID()))
 	fs.Kill()
 	r.must(err)
 	r.base, err = WriteIndex(r.ctx, r.st, "org", nil, ops)
@@ -136,7 +136,7 @@ func (r *deltaRig) commit(name string, change func(fs *Volfs)) {
 	r.stats = append(r.stats, st)
 	next, err := WriteIndex(r.ctx, r.st, "org", r.base, ops)
 	r.must(err)
-	full, err := FullIndex(fs, VidOf(id))
+	full, err := FullIndex(context.Background(), fs, VidOf(id))
 	r.must(err)
 	if got, want := describeIndex(r.t, r.ctx, next), describeOps(full); got != want {
 		r.t.Fatalf("%s: delta index differs from a full index\n--- delta:\n%s--- full:\n%s", name, got, want)
