@@ -121,6 +121,19 @@ func newReopenRig(t *testing.T) *reopenRig {
 	return r
 }
 
+// awaitReopening waits until an Open has fenced the closed Mount off for
+// its reopen; from then on the generation is not retired under it.
+func (r *reopenRig) awaitReopening(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !r.m.reopened.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the Open never took the generation for its reopen")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 type openOut struct {
 	m   *Mount
 	err error
@@ -426,11 +439,16 @@ func TestFailedOpenClearsItsDeviceID(t *testing.T) {
 // leaves no id for it: a retry, or a restart's recovery, creates a new one.
 func TestGivenUpReopenClearsItsDeviceID(t *testing.T) {
 	r := newReopenRig(t)
-	close(r.cp.release)
 	var seen []int
 	short, cancel := context.WithCancel(context.Background())
 	startMountDevice = devAs7(&seen, func() error { cancel(); return nil })
-	if o := await(t, r.open(short)); !errors.Is(o.err, context.Canceled) {
+	first := r.open(short)
+	// The try lands only once the Open has taken the generation for its
+	// reopen: released before, it could settle and retire the generation,
+	// and the Open would take the fallback instead.
+	r.awaitReopening(t)
+	close(r.cp.release)
+	if o := await(t, first); !errors.Is(o.err, context.Canceled) {
 		t.Fatalf("open = %v", o.err)
 	}
 	if st := readState(t, r.m.dir); st.DevID != -1 || !st.Closed {
