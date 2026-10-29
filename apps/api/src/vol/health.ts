@@ -29,6 +29,7 @@ import type { VolumeRecord } from './commits';
 import { probeGatewayHealth, type GatewayHealth } from './gateway';
 import { UPLOAD_MAX_LIFETIME_MS } from './files';
 import { VOL_BOOT_OPS } from '../hostCommandPolicy';
+import { newsToMount, shownJoins, shownSeq } from './staleSql';
 
 /** Thresholds, in seconds. Each is the point past which the normal path would have ended the state. */
 export const HEALTH_LIMITS = {
@@ -312,11 +313,12 @@ async function readMerge(volumeId: string): Promise<HealthFacts['merge']> {
 }
 
 async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
-  // Behind: head commits after the mounted one that this mount did not
-  // write (its own fast commits, and merges of only its own side commits,
-  // leave mounted_commit_id where it was). volume_commits_volume_seq_uq
-  // walks them in seq order, at most MAX_BEHIND per mount. A mount pinned
-  // to a commit is never behind.
+  // Behind: head commits after what the mount shows that are news to it
+  // (staleSql.ts, the same judgment as the mount's `stale`: its own commits,
+  // and merges of only its own side commits, are not, and what it shows
+  // starts at the head commit its own last commit shows, not only the
+  // mounted one). volume_commits_volume_seq_uq walks them in seq order, at
+  // most MAX_BEHIND per mount. A mount pinned to a commit is never behind.
   //
   // The command deciding a transition: the one the row names (an attach's
   // volume.mount or volume.share.attach, a detach's volume.unmount or
@@ -329,15 +331,12 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
            mc.seq AS mounted_seq, b.behind, b.behind_since,
            cmd.id AS cmd_id, cmd.op AS cmd_op, cmd.status AS cmd_status, cmd.created_at AS cmd_created, cmd.picked_at AS cmd_picked
       FROM volume_mounts m
-      LEFT JOIN volume_commits mc ON mc.id = m.mounted_commit_id
+      ${shownJoins}
       LEFT JOIN LATERAL (
         SELECT count(*)::int AS behind, min(f.created_at) AS behind_since FROM (
           SELECT c.created_at FROM volume_commits c
-           WHERE m.pinned_commit_id IS NULL AND c.volume_id = m.volume_id AND c.seq > mc.seq AND c.on_head
-             AND c.mount_id IS DISTINCT FROM m.id
-             AND (c.kind <> 'merge' OR EXISTS (
-               SELECT 1 FROM volume_commits s
-                WHERE s.id IN (SELECT jsonb_array_elements_text(c.merged_from)) AND s.mount_id IS DISTINCT FROM m.id))
+           WHERE m.pinned_commit_id IS NULL AND c.volume_id = m.volume_id AND c.seq > ${shownSeq} AND c.on_head
+             AND ${newsToMount}
            ORDER BY c.seq LIMIT ${MAX_BEHIND}) f
       ) b ON true
       LEFT JOIN LATERAL (

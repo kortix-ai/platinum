@@ -173,6 +173,10 @@ func (g *Gateway) Lookup(ctx context.Context, org, vol string, ref volimg.Commit
 // readAhead is how many image blocks a read keeps in flight.
 const readAhead = 16
 
+// io.Writer must not modify or retain its input. Every read can share these
+// immutable zeros, including allocated file extents in all-hole image blocks.
+var readZeros [volimg.BlockSize]byte
+
 // Read streams file bytes [off, off+n) of e straight from image blocks,
 // fetching up to readAhead blocks ahead in parallel.
 func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry, off, n int64, w io.Writer) error {
@@ -251,7 +255,7 @@ func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e 
 		}()
 		return ch
 	}
-	zero := make([]byte, 64<<10)
+	zero := readZeros[:64<<10]
 	next := 0 // next piece to prefetch
 	for i, p := range pieces {
 		for next = max(next, i); next < len(pieces) && len(inflight) < readAhead; next++ {
@@ -279,14 +283,20 @@ func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e 
 		}
 		var chunk []byte
 		if f.b == nil {
-			chunk = make([]byte, p.n)
+			chunk = readZeros[:p.n]
 		} else {
 			chunk = f.b[p.boff : p.boff+p.n]
 		}
 		if _, err := w.Write(chunk); err != nil {
 			return err
 		}
-		if i+1 < len(pieces) && pieces[i+1].blk != p.blk {
+		// A file hole has no image block. Retain the fetched block when
+		// the next mapped piece still uses it, even across a hole.
+		nextMapped := i + 1
+		for nextMapped < len(pieces) && pieces[nextMapped].img < 0 {
+			nextMapped++
+		}
+		if nextMapped == len(pieces) || pieces[nextMapped].blk != p.blk {
 			delete(inflight, p.blk)
 		}
 	}

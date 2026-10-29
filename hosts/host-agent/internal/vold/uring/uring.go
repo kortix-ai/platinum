@@ -211,6 +211,51 @@ type CQE struct {
 	Flags    uint32
 }
 
+// Ready reports whether a completion is waiting.
+func (r *Ring) Ready() bool {
+	return atomic.LoadUint32(r.cqHead) != atomic.LoadUint32(r.cqTail)
+}
+
+type pollFd struct {
+	fd      int32
+	events  int16
+	revents int16
+}
+
+const pollIn = 0x1
+
+// WaitReady sleeps until a completion is waiting, in ppoll(2) on the ring fd
+// instead of in io_uring_enter. Kernel 6.8 counts an io_uring_enter GETEVENTS
+// wait as iowait whenever the ring has requests in flight (io_cqring_wait sets
+// in_iowait on current_pending_io()), so a ring that always holds a
+// long-lived request, as a ublk queue holds its FETCH commands, reads as a
+// task stalled on I/O for its whole life. A poll sleep is a plain
+// interruptible sleep. A completion that arrives as task_work wakes it (the
+// ring has neither COOP_TASKRUN nor DEFER_TASKRUN, so task_work is added with
+// TWA_SIGNAL), runs before the poll is restarted, and posts the CQE it sees.
+func (r *Ring) WaitReady() error {
+	fds := [1]pollFd{{fd: int32(r.Fd), events: pollIn}}
+	for !r.Ready() {
+		_, _, errno := syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&fds[0])), 1, 0, 0, 0, 0)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return fmt.Errorf("ppoll: %w", errno)
+		}
+		if fds[0].revents&pollIn != 0 && !r.Ready() {
+			// Readable with nothing in the CQ ring: completions held in the
+			// kernel's overflow list, which only an enter flushes. Rings here
+			// are sized so the CQ cannot overflow; this keeps it from
+			// spinning if one ever does.
+			if _, err := r.Submit(1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // Peek returns the next completion, if any, and consumes it.
 func (r *Ring) Peek() (CQE, bool) {
 	head := atomic.LoadUint32(r.cqHead)

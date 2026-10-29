@@ -1,14 +1,15 @@
 'use client';
 
 // Boxes: every box on your home, as cards. Start/stop, open a terminal, its
-// listening ports, fork, resize (cpu/ram only — a root-volume box keeps its disk
-// size), delete. The list comes from the page's poll; every action refreshes it.
+// listening ports, rename (in place, on the card), fork, resize (cpu/ram only —
+// a root-volume box keeps its disk size), delete. The list comes from the page's
+// poll; every action refreshes it.
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { toast } from '@/lib/toast';
 import {
-  type Box, INSTALL_CMD, TRANSIENT, boxNameError, deleteBox, errText, fmtRam, fmtSince, forkBox,
-  resizeBox, startBox, stateTone, stopBox, BOX_PREFIX,
+  type Box, INSTALL_CMD, NAME_MAX, TRANSIENT, boxNameError, deleteBox, errText, fmtRam, fmtSince, forkBox,
+  renameBox, resizeBox, startBox, stateTone, stopBox, BOX_PREFIX,
 } from './lib';
 import { Confirm, CopyCmd, Glyph, Label, Sheet, cx } from './ui';
 import { PortsPanel } from './ports';
@@ -31,6 +32,31 @@ export function BoxesSection({ boxes, onChanged, onTerminal }: {
   const [resizeOf, setResizeOf] = useState<Box | null>(null);
   const [deleteOf, setDeleteOf] = useState<Box | null>(null);
   const [portsOf, setPortsOf] = useState<Record<string, boolean>>({});
+  // Renames: the new name shows at once (optimistic) until the poll has it;
+  // a refused one goes back and says why on the card.
+  const [names, setNames] = useState<Record<string, string>>({});
+  const [editing, setEditing] = useState<string | null>(null);
+  const [renameErr, setRenameErr] = useState<Record<string, { name: string; error: string }>>({});
+  useEffect(() => {
+    setNames((m) => {
+      const left = Object.fromEntries(Object.entries(m).filter(([id, n]) => boxes.some((b) => b.id === id && b.name !== n)));
+      return Object.keys(left).length === Object.keys(m).length ? m : left;
+    });
+  }, [boxes]);
+  const shown = boxes.map((b) => (names[b.id] ? { ...b, name: names[b.id], sandboxName: BOX_PREFIX + names[b.id] } : b));
+  const rename = async (b: Box, to: string) => {
+    setEditing(null);
+    if (to === b.name) return;
+    setNames((m) => ({ ...m, [b.id]: to }));
+    setRenameErr((m) => { const n = { ...m }; delete n[b.id]; return n; });
+    mark(b.id, 'renaming');
+    try {
+      await renameBox(b, to);
+    } catch (e) {
+      setNames((m) => { const n = { ...m }; delete n[b.id]; return n; });
+      setRenameErr((m) => ({ ...m, [b.id]: { name: to, error: errText(e) } }));
+    } finally { mark(b.id, null); onChanged(); }
+  };
 
   const mark = (id: string, s: string | null) => setBusy((b) => { const n = { ...b }; if (s) n[id] = s; else delete n[id]; return n; });
   const run = async (b: Box, label: string, fn: () => Promise<unknown>, done?: string) => {
@@ -44,8 +70,9 @@ export function BoxesSection({ boxes, onChanged, onTerminal }: {
   return (
     <div>
       <div className="grid grid-cols-1 gap-px border border-[var(--x-line)] bg-[var(--x-line)] md:grid-cols-2 xl:grid-cols-3">
-        {boxes.map((b) => {
+        {shown.map((b) => {
           const step = busy[b.id];
+          const failed = renameErr[b.id];
           const running = b.state === 'running';
           const stopped = b.state === 'stopped' || b.state === 'archived' || b.state === 'failed-start';
           const moving = TRANSIENT.includes(b.state);
@@ -54,9 +81,16 @@ export function BoxesSection({ boxes, onChanged, onTerminal }: {
               <div className="flex items-start gap-3">
                 <div className="flex min-w-0 flex-1 items-center gap-2">
                   <span className={cx('inline-block h-2 w-2 shrink-0', stateTone(b.state))} />
-                  <h3 className="truncate text-[20px] font-light tracking-tight text-[var(--x-fg)]">{b.name}</h3>
+                  {editing === b.id ? (
+                    <NameInput box={b} initial={failed?.name ?? b.name} taken={shown.map((x) => x.name)}
+                      onSave={(to) => rename(b, to)} onCancel={() => setEditing(null)} />
+                  ) : (
+                    <h3 className="truncate text-[20px] font-light tracking-tight text-[var(--x-fg)]" title="Double-click to rename"
+                      onDoubleClick={() => { if (!step) setEditing(b.id); }}>{b.name}</h3>
+                  )}
                 </div>
                 <div className="-mr-1.5 -mt-0.5 flex shrink-0 items-center">
+                  <button className="icon-btn" title="Rename" aria-label={`Rename ${b.name}`} disabled={!!step || editing === b.id} onClick={() => setEditing(b.id)}>{Glyph.pencil(15)}</button>
                   <button className="icon-btn" title="Fork into a new box" disabled={!!step} onClick={() => setForkOf(b)}>{Glyph.fork(15)}</button>
                   <button className="icon-btn" title="Resize cpu / ram" disabled={!!step || moving} onClick={() => setResizeOf(b)}>{Glyph.resize(15)}</button>
                   <button className="icon-btn danger" title="Delete box" disabled={!!step} onClick={() => setDeleteOf(b)}>{Glyph.trash(15)}</button>
@@ -64,6 +98,14 @@ export function BoxesSection({ boxes, onChanged, onTerminal }: {
                     className="icon-btn">{Glyph.external(14)}</a>
                 </div>
               </div>
+              {failed && editing !== b.id && (
+                <div className="mt-2 flex items-start gap-2 border border-red-900/60 bg-red-950/20 px-2.5 py-1.5 text-[11px] text-red-300" role="alert">
+                  <span className="min-w-0 flex-1 break-words">Could not rename to {failed.name}: {failed.error}</span>
+                  <button className="shrink-0 text-red-300/80 hover:text-red-200" onClick={() => setEditing(b.id)}>Edit</button>
+                  <button className="shrink-0 text-red-300/80 hover:text-red-200" aria-label="Dismiss"
+                    onClick={() => setRenameErr((m) => { const n = { ...m }; delete n[b.id]; return n; })}>✕</button>
+                </div>
+              )}
               <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[11px] text-[var(--x-mut)]">
                 <span className="uppercase tracking-[0.18em]">{step || b.state}</span>
                 {running && b.startedAt && <span>· up {fmtSince(b.startedAt, now)}</span>}
@@ -131,6 +173,27 @@ export function BoxesSection({ boxes, onChanged, onTerminal }: {
           action={async () => { await deleteBox(deleteOf); toast.success(`Deleted ${deleteOf.name}`); onChanged(); }}
           onClose={() => setDeleteOf(null)} />
       )}
+    </div>
+  );
+}
+
+/** The name, edited in place on its card: Enter saves, Esc (or leaving it unchanged) cancels. */
+function NameInput({ box, initial, taken, onSave, onCancel }: {
+  box: Box; initial: string; taken: string[]; onSave: (name: string) => void; onCancel: () => void;
+}) {
+  const [v, setV] = useState(initial);
+  const done = useRef(false);
+  const invalid = boxNameError(v, taken, box.name);
+  const finish = (f: () => void) => { if (!done.current) { done.current = true; f(); } };
+  const save = () => { const n = v.trim(); if (n === box.name) finish(onCancel); else if (!invalid) finish(() => onSave(n)); };
+  return (
+    <div className="min-w-0 flex-1">
+      <input autoFocus value={v} maxLength={NAME_MAX} onChange={(e) => setV(e.target.value)} onFocus={(e) => e.currentTarget.select()}
+        onKeyDown={(e) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') finish(onCancel); }}
+        onBlur={() => { if (v.trim() === box.name || invalid) finish(onCancel); else save(); }}
+        aria-label={`New name for ${box.name}`} aria-invalid={!!invalid} spellCheck={false} autoCapitalize="off" autoCorrect="off"
+        className="w-full min-w-0 border-b border-[var(--x-dim)] bg-transparent text-[20px] font-light tracking-tight text-[var(--x-fg)] outline-none focus:outline-none" style={{ outline: 'none' }} />
+      {invalid && v.trim() !== box.name && <div className="mt-1 text-[11px] text-amber-300/90">{invalid}</div>}
     </div>
   );
 }

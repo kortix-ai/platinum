@@ -92,6 +92,8 @@ type Daemon struct {
 
 	mu     sync.Mutex
 	mounts map[string]*Mount // mountId/gN
+	// opening: the generations an Open is in progress for (lockOpen).
+	opening map[string]chan struct{}
 
 	driveLogQs sync.Map // mountId -> *driveLogQueue (drivelog.go)
 
@@ -278,6 +280,13 @@ func (d *Daemon) mountDir(id string, gen int) string {
 
 // Open creates (or reattaches to) a mount's device. The device is lazy: it
 // is ready as soon as the image map is loaded, at any volume size.
+//
+// Opens of one generation run one at a time. A host that gave up on an Open
+// (its reopen waits out the closed generation's commit in flight, which can
+// outlast the host's deadline) retries it, and the retry used to load a
+// second Mount over the same directory while the first Open went on to load
+// a third: two commit loops over one set of overlays, a guest booted on
+// either, a leaked device.
 func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 	if spec.MountID == "" || spec.Generation <= 0 || spec.JailDir == "" {
 		return nil, fmt.Errorf("vold open: mountId, generation and jailDir are required")
@@ -286,50 +295,141 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 		return nil, err
 	}
 	key := mountKey(spec.MountID, spec.Generation)
-	d.mu.Lock()
-	if m := d.mounts[key]; m != nil && !m.closed.Load() {
-		d.mu.Unlock()
-		if err := m.ensureNode(); err != nil {
-			return nil, err
-		}
-		return m, nil
+	release, err := d.lockOpen(ctx, key)
+	if err != nil {
+		return nil, err
 	}
-	if m := d.mounts[key]; m != nil && m.closed.Load() {
-		if spec.Restore && !m.restorable() {
+	m, next, err := d.openGated(ctx, spec, key, release)
+	if next != nil {
+		// Another generation: its own gate (this one is released).
+		return d.Open(ctx, *next)
+	}
+	return m, err
+}
+
+// lockOpen takes the open gate of one generation, waiting under ctx for an
+// Open of it in progress. The returned func releases it.
+func (d *Daemon) lockOpen(ctx context.Context, key string) (func(), error) {
+	for {
+		d.mu.Lock()
+		if d.opening == nil {
+			d.opening = map[string]chan struct{}{}
+		}
+		busy := d.opening[key]
+		if busy == nil {
+			ch := make(chan struct{})
+			d.opening[key] = ch
 			d.mu.Unlock()
-			return nil, ErrNotRestorable
+			return sync.OnceFunc(func() {
+				d.mu.Lock()
+				delete(d.opening, key)
+				d.mu.Unlock()
+				close(ch)
+			}), nil
+		}
+		d.mu.Unlock()
+		select {
+		case <-busy:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// reopenParkFor is how long a reopen whose caller gave up leaves the closed
+// generation parked for the caller's retry before the Mount gets its commit
+// loop back (parkReopen).
+var reopenParkFor = 2 * time.Minute
+
+// openGated is Open under the generation's gate; release frees the gate,
+// which it does before it returns unless a wait it started goes on (see
+// quiesce). next is a fallback generation for the caller to open instead.
+func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, release func()) (_ *Mount, next *MountSpec, _ error) {
+	keep := false
+	defer func() {
+		if !keep {
+			release()
+		}
+	}()
+	d.mu.Lock()
+	old := d.mounts[key]
+	if old != nil && !old.closed.Load() {
+		d.mu.Unlock()
+		if err := old.ensureNode(); err != nil {
+			return nil, nil, err
+		}
+		return old, nil, nil
+	}
+	if old != nil {
+		if spec.Restore && !old.restorable() {
+			d.mu.Unlock()
+			return nil, nil, ErrNotRestorable
 		}
 		// A closed-but-unflushed generation is reopened with its overlays.
-		m.reopened.Store(true)
-		m.stashAdopt()
-		delete(d.mounts, key)
-		d.mu.Unlock()
-		m.stopLoop()
-	} else {
-		d.mu.Unlock()
+		// The closed Mount stays registered until its replacement is
+		// published, fenced off meanwhile (reopened): it reports nothing,
+		// starts no commit, is never retired, and every RPC for it is
+		// answered "retry".
+		old.reopened.Store(true)
+		old.reopenSeq++
+	}
+	d.mu.Unlock()
+	if old != nil {
+		if err := d.quiesce(ctx, old, key, release); err != nil {
+			keep = true // the gate goes with the wait
+			return nil, nil, err
+		}
+		// Its adoption records go to the new Mount as the try just waited
+		// out left them: one that landed settled some (a copy stashed
+		// before it would bring them back).
+		adoptStash.Delete(old.adoptStashKey())
+		old.stashAdopt()
+		// The base.bin write queued behind its last commit lands before the
+		// load reads it, and from here the directory is the new Mount's:
+		// nothing of the old one writes to it.
+		old.baseWG.Wait()
+		old.superseded.Store(true)
 	}
 	dir := d.mountDir(spec.MountID, spec.Generation)
 	var m *Mount
 	var err error
 	_, serr := os.Stat(filepath.Join(dir, "state.json"))
+	if serr != nil && old != nil {
+		d.mu.Lock()
+		if d.mounts[key] == old {
+			delete(d.mounts, key)
+		}
+		d.mu.Unlock()
+	}
 	if serr != nil && spec.Reopen {
 		if spec.Fallback == nil || spec.Fallback.Reopen || spec.Fallback.MountID != spec.MountID || spec.Fallback.Generation <= spec.Generation {
-			return nil, ErrGenerationGone
+			return nil, nil, ErrGenerationGone
 		}
 		log.Printf("[vold] %s: the unflushed generation is gone; opening generation %d at %s", key, spec.Fallback.Generation, spec.Fallback.Commit.CommitID)
-		next := spec
-		next.VolMount = *spec.Fallback
-		return d.Open(ctx, next)
+		n := spec
+		n.VolMount = *spec.Fallback
+		return nil, &n, nil
+	}
+	// undo puts the generation back as it was after a failed reopen: the old
+	// Mount keeps retrying its commit. Without one (nothing was registered),
+	// the directory is recovered as a restart would.
+	undo := func() {
+		if old != nil {
+			d.reinstate(old)
+		} else if rm, rerr := d.recoverOne(dir); rerr != nil || rm == nil {
+			log.Printf("[vold] %s: reload after a failed reopen: %v", key, rerr)
+		}
 	}
 	if serr == nil {
 		m, err = d.load(dir)
+		if err != nil && old != nil {
+			d.reinstate(old)
+			return nil, nil, err
+		}
 		if err == nil && spec.Restore && !m.restorable() {
 			m.closeFiles()
-			// Put the mount back as it was: it keeps retrying its commit.
-			if rm, rerr := d.recoverOne(dir); rerr != nil || rm == nil {
-				log.Printf("[vold] %s: reload after a refused restore: %v", key, rerr)
-			}
-			return nil, ErrNotRestorable
+			undo()
+			return nil, nil, ErrNotRestorable
 		}
 		if err == nil {
 			// A new VM: one not restored from a memory image booted cold.
@@ -339,23 +439,41 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 			m.stMu.Unlock()
 			if rerr != nil {
 				m.closeFiles()
-				if rm, lerr := d.recoverOne(dir); lerr != nil || rm == nil {
-					log.Printf("[vold] %s: reload after a failed reopen: %v", key, lerr)
-				}
-				return nil, fmt.Errorf("vold: reopen %s: %w", key, rerr)
+				undo()
+				return nil, nil, fmt.Errorf("vold: reopen %s: %w", key, rerr)
 			}
 		}
 	} else {
 		m, err = d.create(ctx, dir, spec)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := startMountDevice(m, false); err != nil {
-		m.closeFiles()
-		return nil, err
+		m.abandon(false) // a device it created before failing goes too
+		if old != nil {
+			d.reinstate(old)
+		}
+		return nil, nil, err
 	}
 	d.mu.Lock()
+	if cur := d.mounts[key]; cur != nil && cur != old {
+		d.mu.Unlock()
+		m.abandon(true)
+		if old != nil {
+			d.parkReopen(old, key)
+		}
+		return nil, nil, fmt.Errorf("vold: open %s: another Mount holds the generation", key)
+	}
+	if old != nil && ctx.Err() != nil {
+		// The caller gave up on the reopen (and retries): a Mount published
+		// now would be one nobody attaches, beside the one the retry opens.
+		// A fresh Open is published as it always was; its retry reattaches.
+		d.mu.Unlock()
+		m.abandon(false)
+		d.parkReopen(old, key)
+		return nil, nil, ctx.Err()
+	}
 	d.mounts[key] = m
 	var stale []*Mount
 	for _, o := range d.mounts {
@@ -366,6 +484,18 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 		}
 	}
 	d.mu.Unlock()
+	if old != nil {
+		// A commit queued on the old Mount as its loop stopped: answered,
+		// not left waiting for its ctx.
+		for drained := false; !drained; {
+			select {
+			case w := <-old.commitCh:
+				w.done <- commitOutcome{err: ErrClosed}
+			default:
+				drained = true
+			}
+		}
+	}
 	m.startLoop()
 	if serr != nil && spec.Policy.Prewarm && !spec.Root && !spec.Reopen {
 		go d.prewarmOpened(spec.VolMount)
@@ -375,7 +505,123 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 		o.stopLoop()
 		d.retire(o)
 	}
-	return m, nil
+	return m, nil, nil
+}
+
+// quiesce stops a closed Mount's commit loop for a reopen and waits, under
+// ctx, until neither the loop nor a commit outside it (a stop's flush, a
+// merge follower's resubmit) nor its Close runs on it; none starts after
+// (reopened). A Close still stopping the device would remove the node the
+// reopen creates at the same path, and write its state over the new
+// Mount's. When
+// ctx ends first the wait goes on behind, with the open gate, and the
+// generation is parked for the caller's retry (parkReopen).
+func (d *Daemon) quiesce(ctx context.Context, m *Mount, key string, release func()) error {
+	m.closeStop()
+	done := m.loopDone
+	idle := make(chan struct{})
+	go func() {
+		if done != nil {
+			<-done
+		}
+		m.commitMu.Lock()
+		m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
+		m.closeMu.Lock()
+		m.closeMu.Unlock() //nolint:staticcheck // and a Close in progress
+		close(idle)
+	}()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+	}
+	log.Printf("[vold] %s: the reopen's caller gave up waiting for the commit in flight (%v); the generation is kept for its retry", key, context.Cause(ctx))
+	go func() {
+		<-idle
+		d.parkReopen(m, key)
+		release()
+	}()
+	return ctx.Err()
+}
+
+// parkReopen leaves a closed Mount whose reopen failed for want of time as
+// it is, loop stopped, for the caller's retry: that retry loads it at once,
+// at whatever its last commit landed. Restarted at once, the loop would take
+// up the commit again and the retry would wait it out once more, or retire
+// a generation that settled, and the retry would open the next one at the
+// head its caller read before (without the writes that just landed). If no
+// Open takes it within reopenParkFor, the Mount gets its loop back.
+func (d *Daemon) parkReopen(m *Mount, key string) {
+	m.superseded.Store(false)
+	if err := m.makeDurable(); err != nil { // a load may have rewritten its state
+		log.Printf("[vold] %s make the parked generation durable: %v", key, err)
+	}
+	d.mu.Lock()
+	seq := m.reopenSeq
+	d.mu.Unlock()
+	time.AfterFunc(reopenParkFor, func() {
+		release, err := d.lockOpen(d.ctx, key)
+		if err != nil {
+			return
+		}
+		defer release()
+		d.mu.Lock()
+		mine := d.mounts[key] == m && m.reopenSeq == seq && m.reopened.Load()
+		d.mu.Unlock()
+		if mine {
+			log.Printf("[vold] %s: no retry reopened the parked generation; it resumes its commit", key)
+			d.reinstate(m)
+		}
+	})
+}
+
+// reinstate gives a closed Mount whose reopen did not happen its commit loop
+// back. Its state is written closed and durable again: a reload may have
+// rewritten it (reopenLocked clears Closed and Synced), and no guest ran on
+// the overlays since the close made them durable. Its reports resume with
+// one now: those it held back while reopened include a landing's.
+// Callers hold the generation's open gate.
+func (d *Daemon) reinstate(m *Mount) {
+	m.superseded.Store(false)
+	if err := m.makeDurable(); err != nil {
+		log.Printf("[vold] %s make the reinstated generation durable: %v", m.key(), err)
+	}
+	// It kept its adoption records; the copy stashed for the reopen goes.
+	adoptStash.Delete(m.adoptStashKey())
+	m.runLoop()
+	d.mu.Lock()
+	m.reopened.Store(false)
+	d.mu.Unlock()
+	go m.reportClosed()
+}
+
+// abandon tears down a Mount built by an Open that does not publish it: its
+// device (when started) and its overlays' files. Its directory stays, with
+// no device id: the kernel hands a freed id to the next device it creates,
+// another mount's, and a later load of the directory would delete that
+// device (or recover it onto these overlays). shared: another Mount holds
+// the generation, and its node and state are left alone.
+func (m *Mount) abandon(shared bool) {
+	if m.dev != nil {
+		if err := stopDevice(m.dev); err != nil {
+			log.Printf("[vold] %s stop the unpublished device: %v", m.key(), err)
+		}
+		m.dev = nil
+	}
+	if !shared {
+		if m.device.NodePath != "" {
+			_ = os.Remove(m.device.NodePath)
+		}
+		m.stMu.Lock()
+		if m.st.DevID >= 0 {
+			m.st.DevID = -1
+			if err := m.saveStateLocked(); err != nil {
+				log.Printf("[vold] %s clear the unpublished device id: %v", m.key(), err)
+			}
+		}
+		m.stMu.Unlock()
+	}
+	m.closeFiles()
 }
 
 func validID(id string) error {

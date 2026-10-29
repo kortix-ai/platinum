@@ -138,7 +138,7 @@ impl Drop for Open<'_> {
 /// heartbeat quiet past [`Lifeline::quiet_limit`] (counted from the start of
 /// this terminal at the earliest), or the daemon stopping.
 pub(crate) async fn gone(s: &Session, t: &Transport) -> String {
-    let label = &s.label;
+    let label = s.label();
     let life = &s.terms;
     let mut tr = s.transport_rx();
     let mut boot = life.boot.subscribe();
@@ -179,6 +179,23 @@ pub(crate) async fn gone(s: &Session, t: &Transport) -> String {
 /// The endpoint file, removed again when the server ends.
 pub(crate) struct Endpoint {
     path: PathBuf,
+}
+
+impl Endpoint {
+    /// The file moved to `to` (the machine was renamed): the listener, its
+    /// token and every open terminal stay; new windows find it there.
+    /// The same file, now named `to` (its spelling changed in place).
+    pub(crate) fn set_path(&mut self, to: PathBuf) {
+        self.path = to;
+    }
+
+    pub(crate) fn move_to(&mut self, to: PathBuf) -> std::io::Result<()> {
+        if to != self.path {
+            std::fs::rename(&self.path, &to)?;
+            self.path = to;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Endpoint {

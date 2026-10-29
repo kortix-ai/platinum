@@ -71,11 +71,21 @@ export type Box = {
 };
 
 const pick = (s: Sbx, ...keys: string[]) => { for (const k of keys) if (s[k] != null) return s[k]; return undefined; };
+/**
+ * A box's name: the sandbox name without `box-` first (a rename changes it; the
+ * API cannot change `pt.box`, which keeps the name the box was made with), then
+ * `pt.box`, then the sandbox name or id. The CLI's rule (ptxp-api DevBox::parse).
+ */
+export function boxName(s: Sbx): string {
+  const sn = String(s.name || '');
+  const own = sn.startsWith(BOX_PREFIX) ? sn.slice(BOX_PREFIX.length) : '';
+  return own || String(s.metadata?.[META.box] || '') || sn || s.id;
+}
 function toBox(s: Sbx): Box {
   const md = s.metadata || {};
   return {
     id: s.id,
-    name: String(md[META.box] || String(s.name || s.id).replace(BOX_PREFIX, '')),
+    name: boxName(s),
     sandboxName: String(s.name || s.id),
     state: s.state,
     cpu: Number(s.cpu ?? 0), ramMb: Number(pick(s, 'ramMb', 'ram_mb') ?? 0), diskGb: Number(pick(s, 'diskGb', 'disk_gb') ?? 0),
@@ -116,13 +126,43 @@ export async function listBoxes(): Promise<Box[]> {
 /** The home volume's name: any box's `pt.home`, else `home`. */
 export const homeOf = (boxes: Box[]) => boxes.find((b) => b.raw.metadata?.[META.home])?.home || DEFAULT_HOME;
 
-const BOX_NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
-export function boxNameError(raw: string, taken: string[]): string | null {
+/**
+ * A machine name: letters, digits, `-` and `_`, starting with a letter or digit,
+ * up to 48 (it keys files on every linked computer and rides in shell commands).
+ * `retired-…` is what `ptxp retire` gives and `auto` is what `ptxp use auto`
+ * means. Taken is compared without case (a Mac's disk ignores it). The CLI's
+ * rule: ptxp-api renamed::problem.
+ */
+export const NAME_MAX = 48;
+const BOX_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+export function boxNameError(raw: string, taken: string[], self = ''): string | null {
   const n = raw.trim();
   if (!n) return 'Enter a name.';
-  if (!BOX_NAME_RE.test(n)) return 'Lowercase letters, digits and dashes, starting with a letter or digit.';
-  if (taken.includes(n)) return `A box named ${n} already exists.`;
+  if (n.length > NAME_MAX) return `At most ${NAME_MAX} characters.`;
+  if (!BOX_NAME_RE.test(n)) return 'Letters, digits, - and _, starting with a letter or digit.';
+  if (n.toLowerCase().startsWith('retired-')) return 'retired-… names are for retired machines.';
+  if (n.toLowerCase() === 'auto') return 'auto is reserved.';
+  const clash = taken.find((t) => t !== self && t.toLowerCase() === n.toLowerCase());
+  if (clash) return `A machine named ${clash} already exists.`;
   return null;
+}
+
+/**
+ * Rename a box: the sandbox becomes `box-<name>` (PATCH /v1/sandboxes/:id, the
+ * path `ptxp rename` takes). A linked computer's link, pin and windows follow by
+ * themselves (the link daemon looks up its machine's name). A 409 is a name
+ * another sandbox of the org has.
+ */
+export async function renameBox(b: Box, name: string): Promise<Box> {
+  const n = name.trim();
+  try {
+    const row = await api.patch<Sbx>(`/v1/sandboxes/${encodeURIComponent(b.id)}`, { name: BOX_PREFIX + n });
+    const next = row && typeof row === 'object' && row.id ? toBox({ ...b.raw, ...row }) : null;
+    return next && next.name === n ? next : { ...b, name: n, sandboxName: BOX_PREFIX + n };
+  } catch (e: any) {
+    if (e?.status === 409) throw Object.assign(new Error(`A machine (or sandbox) named ${n} already exists.`), { status: 409 });
+    throw e;
+  }
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

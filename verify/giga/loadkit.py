@@ -219,18 +219,22 @@ class ClosedLoop:
 
 # ----------------------------------------------------------------------------- stats
 
-def pct(values, p):
-    if not values:
+def _sorted_pct(s, p):
+    if not s:
         return None
-    s = sorted(values)
     k = (len(s) - 1) * p / 100.0
     lo, hi = math.floor(k), math.ceil(k)
     v = s[lo] if lo == hi else s[lo] + (s[hi] - s[lo]) * (k - lo)
     return round(v, 1)
 
 
+def pct(values, p):
+    return _sorted_pct(sorted(values), p) if values else None
+
+
 def dist(values):
-    return {"n": len(values), "p50": pct(values, 50), "p90": pct(values, 90), "p99": pct(values, 99),
+    s = sorted(values)
+    return {"n": len(values), "p50": _sorted_pct(s, 50), "p90": _sorted_pct(s, 90), "p99": _sorted_pct(s, 99),
             "max": round(max(values), 1) if values else None}
 
 

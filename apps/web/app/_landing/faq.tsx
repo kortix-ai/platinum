@@ -32,7 +32,7 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
   {
     q: 'Do sandboxes keep their state?',
-    a: 'Yes. Stop a sandbox and resume it later exactly where it was; snapshot a running box and fork identical copies on demand. Long-stopped sandboxes are archived to durable storage and resume from there. State is never silently deleted.',
+    a: 'Yes. Stop a sandbox and start it later: its files come back, and so do its memory and running processes whenever the saved memory image can be used. When it cannot, the sandbox cold-boots its disk, the processes from before the stop are gone, and the start response says so. Expect network connections open at the stop to drop. Snapshots and forks copy the disk only, so a fork is a fresh boot of the parent\'s files. Long-stopped sandboxes are archived to durable storage and resume from there.',
   },
   {
     q: 'Can I run Platinum on-prem?',

@@ -514,7 +514,9 @@ autoload -Uz compinit && compinit -C -d /work/.cache/zsh/zcompdump
 [ -f /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh ] && . /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
 [ -f /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ] && . /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
 (( $+commands[zoxide] )) && eval "$(zoxide init zsh)"
-autoload -Uz vcs_info; precmd() { vcs_info }
+# The machine's name each prompt: `ptxp rename` rewrites the file, and a
+# shell opened before keeps going under the new name.
+autoload -Uz vcs_info; precmd() { vcs_info; [[ -r /etc/pt-experience/box ]] && PT_BOX=$(</etc/pt-experience/box) }
 zstyle ':vcs_info:git:*' formats ' %F{244}%b%f'
 setopt PROMPT_SUBST
 PROMPT='%F{white}%B${PT_BOX:-box}%b%f %F{244}%~%f${vcs_info_msg_0_} %F{white}›%f '

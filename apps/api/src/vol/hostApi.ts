@@ -7,6 +7,7 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
+import { withRetry } from '../db/retry';
 import { hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
@@ -52,6 +53,15 @@ const fail = (e: unknown): HostReply => {
   if (e instanceof z.ZodError) return { status: 400, body: { error: e.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' } };
   throw e;
 };
+
+/**
+ * A head move that lost a deadlock (40P01) or a serialization check (40001)
+ * runs again here, a few tens of ms later, instead of answering the host 500
+ * and waiting for vold's next retry. Each attempt is a whole call: submitCommit
+ * and completeMerge start their per-call state fresh, and both answer a commit
+ * id they already recorded with its stored outcome.
+ */
+const SUBMIT_RETRY = { max: 3, baseDelayMs: 25 };
 
 const sha = z.string().regex(/^[0-9a-f]{64}$/);
 const IntentBody = z.object({
@@ -166,7 +176,7 @@ async function replicaSubmitCommit(hostId: string, b: z.infer<typeof CommitBody>
   const a = await replicaAuthority(hostId, b.volumeId, b.mountId!, b.generation);
   if (!a.ok) return a.reply;
   const meta = verifyInlineMeta(b.meta, b);
-  const r = await submitCommit({
+  const r = await withRetry(() => submitCommit({
     volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
     mountId: a.replica.id, sandboxId: null, subPath: '',
     imageSha: b.imageSha, indexSha: b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
@@ -174,7 +184,7 @@ async function replicaSubmitCommit(hostId: string, b: z.infer<typeof CommitBody>
     meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
     pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
     generation: b.generation ?? null, foreignOnly: b.foreignOnly === true,
-  });
+  }), SUBMIT_RETRY);
   await db.update(volumeNodeReplicas).set({ lastCommitId: b.commitId, hbAt: new Date(), updatedAt: new Date() })
     .where(and(eq(volumeNodeReplicas.id, a.replica.id), eq(volumeNodeReplicas.epoch, a.replica.epoch)));
   const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
@@ -322,7 +332,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       return { status: 409, body: { error: 'this commit must carry its file index', code: 'index_required' } };
     }
     const meta = verifyInlineMeta(b.meta, b);
-    const r = await submitCommit({
+    const r = await withRetry(() => submitCommit({
       volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
       mountId: b.mountId ?? null, sandboxId: auth.kind === 'mount' ? auth.mount.sandboxId : null, subPath,
       imageSha: b.imageSha, indexSha: noIndex ? null : b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
@@ -331,7 +341,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
       pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
       generation: b.generation ?? null, foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
-    });
+    }), SUBMIT_RETRY);
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
     if (r.mergeJobId) body.mergeJobId = r.mergeJobId;
@@ -466,31 +476,66 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
     rows.push({ id: r.mountId, gen, dirty: typeof r.dirtyBytes === 'number' && r.dirtyBytes >= 0 ? Math.floor(r.dirtyBytes) : 0,
       since: ts(r.unsavedSince), last: ts(r.lastCommitAt), bp: r.backpressure === true });
   }
+  // Every UPDATE below locks its rows first, in id order, and skips a row
+  // another transaction holds: the host lists its mounts in no set order,
+  // and two beats overlapping on a slow database (or one on each CP) took
+  // the same rows in different orders and deadlocked, while holding mount
+  // rows a commit's last write waits on. The figures are advisory and every
+  // beat sends them again, so a row skipped now is refreshed on the next.
   // A single-writer mount this host no longer lists (closed, moved, or the
   // flag turned off) has no unsaved age to show: never a stale one.
   if (whole) {
     await db.execute(sql`
-      UPDATE volume_mounts SET unsaved_since = NULL, backpressure = false
-       WHERE host_id = ${hostId} AND (unsaved_since IS NOT NULL OR backpressure)
-         AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`);
+      WITH l AS MATERIALIZED (
+        SELECT id FROM volume_mounts
+         WHERE host_id = ${hostId} AND (unsaved_since IS NOT NULL OR backpressure)
+           AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))
+         ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)
+      UPDATE volume_mounts m SET unsaved_since = NULL, backpressure = false FROM l WHERE m.id = l.id`);
   }
   if (complete && whole) {
     await db.execute(sql`
-      UPDATE volume_mounts SET dirty_bytes = 0
-       WHERE host_id = ${hostId} AND unmounted_at IS NULL AND dirty_bytes > 0 AND state <> 'unflushed'
-         AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`);
+      WITH l AS MATERIALIZED (
+        SELECT id FROM volume_mounts
+         WHERE host_id = ${hostId} AND unmounted_at IS NULL AND dirty_bytes > 0 AND state <> 'unflushed'
+           AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))
+         ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)
+      UPDATE volume_mounts m SET dirty_bytes = 0 FROM l WHERE m.id = l.id`);
   }
   if (!rows.length) return 0;
   const res = await db.execute(sql`
+    WITH x AS MATERIALIZED (
+      SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
+        AS x(id text, gen int, dirty bigint, since timestamptz, last timestamptz, bp boolean)),
+    l AS MATERIALIZED (
+      SELECT m.id FROM volume_mounts m JOIN x ON x.id = m.id
+       WHERE m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL
+         AND (m.dirty_bytes IS DISTINCT FROM x.dirty OR m.unsaved_since IS DISTINCT FROM x.since OR m.backpressure IS DISTINCT FROM x.bp
+              OR x.last > m.last_commit_at OR (m.last_commit_at IS NULL AND x.last IS NOT NULL))
+       ORDER BY m.id FOR NO KEY UPDATE OF m SKIP LOCKED)
     UPDATE volume_mounts m SET
       dirty_bytes = x.dirty, unsaved_since = x.since, backpressure = x.bp,
       last_commit_at = GREATEST(m.last_commit_at, x.last)
-    FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
-      AS x(id text, gen int, dirty bigint, since timestamptz, last timestamptz, bp boolean)
-    WHERE m.id = x.id AND m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL
-      AND (m.dirty_bytes IS DISTINCT FROM x.dirty OR m.unsaved_since IS DISTINCT FROM x.since OR m.backpressure IS DISTINCT FROM x.bp
-           OR x.last > m.last_commit_at OR (m.last_commit_at IS NULL AND x.last IS NOT NULL))`);
+    FROM x, l
+    WHERE m.id = x.id AND m.id = l.id AND m.generation = x.gen`);
   return Number((res as any)?.count ?? (res as any)?.rowCount ?? 0);
+}
+
+/** Hosts with a volSave running in this process: a beat never starts a second one. */
+const volSaveRunning = new Set<string>();
+
+/**
+ * The heartbeat's volSave, off the beat's critical path: at most one at a time
+ * per host here, so beats arriving faster than the database answers do not
+ * pile up writes to the same rows. A beat that finds one running sends its
+ * figures again on the next beat; null means this one was skipped.
+ */
+export function startHostVolSave(hostId: string, raw: unknown[], complete = false): Promise<number> | null {
+  if (volSaveRunning.has(hostId)) return null;
+  volSaveRunning.add(hostId);
+  return hostVolSave(hostId, raw, complete)
+    .catch((e) => { console.warn(`[vol] volSave ${hostId}: ${e?.message ?? e}`); return 0; })
+    .finally(() => { volSaveRunning.delete(hostId); });
 }
 
 const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCKS_MAX), commitId: z.string().max(64).nullish() });
@@ -689,7 +734,7 @@ export async function hostReportMount(hostId: string, mountId: string, raw: unkn
 export async function hostCompleteMerge(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = MergeBody.parse(raw);
-    return ok(await completeMerge(hostId, b));
+    return ok(await withRetry(() => completeMerge(hostId, b), SUBMIT_RETRY));
   } catch (e) { return fail(e); }
 }
 

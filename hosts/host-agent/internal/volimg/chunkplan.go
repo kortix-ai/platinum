@@ -75,6 +75,15 @@ type ChunkPlanIn struct {
 	// (raw is only valid during the call), on PlanChunks' goroutine. An
 	// error stops the plan.
 	New func(idx int, sha SHA, raw []byte) error
+	// Ctx stops the plan once it is done (none when nil): its error is the
+	// plan's, at the next segment laid out at the latest.
+	Ctx context.Context
+	// Progress is called once per segment laid out, on PlanChunks'
+	// goroutine (optional). A plan whose chunks are all stored already (a
+	// retry) calls New for none of them and stores nothing, so this is how
+	// a watchdog tells it from a stuck one: a read or a New that never
+	// returns stops the calls.
+	Progress func()
 }
 
 // PlanChunk is one chunk a plan uses. A chunk from a base recipe has Ref
@@ -267,8 +276,12 @@ func PlanChunks(in ChunkPlanIn) (*ChunkPlan, error) {
 	for _, b := range in.Blocks {
 		p.blocks[b] = &planBlock{}
 	}
+	parent := in.Ctx
+	if parent == nil {
+		parent = context.Background()
+	}
 	workers, release := planWorkers()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	var wg sync.WaitGroup
 	// Deferred: a panic in lay (New, inherit) still stops and waits for
 	// every goroutine, so none outlives the plan with its buffers.
@@ -303,7 +316,7 @@ func PlanChunks(in ChunkPlanIn) (*ChunkPlan, error) {
 			}
 		}
 	}()
-	err := p.lay(jobs)
+	err := p.lay(ctx, jobs)
 	if err != nil {
 		return nil, err
 	}
@@ -317,47 +330,87 @@ func PlanChunks(in ChunkPlanIn) (*ChunkPlan, error) {
 }
 
 // lay takes the jobs' chunks back in plan order (PlanChunks' goroutine).
-func (p *planner) lay(jobs <-chan *planJob) error {
-	for j := range jobs {
+// It waits on ctx as well as on the jobs: once ctx is done the hashers stop,
+// and a segment queued to none of them never comes back hashed.
+func (p *planner) lay(ctx context.Context, jobs <-chan *planJob) error {
+	for {
+		var j *planJob
+		var ok bool
+		select {
+		case j, ok = <-jobs:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if !ok {
+			// A producer stopped by ctx closes jobs too: that end is ctx's
+			// error, not a finished plan.
+			return ctx.Err()
+		}
 		if j.err != nil {
 			return j.err
 		}
 		if j.block && len(j.todo) > 0 {
 			p.inherit(j.blk, j.todo, j.rec)
 		}
-		for s := range j.segs {
-			if s.done != nil {
-				<-s.done
+		if err := p.laySegs(ctx, j); err != nil {
+			return err
+		}
+	}
+}
+
+// laySegs lays out one job's segments, in order.
+func (p *planner) laySegs(ctx context.Context, j *planJob) error {
+	for {
+		var s *planSeg
+		var ok bool
+		select {
+		case s, ok = <-j.segs:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if !ok {
+			return ctx.Err() // a job stopped by ctx closes its segs without its error
+		}
+		if s.done != nil {
+			select {
+			case <-s.done:
+			case <-ctx.Done():
+				return ctx.Err() // a hasher may still hold s: it is not freed
 			}
-			for _, it := range s.items {
-				raw := s.buf[it.off : it.off+it.n]
-				idx, err := p.chunk(it.sha, raw, it.src)
-				if err != nil {
-					return err
-				}
-				if it.piece {
-					pb := p.blocks[j.blk]
-					pb.spans = append(pb.spans, PlanSpan{Off: it.at, Len: uint32(it.n), Chunk: idx})
-					p.plan.Stats.PieceBytes += int64(it.n)
-					p.plan.Stats.Pieces++
-					continue
-				}
-				p.plan.Stats.FileBytes += int64(it.n)
-				p.plan.Stats.FileChunks++
-				var at uint32
-				for _, x := range it.src {
-					p.layout(int64(x.ImageOff), int64(x.Len), idx, at)
-					at += uint32(x.Len)
-				}
-			}
-			err := s.err
-			p.freeSeg(s)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, it := range s.items {
+			raw := s.buf[it.off : it.off+it.n]
+			idx, err := p.chunk(it.sha, raw, it.src)
 			if err != nil {
 				return err
 			}
+			if it.piece {
+				pb := p.blocks[j.blk]
+				pb.spans = append(pb.spans, PlanSpan{Off: it.at, Len: uint32(it.n), Chunk: idx})
+				p.plan.Stats.PieceBytes += int64(it.n)
+				p.plan.Stats.Pieces++
+				continue
+			}
+			p.plan.Stats.FileBytes += int64(it.n)
+			p.plan.Stats.FileChunks++
+			var at uint32
+			for _, x := range it.src {
+				p.layout(int64(x.ImageOff), int64(x.Len), idx, at)
+				at += uint32(x.Len)
+			}
+		}
+		err := s.err
+		p.freeSeg(s)
+		if err != nil {
+			return err
+		}
+		if p.in.Progress != nil {
+			p.in.Progress()
 		}
 	}
-	return nil
 }
 
 // produce walks the commit in plan order and starts its jobs, at most a

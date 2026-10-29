@@ -36,6 +36,7 @@ pub mod error;
 pub mod exec;
 pub mod metrics;
 pub mod primary;
+pub mod renamed;
 pub mod root_disk;
 pub mod sandbox;
 pub mod util;
@@ -299,6 +300,11 @@ pub mod paths {
     /// The link's terminal endpoint while its daemon runs: `{"port","token"}`, 0600.
     pub fn link_term(box_name: &str) -> PathBuf {
         config_dir().join(format!("link-{box_name}.term"))
+    }
+    /// The sandbox id the daemon for `box_name` serves: a daemon still under
+    /// a machine's old name is found by it (and re-keyed, never doubled).
+    pub fn link_id(box_name: &str) -> PathBuf {
+        config_dir().join(format!("link-{box_name}.id"))
     }
     /// Present = the shell hook stays local (`ptxp hook off`).
     pub fn hook_off() -> PathBuf {

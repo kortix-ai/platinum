@@ -100,7 +100,7 @@ func newDeltaRigMkfs(t *testing.T, size int64, mkfsArgs ...string) *deltaRig {
 	t.Cleanup(func() { f.Close() })
 	r := &deltaRig{t: t, ctx: context.Background(), helper: helper, f: f, img: img, st: NewMemStore()}
 	fs := r.open(false)
-	ops, err := FullIndex(fs, VidOf(r.commitID()))
+	ops, err := FullIndex(context.Background(), fs, VidOf(r.commitID()))
 	fs.Kill()
 	r.must(err)
 	r.base, err = WriteIndex(r.ctx, r.st, "org", nil, ops)
@@ -170,10 +170,10 @@ func (r *deltaRig) commit(name string, change func(fs *Volfs)) {
 	}
 	id := r.commitID()
 	if r.deltaCap > 0 {
-		SetMaxWalkPathBytes(r.deltaCap)
+		SetMaxWalkBytes(r.deltaCap)
 	}
 	ops, st, err := BuildDelta(r.ctx, fs, r.base, dirty, id)
-	SetMaxWalkPathBytes(0)
+	SetMaxWalkBytes(0)
 	if r.deltaErr != nil {
 		if !errors.Is(err, r.deltaErr) {
 			r.t.Fatalf("%s: delta: %v, want %v", name, err, r.deltaErr)
@@ -184,7 +184,7 @@ func (r *deltaRig) commit(name string, change func(fs *Volfs)) {
 	r.stats = append(r.stats, st)
 	next, err := WriteIndex(r.ctx, r.st, "org", r.base, ops)
 	r.must(err)
-	full, err := FullIndex(fs, VidOf(id))
+	full, err := FullIndex(context.Background(), fs, VidOf(id))
 	r.must(err)
 	if got, want := describeIndex(r.t, r.ctx, next), describeOps(full); got != want {
 		r.t.Fatalf("%s: delta index differs from a full index\n--- delta:\n%s--- full:\n%s", name, got, want)
@@ -347,13 +347,13 @@ func TestFullRescanOfATreeOverTheBudget(t *testing.T) {
 			}
 		}
 	})
-	var total int
-	r.must(r.base.Walk(r.ctx, "", func(e *Entry) bool { total += len(e.Path); return true }))
+	var total int64
+	r.must(r.base.Walk(r.ctx, "", func(e *Entry) bool { total += walkCost(len(e.Path)); return true }))
 	old := maxDirentScan
 	maxDirentScan = -1
-	t.Cleanup(func() { maxDirentScan = old; SetMaxWalkPathBytes(0) })
+	t.Cleanup(func() { maxDirentScan = old; SetMaxWalkBytes(0) })
 	// The budget is a quarter of the tree's paths: a full walk cannot fit.
-	r.deltaCap = int64(total / 4)
+	r.deltaCap = total / 4
 	r.commit("touch one file, add one", func(fs *Volfs) {
 		r.must(fs.Remove("a/node_modules-3/some-package-file-with-a-long-name-007.js", false))
 		mkfile(r, fs, "b/new-file")
@@ -368,6 +368,35 @@ func TestFullRescanOfATreeOverTheBudget(t *testing.T) {
 		mkdir(r, fs, "b/big")
 		for i := 0; i < 16; i++ {
 			mkfile(r, fs, fmt.Sprintf("b/big/another-long-file-name-%03d", i))
+		}
+	})
+}
+
+// A rescan keeps, and charges, only the children that changed: a directory
+// of many files rescanned for one new file indexes under a budget that holds
+// a few paths. It charged every child it compared, so a commit to a huge
+// directory failed the walk though it kept almost nothing.
+func TestRescanChargesOnlyChangedChildren(t *testing.T) {
+	r := newDeltaRig(t)
+	r.commit("fill", func(fs *Volfs) {
+		populate(r, fs)
+		mkdir(r, fs, "big")
+		for i := 0; i < 256; i++ {
+			mkfile(r, fs, fmt.Sprintf("big/a-file-with-a-rather-long-name-%03d", i))
+		}
+	})
+	t.Cleanup(func() { SetMaxWalkBytes(0) })
+	r.deltaCap = 16 * walkCost(64)
+	r.commit("one new file in the big dir", func(fs *Volfs) { mkfile(r, fs, "big/new") })
+	if st := r.stats[len(r.stats)-1]; st.FullRescan || st.RescannedDirs == 0 {
+		t.Fatalf("want a rescan of big, no full rescan: %+v", st)
+	}
+	// What it keeps is still charged: a change over the budget fails.
+	r.deltaCap = 4 * walkCost(64)
+	r.deltaErr = ErrWalkTooLarge
+	r.commit("many new files", func(fs *Volfs) {
+		for i := 0; i < 16; i++ {
+			mkfile(r, fs, fmt.Sprintf("big/new-%02d", i))
 		}
 	})
 }

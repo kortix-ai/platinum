@@ -42,6 +42,9 @@ defined here, not yet built.
      (slope under 2% per minute).
    - Every scenario runs ≥2 times, and the report gives the spread. One run is
      never a result.
+   - Sample quantiles keep their interpolation and rounding and never reorder the
+     caller's observations. Compute a distribution from one owned sorted copy.
+     Aggregation/replay CPU time is harness cost, not a faster Platinum operation.
 5. **Telemetry with every run.** Each scenario samples once per second:
    - **Host:** CPU, memory, disk and IO.
    - **CP:** `/health` round-trip, RSS, DB pool in-use/wait, request rate, shed rate.
@@ -49,6 +52,12 @@ defined here, not yet built.
    - **S3:** ops and bytes.
 
    A latency regression without the telemetry that explains it is half a finding.
+   A rolling point selects one completion snapshot for its half-open one-second
+   counters and ten-second success tails. Late appends cannot mix cohorts within
+   that point; out-of-order completion timestamps remain eligible. Reuse one
+   distribution per operation without changing interpolation or rounding.
+   Lower observer CPU is harness overhead reduction, never a faster SUT or
+   permission to rescore an old run.
 6. **Net of idle.** Host and CP cost per op subtract the idle burn measured just before
    the run (`Meter.baseline`).
 7. **Leave nothing behind.**
@@ -125,6 +134,15 @@ overwrite/append/truncate/fsync, resume, independent fork writes, named snapshot
 and rollback. State loss is explicit. They prove API cleanup, not physical reclamation;
 they do not claim archive, remote eviction, shared-volume, sparse-file, xattr or
 crash-consistency coverage. Those need their own fixtures and saved load evidence.
+
+`wf.files.atomic_visibility` joins every started worker before classifying its
+observations. An authoritative coordinator stop remains nonpassing incomplete
+execution, including when its wire-overlap stage finished but its durability
+checkpoints did not. `atomic_worker_cancellations` records cancelled workers
+separately from `atomic_worker_failures`. Observed wrong bytes, HTTP/transport
+failures and unexpected worker faults take precedence over cancellation; request
+and admission deadlines remain failures. Cancellation never earns overlap or
+durability credit, forgives cleanup failure, or reclassifies saved historical runs.
 
 Create/flood aggressors require both exact exec output and exit code zero.
 The stop-storm aggressor verifies that its RAM fixture was actually written before
@@ -631,6 +649,16 @@ Each scenario lists:
   - CP RSS stays bounded (no growth with bytes);
   - refusals are 503 with a code and later succeed.
 
+- **Isolated read calibration:** from `hosts/host-agent`, run
+  `go test ./internal/volgw -run '^TestRead' -bench '^BenchmarkRead(ZeroImage|SparseImageBlock)$' -benchmem`.
+  Mixed stored data, omitted all-zero image blocks, true file holes and range/EOF
+  boundaries must remain byte-exact; output errors stop the read. The discard
+  benchmark measures allocation/dispatch cost, **not download throughput**.
+  It does not replace real HTTP or live under-load correctness evidence.
+  Sparse-read `block-get/op` counts immutable-block fetches: file holes must not
+  evict a block reused by the next mapped piece. Check block-zero and nonzero
+  image offsets, data/hole crossings and hole-only ranges without changing the
+  bounded read-ahead window.
 - **Twin:** pending. The 2026-10-17 00:13 runs are INVALID: every create was refused `cpu_saturated` right after L12. A settle gate is now in. **Dev smoke:** 2 clients × 20 MB, up 24 MB/s solo / 52 MB/s aggregate, every sha correct.
 
 **L14 `load.memory_pressure`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results below)
