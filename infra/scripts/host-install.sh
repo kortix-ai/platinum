@@ -128,6 +128,10 @@ image_copy_tmp_dir = "/var/platinum/data/podman-tmp"
 TMPEOF
 chmod 0644 /etc/containers/storage.conf /etc/containers/containers.conf.d/00-platinum-tmpdir.conf
 
+# root's subordinate ids for template builds whose package-install chroot runs
+# in a user namespace (PT_BUILD_USERNS=1). Inert until that flag is set.
+bash "$REPO_DIR/infra/scripts/ensure-build-userns.sh"
+
 log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix)"
 # We run OUR fork, NOT upstream: it carries the net.rs RX-stall fix (load-bearing
 # for snapshot-restore — without it ~35% of restored-VM connections hang) plus the
@@ -302,7 +306,7 @@ carry_keys() {  # $1=file $2..=keys → KEY=value lines, one line per value
     if [ -n "$_v" ]; then printf '%s=%s\n' "$_k" "$_v"; fi
   done
 }
-HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS)
+HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS)
 EDGE_CARRY=$(carry_keys /etc/platinum/edge-proxy.env EDGE_PEER_GATE EDGE_TRUSTED_PEERS)
 
 # Kept OUT of the heredoc body: every host.env in the fleet is comment-free, and

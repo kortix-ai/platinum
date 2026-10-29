@@ -180,6 +180,11 @@ id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/pl
 usermod -a -G kvm platinum || true
 ok "user 'platinum' present (in kvm group)"
 
+# root's subordinate ids for template builds whose package-install chroot runs
+# in a user namespace (PT_BUILD_USERNS=1). Inert until that flag is set. The
+# served installer reaches this script, not host-install.sh.
+bash "$(dirname "$0")/scripts/ensure-build-userns.sh" || warn "could not provision the build user-namespace range"
+
 log "7/10 Data dir at /var/platinum/data (reflink=1 for sub-second CoW template clones)"
 # Disk strategy — use the FULL disk, two auto-detected paths (docs/host-disk-layout.md):
 #
