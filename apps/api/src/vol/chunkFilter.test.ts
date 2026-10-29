@@ -33,6 +33,12 @@ function table(pageRows = 4) {
   };
 }
 
+/** A day of claims and a 2M-row pass are CPU-bound simulations. This whole file
+ *  takes ~3 s on a quiet laptop, but on a loaded CI runner each of the two went past
+ *  bun's 5 s default (2026-10-29: timed out at 5.0-5.2 s, twice each). What they
+ *  assert does not depend on wall time. */
+const SIMULATION_BUDGET_MS = 60_000;
+
 /** Longest stretch the event loop went without a turn while `run` ran. */
 async function longestBlock(run: () => Promise<void>): Promise<number> {
   let last = performance.now(), worst = 0, on = true;
@@ -325,7 +331,7 @@ describe('ChunkFilters', () => {
     const many = await day(1100, {});
     expect(many.passes).toBeLessThanOrEqual(most);
     expect(many.share).toBeGreaterThan(0.8);
-  });
+  }, SIMULATION_BUDGET_MS);
 
   test('a pass that fails leaves waiting orgs unfiltered and ready ones as they were, and is tried again after the interval', async () => {
     let fail = false;
@@ -392,5 +398,5 @@ describe('ChunkFilters', () => {
     expect(f.entries()).toBeGreaterThan(n + late.length - 10); // 40 bits: a 2M set holds ~2 colliding pairs
     for (const s of late) expect(f.probable('big', [s])!.size).toBe(1);
     expect(worst).toBeLessThan(150); // one statement's 30k rows, or one bucket's sort
-  });
+  }, SIMULATION_BUDGET_MS);
 });
