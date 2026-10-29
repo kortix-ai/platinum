@@ -1685,6 +1685,9 @@ func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
 		flushed := cr.Flushed
 		if err != nil {
 			log.Printf("[host-agent] %s: close %s: %v", sandboxID, m.MountID, err)
+			if volCloseAnswerLost(c, sandboxID, m) {
+				continue
+			}
 		}
 		if cr.Dropped != "" {
 			volReport(sandboxID, m.MountID, cr.DroppedReport(m.Generation))
@@ -1720,6 +1723,25 @@ func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
 	}
 	volStopHelperListener(sandboxID)
 	return unflushed
+}
+
+// volCloseAnswerLost reports whether a close that failed (timed out, most
+// often: a device slow to stop under a wedged VM) is one the daemon no longer
+// holds. It finished the close after this caller gave up, or had already
+// retired the mount, and reports how the mount ended itself; reported
+// unflushed from here, the row stayed unflushed for good with nothing left
+// on the host to end it, and refused every new writer of the volume (prod
+// 2026-10-29, three mounts for over an hour). A daemon that does not answer
+// either leaves the unflushed report standing.
+func volCloseAnswerLost(c *vold.Client, sandboxID string, m vold.MountInfo) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_, err := c.Mount(ctx, m.MountID, m.Generation)
+	cancel()
+	if !errors.Is(err, vold.ErrNotFound) {
+		return false
+	}
+	log.Printf("[host-agent] %s: close %s: the daemon no longer holds it; its end is the daemon's report", sandboxID, m.MountID)
+	return true
 }
 
 // volFinalCommitAndClose is volFinalCommit then volCloseAll.

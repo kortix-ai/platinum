@@ -15,6 +15,7 @@ import { clearSubCurrent } from './driveSync';
 import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
 import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
+import { captureMessage } from '../observability';
 import { VOL_V_ASYNC_INDEX, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { boolField } from './validate';
@@ -1584,6 +1585,51 @@ export async function markHostMountsLost(hostId: string): Promise<number> {
     .returning({ id: volumeMounts.id });
   for (const r of rows) notifyVol(mountKey(r.id));
   return rows.length;
+}
+
+/**
+ * The error an unflushed row its host no longer holds is ended with
+ * (endGhostUnflushed): what it held was saved or dropped, and no report
+ * said which.
+ */
+export const GHOST_UNFLUSHED_ERROR = 'its host no longer holds this mount and never reported how it ended; the writes it held may not have been saved';
+
+/**
+ * Ends an unflushed row whose host, beating, no longer holds the mount
+ * (hostVolSave): its daemon finished or dropped the generation and the report
+ * saying so never landed. Prod 2026-10-29: three stops' closes timed out in
+ * the host-agent, which reported them unflushed; the daemon then retired the
+ * clean mounts with no one left to report it, and the rows refused every new
+ * writer of their volume (volume_flushing) for over an hour. It ends as the
+ * host's own unmounted report would have: parked while its sandbox lives (the
+ * next start remounts at head), unmounted once the sandbox is gone or the
+ * mount was detached. Only a row no report touched since cutoff. It reports
+ * whether the row was ended.
+ */
+export async function endGhostUnflushed(hostId: string, mountId: string, cutoff: Date): Promise<boolean> {
+  const [row] = await db.select({ m: volumeMounts, sbxDeleted: sql<boolean>`(${sandboxes.id} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL)` })
+    .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+    .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.hostId, hostId), eq(volumeMounts.state, 'unflushed'),
+      isNull(volumeMounts.unmountedAt), sql`${volumeMounts.updatedAt} < ${cutoff.toISOString()}::timestamptz`)).limit(1);
+  if (!row) return false;
+  const now = new Date();
+  const state = row.sbxDeleted || (await detachRequested(row.m)) ? 'unmounted' : 'parked';
+  const got = await db.update(volumeMounts).set({
+    state, error: GHOST_UNFLUSHED_ERROR, dirtyBytes: 0, unsavedSince: null, backpressure: false, updatedAt: now,
+    ...(state === 'unmounted' ? { unmountedAt: now } : {}),
+  }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.hostId, hostId), eq(volumeMounts.state, 'unflushed'),
+    isNull(volumeMounts.unmountedAt), sql`${volumeMounts.updatedAt} < ${cutoff.toISOString()}::timestamptz`))
+    .returning({ id: volumeMounts.id });
+  if (!got[0]) return false;
+  const was = `dirty ${Number(row.m.dirtyBytes ?? 0)} bytes, error ${JSON.stringify(row.m.error ?? '')}, last reported ${row.m.updatedAt?.toISOString?.() ?? row.m.updatedAt}`;
+  console.warn(`[vol] mount ${mountId} (volume ${row.m.volumeId}, sandbox ${row.m.sandboxId}) on host ${hostId} sat unflushed with no report while its host no longer holds it (${was}); ${state}`);
+  captureMessage('volume mount ended: unflushed, and its host no longer holds it', 'warning', {
+    alertKey: 'vol_mount_ghost_unflushed', mountId, hostId, volumeId: row.m.volumeId, sandboxId: row.m.sandboxId,
+    generation: row.m.generation, dirtyBytes: Number(row.m.dirtyBytes ?? 0), error: row.m.error, endedAs: state,
+  });
+  notifyVol(mountKey(mountId));
+  notifyVol(headKey(row.m.volumeId));
+  return true;
 }
 
 /** The most an unmounted report's dirty bytes can be when only thaw noise is left (two 4 KiB units). */

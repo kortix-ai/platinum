@@ -63,7 +63,16 @@ var (
 	// policy asks for it the age of their oldest unsaved write (ptxp-v2 P1,
 	// the work RPO).
 	volSaveWire atomic.Pointer[[]volSaveMount]
+	// volSaveAt is when volSaveWire was last refreshed (unix nanoseconds).
+	volSaveAt atomic.Int64
 )
+
+// volSaveFresh bounds the age of a volSave list the heartbeat calls complete
+// (volSaveAll). The control plane reads a mount missing from a complete list
+// as one this host no longer holds, and in time ends an unflushed row on it;
+// a list left over from before the daemon stopped answering stats could miss
+// a mount opened since.
+const volSaveFresh = time.Minute
 
 // volSaveMount is one entry of the heartbeat's volSave.
 type volSaveMount struct {
@@ -611,6 +620,7 @@ func startVolSupervisor(ctx context.Context) {
 			}
 			volUnflushedWire.Store(&unflushed)
 			volSaveWire.Store(&save)
+			volSaveAt.Store(time.Now().UnixNano())
 			if tick++; tick%30 == 0 {
 				_ = volPushConfig(ctx) // the host credential can be re-minted
 				// A grant push that failed (the daemon was busy) is repaired
@@ -1012,8 +1022,10 @@ func volBeatFields(body map[string]any) {
 	if v := volSaveWire.Load(); v != nil {
 		body["volSave"] = *v
 		// The list holds every writable mount: one the control plane does
-		// not find in it has nothing unsaved here.
-		body["volSaveAll"] = true
+		// not find in it has nothing unsaved here. Only while it is fresh:
+		// one left over from before the daemon stopped answering is a
+		// figure, not the list of what the daemon holds.
+		body["volSaveAll"] = time.Since(time.Unix(0, volSaveAt.Load())) < volSaveFresh
 	}
 }
 

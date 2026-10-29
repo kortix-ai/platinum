@@ -2777,10 +2777,19 @@ func (d *Daemon) reportLost(mountID string, gen int) {
 // control plane is done with it: it took the report, refused it for good, or
 // there is no control plane to tell.
 func (d *Daemon) reportEnd(mountID string, gen int, r MountReport) bool {
+	return d.reportEndUnless(mountID, gen, r, nil)
+}
+
+// reportEndUnless is reportEnd that stops before any attempt for which
+// moot says the report no longer applies.
+func (d *Daemon) reportEndUnless(mountID string, gen int, r MountReport, moot func() bool) bool {
 	if d.cfg.CP == nil {
 		return true
 	}
 	for i := 0; i < 60; i++ {
+		if moot != nil && moot() {
+			return true
+		}
 		ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
 		err := d.cfg.CP.ReportMount(ctx, mountID, r)
 		cancel()
@@ -2804,6 +2813,62 @@ func (d *Daemon) reportEnd(mountID string, gen int, r MountReport) bool {
 	}
 	log.Printf("[vold] %s/g%d: could not report the mount %s", mountID, gen, r.State)
 	return false
+}
+
+// retireReporting retires a closed mount the daemon ends with no caller
+// left to report it (its commit loop settled it, its volume was deleted, or
+// the close's caller gave up), and tells the control plane how it ended.
+// Without that report the row stayed unflushed for good: nothing else ends
+// it, and an unflushed row refuses every new writer of its volume.
+func (m *Mount) retireReporting() {
+	r, ok := m.endReport()
+	if !m.d.retire(m) || !ok {
+		return
+	}
+	id, key := m.st.MountID, m.key()
+	go m.d.reportEndUnless(id, r.Generation, r, func() bool {
+		// A new mount of the same generation (a resume on this host)
+		// reports for itself: this one's end would park it.
+		m.d.mu.Lock()
+		defer m.d.mu.Unlock()
+		cur := m.d.mounts[key]
+		return cur != nil && cur != m
+	})
+}
+
+// endReport is the report that ends a closed read/write mount as it stands
+// before it is retired: unmounted when everything it held landed, failed
+// when its writes were dropped (its volume was deleted, or nothing could
+// save them). ok is false when nothing is to be reported: no control plane,
+// a mount still open or read-only, one a reopen took over, or one fenced
+// (the row is another generation's, which ignores this one's reports).
+func (m *Mount) endReport() (MountReport, bool) {
+	if m.d.cfg.CP == nil || !m.closed.Load() || m.reopened.Load() || m.superseded.Load() || m.fenced.Load() {
+		return MountReport{}, false
+	}
+	st := m.snapshotState()
+	if st.ReadOnly {
+		return MountReport{}, false
+	}
+	r := MountReport{Generation: st.Generation, LastCommitID: st.LastCommitID}
+	if !st.LastCommitAt.IsZero() {
+		r.LastCommitAt = st.LastCommitAt.UTC().Format(time.RFC3339Nano)
+	}
+	switch {
+	case m.volGone.Load():
+		r.State, r.Code, r.Error = "failed", VolumeDeletedCode, m.Dropped()
+		if r.Error == "" {
+			r.Error = ErrVolumeDeleted.Msg
+		}
+	case m.settled():
+		r.State = "unmounted"
+	default:
+		r.State, r.Error = "failed", "the mount closed with writes no commit saved; they were dropped"
+	}
+	if len(r.Error) > 1000 {
+		r.Error = r.Error[:1000]
+	}
+	return r, true
 }
 
 // closedReportRetry spaces the attempts of reportClosed, within
@@ -3050,9 +3115,17 @@ func (m *Mount) loop() {
 		if realDirty && waitFrom.IsZero() {
 			waitFrom = now
 		}
+		// Settled here, not by a landing (its queued side commits followed
+		// to head): no landing report said it is done, so it says so as it
+		// retires. Not while a Close is still stopping the device: that
+		// close retires it, and its caller (or, gone, the close) reports.
 		if m.closed.Load() && len(waiters) == 0 && m.settled() {
+			if !m.closeMu.TryLock() {
+				continue
+			}
 			m.closeStop()
-			m.d.retire(m)
+			m.retireReporting()
+			m.closeMu.Unlock()
 			return
 		}
 		if m.fenced.Load() {
@@ -3077,7 +3150,7 @@ func (m *Mount) loop() {
 			waiters = nil
 			if m.closed.Load() {
 				m.closeStop()
-				m.d.retire(m)
+				m.retireReporting()
 				return
 			}
 			continue
@@ -3270,8 +3343,9 @@ func (m *Mount) loop() {
 			st := m.snapshotState()
 			m.d.alert("vold.mount_dropped", fmt.Errorf("volume %s was deleted; the unflushed data of mount %s generation %d is dropped: %w", st.VolumeID, st.MountID, st.Generation, err),
 				map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
+			m.volGone.Store(true) // its end report says the data was dropped
 			m.closeStop()
-			m.d.retire(m)
+			m.retireReporting()
 			return
 		}
 		if err != nil && volumeDeleted(err) && m.volGone.CompareAndSwap(false, true) {
@@ -3575,6 +3649,15 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 	if o.Discard || m.st.ReadOnly || m.settled() || m.volGone.Load() {
 		// A mount whose volume was deleted has nothing left to save.
 		m.stopLoop()
+		if !o.Discard && ctx.Err() != nil {
+			// The caller gave up before the close finished (a device that
+			// took minutes to stop under a wedged VM): the answer it would
+			// have reported never reaches it, and the row stayed unflushed
+			// for good, refusing every new writer of the volume (prod
+			// 2026-10-29). The daemon tells the control plane itself.
+			m.retireReporting()
+			return err
+		}
 		m.d.retire(m)
 		return err
 	}
@@ -3624,11 +3707,12 @@ func (m *Mount) reopenLocked(spec MountSpec) error {
 // A Mount a reopen took over is not retired: the reopen loads its directory,
 // whose state holds whatever its last commit landed (retired, the reopen
 // found no generation and opened the next one at an older head).
-func (d *Daemon) retire(m *Mount) {
+// It reports whether this call retired it.
+func (d *Daemon) retire(m *Mount) bool {
 	d.mu.Lock()
 	if m.reopened.Load() || m.gone.Load() {
 		d.mu.Unlock()
-		return
+		return false
 	}
 	m.gone.Store(true)
 	m.stashAdopt()
@@ -3638,6 +3722,7 @@ func (d *Daemon) retire(m *Mount) {
 	}
 	d.mu.Unlock()
 	d.retireOnce(m)
+	return true
 }
 
 func (d *Daemon) retireOnce(m *Mount) {

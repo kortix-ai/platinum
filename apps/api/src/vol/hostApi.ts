@@ -11,7 +11,7 @@ import { withRetry } from '../db/retry';
 import { hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
-import { capsEvidenceTemplate, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
+import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
@@ -444,6 +444,23 @@ export async function hostCommitIndexed(hostId: string, commitId: string, raw: u
 export const VOL_SAVE_MAX = 10_000;
 
 /**
+ * How long an unflushed row must be missing from its host's complete volSave
+ * (and untouched by any report) before hostVolSave ends it as a ghost
+ * (endGhostUnflushed). Well past a report's retries (the daemon's last ones
+ * run about ten minutes), and short against a volume whose every new writer
+ * the row refuses.
+ */
+export const GHOST_UNFLUSHED_GRACE_MS = 10 * 60_000;
+
+/**
+ * When this process first saw each unflushed row missing from its host's
+ * complete list, per host. A beat that is not complete forgets the host: the
+ * absence must be seen without a gap. Per process, so a restart (or a beat
+ * that lands on the other control plane) only ever delays the end.
+ */
+const ghostMissingSince = new Map<string, Map<string, number>>();
+
+/**
  * The heartbeat's volSave: every writable mount's dirty bytes, frozen epochs
  * a commit is still uploading included, written onto the mount row while
  * this host holds that generation. It is what GET .../volumes/:mount shows
@@ -454,13 +471,16 @@ export const VOL_SAVE_MAX = 10_000;
  * has every write saved.
  *
  * complete: the host lists every mount it holds (volSaveAll). A live row of
- * this host it no longer lists then has nothing unsaved here, unless it is
- * unflushed: that one is ended by its own report, never by an absence.
+ * this host it no longer lists then has nothing unsaved here. An unflushed
+ * one is ended by its own report; only one missing from every complete list
+ * for ghostGraceMs, with no report in that time, is ended by the absence
+ * (endGhostUnflushed): the report that should have ended it was lost.
  * Absence counts only when every entry names its mount and the list fits
  * VOL_SAVE_MAX: a mount past the cap, or an entry that does not parse, is
  * not missing, so it keeps its figures.
  */
-export async function hostVolSave(hostId: string, raw: unknown[], complete = false): Promise<number> {
+export async function hostVolSave(hostId: string, raw: unknown[], complete = false,
+  opts: { ghostGraceMs?: number } = {}): Promise<number> {
   const rows: Array<{ id: string; gen: number; dirty: number; since: string | null; last: string | null; bp: boolean }> = [];
   // The mounts the host names, whether or not the rest of the entry parses,
   // and whether it named every one: only then does absence mean anything.
@@ -501,6 +521,9 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
            AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))
          ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)
       UPDATE volume_mounts m SET dirty_bytes = 0 FROM l WHERE m.id = l.id`);
+    await endGhosts(hostId, listed, opts.ghostGraceMs ?? GHOST_UNFLUSHED_GRACE_MS);
+  } else {
+    ghostMissingSince.delete(hostId);
   }
   if (!rows.length) return 0;
   // A mount marked lost with its host (markHostMountsLost) that the host
@@ -543,6 +566,36 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
     FROM x, l
     WHERE m.id = x.id AND m.id = l.id AND m.generation = x.gen`);
   return Number((res as any)?.count ?? (res as any)?.rowCount ?? 0);
+}
+
+/**
+ * The ghost half of a complete volSave: the unflushed rows of this host it
+ * does not list. Each is timed from the first complete beat that missed it;
+ * one missed for graceMs that no report touched for as long is ended. Only
+ * the private read/write mounts the list covers: a node attachment's writes
+ * are its replica's, which the list does not name.
+ */
+async function endGhosts(hostId: string, listed: string[], graceMs: number): Promise<void> {
+  const missing = await db.execute(sql`
+    SELECT id FROM volume_mounts
+     WHERE host_id = ${hostId} AND unmounted_at IS NULL AND state = 'unflushed'
+       AND read_only = false AND replica_id IS NULL AND share_effective IS DISTINCT FROM 'node'
+       AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`) as unknown as Array<{ id: string }>;
+  const now = Date.now();
+  const before = ghostMissingSince.get(hostId);
+  const since = new Map<string, number>();
+  for (const r of missing) since.set(r.id, before?.get(r.id) ?? now);
+  if (since.size) ghostMissingSince.set(hostId, since);
+  else ghostMissingSince.delete(hostId);
+  const cutoff = new Date(now - graceMs);
+  for (const [id, t] of since) {
+    if (now - t < graceMs) continue;
+    try {
+      if (await endGhostUnflushed(hostId, id, cutoff)) since.delete(id);
+    } catch (e: any) {
+      console.warn(`[vol] end unflushed mount ${id} its host ${hostId} no longer holds: ${e?.message ?? e}`);
+    }
+  }
 }
 
 /** Hosts with a volSave running in this process: a beat never starts a second one. */
