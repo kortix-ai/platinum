@@ -50,6 +50,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 // billingMeter.ts, which is now the only place the metering arithmetic exists.
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
 import { MAX_SAMPLE_SECS, boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
+         settlementTruncated,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
@@ -911,6 +912,14 @@ export async function finalizeInterval(args: {
           // Matches newStorageMs above. A segment whose settled_through ran past
           // the watermark would make the next settlement's base look like a gap.
           storageToMs: newStorageMs,
+          // Against endMs for BOTH resources, not against each one's own end:
+          // compute's clipped tail is written off with the watermark already
+          // at endMs (span > billed), and deferred storage stops short of it
+          // and carries the rest. Either way the settlement did not cover what
+          // it was asked to, and is isolated rather than folded into the
+          // segment it continues.
+          computeTruncated: settlementTruncated(computeBaseMs, endMs, computeSecs),
+          storageTruncated: settlementTruncated(storageBaseMs, endMs, storageSecs),
           shape: { cpu: shape.cpu, ramMb: shape.ramMb, diskGb: shape.diskGb },
           prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
         }),

@@ -331,15 +331,25 @@ func vmScopeArgs(unitName string, cpu, ramMb int) []string {
 // a non-nil return as fatal (host refuses to go ready → deploy roll aborts), so a
 // launch-breaking property can never serve live traffic.
 func verifyLaunchScopeAccepted() error {
-	// With PT_CH_PRIVDROP=1 every launch execs setpriv first: prove it runs, with
-	// the exact flags, in front of /bin/true. A missing setpriv or a capability
-	// name it rejects would otherwise fail every launch.
+	// With PT_CH_PRIVDROP=1 every launch execs setpriv in front of the
+	// capability-free CH: prove exactly that runs, with the exact flags, as
+	// `cloud-hypervisor --version`. Proving it with /bin/true is how a CH binary
+	// the dropped exec could not run (file capabilities) passed this check and
+	// then failed every launch.
 	drop := chPrivDropPrefix(nil)
+	target := []string{"/bin/true"}
+	if drop != nil {
+		bin, err := capFreeCH()
+		if err != nil {
+			return fmt.Errorf("no capability-free copy of %s for the CH privilege drop: %w", chPrivDropSource, err)
+		}
+		target = []string{bin, "--version"}
+	}
 	if !useSystemdRun() {
 		if drop == nil {
 			return nil // dev/fallback launches CH directly (no scope) — nothing to validate
 		}
-		if out, err := exec.Command(drop[0], append(drop[1:], "/bin/true")...).CombinedOutput(); err != nil {
+		if out, err := exec.Command(drop[0], append(drop[1:], target...)...).CombinedOutput(); err != nil {
 			return fmt.Errorf("setpriv rejected the CH privilege drop: %v: %s", err, strings.TrimSpace(string(out)))
 		}
 		return nil
@@ -349,7 +359,7 @@ func verifyLaunchScopeAccepted() error {
 	// real path uses (incl. the ramMb>0 Memory* branch) — and the names/format are
 	// exactly what systemd validates, independent of the numeric values.
 	args := append(vmScopeArgs(unit, 1, 512), "--")
-	args = append(append(args, drop...), "/bin/true")
+	args = append(append(args, drop...), target...)
 	out, err := exec.Command("systemd-run", args...).CombinedOutput()
 	msg := strings.TrimSpace(string(out))
 	if err != nil {

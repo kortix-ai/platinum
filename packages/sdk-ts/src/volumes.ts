@@ -329,7 +329,7 @@ function bad(message: string, field: string): ValidationError {
 export function volumeSegment(nameOrId: string): string {
   const v = String(nameOrId ?? '');
   if (!VOLUME_ID.test(v) && !VOLUME_NAME.test(v)) {
-    throw bad(`invalid volume name or id ${JSON.stringify(v)}: names are 1-63 of [A-Za-z0-9._-], starting with a letter or digit`, 'volume');
+    throw bad(`invalid volume name or id ${JSON.stringify(v)}: volume names are 1-63 letters, numbers, dots, dashes or underscores, starting with a letter or number`, 'volume');
   }
   return encodeURIComponent(v);
 }
