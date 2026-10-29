@@ -31,7 +31,7 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, cleanupOrg } from './test/factories';
-import { setConfig, loadConfig, K } from './config';
+import { setConfig, loadConfig, K, __setPolicyForTest, __resetPolicyForTest } from './config';
 import { sampleUptime } from './billing';
 import { finalizeInterval, type Spec } from './billingFinalize';
 import { MAX_SAMPLE_SECS } from './billingMeter';
@@ -190,7 +190,8 @@ const MICROS_TOL = 1e-4; // JS toFixed(6) vs SQL division can differ in the last
 // ── sandbox ids used across the scenarios ───────────────────────────────────
 const A = sbxId('a_chain');   // 1 -> 2 -> 3 -> 4 -> 5 (open -> steady -> cpu-resize -> disk-resize -> stop)
 const D = sbxId('d_delete');  // 6: terminal flush, both open at once
-const E = sbxId('e_cap');     // 7: cap isolation
+const E = sbxId('e_cap');     // 7: a long catch-up extends
+const E2 = sbxId('e2_trunc'); // 7b: a truncated settlement is isolated
 
 // ── 1. first settlement opens exactly two segments ─────────────────────────
 
@@ -446,51 +447,67 @@ dbTest('6. terminal flush closes BOTH segments with delete; a later sample write
   expect(after.every((s) => s.ended_at !== null)).toBe(true);
 });
 
-// ── 7. a >900s gap is isolated to its own capped segment ────────────────────
+// ── 7. a long catch-up extends its segment; a truncated one is isolated ─────
 
-dbTest('7. a >900s gap opens AND closes its own capped segment; the prior span is untouched', async () => {
+dbTest('7. a 1800 s catch-up bills its whole span and extends the open segments', async () => {
   const start = new Date(Date.now() - 5_000);
   await insertSandbox(E, { state: 'running', cpu: 1, ramMb: 1024, diskGb: 2, billedThrough: start });
   await sample(); // small, ordinary first settlement
 
   const first = await segmentsFor(E);
   expect(first.length).toBe(2);
-  const firstCompute = first.find((s) => s.bill_state === 'compute')!;
-  const firstStorage = first.find((s) => s.bill_state === 'storage')!;
-  expect(firstCompute.close_reason).toBeNull();
-  expect(firstCompute.billed_secs).toBeLessThan(MAX_SAMPLE_SECS);
+  for (const s of first) {
+    expect(s.close_reason).toBeNull();
+    expect(s.billed_secs).toBeLessThan(MAX_SAMPLE_SECS);
+  }
 
   await ageBack(E, 1800); // 30 minutes -- well past MAX_SAMPLE_SECS (900s)
   await sample();
 
+  // The settlement billed all 1800 s from where the segment last settled, so
+  // it is uniform: it extends the open segment instead of isolating a 'cap'
+  // row. Isolating it is what wrote ~2.5 M segment rows a day on prod.
   const after = await segmentsFor(E);
-  expect(after.length).toBe(4); // per resource: the old span (now closed) + one standalone capped row
+  expect(after.length).toBe(2);
+  for (const oldSeg of first) {
+    const seg = after.find((s) => s.id === oldSeg.id)!;
+    expect(seg).toBeTruthy();
+    expect(seg.ended_at).toBeNull();
+    expect(seg.settle_count).toBe(oldSeg.settle_count + 1);
+    expect(seg.billed_secs - oldSeg.billed_secs).toBeGreaterThan(MAX_SAMPLE_SECS);
+    expect(seg.billed_secs - oldSeg.billed_secs).toBeLessThanOrEqual(1800 + 10);
+  }
+});
 
-  for (const [oldSeg, kind] of [[firstCompute, 'compute'], [firstStorage, 'storage']] as const) {
+dbTest('7b. a TRUNCATED settlement still opens AND closes its own capped segment', async () => {
+  const start = new Date(Date.now() - 5_000);
+  await insertSandbox(E2, { state: 'running', cpu: 1, ramMb: 1024, diskGb: 2, billedThrough: start });
+  await sample();
+  const first = await segmentsFor(E2);
+  expect(first.length).toBe(2);
+
+  // With the arrears bound disabled one settlement bills at most
+  // MAX_SAMPLE_SECS and carries the rest: it spans less than it was owed.
+  await ageBack(E2, 1800);
+  __setPolicyForTest(K.MAX_ARREARS_SECS, 0);
+  try { await sample(); } finally { __resetPolicyForTest(); }
+
+  const after = await segmentsFor(E2);
+  expect(after.length).toBe(4); // per resource: the old span (now closed) + one standalone capped row
+  for (const oldSeg of first) {
     const closedOld = after.find((s) => s.id === oldSeg.id)!;
-    expect(closedOld).toBeTruthy();
     // 'cap_next', not 'cap'. The prior span accrued uniformly right up to its
-    // settled_through; it is the span this settlement OPENS that is capped. The
-    // reader excludes 'cap' from apportionment entirely, so stamping it here
-    // would dump a whole healthy segment into one reporting bucket.
+    // settled_through; it is the span this settlement OPENS that is capped.
     expect(closedOld.close_reason).toBe('cap_next');
-    expect(closedOld.ended_at).not.toBeNull();
-    // untouched -- the capped interval did NOT fold into the neighbouring span
     expect(closedOld.billed_secs).toBe(oldSeg.billed_secs);
     expect(closedOld.settle_count).toBe(oldSeg.settle_count);
-
-    const capRows = after.filter((s) => s.bill_state === kind && s.id !== oldSeg.id);
+    const capRows = after.filter((s) => s.bill_state === oldSeg.bill_state && s.id !== oldSeg.id);
     expect(capRows.length).toBe(1);
-    const capRow = capRows[0]!;
-    // opened AND closed by the SAME settlement
-    expect(capRow.ended_at).not.toBeNull();
-    expect(capRow.close_reason).toBe('cap');
-    expect(capRow.settle_count).toBe(1);
-    // The whole gap, in one settlement: catch-up is bounded by
-    // billing.max_arrears_secs, not by MAX_SAMPLE_SECS.
-    expect(capRow.billed_secs).toBeGreaterThan(MAX_SAMPLE_SECS);
-    expect(capRow.billed_secs).toBeLessThanOrEqual(1800 + 10);
-    expect(new Date(capRow.started_at).getTime()).toBe(new Date(closedOld.ended_at!).getTime());
+    expect(capRows[0].ended_at).not.toBeNull();
+    expect(capRows[0].close_reason).toBe('cap');
+    expect(capRows[0].settle_count).toBe(1);
+    expect(capRows[0].billed_secs).toBe(MAX_SAMPLE_SECS);
+    expect(new Date(capRows[0].started_at).getTime()).toBe(new Date(closedOld.ended_at!).getTime());
   }
 });
 

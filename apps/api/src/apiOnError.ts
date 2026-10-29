@@ -141,6 +141,19 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
     c.header('Retry-After', String(shedRetryAfterSeconds()));
     return c.json({ error: 'database unavailable, retry', code: 'unavailable' }, 503);
   }
+  // A deadlock (40P01) that outlived its retries (db/retry.ts withRetry): the
+  // transaction rolled back whole and the same request can succeed, so the
+  // caller retries it rather than reading a server bug. Still reported: a
+  // deadlock that escapes is a lock order to fix.
+  if (err?.code === '40P01') {
+    console.warn(`[server] ${c.req.method} ${path} deadlock detected → 503`);
+    try {
+      const auth = c.get('auth') as AuthCtx | undefined;
+      captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbDeadlock: true });
+    } catch { /* enrichment must never mask the original error */ }
+    c.header('Retry-After', '1');
+    return c.json({ error: 'deadlock detected, retry', code: 'unavailable' }, 503);
+  }
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything
   // reaching here is an actual server bug worth an alert.

@@ -591,18 +591,22 @@ func TestLocalDiskOnlySnapshotUsesActualStopOutputShape(t *testing.T) {
 	})
 }
 
-func TestLocalSnapshotStartBypassesSaturatedHeavyGate(t *testing.T) {
+func TestLocalSnapshotStartNeverQueuesForHeavyAdmission(t *testing.T) {
 	previousGate := heavyOpsGate
-	heavyOpsGate = newHeavyGate(2, 1)
+	gate := newHeavyGate(2, 1)
+	heavyOpsGate = gate
 	t.Cleanup(func() { heavyOpsGate = previousGate })
-	acquireHeavyOp()
-	acquireHeavyOp()
-	t.Cleanup(func() {
-		inUse, _, _ := heavyOpsGate.stats()
-		for i := 0; i < inUse; i++ {
-			releaseHeavyOp()
+	gate.acquire(false)
+	gate.acquire(false)
+	held := true
+	releaseHeld := func() {
+		if held {
+			gate.release(false)
+			gate.release(false)
+			held = false
 		}
-	})
+	}
+	t.Cleanup(releaseHeld)
 
 	id := "sbx-local-start-heavy-bypass"
 	jail := t.TempDir()
@@ -615,25 +619,48 @@ func TestLocalSnapshotStartBypassesSaturatedHeavyGate(t *testing.T) {
 	if err := writeStopSnapIncarnation(filepath.Join(jail, "stop-snap"), refs); err != nil {
 		t.Fatal(err)
 	}
-	results := make(chan snapshotStartLifecycleResult, 1)
-	errs := make(chan error, 1)
+	done := make(chan struct{})
+	var result snapshotStartLifecycleResult
+	var err error
+	// Join before TempDir cleanup and global gate restoration, including failure.
+	t.Cleanup(func() {
+		releaseHeld()
+		<-done
+		result.releaseLifecycle()
+	})
 	go func() {
-		result, err := runSnapshotStartLifecycle(id, jail, &refs, func() error {
+		result, err = runSnapshotStartLifecycle(id, jail, &refs, func() error {
 			return errors.New("local snapshot unexpectedly fetched")
 		}, func() (string, error) {
 			return "10.42.0.12", nil
 		})
-		results <- result
-		errs <- err
+		close(done)
 	}()
-	select {
-	case result := <-results:
-		defer result.releaseLifecycle()
-		if err := <-errs; err != nil {
-			t.Fatal(err)
+	// Slow local inspection is not transfer admission. Observe the real queue,
+	// using the existing gate-test deadlock guard rather than a latency SLO.
+	awaitGate(t, "local snapshot start neither completed nor queued", func() bool {
+		select {
+		case <-done:
+			return true
+		default:
 		}
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("local snapshot start waited behind an unrelated saturated transfer gate")
+		_, _, waiting := gate.stats()
+		return waiting != 0
+	})
+	select {
+	case <-done:
+	default:
+		t.Fatal("local snapshot start queued for an unrelated saturated transfer gate")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.IP != "10.42.0.12" || result.ResumedFrom != resumedFromLocal ||
+		result.ResumedCaptureToken != refs.CaptureToken || result.ResumedGeneration != refs.Generation {
+		t.Fatalf("local snapshot identity/result changed: %+v", result)
+	}
+	if inUse, background, waiting := gate.stats(); inUse != 2 || background != 0 || waiting != 0 {
+		t.Fatalf("local start changed transfer admission: in-use=%d background=%d waiting=%d", inUse, background, waiting)
 	}
 }
 
