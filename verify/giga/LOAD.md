@@ -52,6 +52,12 @@ defined here, not yet built.
    - **S3:** ops and bytes.
 
    A latency regression without the telemetry that explains it is half a finding.
+   A rolling point selects one completion snapshot for its half-open one-second
+   counters and ten-second success tails. Late appends cannot mix cohorts within
+   that point; out-of-order completion timestamps remain eligible. Reuse one
+   distribution per operation without changing interpolation or rounding.
+   Lower observer CPU is harness overhead reduction, never a faster SUT or
+   permission to rescore an old run.
 6. **Net of idle.** Host and CP cost per op subtract the idle burn measured just before
    the run (`Meter.baseline`).
 7. **Leave nothing behind.**
