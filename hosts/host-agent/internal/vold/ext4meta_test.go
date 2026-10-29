@@ -117,7 +117,9 @@ func TestExt4DirScanBoundsCraftedExtentTrees(t *testing.T) {
 	if n := reads.Load(); n > ext4MaxNodesPerScan+16 {
 		t.Fatalf("%d reads, past the scan's budget of %d", n, ext4MaxNodesPerScan)
 	}
-	if el := time.Since(start); el > 10*time.Second {
+	// The read count above is the bound; this only catches a scan that never
+	// ends. It is 0.3 s plain and 6-11 s under -race on a shared runner.
+	if el := time.Since(start); el > 60*time.Second {
 		t.Fatalf("scan took %v", el)
 	}
 
