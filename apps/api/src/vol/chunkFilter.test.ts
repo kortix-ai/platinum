@@ -391,6 +391,9 @@ describe('ChunkFilters', () => {
     expect(f.state('big')).toBe('ready');
     expect(f.entries()).toBeGreaterThan(n + late.length - 10); // 40 bits: a 2M set holds ~2 colliding pairs
     for (const s of late) expect(f.probable('big', [s])!.size).toBe(1);
-    expect(worst).toBeLessThan(150); // one statement's 30k rows, or one bucket's sort
+    // One statement's 30k rows, or one bucket's sort: about 50-100 ms on a workstation,
+    // up to ~170 ms on a shared CI runner. A pass that held the loop for its
+    // whole 2M rows would take seconds.
+    expect(worst).toBeLessThan(500);
   }, 60_000); // sorts 2M rows: CPU-bound, slow on a shared CI runner
 });

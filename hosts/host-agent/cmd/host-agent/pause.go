@@ -964,6 +964,9 @@ func guestWedged(sandboxID string) (bool, error) {
 }
 
 func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
+	// Where a stop's time goes, one event per stop (resume_timing.go).
+	timing := newStopPhaseRecorder(sandboxID, "upload_lock")
+	defer func() { timing.emit(retErr) }()
 	token := ""
 	if len(captureToken) > 0 {
 		token = captureToken[0]
@@ -1106,6 +1109,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// Continuing with the stale apiSock is unsafe, and reporting a hard failure
 	// lets a late completion change an already-stopped row back to running.
 	// Revalidate immediately after the wait, before any guest or snapshot I/O.
+	timing.begin("checks")
 	if err := validateStopOwnershipAfterWait(sandboxID, v); err != nil {
 		return err
 	}
@@ -1174,6 +1178,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		if ramMb <= 0 {
 			ramMb = ramMbFromStopMeta(v.jailDir)
 		}
+		timing.begin("prefault_gate")
 		budget := prefaultWaitBudget(ramMb)
 		capable := chHasPrefaultLog()
 		confirmed := false
@@ -1215,6 +1220,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// RESERVE GATE. A memory image is written in full to the data disk. Writing
 	// it into the reserve takes the space running guests need for their own
 	// writes, so a stop that would do that stops disk-only instead.
+	timing.begin("prepare")
 	ramForSnap := v.ramMb
 	if ramForSnap <= 0 {
 		ramForSnap = ramMbFromStopMeta(v.jailDir)
@@ -1255,6 +1261,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// Volume mounts first: freeze each one's filesystem and switch its epoch,
 	// held through the pause and snapshot, so the memory image and the final
 	// commit are the same point in time.
+	timing.begin("quiesce")
 	volPause := volQuiesceForPause(sandboxID)
 	defer volPause.release()
 	// I/O QUIESCE GATE (2026-09-17, sbx_01M2KN2… on prod ams-3; the full account
@@ -1290,6 +1297,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return out, err
 	}
 
+	timing.begin("hypervisor_pause")
 	if out, err := chRemote(30*time.Second, "pause"); err != nil {
 		// Can't pause → the VMM is wedged; a graceful snapshot is impossible and
 		// the VM is unusable. Force it down (bounded SIGTERM→SIGKILL via
@@ -1300,6 +1308,8 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		stopWedgedDiskOnly(sandboxID, v, "the VM could not be paused (VMM wedged)", token)
 		return nil
 	}
+	timing.begin("hypervisor_snapshot")
+	timing.mode = "memory_snapshot"
 	if out, err := chRemote(180*time.Second, "snapshot", "file://"+snapDir); err != nil {
 		// Snapshot failed but pause succeeded — try to resume (bounded) so the
 		// row returns to 'running' and the user can retry. If resume ALSO fails
@@ -1315,6 +1325,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// device. Strip it so the published snapshot never depends on a daemon this
 	// agent does not run. If the durable rewrite fails, resume the live VM and
 	// return an explicit error instead of publishing the snapshot.
+	timing.begin("snapshot_finalize")
 	if _, err := stripSnapshotFSDevices(filepath.Join(snapDir, "config.json")); err != nil {
 		if _, rerr := resumeVM(); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: snapshot config fs strip and resume failed: %v", sandboxID, rerr)
@@ -1346,9 +1357,11 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// for the async S3 upload below.
 	jailDirSnap := v.jailDir
 
+	timing.begin("teardown")
 	// Tear down the CH process and TAP. The rootfs file stays where it is so
 	// loadAndResume can find it. The IP slot is freed; we'll re-reserve it on start.
 	stopVMKeepDisk(sandboxID)
+	timing.begin("volume_finish")
 	// The final commit of every frozen volume epoch, vol-meta.json for the
 	// resume, and the devices closed. Before the stop-snap upload below, which
 	// carries vol-meta.json to whichever host resumes it.
@@ -1358,6 +1371,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// whose prefault CONFIRMED full residency) — the new stop-snap is
 	// complete and canonical, so memory provenance resets here too.
 	_ = os.Remove(ondemandMarkerPath(v.jailDir))
+	timing.begin("post")
 	log.Printf("[host-agent] sandbox %s paused+saved in %dms (snap=%s)", sandboxID, time.Since(t).Milliseconds(), snapDir)
 
 	// Best-effort: ship rootfs + stop-snap to S3 via CAS so any host can
