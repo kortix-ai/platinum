@@ -167,7 +167,9 @@ type Mount struct {
 	stripes  [512]sync.Mutex
 	inflight atomic.Int64 // writes in flight
 
-	retireOnce sync.Once
+	// gone: retire took the mount out of the registry (under d.mu). It
+	// commits nothing more.
+	gone atomic.Bool
 	// baseMu orders base.bin writes; baseGen names the newest one wanted.
 	baseMu   sync.Mutex
 	baseGen  atomic.Int64
@@ -239,8 +241,20 @@ type Mount struct {
 	closed   atomic.Bool
 	// reopened: a later Open took this closed generation over with a new
 	// Mount. This one's reports are stale from then on (an "unmounted" from
-	// its drain would park the live mount the reopen just reported).
+	// its drain would park the live mount the reopen just reported), it is
+	// never retired (the reopen loads its directory), and no commit starts
+	// on it. Set and cleared under d.mu.
 	reopened atomic.Bool
+	// superseded: past its last commit, this Mount's directory belongs to
+	// the reopen loading it. Nothing of this Mount writes there any more
+	// (saveStateLocked, persistBase, mergeDown).
+	superseded atomic.Bool
+	// reopenSeq counts the Opens that took this Mount over (under d.mu),
+	// so a parked reopen knows whether another took it since (parkReopen).
+	reopenSeq int
+	// closeMu is held for the whole of Close: a reopen waits for it
+	// (Daemon.quiesce).
+	closeMu sync.Mutex
 	// reportMu serializes report.
 	reportMu sync.Mutex
 	// fenced: the control plane refused this generation's commits for good
@@ -414,6 +428,9 @@ func (m *Mount) Stats() MountStats {
 
 // saveState writes state.json durably. Callers hold stMu.
 func (m *Mount) saveStateLocked() error {
+	if m.superseded.Load() {
+		return ErrClosed
+	}
 	b, err := json.MarshalIndent(&m.st, "", " ")
 	if err != nil {
 		return err
@@ -779,7 +796,11 @@ func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
 	m.st.Epochs = recs
 	m.stMu.Unlock()
 	dir := m.dir
-	m.drainRetired(func() { e.remove(dir) })
+	m.drainRetired(func() {
+		if !m.superseded.Load() { // the files belong to the reopen's Mount now
+			e.remove(dir)
+		}
+	})
 }
 
 // ---- readahead ----

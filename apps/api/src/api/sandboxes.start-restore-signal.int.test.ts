@@ -192,6 +192,9 @@ describe('the host-reported restore', () => {
 
   dbTest('/start answers with the restore of its own start', async () => {
     const sandboxId = await stoppedBox();
+    await pg!`UPDATE sandboxes SET metadata = ${pg!.json({
+      payload: 'x'.repeat(16_000), restore: 'memory', ram_restored: true,
+    })} WHERE id = ${sandboxId}`;
     const resP = post(`${sandboxId}/start?wait_for_state=running&wait_timeout_ms=5000`);
     await hostCompletesStart(sandboxId, { ok: true, restore: 'disk_only', ramRestored: false });
     const res = await resP;
