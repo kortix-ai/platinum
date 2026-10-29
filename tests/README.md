@@ -295,6 +295,23 @@ need a migrated database, and host tests need Linux capabilities.
     existing bare-admin predicate bypasses organization scope. Activity updates
     and request/transfer budgets stay unchanged. Owned PostgreSQL/HTTP guard
     measurements are not complete file-transfer latency or live fleet evidence.
+49. Chunk-filter regressions keep the 16M-entry/64MB base, 140k mutations,
+    4,096 probes and 2M-row refresh. Assert exact prefix membership, cardinality
+    and reports arriving while the final scan page is held; release and join
+    the refresh even when an assertion fails. Unit-test wall-clock cutoffs
+    cannot distinguish filter cost from GC or runner preemption and do not
+    gate correctness. Empty filter buckets reuse the shared empty array without
+    allocation, sorting or an event-loop callback. Every nonempty bucket still
+    yields, and live additions to skipped buckets and drops are replayed before
+    publication. Large scan fixtures supply distinct opaque 40-bit prefixes
+    across all 256 buckets, not two million unnecessary cryptographic hashes.
+    Configured bounds, test watchdogs and independent under-load latency and
+    correctness gates remain unchanged.
+50. Concurrent cap-segment merge fixtures wait for a committed sampler round
+    before the first merge and between unchanged three-sandbox chunks, not a
+    lucky number of writes within the merge's elapsed time. Keep all twelve
+    sandbox fixtures and exact monetary, deletion and open-segment invariants.
+    Propagate writer failures; stop, join and close the writer even on error.
 
 ## Running everything against a region
 

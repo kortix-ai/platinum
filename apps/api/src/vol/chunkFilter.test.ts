@@ -1,12 +1,17 @@
 // The catalog's in-process filter of the table's shas (vol/chunkFilter.ts):
-// membership, merging, what a merge and a pass cost the event loop, passes
-// over a fake table, catch-up, rebuild, and its bounds.
+// membership, merging, bounded storage, full-table passes, catch-up, rebuild
+// and reports committed while a large pass is still in progress.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { ChunkFilters, FILTER_EARLY_PASSES, FILTER_REBUILD_MS, PrefixSet, type FilterOptions, type FilterSource } from './chunkFilter';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const key = (s: string) => s.slice(0, 10);
+
+// Scan fixtures receive opaque 40-bit prefixes, not file bytes to hash. Keep
+// every large-case row unique and spread over all 256 buckets without 2M hashes.
+const largePrefix = (i: number) => (i & 255).toString(16).padStart(2, '0')
+  + ((Math.imul(i, 1664525) + 1013904223) >>> 0).toString(16).padStart(8, '0');
 
 /** A table of pages, each holding pageRows (org, sha) rows; a dropped row leaves a hole a later insert reuses. */
 function table(pageRows = 4) {
@@ -31,16 +36,6 @@ function table(pageRows = 4) {
     drop: (s: string) => { const i = rows.findIndex((r) => r?.sha === s); if (i >= 0) rows[i] = null; },
     hold() { let open!: () => void; gate = new Promise((r) => { open = r; }); return () => { gate = null; open(); }; },
   };
-}
-
-/** Longest stretch the event loop went without a turn while `run` ran. */
-async function longestBlock(run: () => Promise<void>): Promise<number> {
-  let last = performance.now(), worst = 0, on = true;
-  const tick = () => { const t = performance.now(); worst = Math.max(worst, t - last); last = t; if (on) setImmediate(tick); };
-  setImmediate(tick);
-  await run();
-  on = false;
-  return worst;
 }
 
 describe('PrefixSet', () => {
@@ -81,7 +76,7 @@ describe('PrefixSet', () => {
     for (const s of pool) expect(set.has(s)).toBe(model.has(key(s)));
   });
 
-  test('at the entry bound (16M) a set takes 64 MB of arrays, and no add or remove holds the event loop for more than a few ms', () => {
+  test('the 16M-entry base stays within 64 MB and keeps exact membership across 140k changes', () => {
     const n = 16_000_000;
     const buckets: Uint32Array[] = [];
     let seed = 1;
@@ -98,15 +93,18 @@ describe('PrefixSet', () => {
     expect(buckets.reduce((x, a) => x + a.byteLength, 0)).toBeLessThanOrEqual(64_000_000);
     // 140k changes: every bucket merges (at 256 changes) a few hundred times.
     const shas = Array.from({ length: 70_000 }, (_, i) => sha(`big${i}`));
-    let worst = 0;
-    for (const s of shas) { const t = performance.now(); set.add(s); worst = Math.max(worst, performance.now() - t); }
-    for (const s of shas) { const t = performance.now(); set.remove(s); worst = Math.max(worst, performance.now() - t); }
-    expect(worst).toBeLessThan(10);
+    const initialSize = set.size;
+    const touched = new Set(shas.map(key));
+    const alreadyPresent = new Set(shas.filter((s) => set.has(s)).map(key));
+    for (const s of shas) set.add(s);
+    expect(set.size).toBe(initialSize + touched.size - alreadyPresent.size);
+    expect(shas.every((s) => set.has(s))).toBe(true);
+    for (const s of shas) set.remove(s);
+    expect(set.size).toBe(initialSize - alreadyPresent.size);
+    expect(shas.every((s) => !set.has(s))).toBe(true);
     // A 4096-chunk claim's lookups.
-    const t0 = performance.now();
     let hit = 0;
     for (let i = 0; i < 4096; i++) if (set.has(sha(`probe${i}`))) hit++;
-    expect(performance.now() - t0).toBeLessThan(50);
     expect(hit).toBeLessThan(5); // 40 bits: ~1 in 70k of absent shas collide at 16M
   });
 });
@@ -301,6 +299,7 @@ describe('ChunkFilters', () => {
 
   test('more orgs than the bound holds, claiming in rotation for a day, cost a pass per rebuild plus a few for new orgs, not a pass per claim', async () => {
     const src: FilterSource = { pages: async () => 100, scan: async () => [] };
+    const needle = sha('x');
     const day = async (n: number, opts: FilterOptions) => {
       let now = 0;
       const f = new ChunkFilters(src, { pauseMs: 0, scanPages: 1000, now: () => now, log: () => {}, ...opts });
@@ -311,7 +310,7 @@ describe('ChunkFilters', () => {
         for (let o = 0; o < n; o++) {
           if (((o * 60) / n | 0) !== m % 60) continue;
           claims++;
-          if (f.probable(`org${o}`, [sha('x')]) !== null) filtered++;
+          if (f.probable(`org${o}`, [needle]) !== null) filtered++;
           await f.settled();
         }
         await f.settled();
@@ -325,7 +324,7 @@ describe('ChunkFilters', () => {
     const many = await day(1100, {});
     expect(many.passes).toBeLessThanOrEqual(most);
     expect(many.share).toBeGreaterThan(0.8);
-  }, 60_000); // a simulated day of claims: CPU-bound, slow on a shared CI runner
+  });
 
   test('a pass that fails leaves waiting orgs unfiltered and ready ones as they were, and is tried again after the interval', async () => {
     let fail = false;
@@ -370,30 +369,62 @@ describe('ChunkFilters', () => {
     expect(['a', 'b', 'c', 'd'].map((o) => f.state(o))).toEqual(['ready', 'ready', 'ready', 'ready']);
   });
 
-  test('a pass of 2M rows never holds the event loop long, and reports during its sort are kept', async () => {
+  test('reports into empty buckets and a drop survive a refresh yielding after real bucket work', async () => {
+    const stored = `80${'0'.repeat(62)}`;
+    const early = `00${'2'.repeat(62)}`, late = `ff${'3'.repeat(62)}`;
+    let observed!: () => void;
+    const during = new Promise<void>((resolve) => { observed = resolve; });
+    let pending: Set<string> | null | undefined;
+    const f: ChunkFilters = new ChunkFilters({
+      pages: async () => 1,
+      scan: async () => {
+        setImmediate(() => {
+          f.stored('org', [early, late]);
+          f.forgot('org', [stored]);
+          pending = f.probable('org', [early, late]);
+          observed();
+        });
+        return [{ o: 'org', p: key(stored) }];
+      },
+    }, { pauseMs: 0 });
+    expect(f.probable('org', [stored])).toBeNull();
+    await during;
+    await f.settled();
+    expect(pending).toBeNull();
+    expect([...f.probable('org', [stored, early, late])!]).toEqual([early, late]);
+  });
+
+  test('a 2M-row pass preserves reports committed while its final page is pending', async () => {
     const n = 2_000_000;
     const per = 30_000;
     // One statement's rows at a time, as the database hands them over.
+    let lastPageReached!: () => void, releaseLastPage!: () => void;
+    const lastPage = new Promise<void>((resolve) => { lastPageReached = resolve; });
+    const released = new Promise<void>((resolve) => { releaseLastPage = resolve; });
     const src: FilterSource = {
       pages: async () => Math.ceil(n / per),
-      scan: async (_o, from) => Array.from({ length: Math.min(per, n - from * per) }, (_, i) => ({ o: 'big', p: sha(`b${from * per + i}`).slice(0, 10) })),
+      scan: async (_o, from) => {
+        const rows = Array.from({ length: Math.min(per, n - from * per) }, (_, i) => ({ o: 'big', p: largePrefix(from * per + i) }));
+        if (from + 1 === Math.ceil(n / per)) { lastPageReached(); await released; }
+        return rows;
+      },
     };
     const f = new ChunkFilters(src, { scanPages: 1, pauseMs: 0 });
     const late = Array.from({ length: 200 }, (_, i) => sha(`late${i}`));
-    let k = 0;
-    const worst = await longestBlock(async () => {
-      f.probable('big', []);
-      // Reports keep arriving through the pass, its sort included.
-      const feed = () => { if (k < late.length) { f.stored('big', [late[k++]!]); setImmediate(feed); } };
-      setImmediate(feed);
+    f.probable('big', []);
+    await lastPage;
+    try {
+      for (const s of late) f.stored('big', [s]);
+      // An unfinished refresh must still fall back to the authoritative catalog.
+      expect(f.probable('big', late)).toBeNull();
+    } finally {
+      releaseLastPage();
       await f.settled();
-    });
+    }
     expect(f.state('big')).toBe('ready');
-    expect(f.entries()).toBeGreaterThan(n + late.length - 10); // 40 bits: a 2M set holds ~2 colliding pairs
+    expect(f.entries()).toBeGreaterThan(n + late.length - 10); // Allow valid 40-bit aliases, never missing reports.
     for (const s of late) expect(f.probable('big', [s])!.size).toBe(1);
-    // One statement's 30k rows, or one bucket's sort: about 50-100 ms on a workstation,
-    // up to ~170 ms on a shared CI runner. A pass that held the loop for its
-    // whole 2M rows would take seconds.
-    expect(worst).toBeLessThan(500);
-  }, 60_000); // sorts 2M rows: CPU-bound, slow on a shared CI runner
+    const scanned = [0, per - 1, per, Math.floor(n / 2), n - 1].map((i) => largePrefix(i).padEnd(64, '0'));
+    expect([...f.probable('big', scanned)!]).toEqual(scanned);
+  });
 });

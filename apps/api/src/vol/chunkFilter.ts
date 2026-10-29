@@ -236,12 +236,17 @@ class Gather {
     if (this.tombs.size < MAX_TOMBS) this.tombs.add(bucketOf(sha) * 2 ** 32 + valueOf(sha));
   }
 
-  /** Sort every bucket into a PrefixSet, yielding to the event loop between buckets. */
+  /** Sort nonempty buckets into a PrefixSet, yielding between actual bucket work. */
   async finish(mergeAt: number): Promise<PrefixSet> {
     this.late = [];
     const out: Uint32Array[] = new Array(BUCKETS);
     for (let b = 0; b < BUCKETS; b++) {
-      const all = new Uint32Array(this.held[b]!);
+      const held = this.held[b]!;
+      if (held === 0) {
+        out[b] = EMPTY;
+        continue;
+      }
+      const all = new Uint32Array(held);
       let at = 0;
       const bl = this.blocks[b]!;
       for (let i = 0; i < bl.length; i++) {

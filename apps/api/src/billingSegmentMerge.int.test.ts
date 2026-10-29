@@ -134,7 +134,7 @@ async function readers() {
   return { periods, window: { ...w }, totals: { ...t }, invariants: { ...inv } };
 }
 
-async function mergeAll(apply: boolean) {
+async function mergeAll(apply: boolean, betweenChunks?: () => Promise<void>) {
   let after = PREFIX;
   const sum = { runs: 0, members: 0, deleted: 0 };
   for (;;) {
@@ -142,6 +142,7 @@ async function mergeAll(apply: boolean) {
     if (r.through == null || !r.through.startsWith(PREFIX)) break;
     sum.runs += r.runs; sum.members += r.members; sum.deleted += r.deleted;
     after = r.through;
+    await betweenChunks?.();
   }
   return sum;
 }
@@ -268,6 +269,7 @@ dbTest('merges while the sampler keeps settling into the same sandboxes', async 
 
   const writer = intPg(1);
   let stop = false, ticks = 0, accrued = 0;
+  let onTick: (() => void) | undefined;
   const loop = (async () => {
     while (!stop) {
       const sbx = PREFIX + W[ticks % W.length];
@@ -298,18 +300,32 @@ dbTest('merges while the sampler keeps settling into the same sandboxes', async 
         accrued++;   // counted once committed, so the expected total below is exact
       }
       ticks++;
+      onTick?.();
+      onTick = undefined;
     }
   })();
+  const samplerRound = async () => {
+    // Visit every sandbox before merging and between unchanged three-sandbox
+    // chunks, independent of writer connection startup or relative DB speed.
+    const target = ticks + W.length + 1;
+    while (ticks < target) {
+      const changed = new Promise<void>((resolve) => { onTick = resolve; });
+      await Promise.race([changed, loop]);
+    }
+  };
   try {
-    const done = await mergeAll(true);
+    await samplerRound();
+    const done = await mergeAll(true, samplerRound);
     expect(done.runs).toBeGreaterThanOrEqual(W.length);
     expect(done.deleted).toBe(done.members - done.runs);
   } finally {
     stop = true;
-    await loop;
-    await writer.end();
+    try {
+      await loop;
+    } finally {
+      await writer.end();
+    }
   }
-  expect(ticks).toBeGreaterThan(W.length);
   // Nothing the writer added was lost or doubled by the merge.
   const [d] = await pg!`SELECT (${await sumW()}::numeric - ${initial}::numeric)::text AS d`;
   expect(Number((d as any).d)).toBe(accrued);
