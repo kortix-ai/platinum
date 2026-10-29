@@ -49,6 +49,10 @@ type epoch struct {
 	// a try that fails part way leaves the next less to upload. In memory
 	// only, under commitMu.
 	chunks map[Sha]ChunkRef
+	// l1Kept: the composed blocks the epoch's commit tries put in L1, held
+	// against the format 2 budget (composeKeep) so a retry does not spend it
+	// again.
+	l1Kept atomic.Int64
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {
