@@ -63,8 +63,9 @@ func TestMemTotalBytes(t *testing.T) {
 }
 
 // PT_VOL_WALK_MAX_MIB sets the walk budget as given; without it the budget
-// is the host's eighth, which an old PT_VOL_WALK_MAX_PATH_MIB (set to save a
-// large tree) only ever raises.
+// is the host's eighth (at least the floor, at most a quarter of a small
+// host), which an old PT_VOL_WALK_MAX_PATH_MIB (set to save a large tree)
+// only ever raises.
 func TestVolWalkBytes(t *testing.T) {
 	const gib = int64(1) << 30
 	cases := []struct {
@@ -73,7 +74,8 @@ func TestVolWalkBytes(t *testing.T) {
 	}{
 		{0, 0, 377 * gib, 377 * gib / 8},
 		{0, 0, 0, volimg.MinWalkBytes},
-		{0, 0, 32 * gib, volimg.MinWalkBytes},
+		{0, 0, 64 * gib, volimg.MinWalkBytes},
+		{0, 0, 32 * gib, 8 * gib},
 		{4096, 0, 377 * gib, 4 * gib},
 		{4096, 8192, 377 * gib, 4 * gib},
 		{0, 2048, 377 * gib, 377 * gib / 8},

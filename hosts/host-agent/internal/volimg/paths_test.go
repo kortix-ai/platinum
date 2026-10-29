@@ -177,15 +177,19 @@ func TestPathBudgetChargesKeptPaths(t *testing.T) {
 }
 
 // A host's budget follows its memory: an eighth of it, never under the
-// floor. Eight million paths of 136 bytes fit the floor (what 1 GiB of path
-// bytes let through); a 377 GiB host holds over 25 million of 200.
+// floor, and the floor never over a quarter of the host. Eight million
+// paths of 136 bytes fit the floor (what 1 GiB of path bytes let through); a
+// 377 GiB host holds over 25 million of 200.
 func TestWalkBudgetFollowsMemory(t *testing.T) {
 	t.Cleanup(func() { SetMaxWalkBytes(0) })
 	if n := SetWalkMemory(0); n != MinWalkBytes || MaxWalkBytes() != MinWalkBytes {
 		t.Fatalf("unknown memory: %d", n)
 	}
-	if n := SetWalkMemory(32 << 30); n != MinWalkBytes {
-		t.Fatalf("32 GiB host: %d", n)
+	if n := SetWalkMemory(64 << 30); n != MinWalkBytes {
+		t.Fatalf("64 GiB host: %d", n)
+	}
+	if n := SetWalkMemory(32 << 30); n != 8<<30 {
+		t.Fatalf("32 GiB host: %d MiB, want a quarter of it", n>>20)
 	}
 	if n := SetWalkMemory(377 << 30); n != (377<<30)/8 || NewPathBudget().limit != n {
 		t.Fatalf("377 GiB host: %d", n)

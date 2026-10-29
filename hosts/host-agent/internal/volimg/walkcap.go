@@ -48,6 +48,14 @@ const MinWalkBytes = 12 << 30
 // runs two) share it rather than each taking it.
 const walkMemoryShare = 8
 
+// walkFloorShare caps the floor on a small host: MinWalkBytes is 40% of a
+// 30 GiB host, whose guests hold most of the rest, and two walks of four
+// million paths (about 5.6 GiB each) fit under it at once, which is more
+// than such a host can spare its daemon (OOM-killed eight times in a day,
+// 2026-10-29). A quarter of 30 GiB still holds over five million paths of
+// 136 bytes.
+const walkFloorShare = 4
+
 // smallWalkBytes is what a walk holds before the pool or the host's spare
 // memory can refuse it: a commit that changed a few thousand paths is never
 // held up by a large walk running beside it.
@@ -73,9 +81,10 @@ func init() {
 }
 
 // SetWalkMemory sizes the budget of walks that start from now on to a host
-// with total bytes of memory: an eighth of it, at least MinWalkBytes, for
-// one walk and for all the held walks together. A 377 GiB host indexes
-// about 28 million paths of 200 bytes.
+// with total bytes of memory: an eighth of it, at least MinWalkBytes or a
+// quarter of the host if that is less, for one walk and for all the held
+// walks together. A 377 GiB host indexes about 28 million paths of 200
+// bytes.
 func SetWalkMemory(total int64) int64 {
 	n := WalkMemoryBytes(total)
 	SetMaxWalkBytes(n)
@@ -83,8 +92,13 @@ func SetWalkMemory(total int64) int64 {
 }
 
 // WalkMemoryBytes is the budget SetWalkMemory sets for a host with total
-// bytes of memory.
-func WalkMemoryBytes(total int64) int64 { return max(int64(MinWalkBytes), total/walkMemoryShare) }
+// bytes of memory (MinWalkBytes when it is unknown).
+func WalkMemoryBytes(total int64) int64 {
+	if total <= 0 {
+		return MinWalkBytes
+	}
+	return max(min(int64(MinWalkBytes), total/walkFloorShare), total/walkMemoryShare)
+}
 
 // SetMaxWalkBytes sets the budget (one walk's and the pool's) for walks that
 // start from now on; n <= 0 restores MinWalkBytes.

@@ -134,7 +134,7 @@ type chunkWriter struct {
 	res ChunkedResult
 
 	mu      sync.Mutex
-	refs    map[int]ChunkRef // plan chunk -> where it is stored
+	refs    chunkRefs // plan chunk -> where it is stored
 	pending []int
 	gone    map[SHA]bool
 	claimed map[SHA]error // packs claimed for this write
@@ -162,6 +162,37 @@ type chunkWriter struct {
 	uploadedBytes atomic.Int64
 }
 
+// chunkRefs is where each plan chunk is stored, by plan index, in pages: a
+// plan of millions of chunks neither pays a map entry for each (~210 bytes,
+// against the 89 here) nor regrows one array of all of them.
+type chunkRefs struct{ pages []*chunkRefsPage }
+
+const chunkRefsPageLen = 1024
+
+type chunkRefsPage struct {
+	ref [chunkRefsPageLen]ChunkRef
+	ok  [chunkRefsPageLen]bool
+}
+
+func (t *chunkRefs) set(i int, r ChunkRef) {
+	p := i / chunkRefsPageLen
+	for len(t.pages) <= p {
+		t.pages = append(t.pages, nil)
+	}
+	if t.pages[p] == nil {
+		t.pages[p] = new(chunkRefsPage)
+	}
+	t.pages[p].ref[i%chunkRefsPageLen], t.pages[p].ok[i%chunkRefsPageLen] = r, true
+}
+
+func (t *chunkRefs) get(i int) (ChunkRef, bool) {
+	p := i / chunkRefsPageLen
+	if i < 0 || p >= len(t.pages) || t.pages[p] == nil {
+		return ChunkRef{}, false
+	}
+	return t.pages[p].ref[i%chunkRefsPageLen], t.pages[p].ok[i%chunkRefsPageLen]
+}
+
 type batchChunk struct {
 	idx int
 	sha SHA
@@ -180,7 +211,7 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	if w.Logf == nil {
 		w.Logf = func(string, ...any) {}
 	}
-	cw := &chunkWriter{w: &w, ctx: ctx, refs: map[int]ChunkRef{}, gone: map[SHA]bool{}, claimed: map[SHA]error{},
+	cw := &chunkWriter{w: &w, ctx: ctx, gone: map[SHA]bool{}, claimed: map[SHA]error{},
 		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, upSem: make(chan struct{}, w.Parallel)}
 	err := cw.write(t0)
 	cw.uploads.Wait()
@@ -212,7 +243,7 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 	cw.res.Plan = plan.Stats
 	for i, c := range plan.Chunks {
 		if c.Inherited {
-			cw.refs[i] = c.Ref
+			cw.refs.set(i, c.Ref)
 			cw.res.DedupChunks++
 		}
 	}
@@ -357,7 +388,7 @@ func (cw *chunkWriter) claimPack(p SHA) error {
 
 func (cw *chunkWriter) setRef(idx int, r ChunkRef) {
 	cw.mu.Lock()
-	cw.refs[idx] = r
+	cw.refs.set(idx, r)
 	cw.mu.Unlock()
 }
 
@@ -548,7 +579,7 @@ func (cw *chunkWriter) recipe(b PlannedBlock) (*Recipe, error) {
 	for _, s := range b.Spans {
 		ci, ok := at[s.Chunk]
 		if !ok {
-			ref, located := cw.refs[s.Chunk]
+			ref, located := cw.refs.get(s.Chunk)
 			if !located {
 				return nil, fmt.Errorf("chunk %s was never stored", cw.plan.Chunks[s.Chunk].Sha)
 			}

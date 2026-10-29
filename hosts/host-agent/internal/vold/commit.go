@@ -1386,18 +1386,21 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	if chunked && idxErr == nil {
 		enterStage(ctx, "chunks")
 		// Beside the map and index uploads: the commit is invisible until
-		// the head CAS, so their order is free.
+		// the head CAS, so their order is free. The writer takes the files
+		// over: nothing after it reads them, and a commit of millions of
+		// files holds them for as long as it chunks.
 		wg.Add(1)
-		go func() {
+		go func(files []FileExtents) {
 			defer wg.Done()
 			defer func() { tChunks = time.Since(t0) }()
 			var err error
-			chunkRes, err = m.writeChunked(ctx, e, base, newMap, dirty, idx.Files)
+			chunkRes, err = m.writeChunked(ctx, e, base, newMap, dirty, files)
 			if err != nil {
 				err = fmt.Errorf("chunked blocks: %w", err)
 			}
 			errs <- err
-		}()
+		}(idx.Files)
+		idx.Files = nil
 	}
 	if idxErr == nil && st.Policy.DriveLog && !e.carrier && e.logEarly != indexSha {
 		// The entries a receiver applies from the entry alone (a small
@@ -1445,6 +1448,10 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		if inline && metaFits(objs) {
 			meta = objs
 		} else if len(objs) > 0 {
+			// The upload owns the pages now, and lets each go once stored:
+			// a commit of millions of paths encodes gigabytes of them, and
+			// held here they outlived their upload by the whole chunk write.
+			idx.Pages = nil
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -1689,39 +1696,59 @@ func metaFits(objs []MetaObject) bool {
 	return n <= InlineMetaMaxBytes
 }
 
-// uploadMeta stores metadata objects in S3, all at once: image.json and
-// index.bin in the commit's directory, map segments and index pages by sha.
+// uploadMeta stores metadata objects in S3: image.json and index.bin in the
+// commit's directory, map segments and index pages by sha, Parallelism at a
+// time (one goroutine each held every page of a large commit twice: each
+// encoded its copy before waiting for a slot in the store). It drops each
+// object's body once stored (objs[i].Body = nil): no caller reads them
+// after the upload, and the index pages of a large commit are gigabytes.
 func (d *Daemon) uploadMeta(ctx context.Context, org, volumeID, commitID string, objs []MetaObject) error {
 	if len(objs) == 0 {
 		return nil
 	}
 	errc := make(chan error, len(objs))
+	next := make(chan int)
 	var wg sync.WaitGroup
-	for _, o := range objs {
+	for w := 0; w < min(len(objs), max(d.cfg.Parallelism, 1)); w++ {
 		wg.Add(1)
-		go func(o MetaObject) {
+		go func() {
 			defer wg.Done()
-			var err error
-			switch o.Kind {
-			case MetaImage:
-				err = d.cfg.Objects.PutCommitFile(ctx, org, volumeID, commitID, "image.json", o.Body)
-			case MetaIndex:
-				err = d.cfg.Objects.PutCommitFile(ctx, org, volumeID, commitID, "index.bin", o.Body)
-			case MetaMaps:
-				_, err = d.cfg.Objects.PutMap(ctx, org, o.Body)
-			case MetaIdx:
-				err = d.cfg.Objects.PutIdx(ctx, org, o.Body)
-			default:
-				err = fmt.Errorf("unknown metadata kind %q", o.Kind)
+			for i := range next {
+				if err := d.putMeta(ctx, org, volumeID, commitID, objs[i]); err != nil {
+					errc <- err
+				}
+				objs[i].Body = nil
 			}
-			if err != nil {
-				errc <- fmt.Errorf("put %s %s: %w", o.Kind, o.Sha, err)
-			}
-		}(o)
+		}()
 	}
+	for i := range objs {
+		next <- i
+	}
+	close(next)
 	wg.Wait()
 	close(errc)
 	return <-errc
+}
+
+// putMeta stores one metadata object.
+func (d *Daemon) putMeta(ctx context.Context, org, volumeID, commitID string, o MetaObject) error {
+	var err error
+	switch o.Kind {
+	case MetaImage:
+		err = d.cfg.Objects.PutCommitFile(ctx, org, volumeID, commitID, "image.json", o.Body)
+	case MetaIndex:
+		err = d.cfg.Objects.PutCommitFile(ctx, org, volumeID, commitID, "index.bin", o.Body)
+	case MetaMaps:
+		_, err = d.cfg.Objects.PutMap(ctx, org, o.Body)
+	case MetaIdx:
+		err = d.cfg.Objects.PutIdx(ctx, org, o.Body)
+	default:
+		err = fmt.Errorf("unknown metadata kind %q", o.Kind)
+	}
+	if err != nil {
+		return fmt.Errorf("put %s %s: %w", o.Kind, o.Sha, err)
+	}
+	return nil
 }
 
 // composeBlock builds one dirty block (base plus the epoch's units) in buf,

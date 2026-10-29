@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -292,6 +293,10 @@ func runVoldChild() {
 		log.Printf("[vold] ublk device cap %d", n)
 	}
 	log.Printf("[vold] index walk budget %d MiB", volWalkBudget()>>20)
+	if n := voldMemoryLimit(os.Getenv("GOMEMLIMIT"), memTotalBytes()); n > 0 {
+		debug.SetMemoryLimit(n)
+		log.Printf("[vold] soft memory limit %d MiB", n>>20)
+	}
 	cfg := vold.Config{
 		DataDir:     volDataDir(),
 		L1Dir:       filepath.Join(dataRoot, "vol-blocks"),
@@ -415,6 +420,22 @@ func runVoldChild() {
 		log.Fatalf("[vold] serve: %v", err)
 	}
 	os.Exit(0)
+}
+
+// voldMemoryShare: without GOMEMLIMIT the daemon's heap is held to this
+// share of the host's memory. The limit is soft: past it the collector runs
+// more often, never fails an allocation. Without one, the heap of a commit
+// of a few million files grew to about twice what it kept live before each
+// collection, and a 30 GiB host's daemon was OOM-killed at 15 GiB.
+const voldMemoryShare = 4
+
+// voldMemoryLimit is the soft memory limit the daemon sets: none when
+// GOMEMLIMIT is set (the runtime read it) or the host's memory is unknown.
+func voldMemoryLimit(env string, memTotal int64) int64 {
+	if env != "" || memTotal <= 0 {
+		return 0
+	}
+	return memTotal / voldMemoryShare
 }
 
 // volL1Max is PT_VOL_L1_MAX_BYTES, default 20% of the data filesystem.

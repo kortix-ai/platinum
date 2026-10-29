@@ -135,7 +135,21 @@ func (c *Chunker) Split(data []byte) []int {
 // The slice fn gets is only valid during the call. A chunk never depends on
 // how r splits its reads.
 func (c *Chunker) Stream(r io.Reader, fn func(chunk []byte) error) error {
-	buf := make([]byte, 0, 2*c.p.Max)
+	return c.StreamBuf(r, nil, fn)
+}
+
+// StreamBufLen is the working buffer StreamBuf takes.
+func (c *Chunker) StreamBufLen() int { return 2 * c.p.Max }
+
+// StreamBuf is Stream cutting in buf (StreamBufLen bytes of capacity; a
+// smaller one is replaced). A planner cuts one stream per changed file, and
+// a fresh 512 KiB buffer for each of a commit's million small files was
+// most of what the commit allocated.
+func (c *Chunker) StreamBuf(r io.Reader, buf []byte, fn func(chunk []byte) error) error {
+	if cap(buf) < 2*c.p.Max {
+		buf = make([]byte, 0, 2*c.p.Max)
+	}
+	buf = buf[:0]
 	eof := false
 	for {
 		for !eof && len(buf) < c.p.Max {

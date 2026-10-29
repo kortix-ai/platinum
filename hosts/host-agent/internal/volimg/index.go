@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -461,7 +462,11 @@ func BuildIndex(ctx context.Context, st BlockStore, org string, base *Index, ops
 			ref := PageRef{FirstKey: chunk[0].Path, Sha: Sum(raw), Entries: uint32(len(chunk))}
 			uploads = append(uploads, Upload{Kind: KindIdx, Raw: raw})
 			root.Pages = append(root.Pages, ref)
-			pageCache.put(ref.Sha.String(), chunk)
+			// A copy: chunk is a window of merged, and a delta that lands
+			// millions of paths in one page made merged that long. Cached
+			// as a window, it kept all of them (and their paths) alive
+			// after the build, for as long as the page stayed cached.
+			pageCache.put(ref.Sha.String(), slices.Clone(chunk))
 		}
 		oi = oj
 		// A page rebuilt is progress: a warm base's pages come from the
@@ -721,7 +726,7 @@ func writeInoPages(ctx context.Context, base *Index, ops []inoOp) ([]InoPageRef,
 			ref := InoPageRef{FirstIno: chunk[0].Ino, Sha: Sum(raw)}
 			uploads = append(uploads, pendingPage{raw: raw})
 			out = append(out, ref)
-			inoPageCache.put(ref.Sha.String(), chunk)
+			inoPageCache.put(ref.Sha.String(), slices.Clone(chunk)) // a window of merged, as above
 		}
 		for i := range merged {
 			n := 14 + len(merged[i].Path)
