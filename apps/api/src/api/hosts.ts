@@ -2406,6 +2406,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .filter(s => /^sbx_[A-Z0-9]+$/.test(s));
       if (dirs.length) {
         const arrLit = `{${dirs.join(',')}}`;
+        // Before the keep-set: a row this returns to stopped is kept as stopped.
+        await returnHostLossRows(id, dirs).catch(err =>
+          console.warn(`[hosts] ${id}: host-loss walk-back failed: ${(err as Error).message}`));
         const keep = await keepableJailDirs(dirs, id);
         // BOUNDED PER HEARTBEAT, and this cap is the difference between a
         // reclaim and an outage.
@@ -5791,6 +5794,47 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     return c.json({ policies });
   });
+
+/**
+ * The host-loss rows a returning host still holds the disk of, back to stopped.
+ *
+ * The reconciler's host-loss failover (§1.5) marks a sandbox with no backup
+ * failed-start "host hardware unreachable > 10 min ... disk left INTACT on that
+ * host — recoverable if it returns", and tombstones nothing. Nothing walked those
+ * rows back when the host did return: restorePhantomReaped needs a backup. They
+ * sat in failed-start until a human noticed, or until retention destroyed them
+ * (prod node-4 2026-10-29: three rows after an 18-minute kernel stall, disks
+ * intact). The beat that lists a row's jaildir is the proof the disk is still
+ * there, so the row goes back to stopped: the next start cold-boots the kept
+ * rootfs (host-agent recoverMissingStopMeta turns a jail with no stop-meta into
+ * a disk-only stop).
+ */
+export async function returnHostLossRows(hostId: string, dirs: string[]): Promise<string[]> {
+  const marked = await db.execute(sql`
+    SELECT id FROM ${sandboxes}
+     WHERE host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL
+       AND error_message LIKE 'host hardware unreachable%'
+  `) as any[];
+  if (!marked.length) return [];
+  const onDisk = new Set(dirs);
+  const back = marked.map(r => String(r.id)).filter(sid => onDisk.has(sid));
+  if (!back.length) return [];
+  const rows = await db.execute(sql`
+    UPDATE ${sandboxes}
+       SET state = 'stopped', error_message = NULL,
+           stopped_at = CASE WHEN stopped_at IS NULL OR stopped_at < NOW() - INTERVAL '1 day'
+                             THEN NOW() ELSE stopped_at END
+     WHERE id = ANY(${`{${back.join(',')}}`}::text[])
+       AND host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL
+       AND error_message LIKE 'host hardware unreachable%'
+    RETURNING id
+  `) as any[];
+  for (const r of rows) {
+    console.log(`[hosts] ${hostId}: ${r.id} back to stopped: its host returned holding the disk the host-loss failover left on it`);
+    notifySandbox(String(r.id));
+  }
+  return rows.map(r => String(r.id));
+}
 
 /**
  * The jaildirs a host must KEEP, from the set it reported on disk.
