@@ -636,7 +636,7 @@ export function SpawnSandboxModal({
             value: resiCountry, placeholder: 'any', maxLength: 2, spellCheck: false,
             'aria-label': 'Exit country (ISO code)',
             onChange: (e: { target: { value: string } }) => setResiCountry(e.target.value.replace(/[^a-zA-Z]/g, '').toLowerCase()),
-            className: fieldCls + ' w-16 font-mono',
+            className: fieldCls.replace('w-full', 'w-16') + ' font-mono text-center',
           }),
           h('span', { className: hintCls }, 'ISO code such as us or de'),
         ),
