@@ -264,6 +264,12 @@ else
 fi
 mkdir -p /var/platinum/data/{cas-chunks,vms,templates,snapshots,volumes,logs,wireguard,builds}
 chown -R platinum:platinum /var/platinum
+# ── BEGIN build-rootless (PT_BUILD_ROOTLESS pt-builder user + store) ─────────
+# The unprivileged user, subordinate range and data-volume image store that a
+# PT_BUILD_ROOTLESS=1 template build runs `podman build` as. After the data dir
+# and its chown: the store holds pt-builder's own ids. Inert until the flag is set.
+bash "$(dirname "$0")/scripts/ensure-build-rootless.sh" || warn "could not provision the rootless build user (PT_BUILD_ROOTLESS=1 builds will refuse)"
+# ── END build-rootless ───────────────────────────────────────────────────────
 
 log "8/10 disable services we don't need"
 systemctl mask snapd.service snapd.socket snapd.seeded.service 2>/dev/null || true

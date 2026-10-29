@@ -42,8 +42,14 @@ export const GUEST_CONTRACT = 2;
  *  a user and PID namespace through an idmapped bind. Off it is unchanged; on,
  *  the built rootfs is identical in owner, group, mode and type for every entry
  *  (measured on Dev against node:22, debian:12 and fedora:40), so
- *  GUEST_CONTRACT does not move. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '7d92d8f85672c82679ac73ef11ba5b22b2885353d437b0f0631ea6c08ec5139c';
+ *  GUEST_CONTRACT does not move.
+ *  Digest-only bump 2026-10-29: --rootless (PT_BUILD_ROOTLESS=1) exports a
+ *  rootless `podman build`'s image from pt-builder's store. Off every podman
+ *  call is unchanged; on, the built rootfs is identical in owner, group, mode
+ *  and type for every entry (measured on Dev against alpine:3.20, debian:12,
+ *  ubuntu:24.04, node:22 and a multi-stage build), so GUEST_CONTRACT does not
+ *  move. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '0fc15d07329bd905d2167e25a822a7b5732eaa194095e8333f10764ad56a8081';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

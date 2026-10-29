@@ -132,6 +132,14 @@ chmod 0644 /etc/containers/storage.conf /etc/containers/containers.conf.d/00-pla
 # in a user namespace (PT_BUILD_USERNS=1). Inert until that flag is set.
 bash "$REPO_DIR/infra/scripts/ensure-build-userns.sh"
 
+# ── BEGIN build-rootless (PT_BUILD_ROOTLESS pt-builder user + store) ─────────
+# The unprivileged user, subordinate range and data-volume image store that a
+# PT_BUILD_ROOTLESS=1 template build runs `podman build` as. Inert until the
+# flag is set; a flag-on build refuses a host where this did not finish.
+bash "$REPO_DIR/infra/scripts/ensure-build-rootless.sh" \
+  || echo "WARN: rootless build provisioning failed; PT_BUILD_ROOTLESS=1 builds will refuse on this host" >&2
+# ── END build-rootless ───────────────────────────────────────────────────────
+
 log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix)"
 # We run OUR fork, NOT upstream: it carries the net.rs RX-stall fix (load-bearing
 # for snapshot-restore — without it ~35% of restored-VM connections hang) plus the
@@ -306,7 +314,7 @@ carry_keys() {  # $1=file $2..=keys → KEY=value lines, one line per value
     if [ -n "$_v" ]; then printf '%s=%s\n' "$_k" "$_v"; fi
   done
 }
-HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS)
+HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS)
 EDGE_CARRY=$(carry_keys /etc/platinum/edge-proxy.env EDGE_PEER_GATE EDGE_TRUSTED_PEERS)
 
 # Kept OUT of the heredoc body: every host.env in the fleet is comment-free, and

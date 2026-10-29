@@ -327,6 +327,12 @@ for H in "${HOSTS[@]}"; do
     # reruns host-install.sh, so hosts installed before it get the range here.
     # Inert until the flag is set; a flag-on build refuses a host without it.
     { sudo sh /opt/platinum/infra/scripts/ensure-build-userns.sh 2>&1 || echo 'build userns range skipped on this host (see above)'; } | sed 's/^/    /'
+    # ── BEGIN build-rootless (PT_BUILD_ROOTLESS pt-builder user + store) ──
+    # pt-builder, its subordinate range and its data-volume image store for
+    # PT_BUILD_ROOTLESS=1 template builds; hosts installed before it get them
+    # here. Inert until the flag is set; a flag-on build refuses a host without it.
+    { sudo sh /opt/platinum/infra/scripts/ensure-build-rootless.sh 2>&1 || echo 'build rootless provisioning skipped on this host (see above)'; } | sed 's/^/    /'
+    # ── END build-rootless ──
     sudo systemctl reset-failed platinum-edge-proxy || true
     sudo systemctl restart platinum-edge-proxy
     for i in \$(seq 1 20); do

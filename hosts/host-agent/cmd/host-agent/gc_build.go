@@ -207,14 +207,26 @@ func podmanImagePrune(aggressive bool) {
 		return
 	}
 	defer releaseAllBuildSlots()
+	runPodmanPrune(podmanPruneArgs(aggressive, os.Geteuid() == 0), aggressive, "")
+	// PT_BUILD_ROOTLESS=1 builds commit to pt-builder's own store (build_rootless.go).
+	if buildRootless() {
+		if l, err := rootlessLauncher(); err == nil {
+			runPodmanPrune(rootlessPruneArgs(l, aggressive, os.Geteuid() == 0), aggressive, "rootless ")
+		}
+	}
+}
+
+func runPodmanPrune(args []string, aggressive bool, store string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-
-	args := podmanPruneArgs(aggressive, os.Geteuid() == 0)
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	out, err := cmd.CombinedOutput()
+	// stdout only for the count: a rootless podman warns on stderr when it
+	// starts its pause process, and a warning is not a pruned image.
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		log.Printf("[build-gc] podman image prune failed (retries next cycle): %v — %s", err, strings.TrimSpace(string(out)))
+		log.Printf("[build-gc] %spodman image prune failed (retries next cycle): %v — %s", store, err, strings.TrimSpace(stderr.String()+string(out)))
 		return
 	}
 	// prune prints one image ID per reclaimed image; count non-empty lines.
@@ -229,7 +241,7 @@ func podmanImagePrune(aggressive bool) {
 		if aggressive {
 			mode = "ALL (disk pressure)"
 		}
-		log.Printf("[build-gc] pruned %d unused podman image(s) [%s]", n, mode)
+		log.Printf("[build-gc] pruned %d unused %spodman image(s) [%s]", n, store, mode)
 	}
 }
 

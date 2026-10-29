@@ -21,6 +21,9 @@
 #   --userns                run the package-install chroot in its own user and
 #                           PID namespace (see _chroot_sh). Same as
 #                           PT_BUILD_USERNS=1, which the host agent passes on.
+#   --rootless              the image is in pt-builder's rootless store, where a
+#                           PT_BUILD_ROOTLESS=1 `podman build` committed it: every
+#                           podman call below goes through pt-builder-podman.sh.
 #
 # Examples:
 #   sudo template-from-docker.sh python:3.13-slim    aec-python --size-mb 768
@@ -31,7 +34,8 @@
 
 set -euo pipefail
 
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kernel-lib.sh"
+_PT_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$_PT_SCRIPTS/kernel-lib.sh"
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
 IMAGE="${1:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
@@ -43,6 +47,7 @@ ENTRYPOINT_MODE="auto"
 SKIP_PULL=0
 KERNEL_MODULES="runtime"
 USERNS=0; [ "${PT_BUILD_USERNS:-}" = 1 ] && USERNS=1
+ROOTLESS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --size-mb)     SIZE_MB="$2"; shift 2;;
@@ -51,6 +56,7 @@ while [ $# -gt 0 ]; do
     --kernel-modules) KERNEL_MODULES="$2"; shift 2;;
     --skip-pull)   SKIP_PULL=1;   shift;;
     --userns)      USERNS=1;      shift;;
+    --rootless)    ROOTLESS=1;    shift;;
     *)             echo "unknown flag: $1"; exit 1;;
   esac
 done
@@ -335,17 +341,23 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# --rootless: the image lives in pt-builder's store, not root's. A rootless
+# export writes the container's own ids into the tar, exactly as root's does.
+_podman() {
+  if [ "$ROOTLESS" = 1 ]; then bash "$_PT_SCRIPTS/pt-builder-podman.sh" "$@"; else podman "$@"; fi
+}
+
 if [ "$SKIP_PULL" -eq 0 ]; then
   log "Pulling image $IMAGE via podman"
-  podman pull "$IMAGE"
+  _podman pull "$IMAGE"
 else
   log "Using local image $IMAGE (--skip-pull set)"
 fi
 
 log "Exporting image rootfs"
-CTID=$(podman create "$IMAGE")
-podman export "$CTID" > "$WORK/rootfs.tar"
-podman rm "$CTID" >/dev/null
+CTID=$(_podman create "$IMAGE")
+_podman export "$CTID" > "$WORK/rootfs.tar"
+_podman rm "$CTID" >/dev/null
 
 # --- PRE-BUILD CAPACITY GUARD ------------------------------------------------
 # Fail FAST and CLEAN if the build disk can't hold the whole build, instead of
@@ -1290,7 +1302,7 @@ IMG_WORKDIR=""
 if [ "$ENTRYPOINT_MODE" != "none" ]; then
   log "Inspecting image OCI config (Env / User / WorkingDir)"
   # One inspect, reused by the entrypoint case below via $INSPECT_JSON.
-  INSPECT_JSON=$(podman image inspect "$IMAGE" 2>/dev/null || echo '[]')
+  INSPECT_JSON=$(_podman image inspect "$IMAGE" 2>/dev/null || echo '[]')
   # Config.Env is a JSON array of "KEY=VALUE" strings — emit them verbatim, one
   # per line, into a KEY=VALUE file identical in format to /etc/pt-env. NO shell
   # evaluation ever touches these values (pt-init parses line-by-line, split on

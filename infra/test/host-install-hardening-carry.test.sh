@@ -11,13 +11,13 @@ awk '/^carry_keys\(\) \{/{p=1} p{print} p&&/^EDGE_CARRY=/{exit}' scripts/host-in
 [ -s "$W/block.sh" ] && pass "the carry block exists in host-install.sh ($(wc -l < "$W/block.sh") lines)" || { fail "block not found"; exit 1; }
 sed -e "s|/etc/platinum/host.env|$W/host.env|g" -e "s|/etc/platinum/edge-proxy.env|$W/edge-proxy.env|g" "$W/block.sh" > "$W/run.sh"
 printf 'echo "HOST<<$HOST_CARRY>>"\necho "EDGE<<$EDGE_CARRY>>"\n' >> "$W/run.sh"
-run() { env -u PT_BUILD_USERNS -u PT_CH_PRIVDROP -u PT_VM_NET_MBPS -u PT_VM_DISK_MBPS -u PT_VM_DISK_IOPS -u EDGE_PEER_GATE -u EDGE_TRUSTED_PEERS "$@" bash -euo pipefail "$W/run.sh"; }
+run() { env -u PT_BUILD_USERNS -u PT_BUILD_ROOTLESS -u PT_CH_PRIVDROP -u PT_VM_NET_MBPS -u PT_VM_DISK_MBPS -u PT_VM_DISK_IOPS -u EDGE_PEER_GATE -u EDGE_TRUSTED_PEERS "$@" bash -euo pipefail "$W/run.sh"; }
 
 # 1) reinstall of a hardened host: every key comes back, the host's value beats the env
-printf 'ADMIN_TOKEN=t\nPT_CH_PRIVDROP=1\nPT_VM_NET_MBPS=500\nPT_VM_DISK_MBPS=200\nPT_VM_DISK_IOPS=10000\nPT_BUILD_USERNS=1\n' > "$W/host.env"
+printf 'ADMIN_TOKEN=t\nPT_CH_PRIVDROP=1\nPT_VM_NET_MBPS=500\nPT_VM_DISK_MBPS=200\nPT_VM_DISK_IOPS=10000\nPT_BUILD_USERNS=1\nPT_BUILD_ROOTLESS=1\n' > "$W/host.env"
 printf 'DATABASE_URL=x\nEDGE_PEER_GATE=enforce\nEDGE_TRUSTED_PEERS=51.158.243.127,23.227.187.215\n' > "$W/edge-proxy.env"
 out=$(run PT_VM_NET_MBPS=100)
-echo "$out" | grep -qF 'PT_CH_PRIVDROP=1' && echo "$out" | grep -qF 'PT_VM_DISK_IOPS=10000' && echo "$out" | grep -qF 'PT_BUILD_USERNS=1' && pass "a reinstall keeps privdrop, the limits and the build user namespace" || fail "host keys lost: $out"
+echo "$out" | grep -qF 'PT_CH_PRIVDROP=1' && echo "$out" | grep -qF 'PT_VM_DISK_IOPS=10000' && echo "$out" | grep -qF 'PT_BUILD_USERNS=1' && echo "$out" | grep -qF 'PT_BUILD_ROOTLESS=1' && pass "a reinstall keeps privdrop, the limits, the build user namespace and rootless builds" || fail "host keys lost: $out"
 echo "$out" | grep -qF 'PT_VM_NET_MBPS=500' && pass "the host's own value wins over the installer env" || fail "env overrode the host: $out"
 echo "$out" | grep -qF 'EDGE_PEER_GATE=enforce' && echo "$out" | grep -qF 'EDGE_TRUSTED_PEERS=51.158.243.127,23.227.187.215' && pass "a reinstall keeps the edge peer gate and its trusted peers" || fail "edge keys lost: $out"
 

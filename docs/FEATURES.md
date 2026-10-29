@@ -211,6 +211,7 @@ State: `running → migrating → starting → running` (migration.ts).
 | `PT_WARMER_CPU_LIMIT_PCT` / `PT_TEMPLATE_EVICT_AFTER_HOURS` | 70 / 72 | host-agent |
 | `PT_CH_PRIVDROP` | off | host-agent: `1` execs every cloud-hypervisor through `setpriv --no-new-privs` with no capabilities (VFIO launches keep `ipc_lock`); see `ch_privdrop.go` |
 | `PT_BUILD_USERNS` | off | host-agent: `1` runs `template-from-docker.sh`'s package-install chroot in its own user and PID namespace (`--userns`); needs `infra/scripts/ensure-build-userns.sh`; see `build_userns.go` |
+| `PT_BUILD_ROOTLESS` | off | host-agent: `1` runs spec, context and git builds' `podman build` rootless as `pt-builder` (`infra/scripts/pt-builder-podman.sh`, wrapper `--rootless`); needs `infra/scripts/ensure-build-rootless.sh`; see `build_rootless.go` |
 | `EDGE_HMAC_SECRET` / `EDGE_HINT_SECRET` / `AUTO_RESUME_MS` | — / — / 30000 | edge |
 | `PT_SIG_PRIVATE_KEY` / `PT_SIG_REQUIRED` / `PT_SIG_RETIRED_KEYS` | — / prod=1 | snapshot signing |
 | `PT_ADMIN_IP_ALLOWLIST` / `PT_SIGNUP_MODE` | — / open | auth |
