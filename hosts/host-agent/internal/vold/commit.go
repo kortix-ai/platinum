@@ -2475,8 +2475,18 @@ func (m *Mount) report(ctx context.Context) error {
 		r.State = "mounted"
 	case s.Unflushed:
 		r.State = "unflushed"
+	case s.Closed && !s.Clean:
+		// A landing that leaves frozen epochs still queued: the device is
+		// closed but its data is not all saved. Reported unmounted, the row
+		// ended and the volume read as settled (and could be deleted) under
+		// the uploads still running. The landing of the last one reports
+		// unmounted.
+		r.State = "unflushed"
 	case s.Closed:
 		r.State = "unmounted"
+		// Clean: what is left is thaw noise no commit takes. The control
+		// plane reads a closed mount that still holds bytes as unflushed.
+		r.DirtyBytes = 0
 	default:
 		r.State = "mounted"
 	}
