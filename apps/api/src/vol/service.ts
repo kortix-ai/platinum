@@ -690,9 +690,18 @@ export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promi
  * for the write, never one row while waiting on another, and the write takes
  * a volume's catch-up only while its swept_at is still the one the read
  * started from: a run that recorded it meanwhile has billed that growth.
+ *
+ * Never waits on the meter. A changed unique_bytes makes the volumes trigger
+ * (volume_billing_record) take the volume's open billing interval FOR
+ * UPDATE, and the meter (sampleVolumeBilling) holds up to 200 open intervals
+ * FOR UPDATE for its whole settlement transaction: 30+ s on prod, so the
+ * write waited out statement_timeout and the org's sweep never completed
+ * (2026-10-29). The write claims the intervals first, SKIP LOCKED; a volume
+ * whose interval is held is left as it was (swept_at included) and returned,
+ * for the caller to record later at the same `sweptAt`.
  */
-export async function recordSweep(measured: Array<{ id: string; bytes: number }>, sweptAt: Date): Promise<void> {
-  if (!measured.length) return;
+export async function recordSweep(measured: Array<{ id: string; bytes: number }>, sweptAt: Date): Promise<string[]> {
+  if (!measured.length) return [];
   const rows = sql`${JSON.stringify(measured.map((m) => ({ id: m.id, bytes: Math.max(0, Math.trunc(m.bytes)) })))}::jsonb`;
   const swept = sql`${sweptAt.toISOString()}::timestamptz`;
   // Each volume still to record, with the swept_at its catch-up is based on
@@ -745,15 +754,16 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
            COALESCE(jsonb_agg(jsonb_build_object('bytes', s.bytes, 'from_at', s.from_at::text)) FILTER (WHERE s.bytes > 0), '[]'::jsonb) AS slices
       FROM v LEFT JOIN s ON s.id = v.id
      GROUP BY v.id, v.swept_at`) as Array<{ id: string; base: string | null; slices: Array<{ bytes: number | string; from_at: string }> | string }>;
-  if (!plan.length) return;
+  if (!plan.length) return [];
   const bases = sql`${JSON.stringify(plan.map((p) => ({ id: p.id, base: p.base })))}::jsonb`;
   const slices = sql`${JSON.stringify(plan.flatMap((p) => (typeof p.slices === 'string' ? JSON.parse(p.slices) : p.slices)
     .map((x: { bytes: number | string; from_at: string }) => ({ id: p.id, bytes: String(x.bytes), from_at: x.from_at }))))}::jsonb`;
   // Each volume's catch-up and its swept_at move together, so volumes need
   // not move together: the rows free now are written in one transaction
   // (SKIP LOCKED), and each one a head mover holds is written after, alone,
-  // waiting on that row and holding no other.
-  const write = (ids: string[], skipLocked: boolean): Promise<string[]> => db.transaction(async (tx: Tx) => {
+  // waiting on that row and holding no other. Each returns the rows it got,
+  // and of those the ones whose open interval the meter holds (not written).
+  const write = (ids: string[], skipLocked: boolean): Promise<{ got: string[]; busy: string[] }> => db.transaction(async (tx: Tx) => {
     // One instant for the catch-ups and for the interval the new figure opens
     // (volume_billing_record honours platinum.billing_at, 0114).
     const [{ at }] = await tx.execute(sql`SELECT set_config('platinum.billing_at',
@@ -763,9 +773,21 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
     const locked = await tx.execute(sql`SELECT id FROM volumes WHERE id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
       ORDER BY id FOR NO KEY UPDATE ${skipLocked ? sql`SKIP LOCKED` : sql``}`) as Array<{ id: string }>;
     const got = locked.map((r) => r.id);
-    if (!got.length) return got;
+    if (!got.length) return { got, busy: [] };
+    // The open intervals the trigger will end, claimed now without waiting.
+    // Only volume_billing_record opens or ends one, under the volume row lock
+    // held here, so the set read is stable; one it cannot claim is the meter's.
+    const inGot = sql.join(got.map((id) => sql`${id}`), sql`, `);
+    const open = await tx.execute(sql`SELECT DISTINCT resource_id AS id FROM volume_billing_intervals
+      WHERE source_kind = 'volumes' AND resource_id IN (${inGot}) AND ended_at IS NULL`) as Array<{ id: string }>;
+    const claimed = new Set((await tx.execute(sql`SELECT resource_id AS id FROM volume_billing_intervals
+      WHERE source_kind = 'volumes' AND resource_id IN (${inGot}) AND ended_at IS NULL
+      ORDER BY id FOR UPDATE SKIP LOCKED`) as Array<{ id: string }>).map((r) => r.id));
+    const busy = open.map((r) => r.id).filter((id) => !claimed.has(id));
+    const free = got.filter((id) => !busy.includes(id));
+    if (!free.length) return { got, busy };
     // Still recorded where the read left them: nobody billed this growth since.
-    const unmoved = sql`v.id IN (${sql.join(got.map((id) => sql`${id}`), sql`, `)}) AND v.driver = 'vold'
+    const unmoved = sql`v.id IN (${sql.join(free.map((id) => sql`${id}`), sql`, `)}) AND v.driver = 'vold'
       AND (v.swept_at IS NULL OR v.swept_at < ${swept}) AND v.swept_at IS NOT DISTINCT FROM b.base::timestamptz`;
     await tx.execute(sql`
       INSERT INTO volume_billing_intervals (org_id, resource_id, resource_kind, source_kind, billable_bytes, started_at, ended_at, settled_through)
@@ -786,11 +808,14 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
         FROM jsonb_to_recordset(${rows}) AS x(id text, bytes bigint)
         JOIN jsonb_to_recordset(${bases}) AS b(id text, base text) ON b.id = x.id
        WHERE v.id = x.id AND ${unmoved}`);
-    return got;
+    return { got, busy };
   });
   const ids = plan.map((p) => p.id).sort();
-  const done = new Set(await write(ids, true));
-  for (const id of ids) if (!done.has(id)) await write([id], false);
+  const first = await write(ids, true);
+  const busy = [...first.busy];
+  const done = new Set(first.got);
+  for (const id of ids) if (!done.has(id)) busy.push(...(await write([id], false)).busy);
+  return busy.sort();
 }
 
 /**

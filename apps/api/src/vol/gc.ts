@@ -468,7 +468,7 @@ async function leaseRequest(holder: string): Promise<boolean> {
 
 const GC_PARALLEL = 32;
 
-export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean };
+export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number };
 
 export { trashAction };
 
@@ -486,6 +486,84 @@ const VOLUME_PAGE = 500;
 const ROOTS_PAGE = 2000;
 /** Volumes recordSweep takes at once: its catch-up reads every commit of them since their last sweep. */
 const RECORD_PAGE = 20;
+
+/**
+ * Waits before the sweep tries again to bill the volumes whose open billing
+ * interval the meter held (recordSweep leaves those as they were). A meter
+ * pass holds its intervals for its whole settlement, 30+ s on prod. Past the
+ * last wait they are left to retryPendingSweepBills: the org's run still
+ * completes, so its reclaim and its other volumes' bills stand.
+ */
+let billRetryWaitMs = [10_000, 20_000, 30_000];
+/** Tests only: shorter waits. */
+export function setSweepBillRetryWaits(ms: number[]): void { billRetryWaitMs = ms; }
+
+/** Bills a completed sweep run could not write yet: each volume's measurement as of its run's clock. */
+export const sweepBillPendingKey = (org: string) => `vol.gc.block_sweep.bill.${org}`;
+type PendingBill = { id: string; bytes: number; sweptAt: string };
+
+/** Add `bills` to the org's pending list; a volume keeps its newest run's figure. */
+async function savePendingBills(org: string, bills: PendingBill[]): Promise<void> {
+  const key = sweepBillPendingKey(org);
+  await db.transaction(async (tx: any) => {
+    const [row] = await tx.execute(sql`SELECT value FROM region_state WHERE key = ${key} FOR UPDATE`) as any[];
+    const by = new Map<string, PendingBill>();
+    for (const b of [...((row?.value?.bills ?? []) as PendingBill[]), ...bills]) {
+      const had = by.get(b.id);
+      if (!had || had.sweptAt < b.sweptAt) by.set(b.id, b);
+    }
+    const value = { bills: [...by.values()] };
+    await tx.insert(regionState).values({ key, value, updatedBy: hostname() })
+      .onConflictDoUpdate({ target: regionState.key, set: { value, updatedBy: hostname(), updatedAt: new Date() } });
+  });
+}
+
+/** Record `bills` (each at its own run's clock); returns the ones still held. */
+async function recordBills(org: string, bills: PendingBill[]): Promise<PendingBill[]> {
+  const runs = new Map<string, PendingBill[]>();
+  for (const b of bills) runs.set(b.sweptAt, [...(runs.get(b.sweptAt) ?? []), b]);
+  const left: PendingBill[] = [];
+  for (const [at, run] of runs) {
+    for (let i = 0; i < run.length; i += RECORD_PAGE) {
+      const part = run.slice(i, i + RECORD_PAGE);
+      const busy = new Set(await dbRetry(`${org} pending bill`, () => recordSweep(part, new Date(at))));
+      left.push(...part.filter((b) => busy.has(b.id)));
+    }
+  }
+  return left;
+}
+
+/**
+ * Write the bills completed sweeps left pending because the meter held their
+ * intervals. Idempotent like the sweep's own write: a volume recorded since,
+ * at that run's clock or by a later run, is skipped (a later run's measurement
+ * covers it), and its growth is billed back only from the swept_at it still has.
+ */
+export async function retryPendingSweepBills(): Promise<{ written: number; pending: number }> {
+  const out = { written: 0, pending: 0 };
+  const rows = await db.execute(sql`SELECT key, value, updated_at::text AS v FROM region_state
+    WHERE key LIKE ${sweepBillPendingKey('') + '%'}`) as Array<{ key: string; value: { bills?: PendingBill[] }; v: string }>;
+  for (const row of rows) {
+    const org = row.key.slice(sweepBillPendingKey('').length);
+    const bills = row.value?.bills ?? [];
+    try {
+      const left = await recordBills(org, bills);
+      out.written += bills.length - left.length;
+      out.pending += left.length;
+      // Only the list read here: a sweep that added to it meanwhile keeps its own.
+      if (!left.length) await db.execute(sql`DELETE FROM region_state WHERE key = ${row.key} AND updated_at::text = ${row.v}`);
+      else if (left.length < bills.length) {
+        await db.execute(sql`UPDATE region_state SET value = ${JSON.stringify({ bills: left })}::jsonb, updated_by = ${hostname()}, updated_at = now()
+          WHERE key = ${row.key} AND updated_at::text = ${row.v}`);
+      }
+    } catch (e: any) {
+      out.pending += bills.length;
+      console.warn(`[vol-gc] pending sweep bills of ${org}: ${e?.message ?? e}`);
+    }
+  }
+  if (out.pending) console.warn(`[vol-gc] sweep bills: ${out.pending} volume(s) still held by the meter; retried on the next tick`);
+  return out;
+}
 
 /**
  * Waits before a sweep statement the database failed (a dropped connection, a
@@ -697,18 +775,36 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       // finished run from its progress, never bills growth twice. The
       // progress (every shard done, the whole bill) stays until all are in.
       const sweptAt = new Date(out.now);
+      // A volume whose open interval the meter holds is not written (it
+      // would wait out statement_timeout behind the meter's pass): tried
+      // again after a wait, then left pending (retryPendingSweepBills).
+      let held: PendingBill[] = [];
       for await (const page of io.volumes()) {
         for (let at = 0; at < page.length; at += RECORD_PAGE) {
           const part = page.slice(at, at + RECORD_PAGE).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
+          const busy = new Set<string>();
           try {
-            await dbRetry(`${org} bill`, () => recordSweep(part, sweptAt));
+            for (const id of await dbRetry(`${org} bill`, () => recordSweep(part, sweptAt))) busy.add(id);
           } catch (e) {
             // A page the database will not finish: one volume a statement.
             if (part.length === 1 || !(isInfrastructureDbError(e) || connectionReset(e))) throw e;
-            for (const one of part) await dbRetry(`${org} bill of ${one.id}`, () => recordSweep([one], sweptAt));
+            for (const one of part) for (const id of await dbRetry(`${org} bill of ${one.id}`, () => recordSweep([one], sweptAt))) busy.add(id);
           }
+          held.push(...part.filter((p) => busy.has(p.id)).map((p) => ({ ...p, sweptAt: sweptAt.toISOString() })));
           opts.alive?.();
         }
+      }
+      for (const ms of billRetryWaitMs) {
+        if (!held.length) break;
+        await Bun.sleep(ms);
+        opts.alive?.();
+        held = await recordBills(org, held);
+      }
+      if (held.length) {
+        // Saved before the progress goes: the run is complete either way.
+        await dbRetry(`${org} save pending bills`, () => savePendingBills(org, held));
+        res.billPending = held.length;
+        console.warn(`[vol-gc] sweep ${org}: ${held.length} volume bill(s) held by the meter; left pending`);
       }
       await dbRetry(`${org} clear progress`, () => db.delete(regionState).where(eq(regionState.key, sweepProgressKey(org))));
     }
@@ -1120,6 +1216,7 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), failedCount: r.failed.length, failedVolumes: r.failed.slice(0, 50) });
   });
   every(10 * 60_000, 'block-sweep', async () => {
+    await retryPendingSweepBills().catch((e) => console.warn(`[vol-gc] pending sweep bills: ${e?.message ?? e}`));
     if (!loopDue(await readLoop(SWEEP_STATE), Date.now(), DAY, HOUR)) return;
     await runBlockSweep();
   });
