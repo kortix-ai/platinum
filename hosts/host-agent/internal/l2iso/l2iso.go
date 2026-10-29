@@ -562,11 +562,7 @@ func MACToIP(mac string) (ip string, ipNum int, ok bool) {
 // quarantine the fleet.
 type Doc struct {
 	Nftables []struct {
-		Set *struct {
-			Name string          `json:"name"`
-			Type json.RawMessage `json:"type"`
-			Elem []json.RawMessage
-		} `json:"set"`
+		Set   *docSet `json:"set"`
 		Chain *struct {
 			Name string `json:"name"`
 			Type string `json:"type"`
@@ -579,6 +575,28 @@ type Doc struct {
 			Comment string            `json:"comment"`
 		} `json:"rule"`
 	} `json:"nftables"`
+}
+
+// docSet is one set of the document. Size, Timeout (seconds) and Flags stay raw
+// so that a shape this package does not expect fails only the one check that
+// reads them (verifyBuildPeerSet), never Parse, which every guard depends on.
+type docSet struct {
+	Name    string          `json:"name"`
+	Type    json.RawMessage `json:"type"`
+	Elem    []json.RawMessage
+	Size    json.RawMessage `json:"size"`
+	Timeout json.RawMessage `json:"timeout"`
+	Flags   json.RawMessage `json:"flags"`
+}
+
+// set returns the named set, or nil.
+func (d *Doc) set(name string) *docSet {
+	for _, it := range d.Nftables {
+		if it.Set != nil && it.Set.Name == name {
+			return it.Set
+		}
+	}
+	return nil
 }
 
 // Parse decodes `nft -j list table ...` output.
@@ -678,6 +696,13 @@ func (d *Doc) HasChain(name string) bool {
 		}
 	}
 	return false
+}
+
+// HasSet reports whether a set of this name exists in the document. The
+// build-egress glue uses it to tear down the peer set with its chains.
+func (d *Doc) HasSet(name string) bool {
+	_, ok := d.setKeyType(name)
+	return ok
 }
 
 // chainSpec reports a base chain's hook and priority.

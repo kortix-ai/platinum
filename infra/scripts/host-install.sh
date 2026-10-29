@@ -128,6 +128,10 @@ image_copy_tmp_dir = "/var/platinum/data/podman-tmp"
 TMPEOF
 chmod 0644 /etc/containers/storage.conf /etc/containers/containers.conf.d/00-platinum-tmpdir.conf
 
+# root's subordinate ids for template builds whose package-install chroot runs
+# in a user namespace (PT_BUILD_USERNS=1). Inert until that flag is set.
+bash "$REPO_DIR/infra/scripts/ensure-build-userns.sh"
+
 log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix)"
 # We run OUR fork, NOT upstream: it carries the net.rs RX-stall fix (load-bearing
 # for snapshot-restore — without it ~35% of restored-VM connections hang) plus the
@@ -287,6 +291,24 @@ fi
 # that blames the agent version. Existing hosts are migrated by hand, after
 # reading their audit counters — see OPS.md 6b.
 #
+# OPERATOR HARDENING SURVIVES A REINSTALL. host.env and edge-proxy.env are
+# rewritten from scratch below, so a reinstalled prod host came back with
+# Cloud Hypervisor unconfined, no per-sandbox limits and its edge open to every
+# peer, without a word. Each key keeps the host's current value, else takes this
+# installer's environment (how a new host starts hardened); unset in both = off.
+carry_keys() {  # $1=file $2..=keys → KEY=value lines, one line per value
+  _f=$1; shift
+  for _k in "$@"; do
+    _v=""
+    if [ -r "$_f" ]; then _v=$(sed -n "s/^$_k=//p" "$_f" | tail -1); fi
+    if [ -z "$_v" ]; then _v=$(printenv "$_k" || true); fi
+    _v=$(printf %s "$_v" | tr -d '\r\n')
+    if [ -n "$_v" ]; then printf '%s=%s\n' "$_k" "$_v"; fi
+  done
+}
+HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS)
+EDGE_CARRY=$(carry_keys /etc/platinum/edge-proxy.env EDGE_PEER_GATE EDGE_TRUSTED_PEERS)
+
 # Kept OUT of the heredoc body: every host.env in the fleet is comment-free, and
 # this file is a systemd EnvironmentFile that gates host boot.
 cat > /etc/platinum/host.env <<HOSTENV
@@ -300,6 +322,7 @@ PROVIDER_REGION=$PROVIDER_REGION
 PROVIDER_ID=$PROVIDER_ID
 PT_L2_ISOLATION=enforce
 HOSTENV
+[ -z "$HOST_CARRY" ] || printf '%s\n' "$HOST_CARRY" >> /etc/platinum/host.env
 
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
@@ -409,6 +432,12 @@ log "6/7 edge-proxy (Bun) on :80 — REQUIRED for sandbox preview/agent traffic"
 : "${PT_EDGE_HMAC_SECRET:?edge-proxy needs PT_EDGE_HMAC_SECRET (MUST equal the CP's EDGE_HMAC_SECRET, else every signed CP hint is rejected -> 502)}"
 : "${PT_DATABASE_URL:?edge-proxy needs PT_DATABASE_URL (Platinum DB — the edge's sandbox->internal_ip resolve)}"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
+# ── BEGIN ch-uid (PT_CH_UID dedicated Cloud Hypervisor user) ──────────────────
+# Self-contained block (another change edits nearby). The 'platinum' user/group
+# exists by now; create the unprivileged VMM user so a host whose host.env carries
+# PT_CH_UID has the account it names. Harmless (unused) when PT_CH_UID is unset.
+bash "$REPO_DIR/infra/scripts/ensure-ch-vmm-user.sh" || echo "[!] ch-vmm user setup failed (PT_CH_UID launches would refuse readiness)"
+# ── END ch-uid ───────────────────────────────────────────────────────────────
 # Host CPUs are not uniformly AVX2-capable. Install Bun's x64 baseline build so
 # the edge proxy cannot crash with SIGILL after an otherwise healthy host roll.
 "$REPO_DIR/infra/scripts/install-host-bun.sh" \
@@ -422,6 +451,7 @@ DATABASE_URL=$PT_DATABASE_URL
 EDGE_HMAC_SECRET=$PT_EDGE_HMAC_SECRET
 EDGE_PORT=80
 EDGEENV
+[ -z "$EDGE_CARRY" ] || printf '%s\n' "$EDGE_CARRY" >> /etc/platinum/edge-proxy.env
 chmod 0600 /etc/platinum/edge-proxy.env
 # CONTROL_PLANE_URL + ADMIN_TOKEN, from host.env — without them the edge cannot auto-resume a stopped sandbox.
 "$REPO_DIR/infra/scripts/render-edge-env.sh" /etc/platinum/host.env /etc/platinum/edge-proxy.env

@@ -58,7 +58,7 @@ func BenchmarkIndexBuild(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	ops, err := FullIndex(fs, VidOf("vc_01J00000000000000000000000"))
+	ops, err := FullIndex(context.Background(), fs, VidOf("vc_01J00000000000000000000000"))
 	fs.Kill()
 	if err != nil {
 		b.Fatal(err)

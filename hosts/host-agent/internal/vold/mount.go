@@ -155,6 +155,14 @@ type Mount struct {
 
 	stMu sync.Mutex
 	st   mountState
+	// view: the part of st that Stats and Info report, published whenever
+	// stMu is held to read or save st, so /v1/stats never waits on stMu
+	// (held across a state.json write that a loaded disk can stall).
+	view atomic.Pointer[stView]
+	// logView: LogApplied's last answer, for the same reason (adoptMu);
+	// logSeen: when adoptMu was last seen free (unix ns), which dates it.
+	logView atomic.Pointer[[]AdoptEntry]
+	logSeen atomic.Int64
 
 	dev    *ublk.Device
 	device Device
@@ -167,16 +175,26 @@ type Mount struct {
 	stripes  [512]sync.Mutex
 	inflight atomic.Int64 // writes in flight
 
-	retireOnce sync.Once
+	// gone: retire took the mount out of the registry (under d.mu). It
+	// commits nothing more.
+	gone atomic.Bool
 	// baseMu orders base.bin writes; baseGen names the newest one wanted.
 	baseMu   sync.Mutex
 	baseGen  atomic.Int64
 	baseWG   sync.WaitGroup
 	freezeMu sync.Mutex // one guest freeze sequence at a time
-	// thawUnconfirmed: a thaw after a failed freeze timed out, and may still
+	// thawUnconfirmed: a thaw that ended a freeze timed out, and may still
 	// be queued in the guest (see freezeGuest). Guarded by freezeMu.
 	thawUnconfirmed bool
 	commitMu        sync.Mutex // one commit in flight
+	// cpRetry: the control plane retry schedule of the commit that needed
+	// one (cpRetryState). Under commitMu.
+	cpRetry cpRetryState
+	// retryYield counts callers waiting on a commit try; a background try's
+	// retries end for them, and retryKickCh wakes one pausing (yieldRetries).
+	retryYield    atomic.Int32
+	retryKickOnce sync.Once
+	retryKickCh   chan struct{}
 	// switchMu is held by the commit in flight from its start until its
 	// epoch switch is done (the guest thawed): what a stream step's hold
 	// waits for (StreamHolderPrefix), not the rest of the commit.
@@ -221,18 +239,34 @@ type Mount struct {
 	// placing copies now (see awaitCopySteps). Under holdMu.
 	stepping map[string]bool
 
-	flushCh  chan struct{}
-	probing  atomic.Bool // a guest writeback probe is running (probeGuest)
-	awaiting atomic.Bool // a follower waits for the oldest merge (awaitOldestJob)
-	commitCh chan *commitWaiter
-	stopCh   chan struct{}
-	stopOnce *sync.Once
-	loopDone chan struct{}
-	closed   atomic.Bool
+	flushCh chan struct{}
+	// guestFlush: the pending flushCh signal is a guest FLUSH (paced).
+	guestFlush atomic.Bool
+	// lastPause: how long the last commit freeze held the guest.
+	lastPause atomic.Int64
+	probing   atomic.Bool // a guest writeback probe is running (probeGuest)
+	awaiting  atomic.Bool // a follower waits for the oldest merge (awaitOldestJob)
+	commitCh  chan *commitWaiter
+	stopCh    chan struct{}
+	stopOnce  *sync.Once
+	loopDone  chan struct{}
+	closed    atomic.Bool
 	// reopened: a later Open took this closed generation over with a new
 	// Mount. This one's reports are stale from then on (an "unmounted" from
-	// its drain would park the live mount the reopen just reported).
+	// its drain would park the live mount the reopen just reported), it is
+	// never retired (the reopen loads its directory), and no commit starts
+	// on it. Set and cleared under d.mu.
 	reopened atomic.Bool
+	// superseded: past its last commit, this Mount's directory belongs to
+	// the reopen loading it. Nothing of this Mount writes there any more
+	// (saveStateLocked, persistBase, mergeDown).
+	superseded atomic.Bool
+	// reopenSeq counts the Opens that took this Mount over (under d.mu),
+	// so a parked reopen knows whether another took it since (parkReopen).
+	reopenSeq int
+	// closeMu is held for the whole of Close: a reopen waits for it
+	// (Daemon.quiesce).
+	closeMu sync.Mutex
 	// reportMu serializes report.
 	reportMu sync.Mutex
 	// fenced: the control plane refused this generation's commits for good
@@ -277,8 +311,9 @@ type Mount struct {
 	// so the host reports the mount ended instead of unflushed.
 	dropped atomic.Pointer[string]
 
-	ra readahead
-	wb mountWB
+	ra   readahead
+	meta metaState
+	wb   mountWB
 
 	// fdur: the dirty-since-flush set, made by the first flush under the
 	// node or peer level (flushdur.go). nil under commit.
@@ -371,8 +406,79 @@ func (m *Mount) restorable() bool {
 	return true
 }
 
+// stView is the part of mountState that Stats and Info report.
+type stView struct {
+	MountID, SandboxID, VolumeID, OrgID, MountPath, SubPath string
+	Generation, Epochs                                      int
+	ReadOnly, Unflushed, Closed, Orphan, LocalWrites, Drive bool
+	BaseCommitID, LastCommitID                              string
+	LastCommitAt                                            time.Time
+	BaseRef, Mounted                                        CommitRef
+	Policy                                                  Policy
+	Toward                                                  []CommitRef
+	PendingJobIDs                                           []string
+	// At: when it was published. A view reported stale is as old as the
+	// hold of stMu that keeps it from being refreshed.
+	At time.Time
+}
+
+// viewLocked builds the reported state and publishes it. Callers hold stMu.
+func (m *Mount) viewLocked() *stView {
+	v := &stView{MountID: m.st.MountID, SandboxID: m.st.SandboxID, VolumeID: m.st.VolumeID, OrgID: m.st.OrgID,
+		MountPath: m.st.MountPath, SubPath: m.st.SubPath, Generation: m.st.Generation, Epochs: len(m.st.Epochs),
+		ReadOnly: m.st.ReadOnly, Unflushed: !m.st.UnflushedAt.IsZero(), Closed: m.st.Closed, Orphan: m.st.Orphan,
+		LocalWrites: m.st.LocalWrites, Drive: m.st.Drive, BaseCommitID: m.st.BaseCommitID, LastCommitID: m.st.LastCommitID,
+		LastCommitAt: m.st.LastCommitAt, BaseRef: m.st.BaseRef, Mounted: m.st.MountedCommit, Policy: m.st.Policy,
+		Toward: append([]CommitRef(nil), m.st.Toward...), At: time.Now()}
+	for _, j := range m.st.PendingJobs {
+		v.PendingJobIDs = append(v.PendingJobIDs, j.JobID)
+	}
+	m.view.Store(v)
+	return v
+}
+
+// publishView publishes the reported state of a Mount about to be served.
+func (m *Mount) publishView() {
+	m.stMu.Lock()
+	m.viewLocked()
+	m.stMu.Unlock()
+	m.logSeen.CompareAndSwap(0, time.Now().UnixNano())
+}
+
+// viewNow is the reported state without waiting on stMu: current when the
+// lock is free, else the last one published (stale), which is at most as old
+// as the state.json write that holds the lock.
+func (m *Mount) viewNow() (v *stView, stale bool) {
+	if m.stMu.TryLock() {
+		v = m.viewLocked()
+		m.stMu.Unlock()
+		return v, false
+	}
+	if v = m.view.Load(); v != nil {
+		return v, true
+	}
+	// Never published: a Mount not yet in the registry (publishView runs
+	// before it goes in).
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	return m.viewLocked(), false
+}
+
 // Stats reports the mount's counters.
 func (m *Mount) Stats() MountStats {
+	s, _, _ := m.stats(true)
+	return s
+}
+
+// StatsNow is Stats without waiting on the state lock (see viewNow).
+func (m *Mount) StatsNow() (MountStats, bool) {
+	s, _, stale := m.stats(false)
+	return s, stale
+}
+
+// stats reports the counters and the state view they were built with. With
+// wait false nothing it does takes stMu.
+func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 	ls := m.acquire()
 	defer m.release(ls)
 	var dirty int64
@@ -382,18 +488,28 @@ func (m *Mount) Stats() MountStats {
 	for _, e := range ls.frozen {
 		dirty += e.bm.setUnits.Load() * UnitSize
 	}
+	var v *stView
+	var stale bool
 	var unsaved time.Time
-	if dirty > 0 {
-		unsaved = m.UnsavedSince() // before stMu: it may take it
+	if wait {
+		if dirty > 0 {
+			unsaved = m.UnsavedSince() // before stMu: it may take it
+		}
+		m.stMu.Lock()
+		v = m.viewLocked()
+		m.stMu.Unlock()
+	} else {
+		v, stale = m.viewNow()
+		if dirty > 0 {
+			unsaved = m.unsavedSince(v)
+		}
 	}
-	m.stMu.Lock()
-	defer m.stMu.Unlock()
 	s := MountStats{
-		UnsavedSince: unsaved, ReportSave: m.st.Policy.ReportSave, Backpressure: m.bp.Load(),
-		MountID: m.st.MountID, Generation: m.st.Generation, SandboxID: m.st.SandboxID, ReadOnly: m.st.ReadOnly,
-		DirtyBytes: dirty, Epochs: len(m.st.Epochs), PendingEpochs: len(ls.frozen),
-		BaseCommitID: m.st.BaseCommitID, LastCommitID: m.st.LastCommitID, LastCommitAt: m.st.LastCommitAt,
-		Unflushed: !m.st.UnflushedAt.IsZero(), Closed: m.st.Closed, VolumeDeleted: m.volGone.Load(),
+		UnsavedSince: unsaved, ReportSave: v.Policy.ReportSave, Backpressure: m.bp.Load(),
+		MountID: v.MountID, Generation: v.Generation, SandboxID: v.SandboxID, ReadOnly: v.ReadOnly,
+		DirtyBytes: dirty, Epochs: v.Epochs, PendingEpochs: len(ls.frozen),
+		BaseCommitID: v.BaseCommitID, LastCommitID: v.LastCommitID, LastCommitAt: v.LastCommitAt,
+		Unflushed: v.Unflushed, Closed: v.Closed, VolumeDeleted: m.volGone.Load(),
 		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),
 		Device: m.device,
 		Clean:  len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active)),
@@ -401,15 +517,20 @@ func (m *Mount) Stats() MountStats {
 	if e := m.lastErr.Load(); e != nil {
 		s.LastError = *e
 	}
-	return s
+	return s, v, stale
 }
 
 // saveState writes state.json durably. Callers hold stMu.
 func (m *Mount) saveStateLocked() error {
+	if m.superseded.Load() {
+		return ErrClosed
+	}
 	b, err := json.MarshalIndent(&m.st, "", " ")
 	if err != nil {
 		return err
 	}
+	// Published before the write, which is what may stall under the lock.
+	m.viewLocked()
 	return writeFileDurable(filepath.Join(m.dir, "state.json"), b)
 }
 
@@ -493,10 +614,7 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		if m.freezing.Load() {
 			return 0
 		}
-		select {
-		case m.flushCh <- struct{}{}:
-		default:
-		}
+		m.signalGuestFlush()
 		return 0
 	case ublk.OpDiscard, ublk.OpWriteZeroes:
 		m.throttle(ctx)
@@ -531,6 +649,7 @@ func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off 
 	miss, err := m.d.readBlock(m.d.format(m.d.lane(ctx, "r/"+m.key()), m.st.Policy.Format), m.org(), sha, p, off, m.st.Policy.L2)
 	if miss {
 		m.coldReads.Add(1)
+		m.noteMetaMiss(blk)
 	}
 	m.noteBaseRead(blk)
 	return err
@@ -634,7 +753,8 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 var zeroUnit = make([]byte, UnitSize)
 
 // zeroRange handles DISCARD and WRITE_ZEROES: whole units become holes in the
-// overlay and read as zero; partial units are written with zeros.
+// overlay and read as zero, unless they already do; partial units are written
+// with zeros.
 func (m *Mount) zeroRange(ctx context.Context, off, n int64) error {
 	end := off + n
 	for off < end {
@@ -667,16 +787,37 @@ func (m *Mount) punch(u0, u1 int64) error {
 	if a == nil {
 		return syscall.EROFS
 	}
-	m.noteWrite(a)
 	unlock := m.lockBlocks(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
 	defer unlock()
-	off, n := u0*UnitSize, (u1-u0)*UnitSize
-	if err := unix.Fallocate(int(a.ovl.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, n); err != nil {
-		return err
+	// Units that already read as zeros are left alone: zeroing them changes
+	// nothing, and marking them would make the next commit compose, hash
+	// and record each of their blocks as the hole it already was. A guest's
+	// first fstrim discards every free extent of its filesystem (ext4 keeps
+	// what it trimmed in memory only), and on a fresh fork nearly all of
+	// them are holes in the base. A unit that holds data is still zeroed:
+	// Cloud Hypervisor sends a guest discard as WRITE_ZEROES.
+	zeroRun := func(u int64) int64 { return 0 }
+	if !ls.replayPending() {
+		zeroRun = func(u int64) int64 { return ls.zeroRun(u, u1) }
 	}
-	a.bm.setZero(u0, u1)
-	a.bm.bump(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
-	m.markFlushDirty(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
+	for u := u0; u < u1; {
+		if n := zeroRun(u); n > 0 {
+			u += n
+			continue
+		}
+		v := ls.dataEnd(u, u1)
+		for v < u1 && zeroRun(v) == 0 {
+			v = ls.dataEnd(v, u1)
+		}
+		m.noteWrite(a)
+		if err := unix.Fallocate(int(a.ovl.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, u*UnitSize, (v-u)*UnitSize); err != nil {
+			return err
+		}
+		a.bm.setZero(u, v)
+		a.bm.bump(u/unitsPerBlock, (v-1)/unitsPerBlock)
+		m.markFlushDirty(u/unitsPerBlock, (v-1)/unitsPerBlock)
+		u = v
+	}
 	return nil
 }
 
@@ -771,7 +912,11 @@ func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
 	m.st.Epochs = recs
 	m.stMu.Unlock()
 	dir := m.dir
-	m.drainRetired(func() { e.remove(dir) })
+	m.drainRetired(func() {
+		if !m.superseded.Load() { // the files belong to the reopen's Mount now
+			e.remove(dir)
+		}
+	})
 }
 
 // ---- readahead ----
@@ -967,7 +1112,13 @@ func (m *Mount) loadLogRecs() {
 func (m *Mount) LogApplied() []AdoptEntry {
 	m.adoptMu.Lock()
 	defer m.adoptMu.Unlock()
+	return m.logAppliedLocked()
+}
+
+func (m *Mount) logAppliedLocked() []AdoptEntry {
+	m.logSeen.Store(time.Now().UnixNano())
 	if len(m.logRecs) == 0 {
+		m.logView.Store(nil)
 		return nil
 	}
 	before := len(m.logRecs)
@@ -979,7 +1130,32 @@ func (m *Mount) LogApplied() []AdoptEntry {
 	for _, e := range m.logRecs {
 		out = append(out, e)
 	}
+	m.logView.Store(&out)
 	return out
+}
+
+// logAppliedNow is LogApplied without waiting on adoptMu: the last answer
+// (stale) while another holds it. It writes nothing.
+func (m *Mount) logAppliedNow() ([]AdoptEntry, bool) {
+	if !m.adoptMu.TryLock() {
+		if p := m.logView.Load(); p != nil {
+			return append([]AdoptEntry(nil), (*p)...), true
+		}
+		return nil, true
+	}
+	defer m.adoptMu.Unlock()
+	m.logSeen.Store(time.Now().UnixNano())
+	if len(m.logRecs) == 0 {
+		return nil, false
+	}
+	cut := time.Now().Add(-logRecKeep).UnixMilli()
+	var out []AdoptEntry
+	for _, e := range m.logRecs {
+		if e.LogAt >= cut {
+			out = append(out, e)
+		}
+	}
+	return out, false
 }
 
 // adoptFile holds a mount generation's adoption records on disk: a host

@@ -179,6 +179,17 @@ log "6/10 platinum system user"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
 usermod -a -G kvm platinum || true
 ok "user 'platinum' present (in kvm group)"
+# ── BEGIN ch-uid (PT_CH_UID dedicated Cloud Hypervisor user) ──────────────────
+# Self-contained block (another change edits nearby). Create the unprivileged
+# user CH runs as when host.env carries PT_CH_UID; harmless when it does not.
+CH_VMM_SETUP="$(dirname "$0")/scripts/ensure-ch-vmm-user.sh"
+[ -f "$CH_VMM_SETUP" ] && { bash "$CH_VMM_SETUP" || warn "ch-vmm user setup failed"; }
+# ── END ch-uid ───────────────────────────────────────────────────────────────
+
+# root's subordinate ids for template builds whose package-install chroot runs
+# in a user namespace (PT_BUILD_USERNS=1). Inert until that flag is set. The
+# served installer reaches this script, not host-install.sh.
+bash "$(dirname "$0")/scripts/ensure-build-userns.sh" || warn "could not provision the build user-namespace range"
 
 log "7/10 Data dir at /var/platinum/data (reflink=1 for sub-second CoW template clones)"
 # Disk strategy — use the FULL disk, two auto-detected paths (docs/host-disk-layout.md):
@@ -272,60 +283,11 @@ else
 fi
 
 log "9/10 nftables base (placeholder — CubeVS BPF takes over later)"
-cat > /etc/nftables.conf << 'EOF'
-#!/usr/sbin/nft -f
-# Declare the guard chain and flush it BEFORE the real definition below. This
-# file is applied with `nft -f` and has no `flush ruleset`, so a reload MERGES
-# into live state and the guard rules would otherwise accumulate a duplicate set
-# on every reload. Declaring a base chain that already exists with the same spec
-# is a no-op, so this is safe on a first load too. The flush is scoped to the
-# guard chain on purpose: a `delete table` here would take the host-agent's live
-# per-sandbox egress chains with it.
-table inet platinum_filter {
-    chain guard {
-        type filter hook forward priority -10; policy accept;
-    }
-}
-flush chain inet platinum_filter guard
-
-table inet platinum_filter {
-    # Always-on metadata / link-local guard, evaluated before the priority-0
-    # forward chain. Destination-only, so a guest cannot spoof its way past it.
-    # The host-agent is AUTHORITATIVE for this chain at runtime (it re-applies
-    # it every 60s and can switch it to drop); this declarative copy only covers
-    # boot, before the agent starts. Counter-only here by design.
-    chain guard {
-        type filter hook forward priority -10; policy accept;
-        ip daddr 169.254.0.0/16 counter
-        ip6 daddr fe80::/10 counter
-        ip6 daddr 64:ff9b::/96 counter
-        ip6 daddr 2002:a9fe::/32 counter
-        ip6 daddr fd00:ec2::/64 counter
-        ip daddr 192.0.0.192/32 counter
-        ip daddr 127.0.0.0/8 counter
-        ct state established,related accept
-    }
-    chain input {
-        type filter hook input priority 0;
-        ct state {established, related} accept
-        iifname "lo" accept
-        ip protocol icmp accept
-        ip6 nexthdr icmpv6 accept
-        tcp dport {22, 80, 443, 3000, 8080} accept
-        # direct tcp exposures (apps/edge/src/directTcp.ts); ensure-direct-tcp-firewall.sh keeps it in sync
-        tcp dport 20000-29999 accept comment "pt-direct-tcp"
-        ct state new drop
-    }
-    chain forward {
-        type filter hook forward priority 0;
-        # CubeVS takes over per-VM forwarding — leave default policy permissive for now
-        accept
-    }
-    chain output {
-        type filter hook output priority 0; policy accept;
-    }
-}
-EOF
+# The base ruleset lives in scripts/nftables-base.nft, so setup-vsock-rpc.sh can
+# restore it too. Only Platinum's own table: never a `flush ruleset` or a dump of
+# the live ruleset, which on a host running Docker or Tailscale holds iptables-nft
+# rules that `nft -f` cannot load at boot.
+install -m 0600 "$(dirname "$0")/scripts/nftables-base.nft" /etc/nftables.conf
 systemctl enable --now nftables >/dev/null 2>&1
 nft -f /etc/nftables.conf
 ok "nftables base rules loaded"

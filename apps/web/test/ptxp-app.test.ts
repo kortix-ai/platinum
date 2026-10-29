@@ -5,7 +5,7 @@
 // width). node:test like the other web tests.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { boxesOf, isBoxRow, parsePorts, previewUrl, PORTS_CMD } from '../app/ptxp/app/lib';
+import { boxNameError, boxesOf, isBoxRow, parsePorts, previewUrl, renameBox, PORTS_CMD } from '../app/ptxp/app/lib';
 import { boxHistory, daily, loadStore, opStats, parseEvents, pct, phaseMedians } from '../app/ptxp/app/metrics-data';
 import { BAND_H, INDENT, MARK, field } from '../app/ptxp/app/mark';
 
@@ -16,6 +16,48 @@ test('a box-* sandbox without labels is a box; another label or name is not', ()
   assert.equal(isBoxRow({ id: '4', state: 'running', name: 'web' }), false);
   const b = boxesOf([{ id: '5', state: 'running', name: 'box-feat' }, { id: '6', state: 'running', name: 'box-main', metadata: { 'pt.experience': 'box', 'pt.box': 'main' } }]);
   assert.deepEqual(b.map((x) => [x.name, x.unlabelled]), [['main', false], ['feat', true]]);
+});
+
+test('a renamed box goes by its sandbox name, not the pt.box it was made with (the CLI\'s rule)', () => {
+  const [b] = boxesOf([{ id: '1', state: 'running', name: 'box-marko', metadata: { 'pt.experience': 'box', 'pt.box': 'main2' } }]);
+  assert.equal(b.name, 'marko');
+  const [legacy] = boxesOf([{ id: '2', state: 'running', name: 'my sandbox', metadata: { 'pt.experience': 'box', 'pt.box': 'dev' } }]);
+  assert.equal(legacy.name, 'dev', 'a sandbox not named box-…: pt.box');
+});
+
+test('a machine name: letters, digits, - and _, up to 48, unique without case', () => {
+  for (const ok of ['main', 'Marko-Mac', 'dev_box-2', 'x'.repeat(48)]) assert.equal(boxNameError(ok, []), null, ok);
+  assert.equal(boxNameError('  ', []), 'Enter a name.');
+  assert.match(boxNameError('x'.repeat(49), []) || '', /At most 48/);
+  for (const bad of ['my box', 'a.b', '-x', '_x', 'a/b', 'ü']) assert.match(boxNameError(bad, []) || '', /Letters, digits/, bad);
+  assert.match(boxNameError('retired-main', []) || '', /retired/);
+  assert.match(boxNameError('AUTO', []) || '', /reserved/);
+  assert.match(boxNameError('Spike', ['main', 'spike']) || '', /named spike already exists/);
+  assert.equal(boxNameError('MAIN', ['main'], 'main'), null, 'its own name in another case');
+});
+
+test('renameBox PATCHes the sandbox to box-<name>; a 409 says the name is taken', async () => {
+  const [b] = boxesOf([{ id: 'sbx_1', state: 'running', name: 'box-main2', metadata: { 'pt.experience': 'box', 'pt.box': 'main2', 'pt.home': 'home' } }]);
+  const calls: { url: string; method?: string; body?: any }[] = [];
+  const real = globalThis.fetch;
+  let answer: { status: number; body: any } = { status: 200, body: { ...b.raw, name: 'box-marko' } };
+  globalThis.fetch = (async (url: any, init: any) => {
+    calls.push({ url: String(url), method: init?.method, body: init?.body ? JSON.parse(init.body) : undefined });
+    return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+  try {
+    const out = await renameBox(b, ' marko ');
+    assert.deepEqual(calls[0], { url: '/v1/sandboxes/sbx_1', method: 'PATCH', body: { name: 'box-marko' } });
+    assert.equal(out.name, 'marko');
+    assert.equal(out.sandboxName, 'box-marko');
+    assert.equal(out.home, 'home');
+    answer = { status: 409, body: { error: "name 'box-x' is already in use by another active sandbox in this org", code: 'name_taken' } };
+    await assert.rejects(renameBox(b, 'x'), /A machine \(or sandbox\) named x already exists/);
+    answer = { status: 400, body: { error: 'invalid body', code: 'invalid_name' } };
+    await assert.rejects(renameBox(b, 'y'), (e: any) => e.status === 400);
+  } finally {
+    globalThis.fetch = real;
+  }
 });
 
 test('ports come from /proc/net/tcp{,6}: LISTEN only, ≥ 1024, never the link agent', () => {

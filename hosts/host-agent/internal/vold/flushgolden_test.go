@@ -156,8 +156,10 @@ func goldenDigest(t *testing.T, m *Mount, l2 *memL2) string {
 
 // goldenCommitDigest is goldenDigest on origin/main d72c74017, before flush
 // durability levels existed: the commit policy must stay byte for byte what
-// it was.
-const goldenCommitDigest = "53067b1b1d50f2e25271126c8cec1510d0cd36ee3f6dcd62b522b443f13e451d"
+// it was. Re-pinned when zeroing units that already read as zero stopped
+// marking them (the ops' data changed, not the policy); with that skip turned
+// off the old digest, 53067b1b, comes back.
+const goldenCommitDigest = "025b01a487f7e10ac3fe448a30b22607c0abcfd698402462867668cb30f0ea3d"
 
 func TestFlushCommitPolicyGolden(t *testing.T) {
 	m := newTestMount(t, 8*BlockSize)

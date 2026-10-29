@@ -7,10 +7,11 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
+import { withRetry } from '../db/retry';
 import { hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
-import { capsEvidenceTemplate, ensureSubimage, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
+import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
@@ -52,6 +53,15 @@ const fail = (e: unknown): HostReply => {
   if (e instanceof z.ZodError) return { status: 400, body: { error: e.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' } };
   throw e;
 };
+
+/**
+ * A head move that lost a deadlock (40P01) or a serialization check (40001)
+ * runs again here, a few tens of ms later, instead of answering the host 500
+ * and waiting for vold's next retry. Each attempt is a whole call: submitCommit
+ * and completeMerge start their per-call state fresh, and both answer a commit
+ * id they already recorded with its stored outcome.
+ */
+const SUBMIT_RETRY = { max: 3, baseDelayMs: 25 };
 
 const sha = z.string().regex(/^[0-9a-f]{64}$/);
 const IntentBody = z.object({
@@ -166,7 +176,7 @@ async function replicaSubmitCommit(hostId: string, b: z.infer<typeof CommitBody>
   const a = await replicaAuthority(hostId, b.volumeId, b.mountId!, b.generation);
   if (!a.ok) return a.reply;
   const meta = verifyInlineMeta(b.meta, b);
-  const r = await submitCommit({
+  const r = await withRetry(() => submitCommit({
     volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
     mountId: a.replica.id, sandboxId: null, subPath: '',
     imageSha: b.imageSha, indexSha: b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
@@ -174,7 +184,7 @@ async function replicaSubmitCommit(hostId: string, b: z.infer<typeof CommitBody>
     meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
     pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
     generation: b.generation ?? null, foreignOnly: b.foreignOnly === true,
-  });
+  }), SUBMIT_RETRY);
   await db.update(volumeNodeReplicas).set({ lastCommitId: b.commitId, hbAt: new Date(), updatedAt: new Date() })
     .where(and(eq(volumeNodeReplicas.id, a.replica.id), eq(volumeNodeReplicas.epoch, a.replica.epoch)));
   const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
@@ -322,7 +332,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       return { status: 409, body: { error: 'this commit must carry its file index', code: 'index_required' } };
     }
     const meta = verifyInlineMeta(b.meta, b);
-    const r = await submitCommit({
+    const r = await withRetry(() => submitCommit({
       volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
       mountId: b.mountId ?? null, sandboxId: auth.kind === 'mount' ? auth.mount.sandboxId : null, subPath,
       imageSha: b.imageSha, indexSha: noIndex ? null : b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
@@ -331,7 +341,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
       pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
       generation: b.generation ?? null, foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
-    });
+    }), SUBMIT_RETRY);
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
     if (r.mergeJobId) body.mergeJobId = r.mergeJobId;
@@ -434,6 +444,23 @@ export async function hostCommitIndexed(hostId: string, commitId: string, raw: u
 export const VOL_SAVE_MAX = 10_000;
 
 /**
+ * How long an unflushed row must be missing from its host's complete volSave
+ * (and untouched by any report) before hostVolSave ends it as a ghost
+ * (endGhostUnflushed). Well past a report's retries (the daemon's last ones
+ * run about ten minutes), and short against a volume whose every new writer
+ * the row refuses.
+ */
+export const GHOST_UNFLUSHED_GRACE_MS = 10 * 60_000;
+
+/**
+ * When this process first saw each unflushed row missing from its host's
+ * complete list, per host. A beat that is not complete forgets the host: the
+ * absence must be seen without a gap. Per process, so a restart (or a beat
+ * that lands on the other control plane) only ever delays the end.
+ */
+const ghostMissingSince = new Map<string, Map<string, number>>();
+
+/**
  * The heartbeat's volSave: every writable mount's dirty bytes, frozen epochs
  * a commit is still uploading included, written onto the mount row while
  * this host holds that generation. It is what GET .../volumes/:mount shows
@@ -444,13 +471,16 @@ export const VOL_SAVE_MAX = 10_000;
  * has every write saved.
  *
  * complete: the host lists every mount it holds (volSaveAll). A live row of
- * this host it no longer lists then has nothing unsaved here, unless it is
- * unflushed: that one is ended by its own report, never by an absence.
+ * this host it no longer lists then has nothing unsaved here. An unflushed
+ * one is ended by its own report; only one missing from every complete list
+ * for ghostGraceMs, with no report in that time, is ended by the absence
+ * (endGhostUnflushed): the report that should have ended it was lost.
  * Absence counts only when every entry names its mount and the list fits
  * VOL_SAVE_MAX: a mount past the cap, or an entry that does not parse, is
  * not missing, so it keeps its figures.
  */
-export async function hostVolSave(hostId: string, raw: unknown[], complete = false): Promise<number> {
+export async function hostVolSave(hostId: string, raw: unknown[], complete = false,
+  opts: { ghostGraceMs?: number } = {}): Promise<number> {
   const rows: Array<{ id: string; gen: number; dirty: number; since: string | null; last: string | null; bp: boolean }> = [];
   // The mounts the host names, whether or not the rest of the entry parses,
   // and whether it named every one: only then does absence mean anything.
@@ -466,31 +496,123 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
     rows.push({ id: r.mountId, gen, dirty: typeof r.dirtyBytes === 'number' && r.dirtyBytes >= 0 ? Math.floor(r.dirtyBytes) : 0,
       since: ts(r.unsavedSince), last: ts(r.lastCommitAt), bp: r.backpressure === true });
   }
+  // Every UPDATE below locks its rows first, in id order, and skips a row
+  // another transaction holds: the host lists its mounts in no set order,
+  // and two beats overlapping on a slow database (or one on each CP) took
+  // the same rows in different orders and deadlocked, while holding mount
+  // rows a commit's last write waits on. The figures are advisory and every
+  // beat sends them again, so a row skipped now is refreshed on the next.
   // A single-writer mount this host no longer lists (closed, moved, or the
   // flag turned off) has no unsaved age to show: never a stale one.
   if (whole) {
     await db.execute(sql`
-      UPDATE volume_mounts SET unsaved_since = NULL, backpressure = false
-       WHERE host_id = ${hostId} AND (unsaved_since IS NOT NULL OR backpressure)
-         AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`);
+      WITH l AS MATERIALIZED (
+        SELECT id FROM volume_mounts
+         WHERE host_id = ${hostId} AND (unsaved_since IS NOT NULL OR backpressure)
+           AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))
+         ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)
+      UPDATE volume_mounts m SET unsaved_since = NULL, backpressure = false FROM l WHERE m.id = l.id`);
   }
   if (complete && whole) {
     await db.execute(sql`
-      UPDATE volume_mounts SET dirty_bytes = 0
-       WHERE host_id = ${hostId} AND unmounted_at IS NULL AND dirty_bytes > 0 AND state <> 'unflushed'
-         AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`);
+      WITH l AS MATERIALIZED (
+        SELECT id FROM volume_mounts
+         WHERE host_id = ${hostId} AND unmounted_at IS NULL AND dirty_bytes > 0 AND state <> 'unflushed'
+           AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))
+         ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)
+      UPDATE volume_mounts m SET dirty_bytes = 0 FROM l WHERE m.id = l.id`);
+    await endGhosts(hostId, listed, opts.ghostGraceMs ?? GHOST_UNFLUSHED_GRACE_MS);
+  } else {
+    ghostMissingSince.delete(hostId);
   }
   if (!rows.length) return 0;
+  // A mount marked lost with its host (markHostMountsLost) that the host
+  // lists again at the same generation, its sandbox still running there: the
+  // host came back with the VM serving it. Left lost, drive sync never moved
+  // it on (it syncs only mounted rows), so every later commit merged against
+  // a given weeks old, which retention had purged: each one parked, and its
+  // host gave it up. Only rows lost for that reason: any other lost row names
+  // the data that went with it.
+  const revived = await db.execute(sql`
+    WITH x AS MATERIALIZED (
+      SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows.map((r) => ({ id: r.id, gen: r.gen })))}::jsonb) AS x(id text, gen int)),
+    l AS MATERIALIZED (
+      SELECT m.id FROM volume_mounts m JOIN x ON x.id = m.id
+        JOIN sandboxes s ON s.id = m.sandbox_id AND s.host_id = ${hostId} AND s.state = 'running' AND s.deleted_at IS NULL
+       WHERE m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL AND m.state = 'lost'
+         AND m.replica_id IS NULL AND (m.error IS NULL OR m.error = ${HOST_LOST_ERROR})
+       ORDER BY m.id FOR NO KEY UPDATE OF m SKIP LOCKED)
+    UPDATE volume_mounts m SET state = 'mounted', error = NULL, updated_at = now()
+      FROM l WHERE m.id = l.id AND m.state = 'lost' AND m.unmounted_at IS NULL
+    RETURNING m.id`) as unknown as Array<{ id: string }>;
+  for (const r of revived) {
+    console.warn(`[vol] mount ${r.id} on host ${hostId} was marked lost with its host, which still serves it; mounted again`);
+    notifyVol(mountKey(r.id));
+    void scheduleMountSync(r.id).catch((e) => console.warn(`[vol] sync of revived mount ${r.id}: ${e?.message ?? e}`));
+  }
   const res = await db.execute(sql`
+    WITH x AS MATERIALIZED (
+      SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
+        AS x(id text, gen int, dirty bigint, since timestamptz, last timestamptz, bp boolean)),
+    l AS MATERIALIZED (
+      SELECT m.id FROM volume_mounts m JOIN x ON x.id = m.id
+       WHERE m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL
+         AND (m.dirty_bytes IS DISTINCT FROM x.dirty OR m.unsaved_since IS DISTINCT FROM x.since OR m.backpressure IS DISTINCT FROM x.bp
+              OR x.last > m.last_commit_at OR (m.last_commit_at IS NULL AND x.last IS NOT NULL))
+       ORDER BY m.id FOR NO KEY UPDATE OF m SKIP LOCKED)
     UPDATE volume_mounts m SET
       dirty_bytes = x.dirty, unsaved_since = x.since, backpressure = x.bp,
       last_commit_at = GREATEST(m.last_commit_at, x.last)
-    FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
-      AS x(id text, gen int, dirty bigint, since timestamptz, last timestamptz, bp boolean)
-    WHERE m.id = x.id AND m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL
-      AND (m.dirty_bytes IS DISTINCT FROM x.dirty OR m.unsaved_since IS DISTINCT FROM x.since OR m.backpressure IS DISTINCT FROM x.bp
-           OR x.last > m.last_commit_at OR (m.last_commit_at IS NULL AND x.last IS NOT NULL))`);
+    FROM x, l
+    WHERE m.id = x.id AND m.id = l.id AND m.generation = x.gen`);
   return Number((res as any)?.count ?? (res as any)?.rowCount ?? 0);
+}
+
+/**
+ * The ghost half of a complete volSave: the unflushed rows of this host it
+ * does not list. Each is timed from the first complete beat that missed it;
+ * one missed for graceMs that no report touched for as long is ended. Only
+ * the private read/write mounts the list covers: a node attachment's writes
+ * are its replica's, which the list does not name.
+ */
+async function endGhosts(hostId: string, listed: string[], graceMs: number): Promise<void> {
+  const missing = await db.execute(sql`
+    SELECT id FROM volume_mounts
+     WHERE host_id = ${hostId} AND unmounted_at IS NULL AND state = 'unflushed'
+       AND read_only = false AND replica_id IS NULL AND share_effective IS DISTINCT FROM 'node'
+       AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))`) as unknown as Array<{ id: string }>;
+  const now = Date.now();
+  const before = ghostMissingSince.get(hostId);
+  const since = new Map<string, number>();
+  for (const r of missing) since.set(r.id, before?.get(r.id) ?? now);
+  if (since.size) ghostMissingSince.set(hostId, since);
+  else ghostMissingSince.delete(hostId);
+  const cutoff = new Date(now - graceMs);
+  for (const [id, t] of since) {
+    if (now - t < graceMs) continue;
+    try {
+      if (await endGhostUnflushed(hostId, id, cutoff)) since.delete(id);
+    } catch (e: any) {
+      console.warn(`[vol] end unflushed mount ${id} its host ${hostId} no longer holds: ${e?.message ?? e}`);
+    }
+  }
+}
+
+/** Hosts with a volSave running in this process: a beat never starts a second one. */
+const volSaveRunning = new Set<string>();
+
+/**
+ * The heartbeat's volSave, off the beat's critical path: at most one at a time
+ * per host here, so beats arriving faster than the database answers do not
+ * pile up writes to the same rows. A beat that finds one running sends its
+ * figures again on the next beat; null means this one was skipped.
+ */
+export function startHostVolSave(hostId: string, raw: unknown[], complete = false): Promise<number> | null {
+  if (volSaveRunning.has(hostId)) return null;
+  volSaveRunning.add(hostId);
+  return hostVolSave(hostId, raw, complete)
+    .catch((e) => { console.warn(`[vol] volSave ${hostId}: ${e?.message ?? e}`); return 0; })
+    .finally(() => { volSaveRunning.delete(hostId); });
 }
 
 const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCKS_MAX), commitId: z.string().max(64).nullish() });
@@ -689,7 +811,7 @@ export async function hostReportMount(hostId: string, mountId: string, raw: unkn
 export async function hostCompleteMerge(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = MergeBody.parse(raw);
-    return ok(await completeMerge(hostId, b));
+    return ok(await withRetry(() => completeMerge(hostId, b), SUBMIT_RETRY));
   } catch (e) { return fail(e); }
 }
 

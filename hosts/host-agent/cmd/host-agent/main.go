@@ -2212,10 +2212,7 @@ func heartbeatLoop(ctx context.Context) {
 			}
 			casWarm.Enqueue(targets)
 		}
-		for _, sid := range resp.Stale {
-			log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
-			volReapStaleVM(sid)
-		}
+		applyStaleList(resp.Stale)
 		reaped := 0
 		for _, sid := range resp.ReapDisk {
 			// NEVER delete a jail dir we are actively working in.
@@ -2743,6 +2740,11 @@ func handle(ctx context.Context, c hostCommand) {
 	if sbxLabel != "" {
 		markSandboxBusy(sbxLabel)
 		defer clearSandboxBusy(sbxLabel)
+		// And against the heartbeat's stale reap while this command builds
+		// the VM (applyStaleList), up to the control plane's deadline for it.
+		if vmLifecycleOps[c.Op] {
+			defer holdBootAgainstStaleReap(sbxLabel, bootHoldUntil(c))()
+		}
 	}
 	// Record a disk marker for long-running reconcilable ops (template.build*,
 	// sandbox.archive/backup) so that if THIS agent is killed mid-op by a restart,
@@ -4527,6 +4529,11 @@ func handle(ctx context.Context, c hostCommand) {
 				// No memory image: nothing for a capture token to name.
 				delete(stateUpdate, "snapCaptureToken")
 			}
+			// Whether this stop saved memory or downgraded to disk-only, so the
+			// stop's own answer says it rather than the next start (stop_memory.go).
+			if r := stopCompletionResult(p.SandboxID, rootVol); r != nil {
+				result = r
+			}
 		}
 
 	case "sandbox.start":
@@ -5790,6 +5797,15 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	if spec := scratchDiskSpec(sandboxID, blkQueues); spec != "" {
 		diskArgs = append(diskArgs, spec)
 	}
+	// Per-sandbox speed limits (vm_ratelimit.go, PT_VM_*): on the guest disks
+	// above and the NIC below, never on the module disk or the vsock. All off
+	// leaves every spec exactly as built.
+	rateLimits := vmRateLimitsFromEnv()
+	if rateLimits.enabled() {
+		log.Printf("[host-agent] %s boot with rate limits: net=%d Mb/s each way, disk=%d MB/s %d IOPS each (0 = unlimited)",
+			sandboxID, rateLimits.NetMbps, rateLimits.DiskMBps, rateLimits.DiskIOPS)
+	}
+	diskArgs = withDiskRateLimits(diskArgs, rateLimits)
 	if spec := guestKmodDiskSpec(); spec != "" {
 		diskArgs = append(diskArgs, spec) // guestkmod_disk.go
 	}
@@ -5864,7 +5880,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// shared=on required for snapshot/restore. mergeable=on (KSM) was
 		// silently accepted in v51 but v52 rejects with InvalidSharedMemoryWithMergeable.
 		"--memory", chMemoryArg(ramMb, liveBoot),
-		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),
+		"--net", chNetSpec(tapName, mac, rateLimits),
 		"--serial", serialArg, "--console", "off",
 		"--seccomp", "true",
 	)
@@ -7161,7 +7177,26 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	if !ok {
 		return
 	}
+	// A tracked child's TAP goes while the kernel tears the killed VM down.
+	// That teardown (unmapping guest RAM, destroying the KVM VM) took 124-270
+	// ms after SIGTERM on prod, and the TAP's ip/nft work (~230 ms) used to
+	// wait behind it (2026-10-29). For a tracked child the Wait inside
+	// killCHAndWait is proof of death, and the only survivor it can report is
+	// one wedged in its own exit with no vCPU left, so taking its TAP early
+	// cannot cut off a running guest. A recovery-rebuilt entry (cmd == nil)
+	// has no such proof and keeps the old order below.
+	var tapGone chan struct{}
+	if v.tapName != "" && v.cmd != nil && v.cmd.Process != nil {
+		tapGone = make(chan struct{})
+		go func() {
+			defer close(tapGone)
+			teardownTAP(v.tapName)
+		}()
+	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
+	if tapGone != nil {
+		<-tapGone
+	}
 	if len(survivors) > 0 {
 		// A hypervisor on this jail outlived SIGKILL, so the VM is still
 		// running. For a tracked child the Wait inside killCHAndWait is proof of
@@ -7176,7 +7211,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "teardown")
 		return
 	}
-	if v.tapName != "" {
+	if v.tapName != "" && tapGone == nil {
 		teardownTAP(v.tapName)
 	}
 	if v.ip != "" {
@@ -7339,12 +7374,18 @@ func bearerToken() string {
 type httpStatusError struct {
 	status int
 	body   string
+	// retryAfter is the wait the answer asked for (Retry-After, or the
+	// body's retry_after), when it asked for one.
+	retryAfter time.Duration
 }
 
 func (e *httpStatusError) Error() string { return fmt.Sprintf("status=%d body=%s", e.status, e.body) }
 
 // HTTPStatus lets packages that cannot name this type read the status.
 func (e *httpStatusError) HTTPStatus() int { return e.status }
+
+// RetryAfter is the wait the answer asked for, or 0.
+func (e *httpStatusError) RetryAfter() time.Duration { return e.retryAfter }
 
 func isHTTPStatus(err error, want int) bool {
 	var statusErr *httpStatusError

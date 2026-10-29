@@ -138,6 +138,7 @@ export const Glyph = {
   play: (s?: number) => <G size={s} d={<path d="M7 5l11 7-11 7z" />} />,
   stop: (s?: number) => <G size={s} d={<rect x="6" y="6" width="12" height="12" />} />,
   term: (s?: number) => <G size={s} d={<><rect x="3" y="4" width="18" height="16" /><path d="M7 9l3 3-3 3M12 15h5" /></>} />,
+  pencil: (s?: number) => <G size={s} d={<path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4" />} />,
   fork: (s?: number) => <G size={s} d={<><circle cx="6" cy="5" r="2" /><circle cx="18" cy="5" r="2" /><circle cx="12" cy="19" r="2" /><path d="M6 7v2a3 3 0 003 3h6a3 3 0 003-3V7M12 12v5" /></>} />,
   resize: (s?: number) => <G size={s} d={<><path d="M4 9V4h5M20 15v5h-5M4 4l6 6M20 20l-6-6" /></>} />,
   trash: (s?: number) => <G size={s} d={<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" />} />,

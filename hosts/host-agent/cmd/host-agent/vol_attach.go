@@ -146,6 +146,18 @@ func volDiskSpecs(sandboxID string, queues int) []string {
 
 // volEnsureNode creates the block node CH opens, at its stable path.
 func volEnsureNode(d vold.Device) error {
+	// CH (PT_CH_UID user) opens this block node with direct=on, so it must own
+	// both the node and the jail/vol dir it sits in (0700, so the user has to own
+	// it to traverse). The node is often pre-made by the vold daemon as root, and
+	// a hotplug add-disk runs with no launch (so no jail chown) — so re-assert
+	// ownership on EVERY path here, including the already-present one. A hotplug
+	// serves a CH that is already running, so the owner is that CH's own uid
+	// (chOwnerForRunningCH); before a launch it is the configured user.
+	defer func() {
+		apiSock := filepath.Join(filepath.Dir(filepath.Dir(d.NodePath)), "api.sock")
+		chownForRunningCH(apiSock, filepath.Dir(d.NodePath))
+		chownForRunningCH(apiSock, d.NodePath)
+	}()
 	want := unix.Mkdev(d.Major, d.Minor)
 	var st unix.Stat_t
 	if err := unix.Stat(d.NodePath, &st); err == nil {
@@ -701,7 +713,9 @@ func volAddDisk(sandboxID, apiSock string, d vold.Device) error {
 	if err := volEnsureNode(d); err != nil {
 		return err
 	}
-	out, err := chRemoteCtx(apiSock, 30*time.Second, "add-disk", volDiskSpec(d, volHotplugQueues(sandboxID)))
+	// The same per-disk speed limit a cold boot gives this volume (vm_ratelimit.go).
+	spec := volDiskSpec(d, volHotplugQueues(sandboxID)) + vmRateLimitsFromEnv().diskOpts()
+	out, err := chRemoteCtx(apiSock, 30*time.Second, "add-disk", spec)
 	if err != nil {
 		return fmt.Errorf("ch add-disk: %w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -1294,13 +1308,21 @@ type volPauseState struct {
 // volSandboxMounts lists the sandbox's open mounts. A sandbox this agent
 // never opened a device for is answered without asking the daemon.
 func volSandboxMounts(sandboxID string) []vold.MountInfo {
+	ms, _ := volSandboxMountsErr(sandboxID)
+	return ms
+}
+
+// volSandboxMountsErr is volSandboxMounts that tells a sandbox with no mounts
+// (nil, nil) from a daemon that could not be asked (errVolUnavailable, or the
+// listing's error).
+func volSandboxMountsErr(sandboxID string) ([]vold.MountInfo, error) {
 	mark, known := volKnownMark(sandboxID)
 	if !known {
-		return nil
+		return nil, nil
 	}
 	c := volClient()
 	if c == nil {
-		return nil
+		return nil, errVolUnavailable
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), volListTimeout())
 	defer cancel()
@@ -1308,7 +1330,7 @@ func volSandboxMounts(sandboxID string) []vold.MountInfo {
 	if err != nil {
 		volDaemonSlow.Store(true)
 		log.Printf("[host-agent] %s: list volume mounts: %v", sandboxID, err)
-		return nil
+		return nil, err
 	}
 	volDaemonSlow.Store(false)
 	if len(ms) == 0 {
@@ -1321,15 +1343,22 @@ func volSandboxMounts(sandboxID string) []vold.MountInfo {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].MountPath < out[j].MountPath })
-	return out
+	return out, nil
 }
 
 // volQuiesceForPause freezes every read/write mount's filesystem and switches
 // its epoch, holding the freeze through the CH pause and snapshot. A read-only
 // view is frozen too (its device takes writes), without an epoch.
+//
+// Every mount's gates are taken before any mount is frozen, and the freezes
+// then run back to back. A pause freeze lasts only PauseFreezeHold: frozen
+// first and then left waiting behind a later mount's pull (up to
+// volStopGateWait per gate), a mount could thaw before the CH pause, and the
+// writes it took after that were in the memory image and in no commit.
 func volQuiesceForPause(sandboxID string) *volPauseState {
 	s := &volPauseState{sandboxID: sandboxID, mounts: volSandboxMounts(sandboxID), notFrozen: map[string]bool{}}
 	c := volClient()
+	var ready []int
 	for i := range s.mounts {
 		m := s.mounts[i]
 		if m.ReadOnly && !m.View {
@@ -1364,9 +1393,13 @@ func volQuiesceForPause(sandboxID string) *volPauseState {
 			continue
 		}
 		s.gates = append(s.gates, release)
-		// The pull this waited for (a resume's catch-up, typically) moved the
-		// mount to its next generation: freezing the one listed before the
-		// wait found no such mount, and the memory image was thrown away.
+		ready = append(ready, i)
+	}
+	for _, i := range ready {
+		m := s.mounts[i]
+		// The pull a gate waited for (a resume's catch-up, typically) moved
+		// the mount to its next generation: freezing the one listed before
+		// the wait found no such mount, and the memory image was thrown away.
 		if cur, ok := volCurrentMount(c, m); ok {
 			m = cur
 			s.mounts[i] = cur
@@ -1447,6 +1480,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 	for _, m := range s.mounts {
 		portable := true
 		flushed := true
+		late := false
 		ref := m.BaseRef
 		if !m.ReadOnly && c != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -1457,6 +1491,12 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 				log.Printf("[host-agent] %s: final commit of %s at stop: %v", s.sandboxID, m.MountID, err)
 			} else if res.Ref != nil {
 				ref = *res.Ref
+			}
+			if err == nil && !s.notFrozen[m.MountID] {
+				ref, late, flushed = s.commitLateWrites(c, m, ref)
+				if late {
+					portable = false
+				}
 			}
 		}
 		if m.View {
@@ -1477,6 +1517,12 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 				dropped = cr.Dropped
 				if cr.DirtyBytes > 0 {
 					dirty = cr.DirtyBytes
+				}
+				// A late commit the stop gave up on runs on in vold: landed
+				// before the close, the close retired the generation, and an
+				// unflushed report now would never be cleared.
+				if err == nil && late && cr.Flushed && cr.Dropped == "" {
+					flushed = true
 				}
 			}
 			cancel()
@@ -1526,6 +1572,68 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 	}
 	return report
 }
+
+// commitLateWrites looks, with the VM down and every frozen epoch committed,
+// for writes the device took after the pause froze m: a guest that thawed
+// before the CH pause (its watchdog, or vold's hold timer) wrote on into the
+// next epoch, and its memory image expects those blocks. Every unit counts,
+// the superblock a thaw rewrites included: the device at ref is the frozen
+// filesystem, not the one in guest memory. Such a mount's memory image is not
+// portable (a resume that cannot reopen these overlays cold-boots), and its
+// writes are committed now, without a freeze, so that commit is head before
+// the stop completes and no later boot opens a head missing them. One not
+// committed in time is reported unflushed, and the next start waits on it
+// (the closed mount commits it). It returns the ref the mount ends at,
+// whether it took late writes, and whether they are all committed.
+func (s *volPauseState) commitLateWrites(c *vold.Client, m vold.MountInfo, ref vold.CommitRef) (vold.CommitRef, bool, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	cur, err := c.Mount(ctx, m.MountID, m.Generation)
+	cancel()
+	if err != nil {
+		log.Printf("[host-agent] %s: volume %s after its final commit at stop: %v; its memory image is not portable", s.sandboxID, m.MountID, err)
+		return ref, true, true
+	}
+	if cur.DirtyBytes == 0 {
+		return ref, false, true
+	}
+	log.Printf("[host-agent] %s: volume %s took %d bytes after its pause freeze (thawed before the VM paused); its memory image is not portable, committing them", s.sandboxID, m.MountID, cur.DirtyBytes)
+	// The pause freeze still holds the mount's freeze lock, and a commit
+	// takes no epoch while it does: it would answer at ref with the writes
+	// still pending. So a thaw that failed leaves them to the closed mount.
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	err = c.ThawStopped(ctx, m.MountID, m.Generation)
+	cancel()
+	if err != nil {
+		log.Printf("[host-agent] %s: end the pause freeze of %s: %v; its late writes are left to the closed mount", s.sandboxID, m.MountID, err)
+		return ref, true, false
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), volLateCommitWait)
+	res, err := c.Commit(ctx, m.MountID, m.Generation, vold.CommitOpts{Reason: "final", NoFreeze: true})
+	cancel()
+	if err != nil {
+		log.Printf("[host-agent] %s: commit of the writes %s took after its pause freeze: %v; overlay kept, retrying", s.sandboxID, m.MountID, err)
+		return ref, true, false
+	}
+	if res.Ref != nil {
+		ref = *res.Ref
+	}
+	// A commit that took no epoch (the freeze lock still held: vold's hold
+	// timer thawing the guest as the thaw above came in) succeeds at ref with
+	// the writes pending. Only a mount with nothing left is flushed.
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	cur, err = c.Mount(ctx, m.MountID, m.Generation)
+	cancel()
+	if err != nil || !cur.Clean {
+		log.Printf("[host-agent] %s: volume %s after committing its late writes: clean=%v err=%v; left to the closed mount", s.sandboxID, m.MountID, cur.Clean, err)
+		return ref, true, false
+	}
+	return ref, true, true
+}
+
+// volLateCommitWait bounds how long a stop waits for the commit of a mount's
+// late writes. One still running is finished by the closed mount, which
+// clears the unflushed report when it lands; the stop does not wait it out.
+var volLateCommitWait = 20 * time.Second
 
 // volFinalCommit is the final commit of a stop that keeps no memory image,
 // and of a delete. With the guest alive it freezes; otherwise the epoch is
@@ -1580,6 +1688,9 @@ func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
 		flushed := cr.Flushed
 		if err != nil {
 			log.Printf("[host-agent] %s: close %s: %v", sandboxID, m.MountID, err)
+			if volCloseAnswerLost(c, sandboxID, m) {
+				continue
+			}
 		}
 		if cr.Dropped != "" {
 			volReport(sandboxID, m.MountID, cr.DroppedReport(m.Generation))
@@ -1615,6 +1726,25 @@ func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
 	}
 	volStopHelperListener(sandboxID)
 	return unflushed
+}
+
+// volCloseAnswerLost reports whether a close that failed (timed out, most
+// often: a device slow to stop under a wedged VM) is one the daemon no longer
+// holds. It finished the close after this caller gave up, or had already
+// retired the mount, and reports how the mount ended itself; reported
+// unflushed from here, the row stayed unflushed for good with nothing left
+// on the host to end it, and refused every new writer of the volume (prod
+// 2026-10-29, three mounts for over an hour). A daemon that does not answer
+// either leaves the unflushed report standing.
+func volCloseAnswerLost(c *vold.Client, sandboxID string, m vold.MountInfo) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_, err := c.Mount(ctx, m.MountID, m.Generation)
+	cancel()
+	if !errors.Is(err, vold.ErrNotFound) {
+		return false
+	}
+	log.Printf("[host-agent] %s: close %s: the daemon no longer holds it; its end is the daemon's report", sandboxID, m.MountID)
+	return true
 }
 
 // volFinalCommitAndClose is volFinalCommit then volCloseAll.
@@ -1754,7 +1884,50 @@ func volReadMetas(snapDir string) []volMeta {
 	return metas
 }
 
-// volEnsureMountedAfterRestore checks, before anything in the guest is
+// volPreThawFn thaws one volume in the guest (replaced in tests).
+var volPreThawFn = func(ctx context.Context, sandboxID, serial string) error {
+	return volGuest{}.Thaw(ctx, sandboxID, serial)
+}
+
+// volThawBeforeMountCheck thaws each volume the stop froze before
+// volEnsureMountedAfterRestore asks the guest to mount it again. A guest agent
+// built between #1784 and #1912 grows an already-mounted volume's filesystem on
+// vol_mount, and that ioctl waits out the freeze: both mount attempts timed out
+// and the resume took ~45 s (prod 2026-10-29: 80 of 433 memory resumes, 27
+// sandboxes). A memory resume keeps the agent its image carries, so those
+// guests never pick up the fix.
+//
+// The root disk stays frozen until the mount check passes, so a volume that is
+// missing still cannot have its writes land in the empty directory beneath it.
+// A volume with another volume mounted beneath it stays frozen for the same
+// reason, and so does a root mount. A failed thaw costs only the wait it was
+// meant to save; volAfterRestore thaws every volume again.
+func volThawBeforeMountCheck(sandboxID, snapDir string) {
+	metas := volReadMetas(snapDir)
+	for _, m := range metas {
+		if m.Serial == "" || m.Mount.Root || (m.ReadOnly && !m.View) || volHasMountBeneath(m, metas) {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := volPreThawFn(ctx, sandboxID, m.Serial); err != nil {
+			log.Printf("[host-agent] %s: thaw volume %s before the mount check: %v", sandboxID, m.Mount.MountID, err)
+		}
+		cancel()
+	}
+}
+
+// volHasMountBeneath reports whether another volume in metas mounts below m.
+func volHasMountBeneath(m volMeta, metas []volMeta) bool {
+	parent := strings.TrimSuffix(filepath.Clean(m.Mount.MountPath), "/") + "/"
+	for _, o := range metas {
+		if o.Serial != m.Serial && strings.HasPrefix(filepath.Clean(o.Mount.MountPath), parent) {
+			return true
+		}
+	}
+	return false
+}
+
+// volEnsureMountedAfterRestore checks, before the guest's root disk is
 // thawed, that every volume the memory image carries is still mounted where it
 // belongs, and mounts it again if not. The image is trusted to have it, but a
 // guest that lost it (an older stop cut a pull mid-way) would run on writing

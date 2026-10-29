@@ -60,6 +60,9 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return nil, err
 	}
+	// The live CH writes the snapshot here (outside the jail), so the dir goes to
+	// the uid that CH runs as, not the one configured now (chOwnerForRunningCH).
+	chownForRunningCH(v.apiSock, snapDir)
 
 	start := time.Now()
 	// 0. Optional pre-pause secret scrub. Runs in the guest before we pause so
@@ -257,6 +260,10 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		srcSandbox = sourceSandboxID
 	}
 	snapDir := filepath.Join(dataRoot, "snapshots", srcSandbox, snapshotID)
+	// CH (PT_CH_UID user) reads the memory image + state from here — directly on a
+	// restore-in-place, through the jail/snap symlinks on a clone — so it must be
+	// readable by that user. The source lives outside the jail. No-op when unset.
+	chownTreeForCH(snapDir)
 
 	// Snapshot-time DISK: snapshots taken since 2026-06-10 carry the rootfs
 	// (snapshotVM reflinks it under pause). Restoring/cloning from THAT is
@@ -754,6 +761,9 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return nil, err
 	}
+	// The live CH writes the template snapshot here (outside the jail), so the
+	// dir goes to the uid that CH runs as (chOwnerForRunningCH).
+	chownForRunningCH(v.apiSock, snapDir)
 
 	// Pre-snapshot prep inside the guest: sync, drop_caches, zero-touch+madv free RAM.
 	// Drops the unique-per-clone byte count after restore because zeroed pages
@@ -1022,6 +1032,10 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if err := os.MkdirAll(cloneSnapDir, 0755); err != nil {
 		return "", err
 	}
+	// The clone's jail/snap holds symlinks to this shared template snapshot; CH
+	// (PT_CH_UID user) follows them, so the shared source must be readable by it.
+	// Every clone of this template runs as the same user, so sharing is fine.
+	chownTreeForCH(snapDir)
 
 	// reflink the template rootfs (CoW — instant on XFS reflink=1)
 	msClone, err := cloneForkRootfs(filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs)
@@ -1301,6 +1315,8 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 // Any virtio-fs device is dropped: no fs backend is ever running at restore
 // time, and CH aborts the whole restore on a device whose vhost-user socket
 // cannot be connected.
+// The NIC's and guest disks' rate limiters are set to this host's PT_VM_*
+// flags (applyVMRateLimitsToSnapConfig).
 func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string) ([]byte, error) {
 	var c map[string]any
 	if err := json.Unmarshal(cfg, &c); err != nil {
@@ -1337,6 +1353,12 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 	// whose socket points at a daemon that no longer exists; CH aborts the
 	// restore with CreateVirtioFs(VhostUserConnect(SocketConnect: NotFound)).
 	delete(c, "fs")
+	// This host's per-sandbox speed limits, not the ones the template or source
+	// was captured under (vm_ratelimit.go): a warm-pool create is this restore.
+	if lim := vmRateLimitsFromEnv(); applyVMRateLimitsToSnapConfig(c, lim) {
+		log.Printf("[host-agent] clone/restore config: rate limits net=%d Mb/s disk=%d MB/s %d IOPS (0 = unlimited)",
+			lim.NetMbps, lim.DiskMBps, lim.DiskIOPS)
+	}
 	// Serial / debug-console / console: snapshot carries the BUILDER's host
 	// paths (e.g. serial.file=.../sbx_builder/console.log when PT_SERIAL_LOG=1).
 	// On clone restore CH tries to open those paths and fails with NotFound.

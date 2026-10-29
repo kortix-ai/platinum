@@ -243,6 +243,17 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   // One lock order for every create: by volume id, each volume once.
   const ids = [...new Set(prepared.map((p) => p.vol.id))].sort();
   for (const id of ids) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`);
+  // The volume row of every single-writer mount (exclusive or root), held to
+  // the end of the create: the lock a commit moves head under (commits.ts
+  // submitCommit, FOR NO KEY UPDATE, which the mount rows' FK KEY SHARE does
+  // not block). A commit that locked first is seen below (a queued merge
+  // refuses the create); one that comes after waits for the create and then
+  // meets the new writer's mount. Same order as a delete: advisory, then row.
+  // Shared mounts take none, so they never wait on a commit.
+  const sole = [...new Set(prepared.filter((p) => p.exclusive || p.mountPath === ROOT_MOUNT_PATH).map((p) => p.vol.id))].sort();
+  if (sole.length) {
+    await tx.execute(sql`SELECT 1 FROM volumes WHERE id IN (${sql.join(sole.map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR NO KEY UPDATE`);
+  }
   for (const p of prepared) await assertVolumeLive(tx, p.vol);
   for (const p of prepared) {
     const rows = await tx.execute(sql`

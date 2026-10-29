@@ -21,7 +21,7 @@ import { volLimits, volV1Enabled, cfgNumber, K, rootVolumeEnabled, volNodeShareE
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { orgScope, waitForCommand } from './_helpers';
-import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, normalizeSubdir, normalizeVolPath, validTagName, validVolumeName, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
+import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
 import {
@@ -212,7 +212,8 @@ export const volumesRoute = new Hono<Env>()
     if (blocked) return blocked;
     const body = await jsonObjectBody(c.req);
     const temporary = boolField(body.temporary, 'temporary');
-    if (!temporary && !validVolumeName(body?.name)) return err(c, 400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp- or be "limits"');
+    const nameProblem = temporary ? null : volumeNameProblem(body?.name);
+    if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
     const syncMode = parseSyncMode(body?.sync_mode);
     if (!syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
     const vol = await createVolume(auth.orgId, { name: body?.name, temporary, syncMode, author: authorOf(auth) });

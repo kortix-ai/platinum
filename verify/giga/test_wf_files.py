@@ -23,6 +23,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import checks_wf_files as files
+import core
 import dynamic_cases as dynamic
 from core import Ctx, Fail, Skip, Target
 
@@ -675,6 +676,82 @@ class AtomicVisibilityTests(unittest.TestCase):
             self.assertEqual(fixture.ctx.metrics["atomic_workers_joined"], 3)
             self.assertEqual(fixture.path.read_bytes(), fixture.patterns[0])
             self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+
+    def test_coordinator_cancel_is_nonpassing_incomplete_not_a_contract_failure(self):
+        with AtomicHTTPFixture() as fixture:
+            stopped = threading.Event()
+            put = files._atomic_put
+
+            def put_then_stop(*args, **kwargs):
+                result = put(*args, **kwargs)
+                stopped.set()
+                return result
+
+            def interrupted_oracle(ctx):
+                for name in files.ATOMIC_COUNTERS:
+                    ctx.metric(name, 0)
+                ctx._case_guard = dynamic.Guard(time.monotonic() + 10, stopped)
+                with patch.object(files, "_atomic_put", side_effect=put_then_stop):
+                    traces = files._atomic_workers(
+                        ctx, "source", str(fixture.path), fixture.patterns,
+                        write_limit=8, reads_per_reader=24, duration=2, request_timeout=0.8)
+                files._atomic_evaluate(ctx, "source", *traces)
+
+            check = core.Check("fixture.atomic.cancel", interrupted_oracle, "files", "correctness", "light")
+            result = core.run_check(check, fixture.ctx.t, "offline-cancel", stop=stopped)
+            self.assertEqual(result["status"], "error")
+            self.assertEqual(result["metrics"]["atomic_worker_failures"], 0)
+            self.assertGreaterEqual(result["metrics"]["atomic_worker_cancellations"], 1)
+            self.assertEqual(result["metrics"]["atomic_violations"], 0)
+            self.assertEqual(result["metrics"]["atomic_concurrency_failures"], 0)
+            self.assertEqual(result["metrics"]["atomic_workers_joined"], 3)
+            self.assertEqual(result["metrics"]["atomic_write_attempts"], 1)
+            self.assertEqual(fixture.write_calls, 1)
+            self.assertEqual(result["metrics"]["atomic_read_attempts"], fixture.read_calls)
+            self.assertEqual(fixture.path.read_bytes(), fixture.patterns[1])
+
+    def test_coordinator_cancel_never_hides_observed_corruption_http_or_worker_faults(self):
+        for fault, counter, state_loss in (
+                ("mixed", "atomic_mixed_reads", 1),
+                ("read_http", "atomic_http_failures", 0),
+                ("worker", "atomic_worker_failures", 0)):
+            with self.subTest(fault=fault), AtomicHTTPFixture(fault) as fixture:
+                fixture.ctx.stop = threading.Event()
+                fixture.ctx._case_guard = dynamic.Guard(time.monotonic() + 10, fixture.ctx.stop)
+                get = files._get
+
+                def get_then_stop(*args, **kwargs):
+                    try:
+                        result = get(*args, **kwargs)
+                        if fault == "worker":
+                            raise RuntimeError("fixture decoder failed after HTTP")
+                        return result
+                    finally:
+                        fixture.ctx.stop.set()
+
+                with patch.object(files, "_get", side_effect=get_then_stop):
+                    traces = fixture.workers()
+                self.assertTrue(fixture.ctx.stop.is_set())
+                with self.assertRaises(Fail):
+                    files._atomic_evaluate(fixture.ctx, "source", *traces)
+                self.assertGreaterEqual(fixture.ctx.metrics[counter], 1)
+                self.assertEqual(fixture.ctx.metrics["state_loss"], state_loss)
+                self.assertEqual(fixture.ctx.metrics["atomic_workers_joined"], 3)
+
+    def test_coordinator_stop_after_complete_wire_overlap_still_cannot_pass(self):
+        with AtomicHTTPFixture(coordinate=True) as fixture:
+            traces = fixture.workers(request_timeout=5, duration=20)
+            fixture.ctx.stop = threading.Event()
+            fixture.ctx.stop.set()
+            with self.assertRaises(dynamic.Incomplete) as interrupted:
+                files._atomic_evaluate(fixture.ctx, "source", *traces)
+            self.assertEqual(interrupted.exception.category, "cancelled")
+            self.assertEqual(fixture.ctx.metrics["atomic_write_successes"], 8)
+            self.assertGreaterEqual(fixture.ctx.metrics["atomic_overlap_reads"], 8)
+            self.assertGreaterEqual(fixture.ctx.metrics["atomic_overlap_writes"], 4)
+            self.assertEqual(fixture.ctx.metrics["atomic_violations"], 0)
+            self.assertEqual(fixture.ctx.metrics["atomic_worker_failures"], 0)
+            self.assertEqual(fixture.ctx.metrics["atomic_worker_cancellations"], 0)
 
     def test_every_torn_partial_empty_or_unexpected_http_body_fails_the_client_oracle(self):
         for fault in ("mixed", "partial", "empty", "unexpected"):

@@ -51,13 +51,26 @@ pub struct Record {
     pub at: u64,
 }
 
-/// This machine's name (`$PT_BOX`, else box setup's file).
+/// This machine's name: box setup's file (a rename rewrites it), else
+/// `$PT_BOX` (a holder started before a rename keeps the old one).
 pub fn machine() -> Option<String> {
-    std::env::var("PT_BOX")
+    std::fs::read_to_string(ptxp_api::spec::BOX_NAME_FILE)
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::fs::read_to_string(ptxp_api::spec::BOX_NAME_FILE).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("PT_BOX").ok().filter(|s| !s.trim().is_empty()))
         .filter(|m| super::valid(m))
+}
+
+/// Where `d` (a machine's records, `…/.pt/sessions/<machine>`) is now:
+/// under the machine's current name once it was renamed, so a session that
+/// outlives a rename keeps its record where a restart looks for it.
+pub fn current(d: &Path, machine: Option<&str>) -> PathBuf {
+    let under_sessions = d.parent().is_some_and(|p| p.ends_with(".pt/sessions"));
+    match (machine, d.file_name().and_then(|n| n.to_str())) {
+        (Some(m), Some(n)) if under_sessions && m != n => d.with_file_name(m),
+        _ => d.to_path_buf(),
+    }
 }
 
 /// Where this machine's sessions are recorded: `$PTXP_SESSIONS_DIR` (tests),
@@ -178,10 +191,11 @@ impl Writer {
                             }
                             (r.cmd, r.agent, r.env) = (seen.cmd, seen.agent, seen.env);
                         }
-                        let _ = save(&d, &r, &t);
+                        let _ = save(&current(&d, machine().as_deref()), &r, &t);
                     }
                     Job::Remove(s, done) => {
                         remove(&d, &s);
+                        remove(&current(&d, machine().as_deref()), &s);
                         let _ = done.send(());
                     }
                 }
@@ -218,6 +232,16 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_record_follows_its_machines_new_name() {
+        let d = std::path::Path::new("/home/dev/.pt/sessions/main2");
+        assert_eq!(current(d, Some("marko")), std::path::Path::new("/home/dev/.pt/sessions/marko"));
+        assert_eq!(current(d, Some("main2")), d);
+        assert_eq!(current(d, None), d, "no name known: where it was");
+        let fixture = std::path::Path::new("/tmp/x/records");
+        assert_eq!(current(fixture, Some("marko")), fixture, "a folder named outright ($PTXP_SESSIONS_DIR) stays");
+    }
+
     use super::*;
 
     #[test]

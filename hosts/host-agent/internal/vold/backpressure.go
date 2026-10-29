@@ -57,7 +57,11 @@ func (m *Mount) persistFirstWrite(id int, at int64) {
 
 // UnsavedSince is when the oldest write not yet in a commit happened; zero
 // when every write is committed.
-func (m *Mount) UnsavedSince() time.Time {
+func (m *Mount) UnsavedSince() time.Time { return m.unsavedSince(nil) }
+
+// unsavedSince is UnsavedSince; given a state view, a write of unknown age
+// counts from the view's last commit instead, and stMu is never taken.
+func (m *Mount) unsavedSince(v *stView) time.Time {
 	ls := m.acquire()
 	defer m.release(ls)
 	var oldest int64
@@ -66,7 +70,11 @@ func (m *Mount) UnsavedSince() time.Time {
 			return
 		}
 		fw := e.firstWrite.Load()
-		if fw == 0 {
+		if fw == 0 && v != nil {
+			if fw = v.LastCommitAt.UnixNano(); v.LastCommitAt.IsZero() || fw <= 0 {
+				fw = time.Now().UnixNano()
+			}
+		} else if fw == 0 {
 			// Written before this process knew (an epoch recovered without
 			// a record): as old as the last commit, which is the most it
 			// could be.

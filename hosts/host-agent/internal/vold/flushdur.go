@@ -582,9 +582,6 @@ func (m *Mount) handleDurableFlush(ctx context.Context, level string) int32 {
 	if m.freezing.Load() {
 		return 0
 	}
-	select {
-	case m.flushCh <- struct{}{}:
-	default:
-	}
+	m.signalGuestFlush()
 	return 0
 }

@@ -69,6 +69,22 @@ func memAvailableBytes() int64 {
 	return memAvailableBytesFrom(string(b))
 }
 
+// memTotalBytes reads the host's MemTotal in bytes, or 0 when it cannot be
+// determined.
+func memTotalBytes() int64 {
+	b, err := os.ReadFile(meminfoPath)
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		var kb int64
+		if n, _ := fmt.Sscanf(line, "MemTotal: %d kB", &kb); n == 1 && kb > 0 {
+			return kb * 1024
+		}
+	}
+	return 0
+}
+
 // memAvailableBytesFrom parses MemAvailable (reported in kB) from /proc/meminfo
 // text into bytes. Returns 0 when the field is absent or unparseable — callers
 // treat 0 as "unknown" and skip warming rather than guess from MemFree (the

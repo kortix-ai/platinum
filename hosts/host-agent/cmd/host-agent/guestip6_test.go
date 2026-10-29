@@ -376,7 +376,7 @@ func TestStageAndReleaseBindTheDerivedIPv6(t *testing.T) {
 	 {"set":{"family":"bridge","name":"tap_ip6","table":"pt_l2_v1","type":["ifname","ipv6_addr"],
 	   "elem":[{"concat":["pt-tap-9","fd11:17ec:184c::a2a:309"]},{"concat":["pt-tap-8","fd11:17ec:184c::a2a:308"]}]}}]}`
 	releaseTapBindings("pt-tap-9")
-	joined := strings.Join(r.cmds, "|")
+	joined := r.everything()
 	if !strings.Contains(joined, `delete element bridge pt_l2_v1 tap_ip6 { "pt-tap-9" . fd11:17ec:184c::a2a:309 }`) || strings.Contains(joined, "pt-tap-8") {
 		t.Fatalf("release must drop exactly this TAP's IPv6 binding: %v", r.cmds)
 	}

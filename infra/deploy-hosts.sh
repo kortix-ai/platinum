@@ -218,7 +218,13 @@ for H in "${HOSTS[@]}"; do
     # is already staged, in place, keeping the bzImage beside it, so a roll is
     # all an existing host needs. Idempotent, and never fatal: a host that
     # cannot decompress keeps booting the bzImage exactly as before.
-    if [ -f /var/platinum/data/templates/_kernel/vmlinux ]; then
+    #
+    # sudo test, not [ -f ]: this runs as the deploy user, and on hosts whose
+    # /var/platinum is 0750 that user cannot see the file, so the check was
+    # false and the bzImage stayed. Prod 2026-10-28: 3 of 5 hosts still booted
+    # it on every roll since 09-15; guest-ready 1,280 vs 1,008 ms p50 for the
+    # same template once converted.
+    if sudo test -f /var/platinum/data/templates/_kernel/vmlinux; then
       if sudo file -b /var/platinum/data/templates/_kernel/vmlinux | grep -q '^ELF'; then
         echo \"    guest kernel: already an ELF vmlinux\"
       else
@@ -254,6 +260,13 @@ for H in "${HOSTS[@]}"; do
     # BEFORE the restart so the agent's next probe finds them loaded. Idempotent
     # (install overwrites; slices are inert until a systemd-run --slice references them).
     sudo install -m 0644 /opt/platinum/infra/systemd/pt-vms.slice /opt/platinum/infra/systemd/pt-builds.slice /etc/systemd/system/
+    # ── BEGIN ch-uid (PT_CH_UID dedicated Cloud Hypervisor user) ──────────────
+    # Same class of gap as the systemd units above: host-install.sh makes the
+    # unprivileged VMM user once at bring-up, so a host carrying PT_CH_UID that
+    # was rolled (not reinstalled) could lack the account the flag names and
+    # refuse to go ready. Re-assert it on every roll (idempotent). Best-effort.
+    { sudo bash /opt/platinum/infra/scripts/ensure-ch-vmm-user.sh 2>&1 || echo 'ch-vmm user setup skipped on this host (see above)'; } | sed 's/^/    /'
+    # ── END ch-uid ────────────────────────────────────────────────────────────
     # Re-install the host-agent and edge-proxy systemd unit files too.
     # host-install.sh drops these
     # once at bring-up, but a roll only rsync'd source + swapped binaries — so unit
@@ -310,6 +323,10 @@ for H in "${HOSTS[@]}"; do
     # mq-deadline on NVMe, so the host-agent ionice is honored. Hosts from the
     # served installer ran the none scheduler before 01-bootstrap.sh pinned it.
     { sudo sh /opt/platinum/infra/scripts/pin-io-scheduler.sh 2>&1 || echo 'io scheduler pin skipped on this host (see above)'; } | sed 's/^/    /'
+    # root's subordinate ids for PT_BUILD_USERNS=1 template builds. A roll never
+    # reruns host-install.sh, so hosts installed before it get the range here.
+    # Inert until the flag is set; a flag-on build refuses a host without it.
+    { sudo sh /opt/platinum/infra/scripts/ensure-build-userns.sh 2>&1 || echo 'build userns range skipped on this host (see above)'; } | sed 's/^/    /'
     sudo systemctl reset-failed platinum-edge-proxy || true
     sudo systemctl restart platinum-edge-proxy
     for i in \$(seq 1 20); do

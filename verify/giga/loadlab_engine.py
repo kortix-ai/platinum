@@ -1356,8 +1356,10 @@ class Run:
         return {"observed_at": time.time(), "generators": result}
 
     def _point(self, t, tm):
-        ev = self.tap.window(t - 1, t, "load")
-        win = self.tap.window(t - 10, t, "load")
+        recent_requests = self.tap.window(t - 10, t)
+        cut = t - 1
+        win = [e for e in recent_requests if e[1] == "load"]
+        ev = [e for e in win if e[0] >= cut]
         by_op, shed, err = {}, {}, 0
         for _, _, op, code, _ in ev:
             by_op[op] = by_op.get(op, 0) + 1
@@ -1369,9 +1371,10 @@ class Run:
         for _, _, op, code, ms in win:
             if 200 <= code < 300:
                 lat.setdefault(op, []).append(ms)
-        p50 = {op: round(lk.pct(v, 50), 1) for op, v in lat.items() if v}
-        p99 = {op: round(lk.pct(v, 99), 1) for op, v in lat.items() if v}
-        allreq = self.tap.window(t - 1, t)
+        distributions = {op: lk.dist(v) for op, v in lat.items() if v}
+        p50 = {op: d["p50"] for op, d in distributions.items()}
+        p99 = {op: d["p99"] for op, d in distributions.items()}
+        allreq = sum(1 for e in recent_requests if e[0] >= cut)
         host = {}
         cp = {}
         if tm is not None:
@@ -1388,7 +1391,7 @@ class Run:
                     for key in ("health_ms", "rss_mb", "db_conns", "cpu_pct", "hb_age_s"):
                         if s.get(key) is not None:
                             cp[key] = s[key]
-        cp["req_s"] = len(allreq)
+        cp["req_s"] = allreq
         victims = {}
         now = time.time()
         for row, v in self.victims.items():

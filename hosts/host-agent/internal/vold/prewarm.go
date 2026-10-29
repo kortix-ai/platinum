@@ -7,9 +7,11 @@ package vold
 // L2 or S3.
 //
 // Order: the ext4 metadata first (superblock and group descriptors, then the
-// block and inode bitmaps and the used part of every inode table: what a
-// `find` or `ls -R` reads), then every other block of the image in ascending
-// order, which is the order a full read by path mostly follows. A block the
+// block and inode bitmaps and the used part of every inode table), then the
+// directory blocks the inode tables point at (together what a `find`, an
+// `ls -R` or a container runtime's setup walk reads), then every other block
+// of the image in ascending order, which is the order a full read by path
+// mostly follows. Each phase fetches its blocks in parallel. A block the
 // cache already holds costs a lookup. Blocks are fetched through the same
 // single-flight L1 path the mounts use, so a prewarm racing a guest's read of
 // the same block fetches it once.
@@ -23,12 +25,10 @@ package vold
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -54,7 +54,8 @@ type PrewarmReq struct {
 type PrewarmResult struct {
 	ImageSha     string `json:"imageSha"`
 	Blocks       int    `json:"blocks"`     // distinct non-zero blocks in the image
-	MetaBlocks   int    `json:"metaBlocks"` // of those, holding ext4 metadata
+	MetaBlocks   int    `json:"metaBlocks"` // of those, holding ext4 metadata (bitmaps, inode tables)
+	DirBlocks    int    `json:"dirBlocks"`  // of those, holding directories (not in MetaBlocks)
 	Local        int    `json:"local"`      // already in L1
 	Fetched      int    `json:"fetched"`
 	FetchedBytes int64  `json:"fetchedBytes"`
@@ -63,7 +64,8 @@ type PrewarmResult struct {
 	// stopped admitting blocks.
 	Skipped   int   `json:"skipped"`
 	Dropped   int   `json:"dropped,omitempty"`
-	MetaMs    int64 `json:"metaMs"` // until every metadata block was local
+	MetaMs    int64 `json:"metaMs"` // until every metadata block was local (-1: some never was)
+	DirMs     int64 `json:"dirMs"`  // until every directory block was local too (-1: some never was)
 	ElapsedMs int64 `json:"elapsedMs"`
 	Joined    bool  `json:"joined,omitempty"`
 }
@@ -97,8 +99,8 @@ func (d *Daemon) prewarmOpened(vm VolMount) {
 		return
 	}
 	if !res.Joined {
-		log.Printf("[vold] prewarm %s/g%d (%s): %d blocks (%d metadata), %d local, %d fetched in %d ms (metadata in %d ms), %d failed, %d skipped",
-			vm.MountID, vm.Generation, vm.Commit.CommitID, res.Blocks, res.MetaBlocks, res.Local, res.Fetched, res.ElapsedMs, res.MetaMs, res.Failed, res.Skipped)
+		log.Printf("[vold] prewarm %s/g%d (%s): %d blocks (%d metadata, %d directory), %d local, %d fetched in %d ms (metadata in %d ms, directories in %d ms), %d failed, %d skipped",
+			vm.MountID, vm.Generation, vm.Commit.CommitID, res.Blocks, res.MetaBlocks, res.DirBlocks, res.Local, res.Fetched, res.ElapsedMs, res.MetaMs, res.DirMs, res.Failed, res.Skipped)
 	}
 }
 
@@ -148,33 +150,32 @@ func (d *Daemon) Prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	return c.res, c.err
 }
 
-// prewarmList is the image's distinct non-zero blocks, metadata first.
-func (d *Daemon) prewarmList(ctx context.Context, req PrewarmReq, m *ImageMap) (order []Sha, meta int) {
-	seen := make(map[Sha]bool, len(m.Blocks))
-	add := func(blk int64) {
-		if blk < 0 || blk >= int64(len(m.Blocks)) {
-			return
-		}
-		s := m.Blocks[blk]
-		if s.IsZero() || seen[s] {
-			return
-		}
-		seen[s] = true
-		order = append(order, s)
+// prewarmPlan is what a prewarm fetches, in order: the ext4 metadata (the
+// superblock, descriptors, bitmaps and used inode tables), then the
+// directory blocks, then every other block of the image. The directory
+// blocks are only known once the inode tables are read, so dirs is called
+// after the metadata phase has fetched them (in parallel).
+type prewarmPlan struct {
+	meta []int64
+	dirs func() []int64
+}
+
+func (d *Daemon) prewarmPlanFor(ctx context.Context, req PrewarmReq, m *ImageMap) prewarmPlan {
+	if m.FS.Type != "" && m.FS.Type != "ext4" {
+		return prewarmPlan{}
 	}
-	if m.FS.Type == "" || m.FS.Type == "ext4" {
-		read := func(off int64, p []byte) error { return d.readImage(ctx, req, m, off, p) }
-		if blks, err := ext4MetaBlocks(read, m.SizeBytes); err == nil {
-			for _, b := range blks {
-				add(b)
-			}
+	read := func(off int64, p []byte) error { return d.readImage(ctx, req, m, off, p) }
+	g, err := readExt4Geom(read, m.SizeBytes)
+	if err != nil {
+		return prewarmPlan{meta: []int64{0}}
+	}
+	return prewarmPlan{meta: g.metaBlocks(), dirs: func() []int64 {
+		blks, err := g.dirBlocks(ctx, read, min(prewarmParallel, 8)) // a table buffer each
+		if err != nil && ctx.Err() == nil {
+			log.Printf("[vold] prewarm %s: directory scan: %v", req.VolumeID, err)
 		}
-	}
-	meta = len(order)
-	for b := range m.Blocks {
-		add(int64(b))
-	}
-	return order, meta
+		return blks
+	}}
 }
 
 func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, error) {
@@ -184,8 +185,6 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		return PrewarmResult{}, err
 	}
 	res := PrewarmResult{ImageSha: req.Commit.ImageSha}
-	order, meta := d.prewarmList(ctx, req, m)
-	res.Blocks, res.MetaBlocks = len(order), meta
 
 	budget := req.MaxBytes
 	if budget <= 0 {
@@ -196,72 +195,103 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	}
 	lctx := d.format(d.lane(ctx, "pw/"+req.VolumeID), req.Format)
 	var (
-		next                         atomic.Int64
 		local, fetched, failed, skip atomic.Int64
 		fetchedBytes, reserved       atomic.Int64
-		metaLeft                     atomic.Int64
-		metaDone                     atomic.Int64
 		stop                         atomic.Bool
 	)
-	metaLeft.Store(int64(meta))
-	noteMeta := func(i int64) {
-		if i < int64(meta) && metaLeft.Add(-1) == 0 {
-			metaDone.Store(time.Since(start).Milliseconds())
-		}
-	}
-	if meta == 0 {
-		metaDone.Store(0)
-	}
-	var wg sync.WaitGroup
-	for w := 0; w < max(1, prewarmParallel); w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				i := next.Add(1) - 1
-				if i >= int64(len(order)) {
-					return
-				}
-				h := order[i].String()
-				if d.l1.Has(req.OrgID, h) {
-					local.Add(1)
-					noteMeta(i)
-					continue
-				}
-				if stop.Load() || ctx.Err() != nil || !d.l1.admits() || reserved.Add(BlockSize) > budget {
-					stop.Store(true)
-					skip.Add(1)
-					continue
-				}
-				raw, err := d.l1.Ensure(lctx, req.OrgID, h, func(c context.Context) ([]byte, error) {
-					b, err := d.fetch(c, req.OrgID, h, req.L2)
-					if err != nil && !req.L2 && errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
-						// A fast-acked block is on the L2 before it is in S3.
-						return d.l2.get(c, req.OrgID, h)
-					}
-					return b, err
-				})
-				if err != nil {
-					failed.Add(1)
-					continue
-				}
-				fetched.Add(1)
-				if raw != nil {
-					fetchedBytes.Add(int64(len(raw)))
-				} else {
-					fetchedBytes.Add(BlockSize)
-				}
-				noteMeta(i)
+	seen := make(map[Sha]bool, len(m.Blocks))
+	// pick turns image blocks into the distinct non-zero blocks not yet
+	// taken by an earlier phase.
+	pick := func(blks []int64) []Sha {
+		var out []Sha
+		for _, blk := range blks {
+			if blk < 0 || blk >= int64(len(m.Blocks)) {
+				continue
 			}
-		}()
+			if s := m.Blocks[blk]; !s.IsZero() && !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+		return out
 	}
-	wg.Wait()
+	// run fetches order with prewarmParallel workers and returns once every
+	// block is local, failed or skipped. It reports whether all are local.
+	run := func(order []Sha) bool {
+		var next, done atomic.Int64
+		var wg sync.WaitGroup
+		for w := 0; w < min(max(1, prewarmParallel), max(1, len(order))); w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					i := next.Add(1) - 1
+					if i >= int64(len(order)) {
+						return
+					}
+					h := order[i].String()
+					if d.l1.Has(req.OrgID, h) {
+						local.Add(1)
+						done.Add(1)
+						continue
+					}
+					if stop.Load() || ctx.Err() != nil || !d.l1.admits() || reserved.Add(BlockSize) > budget {
+						stop.Store(true)
+						skip.Add(1)
+						continue
+					}
+					raw, err := d.l1.Ensure(lctx, req.OrgID, h, func(c context.Context) ([]byte, error) {
+						b, err := d.fetch(c, req.OrgID, h, req.L2)
+						if err != nil && !req.L2 && errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
+							// A fast-acked block is on the L2 before it is in S3.
+							return d.l2.get(c, req.OrgID, h)
+						}
+						return b, err
+					})
+					if err != nil {
+						failed.Add(1)
+						continue
+					}
+					fetched.Add(1)
+					done.Add(1)
+					if raw != nil {
+						fetchedBytes.Add(int64(len(raw)))
+					} else {
+						fetchedBytes.Add(BlockSize)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		return done.Load() == int64(len(order))
+	}
+
+	plan := d.prewarmPlanFor(ctx, req, m)
+	meta := pick(plan.meta)
+	res.MetaBlocks = len(meta)
+	res.MetaMs, res.DirMs = -1, -1
+	metaOK := run(meta)
+	if metaOK {
+		res.MetaMs = time.Since(start).Milliseconds()
+	}
+	if plan.dirs != nil && !stop.Load() && ctx.Err() == nil {
+		dirs := pick(plan.dirs())
+		res.DirBlocks = len(dirs)
+		if run(dirs) && metaOK {
+			res.DirMs = time.Since(start).Milliseconds()
+		}
+	} else if plan.dirs == nil && metaOK {
+		res.DirMs = res.MetaMs
+	}
+	all := make([]int64, len(m.Blocks))
+	for i := range all {
+		all[i] = int64(i)
+	}
+	rest := pick(all)
+	run(rest)
+	res.Blocks = len(seen)
 	res.Local, res.Fetched, res.Failed, res.Skipped = int(local.Load()), int(fetched.Load()), int(failed.Load()), int(skip.Load())
 	res.FetchedBytes = fetchedBytes.Load()
-	res.MetaMs = metaDone.Load()
-	if metaLeft.Load() > 0 {
-		res.MetaMs = -1
-	}
 	res.ElapsedMs = time.Since(start).Milliseconds()
 	return res, ctx.Err()
 }
@@ -307,98 +337,4 @@ func (d *Daemon) readImage(ctx context.Context, req PrewarmReq, m *ImageMap, off
 		p, off = p[n:], off+n
 	}
 	return nil
-}
-
-// ext4 on-disk constants (fs/ext4/ext4.h).
-const (
-	ext4Magic          = 0xEF53
-	ext4Incompat64Bit  = 0x80
-	ext4IncompatMetaBG = 0x10
-	ext4BGInodeUninit  = 0x1
-	ext4MaxMetaBlocks  = 1 << 16 // 64 GiB of metadata blocks: never in practice
-)
-
-// ext4MetaBlocks returns the 1 MiB image blocks that hold ext4 metadata:
-// block 0 (superblock), the group descriptor table, every group's block and
-// inode bitmaps, and the used part of every inode table (all of it unless the
-// group says its inodes are uninitialised). read reads the image. An image
-// that is not ext4, or uses meta_bg (descriptors spread over the disk),
-// returns just block 0 and an error.
-func ext4MetaBlocks(read func(off int64, p []byte) error, size int64) ([]int64, error) {
-	sb := make([]byte, 1024)
-	if err := read(1024, sb); err != nil {
-		return nil, err
-	}
-	le16 := func(b []byte, o int) uint64 { return uint64(binary.LittleEndian.Uint16(b[o:])) }
-	le32 := func(b []byte, o int) uint64 { return uint64(binary.LittleEndian.Uint32(b[o:])) }
-	if le16(sb, 0x38) != ext4Magic {
-		return []int64{0}, fmt.Errorf("not ext4")
-	}
-	logBS := le32(sb, 0x18)
-	if logBS > 6 {
-		return []int64{0}, fmt.Errorf("ext4: block size 2^%d", 10+logBS)
-	}
-	bs := int64(1024) << logBS
-	incompat := le32(sb, 0x60)
-	if incompat&ext4IncompatMetaBG != 0 {
-		return []int64{0}, fmt.Errorf("ext4: meta_bg")
-	}
-	blocks := le32(sb, 0x04)
-	descSize := int64(32)
-	if incompat&ext4Incompat64Bit != 0 {
-		blocks |= le32(sb, 0x150) << 32
-		if ds := int64(le16(sb, 0xFE)); ds >= 64 {
-			descSize = ds
-		}
-	}
-	first := int64(le32(sb, 0x14))
-	perGroup := int64(le32(sb, 0x20))
-	inodesPerGroup := int64(le32(sb, 0x28))
-	inodeSize := int64(le16(sb, 0x58))
-	if perGroup <= 0 || inodeSize <= 0 || int64(blocks) <= first || int64(blocks)*bs > size+bs {
-		return []int64{0}, fmt.Errorf("ext4: bad superblock")
-	}
-	groups := (int64(blocks) - first + perGroup - 1) / perGroup
-	gdt := make([]byte, groups*descSize)
-	gdtOff := (first + 1) * bs
-	if gdtOff+int64(len(gdt)) > size {
-		return []int64{0}, fmt.Errorf("ext4: descriptors past the image")
-	}
-	if err := read(gdtOff, gdt); err != nil {
-		return []int64{0}, err
-	}
-	set := map[int64]bool{0: true}
-	addRange := func(byteOff, n int64) {
-		if n <= 0 || byteOff < 0 || byteOff >= size {
-			return
-		}
-		for b := byteOff / BlockSize; b <= (min(byteOff+n, size)-1)/BlockSize && len(set) < ext4MaxMetaBlocks; b++ {
-			set[b] = true
-		}
-	}
-	addRange(gdtOff, int64(len(gdt)))
-	for g := int64(0); g < groups; g++ {
-		e := gdt[g*descSize:]
-		bb, ib, it := le32(e, 0x0), le32(e, 0x4), le32(e, 0x8)
-		unused := int64(le16(e, 0x1C))
-		if descSize >= 64 {
-			bb |= le32(e, 0x20) << 32
-			ib |= le32(e, 0x24) << 32
-			it |= le32(e, 0x28) << 32
-			unused |= int64(le16(e, 0x32)) << 16
-		}
-		addRange(int64(bb)*bs, bs)
-		addRange(int64(ib)*bs, bs)
-		if le16(e, 0x12)&ext4BGInodeUninit != 0 {
-			continue
-		}
-		used := max(inodesPerGroup-unused, 0)
-		addRange(int64(it)*bs, used*inodeSize)
-	}
-	out := make([]int64, 0, len(set))
-	for b := range set {
-		out = append(out, b)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out, nil
 }
