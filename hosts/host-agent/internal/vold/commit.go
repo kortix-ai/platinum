@@ -1783,6 +1783,10 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		m.mergeDown(e, newMap)
 		m.wbForget(e.id)
 	}
+	var demoted int
+	if resp.Outcome == "fast" && !e.carrier {
+		demoted = m.d.l1.Demote(org, superseded(base, newMap, dirty))
+	}
 	now := time.Now().UTC()
 	m.stMu.Lock()
 	if resp.Outcome != "noop" {
@@ -1833,11 +1837,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			m.key(), e.commitID, chunkRes.Recipes, chunkRes.RawBlocks, chunkRes.Packs, chunkRes.NewChunks, chunkRes.NewBytes, chunkRes.DedupChunks,
 			chunkRes.WaitedChunks, chunkRes.UploadedBytes, chunkRes.CatalogErrors, chunkRes.PlanMs, chunkRes.WaitMs, tChunks.Round(time.Millisecond))
 	}
-	log.Printf("[vold] %s commit %s %s: dirty=%d uploaded=%d reused=%d pending=%d inline=%d sync=%s pause=%s replay=%s compose=%s index=%s blocks=%s meta=%s wave=%s intent=%s cas=%s total=%s l1_kept=%d l1_cloned=%d l1_frag=%d l1_dropped=%d",
+	log.Printf("[vold] %s commit %s %s: dirty=%d uploaded=%d reused=%d pending=%d inline=%d sync=%s pause=%s replay=%s compose=%s index=%s blocks=%s meta=%s wave=%s intent=%s cas=%s total=%s l1_kept=%d l1_cloned=%d l1_frag=%d l1_dropped=%d l1_demoted=%d",
 		m.key(), e.commitID, resp.Outcome, len(dirty), stats.UploadedBlocks, nReused.Load(), len(req.PendingBlocks), len(meta),
 		e.sync.Round(time.Millisecond), e.pause.Round(time.Millisecond), tReplay.Round(time.Millisecond), tCompose.Round(time.Millisecond),
 		tIndex.Round(time.Millisecond), tBlocks.Round(time.Millisecond), tMeta.Round(time.Millisecond), tWave.Round(time.Millisecond),
-		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), keep.kept.Load(), keep.cloned.Load(), keep.frag.Load(), keep.dropped.Load())
+		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), keep.kept.Load(), keep.cloned.Load(), keep.frag.Load(), keep.dropped.Load(), demoted)
 	res.Ref = &ref
 	landed = true
 	m.adoptSettled(adoptSent, idx.Adopted)
@@ -1856,6 +1860,38 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		}
 	}
 	return res, nil
+}
+
+// superseded lists the blocks of old that a commit's dirty blocks replaced
+// and that cur no longer holds anywhere: cache entries the committing
+// lineage will not read again. A block another volume or an older fork
+// still reads only goes earlier under pressure, and comes back on its next
+// read.
+func superseded(old, cur *ImageMap, dirty []int64) []Sha {
+	gone := map[Sha]bool{}
+	for _, blk := range dirty {
+		if blk >= int64(len(old.Blocks)) {
+			continue
+		}
+		s := old.Blocks[blk]
+		if s.IsZero() || (blk < int64(len(cur.Blocks)) && cur.Blocks[blk] == s) {
+			continue
+		}
+		gone[s] = true
+	}
+	if len(gone) == 0 {
+		return nil
+	}
+	for _, s := range cur.Blocks {
+		if gone[s] {
+			delete(gone, s)
+		}
+	}
+	out := make([]Sha, 0, len(gone))
+	for s := range gone {
+		out = append(out, s)
+	}
+	return out
 }
 
 // persistBase writes base.bin and its tag behind a commit. A write that a

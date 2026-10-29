@@ -466,6 +466,24 @@ func (l *L1) Evict(org, sha string) bool {
 	return true
 }
 
+// Demote moves the blocks present among shas to the eviction end of the LRU
+// without removing them, and reports how many it moved. A commit demotes the
+// blocks it replaced: its own lineage no longer reads them, so when the cache
+// is full they go before a block written earlier that is still live. A read
+// of a demoted block moves it back to the front.
+func (l *L1) Demote(org string, shas []Sha) int {
+	n := 0
+	l.mu.Lock()
+	for _, s := range shas {
+		if e := l.entries[l1Key(org, s.String())]; e != nil {
+			l.lru.MoveToBack(e.elem)
+			n++
+		}
+	}
+	l.mu.Unlock()
+	return n
+}
+
 func (l *L1) maybeEvict() {
 	if l.max <= 0 {
 		return
