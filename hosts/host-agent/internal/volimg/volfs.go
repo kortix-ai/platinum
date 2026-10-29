@@ -154,7 +154,8 @@ type Volfs struct {
 	// stderr keeps the tail of what the helper wrote there, for the error
 	// a dead helper fails its call with.
 	stderr *stderrTail
-	// killed is why the host killed the helper (its context ended), if it did.
+	// killed is why the host killed the helper (its context ended, or Kill),
+	// if it did so while the helper still ran.
 	killed   error
 	waitOnce sync.Once
 	waitErr  error
@@ -250,7 +251,7 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		theirs.Close()
 		return nil, err
 	}
-	if err := procspawn.Start(cmd); err != nil {
+	if err := procspawn.Start(ctx, cmd); err != nil {
 		mine.Close()
 		theirs.Close()
 		return nil, fmt.Errorf("volfs: start %s: %w", helper, err)
@@ -267,9 +268,7 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	go func() {
 		select {
 		case <-ctx.Done():
-			v.ioMu.Lock()
-			v.killed = ctx.Err()
-			v.ioMu.Unlock()
+			v.markKilled(ctx.Err())
 			_ = cmd.Process.Kill()
 		case <-v.done:
 		}
@@ -527,8 +526,28 @@ func (v *Volfs) wait() error {
 	return v.waitErr
 }
 
+// errKilled is the reason a Kill call records.
+var errKilled = errors.New("Kill")
+
+// markKilled records why the host is about to kill the helper, unless it has
+// already exited on its own: a crash the caller then cancels over must still
+// read as the crash.
+func (v *Volfs) markKilled(why error) {
+	var si unix.Siginfo
+	err := unix.Waitid(unix.P_PID, v.cmd.Process.Pid, &si, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil)
+	if err != nil || si.Signo != 0 { // reaped (ECHILD), or a zombie (SIGCHLD)
+		return
+	}
+	v.ioMu.Lock()
+	if v.killed == nil {
+		v.killed = why
+	}
+	v.ioMu.Unlock()
+}
+
 // Kill stops the helper without flushing.
 func (v *Volfs) Kill() {
+	v.markKilled(errKilled)
 	_ = v.cmd.Process.Kill()
 	_ = v.in.Close()
 	_ = v.sock.Close()

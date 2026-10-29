@@ -156,7 +156,7 @@ func volLocalExec(ctx context.Context, root string, argv []string, timeoutMs int
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	// Forked from the spawn thread: Pdeathsig would kill the jail when the
 	// thread that forked it exits, not when the agent does.
-	err := procspawn.Start(cmd)
+	err := procspawn.Start(ctx, cmd)
 	if err == nil {
 		err = cmd.Wait()
 	}

@@ -1,9 +1,11 @@
 package procspawn
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"runtime"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -29,7 +31,7 @@ func TestChildSurvivesCallerThreadExit(t *testing.T) {
 				return
 			}
 			onMain <- false
-			errc <- Start(cmd)
+			errc <- Start(context.Background(), cmd)
 		}()
 		if !<-onMain {
 			break
@@ -43,5 +45,39 @@ func TestChildSurvivesCallerThreadExit(t *testing.T) {
 	var ws syscall.WaitStatus
 	if pid, err := syscall.Wait4(cmd.Process.Pid, &ws, syscall.WNOHANG, nil); err != nil || pid != 0 {
 		t.Fatalf("the child died with the thread that started it: %v %v", ws, err)
+	}
+}
+
+// A start held up on one spawn thread does not hold up the others, and a
+// caller whose context ends while every thread is busy gives up.
+func TestStartNotSerialized(t *testing.T) {
+	Start(context.Background(), exec.Command("/bin/true")) // spawn the threads
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	blocked := func() {
+		wg.Add(1)
+		go func() { defer wg.Done(); Start(context.Background(), &exec.Cmd{Path: "/blocked"}) }()
+	}
+	startFn = func(c *exec.Cmd) error {
+		if c.Path == "/blocked" {
+			<-release
+		}
+		return nil
+	}
+	defer func() { close(release); wg.Wait(); startFn = (*exec.Cmd).Start }()
+	for i := 0; i < spawners-1; i++ {
+		blocked()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := Start(ctx, &exec.Cmd{Path: "/free"}); err != nil {
+		t.Fatalf("a start behind %d stalled ones: %v", spawners-1, err)
+	}
+	blocked()
+	time.Sleep(100 * time.Millisecond)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel2()
+	if err := Start(ctx2, &exec.Cmd{Path: "/free"}); err != context.DeadlineExceeded {
+		t.Fatalf("every thread stalled: start = %v, want the context's error", err)
 	}
 }

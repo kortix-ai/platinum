@@ -190,3 +190,37 @@ func TestVolfsHostKillNamesContext(t *testing.T) {
 		t.Fatalf("statfs: %v", err)
 	}
 }
+
+// One killed through Kill says the host did it, not a bare "signal: killed".
+func TestVolfsKillNamesHost(t *testing.T) {
+	fs, err := StartVolfs(context.Background(), VolfsOptions{Helper: fakeHelper(t, "exec /bin/sleep 60")}, zeroIO{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.Kill()
+	_, err = fs.StatFS()
+	if err == nil || !strings.Contains(err.Error(), "by the host: Kill") {
+		t.Fatalf("statfs: %v", err)
+	}
+}
+
+// One that crashed before its context ended reads as the crash. A straggler
+// keeps the image socket open, so the host has not yet seen the helper go
+// when the context ends.
+func TestVolfsCrashBeforeCancelIsNotHostKill(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	fs, err := StartVolfs(ctx, VolfsOptions{Helper: fakeHelper(t, "/bin/sleep 3 </dev/null >/dev/null 2>&1 &\nkill -SEGV $$")}, zeroIO{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Kill()
+	if !exited(fs.cmd.Process.Pid, 5*time.Second) {
+		t.Fatal("the helper did not crash")
+	}
+	cancel()
+	time.Sleep(100 * time.Millisecond)
+	_, err = fs.StatFS()
+	if err == nil || !strings.Contains(err.Error(), "segmentation fault") || strings.Contains(err.Error(), "by the host") {
+		t.Fatalf("statfs: %v", err)
+	}
+}
