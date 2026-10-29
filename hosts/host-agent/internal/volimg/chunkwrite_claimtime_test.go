@@ -58,6 +58,7 @@ func (s *synthWrite) run(t testing.TB) {
 		}
 		s.batches++
 	}
+	s.cw.stopRegister()
 	s.cw.finishPack()
 	s.cw.uploads.Wait()
 	if err := s.cw.upErrNow(); err != nil {
