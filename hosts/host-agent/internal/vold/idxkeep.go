@@ -5,6 +5,7 @@ package vold
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/gob"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"sort"
 	"sync"
 	"time"
 )
@@ -31,7 +33,10 @@ import (
 //
 // Small results stay in memory; larger ones go to an unlinked file in the
 // mount's directory (gone with the process, or once the epoch closes); one
-// past idxKeepDiskMax is not kept at all.
+// past idxKeepDiskMax is not kept at all. The file is written and read one
+// page, change or file at a time, so neither side holds a second copy of
+// the whole index. A kept index older than idxStoredTrust is dropped and
+// built again: an epoch stuck failing does not pin it for the whole loop.
 var (
 	idxKeepMemMax  = 32 << 20
 	idxKeepDiskMax = 2 << 30
@@ -74,15 +79,26 @@ func (s *storedSet) fresh(sha string) bool {
 }
 
 // keptIndexKey names what an index build depends on, beyond the epoch's own
-// bytes (which imageSha covers).
+// bytes (which imageSha covers). The adoption records count as a set: a try
+// that lists them from the mount's maps (after a restart) gets them in any
+// order.
 func keptIndexKey(e *epoch, imageSha string, baseCommit string, base CommitRef, adopt []AdoptEntry, driveLog, files bool) string {
+	recs := make([]string, 0, len(adopt))
+	for _, a := range adopt {
+		r, err := json.Marshal(a)
+		if err != nil {
+			return ""
+		}
+		recs = append(recs, string(r))
+	}
+	sort.Strings(recs)
 	b, err := json.Marshal(struct {
 		Commit, Image, BaseCommit string
 		Epoch                     int
 		Carrier, DriveLog, Files  bool
 		BaseRef                   CommitRef
-		Adopt                     []AdoptEntry
-	}{e.commitID, imageSha, baseCommit, e.id, e.carrier, driveLog, files, base, adopt})
+		Adopt                     []string
+	}{e.commitID, imageSha, baseCommit, e.id, e.carrier, driveLog, files, base, recs})
 	if err != nil {
 		return ""
 	}
@@ -104,15 +120,20 @@ func (e *epoch) keptIndex(key string) (IndexResult, *keptIndex, bool) {
 	if k == nil || key == "" || k.key != key {
 		return IndexResult{}, nil, false
 	}
+	if time.Since(k.at) > idxStoredTrust {
+		log.Printf("[vold] commit %s: kept index is %s old; building it again", e.commitID, time.Since(k.at).Round(time.Second))
+		e.dropIndex()
+		return IndexResult{}, nil, false
+	}
 	if k.res != nil {
 		return *k.res, k, true
 	}
-	var res IndexResult
 	if _, err := k.spill.Seek(0, io.SeekStart); err != nil {
 		e.dropIndex()
 		return IndexResult{}, nil, false
 	}
-	if err := gob.NewDecoder(bufio.NewReaderSize(k.spill, 1<<20)).Decode(&res); err != nil {
+	res, err := readSpill(k.spill)
+	if err != nil {
 		log.Printf("[vold] commit %s: kept index unreadable (%v); building it again", e.commitID, err)
 		e.dropIndex()
 		return IndexResult{}, nil, false
@@ -142,6 +163,7 @@ func (e *epoch) keepIndex(dir, key string, res IndexResult, stored *storedSet) {
 			return
 		}
 		k.spill = f
+		log.Printf("[vold] commit %s: index (%d B, %d pages) kept for the retry in an unlinked file under %s", e.commitID, n, len(res.Pages), dir)
 	default:
 		log.Printf("[vold] commit %s: index of %d B too large to keep for the retry; it builds again", e.commitID, n)
 		e.dropIndex()
@@ -159,6 +181,14 @@ func (e *epoch) dropIndex() {
 	}
 }
 
+// spillHeader leads a spilled index: res without its pages, changes and
+// files. Each page follows as its length and bytes, then each change and
+// file as a gob message of its own.
+type spillHeader struct {
+	Res                   IndexResult
+	Pages, Changes, Files int
+}
+
 // spillIndex writes res to an unlinked file in dir.
 func spillIndex(dir string, res IndexResult) (*os.File, error) {
 	f, err := os.CreateTemp(dir, ".idxkeep-*")
@@ -167,7 +197,7 @@ func spillIndex(dir string, res IndexResult) (*os.File, error) {
 	}
 	_ = os.Remove(f.Name())
 	w := bufio.NewWriterSize(f, 1<<20)
-	if err := gob.NewEncoder(w).Encode(&res); err != nil {
+	if err := writeSpill(w, res); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -176,6 +206,88 @@ func spillIndex(dir string, res IndexResult) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// writeSpill encodes res as a stream: gob holds a whole message in memory on
+// both sides, so the pages go raw and each change and file is a message of
+// its own, bounding what either side holds besides the index itself to the
+// largest of them.
+func writeSpill(w *bufio.Writer, res IndexResult) error {
+	enc := gob.NewEncoder(w)
+	h := spillHeader{Res: res, Pages: len(res.Pages), Changes: len(res.LogChanges), Files: len(res.Files)}
+	h.Res.Pages, h.Res.LogChanges, h.Res.Files = nil, nil, nil
+	if err := enc.Encode(&h); err != nil {
+		return err
+	}
+	var n [binary.MaxVarintLen64]byte
+	for _, p := range res.Pages {
+		if _, err := w.Write(n[:binary.PutUvarint(n[:], uint64(len(p)))]); err != nil {
+			return err
+		}
+		if _, err := w.Write(p); err != nil {
+			return err
+		}
+	}
+	for i := range res.LogChanges {
+		if err := enc.Encode(&res.LogChanges[i]); err != nil {
+			return err
+		}
+	}
+	for i := range res.Files {
+		if err := enc.Encode(&res.Files[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readSpill reads back what writeSpill wrote.
+func readSpill(f io.Reader) (IndexResult, error) {
+	// A byte reader: gob then reads no further than each message.
+	r := bufio.NewReaderSize(f, 1<<20)
+	dec := gob.NewDecoder(r)
+	var h spillHeader
+	if err := dec.Decode(&h); err != nil {
+		return IndexResult{}, err
+	}
+	if h.Pages < 0 || h.Changes < 0 || h.Files < 0 {
+		return IndexResult{}, errors.New("bad spill header")
+	}
+	res := h.Res
+	if h.Pages > 0 {
+		res.Pages = make([][]byte, h.Pages)
+		for i := range res.Pages {
+			n, err := binary.ReadUvarint(r)
+			if err != nil {
+				return IndexResult{}, err
+			}
+			if n > uint64(idxKeepDiskMax) {
+				return IndexResult{}, fmt.Errorf("spilled page of %d B", n)
+			}
+			p := make([]byte, n)
+			if _, err := io.ReadFull(r, p); err != nil {
+				return IndexResult{}, err
+			}
+			res.Pages[i] = p
+		}
+	}
+	if h.Changes > 0 {
+		res.LogChanges = make([]LogChange, h.Changes)
+		for i := range res.LogChanges {
+			if err := dec.Decode(&res.LogChanges[i]); err != nil {
+				return IndexResult{}, err
+			}
+		}
+	}
+	if h.Files > 0 {
+		res.Files = make([]FileExtents, h.Files)
+		for i := range res.Files {
+			if err := dec.Decode(&res.Files[i]); err != nil {
+				return IndexResult{}, err
+			}
+		}
+	}
+	return res, nil
 }
 
 // indexResultBytes estimates what res holds in memory.

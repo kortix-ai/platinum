@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -194,11 +196,66 @@ func TestKeptIndexKeyAndSpill(t *testing.T) {
 		t.Fatal("another epoch has the same key")
 	}
 
+	// The adoption records are a set: listed in another order, same key.
+	ab := []AdoptEntry{{Path: "/a", Vid: "v1"}, {Path: "/b", Vid: "v2", Ino: 4}, {Path: "/c", Vid: "v3", Dir: true}}
+	ba := []AdoptEntry{ab[2], ab[0], ab[1]}
+	if keptIndexKey(e, "img1", "vc_base", base, ab, false, false) != keptIndexKey(e, "img1", "vc_base", base, ba, false, false) {
+		t.Fatal("the order of the adoption records changed the key")
+	}
+
+	// Past idxStoredTrust it is built again.
+	e.idxKeep.Load().at = time.Now().Add(-idxStoredTrust - time.Minute)
+	if _, _, ok := e.keptIndex(key); ok || e.idxKeep.Load() != nil {
+		t.Fatal("a stale kept index was reused")
+	}
+
 	oldDisk := idxKeepDiskMax
 	idxKeepDiskMax = 1024
 	t.Cleanup(func() { idxKeepDiskMax = oldDisk })
 	e.keepIndex(m.dir, "another", res, &storedSet{})
 	if e.idxKeep.Load() != nil {
 		t.Fatal("an index past the disk bound was kept")
+	}
+}
+
+// The spill goes one page at a time: writing and reading a 64 MiB index
+// allocates nowhere near a second copy of it on the way.
+func TestSpillStreams(t *testing.T) {
+	var res IndexResult
+	for i := 0; i < 64; i++ {
+		res.Pages = append(res.Pages, bytes.Repeat([]byte{byte(i)}, 1<<20))
+	}
+	res.LogChanges = []LogChange{{Path: "/a", Data: []byte("a")}, {Path: "/b"}}
+	res.Files = []FileExtents{{Ino: 1}, {Ino: 2, Extents: []FileExtent{{1, 2, 3}}}}
+	var ms runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&ms)
+	before := ms.TotalAlloc
+	f, err := spillIndex(t.TempDir(), res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	runtime.ReadMemStats(&ms)
+	if w := ms.TotalAlloc - before; w > 16<<20 {
+		t.Fatalf("writing a 64 MiB index allocated %d MiB", w>>20)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&ms)
+	before = ms.TotalAlloc
+	got, err := readSpill(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&ms)
+	// The pages themselves (64 MiB) and the read buffer.
+	if r := ms.TotalAlloc - before; r > 80<<20 {
+		t.Fatalf("reading a 64 MiB index allocated %d MiB", r>>20)
+	}
+	if len(got.Pages) != 64 || got.Pages[63][0] != 63 || len(got.LogChanges) != 2 || got.LogChanges[1].Path != "/b" ||
+		len(got.Files) != 2 || got.Files[1].Extents[0].Len != 3 {
+		t.Fatalf("read back %d pages, %+v, %+v", len(got.Pages), got.LogChanges, got.Files)
 	}
 }

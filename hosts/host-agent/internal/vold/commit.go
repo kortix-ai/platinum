@@ -1458,7 +1458,9 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			}
 		}
 		if idx.Root != nil && !idx.RootStored {
-			// An index page or root an earlier try stored goes up once.
+			// An index page or root an earlier try stored goes up once. The
+			// store's known set already skips most such pages; index.bin,
+			// a commit file, it does not.
 			for _, p := range idx.Pages {
 				if sha := sum(p).String(); !idxStored.fresh(sha) {
 					objs = append(objs, MetaObject{Kind: MetaIdx, Sha: sha, Body: p})
