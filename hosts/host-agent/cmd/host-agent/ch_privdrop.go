@@ -42,6 +42,16 @@ package main
 // the basename cloud-hypervisor, which is how procread.go and
 // recovery_pending.go recognise a running CH.
 //
+// IT ALSO NEEDS THE platinum GROUP. Without CAP_DAC_OVERRIDE, uid 0 is "other"
+// on directories it does not own, and /var/platinum is platinum:platinum 0750 on
+// part of the fleet (3 of 5 EU prod hosts and 2 of 3 Dev hosts, 2026-10-29;
+// 0755 or root-owned elsewhere). Every jail dir, rootfs, kernel and initramfs
+// lives under it, so the first dropped boot on such a host died creating its API
+// socket: CreateApiServerSocket ... Permission denied. A supplementary platinum
+// group gives exactly the traversal the agent itself has (group r-x), and no
+// capability; it is resolved by name per host (the gid differs, 988 or 990) and
+// left out where the group does not exist.
+//
 // The two cases:
 //   - SIOCSIFHWADDR. A stop snapshot's config.json carries the host_mac CH read
 //     from the old TAP; on a stop→start the TAP is recreated with a new kernel
@@ -57,6 +67,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -90,7 +101,21 @@ func chPrivDropPrefix(chArgs []string) []string {
 	for _, c := range chKeepCaps(chArgs) {
 		bset += ",+" + c
 	}
-	return []string{setprivBinary, "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=" + bset, "--"}
+	out := []string{setprivBinary}
+	if gid, ok := chPrivDropGroup(); ok {
+		out = append(out, "--groups="+gid)
+	}
+	return append(out, "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set="+bset, "--")
+}
+
+// chPrivDropGroup is the numeric gid of the platinum group (see the header), or
+// false when this host has none. A var so tests can pin it either way.
+var chPrivDropGroup = func() (string, bool) {
+	g, err := user.LookupGroup("platinum")
+	if err != nil || g.Gid == "" {
+		return "", false
+	}
+	return g.Gid, true
 }
 
 // chPrivDropSource is the installed CH a dropped launch copies; a var so tests

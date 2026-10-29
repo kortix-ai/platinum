@@ -59,7 +59,7 @@ import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { secretsRoute } from './api/secrets';
-import { inferenceRoute } from './api/inference';
+import { inferenceRoute, refreshBoxModels } from './api/inference';
 import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
@@ -3055,6 +3055,8 @@ if (import.meta.main) startAuthInvalidationPoller();
 startRequestMeter();
 // Keeps a warm TLS connection to each inference upstream (inferenceWarm.ts).
 if (import.meta.main) startInferenceWarmer();
+// Fills the GPU box's model list so the first GET /v1/inference/models has it.
+if (import.meta.main) void refreshBoxModels();
 // THE SHADOW BACKLOG SAMPLER, DELIBERATELY OUTSIDE THE LEADER BLOCK.
 //
 // It feeds the ceiling that decides whether shadow capture adds a statement to

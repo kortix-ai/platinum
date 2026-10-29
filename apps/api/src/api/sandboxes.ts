@@ -2173,8 +2173,8 @@ async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?:
 // yet, or when its host agent does not report it.
 async function startRestoreFields(id: string, state: string, since: number) {
   if (state !== 'running') return {};
-  const [r] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
-  return restoreFieldsFromRecord((r?.metadata as any)?.[LAST_START_KEY], since);
+  const [r] = await db.select({ record: sqlExpr<unknown>`${sandboxes.metadata} -> ${LAST_START_KEY}` }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+  return restoreFieldsFromRecord(r?.record, since);
 }
 
 // memory_saved of this request's stop once the box is stopped (startRestore.ts):
@@ -2182,8 +2182,8 @@ async function startRestoreFields(id: string, state: string, since: number) {
 // not report it. Absent while the box is still stopping.
 async function stopMemoryFields(id: string, state: string, commandId: string) {
   if (state !== 'stopped') return {};
-  const [r] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
-  return stopFieldsFromRecord((r?.metadata as any)?.[LAST_STOP_KEY], commandId);
+  const [r] = await db.select({ record: sqlExpr<unknown>`${sandboxes.metadata} -> ${LAST_STOP_KEY}` }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+  return stopFieldsFromRecord(r?.record, commandId);
 }
 
 // The answer to a lifecycle call after its optional wait. A caller that asked to

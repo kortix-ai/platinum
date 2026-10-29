@@ -26,6 +26,10 @@ need a migrated database, and host tests need Linux capabilities.
    Volume-gateway reads also cover mapped zero image blocks mixed with stored
    bytes and true file holes, range/EOF boundaries and immediate output failure.
    Their discard benchmark reports allocation/dispatch cost, never wire throughput.
+   Sparse-file holes do not evict a cached block before its next mapped piece:
+   byte-exact range tests also bound object fetches, including nonzero image
+   blocks and hole-only reads. Keep read-ahead bounded rather than caching the
+   whole file to avoid duplicate fetches.
    Independent randomized image rounds own separate in-memory CAS maps, sharing
    only immutable seed objects; keep every round and publication byte check
    without retaining unreachable commits from earlier rounds.
@@ -247,10 +251,11 @@ need a migrated database, and host tests need Linux capabilities.
     one test watchdog. Seed three historical JSON files with distinct mtimes;
     keep the four-candidate/keep-three boundary and assert exact survivors plus
     the new snapshot's real JSC format. Existing deadlines remain unchanged.
-42. Latest-command fixtures allocate sandboxes in joined batches of four, with
-    histories generated in deterministic order before concurrent SQL. Preserve
-    all 44 sandboxes, the 40000-command background, query/plan comparisons and
-    default five-second setup watchdog; join every producer before cleanup.
+42. Latest-command fixtures generate histories in deterministic batches of four,
+    then bulk-insert their sandbox, billing-anchor and command rows. Preserve
+    all 44 sandboxes, 11 tombstone UPDATEs and their deletion-ledger triggers,
+    the 40000-command background, query/plan comparisons and five-second setup
+    watchdog; await every producer before cleanup.
 43. Full-server host-resume checks own an instrumented child through readiness,
     request/audit drain and physical exit before deleting SQL fixtures. Boot and
     independent fixture roots share the unchanged setup watchdog; child LCOV
@@ -258,6 +263,31 @@ need a migrated database, and host tests need Linux capabilities.
     certificate-verified HTTPS proxy on an ephemeral loopback port, rather than
     racing the real health worker with unreachable example addresses. Preserve
     all six authentication, host-confinement, scope and resume/read consumers.
+    Batch independent host/key INSERTs without dropping factory defaults,
+    credential identities or cleanup ownership.
+44. Crash-test readiness files publish only after a complete write and atomic
+    same-directory rename. Existence alone does not prove complete JSON. Join
+    the killed child even if readiness parsing fails; retain exact journal,
+    receipt and lost-request assertions and remove unpublished temporary files.
+45. Coverage banks share the runner's CPU budget: run unit and integration banks
+    in sequence, each bounded by the detected CPU count and its existing cap.
+    Do not overlap two independent worker budgets and mistake instrumentation
+    starvation for a product failure. Preserve every file, per-file isolation,
+    cloned database, LCOV report, fixture workload and watchdog.
+46. Local snapshot start tests observe real transfer-gate waiters, occupied slots
+    and restored identity, not a filesystem/proc/scheduler latency cutoff. Reuse
+    the existing gate deadlock guard; release owned slots and join producers
+    before lifecycle release, temporary-directory deletion or global restoration.
+    Counterfactual slow work must pass; an actual queued acquisition must fail.
+    Source-string, comment and wiring guards are not behavior evidence; remove
+    them rather than re-pinning implementation text or counting them as coverage.
+47. Completed start/resume and stop/pause answers read only their `last_start`
+    or `last_stop` JSON record, not unrelated user metadata. Keep committed
+    restore types, request-time freshness, stop-command identity, unknown/null
+    records and in-flight response semantics unchanged. The real route suites
+    include near-limit unrelated metadata with conflicting top-level fields.
+    A local measurement of this final response-field query is not complete
+    lifecycle latency, guest execution or fleet performance evidence.
 
 ## Running everything against a region
 

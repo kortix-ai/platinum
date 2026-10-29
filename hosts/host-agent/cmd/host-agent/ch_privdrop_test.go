@@ -19,6 +19,15 @@ var wantPrivDrop = []string{"/usr/bin/setpriv", "--no-new-privs", "--inh-caps=-a
 
 var wantPrivDropVFIO = []string{"/usr/bin/setpriv", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all,+ipc_lock", "--"}
 
+// noPlatinumGroup pins chPrivDropGroup to "absent", so the setpriv argv the
+// tests spell out is the same on every machine (CI has no platinum group).
+func noPlatinumGroup(t *testing.T) {
+	t.Helper()
+	prev := chPrivDropGroup
+	chPrivDropGroup = func() (string, bool) { return "", false }
+	t.Cleanup(func() { chPrivDropGroup = prev })
+}
+
 func cat(parts ...[]string) []string {
 	var out []string
 	for _, p := range parts {
@@ -43,6 +52,7 @@ func fakeCH(t *testing.T) (src, cp string) {
 	prevSrc, prevCp := chPrivDropSource, chPrivDropBinary
 	chPrivDropSource, chPrivDropBinary = src, cp
 	t.Cleanup(func() { chPrivDropSource, chPrivDropBinary = prevSrc, prevCp })
+	noPlatinumGroup(t)
 	return src, cp
 }
 
@@ -418,5 +428,28 @@ func TestCapFreeCHCopiesWithoutXattrsAndTracksSource(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(cp); string(b) != "#!/bin/sh\necho v2\n" {
 		t.Fatalf("the copy must follow an upgraded CH, got %q", b)
+	}
+}
+
+// Where the host has a platinum group, the drop adds it (by number) so uid 0
+// without CAP_DAC_OVERRIDE can still traverse a platinum:platinum 0750
+// /var/platinum; where it has none, the argv is exactly the capability drop.
+func TestPrivDropAddsThePlatinumGroupWhenItExists(t *testing.T) {
+	t.Setenv(chPrivDropEnv, "1")
+	prev := chPrivDropGroup
+	t.Cleanup(func() { chPrivDropGroup = prev })
+
+	chPrivDropGroup = func() (string, bool) { return "988", true }
+	want := []string{"/usr/bin/setpriv", "--groups=988", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--"}
+	if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, want) {
+		t.Fatalf("with a platinum group:\n got %q\nwant %q", got, want)
+	}
+	if got := scopeTarget(cat([]string{"systemd-run", "--scope", "--"}, want, []string{"/x/cloud-hypervisor", "--api-socket", "a"})); got != "/x/cloud-hypervisor" {
+		t.Fatalf("scope confirmation must still find CH behind --groups, got %q", got)
+	}
+
+	chPrivDropGroup = func() (string, bool) { return "", false }
+	if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, wantPrivDrop) {
+		t.Fatalf("without one:\n got %q\nwant %q", got, wantPrivDrop)
 	}
 }
