@@ -393,7 +393,18 @@ fi
 
 log "Extracting tar → working dir"
 mkdir "$WORK/rfs"
-tar -xf "$WORK/rootfs.tar" -C "$WORK/rfs"
+# File capabilities survive the extraction, and no other xattr does. podman
+# export writes each file's security.capability into the tar (ping's
+# cap_net_raw, newuidmap's cap_setuid, newgidmap's cap_setgid), and a plain
+# `tar -xf` dropped it: every template shipped those binaries without their
+# capability, so a non-root user could not ping or map a user namespace for
+# rootless Docker/podman. GNU tar sets security.capability after its chown,
+# which would clear it, and mkfs.ext4 -d copies it into the image.
+# --xattrs-include restores that one key only: no security.selinux,
+# security.ima, trusted.* or user.* from an image reaches the build host. A
+# capability grants no more than the setuid-root bit tar already restores, and
+# $WORK is root's 0700 scratch.
+tar --xattrs --xattrs-include=security.capability -xf "$WORK/rootfs.tar" -C "$WORK/rfs"
 
 log "Detecting distro family"
 if [ -f "$WORK/rfs/etc/alpine-release" ]; then

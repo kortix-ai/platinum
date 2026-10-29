@@ -30,7 +30,10 @@
 //
 // 2 (2026-10-28, #2137): pt-init builds /tmp in the background and waits for it
 // just before invm-agent starts, so the /tmp mkfs no longer sits on the boot path.
-export const GUEST_CONTRACT = 2;
+// 3 (2026-10-29): the rootfs keeps the file capabilities its image ships
+// (security.capability: ping's cap_net_raw, newuidmap/newgidmap's
+// cap_setuid/cap_setgid), so a non-root user can ping and map a user namespace.
+export const GUEST_CONTRACT = 3;
 
 /** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers.
  *  Digest-only bump 2026-10-23: the build chroot now gets a synthetic /dev
@@ -49,7 +52,7 @@ export const GUEST_CONTRACT = 2;
  *  and type for every entry (measured on Dev against alpine:3.20, debian:12,
  *  ubuntu:24.04, node:22 and a multi-stage build), so GUEST_CONTRACT does not
  *  move. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '0fc15d07329bd905d2167e25a822a7b5732eaa194095e8333f10764ad56a8081';
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '293ddaf37efba351af19d79c0a3d615123c259a0572a96def529cd4a3ba5d90a';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {
