@@ -193,6 +193,7 @@ type planner struct {
 	hashq    chan *planSeg
 	segBuf   sync.Pool // *[]byte
 	pieceBuf sync.Pool // *streamBuf
+	cdcBuf   sync.Pool // *[]byte, the chunker's working buffer
 }
 
 type planBlock struct {
@@ -695,8 +696,14 @@ func (p *planner) cutStream(ctx context.Context, j *planJob, runs []unitRun) {
 	})
 	defer stop()
 	seg := p.newSeg()
+	cb, _ := p.cdcBuf.Get().(*[]byte)
+	if cb == nil {
+		b := make([]byte, 0, p.cdc.StreamBufLen())
+		cb = &b
+	}
+	defer p.cdcBuf.Put(cb)
 	var pos int64 // stream offset of the next chunk
-	err := p.cdc.Stream(&pieceReader{next: next, free: func(b *streamBuf) { p.pieceBuf.Put(b) }, n: len(pieces)}, func(c []byte) error {
+	err := p.cdc.StreamBuf(&pieceReader{next: next, free: func(b *streamBuf) { p.pieceBuf.Put(b) }, n: len(pieces)}, *cb, func(c []byte) error {
 		seg.add(c, planItem{src: m.extents(pos, int64(len(c)))})
 		pos += int64(len(c))
 		if len(seg.buf) >= planSegBytes {

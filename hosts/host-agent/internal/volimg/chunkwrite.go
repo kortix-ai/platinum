@@ -136,7 +136,7 @@ type chunkWriter struct {
 	// mu guards refs, gone, claimed and stored: the uploads write refs
 	// and stored while the planner runs.
 	mu      sync.Mutex
-	refs    map[int]ChunkRef // plan chunk -> where it is stored
+	refs    chunkRefs // plan chunk -> where it is stored
 	pending []int
 	gone    map[SHA]bool
 	claimed map[SHA]error // packs claimed for this write
@@ -164,6 +164,37 @@ type chunkWriter struct {
 	uploadedBytes atomic.Int64
 }
 
+// chunkRefs is where each plan chunk is stored, by plan index, in pages: a
+// plan of millions of chunks neither pays a map entry for each (~210 bytes,
+// against the 89 here) nor regrows one array of all of them.
+type chunkRefs struct{ pages []*chunkRefsPage }
+
+const chunkRefsPageLen = 1024
+
+type chunkRefsPage struct {
+	ref [chunkRefsPageLen]ChunkRef
+	ok  [chunkRefsPageLen]bool
+}
+
+func (t *chunkRefs) set(i int, r ChunkRef) {
+	p := i / chunkRefsPageLen
+	for len(t.pages) <= p {
+		t.pages = append(t.pages, nil)
+	}
+	if t.pages[p] == nil {
+		t.pages[p] = new(chunkRefsPage)
+	}
+	t.pages[p].ref[i%chunkRefsPageLen], t.pages[p].ok[i%chunkRefsPageLen] = r, true
+}
+
+func (t *chunkRefs) get(i int) (ChunkRef, bool) {
+	p := i / chunkRefsPageLen
+	if i < 0 || p >= len(t.pages) || t.pages[p] == nil {
+		return ChunkRef{}, false
+	}
+	return t.pages[p].ref[i%chunkRefsPageLen], t.pages[p].ok[i%chunkRefsPageLen]
+}
+
 type batchChunk struct {
 	idx int
 	sha SHA
@@ -182,12 +213,46 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	if w.Logf == nil {
 		w.Logf = func(string, ...any) {}
 	}
-	cw := &chunkWriter{w: &w, ctx: ctx, refs: map[int]ChunkRef{}, gone: map[SHA]bool{}, claimed: map[SHA]error{},
+	// What the plan and its refs will hold is charged to the commit's hold
+	// before anything is read. Most of it was charged ahead (the commit's
+	// dirty blocks before it composed them, its files as its index build
+	// handed them over), so only a plan larger than that can still be
+	// refused here (ErrWalkBusy, retried).
+	charged := plannedChunks(w.Plan) * plannedChunkBytes
+	if err := chargePlan(ctx, charged); err != nil {
+		return ChunkedResult{}, err
+	}
+	cw := &chunkWriter{w: &w, ctx: ctx, gone: map[SHA]bool{}, claimed: map[SHA]error{},
 		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, upSem: make(chan struct{}, w.Parallel)}
 	err := cw.write(t0)
+	if h := holdOf(ctx); h != nil && cw.plan != nil {
+		// The plan's own count, for the rest of the commit.
+		if d := int64(len(cw.plan.Chunks))*plannedChunkBytes - charged; d > 0 {
+			KeepHeld(ctx, d)
+		} else {
+			h.root().release(-d)
+		}
+	}
 	cw.uploads.Wait()
 	cw.res.Stored = cw.stored
 	return cw.res, err
+}
+
+// plannedChunkBytes is what one planned chunk holds until the write ends:
+// its plan entry, its ref, its stored ref and the caller's copy of that
+// (measured at about 0.6 KB a chunk over millions of small files).
+const plannedChunkBytes = 640
+
+// chunksPerBlock is about how many chunks a block of large files' data is
+// cut into.
+var chunksPerBlock = int64(BlockSize / FileCDC.Avg)
+
+// plannedChunks is about how many chunks a plan of in lays out: a small
+// file is one chunk, and a block of large files' data chunksPerBlock. A
+// commit mixes both, so the two are added: a block a small file sits in is
+// counted twice, which errs on the side of holding more.
+func plannedChunks(in ChunkPlanIn) int64 {
+	return int64(len(in.Files)) + int64(len(in.Blocks))*chunksPerBlock
 }
 
 func (cw *chunkWriter) write(t0 time.Time) error {
@@ -217,7 +282,7 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 	cw.mu.Lock()
 	for i, c := range plan.Chunks {
 		if c.Inherited {
-			cw.refs[i] = c.Ref
+			cw.refs.set(i, c.Ref)
 			cw.res.DedupChunks++
 		}
 	}
@@ -363,7 +428,7 @@ func (cw *chunkWriter) claimPack(p SHA) error {
 
 func (cw *chunkWriter) setRef(idx int, r ChunkRef) {
 	cw.mu.Lock()
-	cw.refs[idx] = r
+	cw.refs.set(idx, r)
 	cw.mu.Unlock()
 }
 
@@ -554,7 +619,7 @@ func (cw *chunkWriter) recipe(b PlannedBlock) (*Recipe, error) {
 	for _, s := range b.Spans {
 		ci, ok := at[s.Chunk]
 		if !ok {
-			ref, located := cw.refs[s.Chunk]
+			ref, located := cw.refs.get(s.Chunk)
 			if !located {
 				return nil, fmt.Errorf("chunk %s was never stored", cw.plan.Chunks[s.Chunk].Sha)
 			}
