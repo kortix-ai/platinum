@@ -35,11 +35,6 @@ func TestStatsAnswersWhileAMountsStateLockIsHeld(t *testing.T) {
 	defer srv.Close()
 	c := NewClient(sock)
 
-	v0, err := c.VersionInfo(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	// A commit's state write: published as it starts, then stuck under the
 	// lock (the adoption lock is held too).
 	m.stMu.Lock()
@@ -48,12 +43,17 @@ func TestStatsAnswersWhileAMountsStateLockIsHeld(t *testing.T) {
 		m.stMu.Unlock()
 		t.Fatal(err)
 	}
+	// Published a minute ago: the lock has kept the report from refreshing
+	// that long (what tells a wedged mount from a slow write).
+	pub := *m.view.Load()
+	pub.At = time.Now().Add(-time.Minute)
+	m.view.Store(&pub)
 	m.adoptMu.Lock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	st, err := c.Stats(ctx)
 	cancel()
 	vctx, vcancel := context.WithTimeout(context.Background(), 2*time.Second)
-	v1, verr := c.VersionInfo(vctx)
+	_, verr := c.VersionInfo(vctx)
 	vcancel()
 	m.adoptMu.Unlock()
 	m.stMu.Unlock()
@@ -73,8 +73,8 @@ func TestStatsAnswersWhileAMountsStateLockIsHeld(t *testing.T) {
 	if mi.DirtyBytes == 0 || mi.Clean {
 		t.Fatalf("stats under the lock lost the live counters: %+v", mi.MountStats)
 	}
-	if v1.Progress == v0.Progress || st.Progress != v1.Progress {
-		t.Fatalf("progress %d -> %d (stats %d): a state write must move it", v0.Progress, v1.Progress, st.Progress)
+	if mi.StaleMs < time.Minute.Milliseconds() {
+		t.Fatalf("staleMs %d under a lock that has held the report for a minute", mi.StaleMs)
 	}
 
 	// With the lock free the report is current again.
@@ -82,7 +82,7 @@ func TestStatsAnswersWhileAMountsStateLockIsHeld(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mi := st.Mounts[0]; mi.Stale || mi.LastCommitID != "vc_being_saved" || mi.UnsavedSince.IsZero() {
+	if mi := st.Mounts[0]; mi.Stale || mi.StaleMs != 0 || mi.LastCommitID != "vc_being_saved" || mi.UnsavedSince.IsZero() {
 		t.Fatalf("stats with the lock free: %+v", mi)
 	}
 	if info := m.Info(); info.Stale || info.MountID != m.st.MountID {

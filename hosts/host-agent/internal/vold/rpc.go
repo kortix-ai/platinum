@@ -47,7 +47,10 @@ type MountInfo struct {
 	LogApplied []AdoptEntry `json:"logApplied,omitempty"`
 	// Stale: /v1/stats found the mount's state locked (a state.json write in
 	// progress) and reports the state as last published; counters are live.
-	Stale bool `json:"stale,omitempty"`
+	// StaleMs: for how long that lock has kept the report from refreshing,
+	// so a lock held for good (a wedged mount) is told from a slow write.
+	Stale   bool  `json:"stale,omitempty"`
+	StaleMs int64 `json:"staleMs,omitempty"`
 }
 
 // Info describes a mount for the RPC.
@@ -64,6 +67,15 @@ func (m *Mount) InfoNow() MountInfo {
 	logs, logStale := m.logAppliedNow()
 	mi := infoOf(st, v, logs)
 	mi.Stale = stale || logStale
+	now := time.Now()
+	if stale {
+		mi.StaleMs = now.Sub(v.At).Milliseconds()
+	}
+	if t := m.logSeen.Load(); logStale && t > 0 {
+		if age := (now.UnixNano() - t) / int64(time.Millisecond); age > mi.StaleMs {
+			mi.StaleMs = age
+		}
+	}
 	return mi
 }
 
@@ -214,10 +226,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := strings.TrimPrefix(r.URL.Path, "/v1/")
 	switch {
 	case p == "version":
-		// Takes no mount lock: the supervisor's liveness check. progress
-		// moves while the daemon does anything (see Daemon.Progress).
-		writeJSON(w, 200, map[string]any{"version": s.hooks.Version, "pid": os.Getpid(), "bootId": s.d.bootID,
-			"progress": s.d.Progress()})
+		// Takes no lock: the supervisor's liveness check.
+		writeJSON(w, 200, map[string]any{"version": s.hooks.Version, "pid": os.Getpid(), "bootId": s.d.bootID})
 	case p == "config" && r.Method == http.MethodPost:
 		var raw json.RawMessage
 		if err := decode(r, &raw); err != nil {
@@ -248,7 +258,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ms = append(ms, mi)
 		}
 		writeJSON(w, 200, map[string]any{"l1Bytes": s.d.l1.Bytes(), "l1MaxBytes": s.d.l1.Max(), "l1PinnedBytes": s.d.l1.PinnedBytes(),
-			"overlayBytes": overlay, "mounts": ms, "progress": s.d.Progress()})
+			"overlayBytes": overlay, "mounts": ms})
 	case p == "s3share" && r.Method == http.MethodPost:
 		// The host-agent lowers the daemon's share of the host's S3 request
 		// budget while deadline-bound snapshot and archive uploads run.
@@ -614,13 +624,10 @@ func (c *Client) Version(ctx context.Context) (version string, pid int, err erro
 type VersionReply struct {
 	Version string `json:"version"`
 	Pid     int    `json:"pid"`
-	// Progress moves while the daemon serves I/O or writes mount state
-	// (Daemon.Progress); a daemon of an older build reports 0.
-	Progress int64 `json:"progress"`
 }
 
-// VersionInfo asks the daemon's build, pid and progress counter. It takes
-// no mount lock in the daemon, so it answers under any I/O load.
+// VersionInfo asks the daemon's build and pid. The daemon takes no lock to
+// answer it, so it answers under any I/O load.
 func (c *Client) VersionInfo(ctx context.Context) (VersionReply, error) {
 	var v VersionReply
 	err := c.do(ctx, http.MethodGet, "version", nil, &v)
@@ -820,7 +827,6 @@ type Stats struct {
 	L1PinnedBytes int64       `json:"l1PinnedBytes"`
 	OverlayBytes  int64       `json:"overlayBytes"`
 	Mounts        []MountInfo `json:"mounts"`
-	Progress      int64       `json:"progress"`
 }
 
 // Stats reports the L1 size and every mount.

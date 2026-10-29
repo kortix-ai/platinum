@@ -159,8 +159,10 @@ type Mount struct {
 	// stMu is held to read or save st, so /v1/stats never waits on stMu
 	// (held across a state.json write that a loaded disk can stall).
 	view atomic.Pointer[stView]
-	// logView: LogApplied's last answer, for the same reason (adoptMu).
+	// logView: LogApplied's last answer, for the same reason (adoptMu);
+	// logSeen: when adoptMu was last seen free (unix ns), which dates it.
 	logView atomic.Pointer[[]AdoptEntry]
+	logSeen atomic.Int64
 
 	dev    *ublk.Device
 	device Device
@@ -410,6 +412,9 @@ type stView struct {
 	Policy                                                  Policy
 	Toward                                                  []CommitRef
 	PendingJobIDs                                           []string
+	// At: when it was published. A view reported stale is as old as the
+	// hold of stMu that keeps it from being refreshed.
+	At time.Time
 }
 
 // viewLocked builds the reported state and publishes it. Callers hold stMu.
@@ -419,7 +424,7 @@ func (m *Mount) viewLocked() *stView {
 		ReadOnly: m.st.ReadOnly, Unflushed: !m.st.UnflushedAt.IsZero(), Closed: m.st.Closed, Orphan: m.st.Orphan,
 		LocalWrites: m.st.LocalWrites, Drive: m.st.Drive, BaseCommitID: m.st.BaseCommitID, LastCommitID: m.st.LastCommitID,
 		LastCommitAt: m.st.LastCommitAt, BaseRef: m.st.BaseRef, Mounted: m.st.MountedCommit, Policy: m.st.Policy,
-		Toward: append([]CommitRef(nil), m.st.Toward...)}
+		Toward: append([]CommitRef(nil), m.st.Toward...), At: time.Now()}
 	for _, j := range m.st.PendingJobs {
 		v.PendingJobIDs = append(v.PendingJobIDs, j.JobID)
 	}
@@ -432,6 +437,7 @@ func (m *Mount) publishView() {
 	m.stMu.Lock()
 	m.viewLocked()
 	m.stMu.Unlock()
+	m.logSeen.CompareAndSwap(0, time.Now().UnixNano())
 }
 
 // viewNow is the reported state without waiting on stMu: current when the
@@ -520,9 +526,6 @@ func (m *Mount) saveStateLocked() error {
 	}
 	// Published before the write, which is what may stall under the lock.
 	m.viewLocked()
-	if m.d != nil {
-		m.d.progress.Add(1)
-	}
 	return writeFileDurable(filepath.Join(m.dir, "state.json"), b)
 }
 
@@ -1088,6 +1091,7 @@ func (m *Mount) LogApplied() []AdoptEntry {
 }
 
 func (m *Mount) logAppliedLocked() []AdoptEntry {
+	m.logSeen.Store(time.Now().UnixNano())
 	if len(m.logRecs) == 0 {
 		m.logView.Store(nil)
 		return nil
@@ -1115,6 +1119,7 @@ func (m *Mount) logAppliedNow() ([]AdoptEntry, bool) {
 		return nil, true
 	}
 	defer m.adoptMu.Unlock()
+	m.logSeen.Store(time.Now().UnixNano())
 	if len(m.logRecs) == 0 {
 		return nil, false
 	}

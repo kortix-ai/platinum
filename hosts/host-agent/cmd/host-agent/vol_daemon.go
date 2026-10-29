@@ -454,6 +454,17 @@ func startVolSupervisor(ctx context.Context) {
 		t := time.NewTicker(250 * time.Millisecond)
 		defer t.Stop()
 		fails, tick, checks := 0, 0, 0
+		var keptPush time.Time
+		// restart replaces a daemon judged wedged.
+		restart := func(why string) {
+			log.Printf("[host-agent] volumes: %s; restarting the daemon", why)
+			if err := volRestartDaemon(ctx); err != nil {
+				log.Printf("[host-agent] volumes: daemon not ready: %v", err)
+			} else if volClient() != nil {
+				go volShareResync()
+			}
+			volRefreshCapability()
+		}
 		for {
 			select {
 			case <-ctx.Done():
@@ -487,36 +498,38 @@ func startVolSupervisor(ctx context.Context) {
 			if err != nil {
 				if fails++; fails == 1 {
 					// The baseline a wedge judgement compares the daemon's
-					// CPU and disk work with.
-					volLive.failing(volDaemonWork([]int{int(volDaemonPid.Load())}))
+					// disk work with.
+					w, ok := volDaemonWork([]int{int(volDaemonPid.Load())})
+					volLive.failing(time.Now(), w, ok)
 				}
 				if fails < 3 {
 					continue
 				}
 				fails = 0
 				// Stats is slow, which a busy disk explains: restart only a
-				// daemon that answers nothing and does nothing.
-				restart, why := volJudgeSlowStats(ctx, c, int(volDaemonPid.Load()))
-				if !restart {
+				// daemon that answers nothing and does nothing, or whose
+				// stats have failed far longer than a disk stalls.
+				wedged, why := volJudgeSlowStats(ctx, c, int(volDaemonPid.Load()))
+				if !wedged {
 					log.Printf("[host-agent] volumes: daemon slow to report stats (%v); keeping it: %s", err, why)
+					if time.Since(keptPush) >= time.Minute {
+						// What the stats branch does every minute: the host
+						// credential can be re-minted meanwhile.
+						keptPush = time.Now()
+						_ = volPushConfig(ctx)
+						go volSharePushNoted()
+					}
 					continue
 				}
-				log.Printf("[host-agent] volumes: daemon unresponsive (%v; %s); restarting it", err, why)
-				// The client stays until a daemon answers (volEnsureDaemon
-				// installs it); only a failed restart leaves none.
-				if eerr := volEnsureDaemon(ctx); eerr != nil {
-					log.Printf("[host-agent] volumes: daemon not ready: %v", eerr)
-					if pid := volDaemonPid.Load(); pid <= 0 || syscall.Kill(int(pid), 0) == syscall.ESRCH {
-						volSetClient(nil) // gone: the next tick starts one
-					}
-				} else if volClient() != nil {
-					go volShareResync()
-				}
-				volRefreshCapability()
+				restart(fmt.Sprintf("daemon unresponsive (%v; %s)", err, why))
 				continue
 			}
 			fails = 0
-			volLive.answered(st.Progress)
+			volLive.answered()
+			if why, stuck := volStuckMount(st.Mounts); stuck {
+				restart(why)
+				continue
+			}
 			volL1Bytes.Store(st.L1Bytes)
 			volL1MaxBytes.Store(st.L1MaxBytes)
 			volOverlay.Store(st.OverlayBytes)
@@ -650,6 +663,11 @@ func volEnsureDaemon(ctx context.Context) error {
 		cancel()
 		waitPidGone(pid, 30*time.Second)
 	}
+	if len(voldPids()) > 0 {
+		// Until another daemon answers, volume calls get the retryable
+		// errVolUnavailable and the host is not offered for volumes.
+		volSetClient(nil)
+	}
 	if err := volKillStrayDaemons(); err != nil {
 		return err
 	}
@@ -685,6 +703,20 @@ func volEnsureDaemon(ctx context.Context) error {
 		}
 	}
 	return errors.New("daemon did not answer within 60s")
+}
+
+// volRestartDaemon replaces a daemon judged wedged, which may still answer
+// /v1/version (so volEnsureDaemon alone would adopt it): it is killed, which
+// the kernel's user recovery quiesces its devices for, and a new one
+// re-attaches them, as after a crash.
+func volRestartDaemon(ctx context.Context) error {
+	volSetClient(nil)
+	volDaemonPid.Store(0)
+	if err := volKillStrayDaemons(); err != nil {
+		return err
+	}
+	volLive.answered() // a new daemon: nothing is known against it
+	return volEnsureDaemon(ctx)
 }
 
 // voldBinaryReplaced reports whether a daemon runs a binary that has since
