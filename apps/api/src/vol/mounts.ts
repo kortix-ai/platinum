@@ -1607,7 +1607,9 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // landing of a close with more epochs queued, and the row ended (live
   // mounts 0, the volume deletable) under them. Thaw noise (a superblock and
   // a journal superblock, nothing any commit takes) is let through: a clean
-  // mount from such a host can still count it.
+  // mount from such a host can still count it. That same allowance lets an
+  // older host's report end the row while a last epoch of at most that size
+  // is still uploading; the current vold never reports it so (it sends 0).
   if (r.state === 'unmounted' && Number(r.dirtyBytes) > CLOSED_NOISE_BYTES) r = { ...r, state: 'unflushed' };
   const now = new Date();
   let state: string = r.state;
