@@ -2291,6 +2291,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [volumes,  setVolumes]    = useState([]);
   const gpuEnabled = !!me?.features?.gpuEnabled;
   const volumesEnabled = !!me?.features?.volV1Enabled;
+  const residentialProxyEnabled = !!me?.features?.residentialProxyEnabled;
 
   const [query, setQuery]     = useState('');
   const debouncedQuery        = useDebounced(query, 300);
@@ -2518,6 +2519,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     regions,
     secrets,
     gpuEnabled,
+    residentialProxyEnabled,
     volumes: volumesEnabled ? volumes : [],
     volumesEnabled,
   });

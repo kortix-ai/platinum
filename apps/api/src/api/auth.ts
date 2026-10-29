@@ -31,6 +31,7 @@ import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
 import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled } from '../config';
+import { residentialProxyConfigured } from '../residentialProxy';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -237,6 +238,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // override). The one answer the web's /ptxp pages, installer and releases
       // routes, `ptxp` and `pt box` all check before showing or doing anything.
       ptxpEnabled: ptxpEnabled(auth.orgId),
+      // Residential proxy (network.residential_proxy): a provider credential is
+      // configured and flags.residential_proxy_enabled is on. The create modal
+      // offers the exit choice only then, so it never offers what create refuses.
+      residentialProxyEnabled: residentialProxyConfigured() && cfgBool(K.RESIDENTIAL_PROXY),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a

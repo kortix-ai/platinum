@@ -71,6 +71,8 @@ export interface SpawnSandboxModalProps {
   regions?: Region[];
   secrets?: Secret[];
   gpuEnabled?: boolean;
+  /** The deployment offers network.residential_proxy (GET /v1/auth/me features). */
+  residentialProxyEnabled?: boolean;
   templatesLoaded?: boolean;  // false while the caller's /v1/templates fetch is in flight
   /** GET /v1/volumes. The Volumes block renders only when volumesEnabled (me.features.volV1Enabled). */
   volumes?: VolumeOption[];
@@ -153,6 +155,7 @@ export function SpawnSandboxModal({
   regions = [],
   secrets = [],
   gpuEnabled = false,
+  residentialProxyEnabled = false,
   templatesLoaded = true,
   volumes = [],
   volumesEnabled = false,
@@ -183,6 +186,10 @@ export function SpawnSandboxModal({
   // changes it behind the user's back. Restricted mode is an explicit hardening
   // choice and the secret destinations become its managed exceptions.
   const [openEgress, setOpenEgress] = useState(true);
+  // Residential exit: web traffic (:80/:443) leaves through a residential IP.
+  // `resiCountry` is an ISO alpha-2 code, '' = any country.
+  const [residential, setResidential] = useState(false);
+  const [resiCountry, setResiCountry] = useState('');
   // Volume mounts: one row per mount. The same volume may be mounted twice
   // (say a read-only root and a read/write subdir), so rows are keyed by index.
   const [mounts, setMounts] = useState<MountRow[]>([]);
@@ -369,6 +376,7 @@ export function SpawnSandboxModal({
         // Restricted. With secrets, send the explicit choice so the request is
         // unambiguous and the server can compose the credential routes onto it.
         ...((secretSel.length || !openEgress) ? { allow_internet_access: openEgress } : {}),
+        ...(residential ? { network: { residential_proxy: resiCountry.trim() ? { country: resiCountry.trim().toLowerCase() } : true } } : {}),
         ...(gpuEnabled && Number(gpus) > 0 ? { gpus: Number(gpus) } : {}),
         ...(env      ? { env } : {}),
         ...(metadata ? { metadata } : {}),
@@ -594,6 +602,48 @@ export function SpawnSandboxModal({
         // about the user's own code, attached to no action they can take.
         openEgress && secretSel.length > 0 && h('span', { className: hintCls },
           'Credentials stay on their routes. Their data doesn’t.'),
+      ),
+
+      residentialProxyEnabled && h('div', { className: 'flex flex-col gap-1.5' },
+        h('span', { className: labelCls }, 'Exit IP'),
+        h('div', {
+          role: 'group',
+          'aria-label': 'Exit IP address',
+          className: 'grid grid-cols-2 border border-zinc-800 p-1 gap-1 bg-black/20',
+        },
+          h('button', {
+            type: 'button',
+            'aria-pressed': !residential,
+            onClick: () => setResidential(false),
+            className: 'h-9 px-3 text-left text-[12px] border transition-colors ' +
+              (!residential
+                ? 'border-zinc-600 bg-zinc-900 text-zinc-100'
+                : 'border-transparent text-zinc-500 hover:text-zinc-300'),
+          }, 'Datacenter'),
+          h('button', {
+            type: 'button',
+            'aria-pressed': residential,
+            onClick: () => setResidential(true),
+            className: 'h-9 px-3 text-left text-[12px] border transition-colors ' +
+              (residential
+                ? 'border-zinc-600 bg-zinc-900 text-zinc-100'
+                : 'border-transparent text-zinc-500 hover:text-zinc-300'),
+          }, 'Residential'),
+        ),
+        residential && h('label', { className: 'flex items-center gap-2' },
+          h('span', { className: subLabelCls }, 'Country'),
+          h('input', {
+            value: resiCountry, placeholder: 'any', maxLength: 2, spellCheck: false,
+            'aria-label': 'Exit country (ISO code)',
+            onChange: (e: { target: { value: string } }) => setResiCountry(e.target.value.replace(/[^a-zA-Z]/g, '').toLowerCase()),
+            className: fieldCls + ' w-16 font-mono',
+          }),
+          h('span', { className: hintCls }, 'ISO code such as us or de'),
+        ),
+        h('span', { className: hintCls },
+          residential
+            ? 'Web traffic leaves through a residential IP, one per sandbox. UDP other than DNS is blocked. Billed per GiB.'
+            : 'Traffic leaves from the host’s datacenter address.'),
       ),
 
       (regions.length > 1 || !!region) && h('label', { className: 'flex flex-col gap-1.5' },
