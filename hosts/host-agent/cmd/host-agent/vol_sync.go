@@ -289,7 +289,8 @@ func volSyncFollowUp(sandboxID, mountID string, behind bool) {
 			r.delay = volSyncRetryMax
 		}
 	}
-	r.timer = time.AfterFunc(r.delay, func() { volSyncRetryRun(sandboxID, mountID) })
+	run := volSyncRetryRun // read here, not when the timer fires
+	r.timer = time.AfterFunc(r.delay, func() { run(sandboxID, mountID) })
 }
 
 // volCancelSyncs cancels the syncs running on a sandbox's mounts, for its

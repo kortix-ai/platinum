@@ -48,9 +48,10 @@ func TestVolSyncStallsInARowFail(t *testing.T) {
 	volSyncCommitBudget, volSyncStallFor = 50*time.Millisecond, 0
 	t.Cleanup(func() { volSyncRetryRun, volSyncCommitBudget, volSyncStallFor = prevRun, prevC, prevF })
 	rig := newSettleRig(t, "sbx_stallrow", "vm_stallrow", false)
-	stalled := true
+	var stalled atomic.Bool
+	stalled.Store(true)
 	rig.commit = func(w http.ResponseWriter, r *http.Request) {
-		if stalled {
+		if stalled.Load() {
 			<-r.Context().Done()
 			return
 		}
@@ -66,9 +67,9 @@ func TestVolSyncStallsInARowFail(t *testing.T) {
 	want(1, false)
 	want(2, true)
 	want(3, false) // the failure started the count again
-	stalled = false
+	stalled.Store(false)
 	rig.run() // unsettled: not a stall
-	stalled = true
+	stalled.Store(true)
 	want(4, false)
 	want(5, true)
 }
