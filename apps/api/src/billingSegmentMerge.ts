@@ -16,6 +16,13 @@
  *     only WHERE ended_at IS NULL (billingSegmentWriter), so a closed row is
  *     never written again and the job cannot race the sampler or a flush. The
  *     rows are still locked FOR UPDATE, so two runs of the job cannot meet.
+ *   * One snapshot per chunk (REPEATABLE READ). The sampler and flushes keep
+ *     accumulating into open rows and inserting new ones in the same sandbox
+ *     range while a chunk runs; under READ COMMITTED each check would see their
+ *     commits and the before/after proof would fail on someone else's write,
+ *     and a row closed after the lock could join a run unlocked. In one
+ *     snapshot the checks and the merge see the same rows plus the job's own
+ *     writes, and only rows that were closed (and so locked) when it began.
  *   * close_reason 'cap' or 'cap_next' only. Every other reason marks a real
  *     boundary (a stop, a resize, a price, a gap) and stays.
  *   * Each member must already satisfy the reader's uniformity bound on its own
@@ -34,6 +41,10 @@
  * the run and the others are DELETED, in one statement. No row is inserted, so
  * the (sandbox_id, segment_version) unique index never sees a new key. The
  * merged row is stamped 'cap_next': uniform, apportionable.
+ *
+ * DRY RUN. `apply: false` runs only the run-finding query, as a read-only
+ * SELECT: no lock, no write, no WAL, no dead tuples. It reports what the merge
+ * would fold; it does not exercise the proof below, which runs only on apply.
  *
  * PROOF, PER CHUNK, BEFORE COMMIT. Per (sandbox, resource, org, user, period):
  * the sums of accrued_micros, billed_secs, cpu_secs, ram_gib_secs and
@@ -63,10 +74,6 @@ export class MergeVerificationError extends Error {
     super(`billing: segment merge changed what it must not (${detail}); this chunk was rolled back`);
     this.name = 'MergeVerificationError';
   }
-}
-
-class DryRun extends Error {
-  constructor(readonly result: MergeChunkResult) { super('dry run'); }
 }
 
 /** Totals per (sandbox, resource, org, user, period), as stable strings. */
@@ -107,10 +114,71 @@ async function breaches(tx: Pg, after: string, through: string): Promise<Record<
 }
 
 /**
+ * The run-finding CTEs (cfg, cand, ordered, islands, runs) for one sandbox
+ * range, as a fragment both the dry run and the merge build on.
+ */
+function runsCte(tx: Pg, after: string, through: string) {
+  return tx`
+    WITH cfg AS (
+      SELECT (SELECT btrim(value #>> '{}', '"')::timestamptz FROM app_config
+               WHERE key = 'billing.compact_read_from') AS c
+    ), cand AS (
+      SELECT g.id, g.sandbox_id, g.bill_state, g.org_id, g.user_id, g.period_start,
+             g.cpu, g.ram_mb, g.disk_gb, g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros,
+             g.started_at, g.settled_through, g.segment_version,
+             g.cpu_secs, g.ram_gib_secs, g.storage_gib_secs, g.accrued_micros, g.billed_secs, g.settle_count,
+             (cfg.c IS NOT NULL AND g.settled_through >= cfg.c) AS above
+        FROM billing_usage_segments g, cfg
+       WHERE g.sandbox_id > ${after} AND g.sandbox_id <= ${through}
+         AND g.ended_at IS NOT NULL
+         AND g.close_reason IN ('cap', 'cap_next')
+         AND EXTRACT(EPOCH FROM (g.settled_through - g.started_at)) - g.billed_secs >= 0
+         AND EXTRACT(EPOCH FROM (g.settled_through - g.started_at)) - g.billed_secs <= g.settle_count
+         AND (cfg.c IS NULL OR g.started_at >= cfg.c OR g.settled_through < cfg.c)
+    ), ordered AS (
+      SELECT cand.*, lag(settled_through) OVER w AS prev_end
+        FROM cand
+      WINDOW w AS (PARTITION BY sandbox_id, bill_state, org_id, user_id, period_start,
+                                cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros,
+                                storage_price_micros, above
+                   ORDER BY started_at, segment_version)
+    ), islands AS (
+      SELECT ordered.*,
+             SUM(CASE WHEN prev_end = started_at THEN 0 ELSE 1 END) OVER w AS island
+        FROM ordered
+      WINDOW w AS (PARTITION BY sandbox_id, bill_state, org_id, user_id, period_start,
+                                cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros,
+                                storage_price_micros, above
+                   ORDER BY started_at, segment_version ROWS UNBOUNDED PRECEDING)
+    ), runs AS (
+      SELECT (array_agg(id ORDER BY segment_version))[1] AS keep_id,
+             array_agg(id) AS ids,
+             min(started_at) AS started_at, max(settled_through) AS settled_through,
+             SUM(cpu_secs) AS cpu_secs, SUM(ram_gib_secs) AS ram_gib_secs,
+             SUM(storage_gib_secs) AS storage_gib_secs, SUM(accrued_micros) AS accrued_micros,
+             SUM(billed_secs) AS billed_secs, SUM(settle_count) AS settle_count
+        FROM islands
+       GROUP BY sandbox_id, bill_state, org_id, user_id, period_start,
+                cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros,
+                storage_price_micros, above, island
+      HAVING count(*) > 1
+    )`;
+}
+
+/** Same `through` as a chunk would cover: the next `n` sandbox ids after `after`. */
+async function chunkEnd(tx: Pg, after: string, n: number): Promise<string | null> {
+  const [b] = await tx`
+    SELECT max(sandbox_id) AS through FROM (
+      SELECT DISTINCT sandbox_id FROM billing_usage_segments
+       WHERE sandbox_id > ${after} ORDER BY 1 LIMIT ${n}) x`;
+  return (b as any)?.through ?? null;
+}
+
+/**
  * Merge one chunk: the next `sandboxes` sandbox ids after `after`.
  *
- * `apply: false` runs every statement and every check, then rolls back, so a
- * dry run reports exactly what an applied run would do.
+ * `apply: false` is a read-only SELECT of the runs the merge would fold, with
+ * no lock and no write (see DRY RUN above).
  */
 export async function mergeCapSegmentsChunk(
   pg: postgres.Sql<any>,
@@ -119,123 +187,79 @@ export async function mergeCapSegmentsChunk(
   const started = Date.now();
   const n = Math.max(1, Math.min(10_000, Math.floor(opts.sandboxes)));
   const timeout = `${Math.max(1000, Math.floor(opts.statementTimeoutMs ?? 120_000))}ms`;
-  try {
-    return await pg.begin(async (tx) => {
-      // LOCAL: scoped to this transaction, so it cannot leak through a pooler
-      // into whatever borrows the connection next.
-      await tx`SELECT set_config('statement_timeout', ${timeout}, true),
-                      set_config('lock_timeout', '5s', true)`;
-      const [b] = await tx`
-        SELECT max(sandbox_id) AS through FROM (
-          SELECT DISTINCT sandbox_id FROM billing_usage_segments
-           WHERE sandbox_id > ${opts.after} ORDER BY 1 LIMIT ${n}) x`;
-      const through: string | null = (b as any)?.through ?? null;
-      if (through == null) {
-        return { after: opts.after, through: null, runs: 0, members: 0, deleted: 0, ms: Date.now() - started };
-      }
+  const mode = opts.apply ? 'isolation level repeatable read' : 'isolation level repeatable read read only';
+  return await pg.begin(mode, async (tx) => {
+    // LOCAL: scoped to this transaction, so it cannot leak through a pooler
+    // into whatever borrows the connection next.
+    await tx`SELECT set_config('statement_timeout', ${timeout}, true),
+                    set_config('lock_timeout', '5s', true)`;
+    const through = await chunkEnd(tx, opts.after, n);
+    if (through == null) {
+      return { after: opts.after, through: null, runs: 0, members: 0, deleted: 0, ms: Date.now() - started };
+    }
 
-      await tx`SELECT id FROM billing_usage_segments
-                WHERE sandbox_id > ${opts.after} AND sandbox_id <= ${through}
-                  AND ended_at IS NOT NULL AND close_reason IN ('cap', 'cap_next')
-                FOR UPDATE`;
-      const before = await totals(tx, opts.after, through);
-      const badBefore = await breaches(tx, opts.after, through);
+    if (!opts.apply) {
+      const [d] = await tx`
+        ${runsCte(tx, opts.after, through)}
+        SELECT count(*)::int AS runs,
+               COALESCE(SUM(cardinality(ids)), 0)::int AS members
+          FROM runs`;
+      const r = d as any;
+      return { after: opts.after, through, runs: r.runs, members: r.members, deleted: r.members - r.runs,
+               ms: Date.now() - started };
+    }
 
-      const [res] = await tx`
-        WITH cfg AS (
-          SELECT (SELECT btrim(value #>> '{}', '"')::timestamptz FROM app_config
-                   WHERE key = 'billing.compact_read_from') AS c
-        ), cand AS (
-          SELECT g.id, g.sandbox_id, g.bill_state, g.org_id, g.user_id, g.period_start,
-                 g.cpu, g.ram_mb, g.disk_gb, g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros,
-                 g.started_at, g.settled_through, g.segment_version,
-                 g.cpu_secs, g.ram_gib_secs, g.storage_gib_secs, g.accrued_micros, g.billed_secs, g.settle_count,
-                 (cfg.c IS NOT NULL AND g.settled_through >= cfg.c) AS above
-            FROM billing_usage_segments g, cfg
-           WHERE g.sandbox_id > ${opts.after} AND g.sandbox_id <= ${through}
-             AND g.ended_at IS NOT NULL
-             AND g.close_reason IN ('cap', 'cap_next')
-             AND EXTRACT(EPOCH FROM (g.settled_through - g.started_at)) - g.billed_secs >= 0
-             AND EXTRACT(EPOCH FROM (g.settled_through - g.started_at)) - g.billed_secs <= g.settle_count
-             AND (cfg.c IS NULL OR g.started_at >= cfg.c OR g.settled_through < cfg.c)
-        ), ordered AS (
-          SELECT cand.*, lag(settled_through) OVER w AS prev_end
-            FROM cand
-          WINDOW w AS (PARTITION BY sandbox_id, bill_state, org_id, user_id, period_start,
-                                    cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros,
-                                    storage_price_micros, above
-                       ORDER BY started_at, segment_version)
-        ), islands AS (
-          SELECT ordered.*,
-                 SUM(CASE WHEN prev_end = started_at THEN 0 ELSE 1 END) OVER w AS island
-            FROM ordered
-          WINDOW w AS (PARTITION BY sandbox_id, bill_state, org_id, user_id, period_start,
-                                    cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros,
-                                    storage_price_micros, above
-                       ORDER BY started_at, segment_version ROWS UNBOUNDED PRECEDING)
-        ), runs AS (
-          SELECT (array_agg(id ORDER BY segment_version))[1] AS keep_id,
-                 array_agg(id) AS ids,
-                 min(started_at) AS started_at, max(settled_through) AS settled_through,
-                 SUM(cpu_secs) AS cpu_secs, SUM(ram_gib_secs) AS ram_gib_secs,
-                 SUM(storage_gib_secs) AS storage_gib_secs, SUM(accrued_micros) AS accrued_micros,
-                 SUM(billed_secs) AS billed_secs, SUM(settle_count) AS settle_count
-            FROM islands
-           GROUP BY sandbox_id, bill_state, org_id, user_id, period_start,
-                    cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros,
-                    storage_price_micros, above, island
-          HAVING count(*) > 1
-        ), del AS (
-          DELETE FROM billing_usage_segments g USING runs r
-           WHERE g.id = ANY (r.ids) AND g.id <> r.keep_id
-          RETURNING g.id
-        ), upd AS (
-          UPDATE billing_usage_segments g
-             SET started_at       = r.started_at,
-                 settled_through  = r.settled_through,
-                 ended_at         = r.settled_through,
-                 cpu_secs         = r.cpu_secs,
-                 ram_gib_secs     = r.ram_gib_secs,
-                 storage_gib_secs = r.storage_gib_secs,
-                 accrued_micros   = r.accrued_micros,
-                 billed_secs      = r.billed_secs,
-                 settle_count     = r.settle_count,
-                 close_reason     = 'cap_next'
-            FROM runs r
-           WHERE g.id = r.keep_id AND g.ended_at IS NOT NULL
-          RETURNING g.id
-        )
-        SELECT (SELECT count(*) FROM runs)::int AS runs,
-               (SELECT COALESCE(SUM(cardinality(ids)), 0) FROM runs)::int AS members,
-               (SELECT count(*) FROM del)::int AS deleted,
-               (SELECT count(*) FROM upd)::int AS updated`;
-      const r = res as any;
-      if (r.updated !== r.runs) throw new MergeVerificationError(`updated ${r.updated} of ${r.runs} runs`);
-      if (r.deleted !== r.members - r.runs) {
-        throw new MergeVerificationError(`deleted ${r.deleted}, expected ${r.members - r.runs}`);
-      }
+    await tx`SELECT id FROM billing_usage_segments
+              WHERE sandbox_id > ${opts.after} AND sandbox_id <= ${through}
+                AND ended_at IS NOT NULL AND close_reason IN ('cap', 'cap_next')
+              FOR UPDATE`;
+    const before = await totals(tx, opts.after, through);
+    const badBefore = await breaches(tx, opts.after, through);
 
-      const after = await totals(tx, opts.after, through);
-      if (after.size !== before.size) throw new MergeVerificationError(`groups ${before.size} -> ${after.size}`);
-      for (const [k, v] of before) {
-        if (after.get(k) !== v) throw new MergeVerificationError(`totals for ${k}: ${v} -> ${after.get(k)}`);
-      }
-      const badAfter = await breaches(tx, opts.after, through);
-      for (const k of Object.keys(badBefore)) {
-        if ((badAfter[k] ?? 0) > (badBefore[k] ?? 0)) {
-          throw new MergeVerificationError(`${k} ${badBefore[k]} -> ${badAfter[k]}`);
-        }
-      }
+    const [res] = await tx`
+      ${runsCte(tx, opts.after, through)}, del AS (
+        DELETE FROM billing_usage_segments g USING runs r
+         WHERE g.id = ANY (r.ids) AND g.id <> r.keep_id
+        RETURNING g.id
+      ), upd AS (
+        UPDATE billing_usage_segments g
+           SET started_at       = r.started_at,
+               settled_through  = r.settled_through,
+               ended_at         = r.settled_through,
+               cpu_secs         = r.cpu_secs,
+               ram_gib_secs     = r.ram_gib_secs,
+               storage_gib_secs = r.storage_gib_secs,
+               accrued_micros   = r.accrued_micros,
+               billed_secs      = r.billed_secs,
+               settle_count     = r.settle_count,
+               close_reason     = 'cap_next'
+          FROM runs r
+         WHERE g.id = r.keep_id AND g.ended_at IS NOT NULL
+        RETURNING g.id
+      )
+      SELECT (SELECT count(*) FROM runs)::int AS runs,
+             (SELECT COALESCE(SUM(cardinality(ids)), 0) FROM runs)::int AS members,
+             (SELECT count(*) FROM del)::int AS deleted,
+             (SELECT count(*) FROM upd)::int AS updated`;
+    const r = res as any;
+    if (r.updated !== r.runs) throw new MergeVerificationError(`updated ${r.updated} of ${r.runs} runs`);
+    if (r.deleted !== r.members - r.runs) {
+      throw new MergeVerificationError(`deleted ${r.deleted}, expected ${r.members - r.runs}`);
+    }
 
-      const out: MergeChunkResult = {
-        after: opts.after, through, runs: r.runs, members: r.members, deleted: r.deleted,
-        ms: Date.now() - started,
-      };
-      if (!opts.apply) throw new DryRun(out);
-      return out;
-    });
-  } catch (e) {
-    if (e instanceof DryRun) return e.result;
-    throw e;
-  }
+    const after = await totals(tx, opts.after, through);
+    if (after.size !== before.size) throw new MergeVerificationError(`groups ${before.size} -> ${after.size}`);
+    for (const [k, v] of before) {
+      if (after.get(k) !== v) throw new MergeVerificationError(`totals for ${k}: ${v} -> ${after.get(k)}`);
+    }
+    const badAfter = await breaches(tx, opts.after, through);
+    for (const k of Object.keys(badBefore)) {
+      if ((badAfter[k] ?? 0) > (badBefore[k] ?? 0)) {
+        throw new MergeVerificationError(`${k} ${badBefore[k]} -> ${badAfter[k]}`);
+      }
+    }
+
+    return { after: opts.after, through, runs: r.runs, members: r.members, deleted: r.deleted,
+             ms: Date.now() - started };
+  });
 }

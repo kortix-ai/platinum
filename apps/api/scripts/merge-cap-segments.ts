@@ -8,6 +8,17 @@
 //   DATABASE_URL=… bun scripts/merge-cap-segments.ts --apply --sleep-ms 500
 //   DATABASE_URL=… bun scripts/merge-cap-segments.ts --apply --after sbx_01K… --max-chunks 50
 //
+// THIS IS OPTIONAL CLEANUP. The writer fix alone stops new cap rows. The
+// month-to-date readers (spend-local, the gate's refresh, usagePeriod) filter
+// on an equality on period_start, so from the next period rollover they read
+// only that period's segments, which the fixed writer keeps small; they need
+// no merge. The merge only shrinks reads that span the already-bloated
+// periods: all-time and windowed usage, invoices for those months.
+//
+// The dry run (the default) is one read-only SELECT per chunk: no lock, no
+// write, no WAL. It reports the runs that would fold; the per-chunk proof runs
+// only with --apply.
+//
 // RUN IT ONLY AFTER every control-plane color isolates truncated settlements
 // only. An older writer keeps producing one 'cap' row per long settlement, so
 // merging first just leaves the table to regrow; it is still correct either way.
@@ -16,8 +27,10 @@
 // production database is an operator decision, made after a dry run on that
 // database.
 //
-// STOP AND RESUME. Each chunk is one transaction over the next --chunk sandbox
-// ids and prints the id it ended at. Pass it back as --after to continue.
+// STOP AND RESUME. Each chunk is one REPEATABLE READ transaction over the next
+// --chunk sandbox ids and prints the id it ended at. The control plane can keep
+// running: the sampler's writes land on open rows the merge never touches, and
+// the chunk's checks read one snapshot, so they do not fail on them. Pass it back as --after to continue.
 // Interrupting is safe: a chunk either commits whole or not at all, and a merged
 // run is one row, so a re-run finds nothing more to do there.
 //
@@ -32,10 +45,13 @@
 // merge, 47 k after it, and 14.5 k (warm: 7.8 s -> 0.11 s) only after the table
 // was rewritten. On a live database that rewrite is pg_repack; VACUUM FULL takes
 // an ACCESS EXCLUSIVE lock for its whole duration and blocks every settlement.
+// Confirm the target database offers pg_repack (pg_available_extensions) before
+// applying: without the rewrite the merge costs its WAL and buys readers little.
 //
 // Budget: ~100-140 s and ~200 MB of WAL per 200-sandbox chunk on that copy,
 // almost all of it full-page images of the scattered heap and index pages. Pass
-// --statement-timeout-ms above the slowest statement you see in a dry run.
+// --statement-timeout-ms well above a dry run's per-chunk ms: an applied chunk also
+// locks, runs the checks twice and writes.
 
 import postgres from 'postgres';
 import { mergeCapSegmentsChunk } from '../src/billingSegmentMerge';

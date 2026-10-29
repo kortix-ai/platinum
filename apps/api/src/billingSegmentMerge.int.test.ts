@@ -185,10 +185,17 @@ dbTest('merges contiguous uniform cap runs and leaves every total exactly where 
   const before = await readers();
   expect(before.invariants).toEqual({ misaligned_close: 0, billed_over_span: 0, nonuniform: 0, straddling: 0 });
 
-  // A dry run reports the work and writes nothing.
+  // A dry run reports the work and writes nothing: not even a rolled-back
+  // write or a row lock, either of which stamps the tuple's xmax (and, on
+  // prod, costs the same WAL and dead tuples as the real merge).
+  const touched = async () => ((await pg!`
+    SELECT count(*) FILTER (WHERE xmax::text <> '0')::int AS n FROM billing_usage_segments
+     WHERE sandbox_id LIKE ${PREFIX + '%'}`) as any[])[0].n;
+  expect(await touched()).toBe(0);
   const dry = await mergeAll(false);
   expect(dry.runs).toBeGreaterThan(0);
   expect(await readers()).toEqual(before);
+  expect(await touched()).toBe(0);
   const aBefore = await rows('a');
 
   const done = await mergeAll(true);
@@ -244,3 +251,72 @@ dbTest('property: a randomized fleet merges with identical totals and no new inv
     expect((after.invariants as any)[k]).toBeLessThanOrEqual((before.invariants as any)[k]);
   }
 });
+
+dbTest('merges while the sampler keeps settling into the same sandboxes', async () => {
+  // The writers never stop on prod: open segments accumulate, close 'cap_next'
+  // and reopen inside the very sandbox range a chunk is proving. Each chunk's
+  // before/after checks must see one snapshot, not every commit in between.
+  const W = Array.from({ length: 12 }, (_, i) => `w${String(i).padStart(2, '0')}`);
+  for (const sbx of W) {
+    const t = await caps(sbx, T, 20, 16 * MIN);
+    await seg({ sbx, fromMs: t, toMs: t + MIN, open: true, settle: 1 });
+  }
+  const sumW = async () => ((await pg!`
+    SELECT SUM(accrued_micros)::text AS m FROM billing_usage_segments
+     WHERE sandbox_id LIKE ${PREFIX + 'w%'}`) as any[])[0].m as string;
+  const initial = await sumW();
+
+  const writer = intPg(1);
+  let stop = false, ticks = 0, accrued = 0;
+  const loop = (async () => {
+    while (!stop) {
+      const sbx = PREFIX + W[ticks % W.length];
+      if (ticks % 5 === 4) {
+        // Close the open row the way the sampler does and open the next one.
+        await writer.begin(async (w) => {
+          const [o] = await w`
+            UPDATE billing_usage_segments SET ended_at = settled_through, close_reason = 'cap_next'
+             WHERE sandbox_id = ${sbx} AND ended_at IS NULL
+            RETURNING settled_through, period_start, disk_gb, storage_price_micros, org_id`;
+          await w`
+            INSERT INTO billing_usage_segments
+              (id, sandbox_id, org_id, user_id, started_at, ended_at, period_start, bill_state,
+               disk_gb, storage_price_micros, cpu_secs, ram_gib_secs, storage_gib_secs,
+               accrued_micros, billed_secs, settle_count, settled_through, close_reason, segment_version)
+            VALUES (${`seg_${PREFIX}${++version}`}, ${sbx}, ${(o as any).org_id}, NULL,
+                    ${(o as any).settled_through}, NULL, ${(o as any).period_start}, 'storage',
+                    ${(o as any).disk_gb}, ${(o as any).storage_price_micros}, 0, 0, 0,
+                    0, 0, 0, ${(o as any).settled_through}, NULL, ${version})`;
+        });
+      } else {
+        await writer`
+          UPDATE billing_usage_segments
+             SET settled_through = settled_through + interval '1 second', billed_secs = billed_secs + 1,
+                 settle_count = settle_count + 1, storage_gib_secs = storage_gib_secs + 10,
+                 accrued_micros = accrued_micros + 1
+           WHERE sandbox_id = ${sbx} AND ended_at IS NULL`;
+        accrued++;   // counted once committed, so the expected total below is exact
+      }
+      ticks++;
+    }
+  })();
+  try {
+    const done = await mergeAll(true);
+    expect(done.runs).toBeGreaterThanOrEqual(W.length);
+    expect(done.deleted).toBe(done.members - done.runs);
+  } finally {
+    stop = true;
+    await loop;
+    await writer.end();
+  }
+  expect(ticks).toBeGreaterThan(W.length);
+  // Nothing the writer added was lost or doubled by the merge.
+  const [d] = await pg!`SELECT (${await sumW()}::numeric - ${initial}::numeric)::text AS d`;
+  expect(Number((d as any).d)).toBe(accrued);
+  // Every sandbox still has exactly one open segment.
+  const [c] = await pg!`
+    SELECT count(*) FILTER (WHERE ended_at IS NULL)::int AS open,
+           count(*) FILTER (WHERE ended_at IS NULL AND settled_through < started_at)::int AS bad
+      FROM billing_usage_segments WHERE sandbox_id LIKE ${PREFIX + 'w%'}`;
+  expect(c).toEqual({ open: W.length, bad: 0 });
+}, 120_000);
