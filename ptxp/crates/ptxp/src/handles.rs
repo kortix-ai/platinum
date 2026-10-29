@@ -1,10 +1,15 @@
-//! Machine names are handles (docs/internal/ptxp-v2.md §5, P0): `ptxp
-//! rename`, `retire` and `repoint`, advanced and hidden since compute is
-//! implicit (§11: the primary moves by itself). A name moves; storage (named
-//! by id), the home and running processes do not, and nothing is deleted.
+//! Machine names are handles (docs/internal/ptxp-v2.md §5, P0). `ptxp
+//! rename` is the user's: a machine is called whatever its user likes.
+//! `retire` and `repoint` stay advanced and hidden, since compute is
+//! implicit (§11: the primary moves by itself). A name moves; storage
+//! (named by id), the home and running processes do not, and nothing is
+//! deleted. A rename of the machine in use is seamless: the link daemon
+//! re-keys itself (its forwarded ports and open terminals stay), and the
+//! pin, the primary record, the box cache, the machine's own name file,
+//! its session records and its context follow.
 //!
-//! Why: after a rescue the old box kept its name and stayed in every picker,
-//! so a new window could land on the stale box. A retired box is
+//! Why retire: after a rescue the old box kept its name and stayed in every
+//! picker, so a new window could land on the stale box. A retired box is
 //! `retired-<name>-<yyyymmdd>` (the API cannot change metadata yet, so the
 //! name carries it) and [`ptxp_api::boxes::list`] never offers it.
 
@@ -32,69 +37,88 @@ fn here() -> Option<String> {
     std::env::var("PT_BOX").ok().filter(|s| !s.is_empty()).or_else(|| std::fs::read_to_string(spec::BOX_NAME_FILE).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
-/// The pin (`ptxp use`) and the primary record follow a rename; a retired
-/// machine is neither.
-fn follow_default(from: &str, to: Option<&str>) {
-    let live = to.filter(|t| !t.starts_with(spec::RETIRED_PREFIX));
-    let file = ptxp_api::paths::default_box_file();
-    if ptxp_api::primary::pinned().as_deref() == Some(from) {
-        match live {
-            Some(t) => {
-                let _ = std::fs::write(&file, format!("{t}\n"));
-            }
-            None => {
-                let _ = std::fs::remove_file(&file);
-            }
-        }
-    }
-    if ptxp_api::primary::recorded().as_deref() == Some(from) {
-        if let Some(t) = live {
-            ptxp_api::primary::record(t);
-        }
-    }
-}
-
-/// Renames and follows: the cache, the default, the link, the box's own name file.
+/// Renames and follows: this computer's files ([`ptxp_api::renamed`]), the
+/// link (re-keyed in place: nothing it carries drops), and the machine's
+/// own name file, session records and context.
 async fn do_rename(c: &Ctx, b: &DevBox, to: &str) -> anyhow::Result<DevBox> {
-    let linked = ptxp_link::daemon::running(&b.name);
+    use ptxp_link::daemon;
+    let linked = daemon::running(&b.name);
     let out = boxes::rename(c, b, to).await?;
-    follow_default(&b.name, Some(to));
+    ptxp_api::renamed::follow(&b.name, to);
+    let mut rekeyed = false;
     if linked {
-        let _ = ptxp_link::daemon::stop(&b.name);
-    }
-    if out.is_running() {
-        // Its new shells read their name from here ($PT_BOX); best effort.
-        let s = format!("printf %s {} > {f} && chmod 644 {f}", exec::sh_quote(to), f = spec::BOX_NAME_FILE);
-        let _ = exec::exec(c, &out, &s, Duration::from_secs(20)).await;
-        if linked && !to.starts_with(spec::RETIRED_PREFIX) {
-            let _ = ptxp_link::daemon::ensure_with(to, None);
+        if to.starts_with(spec::RETIRED_PREFIX) {
+            let _ = daemon::stop(&b.name);
+        } else if daemon::ask_rekey(&b.name) && became(to, Duration::from_secs(8)).await {
+            rekeyed = true;
+        } else {
+            // Another build's daemon (a SIGUSR1 would end it), or it did
+            // not answer: restarted under the new name.
+            let _ = daemon::stop(&b.name);
+            if out.is_running() {
+                let _ = daemon::ensure_with(to, None);
+            }
         }
+    }
+    // The re-keyed link does this itself (as it does for a rename made
+    // elsewhere); without one, here. Best effort: a machine that cannot be
+    // reached now gets its name when its link next prepares.
+    if out.is_running() && !rekeyed {
+        let _ = exec::exec(c, &out, &ptxp_api::renamed::on_box_script(&b.name, to), Duration::from_secs(20)).await;
     }
     Ok(out)
 }
 
-/// A box name that is free: no box (retired or not) has it.
-async fn must_be_free(c: &Ctx, name: &str) -> anyhow::Result<()> {
-    if boxes::list_all(c).await?.iter().any(|b| b.name == name) {
-        return Err(CliError::new(format!("a machine named {name} already exists")).hint("ptxp status --all").code(2).into());
+/// A link daemon runs under `name` within `wait`.
+async fn became(name: &str, wait: Duration) -> bool {
+    let until = std::time::Instant::now() + wait;
+    while std::time::Instant::now() < until {
+        if ptxp_link::daemon::running(name) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    ptxp_link::daemon::running(name)
+}
+
+/// A box name that is free: no box (retired or not) has it, in any case.
+async fn must_be_free(c: &Ctx, name: &str, except: &str) -> anyhow::Result<()> {
+    let all = boxes::list_all(c).await?;
+    if let Some(t) = ptxp_api::renamed::taken(name, all.iter().map(|b| b.name.as_str()), except) {
+        let same = if t == name { String::new() } else { format!(" ({t}: names differ in more than case)") };
+        return Err(CliError::new(format!("a machine named {name} already exists{same}")).hint("ptxp status -v --all   (lists your machines)").code(2).into());
     }
     Ok(())
 }
 
-pub async fn rename(g: &Global, from: &str, to: &str) -> anyhow::Result<i32> {
-    check_name(to)?;
+/// `ptxp rename <name>`: your computer (the primary) is called `name`;
+/// `ptxp rename <machine> <name>`: that machine is.
+pub async fn rename(g: &Global, first: &str, second: Option<&str>) -> anyhow::Result<i32> {
+    let (from, to) = match second {
+        Some(t) => (Some(first), t),
+        None => (None, first),
+    };
+    if let Some(why) = ptxp_api::renamed::problem(to) {
+        return Err(CliError::new(format!("{to:?} cannot be a machine's name: {why}")).hint("e.g. ptxp rename marko-mac").code(2).into());
+    }
     let c = ctx(g)?;
-    let b = boxes::must(&c, Some(from)).await?;
+    let b = boxes::must(&c, from).await?;
     if b.name == to {
+        if g.output == Output::Json {
+            json(&json!({ "id": b.id, "from": b.name, "name": b.name, "retired": b.is_retired() }))?;
+        } else {
+            step_ok(g, &b.name, "already has that name".to_string(), None);
+        }
         return Ok(0);
     }
-    must_be_free(&c, to).await?;
+    must_be_free(&c, to, &b.name).await?;
     let out = do_rename(&c, &b, to).await?;
     if g.output == Output::Json {
         json(&json!({ "id": out.id, "from": b.name, "name": out.name, "retired": out.is_retired() }))?;
     } else {
-        let extra = if out.is_running() { " · shells opened from now on show the new name" } else { "" };
-        step_ok(g, &b.name, format!("is now {to}{extra}"), None);
+        let what = if from.is_none() { "your computer".to_string() } else { b.name.clone() };
+        let extra = if out.is_running() { " · open windows and forwarded ports carry on" } else { "" };
+        step_ok(g, &what, format!("is now {to}{extra}"), None);
     }
     Ok(0)
 }
@@ -188,6 +212,48 @@ pub async fn repoint(g: &Global, name: &str, to: &str, yes: bool) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sh(script: &str, home: &std::path::Path) -> std::process::Output {
+        std::process::Command::new("/bin/sh").arg("-c").arg(script).env("HOME", home).env("PATH", "/usr/bin:/bin").output().unwrap()
+    }
+
+    #[test]
+    fn the_machine_takes_its_new_name() {
+        let n = std::process::Command::new("/bin/sh").arg("-n").arg("-c").arg(ptxp_api::renamed::on_box_script("main2", "marko")).output().unwrap();
+        assert!(n.status.success(), "{}", String::from_utf8_lossy(&n.stderr));
+        let s = ptxp_api::renamed::on_box_script("main2", "marko");
+        assert!(s.starts_with("printf %s 'marko' > /etc/pt-experience/box && chmod 644 /etc/pt-experience/box\nsu dev -s /bin/sh -c "), "{s}");
+
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        let sessions = home.join(".pt/sessions");
+        std::fs::create_dir_all(sessions.join("main2")).unwrap();
+        std::fs::write(sessions.join("main2/tab-a.json"), "{}").unwrap();
+        std::fs::create_dir_all(home.join(".pt/boxes")).unwrap();
+        std::fs::write(home.join(".pt/boxes/main2.json"), "{}").unwrap();
+        std::fs::write(home.join(".pt/boxes/other.json"), "{}").unwrap();
+        assert!(sh(&ptxp_api::renamed::dev_script("main2", "marko"), home).status.success());
+        assert!(sessions.join("marko/tab-a.json").is_file(), "the records moved");
+        assert!(!sessions.join("main2").exists(), "nothing left under the old name (no link: the home would merge it into a conflict copy)");
+        assert!(!home.join(".pt/boxes/main2.json").exists() && home.join(".pt/boxes/other.json").exists());
+        // Again: nothing moves twice.
+        assert!(sh(&ptxp_api::renamed::dev_script("main2", "marko"), home).status.success());
+        assert!(sessions.join("marko/tab-a.json").is_file());
+        // An older holder wrote under the old name meanwhile: merged in, never over a newer record.
+        std::fs::create_dir_all(sessions.join("main2")).unwrap();
+        std::fs::write(sessions.join("main2/tab-b.json"), "{}").unwrap();
+        std::fs::write(sessions.join("main2/tab-a.json"), "old").unwrap();
+        assert!(sh(&ptxp_api::renamed::dev_script("main2", "marko"), home).status.success());
+        assert!(sessions.join("marko/tab-b.json").is_file());
+        assert_eq!(std::fs::read_to_string(sessions.join("marko/tab-a.json")).unwrap(), "{}", "the newer record stays");
+        assert!(!sessions.join("main2").exists());
+        // And back.
+        assert!(sh(&ptxp_api::renamed::dev_script("marko", "main2"), home).status.success());
+        assert!(sessions.join("main2/tab-a.json").is_file() && !sessions.join("marko").exists());
+        // A machine with no records yet: nothing to do.
+        assert!(sh(&ptxp_api::renamed::dev_script("fresh", "new"), home).status.success());
+        assert!(!sessions.join("new").exists());
+    }
 
     #[test]
     fn retired_names_fit_a_box_name() {

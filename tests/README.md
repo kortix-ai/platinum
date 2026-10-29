@@ -23,6 +23,12 @@ need a migrated database, and host tests need Linux capabilities.
    fixture synthesis must not dominate the structure being measured. The GC
    repeated-manifest regression generates distinct 64-character SHA fixtures
    without per-byte conversion loops or a retained million-string cache.
+   Volume-gateway reads also cover mapped zero image blocks mixed with stored
+   bytes and true file holes, range/EOF boundaries and immediate output failure.
+   Their discard benchmark reports allocation/dispatch cost, never wire throughput.
+   Independent randomized image rounds own separate in-memory CAS maps, sharing
+   only immutable seed objects; keep every round and publication byte check
+   without retaining unreachable commits from earlier rounds.
 10. Lost-acknowledgement fixtures synchronize storage commit separately from HTTP
     completion. A client deadline does not prove the remote commit happened.
     Use a bounded commit barrier; preserve the request deadline, single-attempt

@@ -238,6 +238,15 @@ pub async fn kill(ctx: &Ctx, b: &DevBox, session: &str) {
     let _ = exec::exec(ctx, b, &kill_script(session), EXEC_TIMEOUT).await;
 }
 
+/// The name `b` goes by in `cached` when that is no longer its own: the
+/// cache entry with its id under another name, and none under its name.
+pub(crate) fn renamed_in(cached: &[DevBox], b: &DevBox) -> Option<String> {
+    if cached.iter().any(|c| c.id == b.id && c.name == b.name) {
+        return None;
+    }
+    cached.iter().find(|c| c.id == b.id && c.name != b.name).map(|c| c.name.clone())
+}
+
 /// The platform, as a session sees it.
 struct ApiRemote<'a> {
     ctx: &'a Ctx,
@@ -338,6 +347,9 @@ impl session::Remote for ApiRemote<'_> {
     async fn link_ready(&self, b: &DevBox) -> bool {
         std::env::var("PT_LINK_TERM").as_deref() != Ok("0") && ws::link_ready(&b.name).await
     }
+    fn renamed(&self, b: &DevBox) -> Option<String> {
+        renamed_in(&cache::all(), b)
+    }
     fn remember(&self, b: &DevBox) {
         cache::remember(b);
     }
@@ -352,6 +364,16 @@ impl session::Remote for ApiRemote<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_follows_its_machines_new_name() {
+        let b = |name: &str, id: &str| DevBox::from_sandbox(&serde_json::json!({"id": id, "name": format!("box-{name}"), "state": "running"})).unwrap();
+        let me = b("main2", "sbx_1");
+        assert_eq!(renamed_in(&[b("marko", "sbx_1"), b("other", "sbx_2")], &me).as_deref(), Some("marko"));
+        assert_eq!(renamed_in(&[me.clone(), b("other", "sbx_2")], &me), None, "still its name");
+        assert_eq!(renamed_in(&[b("main2", "sbx_9")], &me), None, "another machine took the name: not this one's");
+        assert_eq!(renamed_in(&[], &me), None, "nothing cached");
+    }
 
     #[test]
     fn session_names_are_clean() {

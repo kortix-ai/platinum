@@ -691,6 +691,10 @@ export interface SandboxState {
   createdAt: string;
   startedAt: string | null;
   stoppedAt: string | null;
+  /** Whether the latest stop saved memory. false: it saved only the disk, so the
+   *  next start cold-boots and every process is gone. null: unknown (not stopped
+   *  since it last ran, or its host does not report it). */
+  memory_saved?: boolean | null;
   deletedAt: string | null;
   /** Public region + datacenter labels the API derives per row. */
   datacenter?: string | null;
@@ -1660,18 +1664,20 @@ export class Sandbox {
   /** POST /:id/stop — stop the VM, keep identity + disk (restart later with
    *  .start()). `waitForStopped` holds the response server-side until the host
    *  confirms. The server caps that hold at 60 s; past it the SDK polls until
-   *  `stopped` or `waitTimeoutMs`, then throws PlatinumTimeoutError. */
-  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string }> {
+   *  `stopped` or `waitTimeoutMs`, then throws PlatinumTimeoutError.
+   *  A waited stop carries `memory_saved`: false when the host could save only
+   *  the disk (the next start cold-boots it), null when unknown. */
+  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string; memory_saved?: boolean | null }> {
     const wait = opts?.waitForStopped || opts?.waitTimeoutMs !== undefined;
     const waitMs = opts?.waitTimeoutMs ?? 30_000;
     const startedAt = Date.now();
-    const r = await this.client.request<{ id: string; state: string }>('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
+    const r = await this.client.request<{ id: string; state: string; memory_saved?: boolean | null }>('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
       query: wait ? { wait_for_state: 'stopped', wait_timeout_ms: waitMs } : undefined,
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });
     if (!wait || r?.state === 'stopped') return r;
     const s = await this._waitUntil('stopped', startedAt + waitMs, { intervalMs: WAIT_CONTINUE_INTERVAL_MS, last: r });
-    return { ...r, id: s.id ?? this.id, state: s.state };
+    return { ...r, id: s.id ?? this.id, state: s.state, ...(s.memory_saved !== undefined ? { memory_saved: s.memory_saved } : {}) };
   }
 
   /** POST /:id/start — start a stopped/archived sandbox (also retries a

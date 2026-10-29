@@ -701,7 +701,9 @@ func volAddDisk(sandboxID, apiSock string, d vold.Device) error {
 	if err := volEnsureNode(d); err != nil {
 		return err
 	}
-	out, err := chRemoteCtx(apiSock, 30*time.Second, "add-disk", volDiskSpec(d, volHotplugQueues(sandboxID)))
+	// The same per-disk speed limit a cold boot gives this volume (vm_ratelimit.go).
+	spec := volDiskSpec(d, volHotplugQueues(sandboxID)) + vmRateLimitsFromEnv().diskOpts()
+	out, err := chRemoteCtx(apiSock, 30*time.Second, "add-disk", spec)
 	if err != nil {
 		return fmt.Errorf("ch add-disk: %w: %s", err, strings.TrimSpace(string(out)))
 	}

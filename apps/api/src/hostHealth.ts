@@ -294,6 +294,17 @@ async function reconcileEdgeHealth(
 //
 // Any HTTP status counts as alive: the edge answers 404 for an unrouted Host
 // header, which is a healthy answer. Only a connection failure/timeout is dead.
+//
+// ONE 404 IS DEAD: `peer-not-trusted`. With EDGE_PEER_GATE=enforce the edge
+// serves :80 only to loopback and EDGE_TRUSTED_PEERS (apps/edge/src/peerGate.ts).
+// This probe dials from the same address the preview proxy does, so an edge that
+// refuses it refuses every preview on the host. Counting that answer as alive
+// meant a changed control-plane address, or a second control plane missing from
+// the list, took down every preview on the host with no cordon and no alert.
+export function edgeAnswerIsAlive(status: number, verdict: string | null): boolean {
+  return status > 0 && verdict !== 'peer-not-trusted';
+}
+
 async function edgeAnswersAt(address: string, timeoutMs: number): Promise<boolean> {
   try {
     const res = await fetch(`http://${address}/`, {
@@ -302,7 +313,15 @@ async function edgeAnswersAt(address: string, timeoutMs: number): Promise<boolea
       signal: AbortSignal.timeout(timeoutMs),
       headers: { 'user-agent': 'platinum-cp-edge-probe' },
     });
-    return typeof res.status === 'number' && res.status > 0;
+    // The literal, not sandboxProxy's EDGE_VERDICT_HEADER: that module is the
+    // whole request path and this one runs in the reconciler.
+    const verdict = res.headers.get('x-pt-edge-verdict');
+    const alive = typeof res.status === 'number' && edgeAnswerIsAlive(res.status, verdict);
+    if (!alive && verdict === 'peer-not-trusted') {
+      console.warn(`[host-health] edge at ${address} refuses this control plane (peer-not-trusted): ` +
+        'add this CP\'s address to EDGE_TRUSTED_PEERS on the host, or every preview there is down');
+    }
+    return alive;
   } catch {
     return false;
   }

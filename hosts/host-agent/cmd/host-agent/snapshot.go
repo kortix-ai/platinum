@@ -1301,6 +1301,8 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 // Any virtio-fs device is dropped: no fs backend is ever running at restore
 // time, and CH aborts the whole restore on a device whose vhost-user socket
 // cannot be connected.
+// The NIC's and guest disks' rate limiters are set to this host's PT_VM_*
+// flags (applyVMRateLimitsToSnapConfig).
 func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string) ([]byte, error) {
 	var c map[string]any
 	if err := json.Unmarshal(cfg, &c); err != nil {
@@ -1337,6 +1339,12 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 	// whose socket points at a daemon that no longer exists; CH aborts the
 	// restore with CreateVirtioFs(VhostUserConnect(SocketConnect: NotFound)).
 	delete(c, "fs")
+	// This host's per-sandbox speed limits, not the ones the template or source
+	// was captured under (vm_ratelimit.go): a warm-pool create is this restore.
+	if lim := vmRateLimitsFromEnv(); applyVMRateLimitsToSnapConfig(c, lim) {
+		log.Printf("[host-agent] clone/restore config: rate limits net=%d Mb/s disk=%d MB/s %d IOPS (0 = unlimited)",
+			lim.NetMbps, lim.DiskMBps, lim.DiskIOPS)
+	}
 	// Serial / debug-console / console: snapshot carries the BUILDER's host
 	// paths (e.g. serial.file=.../sbx_builder/console.log when PT_SERIAL_LOG=1).
 	// On clone restore CH tries to open those paths and fails with NotFound.

@@ -42,6 +42,9 @@ defined here, not yet built.
      (slope under 2% per minute).
    - Every scenario runs ≥2 times, and the report gives the spread. One run is
      never a result.
+   - Sample quantiles keep their interpolation and rounding and never reorder the
+     caller's observations. Compute a distribution from one owned sorted copy.
+     Aggregation/replay CPU time is harness cost, not a faster Platinum operation.
 5. **Telemetry with every run.** Each scenario samples once per second:
    - **Host:** CPU, memory, disk and IO.
    - **CP:** `/health` round-trip, RSS, DB pool in-use/wait, request rate, shed rate.
@@ -631,6 +634,12 @@ Each scenario lists:
   - CP RSS stays bounded (no growth with bytes);
   - refusals are 503 with a code and later succeed.
 
+- **Isolated read calibration:** from `hosts/host-agent`, run
+  `go test ./internal/volgw -run '^TestRead' -bench '^BenchmarkReadZeroImage$' -benchmem`.
+  Mixed stored data, omitted all-zero image blocks, true file holes and range/EOF
+  boundaries must remain byte-exact; output errors stop the read. The discard
+  benchmark measures allocation/dispatch cost, **not download throughput**.
+  It does not replace real HTTP or live under-load correctness evidence.
 - **Twin:** pending. The 2026-10-17 00:13 runs are INVALID: every create was refused `cpu_saturated` right after L12. A settle gate is now in. **Dev smoke:** 2 clients × 20 MB, up 24 MB/s solo / 52 MB/s aggregate, every sha correct.
 
 **L14 `load.memory_pressure`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results below)

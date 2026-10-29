@@ -1,6 +1,6 @@
 # PTXP v2: one durable computer, split by what each byte is worth
 
-Status: design for go/no-go, 2026-10-27. Owner: Marko. Nothing here is built
+Status: accepted direction, 2026-10-28 (§12 is the north star). Owner: Marko. Nothing here is built
 unless it says "today". Read against origin/main `d6e230474` (#2036). It
 revises the state model and autopilot in [`ptxp.md`](ptxp.md); where the two
 disagree, this page wins once it is accepted, and `ptxp.md` is updated to match.
@@ -582,8 +582,9 @@ the last step: the user never has to see, choose or name a box.
    `/work`. They do not address machines. Every command whose box argument
    used to default to `main` now defaults to the primary.
 6. **Housekeeping is automatic.**
-   - `rename`, `retire`, `repoint` and `use` from #2043 stay as advanced
-     commands, hidden from `--help`.
+   - `retire`, `repoint` and `use` from #2043 stay as advanced commands,
+     hidden from `--help`. `rename` is a user command since 2026-10-28: the
+     founder asked that users name their machines whatever they like.
    - After a rescue the primary simply moves (item 3). The superseded
      machine is retired automatically once its work is captured: its root is
      saved and the replacement was forked from it. Nothing is deleted for 14
@@ -654,6 +655,239 @@ Rejected:
 - **A server-side primary flag now.** It needs metadata `PATCH` (P3). For
   one user, the local record plus the rules above give the same answer on
   every computer that lists the same machines.
+
+## 12. North star: the elastic Desktop
+
+Recorded with the founder, 2026-10-28. This section is the direction every
+other section serves; where an earlier section reads as "boxes", read it
+through this one.
+
+### The goal
+
+**A seamless, autoscaling cloud dev computer with a local developer
+experience.** The developer keeps working as on their laptop (editor,
+`localhost`, files, agents) while the computer behind it is a (micro)VM that
+grows and shrinks with the work, never runs out and never loses anything.
+The developer never chooses a machine or a size and pays for exactly what the
+work uses.
+
+### Volume-first: the Desktop is the volumes
+
+| Volume | Holds | Shared how |
+|---|---|---|
+| setup | OS and tools, the image every machine boots | read-only, versioned; every machine boots one version copy-on-write |
+| home | logins, agent sessions, settings | many writers, merged per file (built) |
+| work | repos and uncommitted changes | one writer per volume today; one live filesystem across machines in the horizontal phase |
+| cache / scratch | package stores, build caches, `node_modules`, build output | per machine, never saved; later a shared content-addressed cache |
+
+Compute is a function applied to these volumes: attached on any host,
+replaced at will, sized to the moment. One Desktop per user, one main config.
+
+### Local DX
+
+The Desktop appears on the developer's own computer while they work:
+
+- every port of the Desktop on `localhost` (built: the link);
+- the computer's files at the same paths on the machine, `/mac`, dragged-in
+  screenshots and the clipboard (built);
+- terminals that survive drops, restarts and sleep (built, #2031/#2086/#2098);
+- **the code synced to the developer's computer** so local editors and tools
+  see it (to build: a two-way, low-latency mirror of `work` onto the local
+  disk, conflict-safe, excluding `node_modules`, caches and build output).
+
+### Phase A: vertical (first)
+
+1. **Live resize** of CPU and RAM on the running machine, up to a
+   per-machine cap (e.g. 64 vCPU / 256 GB; never more than one host).
+   Built behind `PT_LIVE_RESIZE` (`docs/internal/live-resize.md`): validate
+   on one real host, enable for internal orgs, boot the primary with
+   headroom. Autoscale it: grow under load, shrink when idle, billed per
+   second for what is allocated.
+2. **Live migration** of a running machine to a bigger or emptier host when
+   it outgrows its node, and of small neighbours away to make room. Volumes
+   are network-backed, so only RAM moves (pre-copy; post-copy for large
+   memory). Not built: Platinum has cold moves only today. Required, not
+   optional: growth must never fail because one host is full.
+
+Done when: a running machine goes from 4 to 32 vCPU and back with no
+restart, and moves to another host with its terminals, ports and agents
+intact, pause under a second.
+
+### Phase B: horizontal (later)
+
+More machines on one Desktop, placed per **session** (a window, an agent, a
+long-running service): new sessions land where there is room, sessions grow
+their machine vertically, empty machines sleep. It stays one computer through
+three illusions, built together:
+
+- **one filesystem**: every machine mounts the same live `work` (one
+  filesystem per host, per-file sync across hosts in about a second, git's
+  index and refs leased to one machine at a time); gated on the workspace
+  benchmark (within 1.5x of a local disk with caches on scratch);
+- **one network**: `localhost` means the Desktop; a port opened on one
+  machine is reachable from every other and from the developer's computer;
+- **one process view**: sessions across machines listed, attached and
+  stopped as one.
+
+Copies of `work` (fork at now) only when a task asks for isolation.
+
+### Team pools: one compute bill, a Desktop each
+
+Recorded with the founder, 2026-10-29 ("that would be optimal"). It falls out
+of the volume-first model: when state lives only in volumes, compute is
+fungible, so a trusted team shares one pool of it the way a company shares an
+office building.
+
+- **A Desktop each.** Every person keeps their own home and work volumes,
+  sessions and agents; nobody reads anyone else's Desktop. Every person's
+  machine is its own VM with its own volumes: the team shares hardware and
+  caches, never Desktops.
+- **One pool, one bill.** The team's hosts (reserved, rented or owned) form
+  one pool all members' machines prefer, billed once for the pool plus any
+  overflow. The pool is sized for the team's combined peak, not the sum of
+  each person's peak: developers are rarely all busy at once (typically
+  30–50% concurrently), so a pooled team pays roughly a third to a half of
+  dedicated per-person capacity. Example: 10 developers at 16 vCPU / 64 GB
+  when busy are about €1,500/month dedicated (10 × OVH RISE-L) and about
+  €450–750 pooled.
+- **Shared volumes.** A team setup image (one golden toolchain, a per-person
+  layer on top), a content-addressed team cache (package stores, build
+  caches, Docker layers: the second install is instant and stored once), and
+  optional team repos and datasets.
+- **Scaling.** Vertical: a member's machine grows live while busy and shrinks
+  when idle, handing capacity back to the pool. Horizontal: machines spread
+  over the pool's hosts and live migration rebalances them; the pool adds
+  hosts under sustained combined load and releases them when it falls;
+  overflow bursts into general Platinum capacity at normal rates, so nobody
+  is blocked.
+- **Fair share.** Per-person floor and ceiling and a priority, so one
+  member's agent swarm never starves someone typing.
+- **Visibility.** A team view of who uses how much, the pool's load and cost
+  per person, for insight rather than chargeback.
+
+Exists today: per-org placement pools (the `fast` pool is granted per org),
+per-person home and work volumes, live disk grow, live CPU/RAM resize (built,
+off), PTXP's per-org gate. To build, after Phase A's live resize and live
+migration: team pools as a product (reserved or owned hosts, preference, one
+bill plus overflow), fair-share scheduling, team volumes (setup image, team
+cache), per-person scoped keys (today's box key covers the whole org, which a
+shared pool cannot accept), and the team view. Which hardware a pool runs on
+(rented per provider, or owned in colocation) is the fleet economics question,
+answered separately.
+
+### Limits
+
+- A single VM never spans hosts. Multi-host single-system-image VMs
+  (ScaleMP, TidalScale, GiantVM) pay network-latency memory access on every
+  cache miss and lose to one host for dev work. One VM tops out at one host
+  (today 96 threads / 384 GB, EM-I520E); beyond that is Phase B.
+- Running processes are not moved between machines (checkpoint/restore is
+  fragile); whole VMs move by live migration instead.
+
+### Performance (whatever the hypervisor)
+
+Both Cloud Hypervisor and QEMU sit on KVM, so CPU-bound work runs at the same
+speed; QEMU's advantages are mature live migration, device passthrough and
+virtiofs DAX. What decides how fast a dev machine feels, in order:
+
+1. CPU single-thread speed: the fleet's EPYC 8434P (Zen 4c) is dense and
+   low-clocked; a primary for heavy dev work wants high-clock hosts.
+2. Disk latency for small-file work: hot paths on local NVMe (scratch),
+   multiqueue virtio-blk with io_uring and iothreads.
+3. Memory: hugepage-backed, preallocated RAM for the primary; virtio-mem to
+   resize.
+4. Dedicated pinned vCPUs for the primary (no overcommit), host CPU model
+   passed through.
+
+### Platform direction: volumes are the source of truth, compute is stateless
+
+The founder's direction for all of Platinum, not only PTXP: every sandbox
+keeps 100% of its durable state in volumes (content-addressed chunks in object
+storage, versioned, forkable); hosts hold only caches and running RAM, and any
+host can be lost or wiped at any time.
+
+- **Gains.** Host loss is never data loss (bounded by the volume's save
+  window); hosts are cattle (roll, drain, replace by moving VMs); live resize
+  and migration move only RAM; fork, snapshot and branch are metadata; chunks
+  dedupe per org; region recovery from replicated object storage; pricing is
+  compute while running plus bytes stored. It removes the incident class of
+  this week (state stranded on a host, data dropped at stop, disks wedged busy).
+- **Costs.** (1) Durability versus write latency is explicit: async saving is
+  local-disk fast with a seconds-wide window; zero loss needs a synchronous
+  journal on a second host (about +0.5–1 ms per fsync in one DC), offered per
+  volume. (2) Cold blocks on a new host stream over the network: prefetch,
+  regional chunk cache, warm pools, local write-back NVMe. (3) RAM is the one
+  thing a crashed host takes: planned moves keep it (live migration, memory
+  snapshots as volume objects), crashes restart processes from volumes with
+  sessions reopened. (4) The state moves into the metadata plane (Postgres
+  catalog, commits, indexes) and object storage, which become the system's
+  true source of truth and bottleneck (the 2026-10-28 85 GB stall was the
+  chunk catalog): highly available, horizontally scaled, fast. (5) Larger
+  blast radius for a metadata or storage outage: regional isolation, caches
+  that serve reads while metadata is down, backpressure instead of failure.
+  (6) Single-writer fencing on every volume; many-writer data only with merge
+  rules. (7) "100%" means 100% of durable state: scratch (caches,
+  `node_modules`, build output) stays local and declared disposable.
+- **Steps.** Converge every sandbox type onto volumes (ordinary sandboxes
+  still use host-local disks plus snapshots); memory snapshots as volume
+  objects; a bulletproof metadata plane; durability classes per volume
+  (sync, async, scratch) with the save window enforced; live migration and
+  warm pools; a continuous chaos drill that kills random hosts and proves zero
+  unexplained loss.
+
+### Prior art and what is new
+
+Each piece exists: storage/compute separation with branchable storage (Neon,
+Aurora, Snowflake), VMs live-migrated on network storage (GCP Compute Engine,
+vMotion, Azure, EC2 + EBS), microVM memory snapshots and clones (CodeSandbox,
+Modal, Firecracker), disposable stateless compute (Lambda), cloud dev
+environments (Codespaces, Gitpod/Ona, Coder, Daytona, E2B), replicated block
+storage (Ceph RBD, DRBD). Multi-host single VMs exist (ScaleMP, TidalScale)
+and are unused for general workloads. Nobody combines them into a developer
+computer: a full Linux machine whose durable state is versioned, branchable,
+content-addressed volumes, on stateless KVM compute that resizes live,
+migrates and scales to zero per second, with a local DX and agents as
+first-class forks of the whole computer. The framing: **Neon, for whole
+computers.** Not a new compute primitive; a new combination, and the hard
+parts are the storage and metadata plane and live resize/migration.
+
+### Future ideas (not planned; recorded so they are not lost)
+
+Ideas from the 2026-10-28 discussion with the founder. None is committed;
+each needs its own design when its time comes.
+
+- **Compute as a function on the Desktop.** `ptxp run [--cpu N] <cmd>` and an
+  agent API ("run the test suite", "give this agent its own machine"): a
+  scheduler packs tasks onto warm capacity, learns each task's size from
+  history, scales to zero, stays within a budget. The user asks for work, not
+  machines.
+- **Workers from the Desktop as it is now.** Throwaway VMs boot from the setup
+  image warm (about a second), mount home, get `work` forked at now (metadata
+  only), run one task, and return results as data: code as a branch or patch,
+  test and build output as artifacts, new cache entries into the shared
+  cache. Never by syncing a live disk back.
+- **Fan-out inside tools.** Test sharding and remote build execution as opt-in
+  acceleration on workers, for jobs a single machine cannot finish fast.
+- **A shared content-addressed cache volume** (package stores, build caches)
+  so a cold worker is as fast as a warm one.
+- **Defragmentation.** Live-migrate small neighbours off a host so a machine
+  can grow in place; rebalance hosts continuously.
+- **Durability tiers per volume.** A synchronous "zero loss" tier (journal on a
+  second host before an fsync returns) beside the async default.
+- **A premium workstation tier.** High-clock hosts (EPYC 9004F / 4004 class),
+  dedicated pinned vCPUs, hugepage RAM, and possibly QEMU for mature live
+  migration, NVMe/NIC/GPU passthrough and virtiofs DAX.
+- **Two-way local sync of `work`.** A low-latency, conflict-safe mirror of the
+  code on the developer's own disk, so local editors and tools work on it
+  directly (excluding `node_modules`, caches, build output).
+- **Many machines on one Desktop** (Phase B) once the shared filesystem passes
+  its benchmark: sessions placed anywhere, one `localhost`, one process view.
+
+### Pricing intent
+
+The founder wants PTXP compute priced at a 60% margin over Platinum's real
+compute cost, which would be cheaper than today's list price. Open until the
+real host cost and fleet utilization are measured; see `ptxp/CONTEXT.md`.
 
 ## Open questions (answers change details, not the decision)
 

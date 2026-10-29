@@ -4323,7 +4323,7 @@ export async function enforceAutoArchive(): Promise<void> {
       SELECT host_id, COUNT(*) AS n
         FROM ${hostCommands}
        WHERE op = 'sandbox.archive'
-         AND status IN ('pending', 'in_progress')
+         AND status IN ('pending', 'in_progress') AND finished_at IS NULL
        GROUP BY host_id
     ), pressure AS (
       -- Host disk usage, straight from the heartbeat the agent already sends
@@ -4494,7 +4494,7 @@ export async function enforceAutoDelete(): Promise<void> {
       SELECT host_id, COUNT(*) AS n
         FROM ${hostCommands}
        WHERE op = 'sandbox.delete'
-         AND status IN ('pending', 'in_progress')
+         AND status IN ('pending', 'in_progress') AND finished_at IS NULL
        GROUP BY host_id
     ), eligible AS (
       SELECT s.id, s.host_id, s.billable_since,
