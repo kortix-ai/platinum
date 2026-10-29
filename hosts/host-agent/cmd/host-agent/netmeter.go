@@ -486,12 +486,24 @@ func meterReleaseTap(tapName string) {
 // durably on disk. A failed spool write leaves the counter in the kernel,
 // unowned, for the next reconcile to finalize again.
 func meterFinalizeLocked(b *meterBinding, why string) {
+	// Both elements in one transaction: each nft commit is 25-30 ms on a dev
+	// host, and this runs in every stop's teardown. One that fails (an element
+	// already gone) leaves the other to go on its own.
+	var dels []string
 	for _, a := range []struct{ set, ip string }{{"m4", b.ip4}, {"m6", b.ip6}} {
 		if a.ip == "" || meter.owner[a.ip] != b.counter {
 			continue
 		}
 		delete(meter.owner, a.ip)
-		meterNft("", "delete", "element", "inet", meterTable, a.set, "{ "+a.ip+" }")
+		dels = append(dels, fmt.Sprintf("delete element inet %s %s { %s }", meterTable, a.set, a.ip))
+	}
+	if len(dels) > 1 {
+		if _, err := meterNft(strings.Join(dels, "\n")+"\n", "-f", "-"); err == nil {
+			dels = nil
+		}
+	}
+	for _, d := range dels {
+		meterNft("", strings.Fields(d)...)
 	}
 	n, ok := readMeterCounter(b.counter)
 	if !ok {

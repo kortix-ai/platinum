@@ -351,27 +351,34 @@ func releaseTapBindings(tap string) {
 	// next, and that guest can belong to any org. The CP-driven reconcile is a
 	// 60s backstop; revocation has to be immediate and local, here.
 	//
-	// It runs BEFORE delTapElems because the ROUTED peer set is keyed by
-	// ADDRESS, and the only place this agent can still learn this TAP's address
-	// is the tap_ip binding delTapElems is about to remove. Afterwards there is
+	// It is read BEFORE the TAP's elements go because the ROUTED peer set is
+	// keyed by ADDRESS, and the only place this agent can still learn this TAP's
+	// address is the tap_ip binding about to be removed. Afterwards there is
 	// nothing left to resolve it from and the routed half of the hole survives.
-	delPeerElems(tap)
-	delTapElems(tap)
+	//
+	// One listing feeds both, and every removal goes in ONE nft transaction,
+	// peers first. Each element used to be its own nft process and commit,
+	// 15-30 ms apiece on a dev host (2026-10-29: three tap elements alone cost
+	// 57 ms of a 263 ms stop teardown).
+	bdoc := listTable("bridge", l2iso.BridgeTable)
+	applyNftDeletes(append(peerElemDeletes(tap, bdoc), tapElemDeletes(tap, bdoc)...))
 }
 
-// delPeerElems withdraws every peer element that mentions a TAP, on both
-// layers. Caller holds l2Mu. Best effort in the same sense as the rest of this
-// file: reconcilePeerSets repairs whatever a failure leaves behind within 60s.
+// nftDelete is one element a teardown removes, and the heartbeat total its
+// removal counts into (nil: none).
+type nftDelete struct {
+	argv  []string
+	total *int
+}
+
+// peerElemDeletes lists every peer element that mentions a TAP, on both
+// layers, from bdoc (the bridge table, read before the TAP's binding goes).
 //
-// It COUNTS into the heartbeat totals: this is the path a cell's delete takes
+// They COUNT into the heartbeat totals: this is the path a cell's delete takes
 // (the withdrawal lands in ~1 s, long before the next reconcile), and totals
 // that only saw reconcile-driven deletes read pairsDeleted 0 forever on dev
 // (2026-09-05 09:02Z, measured right after the totals shipped).
-func delPeerElems(tap string) {
-	if tap == "" {
-		return
-	}
-	bdoc := listTable("bridge", l2iso.BridgeTable)
+func peerElemDeletes(tap string, bdoc *l2iso.Doc) []nftDelete {
 	// The TAP's own addresses, read before its binding is dropped.
 	ips := map[string]struct{}{}
 	for _, e := range bdoc.Elements(l2iso.SetTapIP) {
@@ -379,50 +386,70 @@ func delPeerElems(tap string) {
 			ips[e.Val] = struct{}{}
 		}
 	}
+	var dels []nftDelete
 	for _, e := range bdoc.PeerElements(l2iso.SetPeerPairs) {
-		if e.A != tap && e.B != tap {
-			continue
-		}
-		if out, err := runNft(l2iso.DelPeerPairArgs(e)...); err != nil {
-			peerTotalsAcc.Failures++
-			log.Printf("[host-agent] WARN l2iso: unpair %s . %s: %v: %s", e.A, e.B, err, bytes.TrimSpace(out))
-		} else {
-			peerTotalsAcc.PairsDeleted++
+		if e.A == tap || e.B == tap {
+			dels = append(dels, nftDelete{argv: l2iso.DelPeerPairArgs(e), total: &peerTotalsAcc.PairsDeleted})
 		}
 	}
 	if len(ips) == 0 {
-		return
+		return dels
 	}
 	for _, e := range listTable("inet", l2iso.FilterTable).PeerElements(l2iso.SetPeerIPs) {
-		if _, a := ips[e.A]; !a {
-			if _, b := ips[e.B]; !b {
-				continue
-			}
-		}
-		if out, err := runNft(l2iso.DelPeerIPArgs(e)...); err != nil {
-			peerTotalsAcc.Failures++
-			log.Printf("[host-agent] WARN l2iso: unpair ip %s . %s: %v: %s", e.A, e.B, err, bytes.TrimSpace(out))
-		} else {
-			peerTotalsAcc.IPsDeleted++
+		_, a := ips[e.A]
+		_, b := ips[e.B]
+		if a || b {
+			dels = append(dels, nftDelete{argv: l2iso.DelPeerIPArgs(e), total: &peerTotalsAcc.IPsDeleted})
 		}
 	}
+	return dels
 }
 
-// delTapElems drops every element belonging to a TAP from all three sets. Takes only
-// the TAP name because teardownTAP does (network.go), and most of its call
-// sites have no IP in scope. Reconcile is the real reaper; this just keeps the
-// steady state clean.
-func delTapElems(tap string) {
-	if tap == "" {
-		return
-	}
-	doc := listTable("bridge", l2iso.BridgeTable)
+// tapElemDeletes lists every element belonging to a TAP in all three binding
+// sets. Takes only the TAP name because teardownTAP does (network.go), and
+// most of its call sites have no IP in scope. Reconcile is the real reaper;
+// this just keeps the steady state clean.
+func tapElemDeletes(tap string, doc *l2iso.Doc) []nftDelete {
+	var dels []nftDelete
 	for _, set := range []string{l2iso.SetTapIP, l2iso.SetTapMAC, l2iso.SetTapIP6} {
 		for _, e := range doc.Elements(set) {
-			if e.Tap != tap {
-				continue
+			if e.Tap == tap {
+				dels = append(dels, nftDelete{argv: l2iso.DelElementArgs(set, e)})
 			}
-			runNft(l2iso.DelElementArgs(set, e)...)
+		}
+	}
+	return dels
+}
+
+// applyNftDeletes removes the elements in one transaction. They come from a
+// listing taken under l2Mu, so it fails only when something outside this agent
+// changed the sets meanwhile; then each goes on its own, so the rest still
+// do. Caller holds l2Mu. Best effort in the same sense as the rest of this
+// file: reconcilePeerSets repairs whatever a failure leaves behind within 60s.
+func applyNftDeletes(dels []nftDelete) {
+	if len(dels) == 0 {
+		return
+	}
+	lines := make([]string, len(dels))
+	for i, d := range dels {
+		lines[i] = strings.Join(d.argv, " ")
+	}
+	if _, err := runNftScript(strings.Join(lines, "\n") + "\n"); err == nil {
+		for _, d := range dels {
+			if d.total != nil {
+				*d.total++
+			}
+		}
+		return
+	}
+	for _, d := range dels {
+		out, err := runNft(d.argv...)
+		switch {
+		case err != nil && d.total != nil:
+			peerTotalsAcc.Failures++
+			log.Printf("[host-agent] WARN l2iso: %s: %v: %s", strings.Join(d.argv[2:], " "), err, bytes.TrimSpace(out))
+		case err == nil && d.total != nil:
+			*d.total++
 		}
 	}
 }
