@@ -712,6 +712,29 @@ type commitIntent struct {
 	done    chan struct{}
 	in      Intent
 	err     error
+	// final is called with an answer that ends the commit for good
+	// (finalAnswer), from the first BeginIntent or a renewal.
+	final func(error)
+	// submitting: the head CAS is in flight and may already have landed.
+	// A renewal's answer no longer ends the try; SubmitCommit's own answer
+	// says what became of it.
+	submitting atomic.Bool
+}
+
+// finalAnswer reports a control plane answer to a commit's intent that no
+// retry of the commit changes: the volume was deleted (404
+// volume_not_found) or this mount generation is no longer the writer (409
+// mount_fenced). These are the two final refusals beginIntent's route sends
+// (apps/api hostApi.ts hostBeginIntent); a mount that only ended
+// (mount_ended, the drive log's answer) still commits what it holds.
+func finalAnswer(err error) bool {
+	return err != nil && (volumeGone(err) || mountFenced(err))
+}
+
+func (ci *commitIntent) answered(err error) {
+	if ci.final != nil && finalAnswer(err) && !ci.submitting.Load() {
+		ci.final(err)
+	}
 }
 
 func (ci *commitIntent) begin(ctx context.Context, cp CPClient, r IntentReq) {
@@ -720,6 +743,7 @@ func (ci *commitIntent) begin(ctx context.Context, cp CPClient, r IntentReq) {
 		go func() {
 			defer close(ci.done)
 			ci.in, ci.err = cp.BeginIntent(ctx, r)
+			ci.answered(ci.err)
 		}()
 	})
 }
@@ -771,6 +795,10 @@ func (ci *commitIntent) keep(ctx context.Context, cp CPClient, r IntentReq) func
 			in, err := cp.BeginIntent(ctx, r)
 			if err != nil {
 				log.Printf("[vold] commit %s: renew intent: %v", r.CommitID, err)
+				if finalAnswer(err) {
+					ci.answered(err)
+					return
+				}
 				continue
 			}
 			if in.LeaseExpiresAt == lease {
@@ -1134,7 +1162,17 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	st := m.snapshotState()
 	res := CommitResult{CommitID: e.commitID, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}
 	m.setEpochState(e.id, epUploading)
+	// A final answer to the intent (finalAnswer) ends the try at once: the
+	// wave it would otherwise finish first (compose, index, every block and
+	// chunk) can never land, and on a large mount it is what the try spends
+	// its memory and time on. The loop acts on the answer (retires a closed
+	// mount, stops committing an open one).
+	ctx, abort := context.WithCancelCause(ctx)
+	defer abort(nil)
 	fail := func(err error) (CommitResult, error) {
+		if c := context.Cause(ctx); finalAnswer(c) && !finalAnswer(err) {
+			err = fmt.Errorf("%w (control plane: %w)", err, c)
+		}
 		m.setEpochState(e.id, epFrozen)
 		m.noteFailure(err)
 		return res, err
@@ -1174,7 +1212,10 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// The inline commit: metadata rides in the head CAS instead of an S3
 	// wave of its own, and the intent is lazy.
 	inline := st.Policy.InlineMeta && metaCP != nil
-	intent := &commitIntent{done: make(chan struct{})}
+	intent := &commitIntent{done: make(chan struct{}), final: func(err error) {
+		log.Printf("[vold] %s commit %s: the control plane's answer is final, ending the try: %v", m.key(), e.commitID, err)
+		abort(err)
+	}}
 	intentReq := IntentReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, BaseCommitID: st.BaseCommitID, Generation: st.Generation}
 	if !inline && !e.carrier {
 		// The intent is taken while the blocks hash and upload; only the
@@ -1569,6 +1610,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	stats.RemovedCopies = idx.Removed
 	req.Stats = stats
 	tCAS0 := time.Now()
+	intent.submitting.Store(true)
 	resp, err := cp.SubmitCommit(ctx, req)
 	err = cpr.do(ctx, "submit commit", err, func(ctx context.Context) error {
 		var serr error
