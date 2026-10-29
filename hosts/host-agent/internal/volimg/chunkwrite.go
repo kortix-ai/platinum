@@ -133,6 +133,8 @@ type chunkWriter struct {
 	ctx context.Context
 	res ChunkedResult
 
+	// mu guards refs, gone, claimed and stored: the uploads write refs
+	// and stored while the planner runs.
 	mu      sync.Mutex
 	refs    map[int]ChunkRef // plan chunk -> where it is stored
 	pending []int
@@ -210,12 +212,16 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 	}
 	cw.plan = plan
 	cw.res.Plan = plan.Stats
+	// Packs sealed while planning are still uploading, and each sets the
+	// refs of its chunks when it is stored: refs only ever under mu.
+	cw.mu.Lock()
 	for i, c := range plan.Chunks {
 		if c.Inherited {
 			cw.refs[i] = c.Ref
 			cw.res.DedupChunks++
 		}
 	}
+	cw.mu.Unlock()
 	if err := cw.flushBatch(); err != nil {
 		return err
 	}
