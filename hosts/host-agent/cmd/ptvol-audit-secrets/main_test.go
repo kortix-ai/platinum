@@ -184,7 +184,7 @@ func TestAuditOnARealExt4Commit(t *testing.T) {
 		if err := fs.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		ops, err := volimg.FullIndex(fs, [16]byte{1})
+		ops, err := volimg.FullIndex(context.Background(), fs, [16]byte{1})
 		if err != nil {
 			t.Fatal(err)
 		}

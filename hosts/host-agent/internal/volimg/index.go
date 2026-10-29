@@ -455,6 +455,9 @@ func BuildIndex(ctx context.Context, st BlockStore, org string, base *Index, ops
 			pageCache.put(ref.Sha.String(), chunk)
 		}
 		oi = oj
+		// A page rebuilt is progress: a warm base's pages come from the
+		// page cache, with no store request to count.
+		Progressed(ctx)
 	}
 	root.EntryCount = uint64(max(count, 0))
 
@@ -722,6 +725,7 @@ func writeInoPages(ctx context.Context, base *Index, ops []inoOp) ([]InoPageRef,
 		}
 		flush(len(merged))
 		oi = oj
+		Progressed(ctx) // as BuildIndex's pages
 	}
 	return out, uploads, nil
 }

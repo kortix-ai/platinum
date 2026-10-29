@@ -142,7 +142,7 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	var stats volimg.DeltaStats
 	t0 := time.Now()
 	if base == nil {
-		if ops, err = volimg.FullIndex(fs, volimg.VidOf(r.CommitID)); err != nil {
+		if ops, err = volimg.FullIndex(ctx, fs, volimg.VidOf(r.CommitID)); err != nil {
 			return vold.IndexResult{}, fmt.Errorf("full index: %w", err)
 		}
 		stats.ChangedPaths = len(ops)

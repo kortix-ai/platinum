@@ -343,7 +343,7 @@ func (g *Gateway) MkEmpty(ctx context.Context, sizeGiB int) (*MkEmptyResult, err
 		return nil, err
 	}
 	uuid := fsv.Info.UUIDString()
-	ops, err := volimg.FullIndex(fsv, [16]byte{})
+	ops, err := volimg.FullIndex(ctx, fsv, [16]byte{})
 	fsv.Kill()
 	if err != nil {
 		return nil, err

@@ -611,6 +611,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		return res, stuck
 	}
 	t0 := time.Now()
+	enterStage(ctx, "freeze")
 	if !o.cadenceCommit() && !o.NoFreeze && !o.Unmounted && !m.closed.Load() {
 		// A cadence commit never runs under a hold; this one (a sync's, an
 		// API call's) does, so it lets a change-log step in progress end
@@ -753,9 +754,15 @@ var intentRenewFloor = 30 * time.Second
 // A commit try ends once it stops making progress, not at a fixed time: a
 // large format 2 commit behind a slow catalog needed more than the flat 10
 // minutes it was given, failed at the same point on every try and started
-// over. Progress is storage work done: an S3 request answered
-// (Config.Progress) or a block composed or uploaded (parallel). A control
-// plane round trip is not, so a try stuck on one still ends at commitStall.
+// over. Progress is work done: an S3 request answered (Config.Progress), a
+// block composed or uploaded (parallel), or a unit of local commit work the
+// writer and indexer report through the same hook (a segment of the chunk
+// plan laid out, a batch of chunks resolved, a directory diffed or listed,
+// an index page built). A retry whose chunks an earlier try stored plans
+// them without one S3 request, as a warm index rescan reads none; each used
+// to count as stuck. A control plane round trip is not progress, so a try
+// stuck on one still ends at commitStall, as does one behind a wedged
+// pt-volfs or image read: only completed units count.
 //
 // commitCap bounds a try that keeps progressing. Nothing that waits for a
 // commit counted on the old 10 minutes: every caller of Commit and Flush
@@ -766,10 +773,21 @@ var intentRenewFloor = 30 * time.Second
 // resubmit, a discarding close), and only while that try progresses: a
 // stuck one still frees them at commitStall. The intent lease (2 h unless
 // configured) outlasts the cap, and keep renews a shorter one.
+//
+// commitCap also bounds how long a try trusts a pack it claimed: a pack is
+// taken as live for up to volimg.PackTrustedFor after S3 last touched it,
+// and the head CAS lands up to commitCap later. The sweep keeps a dropped
+// pack in its trash for at least gcTrashFloor, so the sum must stay below
+// it (TestCommitCapKeepsTheGCMargin): a longer cap, or a Known set that
+// outlives one process, needs the claim refreshed first.
 var (
 	commitStall = 10 * time.Minute
 	commitCap   = 90 * time.Minute
 )
+
+// gcTrashFloor is the least time the control plane's sweep keeps a pack in
+// trash before deleting it (VOL_GC_TRASH_HOURS, floored at 48).
+const gcTrashFloor = 48 * time.Hour
 
 var (
 	errCommitStalled = errors.New("vold: commit stalled")
@@ -785,6 +803,17 @@ func progressed(ctx context.Context) {
 	}
 }
 
+type stageKey struct{}
+
+// enterStage records the stage a commit try's own line of work is in from
+// now on (freeze, replay, compose, index, chunks, upload, submit), so a
+// stall names where it stopped, not where it last progressed.
+func enterStage(ctx context.Context, name string) {
+	if p, ok := ctx.Value(stageKey{}).(*atomic.Pointer[string]); ok {
+		p.Store(&name)
+	}
+}
+
 // commitCtx is one commit try's context: cancelled with errCommitStalled
 // once commitStall passes without progress, and with errCommitCap at
 // commitCap. The returned func releases it.
@@ -796,6 +825,8 @@ func (d *Daemon) commitCtx(parent context.Context) (context.Context, func()) {
 	last.Store(time.Now().UnixNano())
 	note := func() { last.Store(time.Now().UnixNano()) }
 	ctx = context.WithValue(ctx, progressKey{}, note)
+	var stage atomic.Pointer[string]
+	ctx = context.WithValue(ctx, stageKey{}, &stage)
 	if d.cfg.Progress != nil {
 		ctx = d.cfg.Progress(ctx, note)
 	}
@@ -813,7 +844,11 @@ func (d *Daemon) commitCtx(parent context.Context) (context.Context, func()) {
 			}
 			idle := time.Since(time.Unix(0, last.Load()))
 			if idle >= stall {
-				cancel(fmt.Errorf("%w: no storage progress in %s", errCommitStalled, stall))
+				where := "commit"
+				if s := stage.Load(); s != nil {
+					where = *s
+				}
+				cancel(fmt.Errorf("%w: no progress in %s for %s", errCommitStalled, where, stall))
 				return
 			}
 			t.Reset(stall - idle)
@@ -920,6 +955,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	}()
 	base := m.ls.Load().base
 	if e.crash && e.replay == nil && m.d.cfg.Journal != nil {
+		enterStage(ctx, "replay")
 		// Only ever a VM that is down (freezeSwitch): the replay becomes part
 		// of the base once this commit lands.
 		pin := &layerSet{frozen: []*epoch{e}, base: base}
@@ -958,6 +994,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 
 	// 1. Compose and hash every dirty block locally (into L1). A block the
 	// write-behind already stored, and not written since, is taken as is.
+	enterStage(ctx, "compose")
 	newMap := base.Clone()
 	reused := make([]bool, len(dirty))
 	var nReused atomic.Int64
@@ -1047,6 +1084,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// without one and the index follows (asyncindex.go).
 	async := m.asyncIndexOK(st, e, chunked, adoptSent)
 	indexPending := false
+	enterStage(ctx, "index")
 	idxErr := func() error {
 		defer func() { tIndex = time.Since(t0) }()
 		if imageSha == st.BaseRef.ImageSha && !e.carrier {
@@ -1090,7 +1128,9 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	}()
 	var chunkRes ChunkedResult
 	var tChunks time.Duration
+	enterStage(ctx, "upload")
 	if chunked && idxErr == nil {
+		enterStage(ctx, "chunks")
 		// Beside the map and index uploads: the commit is invisible until
 		// the head CAS, so their order is free.
 		wg.Add(1)
@@ -1213,6 +1253,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			req.Meta, meta = nil, nil
 		}
 	}
+	enterStage(ctx, "submit")
 	intentID, ierr := intent.wait()
 	tIntent := time.Since(t0)
 	if ierr != nil {
