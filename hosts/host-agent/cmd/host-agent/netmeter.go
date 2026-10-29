@@ -690,8 +690,11 @@ type meterRecord struct {
 	SandboxID   string `json:"sandboxId"`
 	Epoch       string `json:"epoch"`
 	EgressBytes uint64 `json:"egressBytes"`
-	Final       bool   `json:"final,omitempty"`
-	At          int64  `json:"at,omitempty"`
+	// ResidentialBytes is set only on residential records (Epoch == resiEpoch,
+	// see upstream.go), whose EgressBytes is always 0.
+	ResidentialBytes uint64 `json:"residentialBytes,omitempty"`
+	Final            bool   `json:"final,omitempty"`
+	At               int64  `json:"at,omitempty"`
 }
 
 type meterKey struct{ sandboxID, epoch string }
@@ -899,11 +902,20 @@ func meterReportOnce(now time.Time) {
 		live = meterLiveRecords(st, meterLastAcked, now)
 		// Forget keys whose counter is gone; a final carries them now.
 		for k := range meterLastAcked {
+			if k.epoch == resiEpoch {
+				continue
+			}
 			if n, ok := meterCounterName(k.sandboxID, k.epoch); !ok || st.counters[n] == 0 {
 				delete(meterLastAcked, k)
 			}
 		}
 	}
+	for k := range meterLastAcked {
+		if k.epoch == resiEpoch && !residentialCounterLive(k.sandboxID) {
+			delete(meterLastAcked, k)
+		}
+	}
+	live = append(live, residentialLiveRecords(meterLastAcked, now)...)
 	finals := meterSpoolPending(now)
 	for i := range finals {
 		finals[i].At = 0 // spool bookkeeping, not wire
@@ -947,7 +959,7 @@ func meterReportOnce(now time.Time) {
 			if r.Final {
 				finalAcks[k] = true
 			} else {
-				meterLastAcked[k] = meterAck{bytes: r.EgressBytes, at: now}
+				meterLastAcked[k] = meterAck{bytes: r.EgressBytes + r.ResidentialBytes, at: now}
 			}
 		}
 		if err := meterSpoolAck(finalAcks, now); err != nil {

@@ -202,6 +202,13 @@ type NetworkList = string[] | ((ctx: NetworkSelectorCtx) => string[]);
  * Registering a rule grants no egress by itself — reference the host in
  * `allowOut` too (`allowOut: ({ rules }) => [...rules.keys()]`).
  *
+ * `residentialProxy: true` sends the sandbox's web traffic (:80/:443) out
+ * through a residential IP instead of the datacenter address, with a sticky
+ * exit per sandbox. Pass `{ country: 'us' }` to pick the exit country and
+ * `bypass` for hosts that must dial directly (package registries already do).
+ * UDP other than DNS is dropped while it is on, so HTTP/3 and WebRTC cannot
+ * reveal the real address. Billed per GiB moved through the proxy.
+ *
  * Domain matching reads the TLS SNI on :443 and the Host header on :80. Other
  * ports are filtered by address only. Header injection into HTTPS terminates
  * TLS at the host for THAT host alone, using a certificate authority generated
@@ -214,6 +221,15 @@ export interface NetworkConfig {
   rules?:    Record<string, NetworkRule[]> | Map<string, NetworkRule[]>;
   /** Also settable at the top level of the create options. */
   allowInternetAccess?: boolean;
+  /** Exit through a residential IP. `false` or absent = off. */
+  residentialProxy?: boolean | ResidentialProxyConfig;
+}
+
+export interface ResidentialProxyConfig {
+  /** ISO 3166-1 alpha-2 exit country, e.g. `'us'`. Absent = any country. */
+  country?: string;
+  /** Hosts dialed directly, exact or `*.wildcard`. Added to the defaults. */
+  bypass?: string[];
 }
 
 /** Resolve the selector callbacks and Map form into the plain JSON the API
@@ -230,6 +246,7 @@ export function serializeNetwork(net: NetworkConfig | undefined): Record<string,
   if (denyOut)  out.deny_out  = denyOut;
   if (net.rules) out.rules = rules;
   if (net.allowInternetAccess !== undefined) out.allow_internet_access = net.allowInternetAccess;
+  if (net.residentialProxy !== undefined) out.residential_proxy = net.residentialProxy;
   return out;
 }
 
@@ -244,6 +261,9 @@ export interface NetworkView {
   allow_out: string[];
   deny_out: string[];
   rules: Record<string, NetworkRule[]>;
+  /** Present only while the residential proxy is on. `bypass` lists your own
+   *  entries; the default registries are not repeated. */
+  residential_proxy?: { country: string | null; bypass: string[] };
   proxy: boolean;
   applied_at?: string;
   /** Your own policy — exactly what a POST to /:id/network replaces, in the
@@ -262,6 +282,7 @@ export interface NetworkView {
     allow_out: string[];
     deny_out: string[];
     rules: Record<string, NetworkRule[]>;
+    residential_proxy?: { country: string | null; bypass: string[] };
   };
   /** What the control plane added on your behalf, so a UI can say "this host is
    *  reachable BECAUSE a secret is bound" instead of showing rules the user did

@@ -3450,6 +3450,7 @@ const netOwnedView = (v) => v?.owned ?? {
   allow_out: v?.allow_out || [],
   deny_out:  v?.deny_out  || [],
   rules:     netFilterRules(v?.rules, x => x !== ORG_SECRET_MARKER),
+  residential_proxy: v?.residential_proxy,
 };
 
 // The other half: what the control plane derived. Only rules and domains are
@@ -3491,6 +3492,9 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   const [allow, setAllow]     = useState([]);
   const [deny, setDeny]       = useState([]);
   const [rules, setRules]     = useState([]);     // [{host, name, value}]
+  // Residential proxy: false, or {country, bypass}. Sent on EVERY apply: the
+  // POST replaces the whole policy, so leaving it out would switch it off.
+  const [resi, setResi]       = useState(false);
   const [busy, setBusy]       = useState(false);
   const [err, setErr]         = useState('');
   const [warn, setWarn]       = useState('');
@@ -3503,6 +3507,7 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     setAllow(own.allow_out || []);
     setDeny(own.deny_out || []);
     setRules(netRuleRows(own.rules));
+    setResi(own.residential_proxy || false);
     setLoaded(v);
   };
   useEffect(() => {
@@ -3543,7 +3548,9 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     if (denyAll) return `Only ${list(reachable)} reachable. Everything else is blocked.`;
     if (deny.length) return `Everything reachable except ${list(deny)}.`;
     return 'Full outbound internet access.';
-  })();
+  })() + (resi && !(denyAll && !reachable.length)
+    ? ` Web traffic exits through a residential IP${resi.country ? ` in ${resi.country.toUpperCase()}` : ''}.`
+    : '');
 
   const problems = [];
   for (const a of allow) { const c = classifyEntry(a); if (c.kind === 'bad') problems.push(`${a}: ${c.error}`); }
@@ -3562,7 +3569,8 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   const dirty = loaded && (
     JSON.stringify([...allow].sort()) !== JSON.stringify([...(owned.allow_out || [])].sort()) ||
     JSON.stringify([...deny].sort())  !== JSON.stringify([...(owned.deny_out || [])].sort()) ||
-    JSON.stringify(liveRules) !== JSON.stringify(netRuleRows(owned.rules))
+    JSON.stringify(liveRules) !== JSON.stringify(netRuleRows(owned.rules)) ||
+    JSON.stringify(resi || false) !== JSON.stringify(owned.residential_proxy || false)
   );
 
   const apply = async (over) => {
@@ -3573,6 +3581,7 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     const body = {
       allow_out: a, deny_out: d,
       rules: Object.fromEntries(Object.entries(byHost).map(([hst, hdrs]) => [hst, [{ transform: { headers: hdrs } }]])),
+      residential_proxy: over?.resi !== undefined ? over.resi : resi,
     };
     try {
       const res = await api.post(`/v1/sandboxes/${sandboxId}/network`, body);
@@ -3587,10 +3596,10 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   const statusTone = !loaded ? 'text-zinc-600'
     : (denyAll && !reachable.length) ? 'text-red-400'
     : (denyAll || deny.length) ? 'text-amber-300' : 'text-zinc-500';
-  const statusText = !loaded ? 'loading…'
+  const statusText = (!loaded ? 'loading…'
     : (denyAll && !reachable.length) ? 'no egress'
     : denyAll ? `allow-list · ${reachable.length}`
-    : deny.length ? `block-list · ${deny.length}` : 'open';
+    : deny.length ? `block-list · ${deny.length}` : 'open') + (loaded && resi ? ' · residential IP' : '');
 
   const rowLabel = (t, hint) => h('div', { className: 'flex items-baseline gap-2 mb-1.5' },
     h('div', { className: 'label' }, t),
@@ -3617,6 +3626,12 @@ function NetworkSection({ api, sandboxId, onApplied }) {
           }
         }),
         quick('allow all', 'hover:text-zinc-100', () => { setAllow([]); setDeny([]); apply({ allow: [], deny: [] }); }),
+        quick(resi ? 'residential IP: on' : 'residential IP: off', resi ? 'text-emerald-300 hover:text-emerald-200' : 'hover:text-zinc-100', async () => {
+          const next = resi ? false : { country: null, bypass: [] };
+          if (next && !(await confirm({ title: 'Exit through a residential IP?', body: 'Web traffic (ports 80 and 443) leaves through a residential IP address instead of the datacenter address. UDP other than DNS is blocked while it is on. Traffic through it is billed per GiB.', confirmLabel: 'Turn on' }))) return;
+          setResi(next);
+          apply({ resi: next });
+        }),
       ),
     ),
     // The effect sentence gets its own full-width line. It is the most useful
@@ -3625,6 +3640,14 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     err  && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
     warn && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' }, warn),
 
+    resi && h('div', { className: 'flex items-center gap-2 mb-3' },
+      rowLabel('Exit country', 'ISO code such as us or de · empty = any country'),
+      h('input', {
+        value: resi.country || '', placeholder: 'any', spellCheck: false, maxLength: 2, disabled: busy,
+        className: 'input font-mono text-[12px] w-16',
+        onChange: e => setResi({ ...resi, country: e.target.value.trim().toLowerCase() || null }),
+      }),
+    ),
     rowLabel('Reachable', 'addresses, hostnames or *.wildcards'),
     h(EntryChips, { items: allow, onChange: setAllow, disabled: busy, placeholder: 'api.example.com, *.github.com, 8.8.8.8' }),
     // Exact credential destinations derived from bound secrets. They are in
@@ -6984,6 +7007,7 @@ const USAGE_RESOURCES = [
   { match: k => k === 'sandbox.snapshot/storage', label: 'Snapshots',       unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k.endsWith('/storage'),         label: 'Disk',              unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k === 'sandbox.egress/egress_bytes', label: 'Network egress', unit: 'GiB',     qty: u => u / 1024 ** 3 },
+  { match: k => k === 'sandbox.residential_proxy/residential_bytes', label: 'Residential proxy', unit: 'GiB', qty: u => u / 1024 ** 3 },
   { match: k => k === 'template.build/build_seconds', label: 'Template builds', unit: 'minutes', qty: u => u / 60 },
   { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
   { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },

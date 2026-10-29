@@ -55,6 +55,8 @@ import { cfgString, K } from './config';
 export const USAGE_DIVISORS: Readonly<Record<string, number>> = {
   storage: 3600,
   egress_bytes: 1024 * 1024 * 1024,
+  // Bytes through the residential proxy, both directions (residentialProxy.ts).
+  residential_bytes: 1024 * 1024 * 1024,
   // Worker object-storage bytes a PUT stores, priced per GiB (workerStorage.ts).
   worker_storage_bytes: 1024 * 1024 * 1024,
   build_seconds: 60,

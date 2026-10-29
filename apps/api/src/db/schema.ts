@@ -2161,6 +2161,9 @@ export const sandboxEgressCursor = pgTable('sandbox_egress_cursor', {
   epoch: text('epoch').notNull(),
   hostId: text('host_id').notNull(),
   lastBytes: bigint('last_bytes', { mode: 'number' }).notNull().default(0),
+  // Residential proxy bytes (residentialProxy.ts). Reported under their own
+  // epoch, so on any one cursor row at most one of the two counters moves.
+  residentialLastBytes: bigint('residential_last_bytes', { mode: 'number' }).notNull().default(0),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.sandboxId, t.epoch] }),
@@ -2176,6 +2179,8 @@ export const sandboxEgressHourly = pgTable('sandbox_egress_hourly', {
   userId: text('user_id'),
   bytes: bigint('bytes', { mode: 'number' }).notNull().default(0),
   settledBytes: bigint('settled_bytes', { mode: 'number' }).notNull().default(0),
+  residentialBytes: bigint('residential_bytes', { mode: 'number' }).notNull().default(0),
+  residentialSettledBytes: bigint('residential_settled_bytes', { mode: 'number' }).notNull().default(0),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.sandboxId, t.hour] }),

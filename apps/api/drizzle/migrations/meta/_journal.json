@@ -1065,6 +1065,13 @@
       "when": 1793304000000,
       "tag": "0160_volume_billing_record_noop_unlocked",
       "breakpoints": true
+    },
+    {
+      "idx": 161,
+      "version": "7",
+      "when": 1793308076825,
+      "tag": "0161_residential_proxy_meter",
+      "breakpoints": true
     }
   ]
 }

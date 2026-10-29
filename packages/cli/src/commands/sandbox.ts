@@ -187,6 +187,8 @@ const create = defineCommand({
     volume: { type: 'string', alias: 'v', description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
+    'residential-proxy': { type: 'string', description: "Exit through a residential IP: 'on', or a country code (us, de, ...) for the exit country" },
+    'residential-bypass': { type: 'string', description: 'With --residential-proxy: comma-separated hosts dialed directly (package registries already are)' },
   },
   run: handler(async (ctx, args) => {
     // Resolve the template. No --template? Pick a real ready one from the org
@@ -228,6 +230,8 @@ const create = defineCommand({
     if (secrets.length) body.secrets = secrets;
     const volumes = volumeFlagsToMap(repeated(args.volume));
     if (volumes) body.volumes = volumes;
+    const residential = residentialFlag(args);
+    if (residential !== undefined) body.network = { residential_proxy: residential };
     const sp = spinner('creating sandbox');
     let sb;
     try {
@@ -833,6 +837,20 @@ const egressClear = defineCommand({
   }),
 });
 
+// --residential-proxy on|<country> [--residential-bypass a,b] → the API's
+// `residential_proxy` value. 'off' sends false; absent sends nothing.
+function residentialFlag(args: Record<string, unknown>): boolean | { country?: string; bypass?: string[] } | undefined {
+  const v = args['residential-proxy'] === undefined ? undefined : String(args['residential-proxy']).trim().toLowerCase();
+  const bypass = args['residential-bypass'] ? String(args['residential-bypass']).split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  if (v === undefined) {
+    if (bypass) throw new CliError('--residential-bypass needs --residential-proxy', 'add --residential-proxy on (or a country code)');
+    return undefined;
+  }
+  if (v === 'off' || v === 'false') return false;
+  const country = v === 'on' || v === 'true' || v === '' ? undefined : v;
+  return country || bypass ? { ...(country ? { country } : {}), ...(bypass ? { bypass } : {}) } : true;
+}
+
 // POST /:id/network — the full policy surface: allow/deny lists that accept
 // hostnames as well as addresses, plus per-host header transforms.
 //
@@ -848,6 +866,8 @@ const network = defineCommand({
     'no-internet': { type: 'boolean', description: 'Block all outbound (same as --deny-out all)' },
     header: { type: 'string', description: "Repeatable 'host:Name:Value' — inject a header on requests to host" },
     show: { type: 'boolean', description: 'Print the policy in force and exit' },
+    'residential-proxy': { type: 'string', description: "Exit through a residential IP: 'on', or a country code (us, de, ...) for the exit country" },
+    'residential-bypass': { type: 'string', description: 'With --residential-proxy: comma-separated hosts dialed directly (package registries already are)' },
   },
   run: handler(async (ctx, args) => {
     if (args.show) {
@@ -880,6 +900,8 @@ const network = defineCommand({
     if (denyOut) body.deny_out = denyOut;
     if (Object.keys(rules).length) body.rules = rules;
     if (args['no-internet']) body.allow_internet_access = false;
+    const residential = residentialFlag(args);
+    if (residential !== undefined) body.residential_proxy = residential;
     render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
   }),
 });

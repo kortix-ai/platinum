@@ -8,7 +8,7 @@ Platinum billing is prepaid. You buy credits, and metered usage draws down the o
 
 ## What is billed
 
-Platinum samples usage every 60 seconds. It prices **vCPU-seconds** and **GiB-seconds of RAM**. When storage billing is enabled for the deployment, it also prices **GiB-hours of sandbox disk**, and an archived sandbox's disk at the lower archived-storage rate. **Volumes** are priced per GiB-hour of data they store. External requests the sandbox proxy serves are metered whenever billing metering is enabled; their configured per-request price may be zero. Snapshots and GPU attachments are free.
+Platinum samples usage every 60 seconds. It prices **vCPU-seconds** and **GiB-seconds of RAM**. When storage billing is enabled for the deployment, it also prices **GiB-hours of sandbox disk**, and an archived sandbox's disk at the lower archived-storage rate. **Volumes** are priced per GiB-hour of data they store. External requests the sandbox proxy serves are metered whenever billing metering is enabled; their configured per-request price may be zero. Snapshots and GPU attachments are free. Traffic through the [residential proxy](networking.md#exit-through-a-residential-ip) is priced per GiB, in both directions.
 
 | Sandbox state | CPU | RAM | Disk |
 |---|---|---|---|
@@ -159,3 +159,17 @@ curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/sandboxes/$SBX/usage"
 | `since_ms` | window start (epoch ms) |
 | `group=sandbox` | per-sandbox breakdown, spend-ordered |
 | `series` | `hour` or `day` — time-bucketed points; `hour` defaults to the last 24 h |
+
+## Read every charge
+
+`GET /v1/billing/events` lists the org's charges oldest first, one row per settlement. Use it to re-bill your own customers. Store the `cursor` of the last event you processed, and pass it back as `?cursor=` on the next call. `next_cursor` is `null` when you have read everything available. Filter with `?event_type=sandbox.residential_proxy`, and page with `?limit=` (1 to 500, default 100).
+
+```bash
+curl "$PT_API_URL/v1/billing/events?event_type=sandbox.residential_proxy&limit=500" \
+  -H "Authorization: Bearer $PT_TOKEN"
+# {"events":[{"id":"bill_…","cursor":"…","sandbox_id":"sbx_…","event_type":"sandbox.residential_proxy",
+#   "size_class":"residential_bytes","quantity":52428800,"unit_price_micros":8000000,"amount_micros":390625,"ts":"…"}],
+#  "next_cursor":null}
+```
+
+Each `id` is stable, so use it as your idempotency key. A charge appears 2 minutes after it settles.

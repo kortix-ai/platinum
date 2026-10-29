@@ -1424,6 +1424,29 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(usage);
   })
 
+  // GET /v1/billing/events?event_type=&limit=&cursor=
+  //
+  // This org's charges, oldest first, one row per settlement, so a consumer
+  // that re-bills its own customers (an org fronting many users) reads every
+  // charge exactly once: it stores the `cursor` of the last event it processed
+  // and resumes from it. `next_cursor` is null at the end of what is available.
+  // Events younger than two minutes are held back: a settlement stamps `ts`
+  // inside its transaction, so a later-committing one could otherwise appear
+  // behind a cursor that has already passed it.
+  .get('/events', async (c) => {
+    const auth = c.get('auth');
+    const eventType = c.req.query('event_type');
+    if (eventType !== undefined && !/^[a-z_.]{1,64}$/.test(eventType)) {
+      return err(c, 400, 'invalid_event_type', 'event_type must be an event type such as sandbox.residential_proxy');
+    }
+    const limit = finiteInt(c.req.query('limit'), { min: 1, max: 500, fallback: 100 })!;
+    const { decodeEventCursor, listBillingEvents } = await import('../billingEvents');
+    const raw = c.req.query('cursor');
+    const after = raw ? decodeEventCursor(raw) : null;
+    if (raw && !after) return err(c, 400, 'invalid_cursor', 'cursor is not one this endpoint returned');
+    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after }));
+  })
+
   // ── Automatic tier upgrades ─────────────────────────────────────────────
   // Current tier, limits, and (when flags.tier_auto_upgrade is on and the org
   // is auto-managed) the ladder + what's missing for the next rung. Owner/admin

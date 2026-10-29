@@ -482,6 +482,7 @@ func proxyUnregister(ip string) {
 	// next sweep; doing it here makes the window zero.)
 	if sandboxID != "" {
 		zeroizeSandbox(sandboxID, "egress proxy registry entry removed")
+		finalizeResidential(sandboxID)
 	}
 }
 
@@ -765,7 +766,7 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 		// a sweep landing inside it would find an empty set and this handler
 		// would splice anyway. add() refuses if the generation moved.
 		spliceGen := ent.spliceGen.Load()
-		up, err := dialUpstreamForPolicy(ent.policy, verdict, sni, dst, 443)
+		up, err := dialForEntry(ent, verdict, sni, dst, 443)
 		if err != nil {
 			proxyLog(ent, "dial-fail", sni, dst, err.Error())
 			return
@@ -1182,7 +1183,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		key := fmt.Sprintf("%d|%s|%s", dialVerdict, host, dst)
 		if upKey != key {
 			closeUp()
-			nc, err := dialUpstreamForPolicy(ent.policy, dialVerdict, host, dst, port)
+			nc, err := dialForEntry(ent, dialVerdict, host, dst, port)
 			if err != nil {
 				detail, _, _ := sticky.scrubString(err.Error())
 				if errors.Is(err, errEgressPolicyBlocked) {

@@ -2917,6 +2917,23 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ acked });
   })
 
+  // POST /internal/hosts/:id/residential-proxy {sandboxIds}
+  //
+  // The proxy URL, with Platinum's provider credential in it, for each
+  // residential sandbox placed on this host whose org may still spend
+  // (residentialProxy.ts). A sandbox left out is refused and the host fails its
+  // web connections closed. The URL is built per request: never stored, never
+  // logged.
+  .post('/:id/residential-proxy', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const body = z.object({ sandboxIds: z.array(z.string().min(1).max(128)).min(1).max(100) })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return c.json({ error: 'invalid residential-proxy body' }, 400);
+    const { residentialGrants } = await import('../residentialGrants');
+    return c.json({ items: await residentialGrants(id, body.data.sandboxIds) });
+  })
+
   // POST /internal/hosts/:id/cell-state {cells: [{id, ok, error?, state?}]}
   //
   // Every running cell's celld /state summary, as this host read it

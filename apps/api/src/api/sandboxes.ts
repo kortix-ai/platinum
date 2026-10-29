@@ -20,6 +20,7 @@ import {
   lockSandboxPolicy, PolicyCapError, PolicyLockBusyError, policyCapCode,
   type NetworkPolicy,
 } from './network';
+import { ResidentialProxyUnavailable } from '../residentialProxy';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
@@ -3225,7 +3226,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     try {
       netPolicy = normalizeNetwork(raw);
     } catch (e: any) {
-      return c.json({ error: String(e?.message ?? e), code: 'network_policy_invalid' }, 400);
+      return c.json({ error: String(e?.message ?? e), code: e instanceof ResidentialProxyUnavailable ? e.code : 'network_policy_invalid' }, 400);
     }
 
     // ── idempotency replay lookup (opt-in, gated on the header) ──────────────
@@ -9355,7 +9356,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // normalizes to the open policy rather than being treated as "no change".
       policy = normalizeNetwork(wrapped ? raw : { network: raw ?? {} }) ?? policyFromLegacy('allow', []);
     } catch (e: any) {
-      return c.json({ error: String(e?.message ?? e), code: 'network_policy_invalid' }, 400);
+      return c.json({ error: String(e?.message ?? e), code: e instanceof ResidentialProxyUnavailable ? e.code : 'network_policy_invalid' }, 400);
     }
     const res = await applyNetworkPolicy(c, id, policy);
     if (!res.ok) return res.response;

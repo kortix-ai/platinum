@@ -3,6 +3,7 @@ import { and, eq, inArray, isNull, sql as sqlExpr } from 'drizzle-orm';
 import { egressCidr } from './egressCidr';
 import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
 import { isPlaceholder } from '../orgSecrets/placeholder';
+import { RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyAvailable } from '../residentialProxy';
 
 // Per-sandbox network policy — the E2B-shaped surface (allow_out / deny_out /
 // rules / allow_internet_access) normalized into ONE canonical wire shape the
@@ -197,6 +198,15 @@ const RuleZ = z.object({
   transform: z.object({ headers: HeadersZ.default({}) }).default({ headers: {} }),
 });
 
+// `true`, or options. `false` (or absent) is off.
+const ResidentialZ = z.union([
+  z.boolean(),
+  z.object({
+    country: z.string().max(8).optional(),
+    bypass: z.array(z.string().max(300)).max(32).optional(),
+  }).strict(),
+]);
+
 // ── Request schema ──────────────────────────────────────────────────────────
 
 export const NetworkInputZ = z.object({
@@ -209,6 +219,8 @@ export const NetworkInputZ = z.object({
     deny_out:  z.array(z.string().max(300)).max(MAX_LIST).optional(),
     denyOut:   z.array(z.string().max(300)).max(MAX_LIST).optional(),
     rules:     z.record(z.string().max(300), z.array(RuleZ).max(8)).optional(),
+    residential_proxy: ResidentialZ.optional(),
+    residentialProxy:  ResidentialZ.optional(),
     // Accepted and ignored on update (create-only in E2B); see normalizeNetwork.
     allow_internet_access: z.boolean().optional(),
     allowInternetAccess:   z.boolean().optional(),
@@ -235,6 +247,10 @@ export interface NetworkPolicy {
   /** Whether the host must redirect :80/:443 into the egress proxy. False keeps
    *  the pure-nft path: no proxy in the datapath, no added latency, no MITM. */
   proxy: boolean;
+  /** Residential proxy (residentialProxy.ts). Absent = off. `bypass` is the
+   *  complete list of hosts dialed directly: defaults plus the caller's. Holds
+   *  no credential: the host fetches the proxy URL separately. */
+  residential?: { country: string | null; bypass: string[] };
 }
 
 /** Resolvers baked into every Platinum guest image's /etc/resolv.conf
@@ -372,10 +388,12 @@ export function normalizeNetwork(input: unknown): NetworkPolicy | null {
     );
   }
 
+  const residential = normalizeResidential(net?.residential_proxy ?? net?.residentialProxy);
+
   // Transforms deliberately do NOT require deny-all: "inject a header on calls
   // to api.example.com" is a valid ask on an otherwise open sandbox, and a rule
   // grants no egress by itself (E2B says the same).
-  const proxy = domains.length > 0 || rules.length > 0;
+  const proxy = domains.length > 0 || rules.length > 0 || !!residential;
 
   return {
     v: 2,
@@ -385,7 +403,21 @@ export function normalizeNetwork(input: unknown): NetworkPolicy | null {
     allowDns: domains.length > 0 ? [...GUEST_RESOLVERS] : [],
     rules,
     proxy,
+    ...(residential ? { residential } : {}),
   };
+}
+
+function normalizeResidential(raw: z.infer<typeof ResidentialZ> | undefined): NetworkPolicy['residential'] | undefined {
+  if (raw === undefined || raw === false) return undefined;
+  if (!residentialProxyAvailable()) throw new ResidentialProxyUnavailable();
+  const opts = raw === true ? {} : raw;
+  const country = opts.country?.trim().toLowerCase() || null;
+  if (country !== null && !/^[a-z]{2}$/.test(country)) {
+    throw new Error(`residential_proxy.country must be an ISO 3166-1 alpha-2 code such as "us" (got ${JSON.stringify(opts.country)})`);
+  }
+  const bypass = uniq([...RESIDENTIAL_DEFAULT_BYPASS, ...(opts.bypass ?? []).map(normalizeDomain)]);
+  if (bypass.length > MAX_LIST) throw new Error(`residential_proxy.bypass: too many hosts (${MAX_LIST - RESIDENTIAL_DEFAULT_BYPASS.length} max)`);
+  return { country, bypass };
 }
 
 /** The legacy {mode, cidrs} surface, expressed in the canonical model. */
@@ -415,9 +447,11 @@ export function legacyView(p: NetworkPolicy): { mode: 'allow' | 'deny'; cidrs: s
     : { mode: 'allow', cidrs: p.deny };
 }
 
-/** Host-agent wire payload for `sandbox.egress_policy`. */
+/** Host-agent wire payload for `sandbox.egress_policy`. A host that predates
+ *  `upstream` rejects proxy=true with no domains or rules, so it fails the
+ *  apply closed instead of running the sandbox from its datacenter address. */
 export function toHostPayload(sandboxId: string, p: NetworkPolicy) {
-  return { sandboxId, ...legacyView(p), ...p };
+  return { sandboxId, ...legacyView(p), ...p, upstream: !!p.residential, bypass: p.residential?.bypass ?? [] };
 }
 
 /**
@@ -492,7 +526,16 @@ function ownedView(t: NetworkPolicy) {
     allow_out: [...t.allow, ...t.domains],
     deny_out: t.deny,
     rules: rulesView(rules),
+    ...residentialView(t),
   };
+}
+
+/** The tenant's own bypass entries (defaults are re-added on every write, so
+ *  echoing them would round-trip them into the caller's list). */
+function residentialView(p: NetworkPolicy): { residential_proxy?: { country: string | null; bypass: string[] } } {
+  if (!p.residential) return {};
+  const defaults = new Set(RESIDENTIAL_DEFAULT_BYPASS);
+  return { residential_proxy: { country: p.residential.country, bypass: p.residential.bypass.filter((d) => !defaults.has(d)) } };
 }
 
 /**
@@ -560,6 +603,7 @@ export function toPublicView(p: NetworkPolicy, appliedAt?: string, owned?: Netwo
     allow_out: [...p.allow, ...p.domains],
     deny_out: p.deny,
     rules: rulesView(p.rules),
+    ...residentialView(p),
     proxy: p.proxy,
     applied_at: appliedAt,
     owned: ownedView(tenant),
@@ -624,7 +668,7 @@ function healStoredRules(p: NetworkPolicy): NetworkPolicy {
   // restore of that sandbox — not just the transform. Dropping the last rule
   // here while leaving `proxy` true is precisely that mismatch, so a repair
   // meant to unbrick a row would have bricked it instead.
-  return { ...p, rules, proxy: p.domains.length > 0 || rules.length > 0 };
+  return { ...p, rules, proxy: p.domains.length > 0 || rules.length > 0 || !!p.residential };
 }
 
 // ── Org-secret transform rules: DERIVED, never stored ───────────────────────
