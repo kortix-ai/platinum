@@ -2641,7 +2641,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'the volume is mounted exclusively; its one writer only fast-forwards the head, so a merge cannot land until that mount ends', code: 'volume_in_use' }, 409);
     }
     if (res === 'purged') {
-      return c.json({ error: 'the side commit or its base was already purged; the merge cannot run. Abandon it (POST .../abandon)', code: 'conflict' }, 409);
+      return c.json({ error: 'a commit its merge reads (the side commit, its base or the commit its mount was given) was already purged; the merge cannot run. Abandon it (POST .../abandon)', code: 'conflict' }, 409);
     }
     const auth = c.get('auth');
     await auditRaw({

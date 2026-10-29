@@ -6,7 +6,7 @@
 // job ended at 30 days by age alone, unpinning committed data never merged.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { cleanupOrg, makeOrg } from '../test/factories';
+import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
 
 process.env.PT_S3_BUCKET ??= 'merge-retention-test';
 process.env.PT_S3_ENDPOINT ??= 'http://127.0.0.1:9';
@@ -18,6 +18,7 @@ const MIN = 60_000;
 const BUCKET = 10 * MIN;
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 let orgId = '';
+let hostId = '';
 const vols: string[] = [];
 
 beforeAll(async () => {
@@ -25,6 +26,8 @@ beforeAll(async () => {
   const { volS3 } = await import('./s3');
   (volS3()!.client as any).delete = async () => {};
   orgId = await makeOrg(pg);
+  hostId = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${'d'.repeat(64)}, internal_ip = '127.0.0.1' WHERE id = ${hostId}`;
 });
 
 afterAll(async () => {
@@ -36,6 +39,8 @@ afterAll(async () => {
     await pg`DELETE FROM volume_mounts WHERE volume_id IN ${pg(vols)}`;
     await pg`DELETE FROM volumes WHERE id IN ${pg(vols)}`;
   }
+  await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
+  await pg`DELETE FROM hosts WHERE id = ${hostId}`;
   await cleanupOrg(pg, orgId);
   await pg.end();
 });
@@ -50,8 +55,8 @@ async function busyVolume(syncMode: 'git' | 'drive' = 'git') {
   const id = newVolumeId();
   vols.push(id);
   const now = Date.now();
-  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq, sync_mode)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'d'.repeat(64)}, 1, 120, ${syncMode})`;
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode)
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'d'.repeat(64)}, ${hostId}, 1, 120, ${syncMode})`;
   const head: Array<{ id: string; at: number }> = [];
   for (let k = 119; k >= 0; k--) {
     const c = newCommitId();
@@ -71,20 +76,26 @@ async function busyVolume(syncMode: 'git' | 'drive' = 'git') {
   return { id, base, given, mount };
 }
 
-async function side(volumeId: string, mount: string | null, base: string, stats: Record<string, unknown> = {}, opts: { purged?: boolean } = {}) {
+/**
+ * A side commit made `daysAgo` days ago (default 8: past the 7-day horizon,
+ * so only a pin keeps it); successive calls are a minute apart, oldest first.
+ */
+let sideN = 0;
+async function side(volumeId: string, mount: string | null, base: string, stats: Record<string, unknown> = {}, opts: { purged?: boolean; daysAgo?: number } = {}) {
   const { newCommitId } = await import('./paths');
   const c = newCommitId();
+  const at = new Date(Date.now() - (opts.daysAgo ?? 8) * 86_400_000 + (sideN++) * MIN);
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, base_id, author_kind, mount_id, image_sha, index_sha, size_bytes, s3_written, stats,
              created_at, expired_at, purged_at)
            VALUES (${c}, ${volumeId}, ${orgId}, NULL, false, 'side', ${base}, 'sandbox', ${mount}, ${sha('3')}, ${sha('4')}, 1073741824, true, ${pg.json(stats as any)},
-                   now() - interval '2 hours', ${opts.purged ? new Date() : null}, ${opts.purged ? new Date() : null})`;
+                   ${at}, ${opts.purged ? new Date() : null}, ${opts.purged ? new Date() : null})`;
   return c;
 }
 
-async function job(volumeId: string, sideId: string, state: 'pending' | 'failed', opts: { superseded?: boolean; finishedDaysAgo?: number } = {}) {
+async function job(volumeId: string, sideId: string, state: 'pending' | 'failed' | 'done', opts: { superseded?: boolean; finishedDaysAgo?: number } = {}) {
   const { newMergeJobId } = await import('./paths');
   const j = newMergeJobId();
-  const fin = state === 'failed' ? new Date(Date.now() - (opts.finishedDaysAgo ?? 0) * 86_400_000) : null;
+  const fin = state !== 'pending' ? new Date(Date.now() - (opts.finishedDaysAgo ?? 0) * 86_400_000) : null;
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, error, finished_at, superseded_at)
            VALUES (${j}, ${volumeId}, ${sideId}, ${state}, ${state === 'failed' ? 'scratch image over budget' : null}, ${fin},
                    ${opts.superseded ? new Date() : null})`;
@@ -206,4 +217,97 @@ dbTest('stale parked jobs are paged on once a day, each by name', async () => {
   expect(paged).toContain(stale);
   expect(paged).not.toContain(fresh);
   expect(await alertStaleParkedJobs(Date.now())).toEqual([]);
+});
+
+/** ownCommitsOf for one side commit, as dispatch calls it. */
+async function ownOf(volumeId: string, sideId: string) {
+  const { ownCommitsOf } = await import('./commits');
+  const { db } = await import('../db/client');
+  const [r] = await pg`SELECT * FROM volume_commits WHERE id = ${sideId}`;
+  const own = await ownCommitsOf(db as any, volumeId, [{ ...r, id: sideId, mountId: r!.mount_id, stats: r!.stats, createdAt: r!.created_at } as any]);
+  return own.get(sideId);
+}
+
+dbTest('a merged commit inside a parked resubmission\'s window keeps its done job past 30 days', async () => {
+  const v = await busyVolume();
+  const o = await side(v.id, v.mount, v.base);
+  const s1 = await side(v.id, v.mount, v.base, {}, { purged: true });
+  const r3 = await side(v.id, v.mount, v.base, { resubmit_of: o });
+  await job(v.id, o, 'failed', { superseded: true, finishedDaysAgo: 35 });
+  const d1 = await job(v.id, s1, 'done', { finishedDaysAgo: 31 });
+  const j3 = await job(v.id, r3, 'failed', { finishedDaysAgo: 31 });
+  await pg`UPDATE volume_commits SET purged_at = now() - interval '31 days' WHERE id = ${s1}`;
+  await retentionPass([v.id]);
+  expect((await pg`SELECT 1 FROM volume_merge_jobs WHERE id = ${d1}`).length).toBe(1);
+  expect((await ownOf(v.id, r3))?.ids).toEqual([o]);
+  // Settled, the done job goes.
+  const { abandonFailedMergeJob } = await import('./commits');
+  await abandonFailedMergeJob(j3, 'test');
+  await retentionPass([v.id]);
+  expect((await pg`SELECT 1 FROM volume_merge_jobs WHERE id = ${d1}`).length).toBe(0);
+});
+
+dbTest('a superseded job is kept for its own resubmission only, not for any merge of its mount', async () => {
+  const v = await busyVolume();
+  const o = await side(v.id, v.mount, v.base);
+  const r1 = await side(v.id, v.mount, v.base, { resubmit_of: o });
+  const c2 = await side(v.id, v.mount, v.base);
+  const jo = await job(v.id, o, 'failed', { superseded: true, finishedDaysAgo: 35 });
+  await job(v.id, r1, 'done', { finishedDaysAgo: 34 });
+  await job(v.id, c2, 'pending');
+  await retentionPass([v.id]);
+  expect((await pg`SELECT 1 FROM volume_merge_jobs WHERE id = ${jo}`).length).toBe(0);
+});
+
+dbTest('a parked job whose merge inputs are purged does not hold an exclusive mount off', async () => {
+  const v = await busyVolume();
+  const { assertNothingMovesHead } = await import('./mounts');
+  const { retryFailedMergeJob } = await import('./commits');
+  const j = await job(v.id, await side(v.id, v.mount, v.base), 'failed', { finishedDaysAgo: 40 });
+  await pg`UPDATE volume_commits SET purged_at = now() - interval '39 days', expired_at = now() - interval '41 days' WHERE id = ${v.base}`;
+  expect(await retryFailedMergeJob(j)).toBe('purged');
+  await assertNothingMovesHead({ id: v.id, name: v.id });
+  const { abandonFailedMergeJob } = await import('./commits');
+  await abandonFailedMergeJob(j, 'cleanup');
+});
+
+dbTest('a parked resubmission pins its origin even once the origin\'s own job row is gone', async () => {
+  const v = await busyVolume();
+  const o = await side(v.id, v.mount, v.base);
+  const r3 = await side(v.id, v.mount, v.base, { resubmit_of: o });
+  await job(v.id, r3, 'failed', { finishedDaysAgo: 3 });
+  await retainTwice(v.id);
+  expect(await expired([o, r3])).toEqual({ [o]: false, [r3]: false });
+});
+
+async function mergeCommands(volumeId: string): Promise<any[]> {
+  const rows = await pg`SELECT payload FROM host_commands WHERE op = 'volume.gateway.merge' AND payload->>'volumeId' = ${volumeId}`;
+  return rows.flatMap((r) => (r.payload as any).jobs ?? []);
+}
+
+dbTest('dispatch parks a job whose base was purged and merges the next one', async () => {
+  const v = await busyVolume();
+  const gone = await side(v.id, v.mount, v.base);
+  const next = await side(v.id, v.mount, v.given);
+  const jg = await job(v.id, gone, 'pending');
+  const jn = await job(v.id, next, 'pending');
+  await pg`UPDATE volume_commits SET purged_at = now(), expired_at = now() WHERE id = ${v.base}`;
+  const { dispatchMerge } = await import('./commits');
+  expect(await dispatchMerge(v.id)).not.toBeNull();
+  const [g] = await pg`SELECT state, error FROM volume_merge_jobs WHERE id = ${jg}`;
+  expect(g).toEqual({ state: 'failed', error: 'side commit or its base was purged' });
+  expect((await mergeCommands(v.id)).map((j) => j.jobId)).toEqual([jn]);
+});
+
+dbTest('drive mode: a purged commit the mount was given parks the job rather than merging without it', async () => {
+  const v = await busyVolume('drive');
+  const s = await side(v.id, v.mount, v.base);
+  const j = await job(v.id, s, 'pending');
+  await pg`UPDATE volume_commits SET purged_at = now(), expired_at = now() WHERE id = ${v.given}`;
+  const { dispatchMerge, retryFailedMergeJob } = await import('./commits');
+  expect(await dispatchMerge(v.id)).toBeNull();
+  const [row] = await pg`SELECT state, error FROM volume_merge_jobs WHERE id = ${j}`;
+  expect(row).toEqual({ state: 'failed', error: 'the commit its mount was given was purged' });
+  expect(await mergeCommands(v.id)).toEqual([]);
+  expect(await retryFailedMergeJob(j)).toBe('purged');
 });

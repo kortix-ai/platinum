@@ -22,7 +22,7 @@ import { cfgNumber, K, VOL_SIZE_CLASSES_GIB } from '../config';
 import { volS3, commitDir, objKey, platformObjKey, trashKey, orgPrefix, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
-import { VolConflict, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
+import { VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
 import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipePacksRaw } from './format';
 import { forgetPacks, reapPendingChunks } from './chunks';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
@@ -130,8 +130,9 @@ export async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
              CASE WHEN v.sync_mode = 'drive' THEN m.mounted_commit_id END AS g
         FROM volume_merge_jobs j
         JOIN volumes v ON v.id = j.volume_id
-        LEFT JOIN volume_commits s ON s.id = j.side_commit_id
-                  AND (j.state IN ('pending','running') OR j.superseded_at IS NULL)
+        LEFT JOIN LATERAL (SELECT s.base_id, s.stats, s.mount_id FROM volume_commits s
+                            WHERE s.id = j.side_commit_id
+                              AND (j.state IN ('pending','running') OR j.superseded_at IS NULL)) s ON true
         LEFT JOIN volume_mounts m ON m.id = s.mount_id
        WHERE j.volume_id = ${volumeId} AND j.state IN ('pending','running','failed')`) as unknown as Promise<Array<{ c: string; b: string | null; o: string | null; g: string | null }>>,
     db.select({ c: volumeSubimages.commitId }).from(volumeSubimages)
@@ -199,7 +200,9 @@ export async function runRetention(now = Date.now(), retain: typeof retainVolume
   await reapPendingChunks(now).catch((e) => console.warn(`[vol-gc] reap pending chunk claims: ${e?.message ?? e}`));
   await dropIdleSubimages(now - (days * DAY));
   const reaped = await reapEndedRows();
-  await alertStaleParkedJobs(now).catch((e) => console.warn(`[vol-gc] stale parked merge jobs: ${e?.message ?? e}`));
+  // On the real clock: a gc/run at another one (now_ms) must not move the
+  // daily page's state, nor age the jobs it names.
+  await alertStaleParkedJobs(Date.now()).catch((e) => console.warn(`[vol-gc] stale parked merge jobs: ${e?.message ?? e}`));
   return { volumes: vols.length, expired, purged, reaped, failed };
 }
 
@@ -213,22 +216,24 @@ export async function alertStaleParkedJobs(now: number): Promise<string[]> {
   if (!loopDue(await readLoop(PARKED_STALE_STATE), now, DAY, HOUR)) return [];
   await markLoop(PARKED_STALE_STATE, { lastRunAt: now });
   const rows = await db.execute(sql`
-    SELECT j.id, j.volume_id, j.side_commit_id, j.error, EXTRACT(EPOCH FROM ${new Date(now).toISOString()}::timestamptz - j.finished_at) AS age_s
+    SELECT j.id, j.volume_id, j.side_commit_id, j.error, EXTRACT(EPOCH FROM ${new Date(now).toISOString()}::timestamptz - j.finished_at) AS age_s,
+           ${mergeInputsLive(sql`j`)} AS live
       FROM volume_merge_jobs j
      WHERE j.state = 'failed' AND j.superseded_at IS NULL
        AND j.finished_at < ${new Date(now).toISOString()}::timestamptz - make_interval(days => ${PARKED_STALE_DAYS})
        AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)
-     ORDER BY j.finished_at LIMIT 100`) as Array<{ id: string; volume_id: string; side_commit_id: string; error: string | null; age_s: number }>;
+     ORDER BY j.finished_at LIMIT 100`) as Array<{ id: string; volume_id: string; side_commit_id: string; error: string | null; age_s: number; live: boolean }>;
   for (const j of rows) {
     const ageDays = Math.floor(Number(j.age_s) / 86_400);
     const left = Math.max(0, PARKED_EOL_DAYS - ageDays);
     const msg = `[vol] ALERT merge job ${j.id} of ${j.volume_id} parked ${ageDays} day(s) ago (${j.error ?? 'no error'}); its side commit ${j.side_commit_id} `
-      + `is unmerged and stops being pinned in ${left} day(s). POST /internal/admin/vol/merge-jobs/${j.id}/retry merges it, `
+      + `is unmerged and stops being pinned in ${left} day(s). `
+      + (j.live ? `POST /internal/admin/vol/merge-jobs/${j.id}/retry merges it, ` : 'It cannot be retried (a commit its merge reads was purged): restore, fork or tag its side commit to keep it, then ')
       + `POST /internal/admin/vol/merge-jobs/${j.id}/abandon gives it up`;
     const level = left <= PARKED_FINAL_DAYS ? 'error' : 'warning';
     if (level === 'error') console.error(msg); else console.warn(msg);
     captureMessage('volume merge job parked for days', level, {
-      alertKey: 'vol_merge_parked_stale', volumeId: j.volume_id, jobId: j.id, commitId: j.side_commit_id, error: j.error, ageDays, daysLeft: left,
+      alertKey: 'vol_merge_parked_stale', volumeId: j.volume_id, jobId: j.id, commitId: j.side_commit_id, error: j.error, ageDays, daysLeft: left, retryable: j.live,
     });
   }
   await markLoop(PARKED_STALE_STATE, { lastRunAt: now, lastSuccessAt: now });
@@ -280,19 +285,25 @@ async function reapEndedRows(): Promise<number> {
     // A parked job pins its own side commit, so it never ends by age alone
     // while it holds data that can still land. It too ends when there is
     // nothing left to protect (its side commit is gone), or when it was
-    // superseded and its mount has no job left that can still land: a resubmission's
-    // merge names its mount's earlier commits as its own (ownCommitsOf) and
-    // needs their rows, which these jobs keep. Unsuperseded, it ends at
-    // PARKED_EOL_DAYS above.
+    // superseded. Unsuperseded, it ends at PARKED_EOL_DAYS above.
+    //
+    // Either kind stays, past both, while a resubmission of its mount that can
+    // still land spans its side commit (from the resubmission's origin to
+    // itself): ownCommitsOf reads that window, a done job is how it knows a
+    // commit there already merged (without it, its old versions are
+    // re-applied over newer ones), and a failed job keeps the commit row the
+    // window is read from.
     sql`DELETE FROM volume_merge_jobs WHERE id IN (SELECT j.id FROM volume_merge_jobs j
           WHERE j.state IN ('done','failed') AND j.finished_at < ${cutoff}
             AND (NOT EXISTS (SELECT 1 FROM volume_commits c WHERE c.id = j.side_commit_id AND c.purged_at IS NULL)
-              OR (j.state = 'failed' AND j.superseded_at IS NOT NULL
-                  AND NOT EXISTS (SELECT 1 FROM volume_commits s
-                        JOIN volume_merge_jobs u ON u.volume_id = j.volume_id AND u.id <> j.id
-                         AND (u.state IN ('pending','running') OR (u.state = 'failed' AND u.superseded_at IS NULL))
-                        JOIN volume_commits us ON us.id = u.side_commit_id AND us.mount_id = s.mount_id
-                       WHERE s.id = j.side_commit_id)))
+              OR (j.state = 'failed' AND j.superseded_at IS NOT NULL))
+            AND NOT EXISTS (SELECT 1 FROM volume_commits s
+                  JOIN volume_merge_jobs u ON u.volume_id = j.volume_id AND u.id <> j.id
+                   AND (u.state IN ('pending','running') OR (u.state = 'failed' AND u.superseded_at IS NULL))
+                  JOIN volume_commits us ON us.id = u.side_commit_id AND us.mount_id = s.mount_id
+                   AND us.created_at >= s.created_at
+                  JOIN volume_commits o ON o.id = us.stats->>'resubmit_of' AND o.created_at <= s.created_at
+                 WHERE s.id = j.side_commit_id)
           LIMIT 5000)`,
     sql`DELETE FROM volume_commit_intents WHERE id IN (SELECT id FROM volume_commit_intents
           WHERE state <> 'active' AND finished_at < ${cutoff} LIMIT 5000)`,

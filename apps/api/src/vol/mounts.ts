@@ -9,7 +9,7 @@ import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
-import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
+import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { resolveRef, resolveVolume, LIVE_MOUNT_STATES, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
 import { clearSubCurrent } from './driveSync';
 import type { CommitRef } from './format';
@@ -325,10 +325,12 @@ export async function assertNothingMovesHead(vol: { id: string; name: string }, 
   // Anything that could still move the head under the new writer: a merge
   // queued or running, a parked (failed) merge an admin may retry, or a node
   // replica not yet closed (it commits as a writer of its own).
+  // A parked job whose side, base or given commit is purged cannot land
+  // (dispatch parks it again, retry refuses it), so it does not count.
   const [jobs] = await ex.execute(sql`
-    SELECT count(*) FILTER (WHERE state IN ('pending', 'running'))::int AS queued,
-           count(*) FILTER (WHERE state = 'failed' AND superseded_at IS NULL)::int AS parked
-      FROM volume_merge_jobs WHERE volume_id = ${vol.id} AND state IN ('pending', 'running', 'failed')
+    SELECT count(*) FILTER (WHERE j.state IN ('pending', 'running'))::int AS queued,
+           count(*) FILTER (WHERE j.state = 'failed' AND j.superseded_at IS NULL AND ${mergeInputsLive(sql`j`)})::int AS parked
+      FROM volume_merge_jobs j WHERE j.volume_id = ${vol.id} AND j.state IN ('pending', 'running', 'failed')
   `) as Array<{ queued: number; parked: number }>;
   if (Number(jobs?.queued ?? 0) > 0) {
     throw new VolConflict(409, 'volume_busy', `volume ${vol.name} still has a merge queued; retry once it lands`, { retry_after: 5 });

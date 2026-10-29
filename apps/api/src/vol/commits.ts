@@ -6,7 +6,7 @@
 // so every writer — a mount commit from vold, a gateway mutation, a merge, a
 // restore — is serialized per volume by Postgres and nothing else.
 
-import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { cfgNumber, K } from '../config';
@@ -900,7 +900,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       const givenById = new Map<string, CommitRecord>(given.map((c: CommitRecord) => [c.id, c]));
       for (const m of mounts as Array<{ id: string; mounted: string | null }>) {
         const c = m.mounted ? givenById.get(m.mounted) : undefined;
-        if (c?.imageSha && c.indexSha && !c.purgedAt) givenByMount.set(m.id, c);
+        if (c?.imageSha && c.indexSha) givenByMount.set(m.id, c);
       }
     }
     const own = await ownCommitsOf(tx, volumeId, sides as CommitRecord[]);
@@ -909,11 +909,15 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     for (const j of jobs) {
       const side = byId.get(j.sideCommitId);
       const base = side?.baseId ? baseById.get(side.baseId) : undefined;
-      if (!side || !base || side.purgedAt || base.purgedAt) {
+      const given = side?.mountId ? givenByMount.get(side.mountId) : undefined;
+      if (!side || !base || side.purgedAt || base.purgedAt || given?.purgedAt) {
         // A side commit without a resolvable base cannot be diffed. Park it
         // rather than wedge the FIFO behind it, and say so loudly. A purged
         // one would only fail on the gateway, every attempt, holding the FIFO.
-        const error = !side || !base ? 'side commit or its base is missing' : 'side commit or its base was purged';
+        // Nor is a purged given dropped: without it the gateway applies the
+        // sync's copies of a directory or a symlink as the mount's changes.
+        const error = !side || !base ? 'side commit or its base is missing'
+          : given?.purgedAt ? 'the commit its mount was given was purged' : 'side commit or its base was purged';
         await tx.update(volumeMergeJobs).set({ state: 'failed', error, finishedAt: new Date() })
           .where(eq(volumeMergeJobs.id, j.id));
         parked.push({ jobId: j.id, error });
@@ -934,7 +938,6 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       // second and later commits): its image is the derived subtree, not the
       // whole volume. Said here so the gateway never has to guess from content.
       const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
-      const given = side.mountId ? givenByMount.get(side.mountId) : undefined;
       const removed = vol.syncMode === 'drive' && !j.subPath ? removedCopiesOf(side.stats) : [];
       const ownCommits = mine?.ids ?? [];
       payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive',
@@ -959,6 +962,22 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
   if (retryAt !== null) scheduleRedispatch(volumeId, retryAt);
   if (hostToWake) wakeHost(hostToWake);
   return commandId;
+}
+
+/**
+ * SQL: no commit merge job `j` (an alias of volume_merge_jobs) reads is
+ * purged: its side commit, its base, and in drive mode the commit its mount
+ * was given. Dispatch parks a job with a purged one, so such a parked job can
+ * never land: it is not retried, and does not hold an exclusive mount off.
+ */
+export function mergeInputsLive(j: SQL): SQL {
+  return sql`NOT EXISTS (SELECT 1 FROM volume_commits s
+      LEFT JOIN volume_commits b ON b.id = s.base_id
+      LEFT JOIN volumes v ON v.id = s.volume_id
+      LEFT JOIN volume_mounts m ON m.id = s.mount_id AND v.sync_mode = 'drive'
+      LEFT JOIN volume_commits g ON g.id = m.mounted_commit_id
+     WHERE s.id = ${j}.side_commit_id
+       AND (s.purged_at IS NOT NULL OR b.purged_at IS NOT NULL OR g.purged_at IS NOT NULL))`;
 }
 
 /** Most commits one merge job names as its side's own (ownCommitsOf). */
@@ -1102,8 +1121,10 @@ function alertClampedBase(args: Pick<SubmitArgs, 'volumeId' | 'mountId' | 'commi
 
 /** A parked job is committed data that is not on the head: page on it, never just log. */
 function alertParkedJob(volumeId: string, jobId: string, error: string): void {
+  // A job parked on a purged commit cannot be retried (retryFailedMergeJob).
+  const retry = error.endsWith(' purged') ? '' : `POST /internal/admin/vol/merge-jobs/${jobId}/retry requeues it, `;
   console.error(`[vol] ALERT merge job ${jobId} of ${volumeId} parked as failed: ${error}. Its side commit stays pinned; `
-    + `the writing mount reports unflushed and resubmits, POST /internal/admin/vol/merge-jobs/${jobId}/retry requeues it, `
+    + `the writing mount reports unflushed and resubmits, ${retry}`
     + `and POST /internal/admin/vol/merge-jobs/${jobId}/abandon gives it up.`);
   captureMessage('volume merge job parked as failed', 'error', { alertKey: 'vol_merge_job_failed', volumeId, jobId, error });
 }
@@ -1293,15 +1314,11 @@ export async function onMergeCommandFailed(commandId: string, error: string | nu
 export async function retryFailedMergeJob(jobId: string): Promise<'ok' | 'not_found' | 'superseded' | 'exclusive' | 'purged'> {
   // Never under an exclusive mount: the merge would move the head its one
   // writer holds (parkMergesUnderExclusive).
-  const [job0] = await db.select({ volumeId: volumeMergeJobs.volumeId, sideCommitId: volumeMergeJobs.sideCommitId }).from(volumeMergeJobs).where(eq(volumeMergeJobs.id, jobId)).limit(1);
-  if (job0 && await exclusiveHolder(db, job0.volumeId)) return 'exclusive';
-  // A side commit or base already purged can only fail again on the gateway.
-  if (job0) {
-    const [gone] = await db.execute(sql`
-      SELECT 1 FROM volume_commits s LEFT JOIN volume_commits b ON b.id = s.base_id
-       WHERE s.id = ${job0.sideCommitId} AND (s.purged_at IS NOT NULL OR b.purged_at IS NOT NULL)`) as any[];
-    if (gone) return 'purged';
-  }
+  const [job0] = await db.execute(sql`
+    SELECT j.volume_id, ${mergeInputsLive(sql`j`)} AS live FROM volume_merge_jobs j WHERE j.id = ${jobId}`) as Array<{ volume_id: string; live: boolean }>;
+  if (job0 && await exclusiveHolder(db, job0.volume_id)) return 'exclusive';
+  // A side commit, base or given already purged would only park it again.
+  if (job0 && !job0.live) return 'purged';
   const rows = await db.update(volumeMergeJobs)
     .set({ state: 'pending', attempts: 0, failures: 0, notBefore: null, error: null, finishedAt: null, commandId: null })
     .where(and(eq(volumeMergeJobs.id, jobId), eq(volumeMergeJobs.state, 'failed'), isNull(volumeMergeJobs.supersededAt)))
