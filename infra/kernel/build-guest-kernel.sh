@@ -10,7 +10,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 VER=6.8.0-88.89
 W=${WORK:-$PWD/kbuild}; mkdir -p "$W" && cd "$W"
 LP=https://launchpad.net/ubuntu/+archive/primary/+files
-apt-get install -y -qq build-essential bc bison flex libssl-dev libelf-dev dwarves zstd python3 curl kmod cpio >/dev/null
+apt-get update -qq && apt-get install -y -qq build-essential bc bison flex libssl-dev libelf-dev dwarves zstd python3 curl kmod cpio >/dev/null
 [ -s src.deb ] || curl -fsSL -o src.deb "$LP/linux-source-6.8.0_${VER}_all.deb"
 [ -s hdr.deb ] || curl -fsSL -o hdr.deb "$LP/linux-headers-6.8.0-88-generic_${VER}_amd64.deb"
 rm -rf x linux && mkdir x && (cd x && ar x ../src.deb && tar xf data.tar.*) \
@@ -20,6 +20,8 @@ rm -rf hx && mkdir hx && (cd hx && ar x ../hdr.deb && tar xf data.tar.*)
 HDR=../hx/usr/src/linux-headers-6.8.0-88-generic
 cd linux
 sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 0/; s/^EXTRAVERSION =.*/EXTRAVERSION = -88/' Makefile
+# Boot-time patches. They change function bodies only, so no exported symbol's CRC moves (checked below).
+for p in "$HERE"/patches/*.patch; do patch -p1 --forward < "$p"; done
 cp $HDR/.config .config
 cp "$HERE/ubuntu-6.8.0-88-trusted-certs.pem" certs/ubuntu-trusted.pem
 scripts/config --set-str LOCALVERSION "-generic" --disable LOCALVERSION_AUTO \

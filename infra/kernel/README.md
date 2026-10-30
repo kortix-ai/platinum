@@ -16,6 +16,13 @@ The changes are in `guest-6.8.0-88.config`, applied on top of Ubuntu's own `conf
 | built-in `module_blacklist` for the four modules above | Templates still carry Ubuntu's `.ko` files for them. The blacklist rejects those at once instead of failing slowly on duplicate symbols. It is compiled into the kernel, so it can never apply to a kernel that lacks the built-ins. |
 | `MODULE_ALLOW_BTF_MISMATCH` | Ubuntu's modules carry BTF split against Ubuntu's vmlinux. Without this option, every module from the kmod disk (bridge, overlay, nf_tables, …) is refused with `failed to validate module BTF: -22`. |
 
+Two boot-time patches in `patches/` change function bodies only, so no exported symbol's CRC moves:
+
+| patch | why |
+|---|---|
+| `0001-8250-no-u6-fifo-probe-on-x86` | To tell a U6_16550A (an ST-Ericsson ARM SoC UART) from a 16550A, the 8250 driver counts the FIFO with a hard `mdelay(20)`. On x86 that is 20 ms of every boot ruling out a part that cannot be there. The port stays a 16550A. |
+| `0002-acpi-pm-trusted-skips-monotonicity-loop` | With `acpi_pm_good` (now in the built-in cmdline) the PM timer is trusted, and its 4.5 ms `udelay(100 * j)` monotonicity loop is skipped. |
+
 The release string stays `6.8.0-88-generic`. Ubuntu's trusted certs are compiled in
 (`ubuntu-6.8.0-88-trusted-certs.pem`, which includes the build key that signs Ubuntu's modules), so module
 signatures verify and the kernel stays untainted. `build-guest-kernel.sh` refuses a build in which any exported
@@ -36,6 +43,10 @@ clone of a template with prod's CH arguments.
 | prod EPYC 8434P | VULCAN runner, 16 GB / 4 vCPU | 653 ms | 597 ms |
 | prod EPYC 8434P | same, 5 concurrent boots | 664 ms | 606 ms |
 | dev Xeon E5-2640 v3 | platform default, 2 GB / 2 vCPU | 993 ms | 835 ms |
+
+ptg2 (the two patches above) against ptg1, prod .126 2026-10-30, platform default, 2 GB / 2 vCPU with a NIC,
+8 interleaved boots each: p50 402 -> 371 ms. Earlier rows were measured without a NIC; pt-init then waits out
+its 5 x 20 ms eth0 loop, so they read ~100 ms high.
 
 On Dev with this kernel:
 
