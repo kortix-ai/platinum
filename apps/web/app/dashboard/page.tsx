@@ -29,6 +29,9 @@ import LaunchPane from './_launch/launch-pane';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
 const h = React.createElement as any;
+// Fired on window when the org's balance changes in this tab (a redeemed promo),
+// so the out-of-credits banner re-reads it instead of waiting for its poll.
+const BALANCE_CHANGED = 'pt:balance-changed';
 
 // ── skeleton loading blocks — dimension-matched placeholders so screens SETTLE
 // instead of "load and jump". CSS primitives live in globals.css (.skeleton /
@@ -5507,6 +5510,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       toast.success(`$${fmtUsd(res?.credit_usd)} in credits added.`);
       setPromoCode('');
       refresh();   // pulls the new balance
+      window.dispatchEvent(new Event(BALANCE_CHANGED));   // and clears the out-of-credits banner now
       setLedgerKey(k => k + 1);   // and the new row into Activity
     } catch (e) {
       const status = e?.status;
@@ -9664,7 +9668,10 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
       .catch(() => {});
     load();
     const iv = setInterval(load, 60_000);   // re-check as usage drains / top-ups land
-    return () => { dead = true; clearInterval(iv); };
+    // A promo redeemed in Billing changes the balance now; without this the
+    // banner said "New sandboxes are blocked" over the new credit for a minute.
+    window.addEventListener(BALANCE_CHANGED, load);
+    return () => { dead = true; clearInterval(iv); window.removeEventListener(BALANCE_CHANGED, load); };
   }, [api, authedAt]);
 
   if (!acct || !acct.enforced) return null;
