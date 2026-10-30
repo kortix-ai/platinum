@@ -6,9 +6,7 @@
 // dashboard: CDN ESM imports → npm; tagged-template htm preserved; createRoot
 // boot dropped because Next.js mounts the default-exported component.
 //
-// xterm.js used to be loaded via <script> tags so window.Terminal / FitAddon
-// were globals — we re-publish them from the npm imports below so the existing
-// `new window.Terminal(...)` references in TerminalModal keep working.
+// Terminal and chart dependencies load only when their views open.
 
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
@@ -18,7 +16,7 @@ import { groupHostsByDatacenter } from './datacenter-groups';
 import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
 import PtLogo from '@/components/pt-logo';
-import { ResponsiveContainer, BarChart, Bar, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid, ReferenceLine } from 'recharts';
+import dynamic from 'next/dynamic';
 import {
   Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
   Server, Box, FileBox, Activity, ClipboardList, LogOut, RefreshCw, TrendingUp,
@@ -27,11 +25,7 @@ import {
   ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
   Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText,
 } from 'lucide-react';
-import { Terminal } from 'xterm';
-import { FitAddon } from 'xterm-addon-fit';
-import 'xterm/css/xterm.css';
 import './cache-statistics.css';
-import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { DateTimePicker } from '@/components/date-picker';
 import {
   cacheDeviceBlocked,
@@ -49,12 +43,12 @@ import { bucketLabels, classRows, fmtDuration, fmtPct, histogram, HIT_LABELS, no
 import { patchOrgOverride } from './org-override-client';
 import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
 
-// Re-publish xterm as globals so the original `new window.Terminal({...})` and
-// `new window.FitAddon.FitAddon()` code paths in TerminalModal still resolve.
-if (typeof window !== 'undefined') {
-  (window as any).Terminal = Terminal;
-  (window as any).FitAddon = { FitAddon };
-}
+// Heavy tools are fetched only when their view or dialog is opened.
+const LazyTerminalModal = React.lazy(() => import('./admin-terminal'));
+const LazySpawnSandboxModal = React.lazy(() => import('@/components/spawn-sandbox-modal').then(m => ({ default: m.SpawnSandboxModal })));
+const RevenueChart = dynamic(() => import('./admin-charts').then(m => m.RevenueChart), { ssr: false });
+const InferenceChart = dynamic(() => import('./admin-charts').then(m => m.InferenceChart), { ssr: false });
+const LatencyChart = dynamic(() => import('./admin-charts').then(m => m.LatencyChart), { ssr: false });
 
 const html = htm.bind(React.createElement as any) as any;
 
@@ -545,6 +539,21 @@ const Modal = ({ title, onClose, children, wide }) => html`
       <div class="modal-body">${children}</div>
     </div>
   </div>`;
+
+const ModalLoading = ({ title, onClose }) => {
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  return html`<${Modal} title=${title} onClose=${onClose}>
+    <div role="status" class="p-4 text-xs text-zinc-500"><${Spinner} /> loading…</div>
+  <//>`;
+};
+const SpawnSandboxModal = (props) => html`
+  <${React.Suspense} fallback=${html`<${ModalLoading} title="new compute unit" onClose=${props.onClose} />`}>
+    <${LazySpawnSandboxModal} ...${props} />
+  <//>`;
 
 const Field = ({ label, hint, children }) => html`
   <label class="block mb-3">
@@ -3392,100 +3401,10 @@ const BillingView = ({ token }) => {
 };
 
 // ── TERMINAL modal ───────────────────────────────────────────────────────
-const TerminalModal = ({ sandbox, token, onClose }) => {
-  const [status, setStatus] = useState('connecting…');
-  const containerRef = useRef(null);
-  useEffect(() => {
-    const term = new Terminal({
-      cursorBlink: true, fontSize: 13, fontFamily: 'JetBrains Mono,ui-monospace,Menlo,monospace',
-      theme: { background: '#000', foreground: '#e8e8ec', cursor: '#e8e8ec' }, convertEol: true,
-    });
-    // The IMPORTED class, not `FitAddon.FitAddon`.
-    //
-    // This read `new FitAddon.FitAddon()`, which is correct only against the
-    // CDN UMD global — that script assigns `window.FitAddon = {FitAddon: class}`,
-    // and terminal-tab.tsx still consumes it that way through `W.FitAddon`.
-    // Here the identifier resolves to the module-scope `import { FitAddon }`
-    // instead, which IS the class, so `.FitAddon` is undefined and this threw
-    //
-    //   TypeError: FitAddon.FitAddon is not a constructor
-    //
-    // inside useEffect, on every attempt to open a compute unit's terminal from
-    // the admin panel. An effect that throws is not caught by rendering: React
-    // unmounts the tree, and /admin has no error boundary, so the whole page
-    // went to "This page couldn't load" rather than the modal failing.
-    //
-    // The window shim on line ~50 stays — dashboard/page.tsx and
-    // components/tabs/terminal-tab.tsx both read `window.Terminal` /
-    // `window.FitAddon.FitAddon`, and AGENTS.md documents that contract. This
-    // file simply has the real import in scope and should use it.
-    const fit = new FitAddon();
-    term.loadAddon(fit);
-    term.open(containerRef.current);
-    fit.fit();
-    const onResize = () => { try { fit.fit(); } catch {} };
-    window.addEventListener('resize', onResize);
-
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${location.host}/v1/sandboxes/${sandbox.id}/terminal?token=${encodeURIComponent(token)}`;
-    const ws = new WebSocket(url);
-    ws.binaryType = 'arraybuffer';
-    let firstFrame = true;
-    ws.onopen = () => { setStatus(`connected · ${sandbox.internalIp}`); term.focus(); };
-    ws.onmessage = (e) => {
-      let buf = typeof e.data === 'string' ? new TextEncoder().encode(e.data) : new Uint8Array(e.data);
-      if (firstFrame && buf.length >= 4) {
-        const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0);
-        if (len > 0 && len < 256 && buf.length >= 4 + len) buf = buf.subarray(4 + len);
-        firstFrame = false;
-      }
-      if (buf.length) term.write(buf);
-    };
-    ws.onclose = (e) => setStatus(`closed · code ${e.code}${e.reason ? ` · ${e.reason}` : ''}`);
-    ws.onerror = () => setStatus('error');
-    const dispose = term.onData((d) => { if (ws.readyState === 1) ws.send(d); });
-
-    return () => {
-      window.removeEventListener('resize', onResize);
-      try { dispose.dispose(); } catch {}
-      try { ws.close(); } catch {}
-      try { term.dispose(); } catch {}
-    };
-  }, [sandbox.id, token]);
-
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
-  return html`
-    <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-2 sm:p-4"
-      onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div class="w-full max-w-4xl max-h-full bg-zinc-950 border border-zinc-800 flex flex-col overflow-hidden">
-        <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800 shrink-0">
-          <div class="flex items-center gap-2 min-w-0">
-            <${TerminalIcon} className="w-3.5 h-3.5 text-zinc-200 flex-shrink-0" strokeWidth=${1.5} />
-            <div class="min-w-0">
-              <div class="text-xs text-zinc-200 truncate">${sandbox.id}</div>
-              <div class="text-[10px] text-zinc-500 truncate">${status}</div>
-            </div>
-          </div>
-          <button onClick=${onClose} class="w-7 h-7 inline-flex items-center justify-center text-zinc-500 hover:text-zinc-100">
-            <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
-          </button>
-        </div>
-        <!-- min-h-0 + overflow-hidden so a short viewport takes rows off the
-             terminal rather than pushing the footer (and its close hint) off
-             the bottom of the shell. -->
-        <div class="bg-black p-2 min-h-0 overflow-hidden"><div ref=${containerRef} class="admin-term w-full"></div></div>
-        <div class="px-3 py-1.5 border-t border-zinc-800 text-[10px] text-zinc-600 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 shrink-0">
-          <span>type to interact · <kbd class="px-1 bg-zinc-900 border border-zinc-800">esc</kbd> to close</span>
-          <span>${sandbox.cpu}c · ${(sandbox.ramMb/1024).toFixed(1)} gb</span>
-        </div>
-      </div>
-    </div>`;
-};
+const TerminalModal = (props) => html`
+  <${React.Suspense} fallback=${html`<${ModalLoading} title="terminal" onClose=${props.onClose} />`}>
+    <${LazyTerminalModal} ...${props} />
+  <//>`;
 
 // ── CAPACITY ─────────────────────────────────────────────────────────────
 // Cluster capacity dashboard. The one operators look at to answer "do we
@@ -6230,17 +6149,7 @@ const ProfitabilityView = ({ token }) => {
           <div class="text-[10px] text-zinc-600">bars = billed revenue / ${data.series && data.series.bucket || 'day'} · <span class="text-red-400/80">line = infra cost</span></div>
         </div>
         <div style=${{ width: '100%', height: 240 }}>
-          ${chart.length ? html`
-            <${ResponsiveContainer} width="100%" height="100%">
-              <${BarChart} data=${chart} margin=${{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <${CartesianGrid} strokeDasharray="3 3" stroke=${ct.grid} vertical=${false} />
-                <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${{ stroke: ct.grid }} tickLine=${false} />
-                <${YAxis} tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} width=${56} tickFormatter=${(v) => '$' + (Number(v) < 1 ? Number(v).toFixed(2) : Number(v).toFixed(0))} />
-                <${Tooltip} cursor=${{ fill: ct.cursor }} contentStyle=${{ background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' }} labelStyle=${{ color: ct.ttLabel }} formatter=${(v) => ['$' + Number(v).toFixed(2), 'revenue']} />
-                <${ReferenceLine} y=${costLine} stroke="#dc2626" strokeDasharray="4 4" strokeOpacity=${0.7} />
-                <${Bar} dataKey="revenue" fill="#7c3aed" maxBarSize=${44} />
-              <//>
-            <//>
+          ${chart.length ? html`<${RevenueChart} chart=${chart} ct=${ct} costLine=${costLine} />
           ` : html`<div class="h-full flex items-center justify-center text-zinc-600 text-[12px]">no billed usage in this window</div>`}
         </div>
       </div>
@@ -6636,27 +6545,10 @@ const metricDays = (days) => {
 
 const MetricChart = ({ data, avgKey, p99Key }) => {
   const theme = React.useContext(ChartThemeCtx);
-  const ct = chartTheme(theme);
-  const avgColor = theme === 'light' ? '#18181b' : '#e4e4e7';
-  const first = data[0]?.day, last = data[data.length - 1]?.day, mid = data[Math.floor(data.length / 2)]?.day;
-  return html`
-    <div style=${{ width: '100%', height: 110 }}>
-      <${ResponsiveContainer} width="100%" height="100%">
-        <${LineChart} data=${data} margin=${{ top: 6, right: 28, left: 0, bottom: 0 }}>
-          <${CartesianGrid} stroke=${ct.grid} vertical=${false} />
-          <${XAxis} dataKey="day" ticks=${[first, mid, last]} interval=${0} tickFormatter=${fmtMetricDay}
-            tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} />
-          <${YAxis} tickCount=${3} tickFormatter=${fmtLatency} width=${56}
-            tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} />
-          <${Tooltip} cursor=${{ stroke: ct.grid }}
-            contentStyle=${{ background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12 }}
-            labelStyle=${{ color: ct.ttLabel }} labelFormatter=${fmtMetricDay}
-            formatter=${(v, name) => [fmtLatency(v), name]} />
-          <${Line} type="linear" dataKey=${p99Key} name="p99" stroke="#a8902f" strokeWidth=${1.5} dot=${false} connectNulls isAnimationActive=${false} />
-          <${Line} type="linear" dataKey=${avgKey} name="avg" stroke=${avgColor} strokeWidth=${1.5} dot=${false} connectNulls isAnimationActive=${false} />
-        <//>
-      <//>
-    </div>`;
+  return html`<div style=${{ width: '100%', height: 110 }}>
+    <${LatencyChart} data=${data} avgKey=${avgKey} p99Key=${p99Key}
+      theme=${theme} ct=${chartTheme(theme)} fmtMetricDay=${fmtMetricDay} fmtLatency=${fmtLatency} />
+  </div>`;
 };
 
 const MetricRow = ({ title, sub, data, avgKey, p99Key, onClick, open }) => {
@@ -6974,17 +6866,7 @@ const InferenceAdminView = ({ token }) => {
           <div class="text-[10px] text-zinc-600">per ${data.bucket} · <span class="text-red-400/80">red = not served</span></div>
         </div>
         <div style=${{ width: '100%', height: 220 }}>
-          ${t.requests ? html`
-            <${ResponsiveContainer} width="100%" height="100%">
-              <${BarChart} data=${chart} margin=${{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <${CartesianGrid} strokeDasharray="3 3" stroke=${ct.grid} vertical=${false} />
-                <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${{ stroke: ct.grid }} tickLine=${false} />
-                <${YAxis} tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} width=${40} allowDecimals=${false} />
-                <${Tooltip} cursor=${{ fill: ct.cursor }} contentStyle=${{ background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12 }} labelStyle=${{ color: ct.ttLabel }} />
-                ${ups.map((u, i) => html`<${Bar} key=${u} dataKey=${u} stackId="r" fill=${palette[i % palette.length]} maxBarSize=${44} />`)}
-                <${Bar} dataKey="failed" stackId="r" fill="#dc2626" maxBarSize=${44} />
-              <//>
-            <//>` : html`<div class="h-full flex items-center justify-center text-zinc-600 text-[12px]">no inference requests in this window</div>`}
+          ${t.requests ? html`<${InferenceChart} chart=${chart} ct=${ct} ups=${ups} palette=${palette} />` : html`<div class="h-full flex items-center justify-center text-zinc-600 text-[12px]">no inference requests in this window</div>`}
         </div>
       </div>
 
