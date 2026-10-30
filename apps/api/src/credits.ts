@@ -31,6 +31,7 @@
 //   - amount_micros is SIGNED. Positive credits, negative debits. Zero is refused.
 
 import { db } from './db/client';
+import { dbGlobal } from './db/global';
 import { creditAccounts } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -397,7 +398,11 @@ export async function grantTrialCredits(orgId: string, email?: string | null): P
   try {
     const usd = cfgNumber(K.TRIAL_CREDIT_USD);
     if (!(usd > 0)) return;
-    const res = await addCredits({
+    // Through dbGlobal: credit_ledger is a GLOBAL table (db/ownership.ts), and
+    // every control plane serves /api/auth/*. On us-east `db` is the regional
+    // database, whose replicated credit_ledger the app cannot write, so a
+    // signup there got its org and never its trial.
+    const res = await dbGlobal.transaction((tx) => applyCreditAdjustment({
       orgId,
       amountMicros: Math.round(usd * 1_000_000),
       type: 'grant',
@@ -405,7 +410,8 @@ export async function grantTrialCredits(orgId: string, email?: string | null): P
       stripeEventId: `trial:${orgId}`,
       idempotencyKey: email ? trialEmailKey(email) : `trial:${orgId}`,
       metadata: { trial: true },
-    });
+      tx,
+    }));
     if (res.applied) console.log(`[credits] trial grant org=${orgId} $${usd}`);
   } catch (e: any) {
     console.warn(`[credits] trial grant failed org=${orgId}: ${e?.message ?? e}`);
