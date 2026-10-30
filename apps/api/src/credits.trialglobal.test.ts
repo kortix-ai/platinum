@@ -27,6 +27,13 @@ mock.module('./db/global', () => ({
     },
   },
 }));
+// The trial ships at $0 (no free credit); an operator can still turn it on,
+// and when they do, the grant must land in the global database.
+const realConfig = { ...(await import('./config')) };
+mock.module('./config', () => ({
+  ...realConfig,
+  cfgNumber: (k: string) => (k === 'billing.trial_credit_usd' ? 10 : realConfig.cfgNumber(k)),
+}));
 const { grantTrialCredits } = await import('./credits');
 
 test('the trial grant goes through dbGlobal, not the regional db', async () => {
