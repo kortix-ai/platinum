@@ -918,12 +918,51 @@ export const auth = betterAuth({
       // nobody can sign in to. Revoked in one transaction with the cache
       // invalidations, as member removal does (api/auth.ts). A failure here
       // fails the deletion rather than leave live keys behind.
+      //
+      // Last-owner guard, the same one leave/remove/demote enforce (api/auth.ts):
+      // without it, the only owner of a team org could delete their account and
+      // leave the members with zero owners, which nothing in the product can
+      // undo (the dashboard's DangerZone already promised this refusal). The
+      // owner rows are locked and the user's memberships removed in this
+      // transaction, so two owners deleting their accounts at once cannot both
+      // pass on seeing the other: the second re-reads after the first commits.
+      // An org whose only member is this user (the personal org) is not
+      // stranded; an archived org (org_tombstones) is not either.
       beforeDelete: async (user) => {
         await dbGlobal.transaction(async (tx) => {
+          const owned = await tx.execute(sql`
+            SELECT m.organization_id AS org_id, o.name
+              FROM bauth_member m JOIN bauth_organization o ON o.id = m.organization_id
+             WHERE m.user_id = ${user.id} AND m.role = 'owner'
+               AND NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = m.organization_id)
+             ORDER BY m.organization_id`) as unknown as { org_id: string; name: string }[];
+          for (const org of owned) {
+            const owners = await tx.execute(sql`
+              SELECT user_id FROM bauth_member
+               WHERE organization_id = ${org.org_id} AND role = 'owner'
+               FOR UPDATE`) as unknown as { user_id: string }[];
+            if (owners.some((o) => o.user_id !== user.id)) continue;
+            const [others] = await tx.execute(sql`
+              SELECT count(*)::int AS n FROM bauth_member
+               WHERE organization_id = ${org.org_id} AND user_id <> ${user.id}`) as unknown as { n: number }[];
+            if (others.n > 0) {
+              throw new APIError('CONFLICT', {
+                message: `You are the last owner of "${org.name}". Transfer ownership or delete the organization first.`,
+                code: 'last_owner',
+              });
+            }
+          }
+          const left = await tx.execute(sql`
+            DELETE FROM bauth_member WHERE user_id = ${user.id}
+            RETURNING organization_id`) as unknown as { organization_id: string }[];
           const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() })
             .where(and(eq(apiKeys.userId, user.id), isNull(apiKeys.revokedAt)))
             .returning({ prefix: apiKeys.prefix });
-          if (revoked.length) await recordAuthInvalidations(tx, revoked.map((r) => authCacheKey.apiKey(r.prefix)));
+          const stale = [
+            ...revoked.map((r) => authCacheKey.apiKey(r.prefix)),
+            ...left.map((m) => authCacheKey.member(m.organization_id, user.id)),
+          ];
+          if (stale.length) await recordAuthInvalidations(tx, stale);
         });
       },
     },
