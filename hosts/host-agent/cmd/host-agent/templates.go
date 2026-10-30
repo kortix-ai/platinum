@@ -388,7 +388,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
-	work, err := os.MkdirTemp("", "aec-build-*")
+	work, err := buildWorkDir("aec-build-*")
 	if err != nil {
 		return "", err
 	}
@@ -614,7 +614,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
-	work, err := os.MkdirTemp("", "aec-ctx-*")
+	work, err := buildWorkDir("aec-ctx-*")
 	if err != nil {
 		return "", err
 	}
@@ -742,7 +742,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
-	work, err := os.MkdirTemp("", "aec-git-*")
+	work, err := buildWorkDir("aec-git-*")
 	if err != nil {
 		return "", err
 	}

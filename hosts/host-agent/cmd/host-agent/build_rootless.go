@@ -79,6 +79,25 @@ func rootlessLauncher() (string, error) {
 	return "", fmt.Errorf("%s=1 but pt-builder-podman.sh is not next to template-from-docker.sh; refusing to build as root", buildRootlessEnv)
 }
 
+// rootlessWorkRoot holds a rootless build's work dir, whatever TMPDIR says.
+// pt-builder reads the Dockerfile and the context there as itself, so every
+// ancestor must let it through and none may let it rename what root writes
+// into: /tmp (root, 1777, sticky). TMPDIR=/var/platinum/data/build-tmp in
+// host.env (two prod hosts, 2026-10-30) put it behind 0750 /var/platinum, which
+// pt-builder must not enter, and every Dockerfile build there failed with
+// podman's "context must be a directory" (exit 125). pt-builder's own home is
+// no better: it owns the parent and could swap the dir root extracts into.
+var rootlessWorkRoot = "/tmp"
+
+// buildWorkDir makes a Dockerfile build's work dir: in TMPDIR rootful, in
+// rootlessWorkRoot rootless.
+func buildWorkDir(pattern string) (string, error) {
+	if buildRootless() {
+		return os.MkdirTemp(rootlessWorkRoot, pattern)
+	}
+	return os.MkdirTemp("", pattern)
+}
+
 // podmanBuildArgv is the command a Dockerfile build runs, up to its own -t, -f
 // and context arguments, and what to call once that command has exited. Off it
 // is today's rootful `podman build` with the per-build cgroupfs leaf (crun

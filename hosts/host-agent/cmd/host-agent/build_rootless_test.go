@@ -218,6 +218,30 @@ func TestEveryDockerfileBuildIsRootlessAware(t *testing.T) {
 	if n := strings.Count(text, "builderRootlessArgs()"); n != 3 {
 		t.Fatalf("templates.go: %d wrapper calls carry builderRootlessArgs(), want 3", n)
 	}
+	if n := strings.Count(text, `buildWorkDir("aec-`); n != 3 {
+		t.Fatalf("templates.go: %d of 3 Dockerfile builds make their work dir with buildWorkDir", n)
+	}
+}
+
+// A TMPDIR under 0750 /var/platinum (host.env on two prod hosts, 2026-10-30)
+// must not decide where a rootless build's context lives: pt-builder cannot
+// reach it there and podman fails "context must be a directory".
+func TestBuildWorkDirIgnoresTMPDIRWhenRootless(t *testing.T) {
+	tmpdir, root := t.TempDir(), t.TempDir()
+	t.Setenv("TMPDIR", tmpdir)
+	old := rootlessWorkRoot
+	rootlessWorkRoot = root
+	t.Cleanup(func() { rootlessWorkRoot = old })
+	for _, c := range []struct{ flag, want string }{{"", tmpdir}, {"1", root}} {
+		t.Setenv(buildRootlessEnv, c.flag)
+		dir, err := buildWorkDir("aec-ctx-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Dir(dir) != c.want {
+			t.Fatalf("%s=%q: work dir %s, want it in %s", buildRootlessEnv, c.flag, dir, c.want)
+		}
+	}
 }
 
 func TestRootlessPruneArgs(t *testing.T) {
