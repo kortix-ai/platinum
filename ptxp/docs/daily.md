@@ -30,7 +30,7 @@ ptxp share 3000 --stop     # every link to the port stops working
 
 ## Size
 
-- `ptxp resize --cpu 8 --ram 16g` changes CPU and RAM: live where the platform can, else a quick stop and start.
+- `ptxp resize --cpu 8 --ram 16g` changes CPU and RAM: live on a running machine (nothing restarts) within the range it started with; outside it, it says why and asks before a restart. A smaller size never takes memory that is in use.
 - `ptxp resize --disk 200` grows the disk to 200 GB (disks only grow). It also grows by itself when it is 90% full; `--autogrow <GB|off>` sets how far.
 
 ## More machines
