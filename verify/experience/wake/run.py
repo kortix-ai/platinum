@@ -154,21 +154,26 @@ def main():
         key_id, key = k.get("id"), k.get("token")
         assert key, "the key's secret is not in the answer"
         t0 = time.time()
-        st, sb = api(
-            "POST",
-            "/v1/sandboxes?wait_for_state=running&wait_timeout_ms=180000",
-            {
-                "template": TEMPLATE,
-                "name": f"box-{name}",
-                "cpu": 2,
-                "ram_mb": 4096,
-                "root_volume": True,
-                "metadata": {"pt.experience": "box", "pt.box": name},
-                "auto_stop_minutes": 240,
-                "auto_archive_days": 0,
-                "auto_delete_days": 1,
-            },
-        )
+        for _ in range(40):
+            st, sb = api(
+                "POST",
+                "/v1/sandboxes?wait_for_state=running&wait_timeout_ms=180000",
+                {
+                    "template": TEMPLATE,
+                    "name": f"box-{name}",
+                    "cpu": 2,
+                    "ram_mb": 4096,
+                    "root_volume": True,
+                    "metadata": {"pt.experience": "box", "pt.box": name},
+                    "auto_stop_minutes": 240,
+                    "auto_archive_days": 0,
+                    "auto_delete_days": 1,
+                },
+            )
+            if st != 503:
+                break
+            log("no capacity right now: waiting")
+            time.sleep(15)
         assert st in (200, 201), f"create: {st} {sb}"
         sid = sb["id"]
         log(f"created {name} ({sid}) in {time.time() - t0:.1f} s")

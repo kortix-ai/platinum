@@ -321,6 +321,9 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
             return reply(sock, "502 Bad Gateway", "").await;
         }
     };
+    // Dropped, it resets: keystrokes queued toward a box that went quiet are
+    // never delivered when the network comes back (the window has redialled).
+    ptxp_api::ws::abort_on_close(&up);
     let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
     let Some(mut down) = upgrade(sock, &accept, None, rest).await else { return };
     if down.send(first).await.is_err() {
@@ -353,9 +356,9 @@ where
 }
 
 /// How often the box side is pinged.
-const BOX_PING: Duration = Duration::from_secs(5);
+const BOX_PING: Duration = Duration::from_secs(2);
 /// Silence from the box side that means its connection is gone.
-const BOX_DEAD: Duration = Duration::from_secs(15);
+const BOX_DEAD: Duration = Duration::from_secs(6);
 
 async fn relay_with<A, B, G>(a: A, b: B, ping: Duration, dead: Duration, gone: G) -> Option<String>
 where

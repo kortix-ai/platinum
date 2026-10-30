@@ -11,6 +11,25 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http};
 
 pub type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The TCP socket under `ws`.
+pub fn tcp(ws: &Ws) -> Option<&tokio::net::TcpStream> {
+    match ws.get_ref() {
+        tokio_tungstenite::MaybeTlsStream::Plain(t) => Some(t),
+        tokio_tungstenite::MaybeTlsStream::Rustls(t) => Some(t.get_ref().0),
+        _ => None,
+    }
+}
+
+/// Closing `ws` (dropping it) discards whatever it still had queued and
+/// resets the connection, instead of the kernel delivering it whenever the
+/// network comes back: keystrokes typed into a connection that later
+/// turned out dead were typed into the program a minute later (2026-10-30).
+pub fn abort_on_close(ws: &Ws) {
+    if let Some(t) = tcp(ws) {
+        let _ = t.set_zero_linger();
+    }
+}
 pub use tokio_tungstenite::tungstenite::Message;
 
 /// `wss://host/path` (no query: it can carry a preview token).

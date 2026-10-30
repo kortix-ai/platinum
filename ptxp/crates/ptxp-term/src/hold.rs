@@ -46,6 +46,10 @@ pub const END: &[u8] = b"\x1b_ptxp-end\x1b\\";
 /// `ESC _ptxp;<tty>;<offset>;<total>;<modes> ESC \`. Without it the marker
 /// is the old `<tty>;<offset>` an older attach parses.
 pub const PROTO_ENV: &str = "PTXP_HOLD_PROTO";
+/// The window a client is a connection of (attach's init line sets it): a
+/// window that connects again supersedes its older connections, whose input
+/// is no longer typed.
+pub const CLIENT_ENV: &str = "PTXP_HOLD_CLIENT";
 
 #[doc(hidden)]
 pub const HELLO: u8 = 1;
@@ -458,6 +462,12 @@ struct Client {
     out: Vec<u8>,
     hello: bool,
     at: Instant,
+    /// The window it is a connection of ([`CLIENT_ENV`]).
+    window: Option<Vec<u8>>,
+    /// The same window connected again since: this connection is dead, and
+    /// what still arrives on it (keys typed into it before it died,
+    /// delivered once the network came back) is not typed.
+    superseded: bool,
 }
 
 struct Server {
@@ -640,6 +650,45 @@ impl Server {
         }
         let off = st.to(&st.without(reports, keys));
         self.broadcast(&off);
+    }
+
+    /// One frame from client `i`.
+    fn on_frame(&mut self, i: usize, kind: u8, p: Vec<u8>) {
+        match kind {
+            HELLO => {
+                // A window opened on it is someone there; a reconnect (`--from`) is not.
+                if p.get(4) != Some(&1) {
+                    self.act.input(activity::now());
+                }
+                let window = p.get(13).map(|n| *n as usize).and_then(|n| p.get(14..14 + n)).filter(|w| !w.is_empty()).map(<[u8]>::to_vec);
+                if window.is_some() {
+                    for (j, c) in self.clients.iter_mut().enumerate() {
+                        if j != i && c.window == window {
+                            c.superseded = true;
+                        }
+                    }
+                }
+                self.clients[i].window = window;
+                self.welcome(i, &p)
+            }
+            DATA if self.clients[i].superseded => {}
+            DATA => {
+                self.act.input(activity::now());
+                if let Some(k) = &mut self.keep {
+                    k.dirty = true;
+                }
+                let p = self.typed(p);
+                write_all_fd(self.master, &p)
+            }
+            RESIZE if p.len() >= 4 => self.sized(u16::from_be_bytes([p[0], p[1]]), u16::from_be_bytes([p[2], p[3]])),
+            // SAFETY: signalling our child's process group.
+            KILL => unsafe {
+                self.killed = true;
+                libc::kill(-self.pid, libc::SIGHUP);
+                libc::kill(self.pid, libc::SIGHUP);
+            },
+            _ => {}
+        }
     }
 
     /// What goes to the PTY of what a window typed. A shell in front reads
@@ -969,7 +1018,7 @@ impl Server {
             if fds[0].revents & libc::POLLIN != 0 {
                 while let Ok((s, _)) = self.listener.accept() {
                     let _ = s.set_nonblocking(true);
-                    self.clients.push(Client { s, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now() });
+                    self.clients.push(Client { s, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
                 }
             }
             if !shell_done && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
@@ -1029,31 +1078,7 @@ impl Server {
                             self.clients[i].inbuf.extend_from_slice(&chunk[..k]);
                             let fs = frames(&mut self.clients[i].inbuf);
                             for (kind, p) in fs {
-                                match kind {
-                                    HELLO => {
-                                        // A window opened on it is someone there; a reconnect (`--from`) is not.
-                                        if p.get(4) != Some(&1) {
-                                            self.act.input(activity::now());
-                                        }
-                                        self.welcome(i, &p)
-                                    }
-                                    DATA => {
-                                        self.act.input(activity::now());
-                                        if let Some(k) = &mut self.keep {
-                                            k.dirty = true;
-                                        }
-                                        let p = self.typed(p);
-                                        write_all_fd(self.master, &p)
-                                    }
-                                    RESIZE if p.len() >= 4 => self.sized(u16::from_be_bytes([p[0], p[1]]), u16::from_be_bytes([p[2], p[3]])),
-                                    // SAFETY: signalling our child's process group.
-                                    KILL => unsafe {
-                                        self.killed = true;
-                                        libc::kill(-self.pid, libc::SIGHUP);
-                                        libc::kill(self.pid, libc::SIGHUP);
-                                    },
-                                    _ => {}
-                                }
+                                self.on_frame(i, kind, p);
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -1072,6 +1097,9 @@ impl Server {
                         Err(_) => gone[i] = true,
                     }
                 }
+            }
+            for (i, c) in self.clients.iter().enumerate() {
+                gone[i] |= c.superseded;
             }
             let newest_at = self.clients.iter().map(|c| c.at).max();
             for (i, c) in self.clients.iter().enumerate() {
@@ -1153,7 +1181,15 @@ fn attach(d: &Path, o: &HoldOpts) -> io::Result<i32> {
             hello.push(1);
             hello.extend_from_slice(&f.to_be_bytes());
         }
-        None => hello.push(0),
+        None => {
+            hello.push(0);
+            hello.extend_from_slice(&[0; 8]);
+        }
+    }
+    // The window this is a connection of (an older server reads 13 bytes).
+    if let Some(w) = std::env::var(CLIENT_ENV).ok().filter(|w| !w.is_empty() && w.len() < 64) {
+        hello.push(w.len() as u8);
+        hello.extend_from_slice(w.as_bytes());
     }
     frame(&mut s, HELLO, &hello)?;
     let tty = {
@@ -1392,7 +1428,7 @@ mod tests {
         let (c, _) = UnixStream::pair().unwrap();
         let mut sv = Server::new(listener, -1, 0, d.path().join("c"), activity::Recorder::new(d.path().join("a"), activity::now()));
         sv.broadcast(total_out);
-        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now() });
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
         let mut hello = vec![0, 80, 0, 24];
         match from {
             Some(f) => {
@@ -1421,7 +1457,7 @@ mod tests {
         sv.broadcast(b"|note|");
         sv.restored = Some(Restored { base, old_total, tail: tail.len() as u64 });
         sv.broadcast(new);
-        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now() });
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
         let mut hello = vec![0, 80, 0, 24];
         match from {
             Some(f) => {
@@ -1510,6 +1546,47 @@ mod tests {
         }
     }
 
+    /// A window that connects again supersedes its older connection: what
+    /// still arrives on that one (keys typed before it died, delivered once
+    /// the network came back) is never typed, and the connection is dropped.
+    #[test]
+    fn a_windows_older_connection_types_nothing_once_it_reconnected() {
+        let d = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(d.path().join("s")).unwrap();
+        let mut fds = [0; 2];
+        // SAFETY: two fds out.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let mut sv = Server::new(listener, fds[1], 0, d.path().join("c"), activity::Recorder::new(d.path().join("a"), activity::now()));
+        sv.front = Some(false);
+        let hello = |from: Option<u64>, w: &str| {
+            let mut h = vec![0, 80, 0, 24, u8::from(from.is_some())];
+            h.extend_from_slice(&from.unwrap_or(0).to_be_bytes());
+            h.push(w.len() as u8);
+            h.extend_from_slice(w.as_bytes());
+            h
+        };
+        for _ in 0..3 {
+            let (c, _) = UnixStream::pair().unwrap();
+            sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+        }
+        sv.on_frame(0, HELLO, hello(None, "w1"));
+        sv.on_frame(2, HELLO, hello(None, "w2"));
+        sv.on_frame(0, DATA, b"a".to_vec());
+        sv.on_frame(1, HELLO, hello(Some(0), "w1"));
+        assert!(sv.clients[0].superseded && !sv.clients[2].superseded, "only the same window's");
+        sv.on_frame(0, DATA, b"late".to_vec());
+        sv.on_frame(1, DATA, b"b".to_vec());
+        sv.on_frame(2, DATA, b"c".to_vec());
+        let mut buf = [0u8; 16];
+        // SAFETY: a valid buffer.
+        let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(&buf[..n as usize], b"abc");
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
     /// START names the stream's end and the modes where the window resumes.
     #[test]
     fn start_names_the_modes_at_the_offset_it_resumes_from() {
@@ -1523,7 +1600,7 @@ mod tests {
         sv.broadcast(b"\x1b[?1003l\x1b[?1049l$ ");
         let start = |sv: &mut Server, from: u64| {
             sv.clients.clear();
-            sv.clients.push(Client { s: c.try_clone().unwrap(), inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now() });
+            sv.clients.push(Client { s: c.try_clone().unwrap(), inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
             let mut hello = vec![0, 80, 0, 24, 1];
             hello.extend_from_slice(&from.to_be_bytes());
             sv.welcome(0, &hello);

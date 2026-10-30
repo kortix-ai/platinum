@@ -39,7 +39,9 @@ fn a_session_keeps_every_byte_and_resumes_from_an_offset() {
     // first line: it prints after the typed command's echo, not before it.
     let lines: Vec<&str> = text.split("\r\n").map(|l| l.trim_start_matches(['$', '#', ' '])).filter(|l| l.starts_with('L')).collect();
     assert_eq!(lines.len(), 3000, "every line, none dropped");
-    assert!(lines.iter().enumerate().all(|(i, l)| *l == format!("L{}", i + 1)));
+    if let Some((i, l)) = lines.iter().enumerate().find(|(i, l)| **l != format!("L{}", i + 1)) {
+        panic!("line {i}: {l:?} (around: {:?})", &lines[i.saturating_sub(2)..(i + 3).min(lines.len())]);
+    }
     drop(c);
     // Back from the middle: exactly what follows.
     let cut = got.len() as u64 / 2;

@@ -220,7 +220,10 @@ def scenario(wins, tuis, shell, kind, secs):
     res["link_log"] = sh("tail -n 60 ~/.config/platinum/link-*.log 2>/dev/null").stdout[-6000:]
     trace = []
     for l in open("/root/wake/attach.trace", errors="replace"):
-        t = float(l.split(" ", 1)[0])
+        try:
+            t = float(l.split(" ", 1)[0])
+        except ValueError:
+            continue
         if t_out - 2 <= t <= t_back + 60:
             trace.append(f"{t - t_back:+.2f} {l.split(' ', 1)[1].strip()}")
     res["trace"] = trace[-80:]

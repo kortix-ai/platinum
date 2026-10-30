@@ -218,8 +218,10 @@ impl Default for Tuning {
             // back, or a wake, goes at once).
             backoff_cap: Duration::from_secs(2),
             debounce: Duration::from_millis(RESIZE_DEBOUNCE_MS),
-            ping: Duration::from_secs(5),
-            dead: Duration::from_secs(15),
+            // Every 2 s, dead after 6 s without a frame: a window that went
+            // dead says "reconnecting" (and stops sending) within seconds.
+            ping: Duration::from_secs(2),
+            dead: Duration::from_secs(6),
             dead_unproven: Duration::from_secs(40),
             idle: Duration::from_millis(2500),
             kill: Duration::from_secs(5),
@@ -557,7 +559,8 @@ impl<R: Remote> Session<'_, R> {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
                 let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-                let _ = writeln!(f, "{wall:.3} {} {} {what}", std::process::id(), self.session);
+                // One write per line: windows share the file.
+                let _ = f.write_all(format!("{wall:.3} {} {} {what}\n", std::process::id(), self.session).as_bytes());
             }
         }
     }
@@ -1121,6 +1124,9 @@ impl<R: Remote> Session<'_, R> {
             self.times.link = true;
         }
         self.echo_at = None;
+        // Dropped, it resets: keystrokes still queued in a connection that
+        // went dead are never delivered when the network comes back.
+        ptxp_api::ws::abort_on_close(&ws);
         // A connection made now is newer than any sleep seen so far.
         if let Some(w) = self.wakes.as_mut() {
             w.borrow_and_update();
