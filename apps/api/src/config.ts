@@ -772,6 +772,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   //
   // It has run on dev's hosts since 2026-08-30 (celld 0.6.2 since 2026-10-19,
   // infra/celld/README.md). Turn it on deliberately, per environment.
+  'flags.signups_paused': { type: 'boolean', default: false, category: 'flags', description: 'Emergency brake for self-serve signups. ON = every new account is refused (an invited address and PT_ADMIN_EMAILS still get in) and GET /v1/auth/config reports signupsOpen:false, so the dashboard hides Sign up. Existing users sign in as before. Live within the config refresh (~20 s); the env allowlist needs a release to change.' },
   'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host.' },
   // Shadow usage export (OpenMeter). Capture and delivery are separate gates on
   // purpose. Capture OFF means the settlement transaction runs exactly as it
@@ -1201,6 +1202,7 @@ export const K = {
   VOL_MAX_TAGS:     'vol.max_tags',
   VOL_FORK_GROW:    'flags.vol_fork_grow',
   CELL_RUNTIME:     'flags.cell_runtime_enabled',
+  SIGNUPS_PAUSED:   'flags.signups_paused',
   PROMOTIONS:       'flags.promotions',
   USAGE_EXPORT_CAPTURE_ENABLED:  'flags.usage_export_capture_enabled',
   USAGE_EXPORT_DELIVERY_ENABLED: 'flags.usage_export_delivery_enabled',
@@ -1832,6 +1834,12 @@ export function sandboxSpecMin(): { cpu: number; ramMb: number; diskGb: number }
 // sandbox_creation_enabled); org callers pass unless a per-org override
 // explicitly opts them OUT (limits.org_overrides[orgId].apps === false), which
 // lets you dark-launch to a subset without a global flip. Never throws.
+// The live signup brake (flags.signups_paused, auth/index.ts). A config read
+// that fails leaves signups as the env says: the brake is for an operator who
+// flipped it, not for a cold cache.
+export function signupsPaused(): boolean {
+  try { return cfgBool(K.SIGNUPS_PAUSED); } catch { return false; }
+}
 export function appsEnabled(orgId: string, isAdmin: boolean): boolean {
   if (!cfgBool(K.APPS_ENABLED)) return false;
   if (isAdmin) return true;

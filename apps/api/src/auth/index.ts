@@ -30,6 +30,7 @@ import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
+import { signupsPaused } from '../config';
 import { clientIpFromHeaders, rateLimitIp } from '../rateLimit';
 import { OAUTH_REGISTER_PATH, oauthRegisterAdmit, wildcardRedirectUri } from '../oauthRegisterLimit';
 import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -504,6 +505,11 @@ export const auth = betterAuth({
                AND expires_at > now()
              LIMIT 1`);
           if ((invRows as any[]).length > 0) return { data: user };
+
+          // Emergency brake (flags.signups_paused): live within the config
+          // refresh, no release. After the founder and invite paths on purpose,
+          // so an invited teammate still gets in while strangers are held.
+          if (signupsPaused()) throw new APIError('FORBIDDEN', { message: SIGNUP_RESTRICTED });
 
           // Mode gate — closed/invite-only refuses every signup that wasn't
           // matched above (PT_ADMIN_EMAILS founder or a pending invite). Covers

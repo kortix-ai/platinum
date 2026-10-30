@@ -30,7 +30,7 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
@@ -131,9 +131,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const signupDomains = (process.env.PT_SIGNUP_DOMAIN_ALLOWLIST ?? '')
       .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
     const modeAllows = mode === 'open' || mode === 'allowlist';
+    // flags.signups_paused: the live brake (auth/index.ts) refuses every stranger.
+    const paused = signupsPaused();
     return c.json({
       signupMode: mode,
-      signupsOpen: modeAllows && signupDomains.length === 0,
+      signupsOpen: modeAllows && signupDomains.length === 0 && !paused,
+      signupsPaused: paused,
       // Empty = anyone. Non-empty = only these email domains are accepted, and
       // signupsOpen is false because it is not open to the public.
       signupDomains,
