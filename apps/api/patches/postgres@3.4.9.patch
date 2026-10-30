@@ -1,5 +1,5 @@
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f901344bb23559edd7944e5b7c9d24c81404103c 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..60942f73a78e810b3573ea139d313b1042972c6b 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -252,6 +252,21 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -40,7 +40,15 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f901344bb23559edd7944e5b7c9d24c8
      socket.on('secureConnect', connected)
      socket.on('error', error)
      socket.on('close', closed)
-@@ -433,6 +456,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -425,6 +448,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       error(Errors.connection('CONNECTION_DESTROYED', options))
+ 
+     clearImmediate(nextWriteTimer)
++    chunk = nextWriteTimer = null
+     if (socket) {
+       socket.removeListener('data', data)
+       socket.removeListener('connect', connected)
+@@ -433,11 +457,31 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      ended && (ended(), ending = ended = null)
    }
  
@@ -61,7 +69,18 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f901344bb23559edd7944e5b7c9d24c8
    async function closed(hadError) {
      incoming = Buffer.alloc(0)
      remaining = 0
-@@ -448,9 +485,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     incomings = null
+     clearImmediate(nextWriteTimer)
++    // Drop the bytes and the handle with the immediate. write() schedules a
++    // flush only while nextWriteTimer is null, so a cancelled-but-kept handle
++    // left every later write on this Connection queued forever: the next
++    // socket's StartupMessage or SSLRequest was never sent and each connect
++    // ended in CONNECT_TIMEOUT. The bytes belonged to the dead socket.
++    chunk = nextWriteTimer = null
+     socket.removeListener('data', data)
+     socket.removeListener('connect', connected)
+     idleTimer.cancel()
+@@ -448,9 +492,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      socket = null
  
      if (initial)
