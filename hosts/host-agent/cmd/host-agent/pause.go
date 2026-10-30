@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -688,7 +689,7 @@ func waitCHAPIReady(sandboxID, apiSock, chLogPath string, chPid int) error {
 	start := time.Now()
 	lastProgress, lastSize := start, logSize()
 	for {
-		if _, err := chRemoteCtx(apiSock, 3*time.Second, "ping"); err == nil {
+		if _, err := chAPIRequest(apiSock, 3*time.Second, http.MethodGet, "vmm.ping"); err == nil {
 			if elapsed := time.Since(start); elapsed > chAPIReadyStallWindow {
 				log.Printf("[host-agent] resume %s: hypervisor API answered after a slow restore (%s)", sandboxID, elapsed.Round(time.Millisecond))
 			}
@@ -704,7 +705,7 @@ func waitCHAPIReady(sandboxID, apiSock, chLogPath string, chPid int) error {
 		if why := chAPIReadyGiveUp(now.Sub(start), now.Sub(lastProgress)); why != "" {
 			return fmt.Errorf("ch api.sock never reached pingable state (%s)", why)
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(chAPIPollDelay(now.Sub(start)))
 	}
 }
 
@@ -2282,7 +2283,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	}
 	step("api-pingable")
 	timing.begin("hypervisor_resume")
-	if out, err := chRemoteCtx(apiSock, 30*time.Second, "resume"); err != nil {
+	if out, err := chAPIRequest(apiSock, 30*time.Second, http.MethodPut, "vm.resume"); err != nil {
 		// A timeout means the VMM is wedged — fail fast (kill the half-resumed VM)
 		// instead of falling through to a 30s waitForGuestReady that can't succeed
 		// and would strand 'resuming'. A non-timeout "already running / not paused"
