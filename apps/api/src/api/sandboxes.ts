@@ -4318,6 +4318,22 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // (the collision read itself ran alongside the host row above)
       if (body.name && dupe) { outcome = { kind: 'name_taken', name: body.name }; return; }
 
+      // The row's metadata, kept so the enqueue below replays it without reading
+      // the row back (EnqueueArgs.replayKnown).
+      const sbxMetadata = {
+        ...body.metadata,
+        ...(body.ssh_keys.length ? { ssh_keys: body.ssh_keys } : {}),
+        // Persisted so the policy can be REPLAYED byte-identically on every
+        // later transition that hands the sandbox a fresh TAP (start, resume,
+        // unarchive, host migration). Without this a stop→start silently
+        // returns a locked-down sandbox to open egress.
+        ...(netPolicy ? {
+          network: {
+            ...netPolicy,
+            applied_at: new Date().toISOString(),
+          },
+        } : {}),
+      };
       const sandboxInsert = tx.insert(sandboxes).values({
         id: sbxId,
         name: body.name ?? null,
@@ -4353,20 +4369,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // an epoch it already believes it holds.
         ...(attachSet.length ? { secretsEpoch: 1 } : {}),
         // Stash ssh_keys in metadata so the post-running poller (outside tx) can inject them.
-        metadata: {
-          ...body.metadata,
-          ...(body.ssh_keys.length ? { ssh_keys: body.ssh_keys } : {}),
-          // Persisted so the policy can be REPLAYED byte-identically on every
-          // later transition that hands the sandbox a fresh TAP (start, resume,
-          // unarchive, host migration). Without this a stop→start silently
-          // returns a locked-down sandbox to open egress.
-          ...(netPolicy ? {
-            network: {
-              ...netPolicy,
-              applied_at: new Date().toISOString(),
-            },
-          } : {}),
-        },
+        metadata: sbxMetadata,
       });
       // The billing anchor, in the SAME transaction as the sandbox row (a
       // sandbox without a watermark is invisible to billing and accrues $0
@@ -4673,6 +4676,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // this first boot: the host copies that sandbox's file when it
               // holds it, and starts empty otherwise.
               ...(scratchReq?.from ? { scratch: { sizeGb: scratchReq.sizeGb, from: scratchReq.from } } : {}) },
+        replayKnown: { metadata: sbxMetadata, hasLiveSecrets: attachSet.length > 0,
+          hasVolMounts: preparedMounts.length > 0, secretPolicyV: hostRow?.secretPolicyV ?? null },
       }, tx);
       timing.mark('w_policy');
       // On the collapsed plain path the sandbox INSERT + watermark were deferred
@@ -4680,7 +4685,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // pipelined round trip. Otherwise the inserts already completed and this is
       // just the enqueue. An error on any of them rejects here and rolls the
       // whole transaction back exactly as the sequential form did.
-      await (pendingSpawnWrites ? Promise.all([pendingSpawnWrites, enqueueWrite]) : enqueueWrite);
+      enqueueWrite.catch(() => {}); // awaited after the inserts only to time them apart
+      if (pendingSpawnWrites) { await pendingSpawnWrites; timing.mark('w_pending'); }
+      await enqueueWrite;
       timing.mark('writes');
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };

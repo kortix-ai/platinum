@@ -940,6 +940,13 @@ export interface EnqueueArgs {
   // 'sandbox.delete'. Never read at runtime; it exists to force the author of a
   // destructive call to name a justification from apps/api/src/destruction.ts.
   destroys?: DestroyReason;
+  // What withEgressReplay would read back, when the caller already holds it:
+  // the create path inserted this sandbox's row, its secret bindings and its
+  // mount rows in the same transaction and has the host row in hand. Skips one
+  // sequential read on every create, inside the spawn transaction (which the
+  // status page's create time includes, host_commands.created_at being its
+  // start).
+  replayKnown?: { metadata: unknown; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null };
 }
 
 /**
@@ -997,8 +1004,9 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<{ paylo
   if (!isFreshTapOp(args.op)) return { payload };
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return { payload };
   // "Has volume mounts" rides on the same row read (an index probe), so a
-  // boot op learns whether to build volMounts without a query of its own.
-  const rows = await dbOrTx.execute(sql`
+  // boot op learns whether to build volMounts without a query of its own. A
+  // caller that holds the answers (args.replayKnown) skips the read.
+  const rows = args.replayKnown ? [args.replayKnown] : await dbOrTx.execute(sql`
     SELECT s.metadata,
            h.secret_policy_v AS "secretPolicyV",
            EXISTS (
