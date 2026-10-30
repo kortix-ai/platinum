@@ -246,6 +246,22 @@ async function softDeleteOrganization(
 // Absolute callbackURLs are left alone: Better Auth already checked them
 // against trustedOrigins on the way in, and re-homing them would break any
 // second app host we ever add.
+// Where a verification link returns when its caller named nowhere. Sign-up
+// mails the link (sendOnSignUp), and better-auth fills a missing callbackURL
+// with "/", which is the marketing page: an API, SDK or CLI sign-up verified
+// and landed there with no word that it worked. The dashboard sends its own.
+export const VERIFY_DEFAULT_RETURN = '/dashboard?verified=1&tab=billing';
+export function verifyLinkWithDefaultReturn(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const cb = u.searchParams.get('callbackURL');
+    if (cb === null || cb === '' || cb === '/') u.searchParams.set('callbackURL', VERIFY_DEFAULT_RETURN);
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function pinCallbackToAppOrigin(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
@@ -414,7 +430,7 @@ export const auth = betterAuth({
     sendVerificationEmail: async ({ user, url }) => {
       try {
         const { subject, html, text } = renderVerifyEmail({
-          verifyUrl: pinCallbackToAppOrigin(url),
+          verifyUrl: pinCallbackToAppOrigin(verifyLinkWithDefaultReturn(url)),
           recipientEmail: user.email,
           expiresInHours: EMAIL_VERIFY_TTL_SECONDS / 3600,
         });
