@@ -217,7 +217,8 @@ export const volumesRoute = new Hono<Env>()
     if (!auth || !volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'no such route');
     return next();
   })
-  .use('/:v/files', fileRateGate)
+  // One pattern: Hono's `/:v/files/*` also matches `/:v/files`, and a second
+  // `.use('/:v/files')` charged every list call twice.
   .use('/:v/files/*', fileRateGate)
 
   .post('/', wrap(async (c) => {

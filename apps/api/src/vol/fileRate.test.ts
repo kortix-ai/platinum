@@ -43,3 +43,17 @@ describe('takeVolumeFileToken', () => {
     expect(takeVolumeFileToken('org_live', t0).ok).toBe(true);
   });
 });
+
+// The gate is mounted once, at `/:v/files/*`, which Hono also matches for the
+// bare `/:v/files` list: a second mount charged list calls twice (Dev proof,
+// 2026-10-30: 1/s let one call through instead of the burst of two).
+test('the file API takes one token per request, the list call included', async () => {
+  const { Hono } = await import('hono');
+  const src = await Bun.file(new URL('../api/volumes.ts', import.meta.url)).text();
+  expect(src.match(/\.use\('[^']*files[^']*', fileRateGate\)/g)).toEqual([".use('/:v/files/*', fileRateGate)"]);
+  let hits = 0;
+  const app = new Hono().use('/:v/files/*', async (_c, next) => { hits++; await next(); })
+    .get('/:v/files', (c) => c.text('list')).get('/:v/files/content', (c) => c.text('content'));
+  await app.request('/v1/files'); await app.request('/v1/files/content');
+  expect(hits).toBe(2);
+});
