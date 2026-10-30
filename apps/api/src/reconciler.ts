@@ -951,6 +951,12 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
   const reapedSbxs = await db.execute(sql`
     DELETE FROM ${sandboxes}
      WHERE deleted_at IS NOT NULL
+       -- The shorter of the two retentions, as a plain range on deleted_at. The
+       -- CASE below depends on each row, so on its own it is not sargable and
+       -- every tombstone (97k on prod, each a cold heap row) had its predicates
+       -- and its ledger EXISTS evaluated just to find the few past 30 days.
+       -- No row the CASE admits is excluded by this: both arms are >= 30 days.
+       AND deleted_at < NOW() - make_interval(days => ${PURGE_DAYS})
        AND deleted_at < NOW() - (CASE WHEN ${RECOVERABLE} AND ${SYSTEM_DESTROYED}
                                       THEN make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
                                       ELSE make_interval(days => ${PURGE_DAYS}) END)
