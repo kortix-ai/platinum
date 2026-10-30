@@ -83,3 +83,12 @@ test('a token the API refuses falls back to asking for a new link', async () => 
   expect(f.text()).toContain('expired or was already used');
   expect(f.text()).toContain('send link');
 });
+
+// The reset form is rendered inside Login. Login's own email and password
+// fields used to stay on screen above it: two email boxes, one with no button.
+test('the reset screen does not also show the sign-in fields', () => {
+  const login = source.slice(source.indexOf('function Login('), source.indexOf('function ForgotPassword('));
+  for (const field of ["fld('Email'", "fld('Password'", "h('div', { className: 'flex items-center gap-1 border-b"]) {
+    expect(login).toContain(`mode !== 'forgot' && ${field}`);
+  }
+});

@@ -1761,14 +1761,16 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
               ' as ',
               h('span', { className: 'text-zinc-200 font-mono text-[12px]' }, invitePreview.email),
               mode === 'signup' ? '. Create your account to join.' : '. Sign in with that address to join.')
-          : (mode === 'login' ? 'Sign in to your account.' : 'Create your account.')),
+          : ({ login: 'Sign in to your account.', signup: 'Create your account.', forgot: 'Reset your password.' }[mode])),
 
-      h('div', { className: 'flex items-center gap-1 border-b border-zinc-900 mb-4' },
+      // The reset screen is its own form below: the sign-in fields stay out of
+      // it, or it shows two email boxes and a password with no button.
+      mode !== 'forgot' && h('div', { className: 'flex items-center gap-1 border-b border-zinc-900 mb-4' },
         tab('login', 'Sign in'),
         (signupsOpen || invitePreview) && tab('signup', 'Sign up'),
       ),
 
-      fld('Email', 'email', email, setEmail, {
+      mode !== 'forgot' && fld('Email', 'email', email, setEmail, {
         placeholder: 'you@example.com', autoFocus: !(invitePreview && mode === 'signup'),
         // Signing up under any other address would be refused by the signup
         // gate, and the invite can only be accepted by the address it names.
@@ -1781,7 +1783,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       mode === 'signup' && fld('Name', 'text', name, setName, {
         placeholder: 'optional', autoComplete: 'name',
       }),
-      fld('Password', 'password', password, setPassword, {
+      mode !== 'forgot' && fld('Password', 'password', password, setPassword, {
         placeholder: mode === 'signup' ? '≥ 8 characters' : '',
         onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
         autoComplete: mode === 'signup' ? 'new-password' : 'current-password',
