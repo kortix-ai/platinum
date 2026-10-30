@@ -772,3 +772,59 @@ dbTest('a partial merge hand-off requeues the jobs it left out', async () => {
     expect([Number(row.failures), Number(row.attempts)]).toEqual([0, 0]);
   }
 });
+
+// A heavy side commit queued behind light ones heads its own batch: the
+// light jobs ahead of it land without waiting on its load and apply, and the
+// light ones behind it ride with it. Without stats nothing changes.
+dbTest('a heavy side commit heads its own merge batch; the light ones ahead land first', async () => {
+  const { dispatchMerge, completeMerge } = await import('./commits');
+  const { mergeVisibilityTimeoutS } = await import('../hostCommandPolicy');
+  const light = { dirty_blocks: 3, changed_paths: 12 };
+  const setup = async (stats: Array<Record<string, unknown>>) => {
+    const v = await volume();
+    const jobs: string[] = [], sides: string[] = [];
+    for (const s of stats) {
+      const side = newCommitId();
+      await commit(v.id, { id: side, baseId: v.head, mountId: newMountId(), stats: s });
+      const job = newMergeJobId();
+      await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path) VALUES (${job}, ${v.id}, ${side}, '')`;
+      jobs.push(job); sides.push(side);
+    }
+    return { v, jobs, sides };
+  };
+  const sent = async (cmd: string | null) => {
+    const [row] = await pg`SELECT payload, visibility_timeout_s FROM host_commands WHERE id = ${cmd}`;
+    return { ids: (row!.payload as any).jobs.map((j: any) => j.jobId), payload: row!.payload as any, timeout: Number(row!.visibility_timeout_s) };
+  };
+  const land = async (volumeId: string, cmd: string, jobIds: string[]) => {
+    const [{ head }] = await pg`SELECT head_commit_id AS head FROM volumes WHERE id = ${volumeId}`;
+    await completeMerge(hostId, { commandId: cmd, headCommitId: head, commitId: newCommitId(), imageSha: sha('c'), indexSha: sha('d'),
+      sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, jobs: jobIds.map((jobId) => ({ jobId })) });
+    await pg`UPDATE host_commands SET status = 'done' WHERE id = ${cmd}`;
+  };
+
+  const { v, jobs, sides } = await setup([light, { dirty_blocks: 4096, changed_paths: 30_000 }, light]);
+  const first = await dispatchMerge(v.id);
+  const a = await sent(first);
+  expect(a.ids).toEqual([jobs[0]]);
+  expect(a.timeout).toBe(mergeVisibilityTimeoutS(3, 12));
+  await land(v.id, first!, a.ids);
+  // The hand-off dispatches the next batch: the heavy job and the light one behind it.
+  let next: any[] = [];
+  for (let i = 0; i < 100 && !next.length; i++) {
+    next = await pg`SELECT id, command_id FROM volume_merge_jobs WHERE volume_id = ${v.id} AND state = 'running' ORDER BY seq`;
+    if (!next.length) { await dispatchMerge(v.id); await Bun.sleep(20); }
+  }
+  const b = await sent(next[0]!.command_id);
+  expect(b.ids).toEqual([jobs[1], jobs[2]]);
+  await land(v.id, next[0]!.command_id, b.ids);
+  const done = await pg`SELECT id, state FROM volume_merge_jobs WHERE volume_id = ${v.id} ORDER BY seq`;
+  expect(done.map((j: any) => j.state)).toEqual(['done', 'done', 'done']);
+  // Two head moves, the side commits merged in FIFO order.
+  const heads = await pg`SELECT merged_from FROM volume_commits WHERE volume_id = ${v.id} AND on_head AND seq > 1 ORDER BY seq`;
+  expect(heads.flatMap((h: any) => h.merged_from)).toEqual(sides);
+
+  // A side commit without stats (an older writer, a late index) is light: one batch as before.
+  const legacy = await setup([{}, {}, {}]);
+  expect((await sent(await dispatchMerge(legacy.v.id))).ids).toEqual(legacy.jobs);
+});

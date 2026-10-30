@@ -6,7 +6,7 @@
 // so every writer — a mount commit from vold, a gateway mutation, a merge, a
 // restore — is serialized per volume by Postgres and nothing else.
 
-import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, getTableColumns, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { cfgNumber, K } from '../config';
@@ -849,7 +849,14 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     const [running, pending, head, waits, holder] = await Promise.all([
       tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
         .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'running'))).limit(1),
-      tx.select().from(volumeMergeJobs)
+      // With each side commit's size and mount (by its primary key), for
+      // selectMergeBatch to keep a heavy job from holding light ones back.
+      tx.select({
+        ...getTableColumns(volumeMergeJobs),
+        sideDirtyBlocks: sql<string | null>`${volumeCommits.stats}->>'dirty_blocks'`,
+        sideChangedPaths: sql<string | null>`${volumeCommits.stats}->>'changed_paths'`,
+        sideMountId: volumeCommits.mountId,
+      }).from(volumeMergeJobs).leftJoin(volumeCommits, eq(volumeCommits.id, volumeMergeJobs.sideCommitId))
         .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
         .orderBy(asc(volumeMergeJobs.seq)).limit(MERGE_BATCH_MAX),
       commitById(vol.headCommitId, tx),
@@ -871,6 +878,8 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       return {
         id: j.id, seq: Number(j.seq), attempts: Number(j.attempts), failures: Number(j.failures),
         notBefore: backoff === null ? blocks : blocks === null ? backoff : Math.max(backoff, blocks),
+        dirtyBlocks: Number(j.sideDirtyBlocks) || 0, changedPaths: Number(j.sideChangedPaths) || 0,
+        mountId: j.sideMountId ?? null,
       };
     }), now);
     if (pick.retryAt !== null) { retryAt = pick.retryAt; return null; }

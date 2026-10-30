@@ -17,7 +17,30 @@ export function mergeBackoffMs(failures: number): number {
   return MERGE_BACKOFF_MS[Math.min(failures, MERGE_BACKOFF_MS.length) - 1]!;
 }
 
-export type QueuedJob = { id: string; seq: number; attempts: number; failures: number; notBefore: number | null };
+/**
+ * A side commit at least this large (dirty blocks, or changed paths) is a
+ * heavy merge job: loading its index, diffing and applying it takes seconds
+ * to minutes where a light one takes well under one. The bars are high on
+ * purpose (the 1k-10k-block save bucket, and 20k paths at the gateway's
+ * paths-per-second rate), so ordinary commits never reach them.
+ */
+export const MERGE_HEAVY_BLOCKS = 1024;
+export const MERGE_HEAVY_PATHS = 20_000;
+
+/**
+ * dirtyBlocks/changedPaths: the side commit's stats (missing reads as 0,
+ * light). mountId: the mount that wrote it, null for an API write.
+ */
+export type QueuedJob = {
+  id: string; seq: number; attempts: number; failures: number; notBefore: number | null;
+  dirtyBlocks?: number; changedPaths?: number; mountId?: string | null;
+};
+
+export function isHeavyMerge(j: Pick<QueuedJob, 'dirtyBlocks' | 'changedPaths'>): boolean {
+  return (j.dirtyBlocks ?? 0) >= MERGE_HEAVY_BLOCKS || (j.changedPaths ?? 0) >= MERGE_HEAVY_PATHS;
+}
+
+const sameRun = (a: QueuedJob, b: QueuedJob) => !!a.mountId && a.mountId === b.mountId;
 
 /**
  * The next batch, FIFO by seq. Nothing is sent while the oldest job is
@@ -25,6 +48,14 @@ export type QueuedJob = { id: string; seq: number; attempts: number; failures: n
  * commit wins). A job that was blamed before runs alone; the batch stops
  * short of the next such job; and it shrinks by half per unattributed
  * failure of its head.
+ *
+ * A heavy job (isHeavyMerge) is never batched behind lighter ones: the jobs
+ * ahead of it would be published only after its load and apply. The batch
+ * stops before it, and it heads the next one, where the light jobs after it
+ * ride along (they waited on it either way) up to the next heavy job. One
+ * mount's consecutive jobs are a run the gateway folds into one apply, so a
+ * run is never split: the head's run goes whole, and a later run holding a
+ * heavy job is left out whole.
  */
 export function selectMergeBatch(pending: QueuedJob[], now: number): { batch: QueuedJob[]; retryAt: number | null } {
   const q = [...pending].sort((a, b) => a.seq - b.seq);
@@ -33,13 +64,22 @@ export function selectMergeBatch(pending: QueuedJob[], now: number): { batch: Qu
   if (head.notBefore !== null && head.notBefore > now) return { batch: [], retryAt: head.notBefore };
   if (head.attempts > 0) return { batch: [head], retryAt: null };
   const size = Math.max(1, MERGE_BATCH_MAX >> Math.min(6, head.failures));
-  const batch: QueuedJob[] = [head];
-  for (const j of q.slice(1)) {
-    if (batch.length >= size) break;
-    if (j.attempts > 0 || (j.notBefore !== null && j.notBefore > now)) break;
-    batch.push(j);
+  const eligible = (j: QueuedJob) => j.attempts === 0 && (j.notBefore === null || j.notBefore <= now);
+  let headRun = 1;
+  while (headRun < q.length && sameRun(q[headRun - 1]!, q[headRun]!)) headRun++;
+  let n = 1;
+  while (n < q.length && n < size && eligible(q[n]!)) {
+    if (n >= headRun && !sameRun(q[n - 1]!, q[n]!)) {
+      // A later run: left out whole if what of it could go holds a heavy job.
+      let end = n;
+      do end++; while (end < q.length && end < size && eligible(q[end]!) && sameRun(q[end - 1]!, q[end]!));
+      if (q.slice(n, end).some(isHeavyMerge)) break;
+      n = end;
+      continue;
+    }
+    n++;
   }
-  return { batch, retryAt: null };
+  return { batch: q.slice(0, n), retryAt: null };
 }
 
 const JOB_IN_ERROR = /merge job (vj_[0-9A-HJKMNP-TV-Z]{26})/;

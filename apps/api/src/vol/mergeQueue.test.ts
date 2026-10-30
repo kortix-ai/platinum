@@ -2,7 +2,7 @@
 // writes from the head (a job parked for someone else's failure) or reorders
 // them (a later commit merged before an earlier one).
 import { describe, expect, test } from 'bun:test';
-import { classifyMergeFailure, halvingFailures, mergeBackoffMs, MERGE_MAX_ATTEMPTS, MERGE_MAX_DEADLINE_FAILURES, MERGE_MAX_UNATTRIBUTED, planMergeFailure, selectMergeBatch, type QueuedJob } from './mergeQueue';
+import { classifyMergeFailure, halvingFailures, isHeavyMerge, mergeBackoffMs, MERGE_HEAVY_BLOCKS, MERGE_HEAVY_PATHS, MERGE_MAX_ATTEMPTS, MERGE_MAX_DEADLINE_FAILURES, MERGE_MAX_UNATTRIBUTED, planMergeFailure, selectMergeBatch, type QueuedJob } from './mergeQueue';
 
 const NOW = 1_000_000;
 const J = (i: number, o: Partial<QueuedJob> = {}): QueuedJob => ({ id: `j${i}`, seq: i, attempts: 0, failures: 0, notBefore: null, ...o });
@@ -178,5 +178,88 @@ describe('a batch past its deadline is split', () => {
   test('an outage is not a reason to split', () => {
     const outage = classifyMergeFailure('gateway host lost before the merge finished', null);
     expect(planMergeFailure(range(16), outage, 'x', NOW).every((u) => u.failures === 1)).toBe(true);
+  });
+});
+
+// A shared drive's light commits (a few blocks each) queued behind one heavy
+// commit (thousands of blocks, tens of thousands of paths) were published
+// only once the heavy one had been loaded, diffed and applied with them. A
+// heavy job now heads its own batch: the light jobs ahead of it land first,
+// and those behind it ride with it, as they had to wait for it anyway.
+describe('a heavy job is never batched behind lighter ones', () => {
+  const ids = (r: { batch: QueuedJob[] }) => r.batch.map((j) => j.id);
+  const L = (i: number, o: Partial<QueuedJob> = {}) => J(i, { dirtyBlocks: 4, changedPaths: 10, ...o });
+  const H = (i: number, o: Partial<QueuedJob> = {}) => J(i, { dirtyBlocks: 4096, changedPaths: 20_000, ...o });
+
+  test('stops before a heavy job queued behind light ones', () => {
+    expect(ids(selectMergeBatch([L(1), L(2), H(3), L(4)], NOW))).toEqual(['j1', 'j2']);
+  });
+  test('a heavy head carries the light jobs after it up to the next heavy', () => {
+    expect(ids(selectMergeBatch([H(1), L(2), L(3), H(4), L(5)], NOW))).toEqual(['j1', 'j2', 'j3']);
+  });
+  test('two heavy jobs never share a batch unless one mount wrote both in a row', () => {
+    expect(ids(selectMergeBatch([H(1), H(2)], NOW))).toEqual(['j1']);
+    expect(ids(selectMergeBatch([H(1, { mountId: 'm1' }), H(2, { mountId: 'm1' })], NOW))).toEqual(['j1', 'j2']);
+  });
+  test('a run of one mount\'s jobs is never split (the gateway folds it into one apply)', () => {
+    // The head's run is the leader: a heavy job in it carries what follows.
+    expect(ids(selectMergeBatch([L(1, { mountId: 'm1' }), H(2, { mountId: 'm1' }), L(3, { mountId: 'm2' })], NOW))).toEqual(['j1', 'j2', 'j3']);
+    expect(ids(selectMergeBatch([L(1, { mountId: 'm1' }), H(2, { mountId: 'm2' })], NOW))).toEqual(['j1']);
+    // A later run holding a heavy job is left out whole, its light start too.
+    expect(ids(selectMergeBatch([L(1, { mountId: 'm1' }), L(2, { mountId: 'm2' }), H(3, { mountId: 'm2' }), L(4)], NOW))).toEqual(['j1']);
+    // Jobs with no mount (API writes) are runs of one.
+    expect(ids(selectMergeBatch([L(1), H(2)], NOW))).toEqual(['j1']);
+  });
+  test('the thresholds', () => {
+    expect(ids(selectMergeBatch([L(1), L(2, { dirtyBlocks: MERGE_HEAVY_BLOCKS - 1, changedPaths: MERGE_HEAVY_PATHS - 1 })], NOW))).toEqual(['j1', 'j2']);
+    expect(ids(selectMergeBatch([L(1), L(2, { dirtyBlocks: MERGE_HEAVY_BLOCKS })], NOW))).toEqual(['j1']);
+    expect(ids(selectMergeBatch([L(1), L(2, { changedPaths: MERGE_HEAVY_PATHS })], NOW))).toEqual(['j1']);
+  });
+  test('a job without stats is light', () => {
+    expect(selectMergeBatch([J(1), J(2), J(3, { dirtyBlocks: 0, changedPaths: 0 }), ...range(70).slice(3)], NOW).batch).toHaveLength(64);
+  });
+  test('light jobs go out 64 at a time as before', () => {
+    expect(selectMergeBatch(Array.from({ length: 70 }, (_, i) => L(i + 1)), NOW).batch).toHaveLength(64);
+  });
+  test('the halving still applies, and the cut is the smaller of the two', () => {
+    const q = [...Array.from({ length: 20 }, (_, i) => L(i + 1, { failures: 3 })), H(21), L(22)];
+    expect(selectMergeBatch(q, NOW).batch).toHaveLength(8);
+    const q2 = [L(1, { failures: 1 }), L(2), H(3), L(4)];
+    expect(ids(selectMergeBatch(q2, NOW))).toEqual(['j1', 'j2']);
+  });
+  test('a blamed head runs alone, a waiting job still ends the batch, a heavy head backing off waits', () => {
+    expect(ids(selectMergeBatch([H(1, { attempts: 1 }), L(2)], NOW))).toEqual(['j1']);
+    expect(ids(selectMergeBatch([H(1), L(2), L(3, { notBefore: NOW + 5 }), L(4)], NOW))).toEqual(['j1', 'j2']);
+    expect(ids(selectMergeBatch([H(1), L(2), L(3, { attempts: 1 }), L(4)], NOW))).toEqual(['j1', 'j2']);
+    expect(selectMergeBatch([H(1, { notBefore: NOW + 9 }), L(2)], NOW)).toEqual({ batch: [], retryAt: NOW + 9 });
+  });
+
+  // What the selector did before heavy jobs were told apart (the reference).
+  const plain = (q: QueuedJob[]) => selectMergeBatch(q.map(({ dirtyBlocks: _d, changedPaths: _c, ...j }) => j), NOW).batch.length;
+  test('on random queues: a FIFO prefix, never empty when the head may go, never longer than before', () => {
+    let s = 7;
+    const rnd = (n: number) => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s % n; };
+    for (let t = 0; t < 3000; t++) {
+      const n = 1 + rnd(80);
+      const q = Array.from({ length: n }, (_, i) => J(i + 1, {
+        dirtyBlocks: rnd(5) === 0 ? 1024 + rnd(5000) : rnd(1024),
+        changedPaths: rnd(20) === 0 ? 20_000 + rnd(100) : rnd(20_000),
+        attempts: rnd(15) === 0 ? 1 : 0,
+        failures: rnd(10) === 0 ? rnd(4) : 0,
+        notBefore: rnd(15) === 0 ? NOW + 1 + rnd(10) : rnd(15) === 0 ? NOW - 1 : null,
+        mountId: rnd(3) === 0 ? null : `m${rnd(4)}`,
+      }));
+      const shuffled = [...q].sort(() => rnd(3) - 1);
+      const { batch, retryAt } = selectMergeBatch(shuffled, NOW);
+      expect(batch.map((j) => j.id)).toEqual(q.slice(0, batch.length).map((j) => j.id));
+      const headMayGo = q[0]!.notBefore === null || q[0]!.notBefore <= NOW;
+      expect(batch.length >= 1).toBe(headMayGo);
+      expect(retryAt === null).toBe(headMayGo);
+      expect(batch.length).toBeLessThanOrEqual(plain(q));
+      // A heavy job past the head is only ever one of the head mount's run.
+      let run = 1;
+      while (run < q.length && q[run]!.mountId && q[run]!.mountId === q[run - 1]!.mountId) run++;
+      batch.forEach((j, i) => { if (i >= run) expect(isHeavyMerge(j)).toBe(false); });
+    }
   });
 });
