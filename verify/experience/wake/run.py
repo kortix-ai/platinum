@@ -209,19 +209,32 @@ def main():
         # On the box: what each program read. Allowed: the keys and moves sent
         # while connected (a, p…, the move, Q); nothing of an outage.
         code, out, _ = sh_box(sid, "for f in /tmp/tui-in-*.log; do echo \"== $f\"; cat \"$f\"; done")
+        # Attributed to the scenario whose outage it arrived in (its start to
+        # 10 s after it ended); a scenario that kept its windows connected
+        # (DNS alone failing) delivers what was typed, as it should.
         stray = []
         ok = {b"a", b"p", b"Q", b"\x1b[<35;81;6M"}
         tok = re.compile(rb"\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[IO]|\x1b|.", re.S)
+        open(os.path.join(os.environ.get("WAKE_OUT", "/tmp"), f"{name}-box-input.log"), "w").write(out)
         for l in out.splitlines():
             if l.startswith("==") or not l.strip():
                 continue
-            _, hx = l.split(" ", 1)
+            ts, hx = l.split(" ", 1)
             d = bytes.fromhex(hx.strip())
             bad = [t for t in tok.findall(d) if t not in ok]
-            if bad:
-                stray.append(d[:80])
-        summary = {"label": a.label, "box": name, "results": [{k: v[k] for k in ("kind", "secs", "back_s", "stray", "modes_ok", "screen_ok", "shell_clean")} for v in results], "box_stray": [s.decode("latin1") for s in stray[:20]], "box_stray_n": len(stray)}
-        log("box-side stray input:", len(stray), [s.decode("latin1") for s in stray[:8]])
+            if not bad:
+                continue
+            during = [v for v in results if v["t_out"] - 1 <= float(ts) <= v["t_back"] + 10]
+            kind = f"{during[0]['kind']}:{int(during[0]['secs'])}" if during else "outside"
+            if during and all(x == 0 for x in during[0]["back_s"].values() if x is not None) and during[0]["kind"] == "dns":
+                continue
+            stray.append((kind, round(float(ts) - during[0]["t_back"], 2) if during else None, d[:80]))
+        for v in results:
+            v["box_stray"] = [f"{t}s {d.decode('latin1')}" for k, t, d in stray if k == f"{v['kind']}:{int(v['secs'])}"][:10]
+        summary = {"label": a.label, "box": name, "results": [{k: v[k] for k in ("kind", "secs", "back_s", "stray", "modes_ok", "screen_ok", "shell_clean", "box_stray")} for v in results], "box_stray_n": len(stray)}
+        for v in results:
+            log(f"box-side stray input in {v['kind']}:{int(v['secs'])}: {len(v['box_stray'])} {v['box_stray'][:4]}")
+        log(f"box-side stray input outside any outage: {[d.decode('latin1') for k, t, d in stray if k == 'outside'][:4]}")
         print("SUMMARY " + json.dumps(summary), flush=True)
         for v in results:
             if not all(v["screen_ok"].values()):

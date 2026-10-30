@@ -219,7 +219,8 @@ def scenario(wins, tuis, shell, kind, secs):
         res["shell_screen"] = st[-1500:]
     res["link_log"] = sh("tail -n 60 ~/.config/platinum/link-*.log 2>/dev/null").stdout[-6000:]
     trace = []
-    for l in open("/root/wake/attach.trace", errors="replace"):
+    lines = open("/root/wake/attach.trace", errors="replace").readlines() if os.path.exists("/root/wake/attach.trace") else []
+    for l in lines:
         try:
             t = float(l.split(" ", 1)[0])
         except ValueError:
