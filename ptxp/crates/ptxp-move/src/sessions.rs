@@ -316,14 +316,20 @@ pub async fn send(vol: &Volume, sessions: &[Session], moves: &[Moved]) -> anyhow
     Ok(sent)
 }
 
-/// The box script that gives the carried files to `dev` (the files API
-/// writes them as root).
+/// Shell: every folder from `$f`'s up to the home that is root's becomes
+/// dev's. The files API creates missing parents as root, and a CLI that
+/// cannot write its own `~/.supabase` or `~/.codex/sessions/2026/10` fails
+/// on the box (e2e 2026-10-30: `~/.supabase` root:root after move-file).
+pub const CHOWN_UP: &str = r#"d=$(dirname "$f"); while [ "${d#/home/dev/}" != "$d" ]; do [ "$(stat -c %U "$d" 2>/dev/null)" = root ] && chown dev:dev "$d"; d=$(dirname "$d"); done"#;
+
+/// The box script that gives the carried files, and the folders made for
+/// them, to `dev` (the files API writes them as root).
 pub fn chown_script(sessions: &[Session]) -> String {
     let mut dirs: Vec<String> = sessions.iter().flat_map(|s| s.files.iter()).filter_map(|f| f.dst.rsplit_once('/').map(|(d, _)| format!("/home/dev{d}"))).collect();
     dirs.sort();
     dirs.dedup();
     let list = dirs.iter().map(|d| ptxp_api::exec::sh_quote(d)).collect::<Vec<_>>().join(" ");
-    format!("for d in {list}; do [ -d \"$d\" ] && chown -R dev:dev \"$d\"; done; chown dev:dev /home/dev/.claude /home/dev/.claude/projects /home/dev/.codex /home/dev/.codex/sessions 2>/dev/null; true")
+    format!("for d in {list}; do [ -d \"$d\" ] && chown -R dev:dev \"$d\"; f=\"$d/x\"; {CHOWN_UP}; done; true")
 }
 
 #[cfg(test)]
@@ -432,5 +438,10 @@ mod tests {
         };
         let sc = chown_script(&[s]);
         assert_eq!(sc.matches("/home/dev/.claude/projects/-work-app").count(), 1, "{sc}");
+        // The parents made for it go to dev too, up to the home and no further.
+        let tmp = tempfile::tempdir().unwrap();
+        let script = format!("f={}/home/dev/a/b/c; {}; echo \"$d\"", tmp.path().display(), CHOWN_UP.replace("/home/dev/", &format!("{}/home/dev/", tmp.path().display())));
+        let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("{}/home/dev", tmp.path().display()));
     }
 }

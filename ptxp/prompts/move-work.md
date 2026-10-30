@@ -22,7 +22,10 @@ and nothing on this computer has changed.
 
 1. **Read-only here.** Never commit, stash, reset, check out, clean, pull,
    install or edit anything on this computer, and never delete the local
-   copy. Moving copies.
+   copy. Moving copies. Do not run the project's own tools, CLIs, tests or
+   dev server here either: they write caches and state into the project
+   (`.temp/`, `.next/`, lock files) and the copies stop matching. Run them on
+   the box.
 2. **Secrets never pass through you.** Never print a secret, never put one in
    a command argument, never write one into a file yourself. Values move only
    through `ptxp` (it reads them in-process and writes them to the user's
@@ -179,6 +182,15 @@ ptxp onboard --yes --only KIND,KIND --no-repos --no-hook --history none -o json 
 ptxp move-secret --list -o json                              # what moved (names and sources, never values)
 ```
 
+- A CLI that keeps its login in the macOS Keychain (gh, Supabase, many Go
+  CLIs: `security dump-keychain` names like `Supabase CLI`, `gh:github.com`)
+  reads a file or a variable on Linux instead. When ptxp knows the CLI,
+  prefer `ptxp onboard --only <kind>` (it writes the Linux form). Otherwise move the
+  item with `ptxp move-secret --keychain`, then let the box's shells read it
+  through the `security` shim, never printing it: append to `~/.zshrc.local`
+  on the box a line such as
+  `export SUPABASE_ACCESS_TOKEN="$(security find-generic-password -s 'Supabase CLI' -a access-token -w 2>/dev/null | sed 's/^go-keyring-base64://' | base64 -d 2>/dev/null)"`
+  (the variable that CLI documents; decode only what the CLI stored encoded).
 - An env file outside the project that it loads by a relative path: move it
   with `ptxp move-file`, then link it where the project looks on the box:
   `ptxp exec -- 'mkdir -p <dir under /work> && ln -sf /home/dev/<path> /work/<path>'`.
@@ -229,18 +241,21 @@ ptxp exec -- 'gh auth status >/dev/null 2>&1; echo $?'                 # each CL
 ```
 
 **It runs.** Its dev flow from its `AGENTS.md`, `CLAUDE.md`, `README`,
-`package.json` scripts, `Makefile`: the quickest real check (a typecheck, a
-build or the fastest test) and the dev command, which must start and answer:
+`package.json` scripts, `Makefile`. Run both, in a login shell (that is where
+moved variables are exported): the quickest real check (its test command, a
+typecheck or a build) and the dev command, which must start and answer on
+its port:
 
 ```bash
-ptxp exec -- "cd '$DEST' && <quick check>"
-ptxp exec -- "cd '$DEST' && (<dev command> > /tmp/dev.log 2>&1 &) ; sleep 15; tail -5 /tmp/dev.log"
+ptxp exec -- "cd '$DEST' && zsh -lic '<quick check>'"
+ptxp exec -- "cd '$DEST' && (zsh -lic '<dev command>' > /tmp/dev.log 2>&1 & echo \$! > /tmp/dev.pid); sleep 15; tail -5 /tmp/dev.log; curl -s -m 5 -o /dev/null -w '%{http_code}\n' http://localhost:<port>/"
+ptxp exec -- 'pkill -P "$(cat /tmp/dev.pid)"; kill "$(cat /tmp/dev.pid)" 2>/dev/null; true'   # stop it, unless the user wants it running
 ptxp ports -o json            # its port, forwarded to this computer's localhost by the link (when the user has a window open)
 ```
 
 Fix what fails because of the move (a missing tool, variable or login: go
 back to step 3). A check that also fails on this computer is not yours to
-fix: report it. Stop the dev server you started unless the user wants it.
+fix: report it.
 
 ## 6. Open a window there
 

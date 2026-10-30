@@ -168,7 +168,7 @@ pub async fn put_home_file(c: &Ctx, dst: &str, data: Vec<u8>) -> anyhow::Result<
     if let Some(b) = boxes::find(c, None).await?.filter(DevBox::is_running) {
         crate::setup::pull_home(c, &b).await;
         let f = format!("/home/dev{dst}");
-        let fix = format!("f={}; [ -e \"$f\" ] && chown dev:dev \"$f\" && chmod 600 \"$f\"; chown dev:dev /home/dev/.pt/secrets /home/dev/.pt/secrets/* 2>/dev/null; true", exec::sh_quote(&f));
+        let fix = format!("f={}; [ -e \"$f\" ] && chown dev:dev \"$f\" && chmod 600 \"$f\"; {}; chown dev:dev /home/dev/.pt/secrets /home/dev/.pt/secrets/* 2>/dev/null; true", exec::sh_quote(&f), ptxp_move::sessions::CHOWN_UP);
         let _ = exec::exec(c, &b, &fix, Duration::from_secs(20)).await;
     }
     Ok(())
