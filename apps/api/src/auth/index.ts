@@ -427,6 +427,9 @@ export const auth = betterAuth({
     // never throws, and the SELECT is wrapped so a query hiccup cannot break
     // the verification itself.
     afterEmailVerification: async (user) => {
+      // A listed admin address becomes platform admin once it is proven (see
+      // the founder bootstrap in user.create.before).
+      await reconcileAdminEmails();
       try {
         const rows = await db.execute(sql`
           SELECT m.organization_id, (o.metadata->>'personal') = 'true' AS personal
@@ -485,12 +488,16 @@ export const auth = betterAuth({
           const list = (v?: string) =>
             (v ?? '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
 
-          // Founder bootstrap — PT_ADMIN_EMAILS may always create an account and
-          // are granted platform admin at creation. This is the ONLY way the
-          // first admin comes to exist on a fresh cluster (no manual SQL).
-          // Already-existing admin emails are reconciled in reconcileAdminEmails().
+          // Founder bootstrap — PT_ADMIN_EMAILS may always create an account.
+          // This is the ONLY way the first admin comes to exist on a fresh
+          // cluster (no manual SQL). Platform admin needs the address PROVEN:
+          // granted here only when it arrives verified (Google), else on
+          // verification (afterEmailVerification). Granted at creation, it went
+          // to whoever registered a listed address first — a typo, or an
+          // admin's deleted account, was a platform-admin takeover for anyone
+          // who guessed the address. Existing users: reconcileAdminEmails().
           if (list(process.env.PT_ADMIN_EMAILS).includes(email)) {
-            return { data: { ...user, role: 'admin' } };
+            return { data: { ...user, ...(user.emailVerified ? { role: 'admin' } : {}) } };
           }
 
           // Invite gate — an emailed invite for this exact address (pending,
@@ -1089,7 +1096,7 @@ export const auth = betterAuth({
   ],
 });
 
-// Promote any PT_ADMIN_EMAILS users that already exist to platform admin, on
+// Promote any VERIFIED PT_ADMIN_EMAILS users that already exist to platform admin, on
 // boot. Idempotent + config-driven so admin bootstrap is reproducible and never
 // needs a manual SQL poke: the create hook handles brand-new founder signups,
 // this catches accounts that predate the env being set (e.g. the first founder
@@ -1105,6 +1112,9 @@ export async function reconcileAdminEmails(): Promise<void> {
       .where(and(
         inArray(sql`lower(${schema.bauthUser.email})`, admins),
         or(isNull(schema.bauthUser.role), ne(schema.bauthUser.role, 'admin')),
+        // Only a proven address. Promotes, never demotes: an admin from before
+        // this rule keeps the role.
+        eq(schema.bauthUser.emailVerified, true),
       ))
       .returning({ email: schema.bauthUser.email });
     if (promoted.length) {
