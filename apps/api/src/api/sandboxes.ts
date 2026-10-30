@@ -4283,28 +4283,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
 
       const roomiest = worker !== null && !pinnedHostId ? await roomiestCellHost(tx) : null;
-      const placement = early !== undefined
-          ? (early ? await placeReserved(early, tx) : null)
-        : pinnedHostId
-          ? await scheduleOnHost(pinnedHostId, {
-            cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb,
-            gpus: body.gpus, minSecretPolicyV, runtime,
-            // A pinned host is still refused when it cannot boot the template.
-            guestKernel: tpl.guestKernel,
-            ...mountNeeds,
-            // The pin names the host, not the pool: an unpooled create never
-            // lands on a dedicated host, a strict pooled one never leaves its pool.
-            pools: poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }),
-            deferCapacityReconcile: deferral,
-          }, tx)
-        : await schedule(unpinnedPlacement(deferral, roomiest), tx);
-      timing.mark('schedule');
-      if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId, workerHost }; return; }
 
       // The placed host's row and the name-collision check are independent, so
       // they go out together on the transaction's connection (pipelined): one
       // round-trip latency instead of two, inside the per-org spawn lock.
-      const [[hostRow], [dupe]] = await Promise.all([
+      const placedReads = (hostId: string) => Promise.all([
         tx.select({
           region: hosts.region,
           // Create consumes only policy support and warm-snapshot presence.
@@ -4315,7 +4298,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           )`,
           secretPolicyV: hosts.secretPolicyV, pool: hosts.pool,
         })
-          .from(hosts).where(eq(hosts.id, placement.hostId)).limit(1),
+          .from(hosts).where(eq(hosts.id, hostId)).limit(1),
         body.name
           ? tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
               eq(sandboxes.orgId, auth.orgId),
@@ -4324,6 +4307,33 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             )).limit(1)
           : Promise.resolve([undefined] as Array<{ id: string } | undefined>),
       ]);
+      let placement: Awaited<ReturnType<typeof schedule>>;
+      let placed: Awaited<ReturnType<typeof placedReads>>;
+      if (early) {
+        // Reserved before this transaction, so the host is already known: its
+        // vsock-cid probe rides the same pipelined round trip as the two reads.
+        [placement, placed] = await Promise.all([placeReserved(early, tx), placedReads(early.id)]);
+        timing.mark('schedule');
+      } else {
+        placement = early === null ? null
+          : pinnedHostId
+            ? await scheduleOnHost(pinnedHostId, {
+              cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb,
+              gpus: body.gpus, minSecretPolicyV, runtime,
+              // A pinned host is still refused when it cannot boot the template.
+              guestKernel: tpl.guestKernel,
+              ...mountNeeds,
+              // The pin names the host, not the pool: an unpooled create never
+              // lands on a dedicated host, a strict pooled one never leaves its pool.
+              pools: poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }),
+              deferCapacityReconcile: deferral,
+            }, tx)
+          : await schedule(unpinnedPlacement(deferral, roomiest), tx);
+        timing.mark('schedule');
+        if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId, workerHost }; return; }
+        placed = await placedReads(placement.hostId);
+      }
+      const [[hostRow], [dupe]] = placed;
       const sbxRegion = hostRow?.region ?? null;
 
       // FAIL CLOSED on a host with no credential substitution layer.
