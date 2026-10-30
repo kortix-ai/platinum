@@ -149,6 +149,7 @@ import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
 import { createPhaseClock } from '../createPhaseClock';
+import { recordCreateTiming } from '../createTimingLog';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
 // JS/Py clients work against our endpoint by swapping E2B_API_URL alone. E2B sends:
@@ -4953,7 +4954,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         via: useRestore ? 'restore' : 'cold-boot',
       })));
     timing.mark('post');
-    console.log(`[create-timing] ${sbxId} org=${auth.orgId} host=${placement.hostId} ${timing.line()}`);
+    const timingLine = timing.line();
+    console.log(`[create-timing] ${sbxId} org=${auth.orgId} host=${placement.hostId} ${timingLine}`);
+    recordCreateTiming({ sandboxId: sbxId, orgId: auth.orgId, hostId: placement.hostId, line: timingLine });
     const finalState = await maybeWait(c, sbxId, 'provisioning', body.wait, { since: waitSince });
     // Env delivery splits by path:
     //  - TRUE cold-boot (useRestore=false): the pre-boot overlay file carries it

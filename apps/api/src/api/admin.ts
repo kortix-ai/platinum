@@ -453,6 +453,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
+  // GET /internal/admin/create-timing?org=&since=&limit= — the [create-timing]
+  // lines of this colour's recent cold creates, newest first (createTimingLog.ts).
+  .get('/create-timing', async (c) => {
+    const { recentCreateTimings, CREATE_TIMING_KEEP } = await import('../createTimingLog');
+    const limit = parseInt(c.req.query('limit') ?? '500') || 500;
+    const rows = recentCreateTimings({ orgId: c.req.query('org') || undefined, since: c.req.query('since') || undefined, limit });
+    return c.json({ pid: process.pid, keep: CREATE_TIMING_KEEP, rows });
+  })
+
   .get('/commands.json', async (c) => {
     const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 500);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
