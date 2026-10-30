@@ -185,11 +185,15 @@ test('setup-vsock-rpc.sh persists only its own block on top of the base ruleset,
     const stub = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
     stub('id', 'echo 0');
     // The live ruleset holds an iptables-nft rule, as on a host running Tailscale or
-    // Docker; a dump of it would not load at boot.
+    // Docker; a dump of it would not load at boot. The input chain is printed in
+    // pieces with lines after each match: under pipefail a `grep -q` that exits on the
+    // match SIGPIPEs the writer and fails the pipeline (roll 4, try 1).
+    const calls = join(T, 'nft.calls');
     stub('nft', [
+      `echo "$*" >> '${calls}'`,
       'case "$*" in',
       '  "list ruleset") echo \'table ip nat { chain POSTROUTING { xt target "MASQUERADE" } }\' ;;',
-      '  *"list chain inet platinum_filter input"*) echo "ct state new drop # handle 9"; echo "jump vsock_rpc" ;;',
+      '  *"list chain inet platinum_filter input"*) echo "tcp dport 18048 jump vsock_rpc # handle 12"; sleep 0.05; echo "ct state new drop # handle 9"; sleep 0.05; echo "}" ;;',
       'esac',
       'exit 0',
     ].join('\n'));
@@ -224,6 +228,8 @@ test('setup-vsock-rpc.sh persists only its own block on top of the base ruleset,
     const again = run('198.51.100.2');
     check(again, '198.51.100.2');
     expect(again).not.toContain('198.51.100.1');
+    // The live chain already jumps, so no second jump goes in.
+    expect(readFileSync(calls, 'utf8')).not.toMatch(/rule inet platinum_filter input/);
 
     // A file an older version wrote (`flush ruleset` + the whole live ruleset) is
     // replaced by the base ruleset.

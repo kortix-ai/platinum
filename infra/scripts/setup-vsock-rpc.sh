@@ -86,7 +86,9 @@ nft list chain inet platinum_filter input >/dev/null 2>&1 \
 nft list chain inet platinum_filter vsock_rpc >/dev/null 2>&1 \
   && nft flush chain inet platinum_filter vsock_rpc \
   || nft add chain inet platinum_filter vsock_rpc
-if ! nft list chain inet platinum_filter input | grep -q 'jump vsock_rpc'; then
+# grep without -q in these pipelines: -q exits on the match, nft dies of SIGPIPE, and
+# pipefail turns a hit into a miss (a second jump, or a dropped base ruleset).
+if ! nft list chain inet platinum_filter input | grep 'jump vsock_rpc' >/dev/null; then
   drop_h=$(nft -a list chain inet platinum_filter input | grep -E 'ct state new.*drop|policy drop' | grep -oE 'handle [0-9]+' | awk '{print $2}' | head -1 || true)
   if [ -n "$drop_h" ]; then
     nft insert rule inet platinum_filter input handle "$drop_h" tcp dport 18048 jump vsock_rpc
@@ -124,7 +126,7 @@ fi
 # chain lacks the base default-deny even on a host that had it.
 if grep -qE '^[[:space:]]*chain vsock_rpc' <<<"$rest"; then
   if [ -f "$BASE_NFT" ] && { grep -q 'ct state new drop' <<<"$rest" \
-       || nft list chain inet platinum_filter input 2>/dev/null | grep -q 'ct state new drop'; }; then
+       || nft list chain inet platinum_filter input 2>/dev/null | grep 'ct state new drop' >/dev/null; }; then
     rest=$(sed '1{/^#!/d;}' "$BASE_NFT")
     echo "setup-vsock-rpc: replaced a dumped ruleset in $NFT_CONF with $(basename "$BASE_NFT")"
   else
