@@ -134,6 +134,85 @@ queueing them. A user then sees a 429/503 that their SDK must retry.
 - Prod's peak-hour create rate is not extracted yet, so the knee has no prod line to
   compare against.
 
+## CAS materialization phase benchmark
+
+`hosts/host-agent/internal/cas/materialize_sparse_bench_test.go` exercises the
+actual materializer with a local object endpoint, a fresh output file on every
+iteration, and warm data chunks. Run from `hosts/host-agent`:
+
+```sh
+go test ./internal/cas -run '^$' -bench '^BenchmarkMaterializeSparse/' -benchmem
+```
+
+All fixtures contain 10,240 chunks of 4 KiB: all zero (`dataEvery0`), one data
+chunk per 64 (`dataEvery64`, 98.4% zero), or all data (`dataEvery1`). Data chunks
+share a digest deliberately: this measures cached dispatch and assembly, not
+unique-object fetch throughput. The reduced chunk size bounds fixture storage;
+it does not reproduce a 10 GiB image's disk or network cost.
+
+The producer recognizes length-exact zero digests before launching chunk workers.
+Skipped chunks require neither worker allocation, concurrency slots nor background
+I/O-priority thread pinning; data chunks keep the same fetch and local-I/O budgets.
+
+For a numeric metric from the repository root:
+
+```sh
+python3 verify/bench/cas-materialize-metric.py 64 bytes
+python3 verify/bench/cas-materialize-metric.py 64 cpu
+python3 verify/bench/cas-materialize-metric.py 1 cpu
+python3 verify/bench/cas-materialize-metric.py decode ns
+python3 verify/bench/cas-materialize-metric.py prod-zero bytes
+python3 verify/bench/cas-materialize-metric.py zero-hash ns
+```
+
+The adapter fixes `GOMAXPROCS=2`, runs three 500 ms benchmark samples and prints
+their median. `cpu` is process user plus system CPU time per materialization,
+reported separately from wall time; `bytes` measures allocated bytes, not RSS.
+
+`decode` isolates `DecodeManifest` and its full validation using 10,240
+production-size chunk digests, excluding object and filesystem I/O. It diagnoses
+parser CPU cost without weakening or replacing the full materialization controls.
+
+The standard JSON decoder receives a digest-slice capacity hint derived from
+input bytes rather than the untrusted declared chunk count. This avoids repeated
+slice growth without changing JSON parsing or manifest validation.
+
+`prod-zero` uses the same materialization fixture with the production-default
+1 MiB chunks: a 10 GiB entirely sparse output, not 10 GiB of physical zero writes.
+The unchanged disk preflight still requires free space for the nominal size plus
+its safety margin. `zero-hash` separately measures retrieval of the default
+zero-chunk digest against an independently computed SHA-256. These instruments
+expose per-restore fixed-format allocation and hashing, not unique-object
+throughput or a fleet-performance result.
+
+The exact 1 MiB zero identity is precomputed rather than allocating and hashing
+a new 1 MiB buffer for every lookup. Other positive lengths retain SHA-256
+computation. A full-sized tail reuses the full-chunk digest; only a genuinely
+short tail needs a separate length-exact digest.
+
+Canonical SHA validation reuses a fixed stack decode buffer rather than allocating
+discarded digest bytes per manifest chunk. Length, lowercase and invalid-hex
+refusals remain unchanged.
+
+Manifest reads start the existing GET before consulting its cached length, then
+allocate known-size bodies once. This adds no HEAD request. Unknown-length
+responses retain bounded streaming; incomplete and oversized objects are refused.
+
+The existing `TestE2EChunkUploadAndMaterializeRoundTrip` additionally verifies
+real Object Storage with `PT_TEST_S3_*` settings supplied through the environment.
+It uploads unique random chunks including a short tail, materializes into a fresh
+local cache, compares the complete SHA-256, exercises repeated materialization,
+and removes its objects. L2 is optional: without both `PT_TEST_CACHE_CONFIG_FILE`
+and `PT_TEST_CACHE_ENDPOINT`, no producer-cache interface is passed. Use an
+isolated object prefix and data directory; a single passing roundtrip is
+correctness evidence, not a fleet-performance improvement.
+
+Use time and allocations to diagnose restore CPU/dispatch overhead, with the
+dense fixture as a nonregression control and existing CAS integrity tests as a
+guard. These phase measurements do not establish sandbox TTFC, fixed-load
+capacity, efficiency per user operation, tenant isolation, or a fleet win.
+
+
 See also: `STARTKINDS.md` (start-kind definitions),
 `research_notes/autoeng-loop/wait-budget-0216.md` (the user-wait budget: about 31.5
 user-hours/day now, about 23.2 projected after the full fetch-resume roll), and

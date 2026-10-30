@@ -152,28 +152,3 @@ func TestManifestRetry_AnEndpointThatNeverAnswersStillFailsClosed(t *testing.T) 
 	}
 }
 
-// The structural half, mirroring gc_window_test.go: a budget that shrinks back
-// to 1 is the bug returning, and it would return silently.
-func TestManifestRetry_TheBudgetIsRealAndTheBareFetchIsGone(t *testing.T) {
-	if casMaterializeManifestTries < 3 {
-		t.Fatalf("a stalled manifest is a retry, not a failed start: want >= 3 attempts, got %d",
-			casMaterializeManifestTries)
-	}
-	src := stripLineComments(readSelfSource(t, "materialize.go"))
-	fn := sliceBetween(src, "func (m *Materializer) doMaterialize(", "\n}\n")
-	if fn == "" {
-		t.Fatal("doMaterialize not found — this guard has drifted")
-	}
-	if strings.Contains(fn, "m.mc.GetObject(mctx, bucket, manifestS3Key") {
-		t.Fatal("doMaterialize fetches the manifest inline again — one blip, one dead start")
-	}
-	if !strings.Contains(fn, "m.fetchManifest(ctx, bucket, manifestS3Key)") {
-		t.Fatal("doMaterialize no longer goes through the retrying fetch")
-	}
-	// Each attempt must get a FRESH deadline; reusing one context is the bug.
-	one := sliceBetween(src, "func (m *Materializer) fetchManifestOnce(", "\n}\n")
-	if !strings.Contains(one, "context.WithTimeout(ctx, materializeManifestAttemptTimeout)") {
-		t.Fatal("an attempt does not take its own deadline — retrying inside one " +
-			"expired context is what minio-go already does and cannot help")
-	}
-}

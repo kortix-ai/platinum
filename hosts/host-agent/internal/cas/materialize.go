@@ -1,6 +1,7 @@
 package cas
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -924,8 +925,34 @@ func (m *Materializer) fetchManifestOnce(ctx context.Context, bucket, manifestS3
 		return nil, fmt.Errorf("cas.materialize manifest GET: %w", err)
 	}
 	defer mObj.Close()
-	body, err := io.ReadAll(io.LimitReader(mObj, maxManifestBytes+1))
+	// Start the GET before asking for metadata: Stat before the first Read
+	// would issue a separate HEAD. Afterwards MinIO caches this response's
+	// size, so a bounded known-length body needs only one allocation.
+	var first [1]byte
+	n, err := mObj.Read(first[:])
+	if err == io.EOF {
+		return first[:n], nil
+	}
 	if err != nil {
+		return nil, fmt.Errorf("cas.materialize manifest read: %w", err)
+	}
+	info, err := mObj.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("cas.materialize manifest read: %w", err)
+	}
+	if info.Size < 0 {
+		body, err := io.ReadAll(io.LimitReader(io.MultiReader(bytes.NewReader(first[:n]), mObj), maxManifestBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("cas.materialize manifest read: %w", err)
+		}
+		return body, nil
+	}
+	if info.Size > maxManifestBytes {
+		return nil, fmt.Errorf("cas.materialize manifest exceeds %d bytes", maxManifestBytes)
+	}
+	body := make([]byte, info.Size)
+	copy(body, first[:n])
+	if _, err := io.ReadFull(mObj, body[n:]); err != nil {
 		return nil, fmt.Errorf("cas.materialize manifest read: %w", err)
 	}
 	return body, nil
@@ -1088,11 +1115,27 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// cache. It needs no re-upload — the manifest still names the zero chunk,
 	// so an older host-agent keeps cloning it and stays correct.
 	zeroFull := zeroChunkSHA(manifest.ChunkSize)
-	zeroTail := zeroChunkSHA(manifest.chunkSizeFor(manifest.ChunkCount - 1))
+	zeroTail := zeroFull
+	if tail := manifest.chunkSizeFor(manifest.ChunkCount - 1); tail != manifest.ChunkSize {
+		zeroTail = zeroChunkSHA(tail)
+	}
 
-	for i := 0; i < manifest.ChunkCount; i++ {
+	for i := range manifest.ChunkCount {
 		if e := firstErr.Load(); e != nil {
 			break
+		}
+		sha := manifest.Chunks[i]
+		expectedLen := manifest.chunkSizeFor(i)
+		zeroSHA := zeroFull
+		if expectedLen != manifest.ChunkSize {
+			zeroSHA = zeroTail
+		}
+		// The sparse output already contains these bytes. Skip before
+		// creating a worker, taking any slot, or pinning a background I/O
+		// thread; the short tail must match its own length's zero digest.
+		if sha == zeroSHA {
+			c.zeroed.Add(1)
+			continue
 		}
 		wg.Add(1)
 		sem <- struct{}{}
@@ -1119,28 +1162,8 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 					defer unlock()
 				}
 			}
-			sha := manifest.Chunks[idx]
-			expectedLen := manifest.chunkSizeFor(idx)
 
 			offset := int64(idx) * int64(manifest.ChunkSize)
-
-			// Zeros are already there (see zeroFull above). Compared against
-			// the digest for THIS chunk's length so the short tail is judged
-			// by its own length and not the full one.
-			//
-			// BEFORE any host-wide budget: comparing two digests needs no slot.
-			// It used to sit below the slot acquire, so every zero chunk took and
-			// returned a host-wide slot — 10,075 of a 10,240-chunk snapshot
-			// rootfs, 2,303 of a 4,096-chunk memory file — and a resume's real
-			// fetches queued behind its own zeros (prod .122, 2026-10-17).
-			zeroSHA := zeroFull
-			if expectedLen != manifest.ChunkSize {
-				zeroSHA = zeroTail
-			}
-			if sha == zeroSHA {
-				c.zeroed.Add(1)
-				return
-			}
 
 			// Host-wide budgets, held across ONE chunk operation. Per-chunk, not
 			// per-materialize: a slot comes back in milliseconds, so a queued

@@ -12,9 +12,10 @@
 //	go test ./internal/cas -run TestE2E -v
 //
 // A real-lane run can additionally set PT_TEST_S3_USE_SSL, REGION and PREFIX.
-// PT_TEST_CACHE_CONFIG_FILE plus PT_TEST_CACHE_ENDPOINT enables the signed L2
-// producer-fill and S3-vs-L2 comparison. Every random chunk and manifest created
-// by this test is removed from Object Storage during cleanup.
+// PT_TEST_CACHE_CONFIG_FILE plus PT_TEST_CACHE_ENDPOINT optionally enables the
+// signed L2 producer-fill and S3-vs-L2 comparison. With neither setting, the test
+// exercises S3 directly without a producer-cache interface. Every random chunk
+// and manifest created by this test is removed from Object Storage during cleanup.
 package cas
 
 import (
@@ -105,11 +106,12 @@ func TestE2EChunkUploadAndMaterializeRoundTrip(t *testing.T) {
 	}
 	uploader := &fakeUploader{mc: mc, bucket: bucket, prefix: prefix}
 	l2 := liveProducerCache(t)
+	opts := UploadOptions{Parallelism: 8}
+	if l2 != nil {
+		opts.ProducerEncodedChunkCache = l2
+	}
 	uploadStarted := time.Now()
-	manifest, err := ChunkAndUpload(ctx, uploader, srcPath, tplID, UploadOptions{
-		Parallelism:               8,
-		ProducerEncodedChunkCache: l2,
-	})
+	manifest, err := ChunkAndUpload(ctx, uploader, srcPath, tplID, opts)
 	uploadElapsed := time.Since(uploadStarted)
 	if err != nil {
 		t.Fatalf("chunk upload: %v", err)

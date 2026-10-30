@@ -2,6 +2,7 @@ package cas
 
 import (
 	"bytes"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -155,4 +156,87 @@ func makeSha(seed byte) string {
 		out[i*2+1] = hex[v&0xf]
 	}
 	return string(out)
+}
+
+func TestDecodeManifestRejectsMalformedJSON(t *testing.T) {
+	m := &Manifest{Version: ManifestVersion, ChunkSize: ChunkSize, HashAlgo: "sha256",
+		TotalSize: ChunkSize, ChunkCount: 1, Chunks: []string{makeSha(0)}}
+	body, _, err := m.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := string(body)
+	for name, malformed := range map[string]string{
+		"trailing object":             object + "{}",
+		"trailing byte":               object + "x",
+		"top-level array":             "[" + object + "]",
+		"fractional count":            strings.Replace(object, `"chunkCount":1`, `"chunkCount":1.5`, 1),
+		"overflowing count":           strings.Replace(object, `"chunkCount":1`, `"chunkCount":9223372036854775808`, 1),
+		"numeric digest":              strings.Replace(object, `"`+m.Chunks[0]+`"`, "0", 1),
+		"unknown leading zero":        object[:len(object)-1] + `,"future":01}`,
+		"unknown incomplete exponent": object[:len(object)-1] + `,"future":1e}`,
+		"unknown array comma":         object[:len(object)-1] + `,"future":[1,,2]}`,
+		"unknown invalid escape":      object[:len(object)-1] + `,"future":"\x61"}`,
+		"unknown comment":             object[:len(object)-1] + `,"future":/*x*/1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := DecodeManifest([]byte(malformed)); err == nil {
+				t.Fatal("accepted malformed manifest JSON")
+			}
+		})
+	}
+}
+
+func TestDecodeManifestAcceptsEquivalentJSON(t *testing.T) {
+	want := &Manifest{Version: ManifestVersion, ChunkSize: ChunkSize, HashAlgo: "sha256",
+		TotalSize: ChunkSize, ChunkCount: 1, Chunks: []string{makeSha(0)}}
+	body, _, err := want.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := string(body)
+	for name, equivalent := range map[string]string{
+		"whitespace":             " \r\n\t" + object + "\n",
+		"escaped digest":         strings.Replace(object, want.Chunks[0], strings.Repeat(`\u0030`, 64), 1),
+		"escaped field":          strings.Replace(object, `"version"`, `"ver\u0073ion"`, 1),
+		"case-insensitive field": strings.Replace(object, `"version"`, `"VERSION"`, 1),
+		"unknown nested field":   object[:len(object)-1] + `,"future":{"v":[null,1e-3,{"k":"\u20ac"}]}}`,
+		"last duplicate wins":    strings.Replace(object[:len(object)-1], `"chunkCount":1`, `"chunkCount":2`, 1) + `,"chunkCount":1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := DecodeManifest([]byte(equivalent))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("decoded manifest changed: got %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func BenchmarkDecodeManifest(b *testing.B) {
+	const chunks = 10240
+	m := &Manifest{Version: ManifestVersion, ChunkSize: ChunkSize, HashAlgo: "sha256",
+		TotalSize: chunks * ChunkSize, ChunkCount: chunks, Chunks: make([]string, chunks)}
+	digest := zeroChunkSHA(ChunkSize)
+	for i := range m.Chunks {
+		m.Chunks[i] = digest
+	}
+	body, _, err := m.Encode()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	b.ResetTimer()
+	for range b.N {
+		decoded, err := DecodeManifest(body)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if decoded.ChunkCount != chunks || decoded.Chunks[chunks-1] != digest {
+			b.Fatal("decoded manifest contents changed")
+		}
+	}
 }
