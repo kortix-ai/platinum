@@ -3105,6 +3105,11 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
 }
 
 type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[] };
+// How long POST /v1/sandboxes reuses the credit-gate answer it asked for at the
+// start of the request (prod 2026-10-30: the gate is one ~17 ms database round
+// trip, asked twice on every inline-image create).
+const CREDIT_GATE_REUSE_MS = 2_000;
+
 export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
   // Capability gate. Refuses an operation the sandbox's RUNTIME never claimed —
@@ -3198,6 +3203,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (regional) return regional;
 
     timing.mark('p_request');
+    // The credit gate depends on nothing but the org, so its one database round
+    // trip starts now, beside the reads below, instead of in line at each gate.
+    // Only the answer is early: both gates still refuse at their own place in
+    // the order (a replay first, then the inline build's gate, then p_credit).
+    const creditGateAsked = Date.now();
+    const creditGateEarly = auth.role !== 'admin' ? creditGateBlockReason(auth.orgId) : Promise.resolve(null);
+    creditGateEarly.catch(() => {}); // a refusal above the gates never reads it
     // Volumes: parsed and validated before anything is reserved. Resolving them
     // to images (and building a sub_path image) happens just before the spawn
     // transaction, once the cheap refusals below have had their say.
@@ -3518,7 +3530,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // balance check it does not make. Enforcement off (default) → null → the
       // build proceeds and is metered, so default-settings callers are unchanged.
       if (auth.role !== 'admin') {
-        const reason = await creditGateBlockReason(auth.orgId);
+        const reason = await creditGateEarly;
         if (reason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
         if (reason === 'org_suspended') return suspendedResponse(c, auth.orgId);
         if (reason === 'insufficient_credits') {
@@ -3903,7 +3915,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 // which also refuses a soft-deleted org outright.
     // A deleted organization must not be told it is short of credits: that
     // implies paying would fix it. One query, two distinct answers.
-    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    // The early answer stands unless this request has run long enough (an inline
+    // image build) for the balance to have moved since: then ask again.
+    const gateReason = auth.role !== 'admin'
+      && await (Date.now() - creditGateAsked < CREDIT_GATE_REUSE_MS ? creditGateEarly : creditGateBlockReason(auth.orgId));
     if (gateReason === 'org_deleted') {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     }
