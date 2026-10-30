@@ -15,25 +15,48 @@
 // marked more than once (the transaction is retried on a vsock-cid collision,
 // the admission loop once on a deferred capacity recompute) is summed and
 // shown with its count, e.g. `slot_begin=41x2`.
+//
+// Work that runs concurrently (prepareMounts prepares every mount at once) is
+// timed by its own clock and handed over with charge(): each charged step is
+// carved out of the next mark, so the parts still add up to the total.
 
 export type PhaseClock = {
   mark(name: string): void;
+  /** Charge `ms` measured elsewhere to `name`; the next mark gets the rest of its interval. */
+  charge(name: string, ms: number): void;
+  /** The phases so far, in order: [name, ms, count]. */
+  phases(): Array<[string, number, number]>;
   line(): string;
 };
 
 export function createPhaseClock(now: () => number = () => performance.now()): PhaseClock {
   const t0 = now();
   let last = t0;
+  let charged = 0;
   const order: string[] = [];
   const ms = new Map<string, number>();
   const count = new Map<string, number>();
+  const add = (name: string, d: number) => {
+    if (!ms.has(name)) order.push(name);
+    ms.set(name, (ms.get(name) ?? 0) + d);
+    count.set(name, (count.get(name) ?? 0) + 1);
+  };
   return {
     mark(name) {
       const t = now();
-      if (!ms.has(name)) order.push(name);
-      ms.set(name, (ms.get(name) ?? 0) + (t - last));
-      count.set(name, (count.get(name) ?? 0) + 1);
+      add(name, Math.max(0, t - last - charged));
+      charged = 0;
       last = t;
+    },
+    charge(name, d) {
+      // Never more than has passed since the last mark: the parts must not
+      // add up to more than the total.
+      const c = Math.min(Math.max(0, d), Math.max(0, now() - last - charged));
+      add(name, c);
+      charged += c;
+    },
+    phases() {
+      return order.map((n) => [n, ms.get(n)!, count.get(n) ?? 1]);
     },
     line() {
       const parts = order.map((n) => {

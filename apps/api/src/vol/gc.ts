@@ -31,7 +31,7 @@ import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipeP
 import { forgetPacks, reapPendingChunks } from './chunks';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
-import { departingWaits, markHostMountsLost } from './mounts';
+import { departingWaits, driveSubimageFallbacks, markHostMountsLost } from './mounts';
 import { deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
@@ -1414,5 +1414,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...counter('aec_vol_mount_departing_timeouts_total', 'Of those, mounts that went ahead at the wait bound with the writer still outstanding', departingWaits.timedOut),
     ...counter('aec_vol_mount_departing_refused_total', 'Of those, mounts refused (409 volume_flushing) because the writer\'s last data was still being saved at the wait bound', departingWaits.refused),
     ...counter('aec_vol_mount_departing_stuck_total', 'Mounts that went ahead past a departing writer whose save failed for good (tree_too_large, scratch image over budget)', departingWaits.stuck),
+    ...counter('aec_vol_mount_subimage_behind_total', 'New drive sub_path mounts that opened on an earlier head\'s image while the head\'s was derived; volume.sync catches them up (this process)', driveSubimageFallbacks.behind),
+    ...counter('aec_vol_mount_subimage_waited_total', 'New drive sub_path mounts that waited for the head\'s image because no earlier one was there', driveSubimageFallbacks.waited),
   ];
 }

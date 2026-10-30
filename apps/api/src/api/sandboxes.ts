@@ -3912,7 +3912,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         }
         timing.mark('pm_tplcaps');
         preparedMounts = await prepareMounts(auth.orgId, mountSpecs, {
-          subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth), mark: (phase) => timing.mark(phase),
+          subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth), openBehindHead: true, charge: (phase, ms) => timing.charge(phase, ms),
         });
         mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds };
       } catch (e: any) {

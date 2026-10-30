@@ -11,7 +11,8 @@ import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, 
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { resolveRef, resolveVolume, LIVE_MOUNT_STATES, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
-import { clearSubCurrent } from './driveSync';
+import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
+import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
 import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
@@ -192,6 +193,8 @@ export type PreparedMount = {
   exclusive?: boolean;
   /** An exclusive mount's volume belongs to the sandbox (rootVolume.ts assertSingleWriter). */
   deleteWithSandbox?: boolean;
+  /** A drive mount opened at an earlier head's sub_path image; volume.sync catches it up (driveSubimage). */
+  behindHead?: boolean;
 };
 
 export async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
@@ -368,57 +371,161 @@ export async function assertNothingMovesHead(vol: { id: string; name: string }, 
 
 export async function prepareMounts(
   orgId: string, specs: MountSpec[],
-  opts: { subimageWaitMs: number; mayCreateSubdirs: boolean; mark?: (phase: string) => void },
+  opts: {
+    subimageWaitMs: number; mayCreateSubdirs: boolean;
+    /**
+     * A drive mount may open behind its head (driveSubimage). Only for a new
+     * sandbox: it reaching running is what sends the catch-up sync
+     * (onSandboxState). A mount attached to a running one has no such moment.
+     */
+    openBehindHead?: boolean;
+    charge?: (phase: string, ms: number) => void;
+  },
 ): Promise<PreparedMount[]> {
-  const out: PreparedMount[] = [];
   const settleBy = Date.now() + DEPARTING_WAIT_MS;
-  // The create handler's [create-timing] clock: each step's time, summed over the specs.
-  const mark = opts.mark ?? (() => {});
-  for (const s of specs) {
-    let vol = await resolveVolume(orgId, s.volume);
-    mark('pm_resolve');
-    if (!vol) {
-      await throwIfElsewhere(orgId, s.volume);
-      throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
-    }
-    if (s.ref) {
-      await assertMountableBeside(vol, false);
-      const pinned = await preparePinned(vol, s, opts.subimageWaitMs);
-      mark('pm_pinned');
-      out.push({ ...pinned, ...shareFields(s) });
-      continue;
-    }
-    // The head is read below: let a writer that is leaving land first, then
-    // re-read the volume whether or not there was anything to wait for. A
-    // departing writer can land between the read above and the check, which
-    // then finds nothing in flight while `vol` still holds the older head.
-    await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir, { refuse: true });
-    vol = (await resolveVolume(orgId, s.volume)) ?? vol;
-    mark('pm_departing');
-    if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
-    await assertMountableBeside(vol, s.exclusive === true, db, { refuseRootUse: true });
-    mark('pm_checks');
-    if (s.subdir) {
-      const { ensureDir } = await import('./files');
-      vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs });
-      mark('pm_dir');
-    }
-    const head = await commitById(vol.headCommitId!);
-    if (!head) throw new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`);
-    mark('pm_head');
-    let commit: CommitRef = refOf(head);
-    if (s.subdir) {
-      const derived = await ensureSubimage(vol, head, s.subdir, opts.subimageWaitMs);
-      if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
-      commit = derived;
-      mark('pm_subimage');
-    }
-    out.push({
-      vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id, ...shareFields(s),
-      ...(s.exclusive ? { exclusive: true } : {}), ...(s.deleteWithSandbox ? { deleteWithSandbox: true } : {}),
-    });
+  // Every spec at once. Each is a chain of database reads, a gateway stat and
+  // perhaps a sub_path derivation, and none of it depends on another spec: in
+  // turn, a Kortix create's two sub_path mounts of one drive paid both chains
+  // end to end (prod 2026-10-29: p_mounts p90 1.8 s, p99 17 s). The first
+  // failure in spec order is the one reported, as before.
+  const clocks = specs.map(() => createPhaseClock());
+  const settled = await Promise.allSettled(specs.map((s, i) => prepareOne(orgId, s, settleBy, opts, clocks[i]!)));
+  const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failed) throw failed.reason;
+  // The [create-timing] clock gets the slowest spec's steps: that chain is
+  // the time the create waited.
+  if (opts.charge && clocks.length) {
+    const total = (c: PhaseClock) => c.phases().reduce((n, [, ms]) => n + ms, 0);
+    const slowest = clocks.reduce((a, b) => (total(b) > total(a) ? b : a));
+    for (const [name, ms] of slowest.phases()) opts.charge(name, ms);
   }
-  return out;
+  return settled.map((r) => (r as PromiseFulfilledResult<PreparedMount>).value);
+}
+
+async function prepareOne(
+  orgId: string, s: MountSpec, settleBy: number,
+  opts: { subimageWaitMs: number; mayCreateSubdirs: boolean; openBehindHead?: boolean }, clock: PhaseClock,
+): Promise<PreparedMount> {
+  const mark = (phase: string) => clock.mark(phase);
+  let vol = await resolveVolume(orgId, s.volume);
+  mark('pm_resolve');
+  if (!vol) {
+    await throwIfElsewhere(orgId, s.volume);
+    throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
+  }
+  if (s.ref) {
+    await assertMountableBeside(vol, false);
+    const pinned = await preparePinned(vol, s, opts.subimageWaitMs);
+    mark('pm_pinned');
+    return { ...pinned, ...shareFields(s) };
+  }
+  // The head is read below: let a writer that is leaving land first, then
+  // re-read the volume whether or not there was anything to wait for. A
+  // departing writer can land between the read above and the check, which
+  // then finds nothing in flight while `vol` still holds the older head.
+  await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir, { refuse: true });
+  vol = (await resolveVolume(orgId, s.volume)) ?? vol;
+  mark('pm_departing');
+  if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
+  await assertMountableBeside(vol, s.exclusive === true, db, { refuseRootUse: true });
+  mark('pm_checks');
+  if (s.subdir) {
+    const { ensureDir } = await import('./files');
+    vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs });
+    mark('pm_dir');
+  }
+  const head = await commitById(vol.headCommitId!);
+  if (!head) throw new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`);
+  mark('pm_head');
+  let commit: CommitRef = refOf(head);
+  let behind = false;
+  if (s.subdir) {
+    const derived = opts.openBehindHead && catchesUp(vol, s)
+      ? await driveSubimage(vol, head, s.subdir, opts.subimageWaitMs)
+      : await ensureSubimage(vol, head, s.subdir, opts.subimageWaitMs);
+    if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
+    commit = derived;
+    behind = derived.commitId !== head.id;
+    mark('pm_subimage');
+  }
+  return {
+    // A mount opened at an earlier head's image computes its changes against
+    // that commit, which is what its device holds.
+    vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: behind ? commit.commitId : head.id, ...shareFields(s),
+    ...(s.exclusive ? { exclusive: true } : {}), ...(s.deleteWithSandbox ? { deleteWithSandbox: true } : {}),
+    ...(behind ? { behindHead: true } : {}),
+  };
+}
+
+/**
+ * A mount that volume.sync catches up with head once its sandbox runs
+ * (driveSync.ts enqueueStale): a drive volume's mount, unless it is the
+ * volume's one writer (an exclusive mount opens at head and is never synced
+ * into) or asks for node share (a node attachment shows its replica, not a
+ * device of its own).
+ */
+function catchesUp(vol: VolumeRecord, s: MountSpec): boolean {
+  return vol.syncMode === 'drive' && s.exclusive !== true && s.share !== 'node';
+}
+
+/**
+ * Drive mounts that opened at an earlier head's sub_path image because the
+ * head's own was still being derived, and those that waited for it because
+ * no earlier image was there (the /metrics scrape).
+ */
+export const driveSubimageFallbacks = { behind: 0, waited: 0 };
+
+/**
+ * The sub_path image a drive mount opens on. The head's, when it is there or
+ * is derived within vol.subimage_settle_ms. Otherwise the newest image of the
+ * folder already derived at an earlier head, no older than
+ * vol.subimage_fallback_max_age_s: the sandbox boots on it, and once it runs
+ * volume.sync writes the head's changes into the mount file by file
+ * (onSandboxState -> scheduleSandboxSync), as for a box resumed on the version
+ * it stopped at. The head's derivation keeps running for that sync.
+ *
+ * Derivation rebuilds the whole subtree, so on a big shared drive whose head
+ * moves every minute or two it took 35-55 s (prod 2026-10-29: 633 of 1,118 on
+ * one volume). The create waited for it up to subimageWaitMs (20 s) per mount,
+ * one mount after another, and past that failed with "still being derived".
+ * Only when no earlier image exists does the mount wait as before.
+ */
+async function driveSubimage(vol: VolumeRecord, head: CommitRecord, subPath: string, waitMs: number): Promise<CommitRef | null> {
+  const settleMs = Math.min(waitMs, cfgNumber(K.VOL_SUBIMAGE_SETTLE_MS));
+  const quick = await ensureSubimage(vol, head, subPath, settleMs);
+  if (quick || waitMs <= settleMs) return quick;
+  const older = await newestEarlierSubimage(vol.id, subPath, head.seq, cfgNumber(K.VOL_SUBIMAGE_FALLBACK_MAX_AGE_S));
+  if (older) {
+    driveSubimageFallbacks.behind++;
+    return older;
+  }
+  driveSubimageFallbacks.waited++;
+  // Enqueued by the first call: this one only waits for it.
+  return ensureSubimage(vol, head, subPath, waitMs - settleMs);
+}
+
+/**
+ * The newest derived image of `subPath` at a head commit before `beforeSeq`
+ * that is still retained and at most `maxAgeS` old, or null. 0 = none.
+ */
+export async function newestEarlierSubimage(volumeId: string, subPath: string, beforeSeq: number | null, maxAgeS: number): Promise<CommitRef | null> {
+  if (!(maxAgeS > 0) || beforeSeq == null) return null;
+  const [row] = await db.execute(sql`
+    SELECT si.commit_id, si.image_sha, si.index_sha, si.size_bytes
+      FROM volume_subimages si JOIN volume_commits c ON c.id = si.commit_id
+     WHERE si.volume_id = ${volumeId} AND si.sub_path = ${subPath}
+       AND c.volume_id = ${volumeId} AND c.on_head AND c.seq < ${beforeSeq}
+       AND c.expired_at IS NULL AND c.purged_at IS NULL
+       AND c.created_at > now() - make_interval(secs => ${maxAgeS})
+     ORDER BY c.seq DESC LIMIT 1
+  `) as Array<{ commit_id: string; image_sha: string; index_sha: string; size_bytes: number | string }>;
+  if (!row) return null;
+  // In use again: retention keeps it, and the commit it derives from, while
+  // it is (vol/gc.ts dropIdleSubimages), as for the head's own image.
+  void db.update(volumeSubimages).set({ lastUsedAt: new Date() }).where(and(
+    eq(volumeSubimages.volumeId, volumeId), eq(volumeSubimages.commitId, row.commit_id), eq(volumeSubimages.subPath, subPath),
+  )).catch(() => {});
+  return { commitId: row.commit_id, imageSha: row.image_sha, indexSha: row.index_sha, sizeBytes: Number(row.size_bytes), subPath };
 }
 
 /**
@@ -666,13 +773,16 @@ export function hostChunkV(host: { metadata?: unknown } | null | undefined): num
  * Hosts a sandbox with these mounts may land on: vol_v >= 1 and the volumes'
  * object store, and one that reads chunked blocks when any is format 2.
  */
-export function mountPlacement(prepared: Array<{ vol: VolumeRecord }>): VolNeeds {
+export function mountPlacement(prepared: Array<{ vol: VolumeRecord; behindHead?: boolean }>): VolNeeds {
   if (!prepared.length) return { minVolV: 0, volFingerprint: null };
   const fps = new Set(prepared.map((p) => p.vol.storageConfigFingerprint ?? ''));
   if (fps.size > 1) throw new VolConflict(409, 'conflict', 'the requested volumes live on different object stores and cannot be mounted together');
   const fp = [...fps][0] || null;
   const chunked = prepared.some((p) => volumeFormat(p.vol) >= VOL_FORMAT_CHUNKED);
-  return { minVolV: 1, volFingerprint: fp, ...(chunked ? { minVolChunkV: VOL_CHUNK_READ_V } : {}) };
+  // A mount that opens behind its head needs a host that runs volume.sync,
+  // or it would stay behind.
+  const minVolV = prepared.some((p) => p.behindHead) ? DRIVE_SYNC_MIN_VOL_V : 1;
+  return { minVolV, volFingerprint: fp, ...(chunked ? { minVolChunkV: VOL_CHUNK_READ_V } : {}) };
 }
 
 /**

@@ -18,6 +18,23 @@ test('a clock with no marks reports zero', () => {
   expect(createPhaseClock(() => 5).line()).toBe('total=0');
 });
 
+// prepareMounts times each mount on its own clock (they run at once) and hands
+// the slowest one's steps over; the next mark gets only what is left.
+test('charged steps are carved out of the next mark, so the parts still add up', () => {
+  let t = 0;
+  const clock = createPhaseClock(() => t);
+  t += 10; clock.mark('pm_tplcaps');
+  t += 300;
+  clock.charge('pm_resolve', 20);
+  clock.charge('pm_subimage', 250);
+  clock.mark('p_mounts');
+  expect(clock.line()).toBe('total=310 pm_tplcaps=10 pm_resolve=20 pm_subimage=250 p_mounts=30');
+  // Never more than has passed: a charge cannot push the parts past the total.
+  t += 5; clock.charge('pm_dir', 50); clock.mark('pre');
+  expect(clock.line()).toBe('total=315 pm_tplcaps=10 pm_resolve=20 pm_subimage=250 p_mounts=30 pm_dir=5 pre=0');
+  expect(clock.phases().map(([n]) => n)).toEqual(['pm_tplcaps', 'pm_resolve', 'pm_subimage', 'p_mounts', 'pm_dir', 'pre']);
+});
+
 // The line is only worth having if the marks sit where their names say. The
 // create handler is ~1,800 lines; pin the order, and that the line is logged
 // before maybeWait, so a caller's `wait` never inflates it.
@@ -66,13 +83,17 @@ test('the create handler marks its phases in order and logs before it waits', ()
 });
 
 // p_mounts holds only what prepareMounts leaves (template caps, placement
-// affinity) when the handler hands it the clock; prepareMounts charges each
-// step to its own pm_ name, summed over the mounts.
+// affinity) when the handler hands it the clock. prepareMounts prepares every
+// mount at once, each on its own clock with a pm_ name per step, and charges
+// the slowest mount's steps to the create clock.
 test('prepareMounts charges its steps in order, on the create clock', () => {
   const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
-  expect(src).toContain('mark: (phase) => timing.mark(phase)');
+  expect(src).toContain('charge: (phase, ms) => timing.charge(phase, ms)');
   const mounts = readFileSync(join(import.meta.dir, 'vol/mounts.ts'), 'utf8');
-  const start = mounts.indexOf('export async function prepareMounts(');
+  const prep = mounts.slice(mounts.indexOf('export async function prepareMounts('));
+  expect(prep.slice(0, prep.indexOf('\n}\n'))).toContain('opts.charge(name, ms)');
+  const start = mounts.indexOf('async function prepareOne(');
+  expect(start).toBeGreaterThan(-1);
   const body = mounts.slice(start, mounts.indexOf('\n}\n', start));
   const order = ["mark('pm_resolve')", "mark('pm_pinned')", "mark('pm_departing')", "mark('pm_checks')",
     "mark('pm_dir')", "mark('pm_head')", "mark('pm_subimage')"].map((m) => {
