@@ -150,11 +150,24 @@ async function enrollExisting(limit: number): Promise<void> {
 /** debitedMicros: taken from wallets by this call, not merely charged on the receipts. */
 export type VolumeBillingSample = { intervals: number; usageMicros: number; debitedMicros: number; deferred: number };
 
-/** Suitable for the leader billing loop. Concurrent or replayed invocations are
- *  fenced by one advisory transaction lock. A receipt commits together with the
- *  outbox rows that pay for it, so it never outlives its debit: the debit is
- *  shipped right after the commit, or by the region's shipper loop.
- *  At most one day per selected interval is settled per invocation. */
+/** Intervals settled per transaction. Each is held FOR UPDATE until its batch
+ *  commits: at prod's ~6 intervals a second, under two seconds, where one
+ *  transaction per pass held 200 for 30-50 s. */
+const CHUNK = 10;
+/** The key the volumes trigger takes shared while it records a close the meter
+ *  holds the interval for (migration 0163). */
+const CLOSE_LOCK = 'volume-billing-close';
+
+/** Suitable for the leader billing loop. A pass settles up to `limit`
+ *  intervals in short transactions of CHUNK, each claimed FOR UPDATE SKIP
+ *  LOCKED, so the meter never waits on a commit or delete holding an interval
+ *  and never holds one for longer than its own batch; a skipped interval is
+ *  settled by the next pass. Concurrent or replayed invocations are fenced by
+ *  the claim and one advisory transaction lock per batch. A receipt commits
+ *  together with the outbox rows that pay for it, so it never outlives its
+ *  debit: the pass ships them, in commit order, after its last batch, or the
+ *  region's shipper loop does. At most one day per selected interval is
+ *  settled per invocation. */
 export async function sampleVolumeBilling(
   opts: { now?: Date; limit?: number } = {},
 ): Promise<VolumeBillingSample> {
@@ -162,148 +175,202 @@ export async function sampleVolumeBilling(
   const result: VolumeBillingSample = { intervals: 0, usageMicros: 0, debitedMicros: 0, deferred: 0 };
   await enrollExisting(limit);
   const guardsReady = await ledgerDedupReady();
-  const settled = await db.transaction(async (tx) => {
-    // Preserve lock ordering with admin changes to billing.write_mode.
-    const billing = await lockBillingConfig(tx, 'shared');
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${LOCK}))`);
-    const epochs = await tx.execute(sql`SELECT id::text,effective_at,settings FROM volume_billing_config_epochs ORDER BY effective_at,id`) as unknown as Epoch[];
-    if (billing?.mode === 'disabled' || !epochs.length || !enabled(epochs[epochs.length - 1]!.settings)) return { result, keys: [] as string[] };
+  const pass: Pass = { end: null, claimed: [], enforceCache: new Map(), keys: [] };
+  try {
+    while (pass.claimed.length < limit) {
+      const claimed = await db.transaction((tx) => settleBatch(tx, pass, result, guardsReady, opts, Math.min(CHUNK, limit - pass.claimed.length)));
+      if (!claimed) break;
+    }
+  } finally {
+    // What actually left wallets in this call. A debit the shipper could not
+    // land (a held wallet row, the home database away) is still owed in the
+    // outbox and is not reported as debited until it ships. Batches that
+    // committed before a failing one are shipped too.
+    if (pass.keys.length) result.debitedMicros = (await shipKeys(pass.keys)).debitedMicros;
+  }
+  return result;
+}
+
+type Pass = {
+  /** The settlement time, read once, under the locks, by the first batch. */
+  end: number | null;
+  /** Every interval a batch of this pass claimed: none is claimed twice. */
+  claimed: string[];
+  enforceCache: Map<string, boolean>;
+  /** Outbox keys of the committed batches, in commit order. */
+  keys: string[];
+};
+
+/** One short settlement transaction. Returns how many intervals it claimed. */
+async function settleBatch(
+  tx: any, pass: Pass, result: VolumeBillingSample, guardsReady: boolean,
+  opts: { now?: Date }, take: number,
+): Promise<number> {
+  // Preserve lock ordering with admin changes to billing.write_mode.
+  const billing = await lockBillingConfig(tx, 'shared');
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${LOCK}))`);
+  const epochs = await tx.execute(sql`SELECT id::text,effective_at,settings FROM volume_billing_config_epochs ORDER BY effective_at,id`) as unknown as Epoch[];
+  if (billing?.mode === 'disabled' || !epochs.length || !enabled(epochs[epochs.length - 1]!.settings)) return 0;
+  if (pass.end === null) {
     const [{ at }] = await tx.execute(sql`SELECT date_trunc('milliseconds',clock_timestamp()) AS at`) as any[];
-    const end = opts.now ? opts.now.getTime() : ms(at);
-    if (!Number.isFinite(end)) throw new Error('Invalid volume settlement time');
-    const currentSettings = epochs[epochs.length - 1]!.settings;
-    const invalid = volumeBillingSettingsError(currentSettings);
-    if (invalid) throw new Error(`Invalid volume billing settings: ${invalid}`);
-    // A malformed historical override was never an authorized price. Forgive
-    // that epoch rather than reprice it after an operator repairs the setting.
-    for (let i = 0; i < epochs.length - 1; i++) {
-      if (volumeBillingSettingsError(epochs[i]!.settings)) epochs[i] = { ...epochs[i]!, settings: { 'flags.bill_volumes': false } };
+    pass.end = opts.now ? opts.now.getTime() : ms(at);
+  }
+  const end = pass.end;
+  if (!Number.isFinite(end)) throw new Error('Invalid volume settlement time');
+  const currentSettings = epochs[epochs.length - 1]!.settings;
+  const invalid = volumeBillingSettingsError(currentSettings);
+  if (invalid) throw new Error(`Invalid volume billing settings: ${invalid}`);
+  // A malformed historical override was never an authorized price. Forgive
+  // that epoch rather than reprice it after an operator repairs the setting.
+  for (let i = 0; i < epochs.length - 1; i++) {
+    if (volumeBillingSettingsError(epochs[i]!.settings)) epochs[i] = { ...epochs[i]!, settings: { 'flags.bill_volumes': false } };
+  }
+  const claimed = await tx.execute(sql`
+    SELECT i.id::text,i.org_id,i.resource_id,i.resource_kind,i.billable_bytes::text,i.started_at,i.ended_at,i.settled_through,
+           COALESCE((SELECT v.created_by FROM volumes v WHERE i.source_kind = 'volumes' AND v.id = i.resource_id),
+                    (SELECT d.created_by FROM sandbox_scratch_disks d WHERE i.source_kind = 'sandbox_scratch_disks' AND d.id = i.resource_id)) AS created_by
+    FROM volume_billing_intervals i WHERE i.settled_through < ${new Date(end).toISOString()}::timestamptz
+      AND NOT (i.id = ANY(${`{${pass.claimed.join(',')}}`}::bigint[]))
+    ORDER BY i.last_attempt_at,i.settled_through,i.id LIMIT ${take} FOR UPDATE OF i SKIP LOCKED
+  `) as unknown as Interval[];
+  if (!claimed.length) return 0;
+  pass.claimed.push(...claimed.map((r) => r.id));
+  // A close the volumes trigger is still recording (it found the interval held,
+  // migration 0163) is not visible yet: leave that interval for the next pass
+  // rather than settle past it. The try lock is released at once, so the
+  // trigger never waits on this batch.
+  const clear = await tx.execute(sql`
+    SELECT id::text FROM unnest(${`{${claimed.map((r) => r.id).join(',')}}`}::bigint[]) AS id
+     WHERE CASE WHEN pg_try_advisory_lock(hashtext(${CLOSE_LOCK}),(id % 2147483647)::int)
+                THEN pg_advisory_unlock(hashtext(${CLOSE_LOCK}),(id % 2147483647)::int) ELSE false END
+  `) as Array<{ id: string }>;
+  const ready = new Set(clear.map((r) => r.id));
+  const rows = claimed.filter((r) => ready.has(r.id));
+  // A close recorded while an earlier batch held the interval ends it now.
+  if (rows.length) {
+    const closes = await tx.execute(sql`
+      WITH c AS (DELETE FROM volume_billing_interval_closes WHERE interval_id = ANY(${`{${rows.map((r) => r.id).join(',')}}`}::bigint[])
+                 RETURNING interval_id, ended_at)
+      UPDATE volume_billing_intervals i SET ended_at=greatest(c.ended_at,i.started_at)
+        FROM c WHERE i.id=c.interval_id AND i.ended_at IS NULL
+      RETURNING i.id::text, i.ended_at
+    `) as Array<{ id: string; ended_at: Date | string }>;
+    const ended = new Map(closes.map((c) => [c.id, c.ended_at]));
+    for (const r of rows) if (ended.has(r.id)) r.ended_at = ended.get(r.id)!;
+  }
+  const amounts = new Map<string, { org: string; period: string; accrued: number; debit: number }>();
+  // The same accruals split by the member each volume is attributed to, for
+  // that member's period total (per-member caps). The org wallet still pays.
+  const userAmounts = new Map<string, { org: string; period: string; user: string; accrued: number }>();
+  const owed: SettlementRow[] = [];
+  const enforceCache = pass.enforceCache;
+  const batch = ulid();
+  for (const row of rows) {
+    // Skip disabled epochs in one step; a year with the meter off is not a
+    // year of one-day catch-up ticks. Earlier enabled usage still settles first.
+    const firstEnabled = epochs.findIndex((e, i) => enabled(e.settings) && (!epochs[i + 1] || ms(epochs[i + 1]!.effective_at) > ms(row.settled_through)));
+    const cursor = firstEnabled < 0 ? end : Math.max(ms(row.settled_through), ms(epochs[firstEnabled]!.effective_at));
+    const through = Math.min(end, row.ended_at ? ms(row.ended_at) : end, cursor + DAY);
+    const slices = planVolumeBillingSlices(row, epochs, through);
+    const currentAllow = value(currentSettings, 'billing.enforce_org_allowlist', []);
+    const currentScope = value(currentSettings, 'flags.billing_enforced', false) === true
+      && (!Array.isArray(currentAllow) || !currentAllow.length || currentAllow.includes(row.org_id));
+    let mustDefer = false;
+    for (const slice of slices) {
+      const settings = epochs[slice.epoch]!.settings;
+      const enforcementKey = `${row.org_id}:${epochs[slice.epoch]!.id}`;
+      let historicalEnforce = enforceCache.get(enforcementKey);
+      if (historicalEnforce === undefined) {
+        const allow = value(settings, 'billing.enforce_org_allowlist', []);
+        // 'throw': a failed lookup rolls this sweep back and the next tick
+        // retries it. Fail-open would settle the slice as never debited.
+        historicalEnforce = await billingEnforcedFor(row.org_id, tx, {
+          enforced: value(settings, 'flags.billing_enforced', false) === true,
+          allowlist: Array.isArray(allow) ? allow : null,
+        }, 'throw');
+        enforceCache.set(enforcementKey, historicalEnforce);
+      }
+      if (historicalEnforce && !currentScope && slice.rate > 0) mustDefer = true;
     }
-    const rows = await tx.execute(sql`
-      SELECT i.id::text,i.org_id,i.resource_id,i.resource_kind,i.billable_bytes::text,i.started_at,i.ended_at,i.settled_through,
-             COALESCE((SELECT v.created_by FROM volumes v WHERE i.source_kind = 'volumes' AND v.id = i.resource_id),
-                      (SELECT d.created_by FROM sandbox_scratch_disks d WHERE i.source_kind = 'sandbox_scratch_disks' AND d.id = i.resource_id)) AS created_by
-      FROM volume_billing_intervals i WHERE i.settled_through < ${new Date(end).toISOString()}::timestamptz
-      ORDER BY i.last_attempt_at,i.settled_through,i.id LIMIT ${limit} FOR UPDATE OF i
-    `) as unknown as Interval[];
-    const amounts = new Map<string, { org: string; period: string; accrued: number; debit: number }>();
-    // The same accruals split by the member each volume is attributed to, for
-    // that member's period total (per-member caps). The org wallet still pays.
-    const userAmounts = new Map<string, { org: string; period: string; user: string; accrued: number }>();
-    const owed: SettlementRow[] = [];
-    const enforceCache = new Map<string, boolean>();
-    const batch = ulid();
-    for (const row of rows) {
-      // Skip disabled epochs in one step; a year with the meter off is not a
-      // year of one-day catch-up ticks. Earlier enabled usage still settles first.
-      const firstEnabled = epochs.findIndex((e, i) => enabled(e.settings) && (!epochs[i + 1] || ms(epochs[i + 1]!.effective_at) > ms(row.settled_through)));
-      const cursor = firstEnabled < 0 ? end : Math.max(ms(row.settled_through), ms(epochs[firstEnabled]!.effective_at));
-      const through = Math.min(end, row.ended_at ? ms(row.ended_at) : end, cursor + DAY);
-      const slices = planVolumeBillingSlices(row, epochs, through);
-      const currentAllow = value(currentSettings, 'billing.enforce_org_allowlist', []);
-      const currentScope = value(currentSettings, 'flags.billing_enforced', false) === true
-        && (!Array.isArray(currentAllow) || !currentAllow.length || currentAllow.includes(row.org_id));
-      let mustDefer = false;
-      for (const slice of slices) {
-        const settings = epochs[slice.epoch]!.settings;
-        const enforcementKey = `${row.org_id}:${epochs[slice.epoch]!.id}`;
-        let historicalEnforce = enforceCache.get(enforcementKey);
-        if (historicalEnforce === undefined) {
-          const allow = value(settings, 'billing.enforce_org_allowlist', []);
-          // 'throw': a failed lookup rolls this sweep back and the next tick
-          // retries it. Fail-open would settle the slice as never debited.
-          historicalEnforce = await billingEnforcedFor(row.org_id, tx, {
-            enforced: value(settings, 'flags.billing_enforced', false) === true,
-            allowlist: Array.isArray(allow) ? allow : null,
-          }, 'throw');
-          enforceCache.set(enforcementKey, historicalEnforce);
-        }
-        if (historicalEnforce && !currentScope && slice.rate > 0) mustDefer = true;
+    // A current kill switch pauses collection; it does not forgive intervals
+    // already owed. Attempt time is tracked separately so a paused cohort
+    // cannot starve other orgs at the head of the queue.
+    await tx.execute(sql`UPDATE volume_billing_intervals SET last_attempt_at=clock_timestamp() WHERE id=${row.id}::bigint`);
+    if (mustDefer) { result.deferred++; continue; }
+    for (const slice of slices) {
+      const enforce = enforceCache.get(`${row.org_id}:${epochs[slice.epoch]!.id}`) === true;
+      const byteMs = (BigInt(slice.bytes) * BigInt(slice.to - slice.from)).toString();
+      const [delta] = await tx.execute(sql`
+        WITH old AS MATERIALIZED (
+          SELECT amount_micros,debited_micros FROM volume_billing_usage
+          WHERE org_id=${row.org_id} AND resource_kind=${row.resource_kind} AND resource_id=${row.resource_id} AND usage_day=${slice.day}
+        ), increment AS (
+          SELECT ${byteMs}::numeric / ${sql.raw(GIB_HOUR_DIVISOR)}::numeric AS hours,
+                 ${byteMs}::numeric * ${slice.rate}::numeric AS numerator,
+                 ${byteMs}::numeric * ${slice.rate}::numeric / ${sql.raw(GIB_HOUR_DIVISOR)}::numeric AS cost
+        ), receipt AS (
+          INSERT INTO volume_billing_usage(org_id,resource_kind,resource_id,usage_day,gib_hours,cost_numerator,chargeable_numerator,exact_micros,chargeable_micros,amount_micros,debited_micros,uniform,last_bytes,last_rate,started_at,settled_through)
+          SELECT ${row.org_id},${row.resource_kind},${row.resource_id},${slice.day},hours,numerator,CASE WHEN ${enforce} THEN numerator ELSE 0 END,cost,
+                 CASE WHEN ${enforce} THEN cost ELSE 0 END,div(numerator,${sql.raw(GIB_HOUR_DIVISOR)}::numeric),CASE WHEN ${enforce} THEN div(numerator,${sql.raw(GIB_HOUR_DIVISOR)}::numeric) ELSE 0 END,true,${slice.bytes}::bigint,${slice.rate}::numeric,
+                 ${new Date(slice.from).toISOString()}::timestamptz,${new Date(slice.to).toISOString()}::timestamptz FROM increment
+          ON CONFLICT(org_id,resource_kind,resource_id,usage_day) DO UPDATE SET
+            gib_hours=volume_billing_usage.gib_hours+excluded.gib_hours,
+            cost_numerator=volume_billing_usage.cost_numerator+excluded.cost_numerator,
+            chargeable_numerator=volume_billing_usage.chargeable_numerator+excluded.chargeable_numerator,
+            exact_micros=(volume_billing_usage.cost_numerator+excluded.cost_numerator)/${sql.raw(GIB_HOUR_DIVISOR)}::numeric,
+            chargeable_micros=(volume_billing_usage.chargeable_numerator+excluded.chargeable_numerator)/${sql.raw(GIB_HOUR_DIVISOR)}::numeric,
+            amount_micros=div(volume_billing_usage.cost_numerator+excluded.cost_numerator,${sql.raw(GIB_HOUR_DIVISOR)}::numeric),
+            debited_micros=div(volume_billing_usage.chargeable_numerator+excluded.chargeable_numerator,${sql.raw(GIB_HOUR_DIVISOR)}::numeric),
+            uniform=volume_billing_usage.uniform
+              AND volume_billing_usage.settled_through=excluded.started_at
+              AND volume_billing_usage.last_bytes=excluded.last_bytes
+              AND volume_billing_usage.last_rate=excluded.last_rate,
+            last_bytes=excluded.last_bytes,last_rate=excluded.last_rate,
+            started_at=least(volume_billing_usage.started_at,excluded.started_at),
+            settled_through=greatest(volume_billing_usage.settled_through,excluded.settled_through)
+          RETURNING amount_micros,debited_micros
+        ) SELECT receipt.amount_micros-coalesce(old.amount_micros,0) AS accrued,
+                 receipt.debited_micros-coalesce(old.debited_micros,0) AS debit
+          FROM receipt LEFT JOIN old ON true
+      `) as any[];
+      const key = `${row.org_id}:${slice.day.slice(0, 7)}`;
+      const amount = amounts.get(key) ?? { org: row.org_id, period: `${slice.day.slice(0, 7)}-01T00:00:00.000Z`, accrued: 0, debit: 0 };
+      amount.accrued += Number(delta.accrued); amount.debit += Number(delta.debit);
+      if (!Number.isSafeInteger(amount.accrued) || !Number.isSafeInteger(amount.debit)) throw new Error('Volume charge exceeds safe integer range');
+      amounts.set(key, amount);
+      if (row.created_by) {
+        const ukey = `${key}:${row.created_by}`;
+        const u = userAmounts.get(ukey) ?? { org: row.org_id, period: amount.period, user: row.created_by, accrued: 0 };
+        u.accrued += Number(delta.accrued);
+        userAmounts.set(ukey, u);
       }
-      // A current kill switch pauses collection; it does not forgive intervals
-      // already owed. Attempt time is tracked separately so a paused cohort
-      // cannot starve other orgs at the head of the queue.
-      await tx.execute(sql`UPDATE volume_billing_intervals SET last_attempt_at=clock_timestamp() WHERE id=${row.id}::bigint`);
-      if (mustDefer) { result.deferred++; continue; }
-      for (const slice of slices) {
-        const enforce = enforceCache.get(`${row.org_id}:${epochs[slice.epoch]!.id}`) === true;
-        const byteMs = (BigInt(slice.bytes) * BigInt(slice.to - slice.from)).toString();
-        const [delta] = await tx.execute(sql`
-          WITH old AS MATERIALIZED (
-            SELECT amount_micros,debited_micros FROM volume_billing_usage
-            WHERE org_id=${row.org_id} AND resource_kind=${row.resource_kind} AND resource_id=${row.resource_id} AND usage_day=${slice.day}
-          ), increment AS (
-            SELECT ${byteMs}::numeric / ${sql.raw(GIB_HOUR_DIVISOR)}::numeric AS hours,
-                   ${byteMs}::numeric * ${slice.rate}::numeric AS numerator,
-                   ${byteMs}::numeric * ${slice.rate}::numeric / ${sql.raw(GIB_HOUR_DIVISOR)}::numeric AS cost
-          ), receipt AS (
-            INSERT INTO volume_billing_usage(org_id,resource_kind,resource_id,usage_day,gib_hours,cost_numerator,chargeable_numerator,exact_micros,chargeable_micros,amount_micros,debited_micros,uniform,last_bytes,last_rate,started_at,settled_through)
-            SELECT ${row.org_id},${row.resource_kind},${row.resource_id},${slice.day},hours,numerator,CASE WHEN ${enforce} THEN numerator ELSE 0 END,cost,
-                   CASE WHEN ${enforce} THEN cost ELSE 0 END,div(numerator,${sql.raw(GIB_HOUR_DIVISOR)}::numeric),CASE WHEN ${enforce} THEN div(numerator,${sql.raw(GIB_HOUR_DIVISOR)}::numeric) ELSE 0 END,true,${slice.bytes}::bigint,${slice.rate}::numeric,
-                   ${new Date(slice.from).toISOString()}::timestamptz,${new Date(slice.to).toISOString()}::timestamptz FROM increment
-            ON CONFLICT(org_id,resource_kind,resource_id,usage_day) DO UPDATE SET
-              gib_hours=volume_billing_usage.gib_hours+excluded.gib_hours,
-              cost_numerator=volume_billing_usage.cost_numerator+excluded.cost_numerator,
-              chargeable_numerator=volume_billing_usage.chargeable_numerator+excluded.chargeable_numerator,
-              exact_micros=(volume_billing_usage.cost_numerator+excluded.cost_numerator)/${sql.raw(GIB_HOUR_DIVISOR)}::numeric,
-              chargeable_micros=(volume_billing_usage.chargeable_numerator+excluded.chargeable_numerator)/${sql.raw(GIB_HOUR_DIVISOR)}::numeric,
-              amount_micros=div(volume_billing_usage.cost_numerator+excluded.cost_numerator,${sql.raw(GIB_HOUR_DIVISOR)}::numeric),
-              debited_micros=div(volume_billing_usage.chargeable_numerator+excluded.chargeable_numerator,${sql.raw(GIB_HOUR_DIVISOR)}::numeric),
-              uniform=volume_billing_usage.uniform
-                AND volume_billing_usage.settled_through=excluded.started_at
-                AND volume_billing_usage.last_bytes=excluded.last_bytes
-                AND volume_billing_usage.last_rate=excluded.last_rate,
-              last_bytes=excluded.last_bytes,last_rate=excluded.last_rate,
-              started_at=least(volume_billing_usage.started_at,excluded.started_at),
-              settled_through=greatest(volume_billing_usage.settled_through,excluded.settled_through)
-            RETURNING amount_micros,debited_micros
-          ) SELECT receipt.amount_micros-coalesce(old.amount_micros,0) AS accrued,
-                   receipt.debited_micros-coalesce(old.debited_micros,0) AS debit
-            FROM receipt LEFT JOIN old ON true
-        `) as any[];
-        const key = `${row.org_id}:${slice.day.slice(0, 7)}`;
-        const amount = amounts.get(key) ?? { org: row.org_id, period: `${slice.day.slice(0, 7)}-01T00:00:00.000Z`, accrued: 0, debit: 0 };
-        amount.accrued += Number(delta.accrued); amount.debit += Number(delta.debit);
-        if (!Number.isSafeInteger(amount.accrued) || !Number.isSafeInteger(amount.debit)) throw new Error('Volume charge exceeds safe integer range');
-        amounts.set(key, amount);
-        if (row.created_by) {
-          const ukey = `${key}:${row.created_by}`;
-          const u = userAmounts.get(ukey) ?? { org: row.org_id, period: amount.period, user: row.created_by, accrued: 0 };
-          u.accrued += Number(delta.accrued);
-          userAmounts.set(ukey, u);
-        }
-      }
-      await tx.execute(sql`UPDATE volume_billing_intervals SET settled_through=${new Date(through).toISOString()}::timestamptz WHERE id=${row.id}::bigint`);
-      if (row.ended_at && through >= ms(row.ended_at)) {
-        await tx.execute(sql`DELETE FROM volume_billing_intervals WHERE id=${row.id}::bigint`);
-      }
-      result.intervals++;
     }
-    for (const amount of [...amounts.values()].sort((a, b) => a.org.localeCompare(b.org) || a.period.localeCompare(b.period))) {
-      if (amount.debit > 0 && !guardsReady) throw new Error('Volume debit deferred: credit ledger uniqueness guard unavailable');
-      // The debit key is the ledger idempotency key the in-place debit used.
-      // The region is stamped so each region's reconcile matches its own
-      // receipts (billingReconcile.ts).
-      const key = `volume-storage:${batch}:${amount.org}:${amount.period}`;
-      // Accrual first: shipKeys stops at the first failure, so a debit never
-      // lands without the accrual it pays for. settles: 0 keeps settle_count
-      // the sandbox meters' own.
-      owed.push({ key: `${key}#org`, kind: 'volume', target: 'org', orgId: amount.org,
-        periodStart: amount.period, micros: amount.accrued, settles: 0 });
-      for (const u of userAmounts.values()) {
-        if (u.org !== amount.org || u.period !== amount.period) continue;
-        owed.push({ key: `${key}#user:${u.user}`, kind: 'volume', target: 'user', orgId: u.org, userId: u.user,
-          periodStart: u.period, micros: u.accrued, settles: 0 });
-      }
-      owed.push({ key, kind: 'volume', target: 'debit', orgId: amount.org, periodStart: amount.period,
-        micros: amount.debit, metadata: { meter: 'volume_storage', period: amount.period, region: PT_REGION || PT_HOME_REGION } });
-      result.usageMicros += amount.accrued;
+    await tx.execute(sql`UPDATE volume_billing_intervals SET settled_through=${new Date(through).toISOString()}::timestamptz WHERE id=${row.id}::bigint`);
+    if (row.ended_at && through >= ms(row.ended_at)) {
+      await tx.execute(sql`DELETE FROM volume_billing_intervals WHERE id=${row.id}::bigint`);
     }
-    return { result, keys: await recordSettlementRows(tx, owed) };
-  });
-  // What actually left wallets in this call. A debit the shipper could not
-  // land (a held wallet row, the home database away) is still owed in the
-  // outbox and is not reported as debited until it ships.
-  if (settled.keys.length) settled.result.debitedMicros = (await shipKeys(settled.keys)).debitedMicros;
-  return settled.result;
+    result.intervals++;
+  }
+  for (const amount of [...amounts.values()].sort((a, b) => a.org.localeCompare(b.org) || a.period.localeCompare(b.period))) {
+    if (amount.debit > 0 && !guardsReady) throw new Error('Volume debit deferred: credit ledger uniqueness guard unavailable');
+    // The debit key is the ledger idempotency key the in-place debit used.
+    // The region is stamped so each region's reconcile matches its own
+    // receipts (billingReconcile.ts).
+    const key = `volume-storage:${batch}:${amount.org}:${amount.period}`;
+    // Accrual first: shipKeys stops at the first failure, so a debit never
+    // lands without the accrual it pays for. settles: 0 keeps settle_count
+    // the sandbox meters' own.
+    owed.push({ key: `${key}#org`, kind: 'volume', target: 'org', orgId: amount.org,
+      periodStart: amount.period, micros: amount.accrued, settles: 0 });
+    for (const u of userAmounts.values()) {
+      if (u.org !== amount.org || u.period !== amount.period) continue;
+      owed.push({ key: `${key}#user:${u.user}`, kind: 'volume', target: 'user', orgId: u.org, userId: u.user,
+        periodStart: u.period, micros: u.accrued, settles: 0 });
+    }
+    owed.push({ key, kind: 'volume', target: 'debit', orgId: amount.org, periodStart: amount.period,
+      micros: amount.debit, metadata: { meter: 'volume_storage', period: amount.period, region: PT_REGION || PT_HOME_REGION } });
+    result.usageMicros += amount.accrued;
+  }
+  pass.keys.push(...await recordSettlementRows(tx, owed));
+  return claimed.length;
 }

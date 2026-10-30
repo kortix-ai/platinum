@@ -4789,6 +4789,16 @@ export const volumeBillingIntervals = pgTable('volume_billing_intervals', {
   pending: index('volume_billing_intervals_pending_idx').on(t.lastAttemptAt, t.settledThrough, t.id),
 }));
 
+/** A close of an open interval that the meter held when the resource stopped
+ *  billing (volume_billing_record, migration 0163). The meter, or the next
+ *  locked change, ends the interval at ended_at and deletes the row. No foreign
+ *  key: inserting one would take a key-share lock on the interval the meter
+ *  holds FOR UPDATE, which is the wait this table exists to avoid. */
+export const volumeBillingIntervalCloses = pgTable('volume_billing_interval_closes', {
+  intervalId: bigint('interval_id', { mode: 'number' }).primaryKey(),
+  endedAt:    timestamp('ended_at', { withTimezone: true }).notNull(),
+});
+
 /**
  * A sandbox's scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md §2-§3): a
  * sparse file on ONE host's data root (<data root>/scratch/<sandbox id>.img),
