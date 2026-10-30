@@ -125,10 +125,39 @@ function upstreamFail(c: any, where: string, e: any) {
     { reference: ref });
 }
 
-// Find-or-create the org's Stripe customer, persisting the mapping.
+// Where Stripe sends receipts and invoices: the person buying, else the org's
+// owner (an API-key call made without a user). Both callers used to create the
+// customer with no email at all, so no purchase or auto top-up ever produced a
+// receipt anyone received.
+async function billingEmail(orgId: string, userId?: string): Promise<string | undefined> {
+  try {
+    const rows = await db.execute(sql`
+      SELECT email, 0 AS pref FROM bauth_user WHERE id = ${userId ?? ''}
+      UNION ALL
+      SELECT u.email, 1 AS pref FROM bauth_member m JOIN bauth_user u ON u.id = m.user_id
+       WHERE m.organization_id = ${orgId} AND m.role = 'owner'
+      ORDER BY pref LIMIT 1`) as any[];
+    return typeof rows[0]?.email === 'string' && rows[0].email.includes('@') ? rows[0].email : undefined;
+  } catch {
+    return undefined;   // a receipt address is never a reason to refuse a payment
+  }
+}
+
+// Find-or-create the org's Stripe customer, persisting the mapping. A customer
+// made before it had an email gets one the next time its org pays or adds a card.
 async function getOrCreateStripeCustomer(orgId: string, email?: string): Promise<string> {
   const [row] = await db.select().from(billingCustomers).where(sql`${billingCustomers.orgId} = ${orgId}`).limit(1);
-  if (row) return row.stripeCustomerId;
+  if (row) {
+    if (email && !row.email) {
+      try {
+        await getStripe().customers.update(row.stripeCustomerId, { email });
+        await db.execute(sql`UPDATE billing_customers SET email = ${email} WHERE org_id = ${orgId} AND email IS NULL`);
+      } catch (e: any) {
+        console.warn(`[billing] customer email backfill failed org=${orgId}: ${e?.message ?? e}`);
+      }
+    }
+    return row.stripeCustomerId;
+  }
   const customer = await getStripe().customers.create({ metadata: { org_id: orgId }, email });
   await db.execute(sql`
     INSERT INTO billing_customers (org_id, stripe_customer_id, email, created_at)
@@ -368,7 +397,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return err(c, 429, 'rate_limited', 'too many card attempts — try again shortly');
     }
     try {
-      const customerId = await getOrCreateStripeCustomer(auth.orgId);
+      const customerId = await getOrCreateStripeCustomer(auth.orgId, await billingEmail(auth.orgId, auth.userId));
       const origin = appOrigin(c);
       const session = await getStripe().checkout.sessions.create({
         mode: 'setup',
@@ -693,7 +722,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let url: string | null;
     let orderId: string;
     try {
-      const customerId = await getOrCreateStripeCustomer(auth.orgId);
+      const customerId = await getOrCreateStripeCustomer(auth.orgId, await billingEmail(auth.orgId, auth.userId));
       // FREEZE THE QUOTE FIRST. The webhook grants `quoted_credit_micros` from
       // this row, never a number re-derived from config at delivery time: an admin
       // editing bonus_pct between the redirect and the webhook would otherwise

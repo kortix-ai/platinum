@@ -27,6 +27,7 @@ const state: any = {
   createOrderCalls: [] as any[],
   createOrderImpl: null as null | ((a: any) => Promise<any>),
   sessionCreate: [] as any[],
+  customerUpdates: [] as any[],
   sessionCreateImpl: null as null | ((a: any) => Promise<any>),
   sessionRetrieve: null as null | ((id: string, params?: any) => Promise<any>),
   executed: [] as any[],
@@ -84,7 +85,10 @@ mock.module('../dashboardOrigins', () => ({
 mock.module('../stripe', () => ({
   billingConfigured: () => state.billingConfigured,
   getStripe: () => ({
-    customers: { create: async () => ({ id: 'cus_1' }) },
+    customers: {
+      create: async () => ({ id: 'cus_1' }),
+      update: async (id: string, a: any) => { state.customerUpdates.push({ id, ...a }); return { id }; },
+    },
     checkout: {
       sessions: {
         create: async (a: any) => {
@@ -240,6 +244,7 @@ beforeEach(() => {
   state.createOrderCalls = [];
   state.createOrderImpl = null;
   state.sessionCreate = [];
+  state.customerUpdates = [];
   state.sessionCreateImpl = null;
   state.sessionRetrieve = null;
   state.retrieveCount = 0;
@@ -368,6 +373,24 @@ test('a VALID bonus pack (credit > charge) is allowed through — bonuses are le
   expect(order.quotedChargeCents).toBe(5000);
   expect(order.quotedCreditMicros).toBe(60_000_000);      // $60 credit on a $50 charge
   expect(order.packSnapshot).toEqual({ id: 'pro', usd: 50, bonus_pct: 20 });
+});
+
+// Stripe mails receipts and invoices to the customer's email. The customer was
+// made without one, so nobody ever got a receipt; an existing customer gets the
+// buyer's address the next time the org pays.
+test('a customer with no email gets the buyer\'s address before checkout', async () => {
+  state.ledgerRows = [{ email: 'buyer@example.com', pref: 0 }];   // the billingEmail lookup
+  const r = await post('/checkout', { pack_id: 'starter' });
+  expect(r.status).toBe(200);
+  expect(state.customerUpdates).toEqual([{ id: 'cus_1', email: 'buyer@example.com' }]);
+  expect(state.executed.some((q: any) => String(q?.queryChunks?.map?.((c: any) => c?.value ?? '').join('') ?? q).includes('UPDATE billing_customers SET email'))).toBe(true);
+});
+
+test('no address found means no Stripe update, and checkout still works', async () => {
+  state.ledgerRows = [];
+  const r = await post('/checkout', { pack_id: 'starter' });
+  expect(r.status).toBe(200);
+  expect(state.customerUpdates).toEqual([]);
 });
 
 test('the quote is frozen BEFORE the Stripe session is created', async () => {
