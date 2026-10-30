@@ -1199,6 +1199,33 @@ async fn keys_typed_at_the_start_of_a_long_outage_never_arrive() {
     let _ = done(h).await;
 }
 
+/// This process was stopped (SIGSTOP, a debugger) while the terminal took
+/// keys: what piled up was typed into a frozen window. On resume the
+/// connection from before is dropped and the pile-up thrown away.
+#[tokio::test]
+async fn what_piled_up_while_this_process_was_stopped_is_never_typed() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend([Mode::Held(0), Mode::Held(0)]);
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let keys = r.keys.clone();
+    let typer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        keys.blocking_send(Input::Data(Bytes::from_static(b"piled up"))).unwrap();
+    });
+    // The runtime (this test's only thread) does not run: the session is stopped.
+    std::thread::sleep(Duration::from_millis(2600));
+    typer.join().unwrap();
+    let Ev::Init(1, _) = r.next().await else { panic!("the connection from before was kept") };
+    r.no_key_within(Duration::from_millis(300)).await;
+    r.key(b"k").await;
+    assert_eq!(r.next().await, Ev::Key(1, b"k".to_vec()));
+    r.ctl(1, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
 /// The holder names the program's modes where the stream resumes: the
 /// terminal is put in them (a TUI that started while the window was away
 /// gets its mouse and alternate screen), and the mouse reaches it.

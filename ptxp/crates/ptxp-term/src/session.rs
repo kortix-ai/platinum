@@ -430,6 +430,7 @@ pub(crate) async fn run_timed_gated<R: Remote>(
         went_down: false,
         wakes: None,
         title_at: None,
+        discard_until: None,
     };
     s.wakes = Some(s.term.wakes.get_or_insert_with(ptxp_api::wake::Wakes::spawn).subscribe());
     let r = s.run().await;
@@ -454,6 +455,12 @@ const PEEK_WAIT: Duration = Duration::from_millis(1500);
 const TITLE_AFTER: Duration = Duration::from_secs(1);
 /// Keys typed in a blip reach the box only if it is back within this.
 const HELD_FOR: Duration = Duration::from_secs(3);
+/// The connected loop runs at least this often…
+const STIR: Duration = Duration::from_millis(250);
+/// …so a gap this long means this process did not run.
+const STALLED: Duration = Duration::from_secs(2);
+/// After such a gap, input still arriving is the pile-up.
+const DISCARD_AFTER_STALL: Duration = Duration::from_millis(300);
 /// How often a window over a sleeping box looks whether it runs again.
 const ASLEEP_CHECK: Duration = Duration::from_secs(30);
 /// A machine that stopped under a live shell (a restart, a resize) is
@@ -500,6 +507,9 @@ struct Session<'a, R: Remote> {
     wakes: Option<tokio::sync::watch::Receiver<u64>>,
     /// When a reconnect still going on shows in the title.
     title_at: Option<tokio::time::Instant>,
+    /// Until then, what is read from the terminal piled up while this
+    /// process was stopped: thrown away.
+    discard_until: Option<Instant>,
     /// Piped stdin ended (Ctrl-D sent or held).
     stdin_ended: bool,
     /// When to say "connecting to <box>…", until the first connection is ready.
@@ -745,12 +755,25 @@ impl<R: Remote> Session<'_, R> {
         out
     }
 
+    /// This process ran again after it did not for a while (stopped, the
+    /// machine asleep): the connection from before is dropped, and what was
+    /// typed into the frozen window meanwhile is thrown away.
+    fn resumed(&mut self, ran_at: Instant) -> End {
+        self.trace(&format!("resumed after {} ms: dropping the connection and what piled up", ran_at.elapsed().as_millis()));
+        while self.term.input.try_recv().is_ok() {}
+        self.discard_until = Some(Instant::now() + DISCARD_AFTER_STALL);
+        End::Dropped
+    }
+
     /// Keystrokes typed while nothing is attached. Reports are never kept
     /// (they answer a screen that is gone: an outage's mouse moves were typed
     /// into a shell all at once, prod 2026-10-30). Keys are kept for a new
     /// window (type-ahead) and through a blip; once the window says it is
     /// reconnecting, nothing typed reaches the box.
     fn hold_typed(&mut self, d: &[u8], ever_ready: bool) {
+        if self.discard_until.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
         let quiet = self.modes.state.quiet();
         let d = self.filter.keys(&quiet, d);
         if d.is_empty() {
@@ -1152,6 +1175,11 @@ impl<R: Remote> Session<'_, R> {
         let mut names = tokio::time::interval_at(tokio::time::Instant::now() + RENAME_CHECK, RENAME_CHECK);
         let mut last_rx = Instant::now();
         let mut pong_seen = false;
+        // This loop runs at least every STIR: a longer gap before an event
+        // means this process did not run (stopped, or the machine asleep).
+        let mut stir = tokio::time::interval(STIR);
+        stir.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ran_at: Instant;
         let mut idle_at = self.stdin_ended.then(|| tokio::time::Instant::now() + tune.idle);
         // The last output (a box running tmux itself: `[exited]`, `[detached …]`).
         let mut tail: Vec<u8> = Vec::new();
@@ -1224,6 +1252,7 @@ impl<R: Remote> Session<'_, R> {
         }
 
         loop {
+            ran_at = Instant::now();
             tokio::select! {
                 m = ws.next() => {
                     last_rx = Instant::now();
@@ -1282,7 +1311,14 @@ impl<R: Remote> Session<'_, R> {
                         }
                     }
                 }
+                _ = stir.tick() => if ran_at.elapsed() > STALLED {
+                    return self.resumed(ran_at);
+                },
                 i = self.term.input.recv(), if !self.stdin_ended => match i {
+                    // The process just ran again after a stop: what piled up
+                    // meanwhile was typed into a frozen window. It goes nowhere,
+                    // and the connection from before is dropped.
+                    Some(Input::Data(_)) if ran_at.elapsed() > STALLED => return self.resumed(ran_at),
                     Some(Input::Data(d)) if !reveal.is_open() => {
                         if *ever_ready {
                             self.hold_typed(&d, true);
