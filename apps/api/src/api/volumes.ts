@@ -23,6 +23,7 @@ import { wakeHost } from '../commandWake';
 import { orgScope, waitForCommand } from './_helpers';
 import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
+import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
 import {
@@ -200,12 +201,24 @@ async function currentHead(volumeId: string): Promise<string | null> {
 
 // ── /v1/volumes ────────────────────────────────────────────────────────────
 
+// The live per-org lever on the file API (vol/fileRate.ts), before any database work.
+const fileRateGate = async (c: any, next: () => Promise<void>) => {
+  const t = takeVolumeFileToken(c.get('auth').orgId);
+  if (!t.ok) {
+    c.header('Retry-After', String(t.retryAfterS));
+    return err(c, 429, 'rate_limited', `volume file requests for this organization are limited to ${t.rate} per second; retry after ${t.retryAfterS} s`, { retry_after: t.retryAfterS });
+  }
+  return next();
+};
+
 export const volumesRoute = new Hono<Env>()
   .use('*', async (c, next) => {
     const auth = c.get('auth');
     if (!auth || !volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'no such route');
     return next();
   })
+  .use('/:v/files', fileRateGate)
+  .use('/:v/files/*', fileRateGate)
 
   .post('/', wrap(async (c) => {
     const auth = c.get('auth');

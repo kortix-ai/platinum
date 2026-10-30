@@ -48,3 +48,31 @@ test('host commit submits take a write slot of their own pool', async () => {
   const submit = src.slice(src.indexOf('export async function hostSubmitCommit'), src.indexOf('async function commitAuthority'));
   expect(submit).toContain('withVolumeWriteSlot(`host:${b.volumeId}`, () => withRetry(() => submitCommit({');
 });
+
+describe('the process-wide class cap (limits.vol_write_global_slots)', () => {
+  test('across many volumes, no more than the cap run at once; the rest wait in order', async () => {
+    const { volumeWriteClassState } = await import('./writeSlots');
+    const cap = 8;   // the config default
+    const gates = Array.from({ length: cap + 3 }, gate);
+    let running = 0, peak = 0;
+    const runs = gates.map((g, i) => withVolumeWriteSlot(`vol_many_${i}`, async () => { running++; peak = Math.max(peak, running); await g.p; running--; return i; }));
+    await Bun.sleep(5);
+    expect(running).toBe(cap);
+    expect(volumeWriteClassState().api).toEqual({ held: cap, waiting: 3 });
+    for (const g of gates) g.open();
+    expect(await Promise.all(runs)).toEqual(gates.map((_, i) => i));
+    expect(peak).toBe(cap);
+    expect(volumeWriteClassState().api).toEqual({ held: 0, waiting: 0 });
+  });
+
+  test('host submits have their own class: a full /v1 class never blocks them', async () => {
+    const { volumeWriteClassState } = await import('./writeSlots');
+    const g = gate();
+    const api = Array.from({ length: 10 }, (_, i) => withVolumeWriteSlot(`vol_full_${i}`, () => g.p));
+    await Bun.sleep(5);
+    expect(volumeWriteClassState().api.waiting).toBeGreaterThan(0);
+    expect(await withVolumeWriteSlot('host:vol_full_0', async () => 'host ran')).toBe('host ran');
+    g.open();
+    await Promise.all(api);
+  });
+});

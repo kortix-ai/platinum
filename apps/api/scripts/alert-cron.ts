@@ -910,13 +910,21 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           -- OUR host is missing unqualified-search-registries (#499) and must
           -- keep paging. The line is who can fix it.
           AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|Requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'`],
+    // A create that named a dedicated pool AND declined a fallback
+    // (pool_fallback "none") is the caller's own choice, not a refusal of a
+    // customer: Kortix CI (VULCAN) probes its one-host `fast` pool that way and
+    // retries on general. On 2026-10-30 those probes were 100 of 129 "refused
+    // requests" while the fast host was drained, and the page read as an outage.
     ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events
         WHERE created_at > now() - make_interval(mins => ${cfg.denialWindowMin})
           AND status IN ('error', 'denied')
           AND action <> 'auth.sign_in_failed'
           AND (action LIKE '%no_capacity%' OR action LIKE '%denied%'
                OR action LIKE '%rejected%' OR action LIKE '%exhausted%'
-               OR action LIKE '%_limit%')`],
+               OR action LIKE '%_limit%')
+          AND NOT (action LIKE '%no_capacity%'
+                   AND metadata->>'pool_fallback' = 'none'
+                   AND COALESCE(metadata->>'pool', 'general') <> 'general')`],
     // Appended LAST on purpose: alert-cron.test.ts mocks `sql` positionally by
     // call index, so inserting a check mid-array silently reshuffles every
     // assertion after it. Order is functionally irrelevant — checks are keyed
