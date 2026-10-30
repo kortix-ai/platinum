@@ -404,8 +404,20 @@ const guestComputeScript = `d=/sys/bus/virtio/devices
 vm() { for x in $d/*; do [ "$(cat $x/device 2>/dev/null)" = 0x0018 ] && { [ -e $x/driver ] && echo bound || echo dev; }; done; }
 s=$(vm)
 case "$s" in *dev*) case "$s" in *bound*) ;; *)
-  modprobe virtio_mem 2>/dev/null || { k=$(find /lib/modules/$(uname -r) -name 'virtio_mem.ko*' 2>/dev/null | head -n1); [ -n "$k" ] && insmod "$k" 2>/dev/null; }
-  s=$(vm) ;; esac ;; esac
+  modprobe virtio_mem 2>/dev/null
+  s=$(vm)
+  case "$s" in *bound*) ;; *)
+    # An agent this old never mounted the module disk (serial pt-kmod; its
+    # root is the kernel's module tree): mount it read-only and insmod from it.
+    m=/run/pt-kmod-lr
+    for b in /sys/block/vd*; do [ "$(cat $b/serial 2>/dev/null)" = pt-kmod ] && k=/dev/${b##*/}; done
+    if [ -n "$k" ]; then
+      mkdir -p $m
+      grep -q " $m " /proc/mounts || mount -t squashfs -o ro "$k" $m 2>/dev/null
+      f=$(find $m /lib/modules/$(uname -r) -name 'virtio_mem.ko*' 2>/dev/null | head -n1)
+      [ -n "$f" ] && insmod "$f" 2>/dev/null
+    fi
+    s=$(vm) ;; esac ;; esac ;; esac
 on=""
 for f in /sys/devices/system/cpu/cpu[0-9]*/online; do [ "$(cat $f 2>/dev/null)" = 0 ] && echo 1 > $f 2>/dev/null && on="$on ${f%/online}"; done
 echo "present=$(ls -d /sys/devices/system/cpu/cpu[0-9]* | wc -l)"
