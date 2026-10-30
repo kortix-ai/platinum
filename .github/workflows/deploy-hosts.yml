@@ -279,8 +279,16 @@ jobs:
           else
             # Preserve the pre-existing Staging/Production rollout behavior. JuiceFS
             # carrier delivery is Development-only and cannot enter this branch.
+            # A scan that times out leaves no pin, and the check below then
+            # fails on the host key, so retry it like the check.
             for h in $hosts; do
-              ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts || true
+              for try in 1 2 3; do
+                if ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null | grep -q .; then
+                  ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts
+                  break
+                fi
+                sleep $((try * 10))
+              done
             done
           fi
           chmod 600 ~/.ssh/known_hosts
@@ -290,10 +298,27 @@ jobs:
           # add exactly this key to ubuntu's authorized_keys, then rerun.
           deploy_public_key=$(ssh-keygen -y -f ~/.ssh/deploy)
           deploy_fingerprint=$(printf '%s\n' "$deploy_public_key" | ssh-keygen -lf - | awk '{print $2}')
+          # A host that cannot be reached is not a host that refuses the key:
+          # sshd under scanner load drops new connections at random
+          # (MaxStartups), so a timeout is retried and reported as what it is.
           for h in $hosts; do
-            if ! ssh -o ConnectTimeout=10 "$h" true; then
-              echo "::error::ubuntu@$h does not authorize the CI deploy key ($deploy_fingerprint)"
-              echo "::notice title=CI deploy public key::$deploy_public_key platinum-ci-deploy"
+            ok=0
+            for try in 1 2 3 4; do
+              if err=$(ssh -o ConnectTimeout=15 -o BatchMode=yes "$h" true 2>&1); then ok=1; break; fi
+              case "$err" in
+                *"Permission denied"*) break ;;
+              esac
+              echo "::warning::ssh to $h failed (try $try of 4): $err"
+              sleep $((try * 15))
+            done
+            if [ "$ok" != 1 ]; then
+              case "$err" in
+                *"Permission denied"*)
+                  echo "::error::ubuntu@$h does not authorize the CI deploy key ($deploy_fingerprint)"
+                  echo "::notice title=CI deploy public key::$deploy_public_key platinum-ci-deploy" ;;
+                *)
+                  echo "::error::ubuntu@$h is unreachable over ssh after 4 tries: $err" ;;
+              esac
               exit 1
             fi
           done
