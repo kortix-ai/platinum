@@ -50,7 +50,14 @@ const diskPressureHighWaterPct = 85
 // so a transient statfs error can never trigger an aggressive delete). Used =
 // (total - available)/total, using Bavail (space usable by an unprivileged
 // writer) to match what actually ENOSPCs a materialize/archive.
-func dataDiskUsedPct() (int, bool) {
+func dataDiskUsedPct() (int, bool) { return dataDiskUsage() }
+
+// dataDiskUsage is dataDiskUsedPct's reading of the disk. A variable so a test
+// decides the fill level instead of inheriting its runner's: the "no-op below
+// the mark" test failed every run on a CI runner whose /tmp was 85% full.
+var dataDiskUsage = statDataDiskUsedPct
+
+func statDataDiskUsedPct() (int, bool) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(dataRoot, &st); err != nil {
 		return 0, false

@@ -33,12 +33,16 @@ func TestDiskPressureHighWaterMark(t *testing.T) {
 }
 
 func TestReclaimUnderDiskPressureNoOpBelowMark(t *testing.T) {
-	// A real, near-empty tempdir fs is far below 85% used, so the aggressive
+	// A disk far below 85% used: the aggressive
 	// reclaim MUST NOT fire — no CP calls, no deletes. We prove this by planting
 	// a deprecated-but-S3-backed template rootfs (which the aggressive path WOULD
 	// evict) and asserting it survives, because we're under the mark.
 	dataRoot = t.TempDir()
 	setEvictState(nil, map[string]string{"live-tpl": "tpl/live-tpl/manifest.json"})
+	// Under the mark by construction, whatever the runner's own disk holds.
+	old := dataDiskUsage
+	dataDiskUsage = func() (int, bool) { return diskPressureHighWaterPct - 20, true }
+	t.Cleanup(func() { dataDiskUsage = old })
 
 	dep := mkTemplateRootfs(t, "deprecated-tpl", true /*sidecar*/, 5*24*time.Hour)
 	reclaimUnderDiskPressure() // under the mark → must be a pure no-op
