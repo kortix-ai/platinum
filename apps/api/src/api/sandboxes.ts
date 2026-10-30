@@ -7111,16 +7111,22 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The row read at the top can be one transition behind the claim (a sweep
     // finishing an archive between that read and this UPDATE): branch on the row
     // the claim actually took. The claim wrote 'unarchiving' only for an archived box.
-    {
-      const [taken] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
-      if (taken) sbx = { ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
-    }
-    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
-    const volNeeds = await sandboxMountPlacement(id);
+    //
+    // These four reads are independent and read-only, so they go out together:
+    // one database round trip instead of four. Prod 2026-10-30: POST /start was
+    // p50 341 ms at the CP while the host resumed in ~180 ms, nearly all of it
+    // sequential ~17 ms round trips to the database before the enqueue.
+    const [[taken], minSecretPolicyV, volNeeds, rootSandbox] = await Promise.all([
+      db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1),
+      requiredSecretPolicyVForSandbox(id),
+      sandboxMountPlacement(id),
+      import('../vol/rootVolume').then((m) => m.isRootSandbox(id)),
+    ]);
+    if (taken) sbx = { ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
     // A sandbox whose root disk is a volume keeps nothing on its last host:
     // its start is a cold boot of the volume's head, placed like a create.
-    if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
+    if (rootSandbox) {
       return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: 'start' });
     }
 
@@ -7311,6 +7317,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }
     if (!needsUnarchive && sbx.hostId && sbx.snapRefsRootfsKey && sbx.snapRefsMemKey) {
+      // The guest-IP neighbour check below does not depend on the host row, so
+      // it goes out with it: one round trip instead of two. A refusal that
+      // returns before the answer is read must not leave a rejection unhandled.
+      const activeIpNeighbour = !sbx.internalIp ? Promise.resolve(false) : db.select({ n: sandboxes.id })
+        .from(sandboxes)
+        .where(and(
+          eq(sandboxes.hostId, sbx.hostId),
+          eq(sandboxes.internalIp, sbx.internalIp),
+          ne(sandboxes.id, id),
+          // A deleted row is not a neighbour: a teardown cut short can leave it in
+          // 'stopping' with no VM behind it. The host still refuses a real duplicate.
+          isNull(sandboxes.deletedAt),
+          inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
+        )).limit(1).then((rows) => rows.length > 0);
+      activeIpNeighbour.catch(() => {});
       const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
       const origAlive = origHost && origHost.state === 'ready'
         && origHost.lastHeartbeat
@@ -7359,25 +7380,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // recent explicit refusal: /commands/complete preserves that error while
       // converting failed-start back to stopped, so a late-unarchive ownership
       // gap recovers on the next start even when the CP's rows missed the holder.
-      const activeIpNeighbour = !!sbx.internalIp && !!sbx.hostId && (await db.select({ n: sandboxes.id })
-        .from(sandboxes)
-        .where(and(
-          eq(sandboxes.hostId, sbx.hostId),
-          eq(sandboxes.internalIp, sbx.internalIp),
-          ne(sandboxes.id, id),
-          // A deleted row is not a neighbour: a teardown cut short can leave it in
-          // 'stopping' with no VM behind it. The host still refuses a real duplicate.
-          isNull(sandboxes.deletedAt),
-          inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
-        )).limit(1)).length > 0;
+      const neighbourActive = await activeIpNeighbour;
       const refusedHereBefore = isGuestIpConflict(sbx.errorMessage);
-      const ipConflict = activeIpNeighbour || refusedHereBefore;
+      const ipConflict = neighbourActive || refusedHereBefore;
       // ANTI-FLAP (see /resume): a stale guest-IP refusal (refused-before, no live
       // neighbour) follows the box, so relocating walks it across the fleet and
       // kills its process on each hop. Once it has started across
       // resume_flap_host_cap distinct hosts recently, hold it on its source
       // instead of hopping again. A live neighbour or a dead source still relocate.
-      if (refusedHereBefore && !activeIpNeighbour && origAlive
+      if (refusedHereBefore && !neighbourActive && origAlive
           && (await resumeHostHops(db, id)) >= resumeFlapHostCap()) {
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
         invalidateSbx(id);
@@ -7388,7 +7399,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       if (ipConflict) {
         console.warn(`[start] ${id}: guest IP ${sbx.internalIp} cannot resume on host ${sbx.hostId} `
-          + `(${activeIpNeighbour ? 'active neighbour' : 'previous host refusal'}) — `
+          + `(${neighbourActive ? 'active neighbour' : 'previous host refusal'}) — `
           + `re-placing to keep the resume STATEFUL (refsFresh=${refsFresh})`);
       }
       // CAPACITY. A live, conflict-free source can still be FULL: reserveCapacity
