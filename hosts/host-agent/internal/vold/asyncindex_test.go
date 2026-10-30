@@ -21,6 +21,10 @@ type idxCP struct {
 	indexed  map[string]IndexReport
 	refuse   atomic.Bool
 	failNext atomic.Int32
+	// baseGone: a report built from one of these commits is refused, as the
+	// control plane refuses one whose base expired (index_base_gone).
+	baseGone map[string]bool
+	reports  []IndexReport
 }
 
 func (c *idxCP) SubmitCommit(ctx context.Context, r CommitReq) (CommitResp, error) {
@@ -37,6 +41,10 @@ func (c *idxCP) CommitIndexed(_ context.Context, commitID string, r IndexReport)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.reports = append(c.reports, r)
+	if r.BaseCommitID != "" && c.baseGone[r.BaseCommitID] {
+		return errors.New(`409 {"error":"the index's base commit expired","code":"index_base_gone"}`)
+	}
 	c.indexed[commitID] = r
 	return nil
 }
@@ -57,11 +65,21 @@ type lateIndex struct {
 	reads    [][]byte
 	probeOff int64
 	fail     atomic.Bool
+	// gone: the base indexes that can no longer be loaded (purged).
+	gone  map[string]bool
+	tries int
 }
 
 func (x *lateIndex) Build(ctx context.Context, r IndexReq) (IndexResult, error) {
 	if x.fail.Load() {
 		return IndexResult{}, errors.New("delta: volimg: the volume's tree is too large to index: over 1 GiB of paths")
+	}
+	x.mu.Lock()
+	x.tries++
+	gone := x.gone[r.Base.CommitID]
+	x.mu.Unlock()
+	if gone {
+		return IndexResult{}, fmt.Errorf("base index: %w: volimg: object not found", ErrBaseUnusable)
 	}
 	buf := make([]byte, 4096)
 	if err := r.Image.ReadAt(ctx, buf, x.probeOff); err != nil {
@@ -77,8 +95,8 @@ func (x *lateIndex) Build(ctx context.Context, r IndexReq) (IndexResult, error) 
 func newAsyncMount(t *testing.T) (*Mount, *idxCP, *lateIndex, *memObjects) {
 	t.Helper()
 	m, fcp, objs := newFastMount(t, 8*BlockSize, false)
-	cp := &idxCP{fastCP: fcp, indexed: map[string]IndexReport{}}
-	idx := &lateIndex{probeOff: BlockSize}
+	cp := &idxCP{fastCP: fcp, indexed: map[string]IndexReport{}, baseGone: map[string]bool{}}
+	idx := &lateIndex{probeOff: BlockSize, gone: map[string]bool{}}
 	m.d.cfg.CP, m.d.cfg.Index = cp, idx
 	m.st.Policy.AsyncIndex = true
 	m.d.idxManual = true

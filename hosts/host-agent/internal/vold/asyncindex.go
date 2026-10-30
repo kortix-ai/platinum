@@ -20,8 +20,12 @@ package vold
 //     place first (reportIndex), so a 503 neither alerts nor rebuilds it.
 //   - Order per volume: a commit's index is a delta from its parent's, so
 //     jobs run oldest first. A job whose parent's index is not known (the
-//     parent's own job failed or was folded, or a restart lost the chain)
-//     indexes the whole filesystem instead.
+//     parent's own job failed or was folded, a restart lost the chain, the
+//     extents were not kept) deltas from another indexed commit of the same
+//     volume instead, over the diff of the two images (indexdiff.go): one
+//     this host indexed (kept on disk across restarts, indexCursor) or the
+//     one the control plane names (IndexCommitReq.Base). Only when there is
+//     none, or the images differ too much, does it walk the whole filesystem.
 //   - A volume more than indexBehindMax jobs behind folds the backlog into
 //     its newest commit (the union of their changed extents against the
 //     oldest's parent). The folded commits keep no index; the files API
@@ -66,9 +70,14 @@ type indexJob struct {
 	L2       bool      `json:"l2,omitempty"`
 	Format   int       `json:"format,omitempty"`
 	QueuedAt time.Time `json:"queuedAt"`
-	// Full: the extents are unknown (folded past what a job file keeps):
-	// index the whole filesystem.
+	// Full: the extents are unknown (folded past what a job file keeps, a
+	// chain break, or asked for by name): the build diffs the image against
+	// another indexed commit's (Base, then what this host indexed), and
+	// walks the whole filesystem only when none serves.
 	Full bool `json:"full,omitempty"`
+	// Base is an indexed commit of the volume the control plane named for
+	// the diff (volume.index), when the job's own parent has no index.
+	Base *CommitRef `json:"base,omitempty"`
 	// Explicit: asked for by name (volume.index: a reader waits on this very
 	// commit). Never folded into a newer one.
 	Explicit bool `json:"explicit,omitempty"`
@@ -78,9 +87,12 @@ type indexJob struct {
 type indexQueue struct {
 	mu   sync.Mutex
 	jobs map[string][]*indexJob // volume -> jobs, oldest first
-	// done is the newest commit of each volume this process indexed: the
-	// base of the next job when it names it as its parent.
-	done    map[string]CommitRef
+	// done is the newest commits of each volume this host indexed (oldest
+	// first, indexDoneKeep at most): the base of the next job when it
+	// names one as its parent, else the base of an image diff. Kept on
+	// disk (indexCursor), so a restart keeps it.
+	done    map[string][]doneRef
+	loaded  map[string]bool // the volume's cursor file was read
 	busy    map[string]bool
 	retryAt map[string]time.Time
 	backoff map[string]time.Duration
@@ -91,7 +103,7 @@ type indexQueue struct {
 
 func (d *Daemon) idxQ() *indexQueue {
 	d.idxOnce.Do(func() {
-		d.idx = &indexQueue{jobs: map[string][]*indexJob{}, done: map[string]CommitRef{}, busy: map[string]bool{},
+		d.idx = &indexQueue{jobs: map[string][]*indexJob{}, done: map[string][]doneRef{}, loaded: map[string]bool{}, busy: map[string]bool{},
 			retryAt: map[string]time.Time{}, backoff: map[string]time.Duration{}, alerted: map[string]time.Time{},
 			wake: make(chan struct{}, 1)}
 	})
@@ -194,8 +206,8 @@ func (d *Daemon) RecoverIndexJobs() {
 	q.poke()
 }
 
-// maxJobExtents bounds what one job file keeps; more makes the job a full
-// index (the extents are only a shortcut).
+// maxJobExtents bounds what one job file keeps; more makes the job's extents
+// unknown (Full: the build diffs the images instead).
 const maxJobExtents = 1 << 16
 
 func (d *Daemon) saveIndexJob(j *indexJob) error {
@@ -262,7 +274,7 @@ func (q *indexQueue) next(now time.Time) (*indexJob, []*indexJob) {
 	}
 	// Fold: one index for the newest, from the oldest's parent, over every
 	// job's extents. A break in the chain (a job whose parent is not the
-	// job before it) makes it a full index.
+	// job before it) leaves the extents unknown: the build diffs the images.
 	folded := *js[len(js)-1]
 	folded.Parent = js[0].Parent
 	folded.Dirty = nil
@@ -380,61 +392,294 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 	if err != nil {
 		return fmt.Errorf("load image: %w", err)
 	}
-	base := CommitRef{}
-	if !j.Full {
-		q := d.idxQ()
-		q.mu.Lock()
-		done := q.done[j.VolumeID]
-		q.mu.Unlock()
-		switch {
-		case j.Parent.IndexSha != "":
-			base = j.Parent
-		case done.CommitID != "" && done.CommitID == j.Parent.CommitID:
-			base = done
-		}
-	}
-	dirty := j.Dirty
-	if base.IndexSha == "" {
-		dirty = nil // a full index: Build walks the whole filesystem
-	}
 	view := view{ls: &layerSet{base: img}, br: imgReader{d: d, org: j.Org, l2: j.L2, format: j.Format}}
-	var idx IndexResult
-	if err := safely(func() error {
-		var berr error
-		idx, berr = d.cfg.Index.Build(ctx, IndexReq{Org: j.Org, VolumeID: j.VolumeID, CommitID: j.Ref.CommitID,
-			Base: base, Image: view, Dirty: dirty, Helper: d.cfg.Helper})
-		return berr
-	}); err != nil {
-		return fmt.Errorf("index: %w", err)
+	// Bases this job found gone (their index, or the control plane's answer
+	// to the report): the next pick skips them. Every pass skips one more,
+	// and the last pick (no base) cannot fail this way.
+	skip := map[string]bool{}
+	for {
+		pick := d.pickIndexBase(ctx, j, img, view, skip)
+		base := pick.base
+		var idx IndexResult
+		if err := safely(func() error {
+			var berr error
+			idx, berr = d.cfg.Index.Build(ctx, IndexReq{Org: j.Org, VolumeID: j.VolumeID, CommitID: j.Ref.CommitID,
+				Base: base, Image: view, Dirty: pick.dirty, Helper: d.cfg.Helper})
+			return berr
+		}); err != nil {
+			if base.IndexSha != "" && !skip[base.CommitID] && errors.Is(err, ErrBaseUnusable) && ctx.Err() == nil {
+				log.Printf("[vold] late index %s of %s: base %s (via %s) is unusable: %v; trying another", j.Ref.CommitID, j.VolumeID, base.CommitID, pick.via, err)
+				skip[base.CommitID] = true
+				continue
+			}
+			return fmt.Errorf("index: %w", err)
+		}
+		if !idx.RootStored {
+			// Build stores index.bin unless asked not to (NoUpload): a builder
+			// that did not is a programming error, not a retry.
+			if err := d.cfg.Objects.PutCommitFile(ctx, j.Org, j.VolumeID, j.Ref.CommitID, "index.bin", idx.Root); err != nil {
+				return fmt.Errorf("store index.bin: %w", err)
+			}
+		}
+		indexSha := sum(idx.Root).String()
+		rep := IndexReport{VolumeID: j.VolumeID, IndexSha: indexSha, LogicalBytes: idx.LogicalBytes, FileCount: idx.FileCount,
+			ChangedPaths: idx.ChangedPaths, DeletedPaths: idx.DeletedPaths}
+		if pick.diff {
+			rep.BaseCommitID = base.CommitID
+		}
+		if err := d.reportIndex(ctx, cp, j, rep); err != nil {
+			if rep.BaseCommitID != "" && !skip[base.CommitID] && indexBaseGone(err) {
+				// The base expired since it was picked: its pages may be
+				// swept, so this index must not land. Build it again from
+				// another base, or in full.
+				log.Printf("[vold] late index %s of %s: base %s expired meanwhile (%v); building again", j.Ref.CommitID, j.VolumeID, base.CommitID, err)
+				skip[base.CommitID] = true
+				continue
+			}
+			return fmt.Errorf("report index: %w", err)
+		}
+		ref := j.Ref
+		ref.IndexSha = indexSha
+		d.noteDone(j.VolumeID, ref)
+		d.noteIndexed(j.VolumeID, ref)
+		kind := "delta"
+		if base.IndexSha == "" {
+			kind = "full"
+		}
+		why := ""
+		if pick.whyFull != "" {
+			why = " why_full=" + pick.whyFull
+		}
+		log.Printf("[vold] late index %s of %s (%s from %s via=%s diff_blocks=%d%s): files=%d changed=%d deleted=%d in %s, %s after the commit",
+			j.Ref.CommitID, j.VolumeID, kind, base.CommitID, pick.via, pick.diffBlocks, why, idx.FileCount, idx.ChangedPaths, idx.DeletedPaths,
+			time.Since(t0).Round(time.Millisecond), time.Since(j.QueuedAt).Round(time.Millisecond))
+		return nil
 	}
-	if !idx.RootStored {
-		// Build stores index.bin unless asked not to (NoUpload): a builder
-		// that did not is a programming error, not a retry.
-		if err := d.cfg.Objects.PutCommitFile(ctx, j.Org, j.VolumeID, j.Ref.CommitID, "index.bin", idx.Root); err != nil {
-			return fmt.Errorf("store index.bin: %w", err)
+}
+
+// indexBaseGone reports the control plane's refusal of a late index built
+// from a commit that expired meanwhile.
+func indexBaseGone(err error) bool {
+	return err != nil && strings.Contains(err.Error(), `"index_base_gone"`)
+}
+
+// indexPick is the base a late index builds from and its dirty extents
+// (base empty and dirty nil: the whole filesystem).
+type indexPick struct {
+	base  CommitRef
+	dirty []Extent
+	// via names where the base came from: parent (the commit the mount
+	// committed on), done (this process indexed it), cursor (this host did,
+	// before a restart), cp (IndexCommitReq.Base) or none.
+	via string
+	// diff: the extents are the image diff from base, not the job's own.
+	diff       bool
+	diffBlocks int
+	whyFull    string
+}
+
+// indexDiffTries bounds the bases one job diffs against.
+const indexDiffTries = 3
+
+// pickIndexBase chooses the base of j's index. The job's own extents serve
+// when its parent's index is known (the mount's, or one this host indexed).
+// Otherwise the newest indexed commit of the volume at or before j (newer
+// ones after, nearest first) whose image diff stays within its bounds:
+// the job's parent when it has an index, what the control plane named, and
+// what this host indexed. None: the whole filesystem.
+func (d *Daemon) pickIndexBase(ctx context.Context, j *indexJob, img *ImageMap, v view, skip map[string]bool) indexPick {
+	done := d.indexedRefs(j.VolumeID)
+	viaDone := func(r doneRef) string {
+		if r.disk {
+			return "cursor"
+		}
+		return "done"
+	}
+	if !j.Full {
+		if j.Parent.IndexSha != "" && !skip[j.Parent.CommitID] {
+			return indexPick{base: j.Parent, dirty: j.Dirty, via: "parent"}
+		}
+		for i := len(done) - 1; i >= 0; i-- {
+			if r := done[i]; j.Parent.CommitID != "" && r.CommitID == j.Parent.CommitID && !skip[r.CommitID] {
+				return indexPick{base: r.CommitRef, dirty: j.Dirty, via: viaDone(r)}
+			}
 		}
 	}
-	indexSha := sum(idx.Root).String()
-	rep := IndexReport{VolumeID: j.VolumeID, IndexSha: indexSha, LogicalBytes: idx.LogicalBytes, FileCount: idx.FileCount,
-		ChangedPaths: idx.ChangedPaths, DeletedPaths: idx.DeletedPaths}
-	if err := d.reportIndex(ctx, cp, j, rep); err != nil {
-		return fmt.Errorf("report index: %w", err)
+	type cand struct {
+		ref CommitRef
+		via string
 	}
-	ref := j.Ref
-	ref.IndexSha = indexSha
+	var cands []cand
+	seen := map[string]bool{}
+	add := func(r CommitRef, via string) {
+		if r.IndexSha == "" || r.ImageSha == "" || r.SubPath != "" || r.CommitID == "" || r.CommitID == j.Ref.CommitID || seen[r.CommitID] || skip[r.CommitID] {
+			return
+		}
+		seen[r.CommitID] = true
+		cands = append(cands, cand{r, via})
+	}
+	add(j.Parent, "parent")
+	if j.Base != nil {
+		add(*j.Base, "cp")
+	}
+	for i := len(done) - 1; i >= 0; i-- {
+		add(done[i].CommitRef, viaDone(done[i]))
+	}
+	if len(cands) == 0 {
+		why := "no_base"
+		if len(skip) > 0 {
+			why = "base_unusable"
+		}
+		return indexPick{via: "none", whyFull: why}
+	}
+	if j.Format >= FormatChunked {
+		// A chunked image's blocks are recipes: their shas do not say
+		// which 4 KiB units changed.
+		return indexPick{via: "none", whyFull: "chunked"}
+	}
+	// Commit ids are ULIDs: at or before j first, newest first (the
+	// nearest ancestor differs least); then the newer ones, nearest first.
+	id := j.Ref.CommitID
+	sort.SliceStable(cands, func(a, b int) bool {
+		ca, cb := cands[a].ref.CommitID, cands[b].ref.CommitID
+		if (ca <= id) != (cb <= id) {
+			return ca <= id
+		}
+		if ca <= id {
+			return ca > cb
+		}
+		return ca < cb
+	})
+	geom, gerr := readExt4Geom(func(off int64, p []byte) error { return v.ReadAt(ctx, p, off) }, img.SizeBytes)
+	if gerr != nil {
+		geom = nil // bounded by diffMinBlocks
+	}
+	fetch := func(ctx context.Context, sha Sha, p []byte) error {
+		_, err := d.readBlock(d.format(d.lane(ctx, "i/idx"), j.Format), j.Org, sha, p, 0, j.L2)
+		return err
+	}
+	why := ""
+	for i, c := range cands {
+		if i == indexDiffTries || ctx.Err() != nil {
+			break
+		}
+		bimg, _, err := d.loadImage(ctx, j.Org, j.VolumeID, c.ref)
+		if err != nil {
+			why = "base_image"
+			log.Printf("[vold] late index %s of %s: base %s (via %s): image: %v", j.Ref.CommitID, j.VolumeID, c.ref.CommitID, c.via, err)
+			continue
+		}
+		dirty, n, err := dirtyBetween(ctx, bimg, img, geom, fetch)
+		if err != nil {
+			why = "diff"
+			if errors.Is(err, errTooDifferent) {
+				why = "too_different"
+			}
+			log.Printf("[vold] late index %s of %s: base %s (via %s): %v", j.Ref.CommitID, j.VolumeID, c.ref.CommitID, c.via, err)
+			continue
+		}
+		return indexPick{base: c.ref, dirty: dirty, via: c.via, diff: true, diffBlocks: n}
+	}
+	return indexPick{via: "none", whyFull: why}
+}
+
+// indexDoneKeep is how many indexed commits per volume the host remembers.
+const indexDoneKeep = 8
+
+// doneRef is a commit this host indexed; disk: read from the cursor file
+// (a previous process), not indexed by this one.
+type doneRef struct {
+	CommitRef
+	disk bool
+}
+
+// indexCursorDir holds, per volume, the commits this host indexed last
+// (index-jobs/done/<volume>.json; RecoverIndexJobs reads only the .json
+// files of index-jobs itself). Advisory: one that names a commit whose
+// index is gone only costs a failed pick.
+func (d *Daemon) indexCursorDir() string { return filepath.Join(d.indexJobDir(), "done") }
+
+func (d *Daemon) indexCursorPath(volumeID string) (string, bool) {
+	if volumeID == "" || volumeID == "." || volumeID == ".." || strings.ContainsAny(volumeID, `/\`) {
+		return "", false
+	}
+	return filepath.Join(d.indexCursorDir(), volumeID+".json"), true
+}
+
+// indexedRefs returns the commits of the volume this host indexed, oldest
+// first, reading its cursor file the first time.
+func (d *Daemon) indexedRefs(volumeID string) []doneRef {
 	q := d.idxQ()
 	q.mu.Lock()
-	q.done[j.VolumeID] = ref
+	loaded := q.loaded[volumeID]
 	q.mu.Unlock()
-	d.noteIndexed(j.VolumeID, ref)
-	kind := "delta"
-	if base.IndexSha == "" {
-		kind = "full"
+	var disk []CommitRef
+	if !loaded {
+		if p, ok := d.indexCursorPath(volumeID); ok {
+			if raw, err := os.ReadFile(p); err == nil && json.Unmarshal(raw, &disk) != nil {
+				disk = nil
+			}
+		}
 	}
-	log.Printf("[vold] late index %s of %s (%s from %s): files=%d changed=%d deleted=%d in %s, %s after the commit",
-		j.Ref.CommitID, j.VolumeID, kind, base.CommitID, idx.FileCount, idx.ChangedPaths, idx.DeletedPaths,
-		time.Since(t0).Round(time.Millisecond), time.Since(j.QueuedAt).Round(time.Millisecond))
-	return nil
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.loaded[volumeID] {
+		q.loaded[volumeID] = true
+		have := map[string]bool{}
+		for _, r := range q.done[volumeID] {
+			have[r.CommitID] = true
+		}
+		for _, r := range disk {
+			if r.CommitID != "" && r.IndexSha != "" && !have[r.CommitID] {
+				q.done[volumeID] = append(q.done[volumeID], doneRef{CommitRef: r, disk: true})
+			}
+		}
+		q.done[volumeID] = trimDone(q.done[volumeID])
+	}
+	return append([]doneRef(nil), q.done[volumeID]...)
+}
+
+// trimDone sorts refs by commit id (ULIDs: commit order) and keeps the
+// newest indexDoneKeep.
+func trimDone(refs []doneRef) []doneRef {
+	sort.Slice(refs, func(a, b int) bool { return refs[a].CommitID < refs[b].CommitID })
+	if n := len(refs); n > indexDoneKeep {
+		refs = append([]doneRef(nil), refs[n-indexDoneKeep:]...)
+	}
+	return refs
+}
+
+// noteDone records a commit this host indexed: on disk first (durably, so
+// a restart deltas from it), then for this process.
+func (d *Daemon) noteDone(volumeID string, ref CommitRef) {
+	refs := d.indexedRefs(volumeID)
+	out := refs[:0]
+	for _, r := range refs {
+		if r.CommitID != ref.CommitID {
+			out = append(out, r)
+		}
+	}
+	refs = trimDone(append(out, doneRef{CommitRef: ref}))
+	if p, ok := d.indexCursorPath(volumeID); ok {
+		plain := make([]CommitRef, len(refs))
+		for i, r := range refs {
+			plain[i] = r.CommitRef
+		}
+		raw, _ := json.Marshal(plain)
+		err := os.MkdirAll(d.indexCursorDir(), 0o700)
+		if err == nil {
+			err = writeFileDurable(p, raw)
+		}
+		if err != nil {
+			// Only the next restart's first job of the volume pays: it
+			// finds no indexed commit and walks the whole filesystem.
+			log.Printf("[vold] late index %s of %s: cursor: %v", ref.CommitID, volumeID, err)
+		}
+	}
+	q := d.idxQ()
+	q.mu.Lock()
+	q.done[volumeID] = refs
+	q.mu.Unlock()
 }
 
 // indexReportBudget bounds how long one job resends its report through a
@@ -523,16 +768,29 @@ type IndexCommitReq struct {
 	Commit   CommitRef `json:"commit"`
 	L2       bool      `json:"l2,omitempty"`
 	Format   int       `json:"format,omitempty"`
+	// Base is the newest indexed, unexpired commit of the same volume at or
+	// before Commit (the control plane's pick), if any: the index is a delta
+	// from it over the diff of the two images. Absent (an older control
+	// plane, or none), the host uses a commit it indexed itself, else
+	// indexes the whole filesystem.
+	Base *CommitRef `json:"base,omitempty"`
 }
 
-// IndexCommit queues a full late index of one commit (once: a job for it
-// already queued is left alone). The answer is the queue position.
+// IndexCommit queues the late index of one commit (once: a job for it
+// already queued is left alone). Its extents are unknown: it deltas from
+// req.Base or a commit this host indexed when one serves, else indexes the
+// whole filesystem. The answer is the queue position.
 func (d *Daemon) IndexCommit(req IndexCommitReq) (int, error) {
 	if req.OrgID == "" || req.VolumeID == "" || req.Commit.CommitID == "" || req.Commit.ImageSha == "" {
 		return 0, errors.New("vold: index needs an org, a volume and a commit with an image")
 	}
 	if d.indexCP() == nil {
 		return 0, errors.New("vold: no index reporter")
+	}
+	var base *CommitRef
+	if b := req.Base; b != nil && b.IndexSha != "" && b.ImageSha != "" && b.CommitID != req.Commit.CommitID {
+		c := *b
+		base = &c
 	}
 	q := d.idxQ()
 	q.mu.Lock()
@@ -541,6 +799,9 @@ func (d *Daemon) IndexCommit(req IndexCommitReq) (int, error) {
 			// Already queued (its own late index): a reader now waits on it,
 			// so it is never folded away.
 			j.Explicit = true
+			if j.Base == nil {
+				j.Base = base
+			}
 			n := len(q.jobs[req.VolumeID])
 			q.mu.Unlock()
 			return n, nil
@@ -549,6 +810,6 @@ func (d *Daemon) IndexCommit(req IndexCommitReq) (int, error) {
 	q.mu.Unlock()
 	ref := req.Commit
 	ref.IndexSha = ""
-	d.queueIndex(&indexJob{Org: req.OrgID, VolumeID: req.VolumeID, Ref: ref, Full: true, Explicit: true, L2: req.L2, Format: req.Format, QueuedAt: time.Now()})
+	d.queueIndex(&indexJob{Org: req.OrgID, VolumeID: req.VolumeID, Ref: ref, Full: true, Explicit: true, Base: base, L2: req.L2, Format: req.Format, QueuedAt: time.Now()})
 	return len(d.IndexBacklog()), nil
 }

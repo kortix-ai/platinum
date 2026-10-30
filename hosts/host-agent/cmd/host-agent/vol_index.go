@@ -177,6 +177,10 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	var base *volimg.Index
 	if r.Base.IndexSha != "" {
 		b, err := volimg.LoadIndex(ctx, x.st, r.Org, r.VolumeID, volimgRef(r.Base))
+		if errors.Is(err, volimg.ErrNotFound) {
+			// Purged, or never stored: vold builds from another base.
+			return vold.IndexResult{}, fmt.Errorf("base index: %w: %w", vold.ErrBaseUnusable, err)
+		}
 		if err != nil {
 			return vold.IndexResult{}, fmt.Errorf("base index: %w", err)
 		}

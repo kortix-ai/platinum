@@ -398,6 +398,12 @@ type IndexReport struct {
 	FileCount    int64  `json:"fileCount"`
 	ChangedPaths int    `json:"changedPaths"`
 	DeletedPaths int    `json:"deletedPaths"`
+	// BaseCommitID names the commit whose index this one was built from,
+	// when the late index chose it from the image diff (not the parent the
+	// mount committed on). The control plane answers index_base_gone when
+	// that commit expired meanwhile: its pages may be swept, and the index
+	// that reuses them must not land.
+	BaseCommitID string `json:"baseCommitId,omitempty"`
 }
 
 // IndexCP reports late indexes. A CPClient that lacks it never commits
@@ -810,7 +816,11 @@ var (
 	ErrVolumeDeleted  = &CodedError{Code: "volume_not_found", Msg: "the mount's volume was deleted; its writes can no longer be saved"}
 	ErrClosed         = errors.New("vold: mount closed")
 	ErrNoIndexer      = errors.New("vold: no index builder configured")
-	ErrStoreDisabled  = errors.New("vold: object storage is not configured")
+	// ErrBaseUnusable wraps an index build's failure to load IndexReq.Base
+	// because it is gone (purged, never stored): the late index then builds
+	// from another base, or the whole filesystem, instead of retrying it.
+	ErrBaseUnusable  = errors.New("vold: the base index is gone")
+	ErrStoreDisabled = errors.New("vold: object storage is not configured")
 	// ErrReopening answers a request for a generation an Open is taking over.
 	ErrReopening = &CodedError{Code: "unavailable", Msg: "the mount is being reopened; retry shortly", Retryable: true}
 	// ErrRecovering answers every mount call while the daemon is still
