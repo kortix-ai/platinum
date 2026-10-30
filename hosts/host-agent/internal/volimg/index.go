@@ -251,7 +251,8 @@ func (it *Iter) AtPageStart() (SHA, bool) {
 	return SHA{}, false
 }
 
-// SkipPage skips the page AtPageStart reported.
+// SkipPage skips the page AtPageStart reported, without reading it: Next
+// goes on with the page after it.
 func (it *Iter) SkipPage() {
 	if it.page != nil && it.pos < len(it.page) && it.pos == 0 {
 		it.pos = len(it.page)
@@ -261,8 +262,6 @@ func (it *Iter) SkipPage() {
 		it.pi++
 		it.page = nil
 		it.pos = 0
-		it.page, it.err = it.x.loadPage(it.ctx, it.pi)
-		it.pos = len(it.page)
 	}
 }
 

@@ -522,32 +522,59 @@ func (g *Gateway) loadJob(ctx context.Context, s *session, job MergeJob, sub str
 // at a time. Read ahead (Layered.Warm), they cost one wave per job; a
 // failure there is left for the apply to report.
 func sideReads(in jobInput) []int64 {
-	seen := map[int64]bool{}
-	var out []int64
-	add := func(off uint64) {
-		i := int64(off / volimg.BlockSize)
-		if sha, _ := in.sideMap.BlockSHA(i); !sha.IsZero() && !seen[i] {
-			seen[i] = true
-			out = append(out, i)
-		}
-	}
+	r := newEdgeReads(in.sideMap)
 	for _, c := range in.changes {
-		if c.M == nil || c.M.Type != volimg.TypeFile {
+		r.add(c.M)
+	}
+	return r.out
+}
+
+// edgeReads collects, in order and once each, the stored blocks of an image
+// that writing files out of it reads: the partial blocks at the edges of
+// each file's extents. A whole aligned block is shared by sha, never read.
+type edgeReads struct {
+	m    *volimg.ImageMap
+	seen map[int64]bool
+	out  []int64
+}
+
+func newEdgeReads(m *volimg.ImageMap) *edgeReads {
+	return &edgeReads{m: m, seen: map[int64]bool{}}
+}
+
+func (r *edgeReads) block(off uint64) {
+	i := int64(off / volimg.BlockSize)
+	if sha, _ := r.m.BlockSHA(i); !sha.IsZero() && !r.seen[i] {
+		r.seen[i] = true
+		r.out = append(r.out, i)
+	}
+}
+
+// add lists the blocks writing e reads (none unless e is a file).
+func (r *edgeReads) add(e *volimg.Entry) {
+	if e == nil || e.Type != volimg.TypeFile {
+		return
+	}
+	for _, x := range e.Extents {
+		if x.Len == 0 {
 			continue
 		}
-		for _, x := range c.M.Extents {
-			if x.Len == 0 {
-				continue
-			}
-			if x.ImageOff%volimg.BlockSize != 0 || x.Len < volimg.BlockSize {
-				add(x.ImageOff)
-			}
-			if end := x.ImageOff + x.Len; end%volimg.BlockSize != 0 && end/volimg.BlockSize != x.ImageOff/volimg.BlockSize {
-				add(end - 1)
-			}
+		if x.ImageOff%volimg.BlockSize != 0 || x.Len < volimg.BlockSize {
+			r.block(x.ImageOff)
+		}
+		if end := x.ImageOff + x.Len; end%volimg.BlockSize != 0 && end/volimg.BlockSize != x.ImageOff/volimg.BlockSize {
+			r.block(end - 1)
 		}
 	}
-	return out
+}
+
+// entryReads is edgeReads over a list of entries written in that order.
+func entryReads(entries []volimg.Entry, m *volimg.ImageMap) []int64 {
+	r := newEdgeReads(m)
+	for i := range entries {
+		r.add(&entries[i])
+	}
+	return r.out
 }
 
 // applyReadPar and applyReadWindow bound an apply's side read-ahead: reads
@@ -560,32 +587,13 @@ const (
 // applyReads lists the side blocks a plan's puts read, in apply order: the
 // partial blocks at the edges of each written file's extents (sideReads).
 func applyReads(plan *volimg.Plan, sideMap *volimg.ImageMap) []int64 {
-	seen := map[int64]bool{}
-	var out []int64
-	add := func(off uint64) {
-		i := int64(off / volimg.BlockSize)
-		if sha, _ := sideMap.BlockSHA(i); !sha.IsZero() && !seen[i] {
-			seen[i] = true
-			out = append(out, i)
-		}
-	}
+	r := newEdgeReads(sideMap)
 	for _, a := range plan.Actions {
-		if a.Kind != volimg.ActPut || a.Entry == nil || a.Entry.Type != volimg.TypeFile {
-			continue
-		}
-		for _, x := range a.Entry.Extents {
-			if x.Len == 0 {
-				continue
-			}
-			if x.ImageOff%volimg.BlockSize != 0 || x.Len < volimg.BlockSize {
-				add(x.ImageOff)
-			}
-			if end := x.ImageOff + x.Len; end%volimg.BlockSize != 0 && end/volimg.BlockSize != x.ImageOff/volimg.BlockSize {
-				add(end - 1)
-			}
+		if a.Kind == volimg.ActPut {
+			r.add(a.Entry)
 		}
 	}
-	return out
+	return r.out
 }
 
 // mergeJobSafe is mergeJob with a bug it trips (the side image is guest
