@@ -115,7 +115,9 @@ async function runUntilShutdown(stopAfter: number) {
   const gc = await import('./gc');
   gc.resetBlockSweepStopForTests();
   let seen = 0;
-  let stopping: Promise<boolean> | null = null;
+  // Assigned only inside the onList callback, which control-flow analysis
+  // cannot see: a plain `= null` narrows `stopped` below to `null` for tsc.
+  let stopping = null as Promise<boolean> | null;
   onList = (p) => {
     if (!p.startsWith(`it/vol/${org}/blocks/`) || stopping) return;
     if (++seen >= stopAfter) stopping = gc.stopBlockSweep(10_000);
