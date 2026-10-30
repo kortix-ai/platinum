@@ -26,6 +26,9 @@ import { db } from '../db/client';
 // session refresh inside getSession, org and member changes and org delete all
 // died there with 42501 (auth.betterauth.regional.int.test.ts).
 import { dbGlobal } from '../db/global';
+import { apiKeys } from '../db/schema';
+import { authCacheKey } from '../authCache';
+import { recordAuthInvalidations } from '../authInvalidation';
 import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
@@ -896,6 +899,20 @@ export const auth = betterAuth({
   user: {
     deleteUser: {
       enabled: true,
+      // A deleted account's API keys die with it. api_keys.user_id is ON DELETE
+      // SET NULL, and a key with no user skips the membership check (auth.ts),
+      // so they kept authenticating as ownerless org keys — compute on an org
+      // nobody can sign in to. Revoked in one transaction with the cache
+      // invalidations, as member removal does (api/auth.ts). A failure here
+      // fails the deletion rather than leave live keys behind.
+      beforeDelete: async (user) => {
+        await dbGlobal.transaction(async (tx) => {
+          const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() })
+            .where(and(eq(apiKeys.userId, user.id), isNull(apiKeys.revokedAt)))
+            .returning({ prefix: apiKeys.prefix });
+          if (revoked.length) await recordAuthInvalidations(tx, revoked.map((r) => authCacheKey.apiKey(r.prefix)));
+        });
+      },
     },
   },
 
