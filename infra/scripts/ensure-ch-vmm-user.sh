@@ -32,3 +32,10 @@ for g in kvm platinum; do
 done
 
 echo "ch-vmm user '$PT_CH_VMM_USER' present: $(id "$PT_CH_VMM_USER")"
+
+# PT_CH_UID_PER_VM=1 runs each CH as its own uid from a reserved range instead
+# (ch_pervm_uid.go): reserve it here, on the same three paths. The ids have no
+# account, so there is nothing else to create; their kvm + platinum groups are
+# passed by the agent at launch. A clash is reported, not fatal to this script:
+# the user above is still needed, and the agent's readiness refuses the flag.
+sh "$(dirname "$0")/ensure-ch-uid-range.sh" || echo "ch uid range NOT reserved (see above); PT_CH_UID_PER_VM would refuse readiness"

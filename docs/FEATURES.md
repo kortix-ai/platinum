@@ -210,6 +210,8 @@ State: `running → migrating → starting → running` (migration.ts).
 | `PT_STOP_SNAP_S3` | on (if S3) | cross-host resume |
 | `PT_WARMER_CPU_LIMIT_PCT` / `PT_TEMPLATE_EVICT_AFTER_HOURS` | 70 / 72 | host-agent |
 | `PT_CH_PRIVDROP` | off | host-agent: `1` execs every cloud-hypervisor through `setpriv --no-new-privs` with no capabilities (VFIO launches keep `ipc_lock`); see `ch_privdrop.go` |
+| `PT_CH_UID` | off | host-agent: a user name (installers create `platinum-vmm`) every cloud-hypervisor runs as instead of uid 0; see `ch_uid.go` |
+| `PT_CH_UID_PER_VM` | off | host-agent: `1` runs every non-VFIO cloud-hypervisor as its own uid from `1610612736:65536` (gid = uid), its jail `0700` and owned by it, restore sources read through per-uid ACL entries; layered on the two above, unset falls back to them for the next launch; needs `infra/scripts/ensure-ch-uid-range.sh`; see `ch_pervm_uid.go` |
 | `PT_BUILD_USERNS` | off | host-agent: `1` runs `template-from-docker.sh`'s package-install chroot in its own user and PID namespace (`--userns`); needs `infra/scripts/ensure-build-userns.sh`; see `build_userns.go` |
 | `PT_BUILD_ROOTLESS` | off | host-agent: `1` runs spec, context and git builds' `podman build` rootless as `pt-builder` (`infra/scripts/pt-builder-podman.sh`, wrapper `--rootless`); needs `infra/scripts/ensure-build-rootless.sh`; see `build_rootless.go` |
 | `EDGE_HMAC_SECRET` / `EDGE_HINT_SECRET` / `AUTO_RESUME_MS` | — / — / 30000 | edge |

@@ -11,7 +11,7 @@ awk '/^carry_keys\(\) \{/{p=1} p{print} p&&/^EDGE_CARRY=/{exit}' scripts/host-in
 [ -s "$W/block.sh" ] && pass "the carry block exists in host-install.sh ($(wc -l < "$W/block.sh") lines)" || { fail "block not found"; exit 1; }
 sed -e "s|/etc/platinum/host.env|$W/host.env|g" -e "s|/etc/platinum/edge-proxy.env|$W/edge-proxy.env|g" "$W/block.sh" > "$W/run.sh"
 printf 'echo "HOST<<$HOST_CARRY>>"\necho "EDGE<<$EDGE_CARRY>>"\n' >> "$W/run.sh"
-run() { env -u PT_BUILD_USERNS -u PT_BUILD_ROOTLESS -u PT_CH_PRIVDROP -u PT_VM_NET_MBPS -u PT_VM_DISK_MBPS -u PT_VM_DISK_IOPS -u EDGE_PEER_GATE -u EDGE_TRUSTED_PEERS "$@" bash -euo pipefail "$W/run.sh"; }
+run() { env -u PT_BUILD_USERNS -u PT_BUILD_ROOTLESS -u PT_CH_PRIVDROP -u PT_CH_UID -u PT_CH_UID_PER_VM -u PT_VM_NET_MBPS -u PT_VM_DISK_MBPS -u PT_VM_DISK_IOPS -u EDGE_PEER_GATE -u EDGE_TRUSTED_PEERS "$@" bash -euo pipefail "$W/run.sh"; }
 
 # 1) reinstall of a hardened host: every key comes back, the host's value beats the env
 printf 'ADMIN_TOKEN=t\nPT_CH_PRIVDROP=1\nPT_VM_NET_MBPS=500\nPT_VM_DISK_MBPS=200\nPT_VM_DISK_IOPS=10000\nPT_BUILD_USERNS=1\nPT_BUILD_ROOTLESS=1\n' > "$W/host.env"
@@ -29,6 +29,19 @@ echo "$out" | grep -qxF 'HOST<<PT_CH_PRIVDROP=1>>' && echo "$out" | grep -qxF 'E
 # 3) neither: nothing is written, exactly as before
 out=$(run)
 echo "$out" | grep -qxF 'HOST<<>>' && echo "$out" | grep -qxF 'EDGE<<>>' && pass "unset everywhere carries nothing" || fail "carried something from nowhere: $out"
+
+# 3b) the CH identity flags: the shared user and a uid per VM survive a reinstall,
+#     and a new host can start with them; a host that never had them gets none
+printf 'ADMIN_TOKEN=t\nPT_CH_PRIVDROP=1\nPT_CH_UID=platinum-vmm\nPT_CH_UID_PER_VM=1\n' > "$W/host.env"
+out=$(run)
+echo "$out" | grep -qxF 'HOST<<PT_CH_PRIVDROP=1' && echo "$out" | grep -qxF 'PT_CH_UID=platinum-vmm' && echo "$out" | grep -qxF 'PT_CH_UID_PER_VM=1>>' && pass "a reinstall keeps PT_CH_UID and PT_CH_UID_PER_VM" || fail "CH identity keys lost: $out"
+rm -f "$W/host.env"
+out=$(run PT_CH_UID_PER_VM=1)
+echo "$out" | grep -qxF 'HOST<<PT_CH_UID_PER_VM=1>>' && pass "a new host takes PT_CH_UID_PER_VM from the installer env" || fail "PT_CH_UID_PER_VM not carried: $out"
+printf 'ADMIN_TOKEN=t\nPT_CH_UID=platinum-vmm\n' > "$W/host.env"
+out=$(run)
+echo "$out" | grep -qxF 'HOST<<PT_CH_UID=platinum-vmm>>' && pass "a host with only the shared user gets no per-VM flag" || fail "per-VM flag appeared from nowhere: $out"
+rm -f "$W/host.env"
 
 # 4) a value can never become two env lines
 out=$(run "$(printf 'PT_VM_DISK_MBPS=200\nADMIN_TOKEN=evil')")

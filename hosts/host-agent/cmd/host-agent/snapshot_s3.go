@@ -441,7 +441,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	if !refs.HasRootfs() && !refs.HasMemory() {
 		return fmt.Errorf("refs empty: no rootfs and no memory pointer")
 	}
-	if err := os.MkdirAll(jailDir, 0o755); err != nil {
+	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return fmt.Errorf("mkdir jail: %w", err)
 	}
 	var observed localStopSnapshotObservation

@@ -38,8 +38,28 @@ var (
 // own process group. On the systemd-run path it returns only once the launcher has
 // become CH, relaunching when systemd failed to create the scope. The error means
 // CH never ran, so the caller's start-failure cleanup applies.
+//
+// Under PT_CH_UID_PER_VM a non-VFIO launch is given its own uid here, once: a
+// scope relaunch reuses it. The uid is bound to CH's pid once CH runs, and marked
+// failed (to be released) when it never did.
 func startCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) (*exec.Cmd, error) {
-	return startScoped(sandboxID, func() *exec.Cmd { return launchCH(sandboxID, cpu, ramMb, args) }, chLog)
+	var id *chVMIdentity
+	if chPerVMEnabled() && len(chKeepCaps(args)) == 0 {
+		var err error
+		if id, err = chPerVMPrepareLaunch(sandboxID, args); err != nil {
+			return nil, fmt.Errorf("per-VM CH uid: %w", err)
+		}
+	}
+	cmd, err := startScoped(sandboxID, func() *exec.Cmd { return launchCHAs(sandboxID, cpu, ramMb, args, id) }, chLog)
+	if id != nil {
+		if err != nil {
+			chUIDs.launchFailed(id.UID)
+		} else {
+			chUIDs.bindPID(id.UID, cmd.Process.Pid)
+			log.Printf("[ch-uid] %s: cloud-hypervisor pid %d runs as uid %d", sandboxID, cmd.Process.Pid, id.UID)
+		}
+	}
+	return cmd, err
 }
 
 func startScoped(sandboxID string, build func() *exec.Cmd, chLog *os.File) (*exec.Cmd, error) {

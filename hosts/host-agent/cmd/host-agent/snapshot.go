@@ -60,6 +60,9 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return nil, err
 	}
+	// Under PT_CH_UID_PER_VM only its owner reaches a snapshot (a disk image of
+	// this sandbox); other VMs' uids could otherwise read it by path.
+	chPerVMLockNewSnapshotDir(snapDir)
 	// The live CH writes the snapshot here (outside the jail), so the dir goes to
 	// the uid that CH runs as, not the one configured now (chOwnerForRunningCH).
 	chownForRunningCH(v.apiSock, snapDir)
@@ -243,7 +246,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	stopVM(sandboxID) // safe even if not running
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
-	if err := os.MkdirAll(jailDir, 0755); err != nil {
+	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return "", err
 	}
 	apiSock := filepath.Join(jailDir, "api.sock")
@@ -263,6 +266,9 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	// CH (PT_CH_UID user) reads the memory image + state from here — directly on a
 	// restore-in-place, through the jail/snap symlinks on a clone — so it must be
 	// readable by that user. The source lives outside the jail. No-op when unset.
+	// Under PT_CH_UID_PER_VM it is never chowned: several VMs may restore from it
+	// at once, so the launch gives this VM's uid its own ACL entries instead
+	// (chPerVMPrepareLaunch → grantSourceLocked).
 	chownTreeForCH(snapDir)
 
 	// Snapshot-time DISK: snapshots taken since 2026-06-10 carry the rootfs
@@ -761,8 +767,12 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return nil, err
 	}
+	// Under PT_CH_UID_PER_VM only the CH writing it reaches it while it is
+	// written; its clones later get per-uid ACL entries.
+	chPerVMLockNewSnapshotDir(snapDir)
 	// The live CH writes the template snapshot here (outside the jail), so the
-	// dir goes to the uid that CH runs as (chOwnerForRunningCH).
+	// dir goes to the uid that CH runs as (chOwnerForRunningCH). A per-VM uid gets
+	// it through its record: its release hands the capture back to root.
 	chownForRunningCH(v.apiSock, snapDir)
 
 	// Pre-snapshot prep inside the guest: sync, drop_caches, zero-touch+madv free RAM.
@@ -998,7 +1008,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// not create is not cleanup.
 	_, jailStatErr := os.Stat(jailDir)
 	createdJail := os.IsNotExist(jailStatErr)
-	if err := os.MkdirAll(jailDir, 0755); err != nil {
+	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return "", err
 	}
 	// Named so the intent survives: "undo what we made", not "wipe the path".
@@ -1035,6 +1045,10 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// The clone's jail/snap holds symlinks to this shared template snapshot; CH
 	// (PT_CH_UID user) follows them, so the shared source must be readable by it.
 	// Every clone of this template runs as the same user, so sharing is fine.
+	// Under PT_CH_UID_PER_VM every clone is a different uid: the template is never
+	// chowned, and each clone's launch adds its own ACL entries to it (and removes
+	// them when that clone's uid is released), so no clone's grant can break
+	// another clone that is restoring from it at the same time.
 	chownTreeForCH(snapDir)
 
 	// reflink the template rootfs (CoW — instant on XFS reflink=1)

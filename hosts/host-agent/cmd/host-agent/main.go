@@ -639,7 +639,7 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 	// directory we are about to write into went missing. This does not fix the
 	// race — the concurrent RemoveAll is still wrong and worth hunting — it
 	// stops that race from costing a customer their sandbox.
-	if err := os.MkdirAll(jailDir, 0o755); err != nil {
+	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return fmt.Errorf("stage env file: recreate jail dir: %w", err)
 	}
 	if err := os.WriteFile(stagedPath, []byte(b.String()), 0644); err != nil {
@@ -3347,7 +3347,7 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 		archDir := filepath.Join(dataRoot, "archive")
-		_ = os.MkdirAll(archDir, 0755)
+		_ = os.MkdirAll(archDir, chPerVMPrivateDirPerm())
 		archPath := filepath.Join(archDir, p.SandboxID+".tar.zst")
 		// Cap concurrent archive+backup so a burst can't saturate the host NIC and
 		// stall every S3 upload past its deadline (the 2026-07-21 archive-storm).
@@ -3413,6 +3413,9 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("archive s3 upload: %v", err)
 			break
 		}
+		// A per-VM CH uid (ch_pervm_uid.go) this host no longer runs is root's
+		// again before the jail leaves: its number may be a live VM's elsewhere.
+		chUIDNormalizeTree(filepath.Join(dataRoot, "vms", p.SandboxID))
 		// nice + idle-ionice + bounded zstd threads so archiving a stopped box can't
 		// CPU-starve serving VMs co-resident on the host (see backup path / RC-4).
 		out, err := exec.Command("nice", archiveTarArgs(archPath, filepath.Join(dataRoot, "vms"), p.SandboxID, archiveExcludes)...).CombinedOutput()
@@ -3575,6 +3578,9 @@ func handle(ctx context.Context, c hostCommand) {
 			if err != nil {
 				return fmt.Errorf("unarchive tar: %v: %s", err, string(out))
 			}
+			// tar kept the archiving host's uid numbers. One that is a per-VM CH
+			// uid (ch_pervm_uid.go) may be a live VM's here: root's until launch.
+			chUIDNormalizeTree(jailDir)
 			return nil
 		})
 		if err != nil {
@@ -3653,7 +3659,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// whoever reads it to check mkfs options on a host whose filesystem is fine,
 		// when the actual fault is a full disk, a read-only remount, or a permissions
 		// change under dataRoot. Name the directory and the real errno instead.
-		if mkErr := os.MkdirAll(bkDir, 0o755); mkErr != nil {
+		if mkErr := os.MkdirAll(bkDir, chPerVMPrivateDirPerm()); mkErr != nil {
 			errMsg = fmt.Sprintf("backup staging dir %s: %v", bkDir, mkErr)
 			break
 		}
@@ -4069,7 +4075,7 @@ func handle(ctx context.Context, c hostCommand) {
 		acquireHeavyOp()
 		defer releaseHeavyOp()
 		bkDir := filepath.Join(dataRoot, "backups")
-		_ = os.MkdirAll(bkDir, 0o755)
+		_ = os.MkdirAll(bkDir, chPerVMPrivateDirPerm())
 		bkPath := filepath.Join(bkDir, p.SandboxID+".tar.zst")
 		t0 := time.Now()
 		s3Ctx, s3Cancel := s3RestoreCtx(ctx)
@@ -4258,6 +4264,9 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("transfer: %v", prepErr)
 			break
 		}
+		// cp -a and rsync -a keep uid numbers: a per-VM CH uid (ch_pervm_uid.go)
+		// this host no longer runs is root's again before the copy.
+		chUIDNormalizeTree(src)
 		var out []byte
 		var err error
 		if p.TargetHost == "" || p.TargetHost == publicIP {
@@ -5461,7 +5470,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 
 	tSV := time.Now()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
-	if err := os.MkdirAll(jailDir, 0755); err != nil {
+	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return "", err
 	}
 	apiSock := filepath.Join(jailDir, "api.sock")
@@ -6152,6 +6161,10 @@ func scrubDataLostMarker(err error) string {
 // releaseDeadVM — shared cleanup when a CH dies unexpectedly (child OR recovered).
 // Idempotent: only the first caller that finds the entry still tracked acts.
 func releaseDeadVM(sandboxID, who string, epoch uint64) {
+	// Its CH exited: a per-VM uid's jail is root's again, and the uid goes back
+	// once nothing runs as it (ch_pervm_uid.go).
+	chUIDJailReleased(sandboxID)
+	chUIDKick()
 	vmsMu.Lock()
 	v, stillTracked := vms[sandboxID]
 	// The vms map is keyed by sandbox id, which a stop→start reuses for a BRAND
@@ -7195,6 +7208,10 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		}()
 	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
+	if len(survivors) == 0 {
+		chUIDJailReleased(sandboxID) // ch_pervm_uid.go: a per-VM uid's jail is root's again
+	}
+	chUIDKick() // ch_pervm_uid.go: the uid itself goes back once nothing runs as it
 	if tapGone != nil {
 		<-tapGone
 	}

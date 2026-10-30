@@ -70,7 +70,7 @@ func trashJailDir(sid string) (moved bool, err error) {
 		return false, fmt.Errorf("%s may have a mount under it; not reaping", sid)
 	}
 	trash := filepath.Join(dataRoot, jailTrashDirName)
-	if err := os.MkdirAll(trash, 0o755); err != nil {
+	if err := os.MkdirAll(trash, chPerVMPrivateDirPerm()); err != nil {
 		return false, err
 	}
 	dst := filepath.Join(trash, sid+"."+strconv.FormatInt(time.Now().UnixNano(), 10))
@@ -101,7 +101,7 @@ func trashStopSnapDir(sid, snapDir string) error {
 		return err
 	}
 	trash := filepath.Join(dataRoot, jailTrashDirName)
-	if err := os.MkdirAll(trash, 0o755); err == nil {
+	if err := os.MkdirAll(trash, chPerVMPrivateDirPerm()); err == nil {
 		dst := filepath.Join(trash, sid+"."+strconv.FormatInt(time.Now().UnixNano(), 10))
 		if err := os.Rename(snapDir, dst); err == nil {
 			kickJailTrash()

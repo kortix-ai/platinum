@@ -34,6 +34,11 @@ package main
 // NOT widened: /var/platinum stays 0750 and host.env stays 0600 root — the whole
 // point is that the dedicated uid cannot read host.env.
 //
+// ONE USER FOR EVERY VM still lets one escaped VMM open every other jail: they
+// all belong to it. PT_CH_UID_PER_VM=1 (ch_pervm_uid.go) layers on top of this
+// and gives each launch a uid of its own; while it is set, the "configured user"
+// helpers below are no-ops (each launch hands its own uid its own inputs).
+//
 // THE CAPABILITY-FREE COPY STILL APPLIES. CH is still exec'd through the privdrop
 // setpriv with an empty bounding set, so it still runs the xattr-free copy at
 // chPrivDropBinary (the installed binary's cap_net_admin+ep file capability would
@@ -104,7 +109,14 @@ var chLchown = os.Lchown
 // only for paths a CH about to be launched opens. A path an already running CH
 // opens goes through chownForRunningCH: that CH keeps the identity it was
 // launched with, whatever PT_CH_UID says now.
+//
+// Under PT_CH_UID_PER_VM there is no configured user: the next launch's uid is
+// allocated by startCH, which hands it its own inputs (chPerVMPrepareLaunch),
+// and a VFIO launch runs as uid 0, which owns the root-owned paths. So no-op.
 func chownForCH(path string) {
+	if chPerVMEnabled() {
+		return
+	}
 	if uid, gid, ok := chUIDForDrop(); ok {
 		_ = chLchown(path, uid, gid)
 	}
@@ -166,20 +178,29 @@ var runningCHPid = func(apiSock string) int { return findCHPidForSock(apiSock) }
 
 // chOwnerForRunningCH is who a path for the CH on apiSock must belong to: the
 // running CH's own identity (uid 0 included), else the configured user when
-// none is running, else ok=false (nothing to change).
+// none is running, else ok=false (nothing to change). Under PT_CH_UID_PER_VM a
+// CH not yet launched has no uid yet; its launch hands it the whole jail.
 func chOwnerForRunningCH(apiSock string) (uid, gid int, ok bool) {
 	if pid := runningCHPid(apiSock); pid > 0 {
 		if uid, gid, ok := chProcIdentity(pid); ok {
 			return uid, gid, true
 		}
 	}
+	if chPerVMEnabled() {
+		return 0, 0, false
+	}
 	return chUIDForDrop()
 }
 
 // chownForRunningCH lchowns path to the identity of the CH serving apiSock (see
-// chOwnerForRunningCH).
+// chOwnerForRunningCH). A per-VM uid (ch_pervm_uid.go) gets it through its
+// record, so its release hands the path back even when it is outside the jail.
 func chownForRunningCH(apiSock, path string) {
 	if uid, gid, ok := chOwnerForRunningCH(apiSock); ok {
+		if chPerVMInRange(uid) {
+			chUIDs.grantRunning(uid, apiSock, path)
+			return
+		}
 		_ = chLchown(path, uid, gid)
 	}
 }
@@ -191,8 +212,13 @@ func jailAPISock(sandboxID string) string {
 
 // chownTreeForCH lchowns a directory and everything under it to the CH user.
 // chown is metadata only, so even an 8 GiB memory-ranges or a 40 GiB rootfs is
-// instant. A no-op when PT_CH_UID is unset.
+// instant. A no-op when PT_CH_UID is unset, and under PT_CH_UID_PER_VM (see
+// chownForCH): a restore source then gets per-VM ACL entries at launch, and is
+// never chowned to one VM.
 func chownTreeForCH(dir string) {
+	if chPerVMEnabled() {
+		return
+	}
 	if _, _, ok := chUIDForDrop(); !ok {
 		return
 	}
@@ -209,6 +235,18 @@ func chownTreeForCH(dir string) {
 // every launch so ownership is correct however the jail got here.
 func chownJailForCH(jailDir string) {
 	if jailDir == "" {
+		return
+	}
+	// Under PT_CH_UID_PER_VM the only launch that gets here is a VFIO one, and it
+	// runs as uid 0 without capabilities: it must own its jail, whoever had it
+	// last (a 0700 jail of the shared user's would be closed to it).
+	if chPerVMEnabled() {
+		_ = filepath.WalkDir(jailDir, func(p string, _ fs.DirEntry, err error) error {
+			if err == nil {
+				_ = chLchown(p, 0, 0)
+			}
+			return nil
+		})
 		return
 	}
 	chownTreeForCH(jailDir)

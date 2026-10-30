@@ -168,6 +168,7 @@ func initLaunchMode() {
 	setLaunchMode(m)
 	logLaunchMode(m)
 	logCHPrivDrop()
+	chUIDStartup() // ch_pervm_uid.go: a no-op on a host that never set PT_CH_UID_PER_VM
 }
 
 // logLaunchMode keeps the original ENABLED/DISABLED lines verbatim and adds one
@@ -225,13 +226,22 @@ func refreshLaunchMode() {
 // cpu / ramMb may be 0 — paths that don't carry the spec (recovery, older
 // snapshots) get the slice-level controls only.
 func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
+	return launchCHAs(sandboxID, cpu, ramMb, chArgs, nil)
+}
+
+// launchCHAs is launchCH for a launch that startCH gave its own uid (id, under
+// PT_CH_UID_PER_VM; nil otherwise). chPerVMPrepareLaunch has already handed
+// that uid its jail and inputs.
+func launchCHAs(sandboxID string, cpu, ramMb int, chArgs []string, id *chVMIdentity) *exec.Cmd {
 	// With PT_CH_UID, CH opens its jail as the dedicated user: give it the jail
 	// first (rootfs, stop-snap, sockets, volume nodes, clone symlinks). Re-asserted
 	// every launch, so a jail that came from another host or from S3 with foreign
 	// uid numbers is corrected before CH touches it. A no-op when the flag is unset.
-	chownJailForCH(jailDirFor(sandboxID))
+	if id == nil {
+		chownJailForCH(jailDirFor(sandboxID))
+	}
 	// chBinary, or chBinary behind the PT_CH_PRIVDROP setpriv drop (ch_privdrop.go).
-	exe := chExecArgv(chArgs)
+	exe := chExecArgvAs(chArgs, id)
 	if !useSystemdRun() {
 		// This VM is launched with no cgroup caps and will NEVER be re-parented,
 		// so count it: the heartbeat reports how many uncapped VMs this host bears.
@@ -349,7 +359,17 @@ func verifyLaunchScopeAccepted() error {
 			return fmt.Errorf("%s=%q but this host has no such user (install it, or unset %s)", chUIDEnv, chUIDValue(), chUIDEnv)
 		}
 	}
-	drop := chPrivDropPrefix(nil)
+	// PT_CH_UID_PER_VM: the range is free, a per-VM uid can reach the jails, ACLs
+	// work, and the exec below runs as the probe uid with exactly the groups and
+	// flags a VM launch gets (ch_pervm_uid.go).
+	var probe *chVMIdentity
+	if chPerVMEnabled() {
+		if err := chPerVMReadiness(); err != nil {
+			return err
+		}
+		probe = chPerVMIdentityFor(chPerVMProbeUID)
+	}
+	drop := chPrivDropPrefixAs(nil, probe)
 	target := []string{"/bin/true"}
 	if drop != nil {
 		bin, err := capFreeCH()
