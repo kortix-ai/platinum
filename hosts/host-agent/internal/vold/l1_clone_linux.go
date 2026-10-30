@@ -86,6 +86,7 @@ func (l *L1) insertClone(org, sha string, src *os.File, off, n int64) (bool, err
 	if clone == nil {
 		clone = cloneRange
 	}
+	t0 := time.Now()
 	err = clone(f, src, off, n)
 	if cerr := f.Close(); err == nil {
 		err = cerr
@@ -97,7 +98,8 @@ func (l *L1) insertClone(org, sha string, src *os.File, off, n int64) (bool, err
 		_ = os.Remove(tmp)
 		return false, err
 	}
-	l.adopt(key, n)
+	l.wrote(time.Since(t0))
+	l.adopt(key, n, false)
 	l.maybeEvict()
 	return true, nil
 }

@@ -1461,6 +1461,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	go func() {
 		defer wg.Done()
 		defer func() { tBlocks = time.Since(t0) }()
+		if len(jobs) > 0 {
+			// Each of the wave's puts holds the metadata prefetch back
+			// while it runs (governor.go), and only while it runs.
+			defer m.d.putting()()
+		}
 		errs <- m.parallel(ctx, len(jobs), func(i int, buf []byte) error {
 			up, err := m.uploadBlock(ctx, e, base, jobs[i].blk, jobs[i].sha, buf, fastAck, fa)
 			if up {
@@ -1476,6 +1481,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer m.d.putting()()
 			objs := []MetaObject{{Kind: MetaImage, Sha: imageSha, Body: imgJSON}}
 			for _, b := range bodies {
 				objs = append(objs, MetaObject{Kind: MetaMaps, Sha: sum(b).String(), Body: b})
@@ -1565,6 +1571,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		go func(files []FileExtents) {
 			defer wg.Done()
 			defer func() { tChunks = time.Since(t0) }()
+			defer m.d.putting()()
 			var err error
 			chunkRes, err = m.writeChunked(hctx, e, base, newMap, dirty, files)
 			if err != nil {
@@ -1641,6 +1648,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			go func() {
 				defer wg.Done()
 				defer func() { tMeta = time.Since(t0) }()
+				defer m.d.putting()()
 				errs <- m.d.uploadMetaNoting(ctx, org, st.VolumeID, e.commitID, objs, func(o MetaObject) {
 					if o.Kind == MetaIdx || o.Kind == MetaIndex {
 						idxStored.note(o.Sha)
@@ -3663,6 +3671,7 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 		}
 		return nil
 	}
+	m.dropMetaWindow()
 	var err error
 	if m.dev != nil {
 		err = stopDevice(m.dev)

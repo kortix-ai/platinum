@@ -164,10 +164,15 @@ type Daemon struct {
 	l2      *l2Tier
 	s3Queue chan fastAckPut
 
-	// metaSem bounds the metadata prefetches in flight (metaprefetch.go;
-	// nil: none), and metaPrefetched counts the blocks they brought in.
-	metaSem        chan struct{}
+	// gov bounds the metadata prefetches in flight (governor.go,
+	// metaprefetch.go; nil: none). metaIssued counts the fetches it started,
+	// metaPrefetched the blocks they brought in.
+	gov            *prefetchGov
+	metaIssued     atomic.Int64
 	metaPrefetched atomic.Int64
+	// The guest's cold reads (and their milliseconds) that began while a
+	// commit put to the store, and while one was in its upload wave.
+	coldPuts, coldPutsMs, coldUploads, coldUploadsMs atomic.Int64
 
 	// Fast-acked commits whose blocks still wait for S3, and the flushed
 	// blocks not yet reported (fastack.go).
@@ -189,6 +194,10 @@ type Daemon struct {
 	// commitUploads counts commits in their upload wave; the write-behind
 	// stays out of their way meanwhile.
 	commitUploads atomic.Int64
+	// commitPuts counts a commit's store puts in flight (its blocks, chunks
+	// and metadata): only those, not its compose or index walk, hold the
+	// metadata prefetch to a quarter of its slots (governor.go).
+	commitPuts atomic.Int64
 	// devNearLimit is set while the host's ublk devices are near the cap
 	// (checkDeviceHeadroom), so the page fires once per crossing.
 	devNearLimit atomic.Bool
@@ -242,9 +251,11 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	l1.admit = cfg.CacheAdmit
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
-		raSem: make(chan struct{}, 128), metaSem: make(chan struct{}, metaSlots(cfg.Parallelism)), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
+		raSem: make(chan struct{}, 128), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
 		metaQ: make(chan string, 1024), shares: NewShares(nodefs.Config{})}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
+	d.gov = newPrefetchGov(d.ctx, metaSlots(cfg.Parallelism), func() bool { return d.commitPuts.Load() > 0 })
+	l1.onWrite = d.gov.observeWrite
 	d.l2 = newL2Tier(d.ctx, cfg.L2)
 	for i := 0; i < 16; i++ {
 		go d.fastAckLoop()
@@ -1024,7 +1035,7 @@ func (d *Daemon) prefetch(org string, sha Sha) {
 	go func() {
 		defer func() { <-d.raSem }()
 		_ = safely(func() error {
-			_, err := d.l1.Ensure(d.ctx, org, h, func(c context.Context) ([]byte, error) {
+			_, err := d.l1.Ensure(withPrefetch(d.ctx), org, h, func(c context.Context) ([]byte, error) {
 				b, err := d.fetch(c, org, h, false)
 				if errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
 					// A fast-acked block is on the L2 before it is in S3.

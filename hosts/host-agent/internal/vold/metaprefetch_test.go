@@ -25,6 +25,8 @@ type synthStore struct {
 	gets    atomic.Int64
 	mu      sync.Mutex
 	lanes   map[string]int
+	// The metadata lane's reads in flight, and the most at once.
+	metaCur, metaPeak atomic.Int64
 }
 
 type testLaneKey struct{}
@@ -37,6 +39,12 @@ func (s *synthStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
 	s.mu.Lock()
 	s.lanes[lane]++
 	s.mu.Unlock()
+	if strings.HasPrefix(lane, "ra/meta/") {
+		n := s.metaCur.Add(1)
+		defer s.metaCur.Add(-1)
+		for p := s.metaPeak.Load(); n > p && !s.metaPeak.CompareAndSwap(p, n); p = s.metaPeak.Load() {
+		}
+	}
 	f, ok := s.gen[sha]
 	if !ok {
 		return nil, os.ErrNotExist
@@ -164,11 +172,15 @@ func metaMount(t testing.TB, x *synthExt4) *Mount {
 	m.d.cfg.Lane = func(ctx context.Context, lane string) context.Context {
 		return context.WithValue(ctx, testLaneKey{}, lane)
 	}
-	m.d.metaSem = make(chan struct{}, metaSlots(64))
+	setGov(m, metaSlots(64))
 	// Before the temp dir goes: no prefetch or scan may still be writing.
 	t.Cleanup(func() {
 		m.d.cancel()
-		for len(m.d.metaSem) > 0 || m.meta.loading.Load() {
+		for {
+			_, in := m.d.gov.state()
+			if in == 0 && !m.meta.loading.Load() {
+				break
+			}
 			time.Sleep(time.Millisecond)
 		}
 	})
@@ -176,6 +188,16 @@ func metaMount(t testing.TB, x *synthExt4) *Mount {
 	m.ls.Store(&layerSet{active: ls.active, base: x.img})
 	return m
 }
+
+// setGov gives m's daemon a metadata prefetch governor of ceiling slots.
+func setGov(m *Mount, ceiling int) {
+	d := m.d
+	d.gov = newPrefetchGov(d.ctx, ceiling, func() bool { return d.commitPuts.Load() > 0 })
+	d.l1.onWrite = d.gov.observeWrite
+}
+
+// govIdle reports no metadata prefetch in flight or pending.
+func govIdle(m *Mount) bool { return m.d.gov.idle() }
 
 // inodeOff is the byte offset of inode i of group g.
 func (x *synthExt4) inodeOff(g, i int64) int64 {
@@ -198,7 +220,7 @@ func waitMeta(t testing.TB, what string, cond func() bool) {
 func TestMetaPrefetchFetchesNeighbours(t *testing.T) {
 	x := newSynthExt4(t, 8<<30, 1000, 0) // 64 groups
 	m := metaMount(t, x)
-	m.d.metaSem = make(chan struct{}, 64) // room for the whole window
+	setGov(m, 64) // room for the whole window
 	p := make([]byte, 4096)
 	// The first cold read loads the geometry.
 	if err := m.readAt(context.Background(), p, x.inodeOff(10, 0)); err != nil {
@@ -241,7 +263,7 @@ func TestMetaPrefetchFetchesNeighbours(t *testing.T) {
 	}
 }
 
-func TestMetaPrefetchYieldsToCommitsAndKnob(t *testing.T) {
+func TestMetaPrefetchKnob(t *testing.T) {
 	x := newSynthExt4(t, 4<<30, 100, 0)
 	m := metaMount(t, x)
 	p := make([]byte, 4096)
@@ -249,22 +271,12 @@ func TestMetaPrefetchYieldsToCommitsAndKnob(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitMeta(t, "the geometry", func() bool { mm := m.meta.cur.Load(); return mm != nil && mm.geom != nil })
-
-	m.d.commitUploads.Add(1)
-	before := x.store.gets.Load()
-	if err := m.readAt(context.Background(), p, x.inodeOff(10, 0)); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(20 * time.Millisecond)
-	if got := x.store.gets.Load() - before; got != 1 {
-		t.Fatalf("a cold read during a commit's upload cost %d store reads, want 1", got)
-	}
-	m.d.commitUploads.Add(-1)
+	waitMeta(t, "the first window", func() bool { return govIdle(m) })
 
 	old := metaPrefetchWindow
 	metaPrefetchWindow = 0
 	defer func() { metaPrefetchWindow = old }()
-	before = x.store.gets.Load()
+	before := x.store.gets.Load()
 	if err := m.readAt(context.Background(), p, x.inodeOff(20, 0)); err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +299,7 @@ func TestMetaPrefetchStaysInItsShare(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitMeta(t, "the geometry", func() bool { mm := m.meta.cur.Load(); return mm != nil && mm.geom != nil })
-	waitMeta(t, "the first window", func() bool { return len(m.d.metaSem) == 0 })
+	waitMeta(t, "the first window", func() bool { return govIdle(m) })
 	before := x.store.lane("ra/meta/")
 	if err := m.readAt(context.Background(), p, x.inodeOff(40, 5)); err != nil {
 		t.Fatal(err)
@@ -297,7 +309,7 @@ func TestMetaPrefetchStaysInItsShare(t *testing.T) {
 		t.Fatalf("%d metadata fetches in flight, want 1..16", n)
 	}
 	// A closed mount issues nothing more.
-	waitMeta(t, "the window", func() bool { return len(m.d.metaSem) == 0 })
+	waitMeta(t, "the window", func() bool { return govIdle(m) })
 	m.closed.Store(true)
 	before = x.store.lane("ra/meta/")
 	m.noteMetaMiss(x.metaBlock(30))

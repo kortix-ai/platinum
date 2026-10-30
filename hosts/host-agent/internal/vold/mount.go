@@ -646,9 +646,23 @@ func (m *Mount) readAt(ctx context.Context, p []byte, off int64) error {
 // "r/" (volimg.DemandLanePrefix): the store keeps slots for it that hedges,
 // commits and a lowered share cannot take.
 func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off int64) error {
-	miss, err := m.d.readBlock(m.d.format(m.d.lane(ctx, "r/"+m.key()), m.st.Policy.Format), m.org(), sha, p, off, m.st.Policy.L2)
+	puts, uploads := m.d.commitPuts.Load() > 0, m.d.commitUploads.Load() > 0
+	t0 := time.Now()
+	ctx = context.WithValue(m.d.format(m.d.lane(ctx, "r/"+m.key()), m.st.Policy.Format), demandKey{}, true)
+	miss, err := m.d.readBlock(ctx, m.org(), sha, p, off, m.st.Policy.L2)
 	if miss {
 		m.coldReads.Add(1)
+		if puts || uploads {
+			ms := time.Since(t0).Milliseconds()
+			if puts {
+				m.d.coldPuts.Add(1)
+				m.d.coldPutsMs.Add(ms)
+			}
+			if uploads {
+				m.d.coldUploads.Add(1)
+				m.d.coldUploadsMs.Add(ms)
+			}
+		}
 		m.noteMetaMiss(blk)
 	}
 	m.noteBaseRead(blk)

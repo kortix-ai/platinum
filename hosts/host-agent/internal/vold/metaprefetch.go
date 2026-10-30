@@ -15,13 +15,14 @@ package vold
 //   - a lane of its own ("ra/meta/<mount>"): not a demand lane, so it never
 //     takes the slots kept for guest reads, and the store serves it in turn
 //     with every other lane;
-//   - at most metaSlots fetches on the host at once (metaSem), a quarter of
-//     the store's request budget, so most of the store's slots stay for
-//     guest reads, commits and the other lanes; past it a miss prefetches
-//     nothing;
-//   - none while a commit uploads (commitUploads), as the write-behind does,
-//     none once the cache stops admitting blocks, and none once the mount
-//     closes.
+//   - at most metaSlots fetches on the host at once, a quarter of the
+//     store's request budget, so most of the store's slots stay for guest
+//     reads, commits and the other lanes; fewer while the store or the cache
+//     disk slows down, and a quarter of that while a commit puts to the
+//     store (the governor, governor.go). A window it refuses waits, the
+//     mount's latest one only, and goes out as slots free;
+//   - none once the cache stops admitting blocks, and none once the mount
+//     closes or its base changes.
 //
 // The geometry (superblock, descriptors: block 0 for any size a volume
 // has) is read once per base image, in the background. Directory blocks
@@ -35,7 +36,9 @@ import (
 	"errors"
 	"io/fs"
 	"log"
+	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -85,11 +88,24 @@ type metaState struct {
 	// dirCheck: when the mount last checked whether its inode tables are
 	// local (unix nanos), so a run of misses checks once a second.
 	dirCheck atomic.Int64
+
+	// pending is the window the governor refused, latest wins.
+	pmu     sync.Mutex
+	pending *metaWindow
+	// queued: the mount is in the governor's waiting list (prefetchGov.mu).
+	queued bool
+}
+
+// metaWindow is what is left of a refused prefetch window: image blocks of
+// base, in the order they are fetched.
+type metaWindow struct {
+	base *ImageMap
+	blks []int64
 }
 
 // noteMetaMiss runs after a cold base read of image block blk.
 func (m *Mount) noteMetaMiss(blk int64) {
-	if metaPrefetchWindow <= 0 || m.d.metaSem == nil || m.d.ctx.Err() != nil || m.closed.Load() {
+	if metaPrefetchWindow <= 0 || m.d.gov == nil || m.d.ctx.Err() != nil || m.closed.Load() {
 		return
 	}
 	ls := m.ls.Load()
@@ -119,54 +135,101 @@ func (m *Mount) noteMetaMiss(blk int64) {
 
 // prefetchMeta fetches the metadata blocks around blocks[i].
 func (m *Mount) prefetchMeta(base *ImageMap, blocks []int64, i int) {
-	org := m.org()
-	issue := func(j int) bool {
-		b := blocks[j]
-		if b >= int64(len(base.Blocks)) {
-			return true
-		}
-		sha := base.Blocks[b]
-		if sha.IsZero() {
-			return true
-		}
-		return m.d.prefetchMetaBlock(m, org, sha)
-	}
 	ahead, behind := metaPrefetchWindow, max(1, metaPrefetchWindow/4)
+	w := &metaWindow{base: base, blks: make([]int64, 0, ahead+behind)}
 	for k := 1; k <= ahead; k++ {
-		if m.d.commitUploads.Load() > 0 {
-			return
-		}
-		if j := i + k; j < len(blocks) && !issue(j) {
-			return
+		if j := i + k; j < len(blocks) {
+			w.blks = append(w.blks, blocks[j])
 		}
 		if k <= behind {
-			if j := i - k; j >= 0 && !issue(j) {
-				return
+			if j := i - k; j >= 0 {
+				w.blks = append(w.blks, blocks[j])
+			}
+		}
+	}
+	m.issueMeta(w, false)
+}
+
+// issueMeta issues w's blocks until the governor refuses one; the rest
+// becomes the mount's pending window (replacing an older one), drained as
+// slots free. A cache that stops admitting, a closed mount and a changed
+// base drop it.
+func (m *Mount) issueMeta(w *metaWindow, drained bool) {
+	org := m.org()
+	for n, b := range w.blks {
+		if m.closed.Load() || m.d.ctx.Err() != nil || m.ls.Load().base != w.base {
+			return
+		}
+		if b >= int64(len(w.base.Blocks)) {
+			continue
+		}
+		sha := w.base.Blocks[b]
+		if sha.IsZero() {
+			continue
+		}
+		switch m.d.prefetchMetaBlock(m, org, sha) {
+		case metaStop:
+			m.dropMetaWindow()
+			return
+		case metaBusy:
+			m.meta.pmu.Lock()
+			m.meta.pending = &metaWindow{base: w.base, blks: slices.Clone(w.blks[n:])}
+			m.meta.pmu.Unlock()
+			m.d.gov.deferMount(m)
+			return
+		case metaIssued:
+			if drained {
+				m.d.gov.drained.Add(1)
 			}
 		}
 	}
 }
 
-// prefetchMetaBlock fetches one block into L1 in the background. It reports
-// false when the host's metadata prefetch slots are all taken.
-func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha) bool {
+// drainMeta issues the mount's pending window, if it still applies.
+func (m *Mount) drainMeta() {
+	m.meta.pmu.Lock()
+	w := m.meta.pending
+	m.meta.pending = nil
+	m.meta.pmu.Unlock()
+	if w == nil {
+		return
+	}
+	m.issueMeta(w, true)
+}
+
+// dropMetaWindow forgets the mount's pending window.
+func (m *Mount) dropMetaWindow() {
+	m.meta.pmu.Lock()
+	m.meta.pending = nil
+	m.meta.pmu.Unlock()
+}
+
+// What prefetchMetaBlock did with a block.
+const (
+	metaLocal  = iota // already in the cache
+	metaIssued        // fetching it in the background
+	metaBusy          // the governor has no slot
+	metaStop          // the cache admits nothing
+)
+
+// prefetchMetaBlock fetches one block into L1 in the background.
+func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha) int {
 	h := sha.String()
 	if d.l1.Has(org, h) {
-		return true
+		return metaLocal
 	}
 	if !d.l1.admits() {
-		return false
+		return metaStop
 	}
-	select {
-	case d.metaSem <- struct{}{}:
-	default:
-		return false
+	if !d.gov.tryAcquire() {
+		return metaBusy
 	}
+	d.metaIssued.Add(1)
 	useL2 := m.st.Policy.L2
-	ctx := d.format(d.lane(d.ctx, "ra/meta/"+m.key()), m.st.Policy.Format)
+	ctx := withPrefetch(d.format(d.lane(d.ctx, "ra/meta/"+m.key()), m.st.Policy.Format))
 	go func() {
-		defer func() { <-d.metaSem }()
-		if m.closed.Load() || d.commitUploads.Load() > 0 {
+		defer d.gov.release()
+		if m.closed.Load() {
 			return
 		}
 		_ = safely(func() error {
@@ -184,24 +247,22 @@ func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha) bool {
 			return err
 		})
 	}()
-	return true
+	return metaIssued
 }
 
 // metaReader reads the base image through L1, in the mount's metadata lane.
-// A block it has to fetch takes a metaSem slot first, so the background
+// A block it has to fetch takes a governor slot first, so the background
 // reads stay inside the host's metadata prefetch bound. It stops once the
 // mount closes.
 func (m *Mount) metaReader(ctx context.Context, base *ImageMap) func(off int64, p []byte) error {
-	ctx = m.d.format(m.d.lane(ctx, "ra/meta/"+m.key()), m.st.Policy.Format)
+	ctx = withPrefetch(m.d.format(m.d.lane(ctx, "ra/meta/"+m.key()), m.st.Policy.Format))
 	org, useL2 := m.org(), m.st.Policy.L2
 	read := func(s Sha, p []byte, in int64) error {
-		if m.d.metaSem != nil && !m.d.l1.Has(org, s.String()) {
-			select {
-			case m.d.metaSem <- struct{}{}:
-				defer func() { <-m.d.metaSem }()
-			case <-ctx.Done():
-				return ctx.Err()
+		if m.d.gov != nil && !m.d.l1.Has(org, s.String()) {
+			if err := m.d.gov.acquire(ctx); err != nil {
+				return err
 			}
+			defer m.d.gov.release()
 		}
 		_, err := m.d.readBlock(ctx, org, s, p, in, useL2)
 		return err

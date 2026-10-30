@@ -47,8 +47,14 @@ type L1 struct {
 	clone func(dst, src *os.File, off, n int64) error
 	// extents, when set, replaces the FIEMAP count cloneWhole makes (tests).
 	extents func(f *os.File, off, n int64, max int) (int, error)
+	// onWrite, when set, is told how long each block file write took (the
+	// prefetch governor watches it).
+	onWrite func(time.Duration)
 
 	Hits, Misses, Fetches, Evictions, Refused atomic.Int64
+	// FirstHits counts the blocks a background fill stored (prefetchKey)
+	// that a read then used; EvictedUnhit those evicted before any read did.
+	FirstHits, EvictedUnhit atomic.Int64
 }
 
 type l1Entry struct {
@@ -58,6 +64,8 @@ type l1Entry struct {
 	f     *os.File
 	fdEl  *list.Element
 	since time.Time
+	// pf: stored by a background fill and not read since.
+	pf atomic.Bool
 }
 
 type l1Call struct {
@@ -133,7 +141,7 @@ func (l *L1) InsertDurable(org, sha string, raw []byte) error {
 		if err := writeFileSynced(p, raw); err != nil {
 			return err
 		}
-		l.adopt(key, int64(len(raw)))
+		l.adopt(key, int64(len(raw)), false)
 		l.maybeEvict()
 		return nil
 	}
@@ -226,10 +234,11 @@ func (l *L1) lookup(key string) *l1Entry {
 	if err != nil {
 		return nil
 	}
-	return l.adopt(key, info.Size())
+	return l.adopt(key, info.Size(), false)
 }
 
-func (l *L1) adopt(key string, size int64) *l1Entry {
+// adopt indexes a stored block; pf flags a new entry as a background fill's.
+func (l *L1) adopt(key string, size int64, pf bool) *l1Entry {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if e := l.entries[key]; e != nil {
@@ -237,10 +246,19 @@ func (l *L1) adopt(key string, size int64) *l1Entry {
 		return e
 	}
 	e := &l1Entry{key: key, size: size, since: time.Now()}
+	e.pf.Store(pf)
 	e.elem = l.lru.PushFront(e)
 	l.entries[key] = e
 	l.bytes += size
 	return e
+}
+
+// used notes a read of e: the first read outside a background fill of a
+// block one stored counts as its hit.
+func (l *L1) used(ctx context.Context, e *l1Entry) {
+	if e.pf.Load() && !isPrefetch(ctx) && e.pf.CompareAndSwap(true, false) {
+		l.FirstHits.Add(1)
+	}
 }
 
 // file returns an open fd for the entry.
@@ -308,6 +326,7 @@ func (l *L1) ReadAt(ctx context.Context, org, sha string, p []byte, off int64, f
 	if e := l.lookup(key); e != nil {
 		if err := l.readEntry(e, p, off); err == nil {
 			l.Hits.Add(1)
+			l.used(ctx, e)
 			return false, nil
 		} else if !os.IsNotExist(err) {
 			return false, err
@@ -327,6 +346,7 @@ func (l *L1) ReadAt(ctx context.Context, org, sha string, p []byte, off int64, f
 	if e == nil {
 		return true, fmt.Errorf("l1 %s: missing after fetch", key)
 	}
+	l.used(ctx, e) // a background fill's fetch this read joined
 	return true, l.readEntry(e, p, off)
 }
 
@@ -372,7 +392,7 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 		if len(raw) != BlockSize {
 			err = fmt.Errorf("block %s: %d bytes", sha, len(raw))
 		} else {
-			stored, err = l.insert(org, sha, raw)
+			stored, err = l.insertFill(org, sha, raw, isPrefetch(ctx))
 		}
 	}
 	if err == nil {
@@ -402,6 +422,11 @@ func (l *L1) Insert(org, sha string, raw []byte) error {
 
 // insert is Insert reporting whether the block is now in the cache.
 func (l *L1) insert(org, sha string, raw []byte) (bool, error) {
+	return l.insertFill(org, sha, raw, false)
+}
+
+// insertFill is insert, flagging the new entry as a background fill's (pf).
+func (l *L1) insertFill(org, sha string, raw []byte, pf bool) (bool, error) {
 	key := l1Key(org, sha)
 	if l.lookup(key) != nil {
 		return true, nil
@@ -414,7 +439,8 @@ func (l *L1) insert(org, sha string, raw []byte) (bool, error) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return false, err
 	}
-	tmp := fmt.Sprintf("%s.tmp.%d", p, time.Now().UnixNano())
+	t0 := time.Now()
+	tmp := fmt.Sprintf("%s.tmp.%d", p, t0.UnixNano())
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		_ = os.Remove(tmp)
 		return false, err
@@ -423,7 +449,8 @@ func (l *L1) insert(org, sha string, raw []byte) (bool, error) {
 		_ = os.Remove(tmp)
 		return false, err
 	}
-	l.adopt(key, int64(len(raw)))
+	l.wrote(time.Since(t0))
+	l.adopt(key, int64(len(raw)), pf)
 	l.maybeEvict()
 	return true, nil
 }
@@ -450,15 +477,29 @@ func (l *L1) removeLocked(key string) *l1Entry {
 	return e
 }
 
+func (l *L1) wrote(d time.Duration) {
+	if l.onWrite != nil {
+		l.onWrite(d)
+	}
+}
+
 // Evict removes one block unless it is pinned, and reports whether it did.
 func (l *L1) Evict(org, sha string) bool {
 	key := l1Key(org, sha)
 	l.mu.Lock()
-	if l.pinned[key] > 0 || l.removeLocked(key) == nil {
+	var e *l1Entry
+	if l.pinned[key] > 0 {
+		l.mu.Unlock()
+		return false
+	}
+	if e = l.removeLocked(key); e == nil {
 		l.mu.Unlock()
 		return false
 	}
 	l.mu.Unlock()
+	if e.pf.Load() {
+		l.EvictedUnhit.Add(1)
+	}
 	if err := os.Remove(l.path(key)); err != nil && !os.IsNotExist(err) {
 		log.Printf("[vold] l1 evict %s: %v", key, err)
 	}
@@ -521,7 +562,7 @@ func (l *L1) maybeEvict() {
 func (l *L1) EvictTo(target int64) int64 {
 	var victims []string
 	l.mu.Lock()
-	var freed int64
+	var freed, unhit int64
 	for el := l.lru.Back(); l.bytes > target && el != nil; {
 		e := el.Value.(*l1Entry)
 		el = el.Prev()
@@ -531,8 +572,12 @@ func (l *L1) EvictTo(target int64) int64 {
 		l.removeLocked(e.key)
 		victims = append(victims, e.key)
 		freed += e.size
+		if e.pf.Load() {
+			unhit++
+		}
 	}
 	l.mu.Unlock()
+	l.EvictedUnhit.Add(unhit)
 	for _, k := range victims {
 		if err := os.Remove(l.path(k)); err != nil && !os.IsNotExist(err) {
 			log.Printf("[vold] l1 evict %s: %v", k, err)

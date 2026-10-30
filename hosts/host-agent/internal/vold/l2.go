@@ -495,7 +495,17 @@ func (d *Daemon) fetch(ctx context.Context, org, sha string, useL2 bool) ([]byte
 		if d.cfg.Store == nil {
 			return nil, ErrStoreDisabled
 		}
-		return d.cfg.Store.Get(c, org, sha)
+		if c.Value(demandKey{}) == nil {
+			return d.cfg.Store.Get(c, org, sha)
+		}
+		// A guest's own read: the prefetch governor backs off when these
+		// slow down.
+		t0 := time.Now()
+		b, err := d.cfg.Store.Get(c, org, sha)
+		if err == nil {
+			d.gov.observeFetch(time.Since(t0))
+		}
+		return b, err
 	}
 	get := s3
 	if useL2 && d.l2.c != nil {

@@ -274,7 +274,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ms = append(ms, mi)
 		}
 		writeJSON(w, 200, map[string]any{"l1Bytes": s.d.l1.Bytes(), "l1MaxBytes": s.d.l1.Max(), "l1PinnedBytes": s.d.l1.PinnedBytes(),
-			"overlayBytes": overlay, "mounts": ms})
+			"overlayBytes": overlay, "prefetch": s.d.PrefetchStats(), "mounts": ms})
 	case p == "s3share" && r.Method == http.MethodPost:
 		// The host-agent lowers the daemon's share of the host's S3 request
 		// budget while deadline-bound snapshot and archive uploads run.
@@ -855,11 +855,12 @@ func (c *Client) closeFull(ctx context.Context, req genReq, id string) (CloseRes
 
 // Stats is the daemon's overview.
 type Stats struct {
-	L1Bytes       int64       `json:"l1Bytes"`
-	L1MaxBytes    int64       `json:"l1MaxBytes"`
-	L1PinnedBytes int64       `json:"l1PinnedBytes"`
-	OverlayBytes  int64       `json:"overlayBytes"`
-	Mounts        []MountInfo `json:"mounts"`
+	L1Bytes       int64         `json:"l1Bytes"`
+	L1MaxBytes    int64         `json:"l1MaxBytes"`
+	L1PinnedBytes int64         `json:"l1PinnedBytes"`
+	OverlayBytes  int64         `json:"overlayBytes"`
+	Prefetch      PrefetchStats `json:"prefetch"`
+	Mounts        []MountInfo   `json:"mounts"`
 }
 
 // Stats reports the L1 size and every mount.

@@ -240,7 +240,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 						skip.Add(1)
 						continue
 					}
-					raw, err := d.l1.Ensure(lctx, req.OrgID, h, func(c context.Context) ([]byte, error) {
+					raw, err := d.l1.Ensure(withPrefetch(lctx), req.OrgID, h, func(c context.Context) ([]byte, error) {
 						b, err := d.fetch(c, req.OrgID, h, req.L2)
 						if err != nil && !req.L2 && errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
 							// A fast-acked block is on the L2 before it is in S3.
@@ -321,7 +321,7 @@ func (d *Daemon) prewarmDrop(ctx context.Context, req PrewarmReq) (PrewarmResult
 // readImage reads p at off of the image through L1 (fetching what is
 // missing): the metadata the prewarm orders by.
 func (d *Daemon) readImage(ctx context.Context, req PrewarmReq, m *ImageMap, off int64, p []byte) error {
-	lctx := d.lane(ctx, "pw/"+req.VolumeID)
+	lctx := withPrefetch(d.lane(ctx, "pw/"+req.VolumeID))
 	for len(p) > 0 {
 		blk := off / BlockSize
 		if blk >= int64(len(m.Blocks)) {
