@@ -91,7 +91,13 @@ async function resize(id: string, body: Record<string, number>) {
 }
 async function row(id: string) {
   const r = await j(`/v1/sandboxes/${id}`);
-  return { state: r.body?.state, cpu: Number(r.body?.cpu), ram: Number(r.body?.ramMb ?? r.body?.ram_mb), live: r.body?.live_resize ?? null, hostId: r.body?.hostId ?? r.body?.host_id };
+  return {
+    state: r.body?.state, cpu: Number(r.body?.cpu), ram: Number(r.body?.ramMb ?? r.body?.ram_mb),
+    live: r.body?.live_resize ?? null, hostId: r.body?.hostId ?? r.body?.host_id,
+    // The host's own report (what the VM can do), before the API holds it to
+    // the org's caps for `live_resize`. An admin key is not held to them.
+    hostRange: r.body?.metadata?.liveResizeRange ?? null,
+  };
 }
 async function hostAlloc(hostId: string): Promise<{ cpu: number; ram: number } | null> {
   const r = await j('/internal/admin/hosts.json').catch(() => null);
@@ -141,12 +147,13 @@ async function main() {
   ok(g.nproc === CPU0, `guest has ${CPU0} CPU`, `nproc=${g.nproc}`);
   ok(g.memTotalMb > RAM0 * 0.95 && g.memTotalMb <= RAM0, `guest has the ${RAM0} MB asked for`, `MemTotal=${g.memTotalMb} MB`);
   // The range arrives with the host's next resStats heartbeat (30 s).
-  let live: any = null;
-  for (let i = 0; i < 25 && !live; i++) { live = (await row(id)).live; if (!live) await sleep(3000); }
+  let live: any = null, hostRange: any = null;
+  for (let i = 0; i < 25 && !live; i++) { ({ live, hostRange } = await row(id)); if (!live) await sleep(3000); }
   ok(live?.supported === true, 'the API shows its live range', JSON.stringify(live));
-  const floor = Number(live?.min_ram_mb ?? Math.max(2048, RAM0 / 4));
-  const ceil = Number(live?.max_ram_mb ?? RAM0 * 2);
-  const maxCpu = Number(live?.max_cpu ?? CPU0 * 2);
+  // The VM's own limits drive the run (an admin key may go past the org caps).
+  const floor = Number(hostRange?.minRamMb ?? live?.min_ram_mb ?? Math.max(2048, RAM0 / 4));
+  const ceil = Number(hostRange?.maxRamMb ?? live?.max_ram_mb ?? RAM0 * 2);
+  const maxCpu = Number(hostRange?.maxCpu ?? live?.max_cpu ?? CPU0 * 2);
   note(`range: 1..${maxCpu} vCPU, ${floor}..${ceil} MB`);
   ok(floor < RAM0 && ceil > RAM0, 'room both ways (floor below, ceiling above the boot size)');
 
