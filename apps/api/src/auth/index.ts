@@ -396,6 +396,13 @@ export const auth = betterAuth({
     // a tier-ladder signal, never a sign-in gate.
     autoSignInAfterVerification: false,
 
+    // The link goes out with the sign-up, not only when the user finds the
+    // Billing strip's button. With it off, the first outside signup on prod
+    // (2026-10-30) never got a link and stayed on Tier 0. One mail per new
+    // address (a second sign-up with it fails), behind the sign-up limits in
+    // verifyEmailGate.ts. The link returns to callbackURL from the sign-up body.
+    sendOnSignUp: true,
+
     // Sender for POST /api/auth/send-verification-email. Without this key the
     // endpoint 400s with VERIFICATION_EMAIL_NOT_ENABLED and nobody can ever
     // verify. Registered unconditionally rather than behind emailEnabled():

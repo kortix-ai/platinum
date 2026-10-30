@@ -29,6 +29,9 @@ import LaunchPane from './_launch/launch-pane';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
 const h = React.createElement as any;
+// Where an email-verification link returns: absolute and fragment-free (the
+// relative-callback allowlist has no '#'; see sendVerification below).
+const verifyReturnUrl = () => `${location.origin}/dashboard?verified=1&tab=billing`;
 // Fired on window when the org's balance changes in this tab (a redeemed promo),
 // so the out-of-credits banner re-reads it instead of waiting for its poll.
 const BALANCE_CHANGED = 'pt:balance-changed';
@@ -1651,7 +1654,11 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
     try {
       // Name is optional in the form but required by the sign-up endpoint (a
       // missing one is a 400), so a blank one falls back to the email's local part.
-      const body = mode === 'signup' ? { email, password, name: name.trim() || email.split('@')[0] } : { email, password };
+      // The API mails the verification link with the sign-up; callbackURL is
+      // where that link returns, the same place the Billing strip's resend uses.
+      const body = mode === 'signup'
+        ? { email, password, name: name.trim() || email.split('@')[0], callbackURL: verifyReturnUrl() }
+        : { email, password };
       const r = await fetch(API + '/api/auth/' + path, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -6663,7 +6670,7 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           email,
-          callbackURL: `${location.origin}/dashboard?verified=1&tab=billing`,
+          callbackURL: verifyReturnUrl(),
         }),
       });
       if (r.ok) {
@@ -6725,7 +6732,9 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
       acct?.trial_on_verify_usd > 0 ? `Verify your email to get $${acct.trial_on_verify_usd} of free credit.` : 'Verify your email address.',
       // Kept short on purpose: the strip is one flex row that wraps, and a longer
       // sentence pushes the button onto its own line at ordinary widths.
-      'We’ll send a link to ' + (me?.user?.email || 'your address') + '. One click confirms it.',
+      // Sign-up mails the first link; accounts older than that have none yet,
+      // so the copy does not claim one was sent.
+      'One click on the emailed link confirms ' + (me?.user?.email || 'your address') + '.',
       // No mail provider on this deployment means the button would return 200 and
       // deliver nothing, which is exactly the CTA-you-cannot-complete this
       // component refuses to render. State the reason instead of offering it.
