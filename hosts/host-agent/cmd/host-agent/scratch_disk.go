@@ -269,11 +269,32 @@ func scratchDiskSpec(sandboxID string, queues int) string {
 	}
 	// The scratch image lives outside the jail; CH (PT_CH_UID user) opens it.
 	chownForCH(path)
+	openScratchDirForCH()
 	if queues < 1 {
 		queues = 1
 	}
 	return fmt.Sprintf("path=%s,readonly=off,image_type=raw,num_queues=%d,queue_size=256,id=%s,serial=%s",
 		path, queues, scratchCHID, scratchSerial)
+}
+
+// openScratchDirForCH lets the PT_CH_UID user reach its image: scratch/ is made
+// 0700 root, so a non-root CH got EACCES opening a file it owned, and the box
+// could not boot (prod 2026-10-30). The dir goes to the CH user's primary group
+// at 0710: traverse only, no listing; every image inside stays 0600 to its CH.
+// Under PT_CH_UID_PER_VM each launch gets its own traverse ACL entry instead
+// (chPerVMPrepareLaunch); PT_CH_UID unset leaves it as it is.
+func openScratchDirForCH() {
+	if chPerVMEnabled() {
+		return
+	}
+	_, gid, ok := chUIDForDrop()
+	if !ok {
+		return
+	}
+	dir := scratchDir()
+	if chLchown(dir, 0, gid) == nil {
+		_ = os.Chmod(dir, 0o710)
+	}
 }
 
 // scratchAfterBoot formats (a fresh disk) and mounts the scratch disk at

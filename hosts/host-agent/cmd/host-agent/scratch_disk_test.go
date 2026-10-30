@@ -188,6 +188,47 @@ func TestScratchDiskSpecOnlyWhenTheFileExistsAndNamedBySerial(t *testing.T) {
 	}
 }
 
+// scratch/ is made 0700 root. Under PT_CH_UID the CH user owned its image but
+// could not traverse the dir to open it: EACCES, no boot (prod 2026-10-30). The
+// spec hands the dir to the CH user's group, traverse only; unset leaves it.
+func TestScratchDiskSpecLetsTheCHUserTraverseTheScratchDir(t *testing.T) {
+	withScratchRoot(t)
+	const id = "sbx_SCRATCHD"
+	if _, err := scratchPrepare(id, &scratchSpec{SizeGb: 1}); err != nil {
+		t.Fatal(err)
+	}
+	mode := func() os.FileMode {
+		fi, err := os.Stat(scratchDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Mode().Perm()
+	}
+	t.Setenv(chUIDEnv, "")
+	if scratchDiskSpec(id, 1) == "" || mode() != 0o700 {
+		t.Fatalf("PT_CH_UID unset: scratch dir %o, want it left 0700", mode())
+	}
+
+	pinCHUID(t)
+	var calls [][3]any
+	prev := chLchown
+	chLchown = func(p string, u, g int) error { calls = append(calls, [3]any{p, u, g}); return nil }
+	t.Cleanup(func() { chLchown = prev })
+	if scratchDiskSpec(id, 1) == "" {
+		t.Fatal("no spec for an existing scratch file")
+	}
+	if mode() != 0o710 {
+		t.Fatalf("scratch dir %o, want 0710 (CH group may traverse, not list)", mode())
+	}
+	want := [3]any{scratchDir(), 0, 421}
+	for _, c := range calls {
+		if c == want {
+			return
+		}
+	}
+	t.Fatalf("scratch dir not handed to the CH user's group: %v", calls)
+}
+
 // isVolSerialShape mirrors the guest's volume serial check (invm-agent
 // vol.go isVolSerial: pv… serials).
 func isVolSerialShape(s string) bool { return strings.HasPrefix(s, "pv") }
