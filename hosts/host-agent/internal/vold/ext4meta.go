@@ -55,12 +55,13 @@ type ext4Group struct {
 // ext4Geom is a filesystem's layout as its superblock and group descriptors
 // give it.
 type ext4Geom struct {
-	size      int64 // image bytes
-	bs        int64 // filesystem block size
-	inodeSize int64
-	gdtOff    int64
-	gdtLen    int64
-	groups    []ext4Group
+	size           int64 // image bytes
+	bs             int64 // filesystem block size
+	inodeSize      int64
+	inodesPerGroup int64
+	gdtOff         int64
+	gdtLen         int64
+	groups         []ext4Group
 }
 
 // readExt4Geom parses the superblock and the descriptor table. read reads
@@ -115,7 +116,7 @@ func readExt4Geom(read func(off int64, p []byte) error, size int64) (*ext4Geom, 
 	if ic := int64(le32(sb, 0x00)); ic != groups*inodesPerGroup {
 		return nil, fmt.Errorf("ext4: inode count %d is not %d groups of %d", ic, groups, inodesPerGroup)
 	}
-	g := &ext4Geom{size: size, bs: bs, inodeSize: inodeSize, gdtOff: (first + 1) * bs, gdtLen: groups * descSize}
+	g := &ext4Geom{size: size, bs: bs, inodeSize: inodeSize, inodesPerGroup: inodesPerGroup, gdtOff: (first + 1) * bs, gdtLen: groups * descSize}
 	if g.gdtOff+g.gdtLen > size {
 		return nil, fmt.Errorf("ext4: descriptors past the image")
 	}
