@@ -118,3 +118,19 @@ test('a cell can be created before any template has loaded', async () => {
   expect(f.posts).toHaveLength(1);
   expect(f.posts[0].runtime).toBe('cell');
 });
+
+test('a create refused for credit points at Billing', async () => {
+  const f = await open({
+    apiPost: async () => { const e = new Error('insufficient credits — add credits to create sandboxes'); e.body = { code: 'insufficient_credits' }; throw e; },
+  });
+  await f.create();
+  expect(f.text()).toContain('insufficient credits');
+  expect(f.text()).toContain('Open Billing');
+});
+
+test('any other refusal shows no Billing link', async () => {
+  const f = await open({ apiPost: async () => { const e = new Error('template not ready'); e.body = { code: 'conflict' }; throw e; } });
+  await f.create();
+  expect(f.text()).toContain('template not ready');
+  expect(f.text()).not.toContain('Open Billing');
+});

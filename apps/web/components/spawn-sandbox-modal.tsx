@@ -220,6 +220,9 @@ export function SpawnSandboxModal({
 
   const [busy, setBusy] = useState(false);
   const [err,  setErr]  = useState('');
+  // The create was refused for credit (402 insufficient_credits): the way on is
+  // Billing, where credit is added and a pending signup trial is offered.
+  const [noCredit, setNoCredit] = useState(false);
 
   // Only runtimes a sandbox can be created with. A planned one has no backend
   // yet (create answers 501), so offering it offers an error.
@@ -348,6 +351,7 @@ export function SpawnSandboxModal({
 
   const submit = async () => {
     setErr('');
+    setNoCredit(false);
     let env: any, metadata: any;
     if (envMode === 'table') {
       const obj = pairsToObj(envPairs);
@@ -395,6 +399,7 @@ export function SpawnSandboxModal({
       onClose?.();
     } catch (e: any) {
       setErr(e?.message ? String(e.message) : String(e));
+      setNoCredit(e?.body?.code === 'insufficient_credits');
     } finally {
       setBusy(false);
     }
@@ -453,7 +458,12 @@ export function SpawnSandboxModal({
       // 402) is visible immediately, not hidden below the fold past the form.
       err && h('div', {
         className: 'border border-red-900/60 bg-red-950/20 text-red-300 text-[11px] px-3 py-2',
-      }, err),
+      }, err,
+        noCredit && h('a', {
+          href: '#billing', onClick: () => onClose?.(),
+          className: 'ml-2 underline text-red-200 hover:text-red-100 whitespace-nowrap',
+        }, 'Open Billing'),
+      ),
 
       // ── 0. Name (optional) ───────────────────────────────────────────────
       h('label', { className: 'flex flex-col gap-1' },
