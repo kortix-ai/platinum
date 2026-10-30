@@ -19,10 +19,10 @@ on:
         description: 'Optional end of the previous-boot window, e.g. "2026-09-24 16:00" (UTC)'
         required: false
       sandbox:
-        description: 'Optional sandbox id: prints its host-agent journal (since/until window, current boot) and its CH log'
+        description: 'Optional sandbox id: prints its host-agent journal (since/until window, else the last 24 h) and its CH log. Put its host in hosts: each host scans ~15-40 s'
         required: false
       mount:
-        description: 'Optional volume mount id (vm_...): prints the journal lines naming it (vold logs by mount) and what of it is on disk'
+        description: 'Optional volume mount id (vm_...): prints the journal lines naming it (since/until window, else the last 24 h) and what of it is on disk'
         required: false
 
 concurrency:
@@ -86,9 +86,12 @@ jobs:
             echo "::error::sandbox must look like sbx_01M35FNMKP7XKAHFP9N3P6SW4S"; exit 1; }
           [ -z "$MOUNT_INPUT" ] || [[ "$MOUNT_INPUT" =~ ^vm_[0-9A-Za-z]{26}$ ]] || {
             echo "::error::mount must look like vm_01M5SP9BXZ38WFSJC5M2YXZN9G"; exit 1; }
-          for host in $HOSTS_INPUT; do
-            echo "::group::host $host"
-            ssh -o ConnectTimeout=10 "$host" "PT_SINCE='$SINCE_INPUT' PT_UNTIL='$UNTIL_INPUT' PT_SANDBOX='$SANDBOX_INPUT' PT_MOUNT='$MOUNT_INPUT' bash -s" <<'REMOTE'
+          # The runner is itself a Platinum sandbox (CI_RUNNER_DEPLOY), and a guest
+          # cannot reach its own host's port 22: that host times out. One host
+          # must not end the run, so every host is tried, and the ones that fail
+          # are retried through a host that answered.
+          script="$RUNNER_TEMP/host-diagnostics.sh"
+          cat > "$script" <<'REMOTE'
           set -uo pipefail
           window=()
           [ -n "${PT_SINCE:-}" ] && window+=(--since "$PT_SINCE")
@@ -133,17 +136,23 @@ jobs:
           # line of the kernel log, and the filter matched a unit named
           # *juicefs-health* on "fuse", so the tail was nine days of noise.
           echo "hung_task_timeout_secs=$(cat /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null)"
+          # The previous boot can hold weeks of journal. Read it from its end
+          # (-n seeks there) or within the window: read forward, every host hit
+          # the 30 s timeout and printed the boot's early lines as its "last"
+          # ones (51.158.248.125, 2026-10-30: 8 days before the reboot).
+          scan=(-n 20000) last=(-n 60)
+          [ ${#window[@]} -eq 0 ] || { scan=("${window[@]}"); last=("${window[@]}"); }
           echo "previous_boot_kernel:"
-          sudo timeout 30 journalctl -k -b -1 "${window[@]}" -o short-iso --no-pager 2>/dev/null \
+          sudo timeout 30 journalctl -k -b -1 "${scan[@]}" -o short-iso --no-pager 2>/dev/null \
             | grep -vE 'kernel: (audit|kauditd)' \
             | grep -Ei -A12 'blocked for more than|hung_task|I/O error|nvme|blk_update_request|EXT4-fs (error|warning)|XFS|Buffer I/O|reset controller|fuse:|out of memory|oom-kill|soft lockup|rcu.*stall' \
             | tail -n 200 || true
           echo "previous_boot_host_agent_errors:"
-          sudo timeout 30 journalctl -u platinum-host-agent -b -1 -o short-iso --no-pager 2>/dev/null \
+          sudo timeout 30 journalctl -u platinum-host-agent -b -1 "${scan[@]}" -o short-iso --no-pager 2>/dev/null \
             | grep -Ei 'panic|fatal|error|timeout|timed out|stuck|blocked|deadline|refused|lost' \
             | tail -n 60 || true
           echo "previous_boot_host_agent_last_lines:"
-          sudo timeout 30 journalctl -u platinum-host-agent -b -1 "${window[@]}" -o short-iso --no-pager 2>/dev/null | tail -n 60 || true
+          sudo timeout 30 journalctl -u platinum-host-agent -b -1 "${last[@]}" -o short-iso --no-pager 2>/dev/null | tail -n 60 || true
           echo "juicefs_mount_log_tail:"
           sudo timeout 10 sh -c 'tail -n 40 /var/lib/platinum/juicefs/log/*/mount.log' 2>/dev/null || true
 
@@ -177,9 +186,15 @@ jobs:
           # answered (the reconciler's "stuck starting, guest dead" records no
           # host event). The host-agent names the sandbox on every line it logs
           # about it; CH writes its own log into the jail dir.
+          # Without a window, the last 24 h. The agent's journal spans every
+          # boot (3.9 GB on 51.158.248.125); read forward from its start, the
+          # 60 s timeout ended among weeks-old lines and printed nothing for a
+          # sandbox the agent had logged 35 times (2026-10-30). 24 h is ~15 s.
+          recent=(--since -24h)
+          [ ${#window[@]} -eq 0 ] || recent=("${window[@]}")
           if [ -n "${PT_SANDBOX:-}" ]; then
-            echo "sandbox_journal $PT_SANDBOX:"
-            sudo timeout 60 journalctl -u platinum-host-agent "${window[@]}" -o short-iso --no-pager 2>/dev/null \
+            echo "sandbox_journal $PT_SANDBOX ${recent[*]}:"
+            sudo timeout 60 journalctl -u platinum-host-agent "${recent[@]}" -o short-iso --no-pager 2>/dev/null \
               | grep -F "$PT_SANDBOX" | tail -n 250 || true
             jail="$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tr -d '"')"
             jail="${jail:-/var/platinum/data}/vms/$PT_SANDBOX"
@@ -195,8 +210,8 @@ jobs:
           # keeps its overlays under <data root>/vol/mounts/<id>/g<gen>
           # (a retired generation is renamed *.retired.* before it goes).
           if [ -n "${PT_MOUNT:-}" ]; then
-            echo "mount_journal $PT_MOUNT:"
-            sudo timeout 60 journalctl -u platinum-host-agent "${window[@]}" -o short-iso --no-pager 2>/dev/null \
+            echo "mount_journal $PT_MOUNT ${recent[*]}:"
+            sudo timeout 60 journalctl -u platinum-host-agent "${recent[@]}" -o short-iso --no-pager 2>/dev/null \
               | grep -F "$PT_MOUNT" | tail -n 250 || true
             root="$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tr -d '"')"
             root="${root:-/var/platinum/data}/vol/mounts"
@@ -205,8 +220,33 @@ jobs:
             sudo timeout 60 du -sh "$root/$PT_MOUNT" 2>&1 || true
           fi
           REMOTE
+          inspect() {
+            local host=$1; shift
+            ssh -o ConnectTimeout=10 "$@" "$host" \
+              "PT_SINCE='$SINCE_INPUT' PT_UNTIL='$UNTIL_INPUT' PT_SANDBOX='$SANDBOX_INPUT' PT_MOUNT='$MOUNT_INPUT' bash -s" < "$script"
+          }
+          jump="" retry="" failed=""
+          for host in $HOSTS_INPUT; do
+            echo "::group::host $host"
+            rc=0; inspect "$host" || rc=$?
             echo "::endgroup::"
+            if [ "$rc" = 0 ]; then jump=${jump:-$host}
+            elif [ "$rc" = 255 ]; then retry="$retry $host"
+            else failed="$failed $host"; fi
           done
+          for host in $retry; do
+            echo "::group::host $host (through $jump)"
+            rc=1
+            if [ -n "$jump" ]; then
+              # Its key scan timed out from here too; take it from the jump host.
+              grep -q "^$host " ~/.ssh/known_hosts 2>/dev/null \
+                || ssh -o ConnectTimeout=10 "$jump" "ssh-keyscan -T 10 -t ed25519 $host" 2>/dev/null >> ~/.ssh/known_hosts || true
+              rc=0; inspect "$host" -J "$jump" || rc=$?
+            fi
+            echo "::endgroup::"
+            [ "$rc" = 0 ] || failed="$failed $host"
+          done
+          [ -z "$failed" ] || { echo "::error::host diagnostics failed on:$failed"; exit 1; }
 
   inspect-control-plane:
     runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
@@ -250,13 +290,23 @@ jobs:
         env:
           CONTROL_PLANE_HOSTS: ${{ vars.CP_HOSTS }}
         run: |
+          failed=""
           for pair in $CONTROL_PLANE_HOSTS; do
             alias="${pair%%=*}"
             echo "::group::control plane $alias"
-            ssh -o ConnectTimeout=10 "$alias" 'bash -s' <<'REMOTE'
+            ssh -o ConnectTimeout=10 "$alias" 'bash -s' <<'REMOTE' || failed="$failed $alias"
           set -euo pipefail
-          database_url=$(sudo grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
+          # The DATABASE_URL the CP service runs with: node.env and the active
+          # colour's env override /etc/platinum.env (on the US CP that file still
+          # names the EU database).
+          database_url=""
+          for f in /etc/platinum.env /etc/platinum/node.env "/etc/platinum/cp-$(cat /etc/platinum/cp-active 2>/dev/null).env"; do
+            v=$(sudo grep -m1 '^DATABASE_URL=' "$f" 2>/dev/null | cut -d= -f2- | tr -d '"') || true
+            [ -z "$v" ] || database_url=$v
+          done
           [ -n "$database_url" ] || { echo 'DATABASE_URL is unavailable'; exit 1; }
+          # PlanetScale wants a verified chain; psql looks for ~/.postgresql/root.crt.
+          [ -n "${PGSSLROOTCERT:-}" ] || [ -f ~/.postgresql/root.crt ] || export PGSSLROOTCERT=system
           psql "$database_url" -X -v ON_ERROR_STOP=1 -P pager=off -c \
             "select id, public_ip, region, zone, state, secret_policy_v, last_heartbeat, agent_version, proxy_reachable,
                     cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
@@ -269,3 +319,4 @@ jobs:
           REMOTE
             echo "::endgroup::"
           done
+          [ -z "$failed" ] || { echo "::error::control-plane diagnostics failed on:$failed"; exit 1; }
