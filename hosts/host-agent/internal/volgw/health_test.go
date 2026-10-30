@@ -52,8 +52,10 @@ func TestLockStateNamesTheHolderAndItsWaiters(t *testing.T) {
 	waited := make(chan struct{})
 	go func() {
 		unlock := g.lock("vol", "write")
-		close(waited)
+		// Signal only once the write has let go: closing first let the check
+		// below see the lock still held by the write (Dev CP deploy, 2026-10-30).
 		unlock()
+		close(waited)
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for g.LockState("vol", time.Now()).Waiters != 1 {
