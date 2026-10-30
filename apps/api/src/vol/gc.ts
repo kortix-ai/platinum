@@ -526,7 +526,9 @@ function sweepDb(): typeof db {
   return sweepClient;
 }
 
-export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number };
+export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
+/** What one call's walk and recipe resolve read. */
+export type SweepWalkStats = { rootReads: number; mapReads: number; reachHits: number; recipeReads: number; recipeListed: number; wholeBlocks: number; cblkRecords: number; resolveMs: number; peakReachBytes: number };
 
 export { trashAction };
 
@@ -814,6 +816,9 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
     if (Number(stuck?.n ?? 0) > 0) throw new SweepAbort(`${stuck.n} commit(s) have held inline metadata unflushed for over an hour`);
     const out = await sweepSharded(io, { now, trashMs, dryRun: opts.dryRun, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs });
     Object.assign(res, { live: out.live, listed: out.listed, quarantined: out.quarantined, skippedRelive: out.skippedRelive, trashDeleted: out.trashDeleted, trashRestored: out.trashRestored });
+    const walk: SweepWalkStats = { rootReads: out.rootReads, mapReads: out.mapReads, reachHits: out.reachHits, recipeReads: out.recipeReads, recipeListed: out.recipeListed, wholeBlocks: out.wholeBlocks, cblkRecords: out.cblkRecords, resolveMs: out.resolveMs, peakReachBytes: out.peakReachBytes };
+    res.walk = walk;
+    console.log(`[vol-gc] sweep ${org} walk: roots=${walk.rootReads} maps=${walk.mapReads} reach_hits=${walk.reachHits} recipes_listed=${walk.recipeListed} recipe_reads=${walk.recipeReads} whole_blocks=${walk.wholeBlocks} cblk=${walk.cblkRecords} resolve_ms=${walk.resolveMs} peak_reach_bytes=${walk.peakReachBytes}`);
     if (out.resumed) res.resumed = true;
     if (out.deletedMissing) {
       res.deletedMissing = out.deletedMissing;

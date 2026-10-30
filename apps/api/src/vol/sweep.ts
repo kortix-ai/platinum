@@ -21,6 +21,19 @@
 // lost any is walked again from scratch. A record that is missing, torn or of
 // another version is ignored and the volume walked.
 //
+// Format 2 splits what a volume reaches from where its blocks are stored. A
+// block's recipe (the packs holding it) is mutable: a later commit of the same
+// block may store it again over other packs. So a record holds only the
+// immutable shas (pages, segments, blocks), and every call resolves the packs
+// afresh: each block a chunked volume reaches is also written to a block
+// spill that no shard filter touches, and after the walk that spill is joined,
+// one sha prefix at a time, against a listing of recipes/ and trash/recipes/.
+// Only a block with a listed recipe is read; a block stored whole costs
+// nothing. Each pack is then spilled to the pass of its OWN shard, owned by
+// the oldest chunked volume reaching a block that names it. A recipe written
+// after the listing names only packs written or claimed with it, younger than
+// the trash window, so a call never loses a pack to a recipe it did not list.
+//
 // Every rule of the whole-org sweep holds per shard: an object is a candidate
 // only when unreferenced, older than the trash window and older than the oldest
 // active intent; it is copied to trash and the original is deleted only if its
@@ -41,7 +54,7 @@ export class SweepAbort extends Error {}
 /** Prefixed to a deleted volume's age key: sorts after every live one, so a live volume always owns what it shares. */
 const DELETED_RANK = '~';
 
-export type SweepListed = { key: string; size: number; mtimeMs: number };
+export type SweepListed = { key: string; size: number; mtimeMs: number; etag?: string };
 export type SweepVolume = {
   id: string;
   /** Sorts oldest first; billing charges a shared object to the smallest (live volumes first). */
@@ -50,11 +63,12 @@ export type SweepVolume = {
   /**
    * Format 2 (vol_format >= 2): its blocks may be recipes, whose packs it
    * reaches too. A recipe is keyed by its block's sha but a later commit of
-   * the same block may store it again with other packs, so what such a
-   * volume reaches is never taken from a recorded reach: it is walked, and
-   * its recipes read, every run. Every pack a recipe written since the last
-   * run names is younger than the trash window (written, or claimed, with
-   * that recipe), so a run never loses one to a recipe it has not read.
+   * the same block may store it again with other packs, so a volume's
+   * recorded reach holds its blocks, never their packs: the packs are
+   * resolved from a fresh listing of the recipes every call. Every pack a
+   * recipe written since that listing names is younger than the trash window
+   * (written, or claimed, with that recipe), so a call never loses one to a
+   * recipe it has not read.
    */
   chunked?: boolean;
 };
@@ -162,6 +176,14 @@ export type SweepOutcome = SweepCounters & {
   mapReads: number;
   /** Format 2 recipes read this call. */
   recipeReads: number;
+  /** Recipes listed (org and trash) to resolve the chunked volumes' blocks. */
+  recipeListed: number;
+  /** Distinct shas chunked volumes reach with no listed recipe (blocks stored whole, and their pages and segments): resolved without a read. */
+  wholeBlocks: number;
+  /** Records written to the chunked block spill. */
+  cblkRecords: number;
+  /** Wall time of the recipe resolve. */
+  resolveMs: number;
   /** Roots parsed this call, and live volumes whose recorded reach was used unchanged. */
   rootReads: number;
   reachHits: number;
@@ -284,7 +306,6 @@ function cmpSha(a: Uint8Array, ai: number, b: Uint8Array, bi: number): number {
 // The run index packed under a sort key (see sortedUnique). Not `key % RUN_SHAS`:
 // a double modulo is the same software fmod (2M of them 101 ms vs 8 ms).
 const keyIndex = (key: number) => key - Math.floor(key / RUN_SHAS) * RUN_SHAS;
-const NO_PACKS = Buffer.alloc(0);
 /** Shas one volume dedups in memory before writing a sorted run to disk. */
 const RUN_SHAS = 65_536;
 /** One volume's working memory: its run, the sort's keys and order, and staging. */
@@ -500,6 +521,12 @@ class ShaRun {
 
 const REACH_MAGIC = 0x52565450; // "PTVR" little endian
 const REACH_VERSION = 2;
+/**
+ * A chunked (format 2) volume's record: its pages, segments and blocks only.
+ * Before these, a chunked volume's walk mixed its recipes' packs into what it
+ * reached; a record of that kind must never be read as one of these.
+ */
+const REACH_VERSION_CHUNKED = 3;
 
 /** A root's identity: its keys and, when known, the shas of its content. */
 export function rootId(r: SweepRoot): string {
@@ -512,11 +539,11 @@ class ReachWriter {
   private o = 0;
   private n = 0;
   private constructor(private fh: FileHandle, private stage: Buffer) {}
-  static async open(path: string, roots: string[], stage: Buffer): Promise<ReachWriter> {
+  static async open(path: string, roots: string[], stage: Buffer, version: number): Promise<ReachWriter> {
     const w = new ReachWriter(await open(path, 'w'), stage);
     const head = Buffer.alloc(12 + roots.length * 16);
     head.writeUInt32LE(REACH_MAGIC, 0);
-    head.writeUInt16LE(REACH_VERSION, 4);
+    head.writeUInt16LE(version, 4);
     head.writeUInt32LE(roots.length, 8);
     roots.forEach((r, i) => head.write(r, 12 + i * 16, 16, 'hex'));
     w.hash.update(head);
@@ -548,13 +575,13 @@ class ReachWriter {
 }
 
 /** A local record's roots and the byte range of its shas, or null when it is not a whole, valid one. */
-async function checkReach(path: string, buf: Buffer): Promise<{ roots: Set<string>; start: number; end: number; n: number } | null> {
+async function checkReach(path: string, buf: Buffer, version: number): Promise<{ roots: Set<string>; start: number; end: number; n: number } | null> {
   const fh = await open(path, 'r');
   try {
     const size = (await fh.stat()).size;
     const head = Buffer.alloc(12);
     if (size < 12 + 36 || (await fh.read(head, 0, 12, 0)).bytesRead !== 12) return null;
-    if (head.readUInt32LE(0) !== REACH_MAGIC || head.readUInt16LE(4) !== REACH_VERSION) return null;
+    if (head.readUInt32LE(0) !== REACH_MAGIC || head.readUInt16LE(4) !== version) return null;
     const nr = head.readUInt32LE(8);
     const start = 12 + nr * 16;
     const end = size - 36;
@@ -642,6 +669,20 @@ class Spill {
   /** Written buffers, reused: the spill allocates nothing once it is warm. */
   private spare: Buffer[] = [];
   private constructor(readonly dir: string, private pending: Pool, private meter: Meter) {}
+  /** A second spill of `parts` files named `name-<i>` inside an open spill's dir (removed with it). */
+  static async within(dir: string, name: string, parts: number, pending: Pool, meter: Meter): Promise<Spill> {
+    const s = new Spill(dir, pending, meter);
+    s.size = Math.max(REC * 256, Math.min(CHUNK, Math.floor(SPILL_OPEN_BYTES / parts / REC) * REC));
+    for (let p = 0; p < parts; p++) {
+      s.files.push(join(dir, `${name}-${p}`));
+      await writeFile(s.files[p]!, '');
+      s.cur.push(Buffer.allocUnsafe(s.size));
+      s.off.push(0);
+      s.chain.push(Promise.resolve());
+    }
+    meter.add(parts * s.size);
+    return s;
+  }
   static async open(passes: number, pending: Pool, meter: Meter, base?: string): Promise<Spill> {
     const root = base ?? tmpdir();
     await reapDeadSpills(root);
@@ -700,6 +741,104 @@ class Spill {
   async close(): Promise<void> { await rm(this.dir, { recursive: true, force: true }); }
 }
 
+// ── format 2: resolving blocks to packs ───────────────────────────────────
+
+/** The chunked block spill's partitions: a sha's leading byte. */
+const CBLK_PARTS = 256;
+/** Recipe prefixes (a sha's leading hex digit, 16 block partitions each) resolved at once. */
+const RESOLVE_PARALLEL = 16;
+
+/** A listing's shas in key order, advanced in step with an ascending walk of the blocks. */
+class ListCursor {
+  private it: AsyncIterator<SweepListed>;
+  private cur: string | null = null;
+  private started = false;
+  private ended = false;
+  listed = 0;
+  constructor(src: AsyncIterable<SweepListed>, private what: string) { this.it = src[Symbol.asyncIterator](); }
+  private async next(): Promise<void> {
+    for (;;) {
+      const r = await this.it.next();
+      if (r.done) { this.ended = true; this.cur = null; return; }
+      const sha = r.value.key.slice(r.value.key.lastIndexOf('/') + 1);
+      // Nothing but a sha can name a block: anything else is passed over.
+      if (sha.length !== 64) continue;
+      this.listed++;
+      if (this.cur !== null && sha <= this.cur) {
+        if (sha === this.cur) continue;
+        // The join needs key order: out of it, a recipe could be missed.
+        throw new SweepAbort(`${this.what} listing is out of order at ${r.value.key}`);
+      }
+      this.cur = sha;
+      return;
+    }
+  }
+  /** Whether `sha` is listed. Calls come in ascending sha order. */
+  async has(sha: string): Promise<boolean> {
+    if (!this.started) { this.started = true; await this.next(); }
+    while (!this.ended && this.cur! < sha) await this.next();
+    return !this.ended && this.cur === sha;
+  }
+  async close(): Promise<void> { await this.it.return?.().catch(() => {}); }
+}
+
+/**
+ * Resolves the chunked volumes' blocks to their packs: each block partition,
+ * sorted, is joined against one listing of recipes/ and trash/recipes/ per
+ * leading hex digit. A block in neither is stored whole and costs nothing; a
+ * listed one's recipe is read (the org's copy first, as gc reads it). Each
+ * pack goes to the pass of its own shard, owned by the oldest chunked volume
+ * reaching a block that names it: over every block, the same owner the walk
+ * gave it when it read the recipes itself. Nothing is carried across calls.
+ */
+async function resolvePacks(
+  io: SweepIO, cblk: Spill, ages: string[], toSpill: (owner: number) => Sink, alive: () => void, par: number,
+  add: (c: { reads: number; listed: number; whole: number }) => void,
+): Promise<void> {
+  await eachLimit(shardPrefixes(16), RESOLVE_PARALLEL, async (h) => {
+    const org = new ListCursor(io.listObjects('recipes', h), 'recipes');
+    const trash = new ListCursor(io.listTrash('recipes', h), 'trash/recipes');
+    let reads = 0;
+    let whole = 0;
+    try {
+      const top = parseInt(h, 16);
+      for (let p = top * 16; p < top * 16 + 16; p++) {
+        alive();
+        // The oldest chunked owner of each block in the partition. One
+        // partition is 1/256 of the chunked reach, under a pass's live slice.
+        const best = new Map<string, number>();
+        for await (const chunk of cblk.read(p)) {
+          for (let o = 0; o < chunk.length; o += REC) {
+            const owner = chunk.readUInt32LE(o);
+            const sha = chunk.toString('hex', o + 4, o + REC);
+            const cur = best.get(sha);
+            if (cur === undefined || ages[owner]! < ages[cur]!) best.set(sha, owner);
+          }
+        }
+        const found: Array<{ sha: string; owner: number }> = [];
+        for (const sha of [...best.keys()].sort()) {
+          if (await org.has(sha) || await trash.has(sha)) found.push({ sha, owner: best.get(sha)! });
+          else whole++;
+        }
+        best.clear();
+        await eachLimit(found, par, async ({ sha, owner }) => {
+          reads++;
+          const got = await io.readRecipe!(sha);
+          if (!got) return;
+          const packs = Buffer.from(got.buffer, got.byteOffset, got.byteLength);
+          if (packs.length % SHA) throw new SweepAbort(`recipes/${sha} is torn`);
+          const sink = toSpill(owner);
+          for (let at = 0; at < packs.length; at += SHA) { const w = sink(packs, at); if (w) await w; }
+        });
+      }
+    } finally {
+      add({ reads, listed: org.listed + trash.listed, whole });
+      await org.close();
+      await trash.close();
+    }
+  });
+}
+
 const zero = (): SweepCounters => ({ live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 });
 
 /** One org's sweep, shard by shard. Throws on abort; what finished before it is kept in progress. */
@@ -711,11 +850,15 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const par = opts.parallel ?? 32;
   const meter = new Meter();
   const cache = new MapCache<Buffer>(opts.mapCacheShas ?? DEFAULT_MAP_CACHE_SHAS, (b) => b.length / SHA, (d) => meter.add(d * SHA));
-  // Recipes read this run (an empty buffer: the block has none), bounded by
-  // the pack shas they hold plus one per entry.
-  const recipes = new MapCache<Buffer>(opts.mapCacheShas ?? DEFAULT_MAP_CACHE_SHAS, (b) => b.length / SHA + 1, (d) => meter.add(d * SHA));
   let recipeReads = 0;
-  const kinds = (await io.chunked?.()) ? [...KINDS, ...CHUNK_KINDS] : KINDS;
+  let recipeListed = 0;
+  let wholeBlocks = 0;
+  let cblkRecords = 0;
+  let resolveMs = 0;
+  const chunkedOrg = !!(await io.chunked?.());
+  const kinds = chunkedOrg ? [...KINDS, ...CHUNK_KINDS] : KINDS;
+  // Recipes are resolved only where they are listed (and so swept).
+  const resolving = chunkedOrg && !!io.readRecipe;
   const alive = opts.alive ?? (() => {});
 
   // Resume an unfinished run at its own clock: judged by a later `now`, the
@@ -763,15 +906,22 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let reachHits = 0;
   if (!passes.length) {
     await saving;
-    return { ...counters, bill: done.size === nShards ? bill : null, complete: done.size === nShards, resumed, now, peakLive, peakMapCache: 0, peakReachBytes: 0, mapReads, recipeReads, rootReads, reachHits };
+    return { ...counters, bill: done.size === nShards ? bill : null, complete: done.size === nShards, resumed, now, peakLive, peakMapCache: 0, peakReachBytes: 0, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs };
   }
 
   const volParallel = Math.max(1, opts.volumeParallel ?? 8);
   const volumesPool = new Pool(volParallel * VOLUME_BYTES, meter);
   const spare: Workspace[] = [];
   const ioPool = new Pool(MAP_READS_BYTES, meter);
-  const spill = await Spill.open(passes.length, new Pool(SPILL_PENDING_BYTES, meter), meter, opts.tmpDir);
+  const pending = new Pool(SPILL_PENDING_BYTES, meter);
+  const spill = await Spill.open(passes.length, pending, meter, opts.tmpDir);
   try {
+    // Format 2: every sha a chunked volume reaches, by the sha's own 256-way
+    // shard and NEVER filtered by pass. A resumed call drops the shas of the
+    // shards it already did from the pass spill, but a block in a done shard
+    // may name a pack in a shard still to do: resolved from the filtered
+    // spill, that pack would lose its only reference and be reclaimed live.
+    const cblk = resolving ? await Spill.within(spill.dir, 'cblk', CBLK_PARTS, pending, meter) : null;
     // 1. Every sha every retained root reaches, once, into the spill of its
     //    pass. Owner: the index of the volume, a deleted one (still in the
     //    trash window, billed up to its delete) ranked after every live one,
@@ -781,6 +931,17 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     const toSpill = (owner: number): Sink => (b, at) => {
       const p = passOf[shardOfRaw(b, at)]!;
       return p >= 0 ? spill.add(p, owner, b, at) : undefined;
+    };
+    /** What a volume reaches, to its pass spill and, for a chunked one, to the block spill. */
+    const reachSink = (v: SweepVolume, owner: number): Sink => {
+      const s = toSpill(owner);
+      if (!cblk || !v.chunked) return s;
+      return (b, at) => {
+        cblkRecords++;
+        const c = cblk.add(b[at]!, owner, b, at);
+        const w = s(b, at);
+        return c && w ? Promise.all([c, w]).then(() => {}) : (c ?? w);
+      };
     };
     let rootsSeen = 0;
     let reached = 0;
@@ -802,26 +963,6 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       }
       cache.set(sha, shas);
       return shas;
-    };
-    // Format 2: the packs of each block's recipe. A recipe read once this
-    // run serves every root and volume that reaches its block.
-    const readRecipe = async (sha: string): Promise<Buffer | null> => {
-      const hit = recipes.get(sha);
-      if (hit) return hit.length ? hit : null;
-      recipeReads++;
-      const got = await io.readRecipe!(sha);
-      const packs = got ? Buffer.from(got.buffer, got.byteOffset, got.byteLength) : NO_PACKS;
-      if (packs.length % SHA) throw new SweepAbort(`recipes/${sha} is torn`);
-      recipes.set(sha, packs);
-      return packs.length ? packs : null;
-    };
-    const reachRecipes = async (v: SweepVolume, blocks: Buffer, into: ShaRun) => {
-      const n = blocks.length / SHA;
-      const idx = Array.from({ length: n }, (_, i) => i);
-      await eachLimit(idx, par, async (i) => {
-        const packs = await readRecipe(blocks.toString('hex', i * SHA, (i + 1) * SHA));
-        if (packs) await into.add(packs, 0, packs.length / SHA);
-      });
     };
     /** Adds what `roots` of `v` reach to `into`. Strict for a live volume; a deleted one's losses are counted. */
     const walkRoots = async (v: SweepVolume, roots: SweepRoot[], into: ShaRun): Promise<void> => {
@@ -853,7 +994,6 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
               return;
             }
             await into.add(blocks, 0, blocks.length / SHA);
-            if (v.chunked && io.readRecipe) await reachRecipes(v, blocks, into);
           } finally { ioPool.give(MAP_READ_BYTES); }
         });
       };
@@ -877,26 +1017,29 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       try {
         if (v.deleted) {
           await walkRoots(v, roots, into);
-          reached += await into.drain(toSpill(owner));
+          reached += await into.drain(reachSink(v, owner));
           if (!opts.dryRun) await io.dropReach?.(v).catch(() => {});
           return;
         }
         const rids = roots.map(rootId);
         const cur = new Set(rids);
         let rec: Awaited<ReturnType<typeof checkReach>> = null;
-        if (io.loadReach && !v.chunked) {
+        // A chunked volume's record is of its own version: one written before
+        // records held only immutable shas could name packs, and is ignored.
+        const version = v.chunked ? REACH_VERSION_CHUNKED : REACH_VERSION;
+        if (io.loadReach) {
           await ioPool.take(REACH_PART_BYTES);
           let got = false;
           // A record is a cache: one that cannot be read is a walk, not an abort.
           try { got = await io.loadReach(v, `${base}-old`).catch(() => false); } finally { ioPool.give(REACH_PART_BYTES); }
-          if (got) rec = await checkReach(`${base}-old`, ws.stageB);
+          if (got) rec = await checkReach(`${base}-old`, ws.stageB, version);
         }
         const usable = rec !== null && [...rec.roots].every((r) => cur.has(r));
         if (usable && rec!.roots.size === cur.size) {
           // Unchanged: the record is the reach, streamed straight to the spill.
           reachHits++;
           const r = await Reader.open(`${base}-old`, rec!.start, rec!.end, ws.stageB);
-          const sink = toSpill(owner);
+          const sink = reachSink(v, owner);
           try {
             while (await r.fill()) {
               for (let at = 0; at < r.len; at += SHA) { const w = sink(r.buf, at); if (w) await w; }
@@ -908,8 +1051,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         // Gained roots only: walk the new ones and merge in the record. Lost
         // any (or no usable record): walk them all.
         await walkRoots(v, usable ? roots.filter((_, i) => !rec!.roots.has(rids[i]!)) : roots, into);
-        const save = !opts.dryRun && io.saveReach && !v.chunked ? await ReachWriter.open(`${base}-new`, [...cur], ws.stageB) : null;
-        const spillSink = toSpill(owner);
+        const save = !opts.dryRun && io.saveReach ? await ReachWriter.open(`${base}-new`, [...cur], ws.stageB, version) : null;
+        const spillSink = reachSink(v, owner);
         const sink: Sink = save
           ? (b, at) => {
             const a = save.push(b, at);
@@ -951,6 +1094,12 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     }
     if (!reached && rootsSeen) throw new SweepAbort('empty live set while retained commits exist');
     if (!resumed) counters.deletedMissing = missing.n;
+    if (cblk) {
+      await cblk.seal();
+      const t0 = Date.now();
+      await resolvePacks(io, cblk, ages, toSpill, alive, par, (c) => { recipeReads += c.reads; recipeListed += c.listed; wholeBlocks += c.whole; });
+      resolveMs = Date.now() - t0;
+    }
     await spill.seal();
     peakReachBytes = meter.peak;
     const stopAt = opts.sliceMs !== undefined ? Date.now() + opts.sliceMs : opts.deadline;
@@ -1064,7 +1213,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   // A last snapshot that did not land leaves an earlier one, as consistent:
   // the next call redoes the shards it lacks.
   if (unsaved) console.warn(`[vol-gc] sweep progress not saved: ${(unsaved as any)?.message ?? unsaved}`);
-  return { ...counters, bill: done.size === nShards ? bill : null, complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits };
+  return { ...counters, bill: done.size === nShards ? bill : null, complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs };
 }
 
 /**

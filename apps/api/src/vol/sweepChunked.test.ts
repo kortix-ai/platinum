@@ -1,6 +1,7 @@
 // Format 2 in the block sweep (vol/sweep.ts): a chunked volume's blocks are
-// recipes whose packs it reaches too, read every run (a recipe may be stored
-// again with other packs), and packs the sweep deletes leave the chunk catalog.
+// recipes whose packs it reaches too, resolved from a listing every run (a
+// recipe may be stored again with other packs), and packs the sweep deletes
+// leave the chunk catalog. sweepChunkedReach.test.ts holds the rest.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { recipePacksRaw } from './format';
@@ -120,20 +121,21 @@ describe('the sweep and format 2', () => {
     // The old dead pack in trash is deleted and leaves the catalog.
     expect(w.store.has(tkey('packs', sha('p7')))).toBe(false);
     expect(seen.forgotten).toEqual([sha('p7')]);
-    // Recipes are read for the chunked volume's blocks only.
-    expect(new Set(seen.recipeReads)).toEqual(new Set([sha('b1'), sha('b2'), sha('b3')]));
-    expect(out.recipeReads).toBe(3);
+    // Recipes are read for the chunked volume's listed recipes only: b3 is
+    // stored whole and costs no read.
+    expect(new Set(seen.recipeReads)).toEqual(new Set([sha('b1'), sha('b2')]));
+    expect(out.recipeReads).toBe(2);
     // The packs are billed to the volume that reaches them.
     expect(out.bill!.get('volA')).toBe(2 * 300 + 2 * 8000 + 1000 + 1000);
   });
 
-  test('a chunked volume is walked every run: a recipe stored again with other packs is followed', async () => {
+  test('a recipe stored again with other packs is followed, though the volume\'s reach is recorded', async () => {
     const w = world();
     const seen = { recipeReads: [] as string[], forgotten: [] as string[], saved: [] as string[] };
     const io = fakeIO(w, seen);
     await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4 });
-    // Its reach is never recorded; the format 1 volume's is.
-    expect(seen.saved).toEqual(['volB']);
+    // Both volumes' reach is recorded (the chunked one's without packs).
+    expect(seen.saved.sort()).toEqual(['volA', 'volB']);
     // A later commit of the same block b1 stored its recipe again over
     // packs p5 (fresh) and p3 (old, claimed long ago by its first writer).
     const p5 = sha('p5'), p3 = sha('p3');
