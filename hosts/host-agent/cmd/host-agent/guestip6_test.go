@@ -368,9 +368,10 @@ func TestStageAndReleaseBindTheDerivedIPv6(t *testing.T) {
 	r := newRecorder()
 	r.install(t)
 	stageTapBindings("pt-tap-9", l2iso.Binding{IP: "10.42.3.9", MAC: "02:42:00:00:03:09"})
-	if !strings.Contains(strings.Join(r.cmds, "|"), `add element bridge pt_l2_v1 tap_ip6 { "pt-tap-9" . fd11:17ec:184c::a2a:309 }`) {
-		t.Fatalf("stage must bind the derived IPv6: %v", r.cmds)
+	if !strings.Contains(r.everything(), `add element bridge pt_l2_v1 tap_ip6 { "pt-tap-9" . fd11:17ec:184c::a2a:309 }`) {
+		t.Fatalf("stage must bind the derived IPv6: %v %v", r.cmds, r.scripts)
 	}
+	r.scripts = nil
 	r.cmds = nil
 	r.tables["bridge pt_l2_v1"] = `{"nftables":[
 	 {"set":{"family":"bridge","name":"tap_ip6","table":"pt_l2_v1","type":["ifname","ipv6_addr"],

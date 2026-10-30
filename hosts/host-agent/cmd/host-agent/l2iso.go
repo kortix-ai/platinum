@@ -296,24 +296,39 @@ func ignoreGuestRouterAdverts() {
 // 60s. Called BEFORE the TAP joins the bridge so no unprotected frame ever
 // reaches the segment.
 func addTapBindings(tap string, binds ...l2iso.Binding) {
+	type add struct{ set, val string }
+	var adds []add
 	for _, b := range binds {
 		if b.IP != "" {
-			if out, err := runNft(l2iso.AddElementArgs(l2iso.SetTapIP, l2iso.Elem{Tap: tap, Val: b.IP})...); err != nil {
-				log.Printf("[host-agent] WARN l2iso: bind %s -> %s: %v: %s", tap, b.IP, err, bytes.TrimSpace(out))
-			}
+			adds = append(adds, add{l2iso.SetTapIP, b.IP})
 		}
 		if b.MAC != "" {
-			if out, err := runNft(l2iso.AddElementArgs(l2iso.SetTapMAC, l2iso.Elem{Tap: tap, Val: b.MAC})...); err != nil {
-				log.Printf("[host-agent] WARN l2iso: bind %s -> %s: %v: %s", tap, b.MAC, err, bytes.TrimSpace(out))
-			}
+			adds = append(adds, add{l2iso.SetTapMAC, b.MAC})
 		}
 		// The IPv6 address is derived, never allocated, so it is bound for every
 		// TAP whether or not this guest was given IPv6: an unused binding permits
 		// nothing the guest could not already do with its IPv4 one.
 		if v6, ok := l2iso.GuestIP6(b.IP); ok {
-			if out, err := runNft(l2iso.AddElementArgs(l2iso.SetTapIP6, l2iso.Elem{Tap: tap, Val: v6})...); err != nil {
-				log.Printf("[host-agent] WARN l2iso: bind %s -> %s: %v: %s", tap, v6, err, bytes.TrimSpace(out))
-			}
+			adds = append(adds, add{l2iso.SetTapIP6, v6})
+		}
+	}
+	if len(adds) == 0 {
+		return
+	}
+	// ONE nft transaction, as teardown does (applyNftDeletes). Every create and
+	// resume binds three elements here; as three processes that was 16.9 ms,
+	// batched 5.8 ms (prod .124, 2026-10-30, p50 of 10). A failing batch commits
+	// nothing, so each element is then retried on its own exactly as before.
+	lines := make([]string, len(adds))
+	for i, a := range adds {
+		lines[i] = strings.Join(l2iso.AddElementArgs(a.set, l2iso.Elem{Tap: tap, Val: a.val}), " ")
+	}
+	if _, err := runNftScript(strings.Join(lines, "\n") + "\n"); err == nil {
+		return
+	}
+	for _, a := range adds {
+		if out, err := runNft(l2iso.AddElementArgs(a.set, l2iso.Elem{Tap: tap, Val: a.val})...); err != nil {
+			log.Printf("[host-agent] WARN l2iso: bind %s -> %s: %v: %s", tap, a.val, err, bytes.TrimSpace(out))
 		}
 	}
 }

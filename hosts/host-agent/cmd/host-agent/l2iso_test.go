@@ -24,6 +24,8 @@ type nftRecorder struct {
 	nextErr map[string]error
 	// deleteBatchErr fails a `nft -f -` batch of element deletes.
 	deleteBatchErr error
+	// addBatchErr fails a `nft -f -` batch of element adds.
+	addBatchErr error
 }
 
 func newRecorder() *nftRecorder {
@@ -55,6 +57,9 @@ func (r *nftRecorder) install(t *testing.T) {
 		r.scripts = append(r.scripts, script)
 		if r.deleteBatchErr != nil && strings.HasPrefix(script, "delete element") {
 			return nil, r.deleteBatchErr
+		}
+		if r.addBatchErr != nil && strings.HasPrefix(script, "add element") {
+			return nil, r.addBatchErr
 		}
 		return nil, nil
 	}
@@ -1029,4 +1034,37 @@ func TestPeerBudgetBoundsWhatOneHostWillSpend(t *testing.T) {
 			t.Fatalf("a group whose members are mostly elsewhere was mis-costed: %+v", got)
 		}
 	})
+}
+
+// A create or resume binds its TAP's three addresses in ONE nft transaction,
+// and a batch that fails is retried element by element, so one bad element
+// cannot cost the TAP the bindings that would have worked.
+func TestStageBindsInOneTransactionAndRetriesEachOnFailure(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	stageTapBindings("pt-tap-7", l2iso.Binding{IP: "10.42.3.7", MAC: "02:42:00:00:03:07"})
+	if len(r.scripts) != 1 || len(r.cmds) != 0 {
+		t.Fatalf("want one batch and no single commands, got scripts=%q cmds=%q", r.scripts, r.cmds)
+	}
+	for _, want := range []string{
+		`add element bridge pt_l2_v1 tap_ip { "pt-tap-7" . 10.42.3.7 }`,
+		`add element bridge pt_l2_v1 tap_mac { "pt-tap-7" . 02:42:00:00:03:07 }`,
+		`add element bridge pt_l2_v1 tap_ip6 { "pt-tap-7" . fd11:17ec:184c::a2a:307 }`,
+	} {
+		if !strings.Contains(r.scripts[0], want+"\n") {
+			t.Fatalf("batch is missing %q:\n%s", want, r.scripts[0])
+		}
+	}
+
+	r2 := newRecorder()
+	r2.install(t)
+	r2.addBatchErr = fmt.Errorf("exit status 1")
+	r2.nextErr[`add element bridge pt_l2_v1 tap_mac { "pt-tap-7" . 02:42:00:00:03:07 }`] = fmt.Errorf("exit status 1")
+	stageTapBindings("pt-tap-7", l2iso.Binding{IP: "10.42.3.7", MAC: "02:42:00:00:03:07"})
+	if len(r2.cmds) != 3 {
+		t.Fatalf("a failed batch must retry all three elements on their own, got %q", r2.cmds)
+	}
+	if !strings.Contains(r2.cmds[0], "tap_ip {") || !strings.Contains(r2.cmds[2], "tap_ip6 {") {
+		t.Fatalf("the IPv4 and IPv6 bindings must still be tried around the failing MAC: %q", r2.cmds)
+	}
 }
