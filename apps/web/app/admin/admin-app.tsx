@@ -119,7 +119,7 @@ async function apiJSON(path, token, opts = {}) {
   // 401 → surface to the caller (the auth probe shows the sign-in screen).
   // Admin auth is cookie-based (COOKIE_SENTINEL); there is no client-side
   // token store to clear here.
-  if (r.status === 401) throw new Error('401');
+  if (r.status === 401) { window.dispatchEvent(new Event('pt:admin-unauthorized')); throw new Error('401'); }
   if (!r.ok) throw new Error(`${r.status} ${await r.text().catch(() => '')}`);
   return r.json();
 }
@@ -561,39 +561,59 @@ const Select = ({ className = '', children, ...p }) => html`<${PlatinumSelect} c
 const useInterval = (fn, ms) => {
   const ref = useRef(fn); ref.current = fn;
   useEffect(() => {
-    // Guard: a non-positive / non-finite ms (0, NaN, undefined, negative) would
-    // make setInterval fire continuously and flood the API until the browser
-    // hits ERR_INSUFFICIENT_RESOURCES. Treat any such value as "no polling".
-    // This makes useFetch(path, token, 0) safe = fetch once, never poll.
+    // A zero interval used to flood the API. Hidden pages do not poll, and a
+    // slow response must finish before the next scheduled poll can run.
     if (!Number.isFinite(ms) || ms <= 0) return;
-    const id = setInterval(() => ref.current(), ms); return () => clearInterval(id);
+    let running = false;
+    const tick = async () => {
+      if (document.hidden || running) return;
+      running = true;
+      try { await ref.current(); }
+      finally { running = false; }
+    };
+    const visibility = () => { if (!document.hidden) void tick(); };
+    const timer = setInterval(tick, ms);
+    document.addEventListener('visibilitychange', visibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', visibility);
+    };
   }, [ms]);
 };
 const useFetch = (path, token, ms) => {
-  const [data, setData] = useState(null);
-  const [err, setErr] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const key = path ? `${token}:${path}` : null;
+  const [result, setResult] = useState({ key: null, data: null, err: null, loading: false });
   const requestRef = useRef(0);
-  const load = useCallback(async () => {
+  const inflightRef = useRef(null);
+  const load = useCallback(() => {
+    if (!path) return Promise.resolve();
+    if (inflightRef.current) return inflightRef.current;
     const request = ++requestRef.current;
-    if (!path) { setData(null); setErr(null); setLoading(false); return; }
+    const pending = (async () => {
     try {
-      const next = await apiJSON(path, token);
+      const data = await apiJSON(path, token);
       if (request !== requestRef.current) return;
-      setData(next); setErr(null);
+      setResult({ key, data, err: null, loading: false });
     } catch (e) {
       if (request !== requestRef.current) return;
-      setErr(e.message);
+      setResult(previous => ({ key, data: previous.key === key ? previous.data : null, err: e.message, loading: false }));
     } finally {
-      if (request === requestRef.current) setLoading(false);
+      if (request === requestRef.current) inflightRef.current = null;
     }
-  }, [path, token]);
+    })();
+    inflightRef.current = pending;
+    return pending;
+  }, [path, token, key]);
   useEffect(() => {
-    setData(null); setErr(null); setLoading(true);
-    load();
+    void load();
+    window.addEventListener('pt:admin-refresh', load);
+    // A tab/filter change must invalidate the previous request before it can
+    // overwrite the new page, including after this component unmounts.
+    return () => { requestRef.current++; inflightRef.current = null; window.removeEventListener('pt:admin-refresh', load); };
   }, [load]);
-  useInterval(load, ms);
-  return { data, err, loading, reload: load };
+  useInterval(load, path ? ms : 0);
+  const current = result.key === key ? result : { data: null, err: null, loading: !!path };
+  return { data: current.data, err: current.err, loading: current.loading, reload: load };
 };
 
 // ── shared pager + paginated fetch hook ──────────────────────────────────
@@ -654,22 +674,13 @@ const useDebounced = (value, ms = 300) => {
   return v;
 };
 
+const EMPTY_PAGE = { rows: [], total: 0, has_more: false };
 const usePaginated = (baseUrl, token, { limit, offset, q, extra }, pollMs = 0) => {
-  const [data, setData] = useState({ rows: [], total: 0, has_more: false });
-  const [err, setErr]   = useState(null);
-  const [loading, setLoading] = useState(true);
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (q) params.set('q', q);
   for (const [k, v] of Object.entries(extra || {})) if (v !== undefined && v !== '' && v !== 'all') params.set(k, String(v));
-  const url = `${baseUrl}?${params}`;
-  const load = useCallback(async () => {
-    try { setData(await apiJSON(url, token)); setErr(null); }
-    catch (e) { setErr(e.message); }
-    finally { setLoading(false); }
-  }, [url, token]);
-  useEffect(() => { load(); }, [load]);
-  useInterval(load, pollMs);
-  return { data, err, loading, reload: load };
+  const result = useFetch(`${baseUrl}?${params}`, token, pollMs);
+  return { ...result, data: result.data ?? EMPTY_PAGE };
 };
 
 // ── helpers ──────────────────────────────────────────────────────────────
@@ -3619,7 +3630,7 @@ const HostBars = ({ hosts, memRefusePct }) => {
     </div>`;
 };
 
-const CapacityView = ({ token, overview }) => {
+const CapacityView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/capacity.json?regions=all', token, 5000);
   if (loading && !data) return html`<div class="fade-in space-y-3">
     <${SkelStatRow} n=${6} cols=${6} />
@@ -3644,11 +3655,10 @@ const CapacityView = ({ token, overview }) => {
   const realCpu = cc.cpu_used_pct_avg;
   const realMem = cc.mem_used_pct_avg;
   const memPeak = cc.mem_used_pct_max;
-  // Provisioning-in-flight — the one signal the old standalone dashboard carried
-  // that capacity.json doesn't; folded in here from overview.json so nothing is
-  // lost when that duplicate tab is removed.
-  const st = overview?.stats || {};
-  const provisioning = (st.provisioning || 0) + (st.starting || 0) + (st.resuming || 0) + (st.unarchiving || 0);
+  // Capacity already counts states. Keep this optional during a rolling API
+  // upgrade instead of fetching all inventory just for one subtitle.
+  const st = data.stats;
+  const provisioning = st ? (st.provisioning || 0) + (st.starting || 0) + (st.resuming || 0) + (st.unarchiving || 0) : null;
 
   return html`
     <div class="space-y-3">
@@ -3678,7 +3688,7 @@ const CapacityView = ({ token, overview }) => {
         <${Stat} label="CPU sold"    value=${html`<span class=${pctColor(cc.cpu_pct)}>${cc.cpu_pct}%</span>`} sub=${`${cc.cpu_allocated} / ${cc.cpu_total} vCPU sold`} />
         <${Stat} label="CPU real"    value=${html`<span class=${pctColor(realCpu)}>${realCpu == null ? '—' : `${realCpu}%`}</span>`} sub=${realCpu == null ? 'host-agent <heartbeat-old' : `peak ${cc.cpu_used_pct_max ?? '—'}%`} />
         <${Stat} label="hosts"        value=${cc.hosts_total} sub=${`${cc.hosts_ready} ready`} />
-        <${Stat} label="running"      value=${cc.running_sbx} sub=${provisioning ? `+${provisioning} provisioning` : 'compute units'} />
+        <${Stat} label="running"      value=${cc.running_sbx} sub=${provisioning === null ? 'provisioning unavailable' : provisioning ? `+${provisioning} provisioning` : 'compute units'} />
         <${Stat} label="CPU/RAM slots" value=${cc.headroom_std ?? '—'} sub=${cc.headroom_std == null ? 'regional standard sizes differ' : `× ${cc.std_ram_mb} MiB / ${cc.std_cpu} vCPU · other placement gates apply`} />
       </div>
 
@@ -7260,8 +7270,19 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   const [showAddHost,  setShowAddHost]  = useState(false);
   const [showAddCache, setShowAddCache] = useState(false);
   const [showScaleway, setShowScaleway] = useState(false);
-  const { data, err, loading, reload } = useFetch('/internal/admin/overview.json?regions=all', token, 5000);
-  useEffect(() => { if (err === '401') onLogout(); }, [err, onLogout]);
+  // Most sections own their data. Fleet inventory must not gate Settings,
+  // paginated lists, charts, or even the navigation itself.
+  const needsHosts = tab === 'fleet' && (sub === 'hosts' || sub === 'cache-nodes');
+  const { data, err, loading } = useFetch(needsHosts ? '/internal/admin/overview.json?regions=all&view=hosts' : null, token, 5000);
+  const templateList = useFetch(showNewSbx ? '/internal/admin/overview.json?regions=all&view=templates' : null, token, 0);
+  const reload = () => window.dispatchEvent(new Event('pt:admin-refresh'));
+  const logoutRef = useRef(onLogout);
+  useEffect(() => { logoutRef.current = onLogout; }, [onLogout]);
+  useEffect(() => {
+    const unauthorized = () => logoutRef.current();
+    window.addEventListener('pt:admin-unauthorized', unauthorized);
+    return () => window.removeEventListener('pt:admin-unauthorized', unauthorized);
+  }, []);
 
   // Identity chip — Better Auth session is the only auth path for the panel UI.
   const [identity, setIdentity] = useState(null);
@@ -7273,9 +7294,6 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   }, []);
 
   // Escape closes the mobile nav drawer — same reflex as every dialog here.
-  // Must stay ABOVE the loading/error early-returns below: a hook declared
-  // after them runs on the loaded render but not the loading one, which is
-  // "Rendered more hooks than during the previous render" and a blank panel.
   useEffect(() => {
     if (!navOpen) return;
     const onKey = (e) => { if (e.key === 'Escape') setNavOpen(false); };
@@ -7307,9 +7325,6 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  if (loading && !data) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /><span class="ml-2 text-xs">loading cluster…</span></div>`;
-  if (err && !data) return html`<div class="min-h-screen flex items-center justify-center text-red-400 text-xs">${err}</div>`;
-
   // section + active sub-tab → which view renders. Sub-tabs are conditionally
   // rendered (never CSS-hidden) so only the active view polls.
   const section = NAV.find((n) => n.id === tab) || NAV[0];
@@ -7332,8 +7347,10 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
 
   const Body = () => {
     switch (tab) {
-      case 'overview':  return html`<${CapacityView} token=${token} overview=${data} />`;
+      case 'overview':  return html`<${CapacityView} token=${token} />`;
       case 'fleet':
+        if (needsHosts && loading && !data) return html`<${SkelTable} heads=${['host', 'state', 'CPU', 'RAM']} cols=${[{ w: 180 }, { w: 70 }, { w: 90 }, { w: 90 }]} n=${6} />`;
+        if (needsHosts && err && !data) return html`<div role="alert" class="p-6 text-red-400 text-xs">${err}</div>`;
         if (activeSub === 'templates') return html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`;
         if (activeSub === 'workers') return html`<${Card} title="workers · what celld reports for every cell"><${WorkersView} token=${token} /><//>`;
         if (activeSub === 'cache-nodes') return html`<${Card} title="regional L2 cache nodes"><${CacheNodesTab} token=${token} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} onAdd=${() => setShowAddCache(true)} /><//>`;
@@ -7452,7 +7469,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
           <div class="flex items-center gap-2 text-[10px] text-zinc-600">
             <span class="w-1.5 h-1.5 bg-emerald-500"></span>
             <span class="tabular-nums">${data?.now?.slice(11, 19) || ''}</span>
-            <span class="ml-auto">5s poll</span>
+            <span class="ml-auto">${needsHosts ? '5s poll' : 'current section'}</span>
           </div>
           <button onClick=${reload} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1 py-1 md:py-0">
             <${RefreshCw} className="w-3 h-3" strokeWidth=${1.5} /> refresh
@@ -7510,15 +7527,20 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
           </div>`}
 
         <div class="p-2 sm:p-3">
-          ${!!data?.unavailableRegions?.length && html`<div role="status" class="mb-3 border border-amber-700 p-3 text-xs text-amber-400">
+          ${needsHosts && !!data?.unavailableRegions?.length && html`<div role="status" class="mb-3 border border-amber-700 p-3 text-xs text-amber-400">
             Regional inventory incomplete: ${data.unavailableRegions.map(r => r.region + ' (' + r.error + ')').join(', ')}. Showing responding regions.
           </div>`}
+          ${err && data && needsHosts && html`<div role="alert" class="mb-3 text-xs text-amber-400">Inventory refresh failed: ${err}. Showing the last response.</div>`}
           ${Body()}
         </div>
       </main>
 
       ${shellTarget && html`<${TerminalModal} sandbox=${shellTarget} token=${token} onClose=${() => setShellTarget(null)} />`}
-      ${showNewSbx && html`<${NewSandboxModal} token=${token} templates=${data?.templates} onClose=${() => setShowNewSbx(false)} onCreated=${reload} />`}
+      ${showNewSbx && (templateList.data
+        ? html`<${NewSandboxModal} token=${token} templates=${templateList.data.templates} onClose=${() => setShowNewSbx(false)} onCreated=${reload} />`
+        : html`<${Modal} title="new compute unit" onClose=${() => setShowNewSbx(false)}>
+            ${templateList.err ? html`<div role="alert" class="text-xs text-red-400">${templateList.err}</div><${Btn} onClick=${templateList.reload}>retry<//>` : html`<div class="text-xs text-zinc-500"><${Spinner} /> loading templates…</div>`}
+          <//>`)}
       ${showNewTpl && html`<${NewTemplateModal} token=${token} onClose=${() => setShowNewTpl(false)} onCreated=${reload} />`}
       ${showAddHost && html`<${NewHostModal} token=${token} onClose=${() => setShowAddHost(false)} onMinted=${() => { setShowAddHost(false); reload(); }} />`}
       ${showAddCache && html`<${NewCacheNodeModal} token=${token} onClose=${() => setShowAddCache(false)} onMinted=${() => { setShowAddCache(false); reload(); }} />`}
@@ -7527,7 +7549,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
 };
 
 // ── ROOT ─────────────────────────────────────────────────────────────────
-// Probe /internal/admin/overview.json with cookie only. 200 → signed in as
+// Probe /internal/admin/regions.json with cookie only. 200 → signed in as
 // admin → render Shell. 403 → signed in but not admin → Login with hint.
 // 401 / network err → Login.
 const App = () => {
