@@ -11,10 +11,10 @@ import { Window } from 'happy-dom';
 // Radix Select needs pointer events happy-dom lacks; a native select keeps the
 // same contract (value + onChange({ target: { value } })).
 mock.module('@/components/platinum-select', () => ({
-  PlatinumSelect: ({ value, onChange, children, className, title, disabled, ...rest }: any) =>
+  PlatinumSelect: ({ value, onChange, children, className, title, disabled, ...rest }) =>
     React.createElement('select', {
       value, disabled, title, className, 'aria-label': rest['aria-label'] ?? title,
-      onChange: (e: any) => onChange?.({ target: { value: e.target.value } }),
+      onChange: (e) => onChange?.({ target: { value: e.target.value } }),
     }, children),
 }));
 mock.module('@/lib/use-is-mobile', () => ({ useIsMobile: () => false }));
@@ -29,25 +29,25 @@ const RUNTIMES = [
 ];
 const TEMPLATES = [{ id: 'tpl_1', name: 'pt-base', state: 'ready', region: 'eu-west', defaultCpu: 1, defaultRamMb: 512, defaultDiskGb: 4 }];
 
-const cleanups: Array<() => Promise<void>> = [];
+const cleanups = [];
 afterEach(async () => { for (const c of cleanups.splice(0).reverse()) await c(); });
 
-async function open(extra: Record<string, unknown> = {}) {
+async function open(extra = {}) {
   const window = new Window();
-  const prev = Object.fromEntries(['window', 'document', 'navigator', 'IS_REACT_ACT_ENVIRONMENT'].map(k => [k, (globalThis as any)[k]]));
+  const prev = Object.fromEntries(['window', 'document', 'navigator', 'IS_REACT_ACT_ENVIRONMENT'].map(k => [k, globalThis[k]]));
   Object.assign(globalThis, { window, document: window.document, navigator: window.navigator, IS_REACT_ACT_ENVIRONMENT: true });
   const { SpawnSandboxModal } = await import('@/components/spawn-sandbox-modal');
   const node = window.document.createElement('div');
   window.document.body.append(node);
-  const root = createRoot(node as any);
-  const posts: any[] = [];
+  const root = createRoot(node);
+  const posts = [];
   await act(async () => root.render(React.createElement(SpawnSandboxModal, {
     open: true, onClose: () => {}, runtimes: RUNTIMES, templates: TEMPLATES,
     gpuEnabled: true, residentialProxyEnabled: true,
     volumesEnabled: true, volumes: [{ id: 'vol_1', name: 'data' }],
-    apiPost: async (_p: string, body: unknown) => { posts.push(body); return { id: 'sbx_x' }; },
+    apiPost: async (_p, body) => { posts.push(body); return { id: 'sbx_x' }; },
     ...extra,
-  } as any)));
+  })));
   cleanups.push(async () => {
     await act(async () => root.unmount());
     await window.happyDOM.close();
@@ -55,14 +55,14 @@ async function open(extra: Record<string, unknown> = {}) {
   });
   const doc = window.document;
   const text = () => node.textContent ?? '';
-  const runtimeSelect = () => [...doc.querySelectorAll('select')].find(s => [...s.querySelectorAll('option')].some(o => o.getAttribute('value') === 'cell')) as any;
-  const pick = async (value: string) => act(async () => {
+  const runtimeSelect = () => [...doc.querySelectorAll('select')].find(s => [...s.querySelectorAll('option')].some(o => o.getAttribute('value') === 'cell'));
+  const pick = async (value) => act(async () => {
     const s = runtimeSelect();
     s.value = value;
     s.dispatchEvent(new window.Event('change', { bubbles: true }));
   });
   const create = async () => act(async () => {
-    const b = [...doc.querySelectorAll('button')].find(x => x.textContent === 'Create sandbox') as any;
+    const b = [...doc.querySelectorAll('button')].find(x => x.textContent === 'Create sandbox');
     b.click();
     await new Promise(r => setTimeout(r, 0));
   });
@@ -71,7 +71,7 @@ async function open(extra: Record<string, unknown> = {}) {
 
 test('the runtime picker offers what can be created, and labels the beta', async () => {
   const f = await open();
-  const labels = [...f.runtimeSelect().querySelectorAll('option')].map((o: any) => o.textContent);
+  const labels = [...f.runtimeSelect().querySelectorAll('option')].map(o => o.textContent);
   expect(labels).toEqual(['Cloud Hypervisor microVM', 'Durable cell (beta)']);
   expect(f.text()).not.toContain('WebAssembly');
 });
