@@ -1576,6 +1576,8 @@ function safeNext() {
 
 function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const initialMode = (() => {
+    // Back from a password-reset email: straight to choosing the new password.
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('reset') === '1') return 'forgot';
     const hash = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#/, '').toLowerCase();
     if (hash === 'signup' || hash === 'login') return hash;
     return 'login';
@@ -1861,52 +1863,58 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   );
 }
 
-// Forgot-password — two-step. (1) request reset code via email, (2) submit
-// code + new password. Server returns the code in dev (no email infra yet).
+// Forgot-password, by emailed link. (1) POST /api/auth/request-password-reset
+// mails a link; (2) the link lands back here as /dashboard?reset=1&token=…
+// (or &error=INVALID_TOKEN once it is used or expired), and the token plus the
+// new password go to POST /api/auth/reset-password. Every session of the
+// account ends with the reset.
+const RESET_RETURN = '/dashboard?reset=1';
+function resetLinkParams() {
+  if (typeof window === 'undefined') return { token: '', linkError: '' };
+  const q = new URLSearchParams(window.location.search);
+  if (q.get('reset') !== '1') return { token: '', linkError: '' };
+  return { token: q.get('token') || '', linkError: q.get('error') || '' };
+}
 function ForgotPassword({ email: initialEmail, onBack }) {
-  const [step, setStep] = useState('request');     // 'request' | 'reset'
+  const [{ token, linkError }] = useState(resetLinkParams);
+  const [step, setStep] = useState(token ? 'reset' : 'request');     // 'request' | 'sent' | 'reset' | 'done'
   const [email, setEmail] = useState(initialEmail || '');
-  const [code, setCode] = useState('');
   const [newPw, setNewPw] = useState('');
-  const [msg, setMsg] = useState('');
+  const [msg, setMsg] = useState(linkError ? 'This reset link has expired or was already used. Request a new one.' : '');
   const [busy, setBusy] = useState(false);
+  // The token must not outlive this screen in the address bar or history.
+  const clearLink = () => { try { window.history.replaceState(null, '', '/dashboard#login'); } catch {} };
+  const back = () => { clearLink(); onBack(); };
 
-  const requestCode = async () => {
+  const requestLink = async () => {
     if (!email) return;
     setBusy(true); setMsg('');
     try {
-      // Wired to Better Auth's forgot-password route. Body shape matches
-      // Better Auth's expected { email, redirectTo }.
-      const r = await fetch(API + '/api/auth/forget-password', {
+      const r = await fetch(API + '/api/auth/request-password-reset', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ email }),
+        body: JSON.stringify({ email, redirectTo: RESET_RETURN }),
       });
-      const j = await r.json();
-      if (!r.ok) { setMsg(j.error || 'failed'); return; }
-      // Dev-expose mode (PT_SIGNUP_MODE_DEV_EXPOSE_PW_CODE=1) returns the
-      // code in the response so a fresh self-hoster can test the flow before
-      // wiring an email provider. In prod the user just sees the boring line.
-      if (j.code) {
-        setCode(j.code);
-        setMsg('Dev-expose mode is on for this cluster: the code below is pre-filled. In production this arrives via the configured email provider only.');
-      } else {
-        setMsg('If an account exists for that email, a reset code is on its way.');
-      }
-      setStep('reset');
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setMsg(j.message || j.error || 'Could not send the link. Try again.'); return; }
+      setStep('sent');
     } catch (e) { setMsg(String(e?.message || e)); }
     finally { setBusy(false); }
   };
   const submitReset = async () => {
-    if (!code || newPw.length < 8) return;
+    if (!token || newPw.length < 8) return;
     setBusy(true); setMsg('');
     try {
       const r = await fetch(API + '/api/auth/reset-password', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code, newPassword: newPw }),
+        body: JSON.stringify({ token, newPassword: newPw }),
       });
-      const j = await r.json();
-      if (!r.ok) { setMsg(j.error || 'failed'); return; }
-      setMsg('Password reset. Sign in with the new password.');
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setMsg(j.code === 'INVALID_TOKEN' ? 'This reset link has expired or was already used. Request a new one.' : (j.message || j.error || 'Could not reset the password.'));
+        if (j.code === 'INVALID_TOKEN') { clearLink(); setStep('request'); }
+        return;
+      }
+      clearLink();
       setStep('done');
     } catch (e) { setMsg(String(e?.message || e)); }
     finally { setBusy(false); }
@@ -1914,41 +1922,41 @@ function ForgotPassword({ email: initialEmail, onBack }) {
 
   return h('div', { className: 'mt-2' },
     step === 'request' && h('div', null,
-      h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Enter your email — we\'ll send a reset code.'),
+      h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Enter your email. We send a link to reset your password.'),
       h('input', {
         type: 'email', value: email, onChange: e => setEmail(e.target.value),
-        onKeyDown: e => { if (e.key === 'Enter') requestCode(); },
+        onKeyDown: e => { if (e.key === 'Enter') requestLink(); },
         placeholder: 'you@example.com', autoFocus: true,
         className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
       }),
-      msg && h('div', { className: 'text-[12px] text-zinc-400 mb-2' }, msg),
+      msg && h('div', { className: 'text-[12px] text-amber-400 mb-2' }, msg),
       h('div', { className: 'flex gap-2' },
-        h('button', { disabled: !email || busy, onClick: requestCode, className: 'flex-1 btn-primary' }, busy ? 'sending…' : 'send code'),
-        h('button', { onClick: onBack, className: 'btn-ghost' }, 'back'),
+        h('button', { disabled: !email || busy, onClick: requestLink, className: 'flex-1 btn-primary' }, busy ? 'sending…' : 'send link'),
+        h('button', { onClick: back, className: 'btn-ghost' }, 'back'),
       ),
     ),
+    step === 'sent' && h('div', null,
+      h('div', { className: 'text-[13px] text-zinc-300 mb-3' }, 'If an account exists for that email, a reset link is on its way. The link works for 1 hour.'),
+      h('button', { onClick: back, className: 'w-full btn-primary' }, 'back to sign in'),
+    ),
     step === 'reset' && h('div', null,
-      msg && h('div', { className: 'text-[12px] text-zinc-400 mb-3' }, msg),
-      h('label', { className: 'block text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'Reset code'),
-      h('input', {
-        type: 'text', value: code, onChange: e => setCode(e.target.value),
-        className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3 font-mono',
-      }),
+      h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Choose a new password. Every session of this account signs out.'),
+      msg && h('div', { className: 'text-[12px] text-amber-400 mb-2' }, msg),
       h('label', { className: 'block text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'New password'),
       h('input', {
         type: 'password', value: newPw, onChange: e => setNewPw(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter') submitReset(); },
-        placeholder: '≥ 8 characters',
+        placeholder: '≥ 8 characters', autoFocus: true, autoComplete: 'new-password',
         className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
       }),
       h('div', { className: 'flex gap-2' },
-        h('button', { disabled: !code || newPw.length < 8 || busy, onClick: submitReset, className: 'flex-1 btn-primary' }, busy ? 'resetting…' : 'reset password'),
-        h('button', { onClick: onBack, className: 'btn-ghost' }, 'back'),
+        h('button', { disabled: newPw.length < 8 || busy, onClick: submitReset, className: 'flex-1 btn-primary' }, busy ? 'resetting…' : 'reset password'),
+        h('button', { onClick: back, className: 'btn-ghost' }, 'back'),
       ),
     ),
     step === 'done' && h('div', null,
-      h('div', { className: 'text-[13px] text-zinc-300 mb-3' }, msg),
-      h('button', { onClick: onBack, className: 'w-full btn-primary' }, 'back to sign in'),
+      h('div', { className: 'text-[13px] text-zinc-300 mb-3' }, 'Password changed. Sign in with the new password.'),
+      h('button', { onClick: back, className: 'w-full btn-primary' }, 'back to sign in'),
     ),
   );
 }
@@ -6700,16 +6708,17 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
   );
 
   return h('div', { className: 'mb-3' },
-    // No promise of a credit amount here. The milestone grants are config-driven
-    // (default 0) and never reach the browser, so "get $X" would be a number this
-    // page cannot know.
+    // The only amount promised is the one the server says verifying still grants
+    // (trial_on_verify_usd: the signup trial waits for a verified email). The
+    // milestone grants are config-driven and never reach the browser.
     showCard && strip('card', 'No card on file.',
       'Add one to turn on automatic top-ups. Nothing is charged when you add it.',
       h('button', {
         type: 'button', onClick: addCard, disabled: addBusy,
         className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
       }, addBusy ? 'opening Stripe…' : 'Add card')),
-    showEmail && strip('email', 'Verify your email address.',
+    showEmail && strip('email',
+      acct?.trial_on_verify_usd > 0 ? `Verify your email to get $${acct.trial_on_verify_usd} of free credit.` : 'Verify your email address.',
       // Kept short on purpose: the strip is one flex row that wraps, and a longer
       // sentence pushes the button onto its own line at ordinary widths.
       'We’ll send a link to ' + (me?.user?.email || 'your address') + '. One click confirms it.',

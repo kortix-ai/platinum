@@ -560,6 +560,8 @@ test('GET /account returns the full contract the dashboard codes against', async
     // Shadow by default: metered, nothing debited, no promo redemption.
     billing_live: false,
     promotions_available: false,
+    // Not a personal org awaiting its trial (the mocked DB has no such row).
+    trial_on_verify_usd: 0,
   });
 });
 

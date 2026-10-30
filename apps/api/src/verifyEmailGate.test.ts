@@ -18,7 +18,7 @@ import { test, expect, describe, beforeEach } from 'bun:test';
 // suite passed alone and failed in the full run. Re-assert per test and clear
 // the memo so the value below wins regardless of collection order.
 process.env.PT_DASHBOARD_ORIGINS = 'https://platinum.dev';
-const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SEND_PATH, MAX_PEEK_BYTES } =
+const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SEND_PATH, RESET_SEND_PATH, MAX_PEEK_BYTES } =
   await import('./verifyEmailGate');
 const { __resetDashboardOriginsForTests } = await import('./dashboardOrigins');
 
@@ -235,5 +235,37 @@ describe('body handling', () => {
     }
     const res = await call(post(undefined, { ip, body: '{not json' }), T0 + PER_IP.burst);
     expect(res?.status).toBe(429);
+  });
+});
+
+// POST /api/auth/request-password-reset has the same shape (no session, mail to
+// the address in the body), so it gets the same two buckets, kept apart from
+// the verification ones: a reset must not spend a verification send, or the
+// reverse.
+describe('password reset sends', () => {
+  test('the per-address limit bites on the reset path', async () => {
+    const addr = 'reset-victim@example.com';
+    for (let i = 0; i < PER_EMAIL.burst; i++) {
+      expect(await call(post(addr, { path: RESET_SEND_PATH }), T0 + i)).toBeNull();
+    }
+    const r = await call(post(addr, { path: RESET_SEND_PATH }), T0 + PER_EMAIL.burst);
+    expect(r?.status).toBe(429);
+    expect(((await r!.json()) as { error: string }).error).toContain('password reset emails');
+  });
+
+  test('reset and verification buckets are separate', async () => {
+    const addr = 'both-paths@example.com';
+    for (let i = 0; i < PER_EMAIL.burst; i++) {
+      expect(await call(post(addr, { path: RESET_SEND_PATH }), T0 + i)).toBeNull();
+    }
+    expect(await call(post(addr), T0 + PER_EMAIL.burst)).toBeNull();
+  });
+
+  test('the per-IP limit bites on the reset path', async () => {
+    const ip = '198.51.100.77';
+    for (let i = 0; i < PER_IP.burst; i++) {
+      expect(await call(post(`r${i}@example.com`, { ip, path: RESET_SEND_PATH }), T0 + i)).toBeNull();
+    }
+    expect((await call(post('rN@example.com', { ip, path: RESET_SEND_PATH }), T0 + PER_IP.burst))?.status).toBe(429);
   });
 });

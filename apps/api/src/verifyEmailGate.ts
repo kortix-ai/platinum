@@ -1,4 +1,6 @@
-// Admission control for POST /api/auth/send-verification-email.
+// Admission control for POST /api/auth/send-verification-email, and for
+// POST /api/auth/request-password-reset, which has the same shape: no session,
+// mail to the address in the body. Each path keeps its own buckets.
 //
 // This is the one auth route that makes the control plane send mail to an
 // address the CALLER names, and better-auth serves it WITHOUT a session: with
@@ -24,9 +26,16 @@ import { rateCheck, rateLimitIp, noteRateDenial } from './rateLimit';
 import { dashboardCorsHeaders } from './dashboardOrigins';
 import { brakeShed, spreadRetryAfterSeconds } from './sheddingBrake';
 
-// Exact path. Compared with ===, never a prefix, so no other route can be
+// Exact paths. Looked up whole, never as a prefix, so no other route can be
 // caught by this gate however the router later changes.
 export const VERIFY_SEND_PATH = '/api/auth/send-verification-email';
+export const RESET_SEND_PATH = '/api/auth/request-password-reset';
+// Path → bucket prefix + the denial reason's stem. A Map, so a path like
+// `/__proto__` can never resolve to anything.
+const GATED = new Map<string, { bucket: string; reason: string; what: string }>([
+  [VERIFY_SEND_PATH, { bucket: 'vemail', reason: 'verify_email', what: 'verification emails' }],
+  [RESET_SEND_PATH,  { bucket: 'preset', reason: 'password_reset', what: 'password reset emails' }],
+]);
 
 // Rates. A human who did not get the mail resends once, waits, maybe twice
 // more: 3/hour per address covers that with nothing left over for a flood, and
@@ -77,7 +86,7 @@ export async function verifySendTargetEmail(req: Request): Promise<string | null
 // headers have to be set by hand or the browser reports an opaque network
 // error instead of a 429 it could surface. Same reasoning, and the same header
 // set, as deniedResponse() in rateLimit.ts.
-function denied(req: Request, retryAfterS: number, reason: string): Response {
+function denied(req: Request, retryAfterS: number, reason: string, what: string): Response {
   noteRateDenial(reason);
   const headers: Record<string, string> = {
     'content-type': 'application/json',
@@ -89,7 +98,7 @@ function denied(req: Request, retryAfterS: number, reason: string): Response {
   };
   Object.assign(headers, dashboardCorsHeaders(req.headers.get('origin')));
   return new Response(JSON.stringify({
-    error: 'too many verification emails requested, try again shortly',
+    error: `too many ${what} requested, try again shortly`,
     code: 'rate_limited',
   }), { status: 429, headers });
 }
@@ -111,7 +120,8 @@ function denied(req: Request, retryAfterS: number, reason: string): Response {
 export async function verifyEmailSendGate(
   req: Request, method: string, url: URL, isPreviewHost: boolean, now: number = Date.now(),
 ): Promise<Response | null> {
-  if (method !== 'POST' || url.pathname !== VERIFY_SEND_PATH) return null;
+  const gate = method === 'POST' ? GATED.get(url.pathname) : undefined;
+  if (!gate) return null;
   // A tenant app on a preview host may legitimately serve this exact path.
   // That is their traffic, not ours. Same carve-out preAuthGate makes.
   if (isPreviewHost) return null;
@@ -119,14 +129,14 @@ export async function verifyEmailSendGate(
   // Bucket keys live in the in-process Map only and are never logged.
   const email = await verifySendTargetEmail(req);
   if (email) {
-    const d = rateCheck(`vemail:addr:${email}`, PER_EMAIL.ratePerS, PER_EMAIL.burst, now);
+    const d = rateCheck(`${gate.bucket}:addr:${email}`, PER_EMAIL.ratePerS, PER_EMAIL.burst, now);
     // Braked, like every other refusal decided from an in-memory bucket: this
     // one answers without sending mail or touching the database, so unbraked it
     // is the cheapest possible reply to a mail-bombing script. Nothing is held —
     // the token has already been taken or refused.
-    if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, 'verify_email_addr'); }
+    if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, `${gate.reason}_addr`, gate.what); }
   }
-  const d = rateCheck(`vemail:ip:${rateLimitIp(req.headers)}`, PER_IP.ratePerS, PER_IP.burst, now);
-  if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, 'verify_email_ip'); }
+  const d = rateCheck(`${gate.bucket}:ip:${rateLimitIp(req.headers)}`, PER_IP.ratePerS, PER_IP.burst, now);
+  if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, `${gate.reason}_ip`, gate.what); }
   return null;
 }

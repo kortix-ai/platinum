@@ -139,7 +139,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       signupDomains,
       // No SMTP wired → no password reset codes can be delivered. Dashboard
       // hides "Forgot password?" when this is false.
-      passwordResetEnabled: !!process.env.PT_SMTP_URL,
+      // Reset mails go through the same provider as every other mail.
+      passwordResetEnabled: emailEnabled(),
       // An email provider configured → invites are emailed. When false, the dashboard
       // shows the copy-link fallback instead of promising "we emailed them".
       emailEnabled: emailEnabled(),
