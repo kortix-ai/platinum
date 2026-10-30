@@ -42,7 +42,11 @@
 // GiB vs GB is treated as 1:1 (the ~7% difference is well inside the list-price
 // spread and applies to every row). Base-plan fees, egress, per-request/creation
 // charges, region multipliers, and free signup credits are all EXCLUDED — pure
-// per-unit on-demand list rates, same basis for everyone.
+// per-unit on-demand list rates, same basis for everyone. Excluded from the
+// totals is not the same as free: Platinum bills egress at $0.04/GiB
+// (pricing.egress_gib_micros), and the footnote below says so in plain text.
+// apps/api/src/config.policy.test.ts pins the Platinum row, this block's
+// Platinum line and the footnote to the API's prices.
 //
 // Competitor names live ONLY in this comparison — nowhere else on the page
 // (user's rule: compare here, don't name-drop in copy). Keep this block in sync
@@ -201,10 +205,12 @@ export default function Economics() {
             Platinum rates: <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0324</span> / vCPU·hr
             · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0108</span> / GB RAM·hr
             · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0526</span> / GB disk·mo
+            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.04</span> / GiB egress
           </div>
           <div className="pt-2 text-[10.5px]" style={{ color: 'var(--pt-500)' }}>
             Published list prices · verified Jul 2026 · compute &amp; disk billed per running hour (disk $/GB·mo prorated ÷ 730, after each vendor's free storage) ·
-            AWS = Lambda MicroVMs · Vercel &amp; Cloudflare active-CPU at full util · Cloudflare = Containers · Fly = Sprites · base fees, egress &amp; credits excluded
+            AWS = Lambda MicroVMs · Vercel &amp; Cloudflare active-CPU at full util · Cloudflare = Containers · Fly = Sprites · base fees &amp; credits excluded ·
+            egress left out of these totals, billed by Platinum at $0.04/GiB · <a href="/docs/billing" style={{ textDecoration: 'underline', textUnderlineOffset: 2 }}>all Platinum rates</a>
           </div>
         </div>
       </div>

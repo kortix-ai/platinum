@@ -429,8 +429,11 @@ function validateBillingWriteMode(v: unknown): string | null {
 //   cpu 9 µ$/vCPU-s    = $0.0324/vCPU-hr
 //   ram 3 µ$/GiB-s     = $0.0108/GiB-hr
 //   storage 72 µ$/GB-h = $0.0526/GB-month
-// apps/web quotes these same numbers (economics.tsx, faq.tsx, page.tsx JSON-LD);
-// config.policy.test.ts fails the build if the two disagree. A price change is a
+// apps/web quotes these same numbers (economics.tsx, faq.tsx, page.tsx JSON-LD,
+// layout.tsx, ptxp/_public/content.ts) and docs/billing.md lists every rate,
+// REGISTRY's egress/build/snapshot defaults and the projected volume price
+// included; config.policy.test.ts fails the build if any of them disagrees with
+// the code. A price change is a
 // deploy: settlement reads the price at settle time, an open segment closes on a
 // price change, and rows already written keep the price stamped on them.
 //
@@ -521,6 +524,12 @@ const PROJECTED_POLICY: Record<string, PolicyValue> = {
   'billing.volume_gib_hour_micros': 82,
   'billing.volume_snapshot_gib_hour_micros': 55,
 };
+
+/** The value this build projects for a PROJECTED_POLICY key (undefined for any
+ *  other key). Read-only; config.policy.test.ts pins published prices to it. */
+export function projectedPolicyValue(key: string): PolicyValue | undefined {
+  return Object.prototype.hasOwnProperty.call(PROJECTED_POLICY, key) ? PROJECTED_POLICY[key] : undefined;
+}
 
 /**
  * Bumped whenever PROJECTED_POLICY changes. A build only re-projects when its

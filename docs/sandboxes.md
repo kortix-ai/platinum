@@ -80,7 +80,7 @@ The create body also accepts `ssh_keys` ([Terminal](terminal.md)) and `gpus`. Fu
 | `failed-start` | The sandbox did not come up. If it ran before, `start` retries it. |
 | `deleted` | The sandbox and its disk are torn down. This state is final; the record remains for the [audit log](audit.md). |
 
-Only `running` bills compute. `stopped` bills local storage. `archived` bills nothing. See [Billing](billing.md).
+Only `running` bills compute. `stopped` bills disk. `archived` bills disk at half the rate. See [Billing](billing.md).
 
 ### Retention
 
@@ -465,7 +465,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" -H "Authorization: Bearer $P
 
 ## Archive
 
-Archive a `stopped` sandbox only. Archiving moves the disk to cold storage and frees the local disk. An `archived` sandbox bills nothing. `start` restores it; there is no separate unarchive endpoint.
+Archive a `stopped` sandbox only. Archiving moves the disk to cold storage and frees the local disk. An `archived` sandbox bills its disk at the archived rate in [Billing](billing.md). `start` restores it; there is no separate unarchive endpoint.
 
 ```ts
 await sbx.archive();
