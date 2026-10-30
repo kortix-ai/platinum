@@ -82,13 +82,13 @@ func TestPlanLiveResizeBoot(t *testing.T) {
 		"root mode takes a root-volume box": {mode: "root", rootVol: true, cpu: 2, ramMb: 2048, hostCPUs: 32, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 16, hotplugMb: 14336, bootMb: 2048},
 		"booting above the cap keeps boot":  {mode: "all", cpu: 20, ramMb: 2048, hostCPUs: 32, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 20, hotplugMb: 14336, bootMb: 2048},
 		// With the guest certain to plug at boot: a floor at a quarter.
-		"64 GB box: 16..128 GB": {mode: "root", rootVol: true, cpu: 16, ramMb: 65536, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 114688, bootMb: 16384, pluggedMb: 49152},
-		"16 GB box: 4..32 GB":   {mode: "all", cpu: 4, ramMb: 16384, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 28672, bootMb: 4096, pluggedMb: 12288},
-		"4 GB box: floor 2 GB":  {mode: "all", cpu: 2, ramMb: 4096, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 14336, bootMb: 2048, pluggedMb: 2048},
-		"2 GB box: no floor":    {mode: "all", cpu: 2, ramMb: 2048, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 14336, bootMb: 2048},
-		"odd size plugs whole blocks": {mode: "all", cpu: 2, ramMb: 10000, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 17920, bootMb: 2576, pluggedMb: 7424},
+		"64 GB box: 16..128 GB":                    {mode: "root", rootVol: true, cpu: 16, ramMb: 65536, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 114688, bootMb: 16384, pluggedMb: 49152},
+		"16 GB box: 4..32 GB":                      {mode: "all", cpu: 4, ramMb: 16384, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 28672, bootMb: 4096, pluggedMb: 12288},
+		"4 GB box: floor 2 GB":                     {mode: "all", cpu: 2, ramMb: 4096, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 14336, bootMb: 2048, pluggedMb: 2048},
+		"2 GB box: no floor":                       {mode: "all", cpu: 2, ramMb: 2048, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 14336, bootMb: 2048},
+		"odd size plugs whole blocks":              {mode: "all", cpu: 2, ramMb: 10000, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 17920, bootMb: 2576, pluggedMb: 7424},
 		"ceiling under the request keeps no floor": {mode: "all", cpu: 2, ramMb: 65536, hostCPUs: 240, capCPU: 32, capRamMb: 49152, plug: true, ok: true, maxCPU: 32, bootMb: 65536},
-		"ceiling caps the region over a floor":    {mode: "all", cpu: 2, ramMb: 65536, hostCPUs: 240, capCPU: 32, capRamMb: 98304, plug: true, ok: true, maxCPU: 32, hotplugMb: 81920, bootMb: 16384, pluggedMb: 49152},
+		"ceiling caps the region over a floor":     {mode: "all", cpu: 2, ramMb: 65536, hostCPUs: 240, capCPU: 32, capRamMb: 98304, plug: true, ok: true, maxCPU: 32, hotplugMb: 81920, bootMb: 16384, pluggedMb: 49152},
 	} {
 		b, ok := planLiveResizeBoot(tc.mode, tc.optOut, tc.rootVol, tc.gpus, tc.cpu, tc.ramMb, tc.hostCPUs, tc.capCPU, tc.capRamMb, tc.plug)
 		if ok != tc.ok || (ok && (b.MaxCPU != tc.maxCPU || b.HotplugMb != tc.hotplugMb || b.BootRamMb != tc.bootMb || b.PluggedMb != tc.pluggedMb)) {

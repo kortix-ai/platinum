@@ -351,14 +351,14 @@ func planLiveResize(c chCompute, cpu, ramMb int) (liveResizePlan, error) {
 
 // liveGuestCompute mirrors invm-agent computeStats.
 type liveGuestCompute struct {
-	CPUsOnline  int    `json:"cpus_online"`
-	CPUsPresent int    `json:"cpus_present"`
-	Onlined     []int  `json:"onlined,omitempty"`
-	MemTotalKB  int64  `json:"mem_total_kb"`
+	CPUsOnline  int   `json:"cpus_online"`
+	CPUsPresent int   `json:"cpus_present"`
+	Onlined     []int `json:"onlined,omitempty"`
+	MemTotalKB  int64 `json:"mem_total_kb"`
 	// 0 from a guest agent older than the field: no in-use guard then.
-	MemAvailableKB int64 `json:"mem_available_kb"`
-	VirtioMem   bool   `json:"virtio_mem"`
-	Errors      string `json:"errors,omitempty"`
+	MemAvailableKB int64  `json:"mem_available_kb"`
+	VirtioMem      bool   `json:"virtio_mem"`
+	Errors         string `json:"errors,omitempty"`
 }
 
 // Seams for the tests: the guest call, the CH pid, /proc, systemctl, timing.
