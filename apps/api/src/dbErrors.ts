@@ -108,6 +108,25 @@ function isDroppedConnectionLink(err: unknown): boolean {
 }
 
 /**
+ * The connection was never established: postgres.js gave up opening it after
+ * connect_timeout. Its connect timer runs only until the server's first
+ * ReadyForQuery, and on expiry it fails just the query that triggered the
+ * connect, which had not been sent. So the statement never reached the server
+ * and re-running it is safe whatever it is, a write included.
+ *
+ * The message fallback applies only to an error with no code of its own: a
+ * server error (which carries a SQLSTATE) that merely quotes the word did reach
+ * the server.
+ */
+export function isConnectTimeoutError(err: unknown): boolean {
+  return anyLink(err, (link) => {
+    const e = link as { code?: unknown; message?: unknown } | null | undefined;
+    if (e?.code === 'CONNECT_TIMEOUT') return true;
+    return e?.code == null && /\bCONNECT_TIMEOUT\b/.test(String(e?.message ?? ''));
+  });
+}
+
+/**
  * A stable grouping key for infrastructure errors, so ONE episode is ONE alert.
  *
  * Without this every failing statement is its own exception — different SQL,
