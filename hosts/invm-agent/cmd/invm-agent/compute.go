@@ -47,6 +47,10 @@ type computeStats struct {
 	CPUsPresent int   `json:"cpus_present"`
 	Onlined     []int `json:"onlined,omitempty"`
 	MemTotalKB  int64 `json:"mem_total_kb"`
+	// MemAvailableKB is /proc/meminfo MemAvailable: the host never shrinks a
+	// guest's memory past what it is using (plus a margin), or the guest's own
+	// kernel would OOM-kill its work to make room.
+	MemAvailableKB int64 `json:"mem_available_kb"`
 	// VirtioMem: a virtio-mem device exists AND a driver is bound to it. The
 	// host refuses a memory resize without it, because the request would be
 	// accepted by the hypervisor and never reach the guest.
@@ -100,7 +104,8 @@ func onlineCPUs() (*computeStats, error) {
 	if st.CPUsOnline == 0 {
 		st.CPUsOnline = st.CPUsPresent // no list file: trust the directory count
 	}
-	st.MemTotalKB = memTotalKB(filepath.Join(procRoot, "meminfo"))
+	st.MemTotalKB = meminfoKB(filepath.Join(procRoot, "meminfo"), "MemTotal:")
+	st.MemAvailableKB = meminfoKB(filepath.Join(procRoot, "meminfo"), "MemAvailable:")
 	st.VirtioMem = virtioMemBound()
 	st.Errors = strings.Join(errs, "; ")
 	if len(st.Onlined) > 0 {
@@ -143,7 +148,7 @@ func readTrim(p string) string {
 	return strings.TrimSpace(string(b))
 }
 
-func memTotalKB(meminfo string) int64 {
+func meminfoKB(meminfo, key string) int64 {
 	f, err := os.Open(meminfo)
 	if err != nil {
 		return 0
@@ -152,7 +157,7 @@ func memTotalKB(meminfo string) int64 {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
-		if len(fields) >= 2 && fields[0] == "MemTotal:" {
+		if len(fields) >= 2 && fields[0] == key {
 			v, _ := strconv.ParseInt(fields[1], 10, 64)
 			return v
 		}

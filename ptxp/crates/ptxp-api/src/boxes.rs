@@ -54,6 +54,61 @@ pub struct DevBox {
     /// `pt.supersedes`: the sandbox id of the machine this one replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<String>,
+    /// What this running box can change to without a restart (`live_resize`,
+    /// apps/api liveResize.ts liveResizeView). None when the API does not
+    /// know (stopped, just booted, an older API).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveRange>,
+}
+
+/// A running box's live-resize range, as its host reported it.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LiveRange {
+    pub max_cpu: u32,
+    pub min_ram_mb: u32,
+    pub max_ram_mb: u32,
+    /// Booted with room to change at all.
+    pub supported: bool,
+    /// A live resize running now, to (cpu, ram_mb).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight: Option<(u32, u32)>,
+}
+
+impl LiveRange {
+    fn parse(v: &Value) -> Option<LiveRange> {
+        let o = v.get("live_resize").filter(|x| x.is_object())?;
+        let num = |k: &str| o.get(k).and_then(|x| x.as_u64()).map(|x| x as u32);
+        let in_flight = o.get("in_flight").filter(|x| x.is_object()).and_then(|f| Some((f.get("cpu")?.as_u64()? as u32, f.get("ram_mb")?.as_u64()? as u32)));
+        Some(LiveRange {
+            max_cpu: num("max_cpu")?,
+            min_ram_mb: num("min_ram_mb")?,
+            max_ram_mb: num("max_ram_mb")?,
+            supported: o.get("supported").and_then(|x| x.as_bool()).unwrap_or(true),
+            in_flight,
+        })
+    }
+
+    /// Why `cpu`/`ram_mb` cannot be reached live, or None when it can.
+    pub fn why_not(&self, cpu: u32, ram_mb: u32) -> Option<String> {
+        if !self.supported {
+            return Some("it started without room to change size live; one restart gives it that room".into());
+        }
+        if cpu > self.max_cpu {
+            return Some(format!("{cpu} CPU is above the {} it can reach live", self.max_cpu));
+        }
+        if ram_mb > self.max_ram_mb {
+            return Some(format!("{} RAM is above the {} it can reach live", spec::ram_text(ram_mb), spec::ram_text(self.max_ram_mb)));
+        }
+        if ram_mb < self.min_ram_mb {
+            return Some(format!("{} RAM is below the {} it started with, the least it can go to live", spec::ram_text(ram_mb), spec::ram_text(self.min_ram_mb)));
+        }
+        None
+    }
+
+    /// `1–32 CPU · 16–128 GB live`.
+    pub fn text(&self) -> String {
+        format!("1–{} CPU · {}–{} live", self.max_cpu, spec::ram_text(self.min_ram_mb), spec::ram_text(self.max_ram_mb))
+    }
 }
 
 fn s(v: &Value, keys: &[&str]) -> Option<String> {
@@ -105,6 +160,7 @@ impl DevBox {
             last_active_at: s(v, &["last_activity_at", "lastActivityAt"]),
             role: s(&md, &[spec::META_ROLE]),
             supersedes: s(&md, &[spec::META_SUPERSEDES]),
+            live: LiveRange::parse(v),
             id,
         })
     }
@@ -925,9 +981,79 @@ pub async fn fork(ctx: &Ctx, from: &DevBox, name: &str) -> anyhow::Result<DevBox
     r
 }
 
-/// Stop (when running), resize, start again (when it was running). A box
-/// the platform can resize live (the API answers 2xx while it runs) is not
-/// stopped at all.
+/// How a live resize of a running box went (`POST /resize` while it runs).
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveResize {
+    /// Changed in place: nothing restarted. `partial` when the box kept more
+    /// memory than asked (the guest was using it: `in_use_mb`).
+    Done { cpu: u32, ram_mb: u32, partial: bool, in_use_mb: Option<u32> },
+    /// The platform cannot do this one live (its reason): it needs a restart.
+    NeedsRestart(String),
+}
+
+/// How long a live resize may take before we stop waiting for it to settle:
+/// a large memory shrink empties the guest 128 MiB at a time.
+const LIVE_SETTLE: Duration = Duration::from_secs(240);
+
+/// Resize a running box in place. Never stops or restarts it: what the
+/// platform cannot do live comes back as [`LiveResize::NeedsRestart`].
+pub async fn resize_live(ctx: &Ctx, b: &DevBox, cpu: Option<u32>, ram_mb: Option<u32>) -> anyhow::Result<LiveResize> {
+    let mut span = Span::start("box.resize_live");
+    span.on_box(&b.name, &b.id, b.region.as_deref());
+    let r = async {
+        let mut body = serde_json::Map::new();
+        if let Some(c) = cpu {
+            body.insert("cpu".into(), Value::from(c));
+        }
+        if let Some(r) = ram_mb {
+            body.insert("ram_mb".into(), Value::from(r));
+        }
+        let c = ctx.client.for_origin(b.api_url.as_deref());
+        let path = format!("/v1/sandboxes/{}/resize", seg(&b.id)?);
+        let v: Value = match c.post(&path).json(&body).timeout(Duration::from_secs(75)).send().await {
+            Ok(v) => v,
+            // 409 sandbox_not_resizable: the platform's reason it needs a restart.
+            Err(e) if e.status() == Some(409) && e.code() == Some("sandbox_not_resizable") => {
+                let why = e
+                    .body()
+                    .and_then(|b| b.pointer("/live_resize/reason").or_else(|| b.get("message")).or_else(|| b.get("error")))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("this machine cannot change CPU or RAM while it runs")
+                    .to_string();
+                return Ok(LiveResize::NeedsRestart(why));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if v.get("code").and_then(|x| x.as_str()) == Some("live_resize_pending") {
+            // Still settling on the host (a big memory shrink): wait for the
+            // claim to close, then report what the box has.
+            span.phase("pending");
+            let t0 = Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let nb = get(ctx, &b.id).await?;
+                if nb.live.as_ref().is_some_and(|l| l.in_flight.is_none()) || t0.elapsed() > LIVE_SETTLE {
+                    let want = (cpu.unwrap_or(b.cpu), ram_mb.unwrap_or(b.ram_mb));
+                    return Ok(LiveResize::Done { cpu: nb.cpu, ram_mb: nb.ram_mb, partial: (nb.cpu, nb.ram_mb) != want, in_use_mb: None });
+                }
+            }
+        }
+        span.attr("live", true).phase("resize");
+        Ok(LiveResize::Done {
+            cpu: n(&v, &["cpu"]),
+            ram_mb: n(&v, &["ram_mb"]),
+            partial: v.get("partial").and_then(|x| x.as_bool()).unwrap_or(false),
+            in_use_mb: v.pointer("/live/in_use_mb").and_then(|x| x.as_u64()).map(|x| x as u32),
+        })
+    }
+    .await;
+    ctx.client.record(span.end_with(&r));
+    r
+}
+
+/// Stop (when running), resize, start again (when it was running): a cold
+/// boot at the new size. A stopped box takes the size at its next start.
+/// The caller has said yes to the restart ([`resize_live`] first).
 pub async fn resize(ctx: &Ctx, b: &DevBox, cpu: Option<u32>, ram_mb: Option<u32>) -> anyhow::Result<DevBox> {
     let mut span = Span::start("box.resize");
     span.on_box(&b.name, &b.id, b.region.as_deref());
@@ -946,15 +1072,6 @@ pub async fn resize(ctx: &Ctx, b: &DevBox, cpu: Option<u32>, ram_mb: Option<u32>
         let path = format!("/v1/sandboxes/{}/resize", seg(&b.id)?);
         let was_running = b.is_running();
         if was_running {
-            match c.post(&path).json(&body).send_unit().await {
-                Ok(()) => {
-                    span.attr("live", true).phase("resize");
-                    return Ok(get(ctx, &b.id).await?);
-                }
-                // 409 sandbox_not_resizable: not hot on this platform yet.
-                Err(e) if e.status() == Some(409) => {}
-                Err(e) => return Err(e.into()),
-            }
             stop(ctx, b).await?;
             span.phase("stop");
         }
@@ -1229,6 +1346,28 @@ pub async fn settle_work(ctx: &Ctx, b: &DevBox) -> WorkMount {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_running_box_knows_what_it_can_change_to_live() {
+        let v = json!({"id": "sbx_1", "name": "box-main", "state": "running", "cpu": 16, "ram_mb": 65536,
+            "live_resize": {"max_cpu": 32, "min_ram_mb": 16384, "max_ram_mb": 131072, "supported": true, "in_flight": null, "as_of": "x"}});
+        let b = DevBox::parse(&v).unwrap();
+        let l = b.live.clone().unwrap();
+        assert_eq!((l.max_cpu, l.min_ram_mb, l.max_ram_mb, l.in_flight), (32, 16384, 131072, None));
+        // Down to 48, 32, 16 GB and up to 128 GB: live. 8 GB and 256 GB: a restart, said why.
+        for ram in [49152, 32768, 16384, 131072] {
+            assert_eq!(l.why_not(16, ram), None, "{ram}");
+        }
+        assert!(l.why_not(16, 8192).unwrap().contains("below the 16 GB it started with"));
+        assert!(l.why_not(16, 262144).unwrap().contains("above the 128 GB"));
+        assert!(l.why_not(64, 65536).unwrap().contains("above the 32"));
+        let old = LiveRange { max_cpu: 16, min_ram_mb: 65536, max_ram_mb: 65536, supported: false, in_flight: None };
+        assert!(old.why_not(16, 49152).unwrap().contains("without room"));
+        // An API without the field: unknown, not "unsupported".
+        assert_eq!(DevBox::parse(&json!({"id": "sbx_2", "state": "running"})).unwrap().live, None);
+        let pending = json!({"id": "sbx_3", "state": "running", "live_resize": {"max_cpu": 8, "min_ram_mb": 2048, "max_ram_mb": 16384, "supported": true, "in_flight": {"cpu": 4, "ram_mb": 4096}}});
+        assert_eq!(DevBox::parse(&pending).unwrap().live.unwrap().in_flight, Some((4, 4096)));
+    }
 
     #[test]
     fn a_listing_sees_a_rename_made_elsewhere() {

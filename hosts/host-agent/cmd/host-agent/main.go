@@ -306,6 +306,10 @@ type vmEntry struct {
 	// that ever came up — including one later paused/snapshotted, which then
 	// stops answering — is never a watchdog reap candidate. Guarded by vmsMu.
 	bootReady bool
+	// liveRange is what this boot can be resized to live (live_resize.go):
+	// set by startVMAt from its plan, read from `ch-remote info` once for a
+	// restored or adopted VM. nil until known. Guarded by vmsMu.
+	liveRange *liveResizeRange
 }
 
 // bootEpochCounter hands each startVM a unique, monotonic boot id. See vmEntry.epoch.
@@ -2049,6 +2053,9 @@ func heartbeatLoop(ctx context.Context) {
 				// its absence as "unknown limit" — so host and CP can roll
 				// in either order.
 				MemLimitBytes int64 `json:"memLimitBytes,omitempty"`
+				// What this VM can be resized to live (live_resize.go).
+				// omitempty for the same reason: either side may be older.
+				LiveResize *liveResizeRange `json:"liveResize,omitempty"`
 			}
 			res := make([]sbxResEntry, 0, len(owned))
 			for _, sid := range owned {
@@ -2056,7 +2063,7 @@ func heartbeatLoop(ctx context.Context) {
 				if !ok {
 					continue
 				}
-				res = append(res, sbxResEntry{SandboxID: sid, CPUUsageUsec: cpu, MemCurrentBytes: mem, MemLimitBytes: memMax})
+				res = append(res, sbxResEntry{SandboxID: sid, CPUUsageUsec: cpu, MemCurrentBytes: mem, MemLimitBytes: memMax, LiveResize: liveRangeFor(sid)})
 			}
 			if len(res) > 0 {
 				body["sandboxResStats"] = res
@@ -5846,7 +5853,8 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// Live-resize headroom for this cold boot, or nil (live_resize.go).
 	liveBoot := liveResizeBootFor(sandboxID, gpus, cpu, ramMb, rootVol)
 	if liveBoot != nil {
-		log.Printf("[host-agent] %s boot with live-resize headroom: max %d vCPU, %d MB", sandboxID, liveBoot.MaxCPU, liveBoot.maxRamMb(ramMb))
+		log.Printf("[host-agent] %s boot with live-resize headroom: max %d vCPU, %d..%d MB (%d MB plugged at boot)",
+			sandboxID, liveBoot.MaxCPU, liveBoot.BootRamMb, liveBoot.maxRamMb(), liveBoot.PluggedMb)
 	}
 	args = append(args,
 		// clocksource=kvm-clock: force the guest onto the paravirt clock instead
@@ -5903,6 +5911,11 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		"--serial", serialArg, "--console", "off",
 		"--seccomp", "true",
 	)
+	// Free page reporting (live_resize.go freePageReportingArgs): a balloon
+	// that never inflates, through which the guest hands pages it has freed
+	// back to the host. Off unless PT_GUEST_FREE_PAGE_REPORTING is on, and
+	// only for a boot that never becomes a memory snapshot.
+	args = append(args, freePageReportingArgs(sandboxID, gpus, rootVol)...)
 	// Vsock for the control RPC. The host-side unix socket sits next to the
 	// CH api.sock; the control plane dials it and speaks the CONNECT <port>\n
 	// handshake to reach the in-VM agent on vsock port 18047. This replaces
@@ -5968,6 +5981,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
+		liveRange: liveResizeRangeOfBoot(cpu, ramMb, liveBoot),
 	}
 	vmsMu.Unlock()
 	wakePeerReconcileIfMember(sandboxID)

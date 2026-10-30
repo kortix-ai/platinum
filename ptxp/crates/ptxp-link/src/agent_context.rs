@@ -108,6 +108,51 @@ pub struct Fleet {
     /// The API's `root_disk.autogrow_max_gb`: the disk grows by itself, live,
     /// up to this when 90% full (0 = off); None from an older API.
     pub disk_autogrow_gb: Option<u32>,
+    /// The API's `live_resize` for this box: what CPU and RAM change to live.
+    pub live: Option<LiveSize>,
+}
+
+/// What this box's CPU and RAM can change to without a restart, as its host
+/// reported it (`live_resize`). `supported` false: it booted without room.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveSize {
+    pub max_cpu: u32,
+    pub min_ram_mb: u32,
+    pub max_ram_mb: u32,
+    pub supported: bool,
+}
+
+fn gb_mb(mb: u32) -> String {
+    if mb.is_multiple_of(1024) {
+        format!("{} GB", mb / 1024)
+    } else {
+        format!("{:.1} GB", mb as f64 / 1024.0)
+    }
+}
+
+/// The one line on resizing this box: what changes live and what restarts.
+fn resize_line(s: &mut String, l: &Local, f: Option<&Fleet>) {
+    let n = &l.name;
+    match f.and_then(|f| f.live.as_ref()) {
+        Some(v) if v.supported => {
+            let _ = writeln!(
+                s,
+                "Resize: CPU 1–{} and RAM {}–{} change live on this machine, without a restart: running processes, terminals and agents keep running (`ptxp resize --box {n} --cpu <N> --ram <N>g`, a second or two up, longer to give memory back). RAM below {} or above {}, or CPU above {}, needs a restart (`ptxp resize` says so and asks first). A RAM decrease never takes memory in use: the machine keeps what its processes use, and says so.",
+                v.max_cpu,
+                gb_mb(v.min_ram_mb),
+                gb_mb(v.max_ram_mb),
+                gb_mb(v.min_ram_mb),
+                gb_mb(v.max_ram_mb),
+                v.max_cpu
+            );
+        }
+        Some(_) => {
+            let _ = writeln!(s, "Resize: this machine started without room to change CPU or RAM live, so `ptxp resize --box {n}` restarts it (it says so and asks first; terminal sessions come back). After that restart, CPU and RAM change live.");
+        }
+        None => {
+            let _ = writeln!(s, "Resize: `ptxp resize --box {n} --cpu <N> --ram <N>g` changes CPU and RAM live when the platform can (nothing restarts); when it cannot, it says why and asks before restarting.");
+        }
+    }
 }
 
 /// This box's root disk is not being saved, as the API says (`root_disk`).
@@ -580,6 +625,7 @@ fn render_with(now_iso: &str, l: &Local, f: Option<&Fleet>, link: &Link, peers: 
         }
         None => s.push_str("This machine has headroom.\n"),
     }
+    resize_line(&mut s, l, f);
     if let Some(n) = f.and_then(|f| f.sessions) {
         let _ = writeln!(s, "Terminal sessions on this machine: {n}. Agents running here: {}.", peers::agents_text(&l.agents));
     } else {
@@ -764,6 +810,7 @@ mod tests {
             workspace: None,
             disk_warning: None,
             disk_autogrow_gb: Some(250),
+            live: Some(LiveSize { max_cpu: 32, min_ram_mb: 2048, max_ram_mb: 16384, supported: true }),
             spend: Some("Running now: 2 machines ≈ $0.43/h (list rates). Spend limit $50.00, $12.30 spent this period, about 87 h left at this rate.".into()),
         }
     }
@@ -968,6 +1015,21 @@ mod tests {
     }
 
     #[test]
+    fn the_file_says_what_resizes_live_and_what_restarts() {
+        let l = golden_local();
+        let mut f = fleet();
+        let s = render("2026-10-30T12:00:00Z", &l, Some(&f), &Link::default());
+        assert!(s.contains("Resize: CPU 1–32 and RAM 2 GB–16 GB change live on this machine, without a restart"), "{s}");
+        assert!(s.contains("RAM below 2 GB or above 16 GB, or CPU above 32, needs a restart"), "{s}");
+        f.live = Some(LiveSize { max_cpu: 4, min_ram_mb: 8192, max_ram_mb: 8192, supported: false });
+        let s = render("2026-10-30T12:00:00Z", &l, Some(&f), &Link::default());
+        assert!(s.contains("started without room to change CPU or RAM live"), "{s}");
+        f.live = None;
+        let s = render("2026-10-30T12:00:00Z", &l, Some(&f), &Link::default());
+        assert!(s.contains("changes CPU and RAM live when the platform can"), "{s}");
+    }
+
+    #[test]
     fn iso_dates() {
         assert_eq!(iso(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso(1_792_850_591), "2026-10-24T14:03:11Z");
@@ -1118,6 +1180,7 @@ This session runs on machine `main` (Platinum, eu-west), 4 CPU, 8.0 GiB RAM, 50 
 Load (1/5/15 min): 3.40 / 2.90 / 2.10 on 4 CPU. CPU pressure 18% (avg60). Memory: 2.1 GiB available of 8.0 GiB, pressure 0% (avg60).
 Disk (`/` and `/work`, this machine's own): 32 GiB free of 50 GiB; it grows by itself, live, up to 250 GB when 90% full, and `ptxp resize --box main --disk <GB>` grows it now without a restart.
 This machine has headroom.
+Resize: CPU 1–32 and RAM 2 GB–16 GB change live on this machine, without a restart: running processes, terminals and agents keep running (`ptxp resize --box main --cpu <N> --ram <N>g`, a second or two up, longer to give memory back). RAM below 2 GB or above 16 GB, or CPU above 32, needs a restart (`ptxp resize` says so and asks first). A RAM decrease never takes memory in use: the machine keeps what its processes use, and says so.
 Terminal sessions on this machine: 2. Agents running here: claude 2, codex 1.
 
 ## Every machine of the user's computer

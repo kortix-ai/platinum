@@ -220,6 +220,7 @@ fn dev_box() -> DevBox {
             last_active_at: None,
             role: None,
             supersedes: None,
+            live: None,
     }
 }
 

@@ -118,7 +118,8 @@ pub enum Command {
     },
     /// What your computer costs: this period, per machine and kind, the run rate, the month.
     Usage(UsageArgs),
-    /// Change CPU and RAM: live where the platform can, else a quick stop and start.
+    /// Change CPU and RAM: live on a running machine (nothing restarts) within the
+    /// range it started with; outside it, says why and asks before a restart.
     Resize(ResizeArgs),
     /// Put your computer to sleep (its disks are saved; the next window wakes it).
     Stop {

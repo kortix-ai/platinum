@@ -443,6 +443,13 @@ const HeartbeatBody = z.object({
     // field keeps validating (it simply doesn't send it, and the CP omits the
     // derived `mem_limit_mb` for that sandbox rather than inventing one).
     memLimitBytes:   z.number().int().nonnegative().optional(),
+    // What the VM can be resized to live (host-agent live_resize.go
+    // liveResizeRange). Optional: older agents do not send it.
+    liveResize: z.object({
+      maxCpu:   z.number().int().positive(),
+      minRamMb: z.number().int().positive(),
+      maxRamMb: z.number().int().positive(),
+    }).optional(),
   })).optional(),
   // Per-sandbox in-VM agent liveness, derived from the same 30s vsock disk RPC
   // (success == agent answered). Persisted to metadata.agent.{ready,at} so the
@@ -2189,11 +2196,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is derived inline by delta vs the stored sample; the `>= prev` guard
     // nulls it on a counter reset (VM restart → new scope → usage_usec drops).
     const statsAt = new Date().toISOString();
-    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number; memLimit?: number | null; agent?: boolean; runtimeReady?: boolean | null; runtimeReason?: string | null }>();
+    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number; memLimit?: number | null; lr?: { maxCpu: number; minRamMb: number; maxRamMb: number } | null; agent?: boolean; runtimeReady?: boolean | null; runtimeReason?: string | null }>();
     for (const s of body.sandboxDiskStats ?? [])
       merged.set(s.sandboxId, { ...merged.get(s.sandboxId), disk: { totalBytes: s.totalBytes, availBytes: s.availBytes, usedPct: s.usedPct, at: statsAt } });
     for (const s of body.sandboxResStats ?? [])
-      merged.set(s.sandboxId, { ...merged.get(s.sandboxId), cpu: s.cpuUsageUsec, mem: s.memCurrentBytes, memLimit: s.memLimitBytes ?? null });
+      merged.set(s.sandboxId, { ...merged.get(s.sandboxId), cpu: s.cpuUsageUsec, mem: s.memCurrentBytes, memLimit: s.memLimitBytes ?? null, lr: s.liveResize ?? null });
     for (const s of body.sandboxAgentReady ?? [])
       merged.set(s.sandboxId, {
         ...merged.get(s.sandboxId),
@@ -2206,7 +2213,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
     if (merged.size) {
       const valuesSql = [...merged].map(([sid, st]) =>
-        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint, ${st.memLimit ?? null}::bigint, ${st.agent ?? null}::boolean, ${st.runtimeReady ?? null}::boolean, ${st.runtimeReason ?? null}::text)`);
+        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint, ${st.memLimit ?? null}::bigint, ${st.agent ?? null}::boolean, ${st.runtimeReady ?? null}::boolean, ${st.runtimeReason ?? null}::text, ${st.lr ? JSON.stringify(st.lr) : null}::jsonb)`);
       await db.execute(sql`
         UPDATE ${sandboxes} s
            SET metadata = COALESCE(s.metadata, '{}'::jsonb)
@@ -2265,7 +2272,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                        / (EXTRACT(EPOCH FROM (${statsAt}::timestamptz - (s.metadata->'res'->>'at')::timestamptz)) * s.cpu * 1000000) * 100, 1)))
                      ELSE NULL END
                  )) ELSE '{}'::jsonb END)
-          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem, mem_limit, agent, runtime_ready, runtime_reason)
+             -- The VM's live-resize range (liveResize.ts liveResizeView), stamped
+             -- so a range from an earlier boot is never shown for this one.
+             || (CASE WHEN v.lr IS NOT NULL THEN jsonb_build_object('liveResizeRange',
+                   v.lr || jsonb_build_object('at', ${statsAt}::text)) ELSE '{}'::jsonb END)
+          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem, mem_limit, agent, runtime_ready, runtime_reason, lr)
          WHERE s.id = v.id AND s.host_id = ${id} AND s.deleted_at IS NULL
       `).catch((e: any) => console.warn(`[heartbeat] sandbox-stats write failed: ${e?.message ?? e}`));
     }

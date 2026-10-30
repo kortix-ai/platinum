@@ -43,14 +43,20 @@ export const LIVE_RESIZE_BUSY = 'resize_live busy: ';
 /** The register-metadata key a host advertises the op with (host-agent main.go). */
 export const LIVE_RESIZE_CAP_KEY = 'liveResizeV';
 /**
- * How long /resize holds the request open. A grow lands in well under a
- * second; a vCPU shrink waits on the guest's ACPI eject and a memory shrink on
- * virtio-mem emptying blocks (host-agent liveResizeSettle, 15 s). Well under
- * Caddy's 90 s response_header_timeout.
+ * How long /resize holds the request open. A grow lands in about a second
+ * (measured 1.6-2.7 s end to end on a dev host); a vCPU shrink waits on the
+ * guest's ACPI eject and a memory shrink on virtio-mem emptying blocks
+ * (about 0.3 s per GiB with init_on_alloc=0 in the guest). A shrink that
+ * outlasts this answers 202 `live_resize_pending` and settles from
+ * /commands/complete. Well under Caddy's 90 s response_header_timeout.
  */
 export const LIVE_RESIZE_WAIT_MS = 40_000;
-/** A claim older than this whose command never reported is abandoned. */
-export const LIVE_RESIZE_STALE_MIN = 5;
+/**
+ * A claim older than this whose command never reported is abandoned. Above
+ * the op's visibility timeout (hostCommandPolicy.ts, 300 s), so a slow shrink
+ * still settles from /commands/complete before anyone may take the claim.
+ */
+export const LIVE_RESIZE_STALE_MIN = 6;
 
 export type LiveSbx = {
   id: string; orgId: string; hostId: string;
@@ -65,6 +71,8 @@ export type LiveResizeOk = {
   partial: boolean;
   maxCpu?: number; maxRamMb?: number;
   guestCpusOnline?: number; guestMemTotalMb?: number;
+  /** A memory shrink stopped here because the guest uses this much (host liveShrinkTarget). */
+  inUseMb?: number;
 };
 export type LiveResizeOutcome =
   | LiveResizeOk
@@ -210,6 +218,7 @@ export async function resizeRunningCompute(
     requestedCpu: newCpu, requestedRamMb: newRamMb, partial: landed.partial,
     maxCpu: num(r.maxCpu), maxRamMb: num(r.maxRamMb),
     guestCpusOnline: num(r.guestCpusOnline), guestMemTotalMb: num(r.guestMemTotalMb),
+    inUseMb: num(r.inUseMb),
   };
 }
 
@@ -257,9 +266,12 @@ export async function settleLiveResize(
   });
   if (!row) return; // the other settler won the race
   // Give back what is held and not used — only while the box still holds its
-  // reservation on that host. A stop already released it at the held size.
+  // reservation on that host. A stop that has finished released it at the
+  // held size; one still 'stopping' releases the row's size when it finishes,
+  // which is the landed size now (the row lock orders the two), so the rest is
+  // given back here.
   const back = { cpu: Math.max(0, held.cpu - to.cpu), ramMb: Math.max(0, held.ramMb - to.ramMb) };
-  if ((back.cpu || back.ramMb) && row.state === 'running' && row.hostId === cmd.hostId) {
+  if ((back.cpu || back.ramMb) && (row.state === 'running' || row.state === 'stopping') && row.hostId === cmd.hostId) {
     await deps.release(cmd.hostId, back.cpu, back.ramMb);
   }
   const quiet = status === 'failed' && (errorMessage?.startsWith(LIVE_RESIZE_UNSUPPORTED) || errorMessage?.startsWith('unknown op'));
@@ -273,6 +285,48 @@ export async function settleLiveResize(
       context: { ...((result ?? {}) as object), ...(errorMessage ? { error: errorMessage.slice(0, 300) } : {}) },
     });
   }
+}
+
+/** How old a host's report of a VM's range may be and still be shown (heartbeat: 30 s). */
+export const LIVE_RANGE_FRESH_MS = 10 * 60_000;
+
+export type LiveResizeView = {
+  /** Live, without a restart: vCPUs 1..max_cpu, RAM min_ram_mb..max_ram_mb. */
+  max_cpu: number; min_ram_mb: number; max_ram_mb: number;
+  /** The VM booted with room to change (false: any change of cpu/ram restarts it). */
+  supported: boolean;
+  /** A live resize of this box is running now, to this size. */
+  in_flight: { cpu: number; ram_mb: number } | null;
+  as_of: string;
+};
+
+/**
+ * What a running box can be resized to live, from its host's report
+ * (heartbeat sandboxResStats.liveResize → metadata.liveResizeRange). Null
+ * when not running, never reported, reported before this boot started, or
+ * stale. The /resize itself stays the authority: it re-reads the VM.
+ */
+export function liveResizeView(row: { state?: string; cpu?: number; ramMb?: number; metadata?: unknown }, now = Date.now()): LiveResizeView | null {
+  if (row?.state !== 'running') return null;
+  const m = (row.metadata ?? {}) as any;
+  const r = m.liveResizeRange;
+  if (!r || typeof r !== 'object') return null;
+  const at = Date.parse(String(r.at ?? ''));
+  if (!Number.isFinite(at) || now - at > LIVE_RANGE_FRESH_MS) return null;
+  const started = Date.parse(String(m?.last_start?.at ?? ''));
+  if (Number.isFinite(started) && at < started) return null;
+  const maxCpu = Number(r.maxCpu), minRam = Number(r.minRamMb), maxRam = Number(r.maxRamMb);
+  if (![maxCpu, minRam, maxRam].every((n) => Number.isFinite(n) && n > 0)) return null;
+  const cpu = Number(row.cpu ?? 0), ram = Number(row.ramMb ?? 0);
+  const lr = m.liveResize;
+  const inFlight = lr?.inFlight === true && lr?.requested
+    ? { cpu: Number(lr.requested.cpu), ram_mb: Number(lr.requested.ramMb) } : null;
+  return {
+    max_cpu: maxCpu, min_ram_mb: minRam, max_ram_mb: maxRam,
+    supported: maxCpu > cpu || maxRam > minRam,
+    in_flight: inFlight,
+    as_of: new Date(at).toISOString(),
+  };
 }
 
 export const liveResizeDbDeps: LiveResizeDeps = {

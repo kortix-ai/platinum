@@ -241,6 +241,15 @@ pub mod spec {
         }
     }
 
+    /// `16 GB`, `11.6 GB`: a RAM size as [`size_text`] writes it.
+    pub fn ram_text(ram_mb: u32) -> String {
+        if ram_mb.is_multiple_of(1024) {
+            format!("{} GB", ram_mb / 1024)
+        } else {
+            format!("{:.1} GB", ram_mb as f64 / 1024.0)
+        }
+    }
+
     /// `box-<name>`.
     pub fn sandbox_name(box_name: &str) -> String {
         format!("{BOX_PREFIX}{box_name}")

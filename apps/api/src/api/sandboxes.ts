@@ -533,8 +533,10 @@ const ROOT_RAM_SCHEMA_MAX_MB = 65536;
 // last_start / last_stop are the records behind a sandbox's restore and
 // memory_saved fields, which a caller must not be able to forge. Silent strip,
 // not 400: SDKs pass metadata through opaquely and a reject would break them.
+// liveResize (an open live-resize claim) and liveResizeRange (what the host
+// says the VM can be resized to) are written by liveResize.ts and the heartbeat.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, ...rest } = m;
   return rest;
 }
 
@@ -5121,6 +5123,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // root_disk: one batched lookup for the page (vol/rootDisk.ts).
     const out = await withScratchDisks(await withRootDisks((rows as any[]).map(withPublicRegion) as any[]));
+    // live_resize: pure, from each row's own metadata (liveResize.ts).
+    { const { liveResizeView } = await import('../liveResize'); for (const r of out as any[]) r.live_resize = liveResizeView(r); }
 
     // Multi-region organizations see one list automatically, preserving the
     // existing response shape. EU-only organizations stay local. regions=local
@@ -5228,7 +5232,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       safeWorkDisk(sbx.id),
     ]);
     if (tpl !== null) (fresh as any).templateName = tpl;
-    const body = { ...withPublicRegion(fresh), root_disk: rootDisk, scratch_disk: scratchDisk, work_disk: workDisk };
+    // live_resize: what this running box can change to without a restart
+    // (liveResize.ts liveResizeView), or null when that is not known.
+    const { liveResizeView } = await import('../liveResize');
+    const body = { ...withPublicRegion(fresh), root_disk: rootDisk, scratch_disk: scratchDisk, work_disk: workDisk, live_resize: liveResizeView(fresh as any) };
     return c.json(mounts ? { ...body, volume_mounts: mounts } : body);
   })
 
@@ -7827,6 +7834,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           live: {
             max_cpu: r.maxCpu ?? null, max_ram_mb: r.maxRamMb ?? null,
             guest_cpus_online: r.guestCpusOnline ?? null, guest_mem_total_mb: r.guestMemTotalMb ?? null,
+            // A shrink that stopped short of the request because the guest
+            // is using the memory (it never takes memory in use).
+            in_use_mb: r.inUseMb ?? null,
           },
         });
       }

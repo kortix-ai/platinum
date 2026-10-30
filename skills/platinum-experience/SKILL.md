@@ -99,7 +99,7 @@ read the context:
 | The same, but it says "This machine is busy" (load at or above its CPUs, CPU or memory pressure, RAM short) | another machine: an idle one from the context's list (`ptxp exec --box <machine> -- '…'`), else `ptxp fork -o json` (a machine of its own: a copy of this disk, `/work` included, as it is now; its name is in the JSON) |
 | You (an agent) need room for N more agents and the user did not size it | `ptxp scale --for-agent N --reason '<task>'`: the user's local computer decides within their autopilot budget (an idle machine first, then a sleeping one, then a new one; it asks the user above a run-rate threshold) and answers with machine names; a refusal says why, so do not retry it in a loop |
 | N parallel agents or a test matrix | `ptxp scale <n>` creates n machines in parallel (`--from $PT_BOX` copies this machine's live disk, `/work` included); one task per machine |
-| The work itself needs a bigger machine | ask the user, then `ptxp resize --box <machine> --cpu 8 --ram 16g --yes` |
+| The work needs a bigger machine, or a smaller one would do (the user asks "can you downscale to 48 GB") | the context's `Resize:` line says what this machine changes to live. Inside it, `ptxp resize --box <machine> --cpu 8 --ram 48g` changes it in place: nothing restarts, no question asked, and a RAM decrease keeps what its processes use (it says so). Outside it, `ptxp resize` says why it needs a restart and asks; ask the user first, then pass `--yes` |
 | Tools every machine should have were installed here | suggest `ptxp save` (`ptxp save --list` shows versions) |
 
 A machine made from the saved setup has the `/work` of that version, not this
@@ -167,8 +167,9 @@ like this:
   and pass `-y` only for a spend they agreed to.
 - Never kill other machines' work. A machine whose context line shows sessions
   or agents is someone's work in progress: no `ptxp stop`, `ptxp rm`,
-  `ptxp resize` or `ptxp restore` on it (this machine included: it stops you
-  too) unless the user asked for exactly that machine. Never write into
+  `ptxp restore`, or a `ptxp resize` that restarts it (this machine included:
+  it stops you too) unless the user asked for exactly that machine. A live
+  resize, inside its `Resize:` range, keeps everything on it running. Never write into
   another machine's `/work`, and never touch another machine's claimed task.
 - Git on a machine has a safety net: before a command that would destroy
   work no commit or remote holds (`git worktree remove --force` of a worktree
@@ -193,8 +194,8 @@ like this:
   not work.
 - A disk warning (`disk not saving`, `disk last saved … ago`) in the context
   or `ptxp status` means this machine's recent changes exist only on its host:
-  push your work, stop writing large trees, and tell the user. Never stop or
-  resize the machine while it shows.
+  push your work, stop writing large trees, and tell the user. Never stop the
+  machine, or resize it with a restart, while it shows.
 - Retired machines (`retired-<name>-<date>`) and superseded ones (`ptxp status
   -v` role `superseded`: a newer machine took over their work) are kept for
   the user and never offered: never attach to, start or delete one unless the

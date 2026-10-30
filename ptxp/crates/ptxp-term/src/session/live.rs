@@ -224,6 +224,7 @@ async fn live_attach() {
             last_active_at: None,
             role: None,
             supersedes: None,
+            live: None,
         };
         // The edge answers client pings (the keepalive relies on it).
         let mut ws = live.connect(&b).await.unwrap();

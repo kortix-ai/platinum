@@ -80,8 +80,9 @@ pub async fn fleet_with(ctx: Option<&Ctx>, name: &str, limits: Option<&Value>) -
     };
     let disk_warning = me.and_then(disk_warning_of);
     let disk_autogrow_gb = me.and_then(|b| b.root_disk.as_ref()).and_then(|d| d.autogrow_max_gb);
+    let live = me.and_then(|b| b.live.as_ref()).map(|l| ptxp_link::agent_context::LiveSize { max_cpu: l.max_cpu, min_ram_mb: l.min_ram_mb, max_ram_mb: l.max_ram_mb, supported: l.supported });
     let primary = ptxp_api::primary::choose(&all, None, None).map(|b| b.name.clone());
-    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, primary, reference, unavailable: false, sessions, node_share, spend, workspace, disk_warning, disk_autogrow_gb }
+    Fleet { region: me.and_then(|b| b.region.clone()), disk_gb: me.map(|b| b.disk_gb).filter(|d| *d > 0), others, primary, reference, unavailable: false, sessions, node_share, spend, workspace, disk_warning, disk_autogrow_gb, live }
 }
 
 /// This box's `root_disk.warning` as the context file states it: the

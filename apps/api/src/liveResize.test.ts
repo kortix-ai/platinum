@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import {
   resizeRunningCompute, settleLiveResize, failureOutcome, landedShape, heldShape, liveResizeDelta,
   hostSupportsLiveResize, hostLiveResizeEnabled, LIVE_RESIZE_UNSUPPORTED, LIVE_RESIZE_BUSY,
+  liveResizeView, LIVE_RESIZE_STALE_MIN,
   type LiveResizeDeps, type LiveSbx, type ResizeLivePayload,
 } from './liveResize';
 import { OP_TAP_CLASS, policyFor } from './hostCommandPolicy';
@@ -205,6 +206,18 @@ describe('resizeRunningCompute', () => {
     expect(w.log.some((l) => l.startsWith('release'))).toBe(false);
   });
 
+  test('a stop still in flight when the shrink settles releases only the landed size, so the settle gives back the rest', async () => {
+    // Seen on a dev host (2026-10-30): 8c/32g -> 2c/4g live, /stop 1 s later.
+    // The settle saw 'stopping' and released nothing; the stop then released
+    // the row's (landed) size: 6 vCPU / 28 GB stayed reserved until the
+    // reconciler's recompute.
+    const w = world({ host: () => { w.row.state = 'stopping'; return { status: 'done', result: { cpu: 2, ramMb: 2048 } }; } });
+    w.sbx.cpu = 4; w.sbx.ramMb = 4096; w.row.cpu = 4; w.row.ramMb = 4096;
+    await resizeRunningCompute(w.sbx, 2, 2048, w.deps);
+    expect(w.row).toMatchObject({ cpu: 2, ramMb: 2048 });
+    expect(w.log).toContain('release 2/2048');
+  });
+
   test('an enqueue that throws reverts the claim and the reservation', async () => {
     const w = world();
     w.deps.enqueue = async () => { throw new Error('db down'); };
@@ -212,6 +225,47 @@ describe('resizeRunningCompute', () => {
     expect(r).toMatchObject({ ok: false, code: 'live_resize_failed' });
     expect(w.row).toMatchObject({ cpu: 2, ramMb: 2048 });
     expect(w.alloc).toEqual({ cpu: 0, ramMb: 0 });
+  });
+});
+
+describe('liveResizeView', () => {
+  const now = Date.parse('2026-10-30T12:00:00Z');
+  const range = { maxCpu: 32, minRamMb: 16384, maxRamMb: 131072, at: '2026-10-30T11:59:40Z' };
+  const row = (meta: Record<string, unknown>, state = 'running') => ({ state, cpu: 16, ramMb: 65536, metadata: meta });
+
+  test('a running box shows the range its host reported', () => {
+    expect(liveResizeView(row({ liveResizeRange: range }), now)).toEqual({
+      max_cpu: 32, min_ram_mb: 16384, max_ram_mb: 131072, supported: true, in_flight: null, as_of: '2026-10-30T11:59:40.000Z',
+    });
+  });
+
+  test('nothing for a stopped box, a stale report, or one from before this boot', () => {
+    expect(liveResizeView(row({ liveResizeRange: range }, 'stopped'), now)).toBeNull();
+    expect(liveResizeView(row({ liveResizeRange: { ...range, at: '2026-10-30T11:40:00Z' } }), now)).toBeNull();
+    expect(liveResizeView(row({ liveResizeRange: range, last_start: { at: '2026-10-30T11:59:50Z' } }), now)).toBeNull();
+    expect(liveResizeView(row({}), now)).toBeNull();
+    expect(liveResizeView(row({ liveResizeRange: { ...range, maxCpu: 'x' } }), now)).toBeNull();
+  });
+
+  test('a box booted without headroom says so', () => {
+    const v = liveResizeView({ state: 'running', cpu: 16, ramMb: 65536, metadata: { liveResizeRange: { maxCpu: 16, minRamMb: 65536, maxRamMb: 65536, at: range.at } } }, now);
+    expect(v?.supported).toBe(false);
+  });
+
+  test('an open claim shows where it is going', () => {
+    const v = liveResizeView(row({ liveResizeRange: range, liveResize: { inFlight: true, requested: { cpu: 16, ramMb: 32768 } } }), now);
+    expect(v?.in_flight).toEqual({ cpu: 16, ram_mb: 32768 });
+  });
+
+  test('the claim outlives the command that holds it', () => {
+    expect(LIVE_RESIZE_STALE_MIN * 60).toBeGreaterThan(policyFor('sandbox.resize_live').visibilityTimeoutS);
+  });
+
+  test('callers cannot forge the claim or the range', () => {
+    const src = read('api/sandboxes.ts');
+    const strip = src.slice(src.indexOf('export function stripReservedMetadata'), src.indexOf('const CreateBody'));
+    expect(strip.includes('liveResize:')).toBe(true);
+    expect(strip.includes('liveResizeRange:')).toBe(true);
   });
 });
 

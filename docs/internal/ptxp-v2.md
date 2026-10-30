@@ -699,10 +699,14 @@ The Desktop appears on the developer's own computer while they work:
 
 1. **Live resize** of CPU and RAM on the running machine, up to a
    per-machine cap (e.g. 64 vCPU / 256 GB; never more than one host).
-   Built behind `PT_LIVE_RESIZE` (`docs/internal/live-resize.md`): validate
-   on one real host, enable for internal orgs, boot the primary with
-   headroom. Autoscale it: grow under load, shrink when idle, billed per
-   second for what is allocated.
+   Built behind `PT_LIVE_RESIZE` (`docs/internal/live-resize.md`).
+   Done 2026-10-30: validated on a dev host and the production canary
+   (`verify/live-resize-e2e.ts`), on for root-volume machines (every PTXP
+   machine): each boots at a floor of a quarter of its size and moves live
+   between the floor and 8x it (64 GB: 16..128 GB, up to 32 vCPU), billed per
+   second for what it has; a shrink never takes memory in use. Next: autoscale
+   it (grow under load, shrink when idle) and raise the API's per-machine caps
+   (16 vCPU / 64 GB today) to the ceiling.
 2. **Live migration** of a running machine to a bigger or emptier host when
    it outgrows its node, and of small neighbours away to make room. Volumes
    are network-backed, so only RAM moves (pre-copy; post-copy for large

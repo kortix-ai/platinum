@@ -60,7 +60,7 @@ pub(crate) fn out_caps() -> ptxp_ui::Caps {
 
 /// The JSON a box is in every command's output (the TS CLI's keys).
 pub fn pub_box(b: &DevBox) -> Value {
-    json!({ "id": b.id, "name": b.name, "state": b.state, "cpu": b.cpu, "ram_mb": b.ram_mb, "disk_gb": b.disk_gb, "region": b.region, "root_disk": b.root_disk, "disk_warning": disk_warning(b) })
+    json!({ "id": b.id, "name": b.name, "state": b.state, "cpu": b.cpu, "ram_mb": b.ram_mb, "disk_gb": b.disk_gb, "region": b.region, "root_disk": b.root_disk, "disk_warning": disk_warning(b), "live_resize": b.live })
 }
 
 /// `main: disk not saving since 00:43 UTC (14.6 GB unsaved): …`, one per box
@@ -1801,8 +1801,8 @@ async fn commit_volume(c: &Ctx, vol: &str) -> anyhow::Result<String> {
     Ok("head".into())
 }
 
-/// Held sessions (`name\tcwd`) and the boot id, to tell a live resize from a
-/// restart and to reopen the sessions after one.
+/// Held sessions (`name\tcwd`) and the boot id, to reopen the sessions after
+/// a restart.
 const SESSIONS: &str = "cat /proc/sys/kernel/random/boot_id; runuser -u dev -- /usr/local/bin/ptxp hold --list 2>/dev/null";
 
 fn reopen_script(sessions: &[(String, String)]) -> String {
@@ -1846,41 +1846,86 @@ async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
     }
     let running = b.is_running();
     let (to_cpu, to_ram) = (a.cpu.unwrap_or(b.cpu), a.ram.unwrap_or(b.ram_mb));
-    let grow = to_cpu >= b.cpu && to_ram >= b.ram_mb;
-    let q = if grow {
-        format!("{} restarts unless it can grow live ({} → {}); its terminal sessions come back. Continue?", b.name, b.size_label(), spec::size_text(to_cpu, to_ram))
-    } else {
-        format!("{} restarts to change size ({} → {}); its terminal sessions come back. Continue?", b.name, b.size_label(), spec::size_text(to_cpu, to_ram))
-    };
-    if running && !a.yes && !confirm(g, &q, true)? {
-        return Ok(1);
+    let to = spec::size_text(to_cpu, to_ram);
+    let ui = Ui::new(silent(g), false, None);
+    let t0 = Instant::now();
+    // A running box changes in place when the platform can (nothing restarts,
+    // no question asked). What it cannot do live is said, with the reason,
+    // before anything restarts.
+    let mut restart_why: Option<String> = None;
+    if running {
+        let known = b.live.as_ref().and_then(|l| l.why_not(to_cpu, to_ram));
+        if let Some(why) = known {
+            restart_why = Some(why);
+        } else {
+            let tk = ui.task(format!("Resizing {} live", b.name));
+            tk.set(&format!("{} → {to}", b.size_label()));
+            match boxes::resize_live(&c, &b, a.cpu, a.ram).await {
+                Ok(boxes::LiveResize::Done { cpu, ram_mb, partial, in_use_mb }) => {
+                    let got = spec::size_text(cpu, ram_mb);
+                    let how = match (partial, in_use_mb) {
+                        (true, Some(u)) => format!("live, nothing restarted; kept {} because {} is in use", spec::ram_text(ram_mb), spec::ram_text(u)),
+                        (true, None) => format!("live, nothing restarted; the machine could give back only part of it (asked {to})"),
+                        _ => "live, nothing restarted".to_string(),
+                    };
+                    tk.ok(Some(&format!("{got} · {how}")));
+                    ui.finish();
+                    if g.output == Output::Json {
+                        let nb = boxes::get(&c, &b.id).await.unwrap_or_else(|_| b.clone());
+                        let mut v = pub_box(&nb);
+                        v["ms"] = json!(t0.elapsed().as_millis() as u64);
+                        v["live"] = json!(true);
+                        v["partial"] = json!(partial);
+                        if let Some(u) = in_use_mb {
+                            v["in_use_mb"] = json!(u);
+                        }
+                        json(&v)?;
+                    }
+                    return Ok(0);
+                }
+                Ok(boxes::LiveResize::NeedsRestart(why)) => {
+                    tk.fail(&format!("cannot change to {to} while it runs"));
+                    ui.finish();
+                    restart_why = Some(why);
+                }
+                Err(e) => {
+                    tk.fail(&short(&e));
+                    ui.finish();
+                    if let Some(h) = e.chain().find_map(|c| c.downcast_ref::<ptxp_api::ApiError>()).and_then(crate::api_hint) {
+                        ptxp_ui::eprintln_above(&format!("    {} {h}", paint(Tone::Dim, "→")))?;
+                    }
+                    return Err(ptxp_api::Reported(1).into());
+                }
+            }
+        }
+    }
+    if let Some(why) = &restart_why {
+        ptxp_ui::eprintln_above(&format!("    {} {} cannot change to {to} live: {why}", paint(Tone::Dim, "→"), b.name))?;
+        let q = format!("Restart {} at {to}? Its terminal sessions come back", b.name);
+        if !a.yes && !confirm(g, &q, false)? {
+            return Ok(1);
+        }
     }
     let ui = Ui::new(silent(g), false, None);
     let tk = ui.task(format!("Resizing {}", b.name));
-    let t0 = Instant::now();
     let r = async {
         let before = if running { exec::exec(&c, &b, SESSIONS, Duration::from_secs(20)).await.map(|r| parse_sessions(&r.stdout)).unwrap_or_default() } else { Default::default() };
-        tk.set(&format!("{} → {}", b.size_label(), spec::size_text(to_cpu, to_ram)));
+        tk.set(&format!("{} → {to}", b.size_label()));
         let nb = boxes::resize(&c, &b, a.cpu, a.ram).await?;
-        let mut live = false;
-        if nb.is_running() {
-            let after = exec::exec(&c, &nb, "cat /proc/sys/kernel/random/boot_id", Duration::from_secs(20)).await.map(|r| r.stdout.trim().to_string()).unwrap_or_default();
-            live = running && !before.0.is_empty() && after == before.0;
-            if !live {
-                tk.set("setting up");
-                setup::setup_box(&c, &nb, &tk).await?;
-                if !before.1.is_empty() {
-                    tk.set(&format!("reopening {} terminal sessions", before.1.len()));
-                    let _ = exec::spawn(&c, &nb, &reopen_script(&before.1), Duration::from_secs(60)).await;
-                }
-                tk.set("reconnecting the link");
-                relink(g, &nb.name);
+        if nb.is_running() && running {
+            tk.set("setting up");
+            setup::setup_box(&c, &nb, &tk).await?;
+            if !before.1.is_empty() {
+                tk.set(&format!("reopening {} terminal sessions", before.1.len()));
+                let _ = exec::spawn(&c, &nb, &reopen_script(&before.1), Duration::from_secs(60)).await;
             }
+            tk.set("reconnecting the link");
+            relink(g, &nb.name);
         }
-        anyhow::Ok((nb, live, before.1.len()))
+        anyhow::Ok((nb, before.1.len()))
     }
     .await;
-    let (nb, live, sessions) = match r {
+    let (nb, sessions) = match r {
         Ok(x) => x,
         Err(e) => {
             // One line: the step's ✗ and the fix, never the request path.
@@ -1892,9 +1937,7 @@ async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
             return Err(ptxp_api::Reported(1).into());
         }
     };
-    let how = if live {
-        "live, nothing restarted".to_string()
-    } else if running {
+    let how = if running {
         format!("restarted; {sessions} session{} reopened, open windows reconnect", if sessions == 1 { "" } else { "s" })
     } else {
         "applies at its next start".to_string()
@@ -1904,7 +1947,10 @@ async fn resize(g: &Global, a: ResizeArgs) -> anyhow::Result<i32> {
     if g.output == Output::Json {
         let mut v = pub_box(&nb);
         v["ms"] = json!(t0.elapsed().as_millis() as u64);
-        v["live"] = json!(live);
+        v["live"] = json!(false);
+        if let Some(why) = restart_why {
+            v["restart_reason"] = json!(why);
+        }
         json(&v)?;
     }
     Ok(0)

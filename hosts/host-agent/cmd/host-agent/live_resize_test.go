@@ -34,15 +34,25 @@ func TestCHFlagsAreTheHistoricalOnesWithoutHeadroom(t *testing.T) {
 }
 
 func TestCHFlagsWithHeadroom(t *testing.T) {
-	lr := &liveResizeBoot{MaxCPU: 16, HotplugMb: 14336}
+	lr := &liveResizeBoot{MaxCPU: 16, BootRamMb: 2048, HotplugMb: 14336}
 	if got := chCPUsArg(2, lr); got != "boot=2,max=16,max_phys_bits=39" {
 		t.Fatalf("cpus = %q", got)
 	}
 	if got := chMemoryArg(2048, lr); got != "size=2048M,thp=on,shared=on,hotplug_method=virtio-mem,hotplug_size=14336M" {
 		t.Fatalf("memory = %q", got)
 	}
-	if got := liveResizeCmdline(lr); got != " memhp_default_state=online memory_hotplug.online_policy=auto-movable" {
+	want := " memhp_default_state=online_movable init_on_alloc=0"
+	if got := liveResizeCmdline(lr); got != want {
 		t.Fatalf("cmdline = %q", got)
+	}
+}
+
+// A box above its floor boots at the floor and plugs the rest at boot: the
+// guest has the size it asked for, and can go down to the floor live.
+func TestCHFlagsBootAtTheFloorAndPlugTheRest(t *testing.T) {
+	lr := &liveResizeBoot{MaxCPU: 32, BootRamMb: 16384, HotplugMb: 114688, PluggedMb: 49152}
+	if got := chMemoryArg(65536, lr); got != "size=16384M,thp=on,shared=on,hotplug_method=virtio-mem,hotplug_size=114688M,hotplugged_size=49152M" {
+		t.Fatalf("memory = %q", got)
 	}
 }
 
@@ -53,30 +63,78 @@ func TestPlanLiveResizeBoot(t *testing.T) {
 		gpus, cpu, ramMb  int
 		hostCPUs          int
 		capCPU, capRamMb  int
+		plug              bool
 		ok                bool
 		maxCPU, hotplugMb int
+		bootMb, pluggedMb int
 	}
 	for name, tc := range map[string]c{
 		"off":                               {mode: "off", cpu: 2, ramMb: 2048, hostCPUs: 32, capCPU: 16, capRamMb: 32768},
-		"all":                               {mode: "all", cpu: 2, ramMb: 2048, hostCPUs: 32, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 16, hotplugMb: 14336},
-		"boot is at least an eighth of max": {mode: "all", cpu: 1, ramMb: 1024, hostCPUs: 32, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 16, hotplugMb: 7168},
-		"capped by the host's own cores":    {mode: "all", cpu: 2, ramMb: 4096, hostCPUs: 6, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 6, hotplugMb: 28672},
-		"region is 128 MiB aligned":         {mode: "all", cpu: 2, ramMb: 1000, hostCPUs: 32, capCPU: 2, capRamMb: 1300, ok: true, maxCPU: 2, hotplugMb: 256},
+		"all":                               {mode: "all", cpu: 2, ramMb: 2048, hostCPUs: 32, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 16, hotplugMb: 14336, bootMb: 2048},
+		"boot is at least an eighth of max": {mode: "all", cpu: 1, ramMb: 1024, hostCPUs: 32, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 16, hotplugMb: 7168, bootMb: 1024},
+		"capped by the host's own cores":    {mode: "all", cpu: 2, ramMb: 4096, hostCPUs: 6, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 6, hotplugMb: 28672, bootMb: 4096},
+		"region is 128 MiB aligned":         {mode: "all", cpu: 2, ramMb: 1000, hostCPUs: 32, capCPU: 2, capRamMb: 1300, ok: true, maxCPU: 2, hotplugMb: 256, bootMb: 1000},
 		"no headroom at all":                {mode: "all", cpu: 16, ramMb: 32768, hostCPUs: 32, capCPU: 16, capRamMb: 32768},
-		"cpu only":                          {mode: "all", cpu: 2, ramMb: 32768, hostCPUs: 32, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 16},
+		"cpu only":                          {mode: "all", cpu: 2, ramMb: 32768, hostCPUs: 32, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 16, bootMb: 32768},
 		"opted out (warm builder)":          {mode: "all", optOut: true, cpu: 2, ramMb: 2048, hostCPUs: 32, capCPU: 16, capRamMb: 32768},
 		"gpu boxes never":                   {mode: "all", gpus: 1, cpu: 2, ramMb: 2048, hostCPUs: 32, capCPU: 16, capRamMb: 32768},
 		"root mode skips a disk box":        {mode: "root", cpu: 2, ramMb: 2048, hostCPUs: 32, capCPU: 16, capRamMb: 32768},
-		"root mode takes a root-volume box": {mode: "root", rootVol: true, cpu: 2, ramMb: 2048, hostCPUs: 32, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 16, hotplugMb: 14336},
-		"booting above the cap keeps boot":  {mode: "all", cpu: 20, ramMb: 2048, hostCPUs: 32, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 20, hotplugMb: 14336},
+		"root mode takes a root-volume box": {mode: "root", rootVol: true, cpu: 2, ramMb: 2048, hostCPUs: 32, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 16, hotplugMb: 14336, bootMb: 2048},
+		"booting above the cap keeps boot":  {mode: "all", cpu: 20, ramMb: 2048, hostCPUs: 32, capCPU: 16, capRamMb: 32768, ok: true, maxCPU: 20, hotplugMb: 14336, bootMb: 2048},
+		// With the guest certain to plug at boot: a floor at a quarter.
+		"64 GB box: 16..128 GB": {mode: "root", rootVol: true, cpu: 16, ramMb: 65536, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 114688, bootMb: 16384, pluggedMb: 49152},
+		"16 GB box: 4..32 GB":   {mode: "all", cpu: 4, ramMb: 16384, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 28672, bootMb: 4096, pluggedMb: 12288},
+		"4 GB box: floor 2 GB":  {mode: "all", cpu: 2, ramMb: 4096, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 14336, bootMb: 2048, pluggedMb: 2048},
+		"2 GB box: no floor":    {mode: "all", cpu: 2, ramMb: 2048, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 14336, bootMb: 2048},
+		"odd size plugs whole blocks": {mode: "all", cpu: 2, ramMb: 10000, hostCPUs: 240, capCPU: 32, capRamMb: 131072, plug: true, ok: true, maxCPU: 32, hotplugMb: 17920, bootMb: 2576, pluggedMb: 7424},
+		"ceiling under the request keeps no floor": {mode: "all", cpu: 2, ramMb: 65536, hostCPUs: 240, capCPU: 32, capRamMb: 49152, plug: true, ok: true, maxCPU: 32, bootMb: 65536},
+		"ceiling caps the region over a floor":    {mode: "all", cpu: 2, ramMb: 65536, hostCPUs: 240, capCPU: 32, capRamMb: 98304, plug: true, ok: true, maxCPU: 32, hotplugMb: 81920, bootMb: 16384, pluggedMb: 49152},
 	} {
-		b, ok := planLiveResizeBoot(tc.mode, tc.optOut, tc.rootVol, tc.gpus, tc.cpu, tc.ramMb, tc.hostCPUs, tc.capCPU, tc.capRamMb)
-		if ok != tc.ok || (ok && (b.MaxCPU != tc.maxCPU || b.HotplugMb != tc.hotplugMb)) {
-			t.Errorf("%s: got %+v ok=%v, want max=%d hotplug=%d ok=%v", name, b, ok, tc.maxCPU, tc.hotplugMb, tc.ok)
+		b, ok := planLiveResizeBoot(tc.mode, tc.optOut, tc.rootVol, tc.gpus, tc.cpu, tc.ramMb, tc.hostCPUs, tc.capCPU, tc.capRamMb, tc.plug)
+		if ok != tc.ok || (ok && (b.MaxCPU != tc.maxCPU || b.HotplugMb != tc.hotplugMb || b.BootRamMb != tc.bootMb || b.PluggedMb != tc.pluggedMb)) {
+			t.Errorf("%s: got %+v ok=%v, want max=%d hotplug=%d boot=%d plugged=%d ok=%v", name, b, ok, tc.maxCPU, tc.hotplugMb, tc.bootMb, tc.pluggedMb, tc.ok)
 		}
-		if ok && b.maxRamMb(tc.ramMb) > tc.ramMb*liveResizeMaxRamRatio {
-			t.Errorf("%s: max %d is more than %dx the boot size", name, b.maxRamMb(tc.ramMb), liveResizeMaxRamRatio)
+		if !ok {
+			continue
 		}
+		if b.maxRamMb() > b.BootRamMb*liveResizeMaxRamRatio {
+			t.Errorf("%s: max %d is more than %dx the boot size %d", name, b.maxRamMb(), liveResizeMaxRamRatio, b.BootRamMb)
+		}
+		if b.BootRamMb+b.PluggedMb != tc.ramMb {
+			t.Errorf("%s: boots at %d + plugs %d, not the %d asked for", name, b.BootRamMb, b.PluggedMb, tc.ramMb)
+		}
+		if b.HotplugMb%virtioMemAlignMb != 0 || b.PluggedMb%virtioMemAlignMb != 0 || b.PluggedMb > b.HotplugMb {
+			t.Errorf("%s: region %d / plugged %d not whole 128 MiB blocks inside the region", name, b.HotplugMb, b.PluggedMb)
+		}
+	}
+}
+
+func TestShrinkSettleGrowsWithWhatIsRemoved(t *testing.T) {
+	if got := liveResizeShrinkSettle(4096, 8192); got != liveResizeSettle {
+		t.Fatalf("a grow waits %s", got)
+	}
+	if got := liveResizeShrinkSettle(65536, 16384); got != liveResizeSettle+48*time.Second {
+		t.Fatalf("a 48 GiB shrink waits %s", got)
+	}
+	if got := liveResizeShrinkSettle(1<<20, 2048); got != liveResizeSettleMax {
+		t.Fatalf("a huge shrink waits %s, past the cap", got)
+	}
+}
+
+func TestLiveRangeOfABootAndOfAnAdoptedVM(t *testing.T) {
+	r := liveResizeRangeOfBoot(16, 65536, &liveResizeBoot{MaxCPU: 32, BootRamMb: 16384, HotplugMb: 114688, PluggedMb: 49152})
+	if *r != (liveResizeRange{MaxCPU: 32, MinRamMb: 16384, MaxRamMb: 131072, PlugMb: 49152}) {
+		t.Fatalf("boot range %+v", *r)
+	}
+	if r := liveResizeRangeOfBoot(4, 8192, nil); *r != (liveResizeRange{MaxCPU: 4, MinRamMb: 8192, MaxRamMb: 8192}) {
+		t.Fatalf("no-headroom range %+v", *r)
+	}
+	c, err := parseCHCompute([]byte(chInfoJSON("Running", 16, 32, 16384, 114688, 49152, 65536)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := liveResizeRangeOf(c); *r != (liveResizeRange{MaxCPU: 32, MinRamMb: 16384, MaxRamMb: 131072}) {
+		t.Fatalf("adopted range %+v", *r)
 	}
 }
 
@@ -394,6 +452,50 @@ func TestResizeLiveMemoryShrinkCanLandPartly(t *testing.T) {
 	if len(r.props) != 1 || !strings.Contains(strings.Join(r.props[0], " "), "MemoryMax=16640M") {
 		t.Fatalf("props %q: a shrink must leave the memory cap at the larger size", r.props)
 	}
+	// The hypervisor is then told the size the guest kept, so the guest stops
+	// unplugging behind a row that bills it for 6144.
+	// First the request, then (it stopped moving) nudges of one device block
+	// up and back, at most three, then the size the guest kept.
+	calls := r.calls(t)
+	if len(calls) < 2 || calls[0] != "resize --memory 4096M" || calls[len(calls)-1] != "resize --memory 6144M" {
+		t.Fatalf("ch-remote calls %q", calls)
+	}
+	for i, c := range calls[1 : len(calls)-1] {
+		if want := []string{"resize --memory 4098M", "resize --memory 4096M"}[i%2]; c != want {
+			t.Fatalf("nudge %d = %q, want %q (all: %q)", i, c, want, calls)
+		}
+	}
+	if n := len(calls) - 2; n > 6 || n%2 != 0 {
+		t.Fatalf("%d nudge calls: %q", n, calls)
+	}
+	vmsMu.Lock()
+	got := vms[id].ramMb
+	vmsMu.Unlock()
+	if got != 6144 {
+		t.Fatalf("entry ram %d, want the 6144 the VM kept", got)
+	}
+}
+
+func TestResizeLiveStopsWaitingWhenAShrinkStalls(t *testing.T) {
+	id := "sbx_lr_stall"
+	r := newLiveResizeRig(t, id,
+		chInfoJSON("Running", 2, 16, 2048, 14336, 6144, 8192),
+		chInfoJSON("Running", 2, 16, 2048, 14336, 2048, 8000))
+	r.guest = []*liveGuestCompute{{CPUsOnline: 2, CPUsPresent: 2, VirtioMem: true}}
+	oldSettle, oldStall := liveResizeSettle, liveResizeStall
+	liveResizeSettle, liveResizeStall = 30*time.Second, 300*time.Millisecond
+	t.Cleanup(func() { liveResizeSettle, liveResizeStall = oldSettle, oldStall })
+	t0 := time.Now()
+	res, err := resizeSandboxLive(id, 2, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(t0); d > 5*time.Second {
+		t.Fatalf("waited %s on a shrink that stopped moving", d)
+	}
+	if res["partial"] != true || res["ramMb"] != 8000 {
+		t.Fatalf("result %v", res)
+	}
 }
 
 func TestResizeLiveRefusesWithoutTouchingTheVM(t *testing.T) {
@@ -463,5 +565,77 @@ func TestRecoveredVMKeepsTheMemoryItGrewTo(t *testing.T) {
 	}
 	if v.cpu != 6 || v.ramMb != 6144 {
 		t.Fatalf("recovered %dc/%dm, want 6c/6144m (boot 2048 + 4096 hotplugged)", v.cpu, v.ramMb)
+	}
+}
+
+func TestShrinkStopsAtWhatTheGuestUses(t *testing.T) {
+	c, _ := parseCHCompute([]byte(chInfoJSON("Running", 2, 16, 4096, 28672, 12288, 16384)))
+	// Guest: 16 GB VM, MemTotal 15.8 GiB, 12 GiB of it in use.
+	g := &liveGuestCompute{MemTotalKB: 16199 << 10, MemAvailableKB: (16199 - 12288) << 10}
+	target, inUse := liveShrinkTarget(c, g, 4096)
+	// 12288 counted in use, less the 192 MiB memmap of the 12 GiB removed:
+	// 12096 + 185 the kernel reserved + 1512 margin = 13793 -> 13824 (128 MiB
+	// blocks above 4096).
+	if inUse != 12096 || target != 13824 {
+		t.Fatalf("target %d, in use %d", target, inUse)
+	}
+	// A freshly grown guest counts the memmap of what it grew by as used.
+	big, _ := parseCHCompute([]byte(chInfoJSON("Running", 8, 16, 4096, 28672, 28672, 32768)))
+	if target, _ := liveShrinkTarget(big, &liveGuestCompute{MemTotalKB: 32581 << 10, MemAvailableKB: (32581 - 2970) << 10}, 4096); target != 4096 {
+		t.Fatalf("32 -> 4 GiB with 2.9 GiB counted in use: target %d", target)
+	}
+	// An idle guest goes all the way down.
+	if target, _ := liveShrinkTarget(c, &liveGuestCompute{MemTotalKB: 16199 << 10, MemAvailableKB: 15500 << 10}, 4096); target != 4096 {
+		t.Fatalf("idle target %d", target)
+	}
+	// An older guest agent (no MemAvailable) shrinks as asked.
+	if target, inUse := liveShrinkTarget(c, &liveGuestCompute{MemTotalKB: 16199 << 10}, 4096); target != 4096 || inUse != 0 {
+		t.Fatalf("old agent target %d", target)
+	}
+	// Using all of it: nothing to give back, never above where it is.
+	if target, _ := liveShrinkTarget(c, &liveGuestCompute{MemTotalKB: 16199 << 10, MemAvailableKB: 100 << 10}, 4096); target != 16384 {
+		t.Fatalf("full target %d", target)
+	}
+}
+
+func TestResizeLiveShrinkKeepsWhatTheGuestUses(t *testing.T) {
+	id := "sbx_lr_inuse"
+	r := newLiveResizeRig(t, id,
+		chInfoJSON("Running", 2, 16, 4096, 28672, 12288, 16384),
+		chInfoJSON("Running", 2, 16, 4096, 28672, 9728, 13824))
+	r.guest = []*liveGuestCompute{{CPUsOnline: 2, CPUsPresent: 2, VirtioMem: true, MemTotalKB: 16199 << 10, MemAvailableKB: (16199 - 12288) << 10}}
+	res, err := resizeSandboxLive(id, 2, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls := r.calls(t); len(calls) != 1 || calls[0] != "resize --memory 13824M" {
+		t.Fatalf("ch-remote calls %q", calls)
+	}
+	if res["partial"] != true || res["ramMb"] != 13824 || res["requestedRamMb"] != 4096 || res["inUseMb"] != 12096 {
+		t.Fatalf("result %v", res)
+	}
+}
+
+func TestFreePageReportingIsOptInAndRootOnly(t *testing.T) {
+	t.Setenv("PT_GUEST_FREE_PAGE_REPORTING", "")
+	if a := freePageReportingArgs("sbx_fpr", 0, true); a != nil {
+		t.Fatalf("off by default, got %v", a)
+	}
+	t.Setenv("PT_GUEST_FREE_PAGE_REPORTING", "1")
+	if a := freePageReportingArgs("sbx_fpr", 0, true); strings.Join(a, " ") != "--balloon size=0,deflate_on_oom=on,free_page_reporting=on" {
+		t.Fatalf("got %v", a)
+	}
+	for name, a := range map[string][]string{
+		"a disk box (memory snapshots)": freePageReportingArgs("sbx_fpr", 0, false),
+		"gpu":                           freePageReportingArgs("sbx_fpr", 1, true),
+		"boot test":                     freePageReportingArgs("boottest-x", 0, true),
+	} {
+		if a != nil {
+			t.Errorf("%s got a balloon: %v", name, a)
+		}
+	}
+	src, _ := os.ReadFile("main.go")
+	if !strings.Contains(string(src), "freePageReportingArgs(sandboxID, gpus, rootVol)") {
+		t.Fatal("startVMAt does not build the balloon through freePageReportingArgs")
 	}
 }

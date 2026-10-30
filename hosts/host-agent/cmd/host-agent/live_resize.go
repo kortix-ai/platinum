@@ -84,39 +84,72 @@ func envInt(name string, def int) int {
 }
 
 // liveResizeBoot is the headroom one cold boot gets.
+//
+// Memory has a FLOOR and a CEILING. The VM boots with BootRamMb of ordinary
+// memory (the floor: virtio-mem can only take back what it added, so a live
+// shrink stops here) and a virtio-mem region reaching up to the ceiling, of
+// which PluggedMb is plugged at boot so the guest still has the size that was
+// asked for. Live, the size then moves anywhere between floor and ceiling.
 type liveResizeBoot struct {
 	MaxCPU    int // --cpus max; equal to boot when there is no CPU headroom
+	BootRamMb int // --memory size: the floor (the requested size without a floor)
 	HotplugMb int // virtio-mem region; 0 when there is no memory headroom
+	PluggedMb int // of the region, plugged at boot (requested − floor)
 }
 
-func (b liveResizeBoot) maxRamMb(bootRamMb int) int { return bootRamMb + b.HotplugMb }
+func (b liveResizeBoot) maxRamMb() int { return b.BootRamMb + b.HotplugMb }
 
 // Bounds of the headroom planLiveResizeBoot hands out.
 const (
-	// virtio-mem regions are 128 MiB aligned (CH VIRTIO_MEM_ALIGN_SIZE).
+	// virtio-mem regions are 128 MiB aligned (CH VIRTIO_MEM_ALIGN_SIZE), and
+	// so is what a boot plugs (the guest adds memory in 128 MiB blocks).
 	virtioMemAlignMb = 128
 	// The boot size is at least 1/8 of the maximum. The guest's struct pages for
 	// hotplugged memory (1.6% of it) and every kernel allocation have to come out
 	// of boot memory; past 8x a box that grew would be short of its own kernel.
 	liveResizeMaxRamRatio = 8
+	// The floor is a quarter of the requested size, never under 2 GiB: a
+	// 64 GiB box can go down to 16 GiB live and up to 128 GiB (8x the floor),
+	// and at the size it asked for its movable:kernel memory is 3:1, inside
+	// the kernel's own auto-movable default.
+	liveResizeFloorDiv   = 4
+	liveResizeMinFloorMb = 2048
 )
 
 // planLiveResizeBoot decides one cold boot's headroom. Pure, so the whole
 // policy is testable: mode is liveResizeMode, capCPU/capRamMb the host's
 // ceilings (PT_LIVE_RESIZE_MAX_CPU / PT_LIVE_RESIZE_MAX_RAM_MB), hostCPUs the
-// host's own core count.
-func planLiveResizeBoot(mode string, optOut, rootVol bool, gpus, cpu, ramMb, hostCPUs, capCPU, capRamMb int) (liveResizeBoot, bool) {
+// host's own core count. plugAtBoot says the guest is certain to load
+// virtio_mem as it boots (the platform agent, from the module disk): only
+// then does the boot take a floor below the requested size, because memory
+// above the floor reaches the guest only through that driver.
+func planLiveResizeBoot(mode string, optOut, rootVol bool, gpus, cpu, ramMb, hostCPUs, capCPU, capRamMb int, plugAtBoot bool) (liveResizeBoot, bool) {
 	if mode == "off" || (mode == "root" && !rootVol) || optOut || gpus > 0 || cpu < 1 || ramMb < 1 {
 		// GPUs: VFIO with a virtio-mem region is untested on this fleet.
 		return liveResizeBoot{}, false
 	}
-	b := liveResizeBoot{MaxCPU: cpu}
+	b := liveResizeBoot{MaxCPU: cpu, BootRamMb: ramMb}
 	if m := min(capCPU, hostCPUs); m > cpu {
 		b.MaxCPU = m
 	}
-	maxRam := min(capRamMb, ramMb*liveResizeMaxRamRatio)
-	if maxRam > ramMb {
-		b.HotplugMb = (maxRam - ramMb) / virtioMemAlignMb * virtioMemAlignMb
+	floor := ramMb
+	if plugAtBoot && ramMb > liveResizeMinFloorMb {
+		f := max(liveResizeMinFloorMb, ramMb/liveResizeFloorDiv)
+		floor = ramMb - (ramMb-f)/virtioMemAlignMb*virtioMemAlignMb
+	}
+	maxRam := min(capRamMb, floor*liveResizeMaxRamRatio)
+	if maxRam < ramMb {
+		// The host's ceiling is below what this box asked for over its
+		// floor: no floor, headroom above the requested size only.
+		floor, maxRam = ramMb, min(capRamMb, ramMb*liveResizeMaxRamRatio)
+	}
+	if maxRam > floor {
+		b.HotplugMb = (maxRam - floor) / virtioMemAlignMb * virtioMemAlignMb
+	}
+	if b.HotplugMb > 0 && b.HotplugMb >= ramMb-floor {
+		b.BootRamMb, b.PluggedMb = floor, ramMb-floor
+	} else {
+		b.HotplugMb = 0
 	}
 	if b.MaxCPU == cpu && b.HotplugMb == 0 {
 		return liveResizeBoot{}, false
@@ -134,22 +167,42 @@ func chCPUsArg(cpu int, lr *liveResizeBoot) string {
 }
 
 // chMemoryArg is the --memory value. shared=on is required for snapshot/restore.
+// With memory headroom the boot size is the floor and hotplugged_size plugs the
+// rest of the requested size through virtio-mem as the guest boots.
 func chMemoryArg(ramMb int, lr *liveResizeBoot) string {
 	if lr != nil && lr.HotplugMb > 0 {
-		return fmt.Sprintf("size=%dM,thp=on,shared=on,hotplug_method=virtio-mem,hotplug_size=%dM", ramMb, lr.HotplugMb)
+		s := fmt.Sprintf("size=%dM,thp=on,shared=on,hotplug_method=virtio-mem,hotplug_size=%dM", lr.BootRamMb, lr.HotplugMb)
+		if lr.PluggedMb > 0 {
+			s += fmt.Sprintf(",hotplugged_size=%dM", lr.PluggedMb)
+		}
+		return s
 	}
 	return fmt.Sprintf("size=%dM,thp=on,shared=on", ramMb)
 }
 
 // liveResizeCmdline is what a boot with memory headroom adds to the guest
-// kernel command line: auto-online every block virtio-mem adds, movable while
-// the kernel zone can afford it (memory_hotplug.online_policy=auto-movable,
-// kernel >= 5.16), so a later shrink can empty it again.
+// kernel command line:
+//
+//   - memhp_default_state=online_movable: the kernel onlines every block
+//     virtio-mem adds, into ZONE_MOVABLE, so a shrink can always empty it down
+//     to the floor. Measured on a dev host (2026-10-30): with the auto-movable
+//     policy (even at ratio 700) the kernel put a block of virtio-mem's dynamic
+//     group into the kernel zone, an unmovable page landed in it, and shrinks to
+//     the floor stopped 6-128 MB short. The kernel zone is the floor itself,
+//     at least 1/8 of the maximum (planLiveResizeBoot), which holds the memmap
+//     of the whole maximum (1.6%) and every kernel allocation.
+//   - init_on_alloc=0: virtio-mem empties a block before unplugging it by
+//     allocating all of it (alloc_contig_range), and with init_on_alloc on (the
+//     Ubuntu default) the kernel zeroes every one of those pages first. Measured
+//     on the dev host: 240 ms of a ~300 ms per-128 MiB unplug was that zeroing,
+//     and it faulted in host memory only to discard it. The VM is the tenant
+//     boundary; this is in-guest hardening between the guest's own kernel and
+//     its own processes.
 func liveResizeCmdline(lr *liveResizeBoot) string {
 	if lr == nil || lr.HotplugMb == 0 {
 		return ""
 	}
-	return " memhp_default_state=online memory_hotplug.online_policy=auto-movable"
+	return " memhp_default_state=online_movable init_on_alloc=0"
 }
 
 // liveResizeOptOut holds the sandboxes whose boots must not get headroom:
@@ -172,11 +225,26 @@ func liveResizeBootFor(sandboxID string, gpus, cpu, ramMb int, rootVol bool) *li
 	// never resized and never kept.
 	optOut = optOut || strings.HasPrefix(sandboxID, "boottest-")
 	b, ok := planLiveResizeBoot(liveResizeMode(), optOut, rootVol, gpus, cpu, ramMb,
-		runtime.NumCPU(), envInt("PT_LIVE_RESIZE_MAX_CPU", 16), envInt("PT_LIVE_RESIZE_MAX_RAM_MB", 32768))
+		runtime.NumCPU(), liveResizeMaxCPU(), liveResizeMaxRamMb(), liveResizePlugAtBoot())
 	if !ok {
 		return nil
 	}
 	return &b
+}
+
+// The host's ceilings. Defaults sized for the production hosts (240 threads,
+// 384 GB): a 64 GB box gets 16..128 GB live. The API's own per-sandbox caps
+// still decide what a customer may ask for; headroom above them costs nothing
+// (the region is sparse, an absent vCPU is a slot in a table).
+func liveResizeMaxCPU() int   { return envInt("PT_LIVE_RESIZE_MAX_CPU", 32) }
+func liveResizeMaxRamMb() int { return envInt("PT_LIVE_RESIZE_MAX_RAM_MB", 131072) }
+
+// liveResizePlugAtBoot: every cold boot runs this host's agent (platform boot)
+// with the module disk attached, so virtio_mem loads as the guest boots and
+// the memory above the floor arrives. Without either, a floor would leave the
+// guest at its floor while it is billed for the size it asked for.
+func liveResizePlugAtBoot() bool {
+	return platformAgentEnabled() && guestKmodDiskSpec() != ""
 }
 
 // chCompute is the part of `ch-remote info` a resize reads.
@@ -287,6 +355,8 @@ type liveGuestCompute struct {
 	CPUsPresent int    `json:"cpus_present"`
 	Onlined     []int  `json:"onlined,omitempty"`
 	MemTotalKB  int64  `json:"mem_total_kb"`
+	// 0 from a guest agent older than the field: no in-use guard then.
+	MemAvailableKB int64 `json:"mem_available_kb"`
 	VirtioMem   bool   `json:"virtio_mem"`
 	Errors      string `json:"errors,omitempty"`
 }
@@ -300,6 +370,12 @@ var (
 	liveResizePoll       = 200 * time.Millisecond
 	liveResizeSettle     = 15 * time.Second
 	liveResizeCHDeadline = 30 * time.Second
+	// Under the control plane's 5-minute stale-claim window.
+	liveResizeSettleMax   = 3 * time.Minute
+	liveResizeStall       = 8 * time.Second
+	liveResizeNudge       = 2 * time.Second
+	liveResizeBootPlugMax = 60 * time.Second
+	liveResizeInfo        = chComputeOf
 )
 
 // guestCallCompute runs cpu_online in the guest.
@@ -399,7 +475,7 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 		return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID)
 	}
 	t0 := time.Now()
-	before, err := chComputeOf(sock)
+	before, err := liveResizeInfo(sock)
 	if err != nil {
 		return nil, fmt.Errorf("resize_live: %w", err)
 	}
@@ -421,8 +497,22 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 	if plan.Memory && !g.VirtioMem {
 		return nil, errors.New(liveResizeUnsupported + "the guest has no virtio_mem driver")
 	}
+	// A memory shrink never takes what the guest is using: virtio-mem empties
+	// whatever is free, and a guest squeezed to its last free page OOM-kills
+	// its own work a moment later. The target stops at in-use + a margin.
+	memTarget, inUseMb := ramMb, 0
+	if plan.Memory && ramMb < before.requestedRamMb() {
+		memTarget, inUseMb = liveShrinkTarget(before, g, ramMb)
+		if memTarget == before.requestedRamMb() {
+			plan.Memory = false
+		}
+	}
 	if !plan.CPU && !plan.Memory {
-		return liveResizeResult(before, before, g, before.BootVcpus, before.requestedRamMb(), cpu, ramMb, t0), nil
+		res := liveResizeResult(before, before, g, before.BootVcpus, before.requestedRamMb(), cpu, ramMb, t0)
+		if inUseMb > 0 {
+			res["inUseMb"] = inUseMb
+		}
+		return res, nil
 	}
 	// Raise the caps first, to the larger of both sizes: the VM must never run
 	// above its quota, and memory caps are never lowered while it runs.
@@ -437,7 +527,7 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 		args = append(args, "--cpus", strconv.Itoa(cpu))
 	}
 	if plan.Memory {
-		args = append(args, "--memory", fmt.Sprintf("%dM", ramMb))
+		args = append(args, "--memory", fmt.Sprintf("%dM", memTarget))
 	}
 	if out, err := chRemoteCtx(sock, liveResizeCHDeadline, args...); err != nil {
 		msg := strings.TrimSpace(string(out))
@@ -455,14 +545,37 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 	vmsMu.Unlock()
 
 	after := before
-	for deadline := time.Now().Add(liveResizeSettle); ; {
+	// Memory moves 128 MiB at a time. A shrink that stops moving has met
+	// memory the guest cannot give up (unmovable kernel pages, or a workload
+	// that holds it): waiting out the whole window would change nothing.
+	lastMb, lastMove := before.ActualMb, time.Now()
+	var lastNudge time.Time
+	nudges := 0
+	for deadline := time.Now().Add(liveResizeShrinkSettle(before.ActualMb, memTarget)); ; {
 		if gg, err := liveResizeGuest(sandboxID); err == nil {
 			g = gg
 		}
-		if c, err := chComputeOf(sock); err == nil {
+		if c, err := liveResizeInfo(sock); err == nil {
 			after = c
 		}
-		if g.CPUsOnline == cpu && after.ActualMb == ramMb {
+		if after.ActualMb != lastMb {
+			lastMb, lastMove = after.ActualMb, time.Now()
+		}
+		if g.CPUsOnline == cpu && (!plan.Memory || after.ActualMb == memTarget) {
+			break
+		}
+		// A block the guest could not empty (a page pinned for I/O at that
+		// moment, or per-CPU lists of vCPUs being ejected) is retried by the
+		// guest only after 50 s (virtio-mem VIRTIO_MEM_RETRY_TIMER_MIN_MS). A
+		// change of the requested size makes it try again at once: ask for
+		// one device block more, then the target again.
+		if plan.Memory && after.ActualMb > memTarget && time.Since(lastMove) > liveResizeNudge && time.Since(lastNudge) > liveResizeNudge && nudges < 3 {
+			nudges++
+			lastNudge = time.Now()
+			_, _ = chRemoteCtx(sock, liveResizeCHDeadline, "resize", "--memory", fmt.Sprintf("%dM", memTarget+2))
+			_, _ = chRemoteCtx(sock, liveResizeCHDeadline, "resize", "--memory", fmt.Sprintf("%dM", memTarget))
+		}
+		if g.CPUsOnline == cpu && time.Since(lastMove) > liveResizeStall {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -470,12 +583,33 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 		}
 		time.Sleep(liveResizePoll)
 	}
+	// A shrink that landed partly: tell the hypervisor the size the guest kept.
+	// Left at the smaller request, the guest would go on unplugging in the
+	// background, under a row (and a bill) that says it still has the memory.
+	if plan.Memory && memTarget < before.ActualMb && after.ActualMb > memTarget && after.ActualMb >= after.SizeMb {
+		keep := after.ActualMb
+		if (keep-after.SizeMb)%2 != 0 {
+			keep++
+		}
+		if out, err := chRemoteCtx(sock, liveResizeCHDeadline, "resize", "--memory", fmt.Sprintf("%dM", keep)); err != nil {
+			log.Printf("[host-agent] %s resize_live: settle the partial shrink at %d MB: %v: %s", sandboxID, keep, err, strings.TrimSpace(string(out)))
+		} else {
+			vmsMu.Lock()
+			if vms[sandboxID] == v {
+				v.ramMb = keep
+			}
+			vmsMu.Unlock()
+		}
+	}
 	if unit != "" && cpu < before.BootVcpus {
 		if err := liveResizeSetProps(unit, liveScopeProps(cpu, 0, false)); err != nil {
 			log.Printf("[host-agent] %s resize_live: lower CPU quota: %v", sandboxID, err)
 		}
 	}
 	res := liveResizeResult(before, after, g, g.CPUsOnline, after.ActualMb, cpu, ramMb, t0)
+	if inUseMb > 0 && memTarget > ramMb {
+		res["inUseMb"] = inUseMb
+	}
 	log.Printf("[host-agent] %s resized live %dc/%dm -> %dc/%dm (asked %dc/%dm, partial=%v, %dms)",
 		sandboxID, before.BootVcpus, before.requestedRamMb(), res["cpu"], res["ramMb"], cpu, ramMb, res["partial"], res["ms"])
 	return res, nil
@@ -499,4 +633,191 @@ func liveResizeResult(before, after chCompute, g *liveGuestCompute, gotCPU, gotR
 		"partial": gotCPU != cpu || gotRamMb != ramMb,
 		"ms":      time.Since(t0).Milliseconds(),
 	}
+}
+
+// liveResizeRange is what one boot can be resized to live. The control plane
+// shows it (heartbeat sandboxResStats.liveResize) so a client knows before it
+// asks whether a size needs a restart.
+type liveResizeRange struct {
+	MaxCPU   int `json:"maxCpu"`
+	MinRamMb int `json:"minRamMb"`
+	MaxRamMb int `json:"maxRamMb"`
+	// PlugMb is plugged at boot above MinRamMb; the readiness wait holds the
+	// box until the guest has it (waitBootPlug). 0 once landed or for a
+	// restored VM. Never reported.
+	PlugMb int `json:"-"`
+}
+
+// liveResizeRangeOfBoot is a cold boot's range from its plan (nil = none).
+func liveResizeRangeOfBoot(cpu, ramMb int, lr *liveResizeBoot) *liveResizeRange {
+	r := &liveResizeRange{MaxCPU: cpu, MinRamMb: ramMb, MaxRamMb: ramMb}
+	if lr != nil {
+		r.MaxCPU = max(cpu, lr.MaxCPU)
+		if lr.HotplugMb > 0 {
+			r.MinRamMb, r.MaxRamMb, r.PlugMb = lr.BootRamMb, lr.maxRamMb(), lr.PluggedMb
+		}
+	}
+	return r
+}
+
+// liveResizeRangeOf reads a running VM's range from its own config.
+func liveResizeRangeOf(c chCompute) *liveResizeRange {
+	r := &liveResizeRange{MaxCPU: c.MaxVcpus, MinRamMb: c.requestedRamMb(), MaxRamMb: c.requestedRamMb()}
+	if c.VirtioMem {
+		r.MinRamMb, r.MaxRamMb = c.SizeMb, c.maxRamMb()
+	}
+	return r
+}
+
+// liveRangeFor is a VM's range for the heartbeat: the boot's, else read once
+// from ch-remote (a restored or adopted VM) and kept on its entry.
+func liveRangeFor(sandboxID string) *liveResizeRange {
+	vmsMu.Lock()
+	v := vms[sandboxID]
+	var known *liveResizeRange
+	var sock string
+	if v != nil {
+		known, sock = v.liveRange, v.apiSock
+	}
+	vmsMu.Unlock()
+	if v == nil {
+		return nil
+	}
+	if known != nil {
+		cp := *known
+		return &cp
+	}
+	c, err := liveResizeInfo(sock)
+	if err != nil || c.State != "Running" {
+		return nil
+	}
+	r := liveResizeRangeOf(c)
+	vmsMu.Lock()
+	if vms[sandboxID] == v && v.liveRange == nil {
+		v.liveRange = r
+	}
+	vmsMu.Unlock()
+	cp := *r
+	return &cp
+}
+
+// waitBootPlug holds a cold boot's readiness until the guest has the memory
+// plugged above its floor (hotplugged_size): virtio_mem loads with the agent,
+// a second or two after the kernel. Bounded; a guest that never takes it is
+// logged and left at its floor, and its range says so.
+func waitBootPlug(sandboxID string, budget time.Duration) {
+	vmsMu.Lock()
+	v := vms[sandboxID]
+	var want int
+	var sock string
+	if v != nil && v.liveRange != nil && v.liveRange.PlugMb > 0 {
+		want, sock = v.liveRange.MinRamMb+v.liveRange.PlugMb, v.apiSock
+	}
+	vmsMu.Unlock()
+	if want == 0 {
+		return
+	}
+	if budget < 5*time.Second {
+		budget = 5 * time.Second
+	}
+	if budget > liveResizeBootPlugMax {
+		budget = liveResizeBootPlugMax
+	}
+	t0 := time.Now()
+	got := 0
+	for {
+		if c, err := liveResizeInfo(sock); err == nil {
+			got = c.ActualMb
+			if got >= want {
+				break
+			}
+		}
+		if time.Since(t0) > budget {
+			log.Printf("[host-agent] %s boot plug: guest has %d of %d MB after %s; it stays at what it has", sandboxID, got, want, budget)
+			return
+		}
+		time.Sleep(liveResizePoll)
+	}
+	vmsMu.Lock()
+	if vms[sandboxID] == v {
+		v.liveRange.PlugMb = 0
+	}
+	vmsMu.Unlock()
+	log.Printf("[perf] %s bootPlug=%dms (%d MB)", sandboxID, time.Since(t0).Milliseconds(), want)
+}
+
+// liveShrinkTarget is how far a memory shrink to ramMb may go: never below what
+// the guest is using (less the memmap of what is removed) plus a margin (1 GiB
+// or an eighth of it, the larger),
+// counted on the VM's own size (the guest's MemTotal is that minus what its
+// kernel reserved), in whole 128 MiB blocks above the boot memory, and never
+// above where the VM is. inUseMb is what the guest uses; 0 when unknown.
+func liveShrinkTarget(c chCompute, g *liveGuestCompute, ramMb int) (target, inUseMb int) {
+	cur := c.requestedRamMb()
+	if g == nil || g.MemTotalKB <= 0 || g.MemAvailableKB <= 0 || g.MemAvailableKB > g.MemTotalKB {
+		return ramMb, 0
+	}
+	inUseMb = int((g.MemTotalKB - g.MemAvailableKB) >> 10)
+	// Part of what the guest counts as used is the memmap (64 bytes per 4 KiB
+	// page) of the very memory being removed, which goes with it: a 32 to
+	// 4 GiB shrink otherwise stopped at 4.1 GiB on the dev host.
+	if gone := c.ActualMb - ramMb; gone > 0 {
+		inUseMb = max(0, inUseMb-gone/64)
+	}
+	reserved := max(0, c.ActualMb-int(g.MemTotalKB>>10))
+	need := inUseMb + reserved + max(liveShrinkMarginMb, inUseMb/8)
+	if need <= ramMb {
+		return ramMb, inUseMb
+	}
+	t := c.SizeMb + (need-c.SizeMb+virtioMemAlignMb-1)/virtioMemAlignMb*virtioMemAlignMb
+	if t > cur {
+		t = cur
+	}
+	return t, inUseMb
+}
+
+// liveShrinkMarginMb is the least free memory a shrink leaves the guest.
+// Measured on a dev host: a workload still allocating as the shrink ran used
+// up a tenth in seconds, so the margin is an eighth and at least 1 GiB.
+const liveShrinkMarginMb = 1024
+
+// liveResizeShrinkSettle is how long a resize waits for the guest to give
+// memory back: the base window plus a second per GiB removed (the guest
+// empties and unplugs it 128 MiB at a time), never past liveResizeSettleMax.
+func liveResizeShrinkSettle(fromMb, toMb int) time.Duration {
+	d := liveResizeSettle
+	if toMb < fromMb {
+		d += time.Duration((fromMb-toMb+1023)/1024) * time.Second
+	}
+	if d > liveResizeSettleMax {
+		d = liveResizeSettleMax
+	}
+	return d
+}
+
+// freePageReportingArgs adds `--balloon size=0,free_page_reporting=on` to a
+// cold boot when PT_GUEST_FREE_PAGE_REPORTING is on: the guest's
+// virtio_balloon driver (built into the guest kernel) reports pages it has
+// had free for a while (2 MiB and up), and Cloud Hypervisor punches them out of
+// the VM's memory file (balloon.rs release_memory_range: fallocate
+// PUNCH_HOLE, then MADV_DONTNEED). Memory a guest used once and freed goes
+// back to the host instead of staying resident until the VM stops.
+//
+// Only root-volume boots, which never become a memory snapshot (their stop is
+// a disk commit): a balloon device in a stop snapshot would be restored
+// through the UFFD on-demand path, which no one has tried with one. Not for
+// warm-pool builders, template boot tests or GPU boxes, as for live resize.
+func freePageReportingArgs(sandboxID string, gpus int, rootVol bool) []string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("PT_GUEST_FREE_PAGE_REPORTING"))) {
+	case "1", "on", "true":
+	default:
+		return nil
+	}
+	if !rootVol || gpus > 0 || strings.HasPrefix(sandboxID, "boottest-") {
+		return nil
+	}
+	if _, out := liveResizeOptOut.Load(sandboxID); out {
+		return nil
+	}
+	return []string{"--balloon", "size=0,deflate_on_oom=on,free_page_reporting=on"}
 }

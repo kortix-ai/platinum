@@ -37,7 +37,7 @@ func fakeSys(t *testing.T) (sys, proc string) {
 		t.Fatal(err)
 	}
 	mk(filepath.Join(cpu, "possible"), "0-15\n")
-	mk(filepath.Join(proc, "meminfo"), "MemTotal:        4030512 kB\nMemFree:          100 kB\n")
+	mk(filepath.Join(proc, "meminfo"), "MemTotal:        4030512 kB\nMemFree:          100 kB\nMemAvailable:    1048576 kB\n")
 	old1, old2 := sysRoot, procRoot
 	sysRoot, procRoot = sys, proc
 	t.Cleanup(func() { sysRoot, procRoot = old1, old2 })
@@ -68,8 +68,8 @@ func TestCPUOnlineBringsUpEveryHotAddedCPU(t *testing.T) {
 			t.Errorf("%s/online = %q, want 1", n, b)
 		}
 	}
-	if st.MemTotalKB != 4030512 {
-		t.Errorf("mem_total_kb = %d", st.MemTotalKB)
+	if st.MemTotalKB != 4030512 || st.MemAvailableKB != 1048576 {
+		t.Errorf("mem_total_kb = %d, mem_available_kb = %d", st.MemTotalKB, st.MemAvailableKB)
 	}
 	// A second call changes nothing and says so.
 	again, err := onlineCPUs()

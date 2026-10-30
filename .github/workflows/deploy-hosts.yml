@@ -73,6 +73,8 @@ on:
       - 'infra/test/cleanup-legacy-volume-units.test.sh'
       - 'infra/test/deploy-hosts-cas-env.test.sh'
       - 'infra/restart-edge-proxy.sh'
+      - 'infra/scripts/apply-host-live-resize-env.sh'
+      - 'infra/test/deploy-hosts-live-resize-env.test.sh'
       - 'infra/scripts/host-install.sh'
       - 'infra/pt-migrate-rsync-guard.sh'          # the migration rsync forced-command guard
       - 'infra/scripts/apply-migrate-rsync-guard.sh'
@@ -424,6 +426,13 @@ jobs:
           # and Production require an explicit watched dispatch.
           PT_PROMOTE_SECRET_CARRIER: ${{ (github.event_name == 'push' || inputs.promote_secret_carrier) && '1' || '0' }}
           PT_CAS_CODEC: ${{ vars.PT_CAS_CODEC }}
+          # Live resize headroom for new cold boots: off | root | all, and its
+          # ceilings (infra/scripts/apply-host-live-resize-env.sh). Per lane.
+          PT_LIVE_RESIZE_MODE: ${{ vars.PT_LIVE_RESIZE }}
+          PT_LIVE_RESIZE_MAX_CPU: ${{ vars.PT_LIVE_RESIZE_MAX_CPU }}
+          PT_LIVE_RESIZE_MAX_RAM_MB: ${{ vars.PT_LIVE_RESIZE_MAX_RAM_MB }}
+          # on | off: root-volume boots return freed guest memory to the host.
+          PT_GUEST_FREE_PAGE_REPORTING: ${{ vars.PT_GUEST_FREE_PAGE_REPORTING }}
           # Retired volume units are stopped only on an explicit dispatch; a
           # push roll never touches them.
           PT_LEGACY_VOLUME_CLEANUP: ${{ (github.event_name == 'workflow_dispatch' && inputs.legacy_volume_cleanup) && '1' || '0' }}

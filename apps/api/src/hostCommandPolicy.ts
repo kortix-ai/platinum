@@ -91,9 +91,12 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.grow_disk':            { visibilityTimeoutS: 120, maxAttempts: 1 }, // diskGrow.ts; re-sent by the reconciler
   // liveResize.ts. The user IS waiting (LIVE_RESIZE_WAIT_MS), but the op is not
   // idempotent from the control plane's side, so it is never redelivered: a
-  // retry is the caller's, with a fresh claim. 90 s clears the host's own
-  // budget (15 s settle + two 30 s ch-remote deadlines).
-  'sandbox.resize_live':          { visibilityTimeoutS: 90,  maxAttempts: 1 },
+  // retry is the caller's, with a fresh claim. 300 s clears the host's own
+  // budget: a memory shrink settles for up to 3 min (15 s + 1 s per GiB
+  // removed, live_resize.go liveResizeShrinkSettle) plus three 30 s ch-remote
+  // deadlines. Kept under LIVE_RESIZE_STALE_MIN so a claim is never declared
+  // abandoned while its command can still report.
+  'sandbox.resize_live':          { visibilityTimeoutS: 300, maxAttempts: 1 },
   'sandbox.ssh-keys':             { visibilityTimeoutS: 60,  maxAttempts: 2 },
 
   // ── template builds (user is NOT waiting; the HOST is the authority) ─

@@ -245,6 +245,10 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 					if derr := deliverStagedRunEnv(sandboxID); derr != nil {
 						rerr = derr
 					} else {
+						// Memory plugged at boot above a live-resize floor
+						// reaches the guest after its agent is up; the box is
+						// ready at the size it asked for (live_resize.go).
+						waitBootPlug(sandboxID, time.Until(deadline))
 						return true
 					}
 				}
