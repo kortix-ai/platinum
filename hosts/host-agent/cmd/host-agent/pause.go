@@ -2087,6 +2087,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			volAbortBoot(sandboxID)
 			return "", fmt.Errorf("guest not ready post-resume (disk-only boot)")
 		}
+		go startGuestNetKeepalive(sandboxID) // a cold boot, as in sandbox.create
 		if refused := volAfterBoot(context.Background(), sandboxID, volBootFailStart); refused != nil && refused.mountFailed {
 			// Never run with an empty directory where a volume should be; the
 			// mounts are parked for the next start.

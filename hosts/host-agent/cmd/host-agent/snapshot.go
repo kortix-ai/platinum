@@ -1785,7 +1785,13 @@ func setGuestMAC(sandboxID, mac string) {
 // unrelated event forces a NAPI poll, then often resets ("Connection reset by
 // peer"). The capture shows github retransmitting the same segment with
 // exponential backoff and ZERO ACKs from the guest; rx_bytes is frozen for the
-// whole window. Cold-boot VMs never stall (the device inits clean); every
+// whole window. Cold boots were taken to be immune (the device inits clean,
+// 12/12 at the time) and got the keepalive only from the 30 s
+// ensureNetKeepalives sweep. They now start it the moment the guest answers:
+// Kortix's first download after a cold boot gets its headers and then no body
+// bytes for 12 s on 3-11% of boots, before the sweep reaches the new guest.
+// That this is the same stall is not proven (0 of 159 dev cold boots
+// reproduced it), but an earlier start costs nothing. Every
 // warm-pool spare is a restore and stalls ~20-30% of clones — which is exactly
 // the 70-96s "spawn error" users hit, and why container providers,
 // having no virtio-net, never do. A guest-side link/PCI reset only helps briefly

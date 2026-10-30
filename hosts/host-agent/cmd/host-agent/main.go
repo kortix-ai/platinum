@@ -2995,6 +2995,13 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if ready {
 			markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
+			// The RX-stall keepalive from the moment the guest answers, not from
+			// the next 30 s ensureNetKeepalives sweep. Kortix's first download
+			// after a cold boot (a ~40 MB project snapshot from S3) gets its
+			// headers and then no body bytes for 12 s on 3-11% of boots, before
+			// the sweep reaches the new guest; see startGuestNetKeepalive. Off
+			// the critical path, as on the restore paths.
+			go startGuestNetKeepalive(p.SandboxID)
 			if refused := volAfterBoot(ctx, p.SandboxID, volBootFailCreate); refused != nil {
 				// A volume could not be mounted (or the template's agent cannot
 				// mount volumes at all): a sandbox created with volumes must not
@@ -4256,6 +4263,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// Same as sandbox.restore: a copy that ran here committed after the
 			// control plane read the head these devices opened at.
 			go volPullToHead(p.SandboxID, volParseMounts(p.VolMounts))
+			go startGuestNetKeepalive(p.SandboxID) // a cold boot, as in sandbox.create
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			result = map[string]any{"ok": true, "ip": ip, "took_ms": time.Since(t0).Milliseconds()}
 		}
@@ -4806,16 +4814,18 @@ func handle(ctx context.Context, c hostCommand) {
 			_ = os.RemoveAll(filepath.Join(jailDir, "stop-snap"))
 			releaseStoppedIPHold(p.SandboxID) // the stop-meta that named the old address is gone
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ipR}
-			if len(resizeMounts) > 0 {
-				// This op reports running without waiting for the guest; the
-				// guest mounts follow once its agent answers.
-				go func(id string) {
-					defer guard("volResizeMounts")
-					if waitForGuestReady(id, guestReadyTimeout()) {
+			// This op reports running without waiting for the guest; the guest
+			// mounts, and the keepalive of a cold boot (as in sandbox.create),
+			// follow once its agent answers.
+			go func(id string, mounts bool) {
+				defer guard("volResizeMounts")
+				if waitForGuestReady(id, guestReadyTimeout()) {
+					go startGuestNetKeepalive(id)
+					if mounts {
 						volAfterBoot(context.Background(), id, volBootGoesOn)
 					}
-				}(p.SandboxID)
-			}
+				}
+			}(p.SandboxID, len(resizeMounts) > 0)
 		}
 
 	case "sandbox.warm_chunks":
