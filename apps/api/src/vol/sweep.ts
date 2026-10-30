@@ -258,6 +258,25 @@ class Pool {
 }
 
 const SHA = 32;
+
+// The two 32-byte shas at a[ai..] and b[bi..], compared bytewise (<0, 0, >0).
+// Buffer#compare with offsets validates each of its four integer arguments,
+// and on the prod CP's Bun (1.4.2, linux-x64) that validation goes through a
+// software fmod: 27% of the control plane's CPU sat in it while a sweep ran
+// (perf, 2026-10-30), with the event loop pegged at 100% and every create,
+// resume and API call queued behind it. Bun 1.4.2 there: 2M offset compares
+// 468 ms, this loop 21 ms.
+function cmpSha(a: Uint8Array, ai: number, b: Uint8Array, bi: number): number {
+  for (let k = 0; k < SHA; k++) {
+    const d = a[ai + k]! - b[bi + k]!;
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+// The run index packed under a sort key (see sortedUnique). Not `key % RUN_SHAS`:
+// a double modulo is the same software fmod (2M of them 101 ms vs 8 ms).
+const keyIndex = (key: number) => key - Math.floor(key / RUN_SHAS) * RUN_SHAS;
 const NO_PACKS = Buffer.alloc(0);
 /** Shas one volume dedups in memory before writing a sorted run to disk. */
 const RUN_SHAS = 65_536;
@@ -296,14 +315,14 @@ function sortedUnique(ws: Workspace, n: number): Uint32Array {
     const hi = Math.floor(keys[j]! / RUN_SHAS);
     let e = j + 1;
     while (e < n && Math.floor(keys[e]! / RUN_SHAS) === hi) e++;
-    if (e - j === 1) out[m++] = keys[j]! % RUN_SHAS;
+    if (e - j === 1) out[m++] = keyIndex(keys[j]!);
     else {
       const g: number[] = [];
-      for (let k = j; k < e; k++) g.push(keys[k]! % RUN_SHAS);
-      g.sort((a, b) => buf.compare(buf, b * SHA, b * SHA + SHA, a * SHA, a * SHA + SHA));
+      for (let k = j; k < e; k++) g.push(keyIndex(keys[k]!));
+      g.sort((a, b) => cmpSha(buf, a * SHA, buf, b * SHA));
       out[m++] = g[0]!;
       for (let k = 1; k < g.length; k++) {
-        if (buf.compare(buf, g[k - 1]! * SHA, g[k - 1]! * SHA + SHA, g[k]! * SHA, g[k]! * SHA + SHA) !== 0) out[m++] = g[k]!;
+        if (cmpSha(buf, g[k]! * SHA, buf, g[k - 1]! * SHA) !== 0) out[m++] = g[k]!;
       }
     }
     j = e;
@@ -421,7 +440,7 @@ class ShaRun {
     try {
       for (const [i, x] of inputs.entries()) readers.push(await Reader.open(x.path, x.start, x.end, this.ws.buf.subarray(i * size, (i + 1) * size)));
       const heap: Reader[] = [];
-      const less = (a: Reader, b: Reader) => a.buf.compare(b.buf, b.pos, b.pos + SHA, a.pos, a.pos + SHA) < 0;
+      const less = (a: Reader, b: Reader) => cmpSha(a.buf, a.pos, b.buf, b.pos) < 0;
       const up = (i: number) => {
         while (i > 0) {
           const p = (i - 1) >> 1;
@@ -446,7 +465,7 @@ class ShaRun {
       let have = false;
       while (heap.length) {
         const r = heap[0]!;
-        if (!have || r.buf.compare(last, 0, SHA, r.pos, r.pos + SHA) !== 0) {
+        if (!have || cmpSha(r.buf, r.pos, last, 0) !== 0) {
           r.buf.copy(last, 0, r.pos, r.pos + SHA);
           have = true;
           count++;
