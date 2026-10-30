@@ -1,5 +1,6 @@
-// A small, safe Markdown view for the Desktop preview: headings, paragraphs,
-// lists, quotes, fenced code, rules, and inline code / bold / italic / links.
+// A small, safe Markdown view for the Desktop preview and the docs (../docs):
+// headings, paragraphs, lists, quotes, fenced code, rules, pipe tables, and
+// inline code / bold / italic / links.
 // React elements only (no HTML injection), so a README from anywhere renders
 // without trusting it. Not CommonMark; enough to read a note.
 
@@ -18,7 +19,9 @@ function inline(text: string, key: string): React.ReactNode[] {
     else {
       const lm = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(t)!;
       const href = /^(https?:|mailto:|#|\/)/i.test(lm[2]) ? lm[2] : undefined; // no javascript: and friends
-      out.push(href ? <a key={k} href={href} target="_blank" rel="noopener noreferrer" className="underline decoration-[var(--x-line)] underline-offset-2 hover:text-[var(--x-fg)]">{lm[1]}</a> : lm[1]);
+      // A path on this site opens in place; anything else in a new tab.
+      const away = href && !/^(#|\/(?!\/))/.test(href) ? { target: '_blank', rel: 'noopener noreferrer' } : {};
+      out.push(href ? <a key={k} href={href} {...away} className="underline decoration-[var(--x-line)] underline-offset-2 hover:text-[var(--x-fg)]">{inline(lm[1], k)}</a> : lm[1]);
     }
     last = m.index + t.length;
   }
@@ -46,6 +49,22 @@ export function Markdown({ text }: { text: string }) {
       const size = lvl === 1 ? 'text-[22px] mt-2' : lvl === 2 ? 'text-[17px] mt-6' : 'text-[14px] mt-5';
       blocks.push(<div key={k} role="heading" aria-level={lvl} className={`${size} mb-2 font-light tracking-tight text-[var(--x-fg)]`}>{inline(h[2], k)}</div>);
       i++; continue;
+    }
+    // A pipe table: a header row, a |---| row, then rows.
+    if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+      const cells = (l: string) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+      const head = cells(line);
+      const rows: string[][] = [];
+      for (i += 2; i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]); i++) rows.push(cells(lines[i]));
+      blocks.push(
+        <div key={k} className="my-3 overflow-x-auto">
+          <table className="w-full border-collapse text-left text-[12.5px]">
+            <thead><tr>{head.map((c, j) => <th key={j} className="border-b border-[var(--x-line)] py-1.5 pr-4 font-normal text-[var(--x-mut)]">{inline(c, `${k}-h${j}`)}</th>)}</tr></thead>
+            <tbody>{rows.map((r, ri) => <tr key={ri}>{r.map((c, j) => <td key={j} className="border-b border-[var(--x-line)] py-1.5 pr-4 align-top">{inline(c, `${k}-${ri}-${j}`)}</td>)}</tr>)}</tbody>
+          </table>
+        </div>,
+      );
+      continue;
     }
     if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line)) { blocks.push(<hr key={k} className="my-5 border-[var(--x-line)]" />); i++; continue; }
     if (/^\s*>/.test(line)) {

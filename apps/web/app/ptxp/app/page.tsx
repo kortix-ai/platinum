@@ -173,6 +173,7 @@ export default function PtxpApp() {
           <button onClick={toggleTheme} className="icon-btn ml-auto shrink-0 md:ml-1" aria-label={theme === 'light' ? 'Dark theme' : 'Light theme'} title={theme === 'light' ? 'Dark theme' : 'Light theme'}>
             <span aria-hidden className="text-[13px] leading-none">{theme === 'light' ? '◐' : '◑'}</span>
           </button>
+          <a href="/ptxp/docs" className="shrink-0 text-[11px] text-[var(--x-mut)] hover:text-[var(--x-fg)]" title="PTXP docs (private beta)">Docs</a>
           <a href="/dashboard" className="shrink-0 text-[11px] text-[var(--x-mut)] hover:text-[var(--x-fg)]" title={me?.user?.email || 'Dashboard'}>Dashboard ↗</a>
         </div>
         {/* phone: the sections as one full-width segmented row */}

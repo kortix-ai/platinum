@@ -1,6 +1,6 @@
 ---
 name: ptxp
-description: Cloud-first development on Platinum with the ptxp CLI (PTXP, the Platinum Experience), the user's computer on Platinum, a distributed computer made of volumes and disposable machines (boxes). Use when the user runs or mentions ptxp, PTXP, their computer on Platinum, a dev box, machines or the home volume, or wants to move their development (coding agents, logins, configs, repositories) from this computer onto Platinum. Also use whenever you run inside a PTXP machine ($PT_BOX is set, home is /home/dev, code under /work) and are about to start heavy work (builds, test suites, installs, parallel agents), need more CPU or RAM, want another machine (fork, scale), split work across machines or agents, hand results between machines, want to keep installed tools (save), need a file or the browser on the user's local computer, or need to know where things run, what is shared, and this machine's size and load.
+description: Cloud-first development on Platinum with the ptxp CLI (PTXP, the Platinum Experience), the user's computer on Platinum, a distributed computer made of volumes and disposable machines (boxes). Use when the user runs or mentions ptxp, PTXP, their computer on Platinum, a dev box, machines or the home volume, or wants to move their development (coding agents, logins, configs, repositories) from this computer onto Platinum, or to move the work in progress (a repo, its uncommitted changes, this conversation) to their PTXP box. Also use whenever you run inside a PTXP machine ($PT_BOX is set, home is /home/dev, code under /work) and are about to start heavy work (builds, test suites, installs, parallel agents), need more CPU or RAM, want another machine (fork, scale), split work across machines or agents, hand results between machines, want to keep installed tools (save), need a file or the browser on the user's local computer, or need to know where things run, what is shared, and this machine's size and load.
 compatibility: Needs the ptxp CLI on PATH (preinstalled on every machine). Works with any agent that can run shell commands.
 metadata:
   author: kortix
@@ -244,6 +244,16 @@ says so in one line (`ptxp config set new-window auto|ask|here` changes that).
   computer).
 - `ptxp local exec -- <cmd>` runs on their local computer only if they allowed
   it (`ptxp local info` shows what is allowed). Ask before every use.
+
+## Move the work in progress (on the user's local computer)
+
+"Move this work to my PTXP box" (or to their computer on Platinum, or "continue
+this on PTXP"): run `ptxp docs move` and follow it exactly. It moves the
+repository or worktree you are in with its uncommitted, untracked and stashed
+state and env files (`ptxp move <repo> --sessions`), carries this conversation
+so it resumes there, proves the copy is identical and runs, opens a window
+there and leaves the local copy untouched. `ptxp docs` lists the other docs
+pages (daily use, agents, troubleshooting).
 
 ## Onboarding (on the user's local computer)
 

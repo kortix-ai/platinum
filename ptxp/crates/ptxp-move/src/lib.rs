@@ -27,6 +27,7 @@ pub mod manifest;
 pub mod portable;
 pub mod repos;
 pub mod scan;
+pub mod sessions;
 pub mod tools;
 
 mod git;

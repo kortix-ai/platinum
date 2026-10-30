@@ -170,7 +170,14 @@ pub enum Command {
     },
     /// Move a local repository (or a folder of them) onto your computer, uncommitted work included.
     Move {
-        path: String,
+        #[arg(required_unless_present = "prompt")]
+        path: Option<String>,
+        /// Also carry the coding-agent conversation in progress in it (Claude Code, Codex), so it resumes there.
+        #[arg(long)]
+        sessions: bool,
+        /// Print the handoff prompt for a coding agent (= ptxp docs move) instead.
+        #[arg(long)]
+        prompt: bool,
         /// Linked worktrees move too (the default); kept for scripts.
         #[arg(long, hide = true)]
         worktrees: bool,
@@ -297,6 +304,11 @@ pub enum Command {
     Config {
         #[command(subcommand)]
         action: Option<ConfigCmd>,
+    },
+    /// The PTXP docs, for you and your coding agents: `ptxp docs move` is the prompt that moves your current work.
+    Docs {
+        /// A page (start, install, daily, moving-work, agents, troubleshooting) or `move`; none lists them.
+        topic: Option<String>,
     },
     /// The ptxp skill for your coding agents.
     Skill {
@@ -971,6 +983,8 @@ impl Command {
                 | Command::Repos { .. }
                 | Command::Hook { .. }
                 | Command::Skill { .. }
+                | Command::Docs { .. }
+                | Command::Move { prompt: true, .. }
                 | Command::Version
                 | Command::UiDemo
                 | Command::Migrate { print: true, .. }
@@ -1040,6 +1054,7 @@ impl Command {
             Command::Whoami => "cmd.whoami",
             Command::Config { .. } => "cmd.config",
             Command::Skill { .. } => "cmd.skill",
+            Command::Docs { .. } => "cmd.docs",
             Command::Metrics(_) => "cmd.metrics",
             Command::Bench(_) => "cmd.bench",
             Command::Version => "cmd.version",

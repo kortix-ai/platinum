@@ -395,6 +395,8 @@ pub fn run_local(cli: &Cli) -> anyhow::Result<i32> {
             }
         },
         Command::Migrate { print: true, .. } => out(skill::MIGRATE_MD)?,
+        Command::Move { prompt: true, .. } => out(crate::docs::MOVE_WORK_MD)?,
+        Command::Docs { topic } => return crate::docs::print(topic.as_deref()),
         Command::Config { action } => return config_cmd(g, action.as_ref()),
         Command::Metrics(m) => return metrics(g, m),
         Command::Ports(a) => return crate::ports_cmd::ports(g, a),
@@ -667,9 +669,11 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             step_ok(g, &b.name, format!("deleted{disk} (your home volume is untouched)"), Some(t0.elapsed()));
             Ok(0)
         }
-        Command::Move { path, no_worktrees, no_env_files, secrets, skip_prod, .. } => {
+        Command::Move { path, no_worktrees, no_env_files, secrets, skip_prod, sessions, .. } => {
             let level = if no_env_files { None } else { Some(secret_level(secrets.as_deref(), skip_prod)?) };
-            move_cmd(g, &path, g.box_name.as_deref(), !no_worktrees, level).await
+            // clap requires the path unless --prompt (a local command, run before this).
+            let path = path.unwrap_or_default();
+            move_cmd(g, &path, g.box_name.as_deref(), !no_worktrees, level, sessions).await
         }
         Command::MoveFile { path } => move_file(g, &path).await,
         Command::MoveSecret(a) => move_secret(g, a).await,
@@ -2031,7 +2035,7 @@ fn secret_level(secrets: Option<&str>, skip_prod: bool) -> anyhow::Result<ptxp_m
 }
 
 /// `secrets`: which repository secrets move (None: no env file, `--no-env-files`).
-async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: bool, secrets: Option<ptxp_move::envclass::SecretLevel>) -> anyhow::Result<i32> {
+async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: bool, secrets: Option<ptxp_move::envclass::SecretLevel>, sessions: bool) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let root = ptxp_move::resolve_folder(path, &ptxp_api::paths::home());
     let mut plans = tokio::task::spawn_blocking(move || ptxp_move::repos::plan_folder(&root, worktrees)).await?;
@@ -2093,12 +2097,62 @@ async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: boo
             .await;
             let _ = crate::fresh::after_home_write(&c, &b.home_volume(), &Default::default()).await;
         }
+        if sessions {
+            for s in carry_sessions(&c, &b, &moved, &ui).await {
+                if let Some(r) = rows.iter_mut().find(|r| r["dest"].as_str().is_some_and(|d| s.box_cwd == d || s.box_cwd.starts_with(&format!("{d}/")))) {
+                    if !r["sessions"].is_array() {
+                        r["sessions"] = json!([]);
+                    }
+                    r["sessions"].as_array_mut().map(|a| a.push(json!(s)));
+                }
+            }
+        }
     }
     ui.finish();
     if g.output == Output::Json {
         json(&rows)?;
     }
     Ok(if rows.iter().all(|r| r["ok"] == true) { 0 } else { 1 })
+}
+
+/// `ptxp move --sessions`: the Claude Code and Codex conversation in
+/// progress in the moved repos, onto the home under their box paths
+/// (ptxp_move::sessions). Never fails the move: a session that cannot go
+/// is a warning, and the repo has moved either way.
+async fn carry_sessions(c: &Ctx, b: &boxes::DevBox, moved: &[ptxp_move::repos::Moved], ui: &Ui) -> Vec<ptxp_move::sessions::Session> {
+    use ptxp_move::sessions;
+    let mv: Vec<sessions::Moved> = moved.iter().map(|m| sessions::Moved::new(&m.from, &m.to)).collect();
+    let tk = ui.task("Conversation");
+    let home = ptxp_api::paths::home();
+    // Inside Claude Code, the conversation that asked for the move.
+    let want = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
+    let now = ptxp_metrics::time::now_ms();
+    let mv2 = mv.clone();
+    let found: Vec<sessions::Session> = tokio::task::spawn_blocking(move || sessions::claude(&home, &mv2, want.as_deref()).into_iter().chain(sessions::codex(&home, &mv2, now)).collect()).await.unwrap_or_default();
+    if found.is_empty() {
+        tk.ok(Some("no Claude Code or Codex session ran in it here"));
+        return found;
+    }
+    let r = async {
+        let vol = ptxp_api::volumes::Volume::open(&c.client, &b.home_volume()).await?;
+        let sent = sessions::send(&vol, &found, &mv).await?;
+        if !sent.uploaded.is_empty() {
+            crate::setup::pull_home(c, b).await;
+            let _ = ptxp_api::exec::exec(c, b, &sessions::chown_script(&found), std::time::Duration::from_secs(30)).await;
+        }
+        anyhow::Ok(sent)
+    }
+    .await;
+    let names = found.iter().map(|s| format!("{} {}", s.agent, &s.id[..s.id.len().min(8)])).collect::<Vec<_>>().join(", ");
+    match r {
+        Ok(sent) if sent.uploaded.is_empty() => tk.ok(Some(&format!("{names}: already there (as long or longer)"))),
+        Ok(sent) => tk.ok(Some(&format!("{names} · {} · resume: {}", ptxp_ui::fmt_bytes(sent.bytes), found[0].resume))),
+        Err(e) => {
+            tk.warn(&format!("{names} did not move: {}", short(&e)));
+            return Vec::new();
+        }
+    }
+    found
 }
 
 async fn move_file(g: &Global, path: &str) -> anyhow::Result<i32> {

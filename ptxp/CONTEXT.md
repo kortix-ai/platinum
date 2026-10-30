@@ -116,6 +116,7 @@ Making PTXP public is the founder's decision alone.
 | Sessions | Every window, its folder and its agent session are recorded on a saved volume and reopen after a restart; agent resume commands are pre-typed, never run. |
 | Idle | Only real activity keeps a machine awake; it sleeps when idle and a window waits for it. Spend caps never fail open. |
 | Releases | Every build is stamped with its commit (`ptxp --version`), never downgrades a box, and is released automatically when ptxp changes reach prod. |
+| Docs | One source, `ptxp/docs/*.md` (plus the agent prompts in `ptxp/prompts/`): embedded in the binary (`ptxp docs [topic]`, no web sign-in needed) and rendered at platinum.dev/ptxp/docs behind the same gate (404 for every other org). Each page opens with the private-beta note. The founder's use case (2026-10-30): any coding agent, told one sentence, moves the work in progress (repo or worktree, uncommitted/untracked/stashed state, env files, the agent conversation) to the user's computer on Platinum and proves parity: "Move this work to my PTXP box: run `ptxp docs move` and follow it." |
 
 ## Lessons the incidents taught
 

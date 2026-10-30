@@ -1,0 +1,34 @@
+# PTXP: your computer on Platinum
+
+> **Private beta**: enabled per organization by Platinum; ask an admin. Without it, these pages, the installer and the releases do not exist for your account.
+
+PTXP (the Platinum Experience) is your development computer, on Platinum.
+You keep working as you do on your laptop: your terminal, your editor,
+`localhost`, your coding agents. The computer behind it runs on Platinum,
+sleeps when you are idle, and keeps your work through restarts.
+
+## What it is made of
+
+- **Home** (`~`, which is `/home/dev`): your logins, agent sessions and memory, settings, shell history. It is a volume, and every machine sees the same one.
+- **Work** (`/work`): your repositories with their uncommitted changes. A repository keeps its path under your home, so `~/code/app` on your laptop is `/work/code/app`.
+- **Machines**: the CPU and RAM underneath. The system picks the primary machine, wakes it and puts it to sleep. You never have to name one. Add machines with fork or scale when one is not enough.
+- **This computer**: your laptop. New terminal windows open on your computer on Platinum, and its ports show up on your `localhost`.
+
+## Start here
+
+1. Install `ptxp` and sign in: `ptxp docs install`.
+2. Move your whole development setup: run `ptxp`, or tell your coding agent `Set me up on PTXP: run ptxp migrate --print and follow it`.
+3. Or move only the work in front of you. Tell your coding agent, in that repository:
+
+> Move this work to my PTXP box: run `ptxp docs move` and follow it.
+
+## The pages
+
+- `ptxp docs install`: install, sign in, update, uninstall.
+- `ptxp docs daily`: windows, ports, links, sharing, size, more machines, sleep, save and restore.
+- `ptxp docs moving-work`: move a repository (with its uncommitted work and the agent conversation) onto your computer.
+- `ptxp docs agents`: coding agents on your computer on Platinum.
+- `ptxp docs troubleshooting`: when something does not work.
+- `ptxp docs move`: the step-by-step prompt a coding agent follows to move your current work.
+
+The same pages are at `https://platinum.dev/ptxp/docs` once you are signed in.

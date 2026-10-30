@@ -9,6 +9,7 @@ pub mod cleanup;
 pub mod cli;
 pub mod commands;
 pub mod context;
+pub mod docs;
 pub mod doctor;
 pub mod fresh;
 pub mod gitnet;

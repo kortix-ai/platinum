@@ -31,6 +31,7 @@ const rewrittenTo = (r: Response) => r.headers.get('x-middleware-rewrite');
 
 test('every PTXP path, and only those, is gated by the proxy', () => {
   for (const p of ['/ptxp', '/ptxp/', '/ptxp/app', '/ptxp/install.sh', '/ptxp/migrate.md', '/ptxp/releases/latest',
+    '/ptxp/docs', '/ptxp/docs/daily', '/ptxp/docs/move.md',
     '/ptxp/releases/ptxp-v0.3.0/SHA256SUMS', '/ptxp/opengraph-image', '/experience', '/experience/boxes']) {
     assert.ok(PTXP_PATHS.test(p), p);
   }
@@ -41,7 +42,7 @@ test('every PTXP path, and only those, is gated by the proxy', () => {
 
 test('anonymous: 404 as an unknown path, and the control plane is never asked', async () => {
   const { f, calls } = api(true);
-  for (const p of ['/ptxp', '/ptxp/app', '/ptxp/install.sh', '/ptxp/releases/latest', '/experience']) {
+  for (const p of ['/ptxp', '/ptxp/app', '/ptxp/install.sh', '/ptxp/releases/latest', '/experience', '/ptxp/docs', '/ptxp/docs/moving-work', '/ptxp/docs/move.md']) {
     const r = await ptxpGate(req(p), f);
     assert.equal(new URL(rewrittenTo(r)!).pathname, MISSING_PATH, p);
     assert.equal(r.headers.get('location'), null, p);
@@ -60,6 +61,26 @@ test('an org without PTXP: 404, whether by session or by key', async () => {
     }
     assert.equal(calls.length, 2);
   }
+});
+
+test('the docs, for an org without PTXP: the same 404 as an unknown path, by session or key, page or Markdown', async () => {
+  for (const enabled of [false, undefined]) {
+    const { f } = api(enabled);
+    for (const p of ['/ptxp/docs', '/ptxp/docs/daily', '/ptxp/docs/move', '/ptxp/docs/move.md', '/ptxp/docs/start.md', '/ptxp/docs/nope']) {
+      for (const h of [SESSION, KEY]) {
+        const r = await ptxpGate(req(p, h), f);
+        // Rewritten to the path no page has: Next renders the site's own not-found, as for /anything-unknown.
+        assert.equal(new URL(rewrittenTo(r)!).pathname, MISSING_PATH, `${p} ${enabled}`);
+        assert.equal(r.headers.get('location'), null);
+        assert.equal(r.headers.get('x-robots-tag'), null, 'a 404 says nothing about PTXP');
+      }
+    }
+  }
+  // For an org with PTXP the same paths render, private and unindexed.
+  const r = await ptxpGate(req('/ptxp/docs/move.md', KEY), api(true).f);
+  assert.equal(r.headers.get('x-middleware-next'), '1');
+  assert.equal(r.headers.get('cache-control'), 'private, no-store');
+  assert.equal(r.headers.get('x-robots-tag'), 'noindex, nofollow');
 });
 
 test('a rejected key or an unreachable control plane: 404 (fails closed)', async () => {
