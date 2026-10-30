@@ -29,7 +29,7 @@ const server = Bun.serve({
         // What the database did in prod: drop every connection of this process.
         killOnList = false;
         const r = await pg`SELECT count(pg_terminate_backend(pid))::int AS n FROM pg_stat_activity
-                            WHERE application_name IN (${`platinum-cp-${process.pid}`}, ${`platinum-cp-ctl-${process.pid}`})`;
+                            WHERE application_name IN (${`platinum-cp-${process.pid}`}, ${`platinum-cp-ctl-${process.pid}`}, ${`platinum-cp-sweep-${process.pid}`})`;
         killed = r[0]!.n;
       }
       const prefix = u.searchParams.get('prefix') ?? '';

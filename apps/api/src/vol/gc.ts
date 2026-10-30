@@ -17,6 +17,10 @@ import { createHash, randomBytes } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { db, sql as rawSql } from '../db/client';
+// A namespace, not named imports: suites that mock db/client with a partial
+// stub would fail at load on a name their stub lacks (db/poolSize.ts).
+import * as dbClient from '../db/client';
+import { SWEEP_DB_MAX } from '../db/poolSize';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
 import { cfgNumber, K, VOL_SIZE_CLASSES_GIB } from '../config';
 import { volS3, commitDir, objKey, platformObjKey, trashKey, orgPrefix, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
@@ -474,6 +478,33 @@ async function leaseRequest(holder: string): Promise<boolean> {
 
 const GC_PARALLEL = 32;
 
+/**
+ * The block sweep's own database client: SWEEP_DB_MAX connections, named
+ * platinum-cp-sweep-<pid> in pg_stat_activity.
+ *
+ * The walk reads Postgres GC_PARALLEL-wide in several nested places (commit
+ * pages per volume, inline metadata for every root and map S3 does not have).
+ * On the shared request pool (24 on prod) that was more concurrent statements
+ * than the pool has connections: postgres.js then pipelines a request's
+ * statement onto a busy connection behind a sweep read, so requests waited on
+ * the sweep and a dropped connection failed them with it (prod 2026-10-30,
+ * during an hours-long sweep). Its own client bounds the sweep at SWEEP_DB_MAX
+ * statements and queues the rest there, where only the sweep waits on them.
+ * The lease, billing and other once-per-org writes stay on the shared pool:
+ * the lease must not queue behind the sweep it guards.
+ */
+let sweepClient: typeof db | null = null;
+function sweepDb(): typeof db {
+  if (!sweepClient) {
+    // A test's partial stub of db/client has no makeClient: share its db.
+    const make = (dbClient as { makeClient?: typeof dbClient.makeClient }).makeClient;
+    sweepClient = typeof make === 'function' && dbClient.url
+      ? make(dbClient.url, SWEEP_DB_MAX, `platinum-cp-sweep-${process.pid}`).db
+      : db;
+  }
+  return sweepClient;
+}
+
 export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number };
 
 export { trashAction };
@@ -593,12 +624,13 @@ async function dbRetry<T>(what: string, fn: () => Promise<T>): Promise<T> {
 
 /** The sweep engine's IO for one org: Postgres for roots and held state, the bucket for objects. */
 function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): SweepIO {
+  const sdb = sweepDb();
   const readObj = async (kind: ObjKind, sha: string): Promise<Uint8Array | null> =>
     await getObject(s3, objKey(s3.cfg, org, kind, sha))
       ?? await getObject(s3, platformObjKey(s3.cfg, kind, sha))
       ?? await getObject(s3, trashKey(s3.cfg, org, kind, sha))
       // Inline metadata not flushed yet (meta.ts): held in Postgres.
-      ?? (kind === 'maps' ? await loadMetaBody(org, 'maps', sha) : null);
+      ?? (kind === 'maps' ? await loadMetaBody(org, 'maps', sha, null, sdb) : null);
   const list = async function* (prefix: string): AsyncGenerator<SweepListed> { yield* listObjects(s3, prefix); };
   const progressKey = sweepProgressKey(org);
   return {
@@ -608,7 +640,7 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
       let after: { at: Date; id: string } | null = null;
       for (;;) {
         const from = after;
-        const page: Array<typeof volumes.$inferSelect> = await dbRetry(`${org} volumes`, () => db.select().from(volumes).where(and(eq(volumes.orgId, org), eq(volumes.driver, 'vold'),
+        const page: Array<typeof volumes.$inferSelect> = await dbRetry(`${org} volumes`, () => sdb.select().from(volumes).where(and(eq(volumes.orgId, org), eq(volumes.driver, 'vold'),
           // A raw fragment binds as text: postgres.js refuses a Date here.
           sql`(${volumes.deletedAt} IS NULL OR ${volumes.deletedAt} > ${new Date(now - trashMs).toISOString()}::timestamptz)`,
           from ? sql`(${volumes.createdAt}, ${volumes.id}) > (${from.at.toISOString()}::timestamptz, ${from.id})` : undefined))
@@ -631,7 +663,7 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
       let after: { at: string; id: string } | null = null;
       for (;;) {
         const from: { at: string; id: string } | null = after;
-        const page = await dbRetry(`${org} roots of ${v.id}`, () => db.execute(sql`
+        const page = await dbRetry(`${org} roots of ${v.id}`, () => sdb.execute(sql`
           SELECT id, created_at::text AS at, image_sha, index_sha, (expired_at IS NULL AND purged_at IS NULL) AS kept
             FROM volume_commits
            WHERE volume_id = ${v.id}
@@ -650,7 +682,7 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
         const last = page[page.length - 1]!;
         after = { at: last.at, id: last.id };
       }
-      for (const sub of await dbRetry(`${org} subimages of ${v.id}`, () => db.select().from(volumeSubimages).where(eq(volumeSubimages.volumeId, v.id)))) {
+      for (const sub of await dbRetry(`${org} subimages of ${v.id}`, () => sdb.select().from(volumeSubimages).where(eq(volumeSubimages.volumeId, v.id)))) {
         const dir = `${orgPrefix(s3.cfg, org)}${v.id}/sub/${sub.commitId}/${createHash('sha256').update(sub.subPath).digest('hex')}/`;
         roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin` });
       }
@@ -659,8 +691,8 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
     async readRoot(r) {
       // A commit's root may still be held in Postgres (inline metadata).
       const [img, idx] = await Promise.all([
-        r.imageSha ? readWithMetaFallback(s3, r.imageKey, org, 'image', r.imageSha, r.commitId) : getObject(s3, r.imageKey),
-        r.indexSha ? readWithMetaFallback(s3, r.indexKey, org, 'index', r.indexSha, r.commitId) : getObject(s3, r.indexKey),
+        r.imageSha ? readWithMetaFallback(s3, r.imageKey, org, 'image', r.imageSha, r.commitId, sdb) : getObject(s3, r.imageKey),
+        r.indexSha ? readWithMetaFallback(s3, r.indexKey, org, 'index', r.indexSha, r.commitId, sdb) : getObject(s3, r.indexKey),
       ]);
       if (!img) return null;
       // Index pending: whatever index.bin is already there keeps its pages;
@@ -680,7 +712,7 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
       return body ? recipePacksRaw(body) : null;
     },
     async chunked() {
-      const [row] = await dbRetry(`${org} format`, () => db.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.orgId, org), sql`${volumes.volFormat} >= 2`)).limit(1));
+      const [row] = await dbRetry(`${org} format`, () => sdb.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.orgId, org), sql`${volumes.volFormat} >= 2`)).limit(1));
       return !!row;
     },
     async forgetPacks(shas) { await dbRetry(`${org} forget packs`, () => forgetPacks(org, shas)); },
@@ -695,7 +727,7 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
       return out;
     },
     async oldestIntentMs() {
-      const [oi] = await dbRetry(`${org} oldest intent`, () => db.select({ t: sql<Date | null>`min(${volumeCommitIntents.createdAt})` }).from(volumeCommitIntents)
+      const [oi] = await dbRetry(`${org} oldest intent`, () => sdb.select({ t: sql<Date | null>`min(${volumeCommitIntents.createdAt})` }).from(volumeCommitIntents)
         .where(and(eq(volumeCommitIntents.orgId, org), eq(volumeCommitIntents.state, 'active'))));
       return oi?.t ? new Date(oi.t).getTime() : null;
     },
@@ -707,11 +739,11 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
     copy: async (src, dst) => { await copyObject(s3, src, dst); },
     del: async (key) => { await deleteObject(s3, key); },
     async loadProgress() {
-      const [row] = await dbRetry(`${org} progress`, () => db.select().from(regionState).where(eq(regionState.key, progressKey)).limit(1));
+      const [row] = await dbRetry(`${org} progress`, () => sdb.select().from(regionState).where(eq(regionState.key, progressKey)).limit(1));
       return (row?.value as SweepProgress | undefined) ?? null;
     },
     async saveProgress(p) {
-      await dbRetry(`${org} save progress`, () => db.insert(regionState).values({ key: progressKey, value: p, updatedBy: hostname() })
+      await dbRetry(`${org} save progress`, () => sdb.insert(regionState).values({ key: progressKey, value: p, updatedBy: hostname() })
         .onConflictDoUpdate({ target: regionState.key, set: { value: p, updatedBy: hostname(), updatedAt: new Date() } }));
     },
     // A live volume's recorded reach, next to its commits. Outside the

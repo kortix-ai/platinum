@@ -161,10 +161,10 @@ export async function insertCommitMeta(tx: any, c: { commitId: string; volumeId:
  * index are scoped to the commit when given, since their S3 home is a commit
  * dir. Null when none is held (flushed, or never inline).
  */
-export async function loadMetaBody(orgId: string, kind: MetaKind, sha: string, commitId?: string | null): Promise<Uint8Array | null> {
+export async function loadMetaBody(orgId: string, kind: MetaKind, sha: string, commitId?: string | null, ex: Pick<typeof db, 'select'> = db): Promise<Uint8Array | null> {
   const where = [eq(volumeCommitMeta.orgId, orgId), eq(volumeCommitMeta.kind, kind), eq(volumeCommitMeta.sha, sha)];
   if (commitId && (kind === 'image' || kind === 'index')) where.push(eq(volumeCommitMeta.commitId, commitId));
-  const [row] = await db.select({ body: volumeCommitMeta.body }).from(volumeCommitMeta).where(and(...where)).limit(1);
+  const [row] = await ex.select({ body: volumeCommitMeta.body }).from(volumeCommitMeta).where(and(...where)).limit(1);
   return row ? new Uint8Array(row.body) : null;
 }
 
@@ -173,9 +173,9 @@ export async function loadMetaBody(orgId: string, kind: MetaKind, sha: string, c
  * first two reads (PUT to S3, then delete the row) would otherwise look like
  * a missing object.
  */
-export async function readWithMetaFallback(s3: VolS3, key: string, orgId: string, kind: MetaKind, sha: string, commitId?: string | null): Promise<Uint8Array | null> {
+export async function readWithMetaFallback(s3: VolS3, key: string, orgId: string, kind: MetaKind, sha: string, commitId?: string | null, ex: Pick<typeof db, 'select'> = db): Promise<Uint8Array | null> {
   return await getObject(s3, key)
-    ?? await loadMetaBody(orgId, kind, sha, commitId)
+    ?? await loadMetaBody(orgId, kind, sha, commitId, ex)
     ?? await getObject(s3, key);
 }
 

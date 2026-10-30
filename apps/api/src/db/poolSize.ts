@@ -25,6 +25,13 @@ let poolMax = (() => {
   return Number.isFinite(n) && n > 0 ? n : 8;
 })();
 
+/**
+ * Connections of the block sweep's own client (vol/gc.ts sweepDb). Here so
+ * db/client.ts can count them in the server budget without gc.ts importing a
+ * new name from the client module.
+ */
+export const SWEEP_DB_MAX = 4;
+
 /** Called once by db/client.ts with the CLAMPED size. */
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;

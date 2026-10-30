@@ -132,7 +132,7 @@ async function cpStatementTimeout(ms: number) {
   if (ms) await pg.unsafe(`ALTER DATABASE "${db}" SET statement_timeout = '${ms}ms'`);
   else await pg.unsafe(`ALTER DATABASE "${db}" RESET statement_timeout`);
   await pg`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-            WHERE application_name IN (${`platinum-cp-${process.pid}`}, ${`platinum-cp-ctl-${process.pid}`})`;
+            WHERE application_name IN (${`platinum-cp-${process.pid}`}, ${`platinum-cp-ctl-${process.pid}`}, ${`platinum-cp-sweep-${process.pid}`})`;
 }
 
 let saved: any[] = [];

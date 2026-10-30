@@ -25,7 +25,7 @@ const lists: string[] = [];
 
 const killConnections = async () => {
   const r = await pg`SELECT count(pg_terminate_backend(pid))::int AS n FROM pg_stat_activity
-                      WHERE application_name IN (${`platinum-cp-${process.pid}`}, ${`platinum-cp-ctl-${process.pid}`})`;
+                      WHERE application_name IN (${`platinum-cp-${process.pid}`}, ${`platinum-cp-ctl-${process.pid}`}, ${`platinum-cp-sweep-${process.pid}`})`;
   return r[0]!.n as number;
 };
 
