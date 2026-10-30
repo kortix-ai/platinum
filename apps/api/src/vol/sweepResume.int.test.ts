@@ -214,7 +214,10 @@ dbTest('a run stopped mid-pass (a deploy) resumes the shards it had left and bil
   hook = async (method, key) => { if (method === 'LIST' && key === `it/vol/${s.org}/blocks/8`) stop = true; };
   const first = await sweepOrg(s.org, { ...SHARDS, alive: () => { if (stop) throw new SweepAbort('the control plane is shutting down'); } });
   hook = null;
-  expect(first.reason).toMatch(/aborted/);
+  // The stop, not anything else: the earlier tests ended this process's
+  // connections, and a fault they left behind aborts the run before its first
+  // shard (CI 2026-10-30, `done: []`).
+  expect(first.reason).toMatch(/aborted.*shutting down/);
   const kept = (await progress(s.org))!;
   expect(kept.done).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
   // Nothing billed for an unfinished pass.

@@ -1,5 +1,5 @@
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..9bcc213089c96922f6f4822705401404c0aa89fa 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f901344bb23559edd7944e5b7c9d24c81404103c 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -252,6 +252,21 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -40,3 +40,36 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..9bcc213089c96922f6f4822705401404
      socket.on('secureConnect', connected)
      socket.on('error', error)
      socket.on('close', closed)
+@@ -433,6 +456,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     ended && (ended(), ending = ended = null)
+   }
+ 
++  // The state of the statement in flight belongs to the socket that carried it.
++  // A server that ends the session mid-statement (pg_terminate_backend, a
++  // pooler recycling its backend) sends a FATAL ErrorResponse, so
++  // `errorResponse` is set, and maybe some DataRows, so `rows` is past 0; the
++  // ReadyForQuery that would clear both never comes. Kept, they were the next
++  // socket's: the first statement on the reconnected connection failed with
++  // the old 57P01, or resolved with `rows` leading holes (undefined rows ahead
++  // of its own). Cleared here, the next statement starts from nothing.
++  function reset() {
++    query = results = errorResponse = null
++    result = new Result()
++    rows = 0
++  }
++
+   async function closed(hadError) {
+     incoming = Buffer.alloc(0)
+     remaining = 0
+@@ -448,9 +485,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     socket = null
+ 
+     if (initial)
+-      return reconnect()
++      return (reset(), reconnect())
+ 
+     !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
++    reset()
+     closedTime = performance.now()
+     hadError && options.shared.retries++
+     delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
