@@ -20,7 +20,7 @@ const epochChunksMax = 1 << 20
 // stored (its base reaches it, recipe or whole), and a hole needs nothing.
 // A retry reuses the chunks earlier tries stored: the epoch keeps its commit
 // id, and the writer claims each one's pack again before it reuses it.
-func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap, dirty []int64, files []FileExtents) (ChunkedResult, error) {
+func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap, dirty []int64, files []FileExtents, whole bool) (ChunkedResult, error) {
 	blocks := map[int64]Sha{}
 	bases := map[int64]Sha{}
 	for _, blk := range dirty {
@@ -35,7 +35,12 @@ func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap
 		return ChunkedResult{}, nil
 	}
 	pin := &layerSet{frozen: []*epoch{e}, base: base}
-	res, err := m.d.cfg.Chunks.WriteChunked(m.d.format(ctx, FormatChunked), ChunkedReq{
+	format := FormatChunked
+	if whole {
+		format = FormatPacked
+	}
+	res, err := m.d.cfg.Chunks.WriteChunked(m.d.format(ctx, format), ChunkedReq{
+		Whole:  whole,
 		Org: m.org(), VolumeID: m.st.VolumeID, CommitID: e.commitID,
 		Image:  view{ls: pin, br: m},
 		Dirty:  func(u int64) bool { return e.bm.state(u) != unitNone || e.replay.Has(u) },
