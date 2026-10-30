@@ -801,6 +801,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     const walkRoots = async (v: SweepVolume, roots: SweepRoot[], into: ShaRun): Promise<void> => {
       const seenMaps = new Set<string>();
       const walk = async (r: SweepRoot) => {
+        // A big volume's walk is minutes of reads: progress, root by root.
+        alive();
         rootReads++;
         const root = await io.readRoot(r);
         if (!root) throw new SweepAbort(`commit root missing: ${r.imageKey}`);
@@ -976,7 +978,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           let page: Array<{ key: string; kind: ObjKind; sha: string; mtimeMs: number }> = [];
           for await (const o of io.listObjects(kind, shard)) {
             const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
-            counters.listed++;
+            // A listing with few candidates drains rarely: progress, a page at a time.
+            if (++counters.listed % 1000 === 0) alive();
             sizes.set(sha, o.size);
             if (!candidate(o, sha) || opts.dryRun) continue;
             page.push({ key: o.key, kind, sha, mtimeMs: o.mtimeMs });

@@ -449,7 +449,13 @@ async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = n
 // ── the block sweep (daily, per org) ──────────────────────────────────────
 
 const SWEEP_SCOPE = 'vol-block-sweep';
-const SWEEP_LEASE_S = 900;
+let SWEEP_LEASE_S = 900;
+let SWEEP_TICK_MS = 60_000;
+/** Tests only: a short lease and renewal tick. */
+export function setSweepLeaseForTests(o: { leaseS: number; tickMs: number; stallMs?: number }): void {
+  SWEEP_LEASE_S = o.leaseS; SWEEP_TICK_MS = o.tickMs;
+  if (o.stallMs !== undefined) SWEEP_STALL_MS = o.stallMs;
+}
 
 async function leaseRequest(holder: string): Promise<boolean> {
   const ttl = `${SWEEP_LEASE_S} seconds`;
@@ -844,31 +850,56 @@ const ORG_SLICE_MS = 20 * 60_000;
 const INFRA_RETRY_WAIT_MS = [2, 5, 10, 15].map((m) => m * 60_000);
 
 /**
- * Holds the sweep lease for as long as the sweep keeps making progress. The
- * engine reports progress through alive(); a renewal is sent at most once a
- * minute and only while progress is recent, so a wedged sweep still lets its
- * lease lapse. alive() throws once the lease is lost or about to lapse, which
- * stops the sweep before its next batch of deletes.
+ * A sweep that reports no progress for this long is taken to be wedged: its
+ * lease is let go so another control plane can run. Far past any one step's
+ * length (a statement is cut at 30 s, a retry chain at a few minutes).
+ */
+let SWEEP_STALL_MS = 60 * 60_000;
+
+/**
+ * Holds the sweep lease while the run is in progress. Renewed every tick
+ * whatever the sweep is doing: a long volume walk or listing reports no
+ * progress for minutes, and a renewal gated on recent progress (half the
+ * lease) let the lease lapse under it, so the run stopped at its next check,
+ * the same org every run (prod 2026-10-27 to 30). Only a sweep with no
+ * progress for SWEEP_STALL_MS stops renewing. alive() throws once the lease
+ * is lost or about to lapse, which stops the sweep before its next batch of
+ * deletes.
  */
 function leaseKeeper(holder: string) {
   let lastBeat = Date.now();
   let renewedAt = Date.now();
-  let lost = false;
+  let lost: string | null = null;
   let renewing = false;
+  let stalled = false;
+  const leaseMs = () => SWEEP_LEASE_S * 1000;
   const t = setInterval(async () => {
-    if (renewing || lost || Date.now() - lastBeat > (SWEEP_LEASE_S * 1000) / 2) return;
+    if (renewing || lost) return;
+    if (Date.now() - lastBeat > SWEEP_STALL_MS) {
+      if (!stalled) console.error(`[vol-gc] ALERT sweep: no progress for ${Math.round((Date.now() - lastBeat) / 60_000)} min; letting its lease lapse`);
+      stalled = true;
+      return;
+    }
+    stalled = false;
     renewing = true;
     try {
-      if (await leaseRequest(holder)) renewedAt = Date.now();
-      else lost = true;
-    } catch { /* a blip: the next tick retries; alive() fails closed if it never lands */ }
-    finally { renewing = false; }
-  }, 60_000);
+      // Bounded: a renewal that never settles must not stop every later one.
+      const ok = await Promise.race([leaseRequest(holder), Bun.sleep(leaseMs() / 4).then(() => { throw new Error('timed out'); })]);
+      if (ok) renewedAt = Date.now();
+      else {
+        lost = 'sweep lease lost to another control plane';
+        console.error(`[vol-gc] ALERT sweep: ${lost}`);
+      }
+    } catch (e: any) {
+      // A blip: the next tick retries; alive() fails closed if none lands.
+      console.warn(`[vol-gc] sweep lease renewal failed (${Math.round((Date.now() - renewedAt) / 1000)} s since the last): ${e?.message ?? e}`);
+    } finally { renewing = false; }
+  }, SWEEP_TICK_MS);
   t.unref?.();
   return {
     alive: () => {
-      if (lost) throw new SweepAbort('sweep lease lost to another control plane');
-      if (Date.now() - renewedAt > SWEEP_LEASE_S * 1000 * 0.8) throw new SweepAbort('sweep lease could not be renewed');
+      if (lost) throw new SweepAbort(lost);
+      if (Date.now() - renewedAt > leaseMs() * 0.8) throw new SweepAbort(`sweep lease could not be renewed for ${Math.round((Date.now() - renewedAt) / 1000)} s`);
       lastBeat = Date.now();
     },
     stop: () => clearInterval(t),
@@ -891,16 +922,17 @@ export async function runBlockSweep(opts: { dryRun?: boolean; infraRetryWaitMs?:
   let complete = false;
   try {
     if (!opts.dryRun) await markLoop(SWEEP_STATE, { lastRunAt: startedAt });
-    const orgs = await rawSql<{ org: string }[]>`
-      SELECT org_id AS org FROM volumes WHERE driver = 'vold' GROUP BY org_id ORDER BY count(*), org_id`;
+    const orgs = await dbRetry('sweep orgs', () => rawSql<{ org: string }[]>`
+      SELECT org_id AS org FROM volumes WHERE driver = 'vold' GROUP BY org_id ORDER BY count(*), org_id`);
     let pending = orgs.map((o) => o.org);
     let lost = false;
+    let lostWhy = '';
     let infraRetries = 0;
     while (pending.length && !lost) {
       const next: string[] = [];
       const retry: string[] = [];
       for (const org of pending) {
-        try { lease?.alive(); } catch { lost = true; break; }
+        try { lease?.alive(); } catch (e: any) { lost = true; lostWhy = e?.message ?? String(e); break; }
         const r = await sweepOrg(org, { dryRun: opts.dryRun, alive: lease?.alive, deadline: Date.now() + ORG_SLICE_MS });
         if (r.paused) { next.push(org); continue; }
         if (r.infra && infraRetries < waits.length) {
@@ -912,7 +944,7 @@ export async function runBlockSweep(opts: { dryRun?: boolean; infraRetryWaitMs?:
           // An abort reclaims nothing and bills nothing for that org, and it
           // repeats every day until someone looks: page, do not just log.
           // A lost lease is not the org's fault: the holder resumes it.
-          if (/sweep lease/.test(r.reason)) { lost = true; break; }
+          if (/sweep lease/.test(r.reason)) { lost = true; lostWhy = `${org}: ${r.reason}`; break; }
           console.error(`[vol-gc] ALERT sweep ${org}: ${r.reason}`);
           if (r.reason.startsWith('aborted')) captureMessage('volume block sweep aborted', 'error', { alertKey: 'vol_sweep_aborted', org, reason: r.reason });
         }
@@ -921,12 +953,21 @@ export async function runBlockSweep(opts: { dryRun?: boolean; infraRetryWaitMs?:
       if (retry.length && !lost) {
         // Paused orgs still to run are wait enough; otherwise give the
         // database time to come back, holding the lease while we do.
-        if (!next.length) lost = !(await waitHoldingLease(waits[infraRetries]!, lease?.alive));
+        if (!next.length && !(await waitHoldingLease(waits[infraRetries]!, lease?.alive))) { lost = true; lostWhy = 'sweep lease lost while waiting out the database'; }
         infraRetries++;
       }
       pending = [...next, ...retry];
     }
     complete = !lost;
+    if (lost) {
+      // Not recorded as a run, so it is due again in an hour and resumes the
+      // shards it finished. Loud: a run that keeps stopping here is the
+      // whole sweep stopped (vol_sweep_stale pages only a day later).
+      console.error(`[vol-gc] ALERT sweep stopped after ${out.length} of ${orgs.length} org(s), lease lost: ${lostWhy}`);
+      captureMessage('volume block sweep lost its lease', 'error', { alertKey: 'vol_sweep_lease_lost', orgs: out.length, total: orgs.length, reason: lostWhy });
+    } else {
+      console.log(`[vol-gc] sweep run complete: ${out.length} org(s), ${out.filter((r) => r.reason).length} aborted, ${Math.round((Date.now() - startedAt) / 60_000)} min`);
+    }
   } finally {
     lease?.stop();
     if (!opts.dryRun) {
