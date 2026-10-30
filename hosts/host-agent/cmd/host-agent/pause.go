@@ -2125,6 +2125,16 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// address is still its own; simply releasing it re-opens the create-steals-it
 	// window this fix closes, for the sandbox that has already proven it is
 	// having trouble starting.
+	// The sync warm (below, before CH starts) reads only the memory image, so it
+	// runs beside the network and config setup instead of after them: prod
+	// 2026-10-30, 12 GiB resumes spent warm 300-600 ms after network_setup +
+	// snapshot_config ~150 ms. A resume that fails before the join leaves the
+	// read pages cached for its retry; the warm stops at its budget either way.
+	syncWarmDone := make(chan struct{})
+	go func() {
+		defer close(syncWarmDone)
+		warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
+	}()
 	timing.begin("network_setup")
 	ipIdx, ipErr := reclaimGuestIP(sandboxID, meta.IP)
 	if ipErr != nil {
@@ -2232,10 +2242,11 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// off under memory pressure (resume_prefault.go / _linux.go).
 	// …but the async warm alone loses the race to the guest: resume=true starts
 	// the vCPUs ~100-300 ms from here, and a freshly stopped image is 0 % resident
-	// (resume_warm_sync_linux.go). Read the cold image's data first, within a
-	// budget; the async WILLNEED below covers whatever the budget leaves.
+	// (resume_warm_sync_linux.go). The sync warm started before network_setup
+	// reads the cold image's data within a budget; wait for it here. The async
+	// WILLNEED below covers whatever the budget leaves.
 	timing.begin("memory_pagecache_warm")
-	warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
+	<-syncWarmDone
 	warmStopSnapMemoryAsync(sandboxID, snapDir)
 	timing.begin("hypervisor_spawn")
 	cmd, err := startCH(sandboxID, meta.Cpu, meta.RamMb, args, openLogShared(jailDir, "ch.log"))

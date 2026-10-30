@@ -617,7 +617,7 @@ async function dbRetry<T>(what: string, fn: () => Promise<T>): Promise<T> {
     try { return await fn(); } catch (e: any) {
       if (i >= dbRetryWaitMs.length || !(isInfrastructureDbError(e) || connectionReset(e))) throw e;
       console.warn(`[vol-gc] sweep ${what}: ${e?.message ?? e}; retrying`);
-      await Bun.sleep(dbRetryWaitMs[i]!);
+      await pause(dbRetryWaitMs[i]!);
     }
   }
 }
@@ -775,9 +775,9 @@ const reachKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.c
  * listing and live set are never held whole. Fails closed per shard: an abort
  * deletes nothing in the shards it had not finished, keeps what finished for
  * the next run to resume from, and leaves swept_bytes and the bill untouched.
- * Past `deadline` it stops between passes (paused) and the next call resumes.
+ * `sliceMs` after its walk it stops between passes (paused) and the next call resumes.
  */
-export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: number; shards?: number; shardsPerPass?: number; alive?: () => void; deadline?: number } = {}): Promise<OrgSweepResult> {
+export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: number; shards?: number; shardsPerPass?: number; alive?: () => void; sliceMs?: number } = {}): Promise<OrgSweepResult> {
   const now = opts.now ?? Date.now();
   const res: OrgSweepResult = { org, ran: false, live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0 };
   const s3 = volS3();
@@ -791,7 +791,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       SELECT count(*)::int AS n FROM volume_commits WHERE org_id = ${org} AND meta_flushed = false
          AND created_at < ${new Date(now - META_UNFLUSHED_SWEEP_BLOCK_MS).toISOString()}::timestamptz`)) as any[];
     if (Number(stuck?.n ?? 0) > 0) throw new SweepAbort(`${stuck.n} commit(s) have held inline metadata unflushed for over an hour`);
-    const out = await sweepSharded(io, { now, trashMs, dryRun: opts.dryRun, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, deadline: opts.deadline });
+    const out = await sweepSharded(io, { now, trashMs, dryRun: opts.dryRun, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs });
     Object.assign(res, { live: out.live, listed: out.listed, quarantined: out.quarantined, skippedRelive: out.skippedRelive, trashDeleted: out.trashDeleted, trashRestored: out.trashRestored });
     if (out.resumed) res.resumed = true;
     if (out.deletedMissing) {
@@ -834,7 +834,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       }
       for (const ms of billRetryWaitMs) {
         if (!held.length) break;
-        await Bun.sleep(ms);
+        await pause(ms);
         opts.alive?.();
         held = await recordBills(org, held);
       }
@@ -868,7 +868,7 @@ function connectionReset(e: unknown): boolean {
   return false;
 }
 
-/** Wall time one org gets per round before the next org's turn; it resumes in the next round. */
+/** Wall time for one org's passes per round, after its walk, before the next org's turn; it resumes in the next round. */
 const ORG_SLICE_MS = 20 * 60_000;
 
 /**
@@ -887,6 +887,46 @@ const INFRA_RETRY_WAIT_MS = [2, 5, 10, 15].map((m) => m * 60_000);
  * length (a statement is cut at 30 s, a retry chain at a few minutes).
  */
 let SWEEP_STALL_MS = 60 * 60_000;
+
+/**
+ * Stopping for a deploy. The control plane is restarted many times a day
+ * (prod 2026-10-30: ~12), and a run killed with its process kept its lease
+ * until it expired (15 min), then waited out the hour's retry: a big org's
+ * run made a pass or two between restarts and the sweep never completed
+ * (lastSuccessAt 3 days old). On SIGTERM the run stops at its next progress
+ * check, before any further batch of deletes; what it finished is saved per
+ * shard, its lease is let go, and the run is recorded as interrupted, so the
+ * next control plane resumes it on its next tick.
+ */
+const SHUTDOWN_REASON = 'the control plane is shutting down';
+let stopRequested = false;
+let wakeStop: () => void = () => {};
+let stopped = new Promise<void>((r) => { wakeStop = r; });
+let activeRun: Promise<unknown> | null = null;
+
+/** Sleep `ms`, or less once a stop is requested. */
+const pause = (ms: number) => Promise.race([Bun.sleep(ms), stopped]);
+
+/**
+ * Stop a running sweep at its next progress check and wait (bounded) for it
+ * to save, let its lease go and record itself interrupted. No sweep starts
+ * after this. True when nothing is still running.
+ */
+export async function stopBlockSweep(timeoutMs = 15_000): Promise<boolean> {
+  stopRequested = true;
+  wakeStop();
+  const run = activeRun;
+  if (!run) return true;
+  const done = await Promise.race([run.then(() => true, () => true), Bun.sleep(timeoutMs).then(() => false)]);
+  if (!done) console.warn(`[vol-gc] sweep did not stop within ${timeoutMs} ms of shutdown; its lease lapses on its own`);
+  return done;
+}
+
+/** Tests only: let sweeps run again after stopBlockSweep. */
+export function resetBlockSweepStopForTests(): void {
+  stopRequested = false;
+  stopped = new Promise<void>((r) => { wakeStop = r; });
+}
 
 /**
  * Holds the sweep lease while the run is in progress. Renewed every tick
@@ -930,6 +970,7 @@ function leaseKeeper(holder: string) {
   t.unref?.();
   return {
     alive: () => {
+      if (stopRequested) throw new SweepAbort(SHUTDOWN_REASON);
       if (lost) throw new SweepAbort(lost);
       if (Date.now() - renewedAt > leaseMs() * 0.8) throw new SweepAbort(`sweep lease could not be renewed for ${Math.round((Date.now() - renewedAt) / 1000)} s`);
       lastBeat = Date.now();
@@ -945,6 +986,13 @@ function leaseKeeper(holder: string) {
  * Records its run in region_state.
  */
 export async function runBlockSweep(opts: { dryRun?: boolean; infraRetryWaitMs?: number[] } = {}): Promise<OrgSweepResult[]> {
+  if (stopRequested) return [];
+  const run = blockSweepRun(opts);
+  activeRun = run;
+  try { return await run; } finally { if (activeRun === run) activeRun = null; }
+}
+
+async function blockSweepRun(opts: { dryRun?: boolean; infraRetryWaitMs?: number[] }): Promise<OrgSweepResult[]> {
   const waits = opts.infraRetryWaitMs ?? INFRA_RETRY_WAIT_MS;
   const holder = `vol-sweep-${hostname()}-${process.pid}-${randomBytes(4).toString('hex')}`;
   if (!opts.dryRun && !(await leaseRequest(holder).catch(() => false))) return [];
@@ -952,6 +1000,7 @@ export async function runBlockSweep(opts: { dryRun?: boolean; infraRetryWaitMs?:
   const out: OrgSweepResult[] = [];
   const startedAt = Date.now();
   let complete = false;
+  let interrupted = false;
   try {
     if (!opts.dryRun) await markLoop(SWEEP_STATE, { lastRunAt: startedAt });
     const orgs = await dbRetry('sweep orgs', () => rawSql<{ org: string }[]>`
@@ -965,7 +1014,9 @@ export async function runBlockSweep(opts: { dryRun?: boolean; infraRetryWaitMs?:
       const retry: string[] = [];
       for (const org of pending) {
         try { lease?.alive(); } catch (e: any) { lost = true; lostWhy = e?.message ?? String(e); break; }
-        const r = await sweepOrg(org, { dryRun: opts.dryRun, alive: lease?.alive, deadline: Date.now() + ORG_SLICE_MS });
+        const r = await sweepOrg(org, { dryRun: opts.dryRun, alive: lease?.alive, sliceMs: ORG_SLICE_MS });
+        // Stopped for a deploy: not the org's fault, and its finished shards are saved.
+        if (stopRequested && !r.ran) { lost = true; lostWhy = SHUTDOWN_REASON; break; }
         if (r.paused) { next.push(org); continue; }
         if (r.infra && infraRetries < waits.length) {
           console.warn(`[vol-gc] sweep ${org}: database unavailable, retrying in this run: ${r.reason}`);
@@ -991,7 +1042,10 @@ export async function runBlockSweep(opts: { dryRun?: boolean; infraRetryWaitMs?:
       pending = [...next, ...retry];
     }
     complete = !lost;
-    if (lost) {
+    interrupted = lost && stopRequested;
+    if (interrupted) {
+      console.log(`[vol-gc] sweep stopped for shutdown after ${out.length} of ${orgs.length} org(s); progress saved, lease released, resumed by the next control plane`);
+    } else if (lost) {
       // Not recorded as a run, so it is due again in an hour and resumes the
       // shards it finished. Loud: a run that keeps stopping here is the
       // whole sweep stopped (vol_sweep_stale pages only a day later).
@@ -1007,6 +1061,9 @@ export async function runBlockSweep(opts: { dryRun?: boolean; infraRetryWaitMs?:
         const aborted = out.filter((r) => r.reason?.startsWith('aborted')).map((r) => r.org);
         await markLoop(SWEEP_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), orgs: out.length, abortedOrgs: aborted.slice(0, 50), abortedCount: aborted.length })
           .catch((e) => console.warn(`[vol-gc] sweep state: ${e?.message ?? e}`));
+      } else if (interrupted) {
+        await markLoop(SWEEP_STATE, { lastRunAt: startedAt, interruptedAt: Date.now() })
+          .catch((e) => console.warn(`[vol-gc] sweep state: ${e?.message ?? e}`));
       }
       await rawSql`DELETE FROM leader_lease WHERE scope = ${SWEEP_SCOPE} AND holder = ${holder}`.catch(() => {});
     }
@@ -1017,7 +1074,7 @@ export async function runBlockSweep(opts: { dryRun?: boolean; infraRetryWaitMs?:
 /** Sleep `ms`, beating the lease so it renews. False once the lease is lost. */
 async function waitHoldingLease(ms: number, alive?: () => void): Promise<boolean> {
   for (const end = Date.now() + ms; Date.now() < end;) {
-    await Bun.sleep(Math.min(30_000, end - Date.now()));
+    await pause(Math.min(30_000, end - Date.now()));
     try { alive?.(); } catch { return false; }
   }
   return true;
@@ -1031,7 +1088,7 @@ async function waitHoldingLease(ms: number, alive?: () => void): Promise<boolean
 export const SWEEP_STATE = 'vol.gc.block_sweep';
 export const RETENTION_STATE = 'vol.gc.retention';
 const PARKED_STALE_STATE = 'vol.gc.merge_parked_stale';
-export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; abortedCount?: number; abortedOrgs?: string[]; orgs?: number; failedCount?: number; failedVolumes?: string[] };
+export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; interruptedAt?: number; abortedCount?: number; abortedOrgs?: string[]; orgs?: number; failedCount?: number; failedVolumes?: string[] };
 
 export async function readLoop(key: string): Promise<LoopState> {
   const [row] = await db.select().from(regionState).where(eq(regionState.key, key)).limit(1);
@@ -1049,6 +1106,16 @@ async function markLoop(key: string, patch: LoopState): Promise<void> {
  * the last attempt (which may have crashed or lost its lease) is at least
  * `retryMs` old, so a pass that fails is retried, but not in a tight loop.
  */
+/**
+ * The block sweep's wait before retrying a run that did not finish: none when
+ * the last run was stopped by a shutdown (it saved its progress and let its
+ * lease go, and waiting an hour after every deploy is what kept it from ever
+ * finishing), else an hour (a crash or a lost lease: not in a tight loop).
+ */
+export function sweepRetryMs(st: LoopState): number {
+  return st.interruptedAt !== undefined && st.lastRunAt !== undefined && st.interruptedAt >= st.lastRunAt ? 0 : HOUR;
+}
+
 export function loopDue(st: LoopState, now: number, intervalMs: number, retryMs: number): boolean {
   if (st.lastSuccessAt !== undefined && now - st.lastSuccessAt < intervalMs) return false;
   return st.lastRunAt === undefined || now - st.lastRunAt >= retryMs;
@@ -1288,9 +1355,15 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     const r = await runRetention();
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), failedCount: r.failed.length, failedVolumes: r.failed.slice(0, 50) });
   });
-  every(10 * 60_000, 'block-sweep', async () => {
+  every(10 * 60_000, 'sweep-bills', async () => {
     await retryPendingSweepBills().catch((e) => console.warn(`[vol-gc] pending sweep bills: ${e?.message ?? e}`));
-    if (!loopDue(await readLoop(SWEEP_STATE), Date.now(), DAY, HOUR)) return;
+  });
+  // Checked every two minutes: a run a deploy stopped is resumed on the next
+  // control plane's first ticks, not ten minutes or an hour later.
+  every(2 * 60_000, 'block-sweep', async () => {
+    if (stopRequested) return;
+    const st = await readLoop(SWEEP_STATE);
+    if (!loopDue(st, Date.now(), DAY, sweepRetryMs(st))) return;
     await runBlockSweep();
   });
 }

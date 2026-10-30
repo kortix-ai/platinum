@@ -46,6 +46,14 @@ const syncWarmHotFrac = 0.8
 // RAID's queue busy without monopolising it.
 const syncWarmReaders = 4
 
+// syncWarmHotReaders read the hot-only plan. Its runs are small and scattered
+// (1,400-25,000 runs of a few pages each), so the warm waits on per-request
+// latency, not bandwidth, and needs a deeper queue than the 4 MiB sequential
+// chunks. Prod 2026-10-30, cold stop-snaps on .121/.122/.124/.125/.126
+// (PM9A3 RAID1), the same plan read cold twice per count: 4 readers p50
+// 96 ms (max 854 ms at 798 MiB), 16 readers 41 ms (240 ms), 32 readers 39 ms.
+const syncWarmHotReaders = 16
+
 // syncWarmChunk is one ReadAt.
 const syncWarmChunk = 4 << 20 // 4 MiB
 
@@ -276,12 +284,16 @@ func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (re
 		}
 	}
 
+	readers := syncWarmReaders
+	if mode == "hot" {
+		readers = syncWarmHotReaders
+	}
 	type job struct{ off, n int64 }
-	jobs := make(chan job, syncWarmReaders*2)
+	jobs := make(chan job, readers*2)
 	deadline := time.Now().Add(budget)
 	var total atomic.Int64
 	var wg sync.WaitGroup
-	for i := 0; i < syncWarmReaders; i++ {
+	for i := 0; i < readers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
