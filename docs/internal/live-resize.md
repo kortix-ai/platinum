@@ -36,9 +36,17 @@ its cold boot:
   2 GiB or less has no floor below its size). The ceiling is 8x the floor,
   capped by `PT_LIVE_RESIZE_MAX_RAM_MB`. A 64 GiB box: 16..128 GiB live; a
   16 GiB box: 4..32 GiB; a 4 GiB box: 2..16 GiB.
-- The floor only goes below the requested size when the host is sure the
-  guest loads `virtio_mem` at boot (platform agent and the module disk,
-  `liveResizePlugAtBoot`). Otherwise it boots at the requested size, as before.
+- The floor only goes below the requested size when the module disk is
+  attached (`liveResizePlugAtBoot`), so the guest can load `virtio_mem`. A
+  current guest agent loads it as it starts. An older one (every template and
+  root disk from before 2026-10-27 keeps its own agent while
+  `PT_PLATFORM_AGENT` is off, as on prod: the PTXP template `pt-experience-4`
+  was built 2026-10-24) does not, and has no `cpu_online`. For those the host
+  does the same through the agent's `exec` (`guestComputeViaExec`: `modprobe
+  virtio_mem`, online the vCPUs, read `/proc/meminfo`), at boot (the readiness
+  wait kicks it after 2 s) and on every resize. Found on the prod canary: with
+  the floor gated on the platform agent, prod boxes got no floor, and a PTXP
+  box could not be resized live at all.
 - The region and what is plugged are whole 128 MiB blocks.
 
 Flags and the guest command line:

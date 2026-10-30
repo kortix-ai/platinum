@@ -239,12 +239,14 @@ func liveResizeBootFor(sandboxID string, gpus, cpu, ramMb int, rootVol bool) *li
 func liveResizeMaxCPU() int   { return envInt("PT_LIVE_RESIZE_MAX_CPU", 32) }
 func liveResizeMaxRamMb() int { return envInt("PT_LIVE_RESIZE_MAX_RAM_MB", 131072) }
 
-// liveResizePlugAtBoot: every cold boot runs this host's agent (platform boot)
-// with the module disk attached, so virtio_mem loads as the guest boots and
-// the memory above the floor arrives. Without either, a floor would leave the
-// guest at its floor while it is billed for the size it asked for.
+// liveResizePlugAtBoot: the module disk is attached, so the guest can load
+// virtio_mem and take the memory above the floor: a current agent loads it as
+// it starts, an older one (a template or root disk from before live resize,
+// with PT_PLATFORM_AGENT off) gets it loaded through exec by waitBootPlug.
+// Without the module disk a floor would leave the guest at its floor while it
+// is billed for the size it asked for.
 func liveResizePlugAtBoot() bool {
-	return platformAgentEnabled() && guestKmodDiskSpec() != ""
+	return guestKmodDiskSpec() != ""
 }
 
 // chCompute is the part of `ch-remote info` a resize reads.
@@ -371,15 +373,116 @@ var (
 	liveResizeSettle     = 15 * time.Second
 	liveResizeCHDeadline = 30 * time.Second
 	// Under the control plane's 5-minute stale-claim window.
-	liveResizeSettleMax   = 3 * time.Minute
-	liveResizeStall       = 8 * time.Second
-	liveResizeNudge       = 2 * time.Second
-	liveResizeBootPlugMax = 60 * time.Second
-	liveResizeInfo        = chComputeOf
+	liveResizeSettleMax    = 3 * time.Minute
+	liveResizeStall        = 8 * time.Second
+	liveResizeNudge        = 2 * time.Second
+	liveResizeBootPlugMax  = 60 * time.Second
+	liveResizeBootPlugKick = 2 * time.Second
+	liveResizeInfo         = chComputeOf
 )
 
-// guestCallCompute runs cpu_online in the guest.
+// guestCallCompute runs cpu_online in the guest, or, for an agent that
+// predates it, the same through exec (guestComputeViaExec).
 func guestCallCompute(sandboxID string) (*liveGuestCompute, error) {
+	if os.Getenv("PT_LIVE_RESIZE_GUEST_EXEC") == "1" { // tests the fallback on a current guest
+		return guestComputeViaExec(sandboxID)
+	}
+	g, err := guestCallComputeOp(sandboxID)
+	var opErr *guestOpError
+	if err != nil && errors.As(err, &opErr) && strings.Contains(opErr.msg, "unknown op") {
+		return guestComputeViaExec(sandboxID)
+	}
+	return g, err
+}
+
+// guestComputeScript is cpu_online for a guest agent without it (every root
+// disk and template from before 2026-10-27 keeps its own agent unless
+// PT_PLATFORM_AGENT is on): load virtio_mem from the module disk when the
+// device has no driver, online every offline vCPU, report what the guest has.
+// POSIX sh and coreutils only; every step tolerates a missing tool.
+const guestComputeScript = `d=/sys/bus/virtio/devices
+vm() { for x in $d/*; do [ "$(cat $x/device 2>/dev/null)" = 0x0018 ] && { [ -e $x/driver ] && echo bound || echo dev; }; done; }
+s=$(vm)
+case "$s" in *dev*) case "$s" in *bound*) ;; *)
+  modprobe virtio_mem 2>/dev/null || { k=$(find /lib/modules/$(uname -r) -name 'virtio_mem.ko*' 2>/dev/null | head -n1); [ -n "$k" ] && insmod "$k" 2>/dev/null; }
+  s=$(vm) ;; esac ;; esac
+on=""
+for f in /sys/devices/system/cpu/cpu[0-9]*/online; do [ "$(cat $f 2>/dev/null)" = 0 ] && echo 1 > $f 2>/dev/null && on="$on ${f%/online}"; done
+echo "present=$(ls -d /sys/devices/system/cpu/cpu[0-9]* | wc -l)"
+echo "online=$(cat /sys/devices/system/cpu/online)"
+echo "onlined=$on"
+awk '/^MemTotal:/{print "memtotal="$2} /^MemAvailable:/{print "memavail="$2}' /proc/meminfo
+case "$s" in *bound*) echo virtio_mem=1 ;; *) echo virtio_mem=0 ;; esac
+`
+
+func guestComputeViaExec(sandboxID string) (*liveGuestCompute, error) {
+	r, err := guestExec(sandboxID, []string{"/bin/sh", "-c", guestComputeScript}, 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	m, _ := r.(map[string]any)
+	out, _ := m["stdout"].(string)
+	if e, _ := m["error"].(string); e != "" && out == "" {
+		return nil, &guestOpError{"unknown op cpu_online, and exec failed: " + e}
+	}
+	g := parseGuestComputeExec(out)
+	if g == nil {
+		return nil, &guestOpError{"unknown op cpu_online, and exec gave no compute stats"}
+	}
+	return g, nil
+}
+
+// parseGuestComputeExec reads guestComputeScript's key=value lines.
+func parseGuestComputeExec(out string) *liveGuestCompute {
+	g := &liveGuestCompute{}
+	seen := false
+	for _, l := range strings.Split(out, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(l), "=")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch k {
+		case "present":
+			g.CPUsPresent, _ = strconv.Atoi(v)
+		case "online":
+			g.CPUsOnline, seen = countCPUs(v), true
+		case "memtotal":
+			g.MemTotalKB, _ = strconv.ParseInt(v, 10, 64)
+		case "memavail":
+			g.MemAvailableKB, _ = strconv.ParseInt(v, 10, 64)
+		case "virtio_mem":
+			g.VirtioMem = v == "1"
+		}
+	}
+	if !seen || g.MemTotalKB == 0 {
+		return nil
+	}
+	return g
+}
+
+// countCPUs counts a kernel cpu list such as "0-3,6" (invm-agent countCPUList).
+func countCPUs(s string) int {
+	n := 0
+	for _, part := range strings.Split(strings.TrimSpace(s), ",") {
+		lo, hi, isRange := strings.Cut(strings.TrimSpace(part), "-")
+		a, err := strconv.Atoi(lo)
+		if err != nil {
+			continue
+		}
+		if !isRange {
+			n++
+			continue
+		}
+		if b, err := strconv.Atoi(hi); err == nil && b >= a {
+			n += b - a + 1
+		}
+	}
+	return n
+}
+
+// guestCallComputeOp runs the agent's own cpu_online.
+func guestCallComputeOp(sandboxID string) (*liveGuestCompute, error) {
 	var out struct {
 		OK      bool              `json:"ok"`
 		Error   string            `json:"error,omitempty"`
@@ -588,7 +691,7 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 	// background, under a row (and a bill) that says it still has the memory.
 	if plan.Memory && memTarget < before.ActualMb && after.ActualMb > memTarget && after.ActualMb >= after.SizeMb {
 		keep := after.ActualMb
-		if (keep-after.SizeMb)%2 != 0 {
+		if (keep-after.SizeMb)%2 != 0 { // virtio-mem device blocks are 2 MiB
 			keep++
 		}
 		if out, err := chRemoteCtx(sock, liveResizeCHDeadline, "resize", "--memory", fmt.Sprintf("%dM", keep)); err != nil {
@@ -725,11 +828,20 @@ func waitBootPlug(sandboxID string, budget time.Duration) {
 	}
 	t0 := time.Now()
 	got := 0
+	kicked := false
 	for {
 		if c, err := liveResizeInfo(sock); err == nil {
 			got = c.ActualMb
 			if got >= want {
 				break
+			}
+		}
+		// An agent from before live resize does not load virtio_mem: have it
+		// loaded (guestComputeViaExec). A current one has by now, or is about to.
+		if !kicked && time.Since(t0) > liveResizeBootPlugKick {
+			kicked = true
+			if g, err := liveResizeGuest(sandboxID); err != nil || !g.VirtioMem {
+				log.Printf("[host-agent] %s boot plug: virtio_mem not bound yet (err=%v)", sandboxID, err)
 			}
 		}
 		if time.Since(t0) > budget {

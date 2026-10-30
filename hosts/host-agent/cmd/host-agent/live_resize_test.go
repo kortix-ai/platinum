@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -637,5 +638,44 @@ func TestFreePageReportingIsOptInAndRootOnly(t *testing.T) {
 	src, _ := os.ReadFile("main.go")
 	if !strings.Contains(string(src), "freePageReportingArgs(sandboxID, gpus, rootVol)") {
 		t.Fatal("startVMAt does not build the balloon through freePageReportingArgs")
+	}
+}
+
+// An agent from before live resize answers cpu_online with "unknown op"; the
+// same work runs through exec, and its output reads as the op's reply.
+func TestOlderGuestAgentsAreResizedThroughExec(t *testing.T) {
+	out := "present=4\nonline=0-3\nonlined= /sys/devices/system/cpu/cpu2 /sys/devices/system/cpu/cpu3\nmemtotal=16386356\nmemavail=15000000\nvirtio_mem=1\n"
+	g := parseGuestComputeExec(out)
+	if g == nil || g.CPUsOnline != 4 || g.CPUsPresent != 4 || g.MemTotalKB != 16386356 || g.MemAvailableKB != 15000000 || !g.VirtioMem {
+		t.Fatalf("parsed %+v", g)
+	}
+	if g := parseGuestComputeExec("present=2\nonline=0,2-3\nmemtotal=100\nvirtio_mem=0\n"); g == nil || g.CPUsOnline != 3 || g.VirtioMem {
+		t.Fatalf("parsed %+v", g)
+	}
+	// A shell that printed nothing useful is not a guest with zero CPUs.
+	for _, bad := range []string{"", "sh: not found\n", "present=4\n"} {
+		if g := parseGuestComputeExec(bad); g != nil {
+			t.Fatalf("%q parsed as %+v", bad, g)
+		}
+	}
+	// The script is POSIX sh.
+	if b, err := exec.Command("sh", "-n", "-c", guestComputeScript).CombinedOutput(); err != nil {
+		t.Fatalf("sh -n: %v: %s", err, b)
+	}
+	src, _ := os.ReadFile("live_resize.go")
+	if !strings.Contains(string(src), `strings.Contains(opErr.msg, "unknown op") {
+		return guestComputeViaExec(sandboxID)`) {
+		t.Fatal("cpu_online no longer falls back to exec for an older agent")
+	}
+}
+
+// The floor needs only the module disk: an older agent gets virtio_mem loaded
+// through exec at boot (waitBootPlug), a current one loads it itself.
+func TestTheFloorNeedsOnlyTheModuleDisk(t *testing.T) {
+	src, _ := os.ReadFile("live_resize.go")
+	i := strings.Index(string(src), "func liveResizePlugAtBoot() bool {")
+	body := string(src)[i : i+strings.Index(string(src)[i:], "\n}")]
+	if strings.Contains(body, "platformAgentEnabled") || !strings.Contains(body, `guestKmodDiskSpec() != ""`) {
+		t.Fatalf("liveResizePlugAtBoot: %s", body)
 	}
 }
