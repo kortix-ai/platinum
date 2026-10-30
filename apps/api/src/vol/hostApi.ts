@@ -22,6 +22,13 @@ import { clearSubCurrent, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
 import { ChunkClaimBody, ChunkStoredBody, chunksStored, claimChunks } from './chunks';
 
+// A host's head long-poll (up to 30 s) is woken in-process by notifyVol the
+// moment this CP moves the head; the backstop only covers a write another CP
+// made (a blue-green overlap, the other region). At waitUntil's 500 ms default
+// every open poll re-ran its DB reads twice a second: prod 2026-10-30, hundreds
+// open at once while one volume's row-lock convoy starved the pool.
+const HOST_HEAD_BACKSTOP_MS = 2_000;
+
 export type HostReply = { status: number; body: Record<string, unknown> };
 const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
 const deny = (msg: string): HostReply => ({ status: 403, body: { error: msg, code: 'forbidden' } });
@@ -739,7 +746,7 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       const st = await waitUntil(headKey(row.v.id), waitMs, async () => {
         const s = await mergeJobState(q.afterJob!);
         return s && s.state !== 'pending' ? s : null;
-      });
+      }, HOST_HEAD_BACKSTOP_MS);
       if (!st) out.jobState = 'pending';
       else {
         out.jobState = st.state;
@@ -760,7 +767,7 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       // as deleted by head. Wait for the mount's own merges to land.
       // null keeps waiting: waitUntil returns any other value at once, so a
       // bare `false` for "still pending" ended the wait on its first read.
-      const settled = await waitUntil(headKey(row.v.id), waitMs, async () => ((await mountMergePending(mountId)) ? null : true));
+      const settled = await waitUntil(headKey(row.v.id), waitMs, async () => ((await mountMergePending(mountId)) ? null : true), HOST_HEAD_BACKSTOP_MS);
       if (!settled) out.unsettled = true;
     }
     if (row.m.pinnedCommitId) {

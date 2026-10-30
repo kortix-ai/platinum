@@ -1,0 +1,39 @@
+import { describe, expect, test } from 'bun:test';
+import { volumeWriteSlotState, withVolumeWriteSlot } from './writeSlots';
+
+const gate = () => {
+  let open!: () => void;
+  const p = new Promise<void>((r) => { open = r; });
+  return { p, open };
+};
+
+describe('withVolumeWriteSlot', () => {
+  test('at most 4 writers of one volume run at once; the rest wait in order, holding nothing', async () => {
+    const order: number[] = [];
+    const gates = Array.from({ length: 6 }, gate);
+    const runs = gates.map((g, i) => withVolumeWriteSlot('vol_a', async () => { order.push(i); await g.p; return i; }));
+    await Bun.sleep(5);
+    expect(order).toEqual([0, 1, 2, 3]);
+    expect(volumeWriteSlotState('vol_a')).toEqual({ held: 4, waiting: 2 });
+    gates[1].open();
+    await Bun.sleep(5);
+    expect(order).toEqual([0, 1, 2, 3, 4]);
+    for (const g of gates) g.open();
+    expect(await Promise.all(runs)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(volumeWriteSlotState('vol_a')).toEqual({ held: 0, waiting: 0 });
+  });
+
+  test('another volume never waits on this one', async () => {
+    const g = gate();
+    const busy = Array.from({ length: 5 }, () => withVolumeWriteSlot('vol_b', () => g.p));
+    expect(await withVolumeWriteSlot('vol_c', async () => 'ran')).toBe('ran');
+    g.open();
+    await Promise.all(busy);
+  });
+
+  test('a writer that throws gives its slot back', async () => {
+    await expect(withVolumeWriteSlot('vol_d', async () => { throw new Error('boom'); })).rejects.toThrow('boom');
+    expect(volumeWriteSlotState('vol_d')).toEqual({ held: 0, waiting: 0 });
+    expect(await withVolumeWriteSlot('vol_d', async () => 1)).toBe(1);
+  });
+});
