@@ -240,9 +240,24 @@ export async function prepareRootMount(orgId: string, opt: RootVolumeOpt, tpl: T
  * volumes made for this sandbox to it.
  */
 export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sandboxId?: string): Promise<void> {
+  const { assertNothingMovesHead } = await import('./mounts');
+  // ONE ROUND TRIP, not one per statement. Everything below is sent before any
+  // answer is read: a transaction's one connection runs statements in the order
+  // they are sent, so the locks are still taken first and in the same order and
+  // every check still reads under them. The answers are judged in the old order,
+  // so the same refusal wins; a refusal throws, and the caller's rollback undoes
+  // the ownership writes queued behind the checks. Prod 2026-10-30: this was
+  // 6-7 round trips in a row inside every create with a mount (w_single_writer
+  // p50 67 ms on VULCAN's creates, 84 ms on Kortix's).
+  const sent: Promise<unknown>[] = [];
+  const send = <T>(q: Promise<T>): Promise<T> => {
+    sent.push(q);
+    q.catch(() => {}); // judged below, or superseded by the first failure
+    return q;
+  };
   // One lock order for every create: by volume id, each volume once.
   const ids = [...new Set(prepared.map((p) => p.vol.id))].sort();
-  for (const id of ids) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`);
+  const locks = ids.map((id) => send(tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`)));
   // The volume row of every single-writer mount (exclusive or root), held to
   // the end of the create: the lock a commit moves head under (commits.ts
   // submitCommit, FOR NO KEY UPDATE, which the mount rows' FK KEY SHARE does
@@ -252,36 +267,48 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   // Shared mounts take none, so they never wait on a commit.
   const sole = [...new Set(prepared.filter((p) => p.exclusive || p.mountPath === ROOT_MOUNT_PATH).map((p) => p.vol.id))].sort();
   if (sole.length) {
-    await tx.execute(sql`SELECT 1 FROM volumes WHERE id IN (${sql.join(sole.map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR NO KEY UPDATE`);
+    locks.push(send(tx.execute(sql`SELECT 1 FROM volumes WHERE id IN (${sql.join(sole.map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR NO KEY UPDATE`)));
   }
-  for (const p of prepared) await assertVolumeLive(tx, p.vol);
+  const live = prepared.map((p) => send(tx.execute(sql`SELECT deleted_at FROM volumes WHERE id = ${p.vol.id}`) as Promise<Array<{ deleted_at: Date | null }>>));
+  const mounts = prepared.map((p) => send(tx.execute(sql`
+    SELECT mount_path, exclusive FROM volume_mounts WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL
+  `) as Promise<Array<{ mount_path: string; exclusive: boolean }>>));
+  // An exclusive mount (the work volume) is its volume's only mount, and
+  // nothing may still be on its way to that volume's head.
+  const heads = prepared.map((p) => (p.exclusive ? send(assertNothingMovesHead(p.vol, tx)) : null));
   for (const p of prepared) {
-    const rows = await tx.execute(sql`
-      SELECT mount_path, exclusive FROM volume_mounts WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL
-    `) as Array<{ mount_path: string; exclusive: boolean }>;
+    if (sandboxId && (p as PreparedRootMount).ownedRoot) {
+      send(tx.update(volumes).set({ attachedTo: sandboxId, mountPath: ROOT_MOUNT_PATH, updatedAt: new Date() }).where(eq(volumes.id, p.vol.id)) as unknown as Promise<unknown>);
+    } else if (sandboxId && p.exclusive && p.deleteWithSandbox) {
+      send(tx.update(volumes).set({ attachedTo: sandboxId, deleteWithSandbox: true, updatedAt: new Date() }).where(eq(volumes.id, p.vol.id)) as unknown as Promise<unknown>);
+    } else if ((p.vol as { deleteWithSandbox?: boolean }).deleteWithSandbox !== false) {
+      // Only a volume some sandbox owned (or one read before the column):
+      // every other create pays no extra statement.
+      send(releaseOwnership(tx, p.vol.id));
+    }
+  }
+  // A lock that failed (a timeout, a deadlock) fails every statement after it;
+  // its own error is the one to report.
+  await Promise.all(locks);
+  for (let i = 0; i < prepared.length; i++) {
+    const [row] = await live[i];
+    if (!row || row.deleted_at) {
+      throw new VolConflict(404, 'volume_not_found', `volume ${prepared[i].vol.name} was deleted`, { volume: prepared[i].vol.name });
+    }
+  }
+  for (let i = 0; i < prepared.length; i++) {
+    const p = prepared[i];
+    const rows = await mounts[i];
     const hasRoot = rows.some((r) => r.mount_path === ROOT_MOUNT_PATH);
     if (hasRoot && rows.length > 1) {
       throw new VolConflict(409, 'root_volume_in_use', `volume ${p.vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
     }
-    // An exclusive mount (the work volume) is its volume's only mount, too,
-    // and nothing may still be on its way to that volume's head.
     if (rows.some((r) => r.exclusive === true) && rows.length > 1) {
       throw new VolConflict(409, 'volume_in_use', `volume ${p.vol.name} is mounted exclusively by a sandbox; it has one writer`);
     }
-    if (p.exclusive) {
-      const { assertNothingMovesHead } = await import('./mounts');
-      await assertNothingMovesHead(p.vol, tx);
-    }
-    if (sandboxId && (p as PreparedRootMount).ownedRoot) {
-      await tx.update(volumes).set({ attachedTo: sandboxId, mountPath: ROOT_MOUNT_PATH, updatedAt: new Date() }).where(eq(volumes.id, p.vol.id));
-    } else if (sandboxId && p.exclusive && p.deleteWithSandbox) {
-      await tx.update(volumes).set({ attachedTo: sandboxId, deleteWithSandbox: true, updatedAt: new Date() }).where(eq(volumes.id, p.vol.id));
-    } else if ((p.vol as { deleteWithSandbox?: boolean }).deleteWithSandbox !== false) {
-      // Only a volume some sandbox owned (or one read before the column):
-      // every other create pays no extra statement.
-      await releaseOwnership(tx, p.vol.id);
-    }
+    if (heads[i]) await heads[i];
   }
+  await Promise.all(sent);
 }
 
 /**
