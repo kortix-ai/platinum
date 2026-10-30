@@ -38,6 +38,12 @@ func TestReclaimUnderDiskPressureNoOpBelowMark(t *testing.T) {
 	// a deprecated-but-S3-backed template rootfs (which the aggressive path WOULD
 	// evict) and asserting it survives, because we're under the mark.
 	dataRoot = t.TempDir()
+	// The tempdir is on the runner's real disk: a CI runner that is itself at
+	// or above the mark cannot express "below the mark" (staging deploy
+	// 2026-10-30: the runner's /tmp at 85% failed this twice).
+	if pct, ok := dataDiskUsedPct(); ok && pct >= diskPressureHighWaterPct {
+		t.Skipf("this machine's tempdir disk is at %d%% (>= %d%%): the below-the-mark case cannot be set up here", pct, diskPressureHighWaterPct)
+	}
 	setEvictState(nil, map[string]string{"live-tpl": "tpl/live-tpl/manifest.json"})
 
 	dep := mkTemplateRootfs(t, "deprecated-tpl", true /*sidecar*/, 5*24*time.Hour)
