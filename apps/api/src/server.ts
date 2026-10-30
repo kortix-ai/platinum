@@ -43,7 +43,7 @@ import {
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
-import { startVolumeLoops } from './vol/gc';
+import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { sandboxRegionRouter } from './crossRegionProxy';
 import { terminalPreflight } from './terminalPreflight';
 import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
@@ -3841,6 +3841,10 @@ async function gracefulShutdown(signal: string) {
   try { stopTcpIngress(); } catch {}
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
+  // The block sweep stops at its next progress check, alongside the drain:
+  // it saves what it finished and lets its lease go, so the next control
+  // plane resumes it at once instead of after the lease and an hour's retry.
+  const sweepStopped = stopBlockSweep().catch(() => false);
   // Release held-open command polls immediately, or the swap sits behind up to
   // MAX_POLL_WAIT_MS of long-polling requests per host. Agents fall back to their own
   // poll interval for the few seconds the drain takes.
@@ -3878,6 +3882,7 @@ async function gracefulShutdown(signal: string) {
   // Flush buffered error events before the pool/process goes away, same reason
   // as the audit flush above — don't drop the tail on a blue-green swap.
   try { await flushSentry(); } catch {}
+  await sweepStopped;
   // Hand off leadership before closing the pool so a standby CP takes over the
   // singleton loops in ~one renew tick instead of waiting out the lease TTL.
   try { await releaseLeadership(); } catch {}

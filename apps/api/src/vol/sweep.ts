@@ -137,6 +137,13 @@ export type SweepOpts = {
   alive?: () => void;
   /** Start no further pass after this (epoch ms); what finished is kept and the next call resumes. */
   deadline?: number;
+  /**
+   * Start no further pass this long after the walk: the walk is redone by
+   * every call, so a slice counted from the call's start spent most of itself
+   * on the walk and did one pass (16 of 256 shards) per walk (prod 2026-10-30).
+   * Takes precedence over `deadline`.
+   */
+  sliceMs?: number;
   /** Where the pass spill files go (default: the OS temp dir). */
   tmpDir?: string;
 };
@@ -946,9 +953,10 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     if (!resumed) counters.deletedMissing = missing.n;
     await spill.seal();
     peakReachBytes = meter.peak;
+    const stopAt = opts.sliceMs !== undefined ? Date.now() + opts.sliceMs : opts.deadline;
 
     for (let pi = 0; pi < passes.length; pi++) {
-      if (pi > 0 && opts.deadline !== undefined && Date.now() > opts.deadline) break;
+      if (pi > 0 && stopAt !== undefined && Date.now() > stopAt) break;
       alive();
       const pass = passes[pi]!;
       // This pass's slice of the live set. Value: the volume billed for the
