@@ -370,7 +370,7 @@ async function reapEndedRows(): Promise<number> {
  * mount serves: drop the row (so the sweep stops counting its roots) and its
  * two root objects. Blocks are left to the sweep.
  */
-async function dropIdleSubimages(before: number): Promise<void> {
+export async function dropIdleSubimages(before: number): Promise<void> {
   const s3 = volS3();
   const idle = await db.select().from(volumeSubimages).where(and(
     lt(volumeSubimages.lastUsedAt, new Date(before)),
