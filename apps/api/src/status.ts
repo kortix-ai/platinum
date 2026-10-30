@@ -20,6 +20,17 @@ export type Component = { key: string; name: string; status: Level; detail: stri
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.fork','sandbox.restore_from_backup')`;
 
 // Live status from current truth. Order: API, provisioning, then one row per region.
+// A host the compute component counts as KNOWN (so not ready means affected).
+// An operator's drain — state 'draining' from the drain endpoint or the
+// host-state route, for maintenance or a placement change — on a host that is
+// still heartbeating is a decision, not damage: its sandboxes run, new ones go
+// elsewhere. Counting it put "Degraded performance · some hosts affected" on the
+// PUBLIC page for a routine drain (2026-10-30, the fast host drained for its
+// slow creates). A draining host that stops heartbeating counts again (a host
+// is down), and quarantined / lost always count: those are faults.
+export const COUNTED_HOST = sql`state <> 'gone'
+  AND NOT (state = 'draining' AND last_heartbeat > now() - interval '60 seconds')`;
+
 export async function computeComponents(): Promise<Component[]> {
   // 1) Control plane + DB. If this query runs, both are up; latency is the
   //    only thing that degrades silently. (If the CP is down the page won't
@@ -56,7 +67,7 @@ export async function computeComponents(): Promise<Component[]> {
   // to have one predicate, not two that must be kept in sync by hand — the
   // scheduler is the authority on what it will actually place on.
   const f = ((await db.execute(sql`
-    SELECT count(*) FILTER (WHERE state <> 'gone')                                                    AS known,
+    SELECT count(*) FILTER (WHERE ${COUNTED_HOST})                                                    AS known,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds')  AS ready,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds'
                               AND (cpu_total - cpu_allocated) > 0
