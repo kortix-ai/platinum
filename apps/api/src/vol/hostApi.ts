@@ -791,7 +791,21 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
     if (!vol || !head) return { status: 404, body: { error: 'volume has no head', code: 'volume_not_found' } };
     if (row.m.subPath) {
       const derived = await ensureSubimage(vol, head, row.m.subPath, Math.max(1_000, deadline - Date.now()));
-      if (!derived) return { status: 503, body: { error: 'the sub_path image of the head is still being derived', code: 'unavailable', retryable: true, retry_after: 2 } };
+      if (!derived) {
+        // A merge-job wait asks for the job's outcome, not the head's files:
+        // vold takes a finished job's head commit id from this answer and its
+        // image only when one is given (internal/vold/commit.go waitJobs). So
+        // answer it now, with no image, instead of holding the caller until the
+        // sub_path image is derived. That caller is a mount's last commit, and a
+        // restore's reopen of the mount waits behind it (vold quiesce): prod
+        // 2026-10-30, Kortix sub_path mounts resumed in 6-70 s while their head
+        // derived. Every other read still waits for the derived image.
+        if (q.afterJob && out.jobState && out.jobState !== 'pending') {
+          out.head = { commitId: head.id, imageSha: '', indexSha: '', sizeBytes: 0, subPath: row.m.subPath };
+          return ok(out);
+        }
+        return { status: 503, body: { error: 'the sub_path image of the head is still being derived', code: 'unavailable', retryable: true, retry_after: 2 } };
+      }
       out.head = derived;
     } else {
       out.head = refOf(head);
