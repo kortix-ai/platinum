@@ -17,6 +17,7 @@ import { DB_READY, dbTest, intPg } from './test/integration';
 import { cleanupOrg } from './test/factories';
 import { trialEmailKey } from './credits';
 import { pendingTrialUsd } from './api/billing';
+import { K, loadConfig, setConfig, resetConfig } from './config';
 
 const pg = intPg(2);
 // One mailbox, two spellings. No dot inside `tag`, so only the dots added here differ.
@@ -67,6 +68,10 @@ async function settle(check: () => Promise<boolean>, ms = 3000): Promise<void> {
 
 beforeAll(async () => {
   if (!DB_READY) return;
+  // The trial ships OFF ($0; users pay, promo codes give credit). This file
+  // proves the grant itself, which an operator can switch on.
+  await loadConfig();
+  await setConfig(K.TRIAL_CREDIT_USD, 10, 'auth.signuptrial.int.test.ts');
   const reservation = Bun.serve({ port: 0, fetch: () => new Response('reserved') });
   const port = reservation.port;
   reservation.stop(true);
@@ -81,6 +86,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await resetConfig(K.TRIAL_CREDIT_USD, 'auth.signuptrial.int.test.ts').catch(() => {});
   server?.stop(true);
   if (DB_READY) {
     if (orgs.length) await pg`DELETE FROM audit_events WHERE org_id IN ${pg(orgs)}`;

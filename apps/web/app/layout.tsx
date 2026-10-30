@@ -31,7 +31,7 @@ export const metadata: Metadata = {
     template: "%s — Platinum",
   },
   description:
-    "MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume anytime, snapshot & fork, billed by the second — a third cheaper than other sandbox clouds. $10 free credit once your email is verified.",
+    "MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume anytime, snapshot & fork, billed by the second — a third cheaper than other sandbox clouds.",
   keywords: [
     "AI agent sandbox", "code execution sandbox", "microVM sandbox", "code interpreter API",
     "AI sandbox cloud", "run AI-generated code", "agent infrastructure", "E2B alternative",

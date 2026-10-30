@@ -17,7 +17,7 @@
 //                                custom amount, auto top-up rails, grace window
 //   PROJECTED_POLICY             volume price
 //   REGISTRY defaults            egress, residential proxy, template build,
-//                                user snapshot, trial credit
+//                                user snapshot
 // The REGISTRY prices are operator settings. An operator who changes one at
 // runtime must change the published text too; this test pins the shipped default.
 //
@@ -81,7 +81,6 @@ const CODE = {
   residentialGib: usd(chargeMicros(GIB, shipped(K.RESIDENTIAL_PRICE), 'residential_bytes')),
   // One build-minute = 60 build seconds.
   buildMinute: usd(chargeMicros(60, shipped(K.BUILD_MINUTE_PRICE), 'build_seconds')),
-  trialUsd: shipped(K.TRIAL_CREDIT_USD),
 };
 
 /** Every capture tuple of `pattern` in `text`. None at all is a failure. */
@@ -152,27 +151,17 @@ describe('landing: apps/web/app/_landing/faq.tsx (also the FAQPage JSON-LD)', ()
     expectQuoted(at, src, re(String.raw`Egress to the internet is \$# per GiB`), CODE.egressGib);
   });
 
-  test('the trial credit and when it is granted', () => {
-    expectQuoted(at, src, re(String.raw`\$# free credit once your email is verified \(Google sign-in counts as verified\)`), CODE.trialUsd);
-  });
 });
 
 describe('apps/web/app/page.tsx SoftwareApplication offer (JSON-LD)', () => {
   const src = read(FILES.page);
   const at = FILES.page;
 
-  test('price, rates and trial', () => {
+  test('price and rates', () => {
     expectQuoted(at, src, re(String.raw`price: '#'`), CODE.cpuHour);
     expectQuoted(at, src, re(String.raw`\$# per vCPU-hour`), CODE.cpuHour);
     expectQuoted(at, src, re(String.raw`\$# per GB RAM-hour`), CODE.ramHour);
     expectQuoted(at, src, re(String.raw`Egress \$# per GiB`), CODE.egressGib);
-    expectQuoted(at, src, re(String.raw`\$# free credit once your email is verified`), CODE.trialUsd);
-  });
-});
-
-describe('apps/web/app/layout.tsx site metadata', () => {
-  test('the trial credit', () => {
-    expectQuoted(FILES.layout, read(FILES.layout), re(String.raw`\$# free credit once your email is verified`), CODE.trialUsd);
   });
 });
 
@@ -232,8 +221,8 @@ describe('docs/billing.md', () => {
     }
   });
 
-  test('the trial credit and when it is granted', () => {
-    expectQuoted(at, text, re(String.raw`\*\*\$# free credit\*\* once your email is verified\. Google sign-in counts as verified\.`), CODE.trialUsd);
+  test('a new org starts at $0', () => {
+    expect(text).toContain('A new org starts at $0. Add credits before you create a sandbox.');
   });
 
   test('credit packs and the custom amount', () => {
@@ -297,9 +286,12 @@ describe('claims the code contradicts stay gone', () => {
     expect(cfgNumber(K.ARCHIVED_STORAGE_PRICE) * 2).toBe(cfgNumber(K.STORAGE_PRICE));
   });
 
-  test('the trial is never promised "at signup": the grant waits for a verified email', () => {
+  // Users pay; free credit is given with a promo code, never by default. The
+  // shipped trial is $0 (billing.trial_credit_usd), so no page may promise one.
+  test('no page promises free credit, and none ships by default', () => {
+    expect(shipped(K.TRIAL_CREDIT_USD)).toBe(0);
     for (const file of [FILES.billing, FILES.faq, FILES.page, FILES.layout]) {
-      expect({ file, stale: flat(read(file)).match(/credit at signup|trial credit|New signups get/i)?.[0] ?? null })
+      expect({ file, stale: flat(read(file)).match(/free credit|credit at signup|trial credit|New signups get|New accounts get/i)?.[0] ?? null })
         .toEqual({ file, stale: null });
     }
   });

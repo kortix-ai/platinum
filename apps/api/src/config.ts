@@ -1023,7 +1023,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // UNIQUE idempotency key. 0 disables the grant.
   // BOUNDED (0..1000): unbounded, a fat-fingered 100000 here grants $100,000 of
   // real credit to EVERY new signup, unreviewed, within one config-refresh (20s).
-  'billing.trial_credit_usd': { type: 'number', default: 10, min: 0, max: 1000, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
+  'billing.trial_credit_usd': { type: 'number', default: 0, min: 0, max: 1000, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
   // Prices for the egress, template build and snapshot meters. Unlike the
   // BILLING_POLICY prices these are operator settings: each settlement reads
   // the price once and stamps it on its billing_events row, so a change applies

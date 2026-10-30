@@ -197,5 +197,10 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // raised 23503 on this exact row while passing alone. Idempotent, so it is
   // free when nothing raced.
   await pg`DELETE FROM audit_events WHERE org_id = ${orgId}`;
+  // The tier engine writes these when a test's org verifies, saves a card or
+  // pays while flags.tier_auto_upgrade is on; they reference the org.
+  await pg`DELETE FROM billing_tier_grants      WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_milestone_claims WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM org_auto_tier            WHERE org_id = ${orgId}`;
   await pg`DELETE FROM bauth_organization       WHERE id     = ${orgId}`;
 }

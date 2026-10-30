@@ -21,6 +21,7 @@ import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import { createEmailVerificationToken } from 'better-auth/api';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { cleanupOrg, makeOrg } from './test/factories';
+import { K, loadConfig, setConfig, resetConfig } from './config';
 
 const pg = intPg(2);
 const email = `org-delete-agent-${crypto.randomUUID()}@example.com`;
@@ -67,6 +68,10 @@ let cookie = '';
 
 beforeAll(async () => {
   if (!DB_READY) return;
+  // The trial ships OFF ($0; users pay, promo codes give credit). This file
+  // proves the grant itself, which an operator can switch on.
+  await loadConfig();
+  await setConfig(K.TRIAL_CREDIT_USD, 10, 'auth.orgdelete.int.test.ts');
   const reservation = Bun.serve({ port: 0, fetch: () => new Response('reserved') });
   const port = reservation.port;
   reservation.stop(true);
@@ -113,6 +118,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await resetConfig(K.TRIAL_CREDIT_USD, 'auth.orgdelete.int.test.ts').catch(() => {});
   server?.stop(true);
   if (DB_READY) {
     await pg`DELETE FROM audit_events WHERE org_id IN (${orgWithBilling}, ${orgNoBilling}, ${orgForeign})`;

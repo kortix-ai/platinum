@@ -69,7 +69,7 @@ Usage debits the org balance. At **balance ≤ 0**:
 
 ## Add credits
 
-Your personal org gets a one-time **$10 free credit** once your email is verified. Google sign-in counts as verified. Later orgs start at $0.
+A new org starts at $0. Add credits before you create a sandbox. A promo code adds credit too.
 
 Only owners and admins can buy credits. The API lets any member read the balance, ledger, limits, and usage; the dashboard shows members their own cap and spend rather than the organization-wide billing panels.
 

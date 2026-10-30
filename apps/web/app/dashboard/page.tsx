@@ -9685,12 +9685,18 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
   // Grace elapsed ⇒ the stop has already run. Nothing in the product used to say
   // this, so a stopped sandbox looked like a platform failure.
   const fired = clock && leftMin <= 0;
+  // $0 that never went negative is a new org: users pay, nothing is free, and
+  // its first screen should say how to start, not warn about stopped sandboxes.
+  const fresh = out && !negative && !acct.negative_since;
 
   const headline = fired ? 'Sandboxes stopped: out of credits.'
     : negative ? `Out of credits: $${fmtUsd(Math.abs(bal))} overdrawn.`
+    : fresh ? 'Add credits to start.'
     : out ? 'Out of credits.'
     : `Low credits: $${fmtUsd(bal)} left.`;
-  const detail = fired
+  const detail = fresh
+    ? 'Sandboxes run on prepaid credit, billed per second while they run.'
+    : fired
     ? 'Running sandboxes were stopped after the grace period. Nothing was deleted: add credits, then start them again.'
     : clock && leftMin > 0
       ? `New sandboxes are blocked. Running ones stop in about ${fmtMinutes(leftMin)}.`
@@ -9700,19 +9706,24 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
             : 'New sandboxes are blocked. Running ones stop once the balance goes negative.')
         : 'Your sandboxes stop once the balance runs out. Top up to avoid interruption.';
 
-  return h('div', { className: 'frame border-red-900/60 bg-red-950/15 px-3 py-2 mb-5 flex items-center justify-between gap-3' },
-    h('span', { className: 'text-[12px] text-red-300' },
+  // Red for consequences that landed or are coming; the neutral frame for a
+  // new org that simply has not added credit yet.
+  const tone = fresh
+    ? { box: 'border-zinc-800 bg-zinc-900/40', text: 'text-zinc-200', sub: 'text-zinc-400', btn: 'text-zinc-100 hover:text-white', ask: 'text-zinc-400' }
+    : { box: 'border-red-900/60 bg-red-950/15', text: 'text-red-300', sub: 'text-red-400', btn: 'text-red-200 hover:text-red-100', ask: 'text-red-400/80' };
+  return h('div', { className: `frame ${tone.box} px-3 py-2 mb-5 flex items-center justify-between gap-3` },
+    h('span', { className: `text-[12px] ${tone.text}` },
       h('strong', { className: 'font-medium' }, headline),
-      h('span', { className: 'text-red-400 ml-2' }, detail),
+      h('span', { className: `${tone.sub} ml-2` }, detail),
     ),
     // Members can't buy (server 403s POST /checkout; CreditsPanel shows the
     // same wall) — don't dead-end them on a CTA they can't complete.
     canManage
       ? h('button', {
           onClick: onGoBilling,
-          className: 'text-[12px] px-2.5 py-1 frame frame-hover text-red-200 hover:text-red-100 whitespace-nowrap',
+          className: `text-[12px] px-2.5 py-1 frame frame-hover ${tone.btn} whitespace-nowrap`,
         }, 'Add credits')
-      : h('span', { className: 'text-[11px] text-red-400/80 whitespace-nowrap' },
+      : h('span', { className: `text-[11px] ${tone.ask} whitespace-nowrap` },
           'Ask an org owner or admin to add credits'),
   );
 }

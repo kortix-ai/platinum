@@ -15,7 +15,7 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, makeHost, cleanupOrg } from './test/factories';
-import { K, loadConfig, setConfig } from './config';
+import { K, loadConfig, setConfig, resetConfig } from './config';
 import { applyCreditAdjustment, grantTrialCredits } from './credits';
 import { residentialGrants, residentialProxyPaidFor } from './residentialGrants';
 import { normalizeNetwork } from './api/network';
@@ -67,6 +67,10 @@ const commands = async (sandboxId: string, op: string) =>
 
 beforeAll(async () => {
   if (!DB_READY) return;
+  // The trial ships OFF ($0; users pay, promo codes give credit). This file
+  // proves the grant itself, which an operator can switch on.
+  await loadConfig();
+  await setConfig(K.TRIAL_CREDIT_USD, 10, 'residentialProxy.paid.int.test.ts');
   process.env.IPROYAL_PROXY_USERNAME = 'resiuser';
   process.env.IPROYAL_PROXY_PASSWORD = 'resipass';
   pg = intPg();
@@ -125,6 +129,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await resetConfig(K.TRIAL_CREDIT_USD, 'residentialProxy.paid.int.test.ts').catch(() => {});
   if (env.u === undefined) delete process.env.IPROYAL_PROXY_USERNAME; else process.env.IPROYAL_PROXY_USERNAME = env.u;
   if (env.p === undefined) delete process.env.IPROYAL_PROXY_PASSWORD; else process.env.IPROYAL_PROXY_PASSWORD = env.p;
   if (!pg) return;
