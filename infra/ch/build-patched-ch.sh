@@ -43,6 +43,10 @@ set -euo pipefail
 # 34667cc2… until a deploy-hosts run with ch=patched reaches them.
 # patches/0008 (2026-10-29, replay the wake-up pages): 0001-0008 build sha256
 # 670b681b35e27b66da4dd00d930ec499c974136f74afa08d0bc57186343eb3d6.
+# patches/0010 (2026-10-30, install the head of the wake-up list before the
+# guest runs; 0009 is the incremental-snapshot draft #2206, not on main):
+# 0001-0008 + 0010 build sha256
+# d50411522d116731b6d7d0a707868d2f2a38a84db6f3532298de6dc2b2824db7.
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
 # A full 40-hex commit. A branch or tag name is refused (it can move).
 CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"
