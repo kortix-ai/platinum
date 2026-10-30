@@ -75,9 +75,14 @@ Flags and the guest command line:
 The host reports each VM's range with its 30 s cgroup stats
 (`sandboxResStats[].liveResize`); the API keeps it on the row
 (`metadata.liveResizeRange`) and answers it on `GET /v1/sandboxes/:id` and the
-list as `live_resize: {max_cpu, min_ram_mb, max_ram_mb, supported, in_flight,
-as_of}` while the box runs (null when stopped, never reported, reported before
-this boot, or older than 10 minutes). `/resize` stays the authority: it reads
+list as `live_resize: {min_cpu, max_cpu, min_ram_mb, max_ram_mb, supported,
+in_flight, as_of}` while the box runs (null when stopped, never reported,
+reported before this boot, or older than 10 minutes). The range is held to what
+`/resize` accepts for that box: the template's minimums (a PTXP machine: 2 vCPU,
+4 GiB), the schema's and the org's per-sandbox caps (16 vCPU, 64 GiB for a
+root-volume box today). A 64 GB PTXP machine therefore shows 2-16 vCPU and
+16-64 GB live; raising the API caps opens the rest of its 128 GB ceiling with no
+reboot. `/resize` stays the authority: it reads
 the VM itself. `ptxp resize` and the in-box agent context use the range to say
 what changes live and what needs a restart.
 

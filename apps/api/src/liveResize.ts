@@ -291,8 +291,8 @@ export async function settleLiveResize(
 export const LIVE_RANGE_FRESH_MS = 10 * 60_000;
 
 export type LiveResizeView = {
-  /** Live, without a restart: vCPUs 1..max_cpu, RAM min_ram_mb..max_ram_mb. */
-  max_cpu: number; min_ram_mb: number; max_ram_mb: number;
+  /** Live, without a restart: vCPUs min_cpu..max_cpu, RAM min_ram_mb..max_ram_mb. */
+  min_cpu: number; max_cpu: number; min_ram_mb: number; max_ram_mb: number;
   /** The VM booted with room to change (false: any change of cpu/ram restarts it). */
   supported: boolean;
   /** A live resize of this box is running now, to this size. */
@@ -300,13 +300,17 @@ export type LiveResizeView = {
   as_of: string;
 };
 
+/** What /resize accepts for a sandbox: template minimums, schema and org caps. */
+export type ResizeLimits = { minCpu?: number; minRamMb?: number; maxCpu?: number; maxRamMb?: number };
+
 /**
  * What a running box can be resized to live, from its host's report
- * (heartbeat sandboxResStats.liveResize → metadata.liveResizeRange). Null
- * when not running, never reported, reported before this boot started, or
- * stale. The /resize itself stays the authority: it re-reads the VM.
+ * (heartbeat sandboxResStats.liveResize → metadata.liveResizeRange), held to
+ * what /resize accepts for it (`limits`). Null when not running, never
+ * reported, reported before this boot started, or stale. The /resize itself
+ * stays the authority: it re-reads the VM.
  */
-export function liveResizeView(row: { state?: string; cpu?: number; ramMb?: number; metadata?: unknown }, now = Date.now()): LiveResizeView | null {
+export function liveResizeView(row: { state?: string; cpu?: number; ramMb?: number; metadata?: unknown }, now = Date.now(), limits: ResizeLimits = {}): LiveResizeView | null {
   if (row?.state !== 'running') return null;
   const m = (row.metadata ?? {}) as any;
   const r = m.liveResizeRange;
@@ -321,8 +325,14 @@ export function liveResizeView(row: { state?: string; cpu?: number; ramMb?: numb
   const lr = m.liveResize;
   const inFlight = lr?.inFlight === true && lr?.requested
     ? { cpu: Number(lr.requested.cpu), ram_mb: Number(lr.requested.ramMb) } : null;
+  const fin = (v: number | undefined, d: number) => (v != null && Number.isFinite(v) && v > 0 ? v : d);
+  // Never narrower than where the box is now (an admin may have sized it past its caps).
+  const minCpu = Math.min(cpu || 1, fin(limits.minCpu, 1));
+  const maxCpuV = Math.max(cpu, Math.min(maxCpu, fin(limits.maxCpu, maxCpu)));
+  const minRamV = Math.min(ram || minRam, Math.max(minRam, fin(limits.minRamMb, minRam)));
+  const maxRamV = Math.max(ram, Math.min(maxRam, fin(limits.maxRamMb, maxRam)));
   return {
-    max_cpu: maxCpu, min_ram_mb: minRam, max_ram_mb: maxRam,
+    min_cpu: minCpu, max_cpu: maxCpuV, min_ram_mb: minRamV, max_ram_mb: maxRamV,
     supported: maxCpu > cpu || maxRam > minRam,
     in_flight: inFlight,
     as_of: new Date(at).toISOString(),

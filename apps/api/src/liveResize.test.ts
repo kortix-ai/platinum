@@ -235,8 +235,17 @@ describe('liveResizeView', () => {
 
   test('a running box shows the range its host reported', () => {
     expect(liveResizeView(row({ liveResizeRange: range }), now)).toEqual({
-      max_cpu: 32, min_ram_mb: 16384, max_ram_mb: 131072, supported: true, in_flight: null, as_of: '2026-10-30T11:59:40.000Z',
+      min_cpu: 1, max_cpu: 32, min_ram_mb: 16384, max_ram_mb: 131072, supported: true, in_flight: null, as_of: '2026-10-30T11:59:40.000Z',
     });
+  });
+
+  test('held to what /resize accepts: template minimums, schema and org caps', () => {
+    const v = liveResizeView(row({ liveResizeRange: range }), now, { minCpu: 2, minRamMb: 4096, maxCpu: 16, maxRamMb: 65536 });
+    expect(v).toMatchObject({ min_cpu: 2, max_cpu: 16, min_ram_mb: 16384, max_ram_mb: 65536 });
+    // A template minimum above the floor raises the floor; never above where the box is.
+    expect(liveResizeView(row({ liveResizeRange: range }), now, { minRamMb: 32768 })).toMatchObject({ min_ram_mb: 32768 });
+    expect(liveResizeView(row({ liveResizeRange: range }), now, { minRamMb: 99999 })).toMatchObject({ min_ram_mb: 65536 });
+    expect(liveResizeView(row({ liveResizeRange: range }), now, { maxCpu: 8 })).toMatchObject({ max_cpu: 16 });
   });
 
   test('nothing for a stopped box, a stale report, or one from before this boot', () => {

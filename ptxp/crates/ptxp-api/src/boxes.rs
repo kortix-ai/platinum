@@ -64,6 +64,8 @@ pub struct DevBox {
 /// A running box's live-resize range, as its host reported it.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LiveRange {
+    #[serde(default)]
+    pub min_cpu: u32,
     pub max_cpu: u32,
     pub min_ram_mb: u32,
     pub max_ram_mb: u32,
@@ -80,6 +82,7 @@ impl LiveRange {
         let num = |k: &str| o.get(k).and_then(|x| x.as_u64()).map(|x| x as u32);
         let in_flight = o.get("in_flight").filter(|x| x.is_object()).and_then(|f| Some((f.get("cpu")?.as_u64()? as u32, f.get("ram_mb")?.as_u64()? as u32)));
         Some(LiveRange {
+            min_cpu: num("min_cpu").unwrap_or(1).max(1),
             max_cpu: num("max_cpu")?,
             min_ram_mb: num("min_ram_mb")?,
             max_ram_mb: num("max_ram_mb")?,
@@ -96,6 +99,9 @@ impl LiveRange {
         if cpu > self.max_cpu {
             return Some(format!("{cpu} CPU is above the {} it can reach live", self.max_cpu));
         }
+        if cpu < self.min_cpu {
+            return Some(format!("{cpu} CPU is below the {} it needs", self.min_cpu));
+        }
         if ram_mb > self.max_ram_mb {
             return Some(format!("{} RAM is above the {} it can reach live", spec::ram_text(ram_mb), spec::ram_text(self.max_ram_mb)));
         }
@@ -105,9 +111,9 @@ impl LiveRange {
         None
     }
 
-    /// `1–32 CPU · 16–128 GB live`.
+    /// `2–16 CPU · 16–64 GB live`.
     pub fn text(&self) -> String {
-        format!("1–{} CPU · {}–{} live", self.max_cpu, spec::ram_text(self.min_ram_mb), spec::ram_text(self.max_ram_mb))
+        format!("{}–{} CPU · {}–{} live", self.min_cpu.max(1), self.max_cpu, spec::ram_text(self.min_ram_mb), spec::ram_text(self.max_ram_mb))
     }
 }
 
@@ -1350,7 +1356,7 @@ mod tests {
     #[test]
     fn a_running_box_knows_what_it_can_change_to_live() {
         let v = json!({"id": "sbx_1", "name": "box-main", "state": "running", "cpu": 16, "ram_mb": 65536,
-            "live_resize": {"max_cpu": 32, "min_ram_mb": 16384, "max_ram_mb": 131072, "supported": true, "in_flight": null, "as_of": "x"}});
+            "live_resize": {"min_cpu": 2, "max_cpu": 32, "min_ram_mb": 16384, "max_ram_mb": 131072, "supported": true, "in_flight": null, "as_of": "x"}});
         let b = DevBox::parse(&v).unwrap();
         let l = b.live.clone().unwrap();
         assert_eq!((l.max_cpu, l.min_ram_mb, l.max_ram_mb, l.in_flight), (32, 16384, 131072, None));
@@ -1361,7 +1367,8 @@ mod tests {
         assert!(l.why_not(16, 8192).unwrap().contains("below the 16 GB it started with"));
         assert!(l.why_not(16, 262144).unwrap().contains("above the 128 GB"));
         assert!(l.why_not(64, 65536).unwrap().contains("above the 32"));
-        let old = LiveRange { max_cpu: 16, min_ram_mb: 65536, max_ram_mb: 65536, supported: false, in_flight: None };
+        assert!(l.why_not(1, 65536).unwrap().contains("below the 2 it needs"));
+        let old = LiveRange { min_cpu: 1, max_cpu: 16, min_ram_mb: 65536, max_ram_mb: 65536, supported: false, in_flight: None };
         assert!(old.why_not(16, 49152).unwrap().contains("without room"));
         // An API without the field: unknown, not "unsupported".
         assert_eq!(DevBox::parse(&json!({"id": "sbx_2", "state": "running"})).unwrap().live, None);
