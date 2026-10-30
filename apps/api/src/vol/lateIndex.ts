@@ -12,13 +12,19 @@
 //
 // So the reconciler (gc.ts step `late-index`) and any files-API read waiting
 // on one (files.ts assertIndexed) send `volume.index` to a host on the
-// volume's object store: that host builds a full index from the image alone
-// and reports it like its own. At most once per commit per KICK_EVERY_MS.
+// volume's object store: that host builds the index from the image and
+// reports it like its own. At most once per commit per KICK_EVERY_MS. The
+// command names the volume's newest indexed, live commit at or before it
+// (indexBase): the host deltas from that index over the diff of the two
+// images instead of walking the whole filesystem, and the report names it
+// back (hostCommitIndexed refuses it with index_base_gone if it expired
+// meanwhile). A host that predates the field ignores it.
 import { and, eq, gte, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts, volumes } from '../db/schema';
 import { cfgBool, K } from '../config';
 import { refOf, type CommitRecord } from './commits';
+import type { CommitRef } from './format';
 import { VOL_V_ASYNC_INDEX } from './meta';
 
 export const VOL_INDEX_OP = 'volume.index';
@@ -37,6 +43,25 @@ async function indexHost(volumeId: string): Promise<{ id: string } | null> {
     .where(and(eq(hosts.state, 'ready'), gte(hosts.volV, VOL_V_ASYNC_INDEX), eq(hosts.volConfigFingerprint, v.fp)))
     .orderBy(sql`${hosts.id} = ${v.gw ?? ''} DESC`, sql`random()`).limit(1);
   return rows[0] ?? null;
+}
+
+/**
+ * The newest commit of the same volume with an index, not expired or purged,
+ * of the whole volume (no sub_path), made at or before `c`: the base the
+ * host deltas from. Never another volume's: its pages live and die with that
+ * volume's commits.
+ */
+export async function indexBase(c: Pick<CommitRecord, 'id' | 'volumeId'>): Promise<CommitRef | null> {
+  const rows = await db.execute(sql`
+    SELECT b.id, b.image_sha AS "imageSha", b.index_sha AS "indexSha", b.size_bytes AS "sizeBytes"
+      FROM volume_commits b
+     WHERE b.volume_id = ${c.volumeId} AND b.id <> ${c.id}
+       AND b.index_sha IS NOT NULL AND b.expired_at IS NULL AND b.purged_at IS NULL AND b.sub_path = ''
+       AND b.created_at <= (SELECT t.created_at FROM volume_commits t WHERE t.id = ${c.id} AND t.volume_id = ${c.volumeId})
+     ORDER BY b.created_at DESC
+     LIMIT 1`) as unknown as Array<Pick<CommitRecord, 'id' | 'imageSha' | 'indexSha' | 'sizeBytes'>>;
+  const [b] = Array.from(rows);
+  return b ? refOf(b) : null;
 }
 
 /**
@@ -59,10 +84,11 @@ export async function kickIndex(c: Pick<CommitRecord, 'id' | 'volumeId' | 'orgId
     console.warn(`[vol] late index ${c.id}: no host on the volume's object store can build it`);
     return null;
   }
+  const base = await indexBase(c);
   const { enqueueHostCommand } = await import('../hostCommandPolicy');
   const id = await enqueueHostCommand({
     hostId: host.id, sandboxId: null, op: VOL_INDEX_OP,
-    payload: { orgId: c.orgId, volumeId: c.volumeId, commit: refOf(c as CommitRecord), l2: cfgBool(K.VOL_L2_ENABLED) },
+    payload: { orgId: c.orgId, volumeId: c.volumeId, commit: refOf(c as CommitRecord), l2: cfgBool(K.VOL_L2_ENABLED), ...(base ? { base } : {}) },
   } as any);
   return id ?? null;
 }

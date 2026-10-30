@@ -412,6 +412,9 @@ const IndexBody = z.object({
   volumeId: z.string().min(1).max(64), indexSha: sha,
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
   changedPaths: z.number().int().nonnegative().default(0), deletedPaths: z.number().int().nonnegative().default(0),
+  // The commit whose index this one reuses the pages of, when the host
+  // picked it for an image diff (not the commit's own parent).
+  baseCommitId: z.string().min(1).max(64).optional(),
 });
 
 /**
@@ -419,7 +422,11 @@ const IndexBody = z.object({
  * accepted without one is in S3 (index.bin and its pages). Only the host
  * that wrote the commit reports it, once: the row takes the sha while it is
  * still NULL, and commit.json is written again. 409 index_settled when it
- * already has one (the host drops its job).
+ * already has one (the host drops its job). 409 index_base_gone when the
+ * report names a base (baseCommitId) that is not a live, indexed commit of
+ * the same volume any more: the index reuses that base's pages, which the
+ * sweep may take once it expired, so the host builds it again from another
+ * base or in full.
  */
 export async function hostCommitIndexed(hostId: string, commitId: string, raw: unknown): Promise<HostReply> {
   try {
@@ -441,6 +448,12 @@ export async function hostCommitIndexed(hostId: string, commitId: string, raw: u
     }
     if (commit.indexSha != null) {
       return commit.indexSha === b.indexSha ? ok({ indexed: true }) : { status: 409, body: { error: 'the commit already has an index', code: 'index_settled' } };
+    }
+    if (b.baseCommitId) {
+      const base = await commitById(b.baseCommitId);
+      if (!base || base.volumeId !== commit.volumeId || base.indexSha == null || base.expiredAt || base.purgedAt) {
+        return { status: 409, body: { error: 'the index\'s base commit is no longer live', code: 'index_base_gone' } };
+      }
     }
     const stats = { ...(commit.stats as Record<string, unknown> ?? {}), changed_paths: b.changedPaths, deleted_paths: b.deletedPaths, index_late: true };
     const [row] = await db.update(volumeCommits).set({ indexSha: b.indexSha, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats })
