@@ -5,7 +5,8 @@
 ### Added
 - `network.residentialProxy` on create and `sbx.updateNetwork()`: `true`, or
   `{ country?: 'us', bypass?: [...] }`. The sandbox's web traffic exits through a residential IP
-  with one sticky exit per sandbox. `NetworkView.residential_proxy` reads it back.
+  of its own, kept while that residential device stays online. `NetworkView.residential_proxy`
+  reads it back.
 - `share_fallback` for a share `node` mount: `vol.share('node', 'refuse' | 'private')` and
   `sbx.volumes.attach(path, vol, { share: 'node', shareFallback })`. `'refuse'` makes the API
   answer 409 `share_unavailable` (a `ConflictError`) instead of mounting a private copy.

@@ -203,8 +203,9 @@ type NetworkList = string[] | ((ctx: NetworkSelectorCtx) => string[]);
  * `allowOut` too (`allowOut: ({ rules }) => [...rules.keys()]`).
  *
  * `residentialProxy: true` sends the sandbox's web traffic (:80/:443) out
- * through a residential IP instead of the datacenter address, with a sticky
- * exit per sandbox. Pass `{ country: 'us' }` to pick the exit country and
+ * through a residential IP instead of the datacenter address. Each sandbox
+ * keeps its exit IP while that residential device stays online, and moves to
+ * another when it drops. Pass `{ country: 'us' }` to pick the exit country and
  * `bypass` for hosts that must dial directly (package registries already do).
  * UDP other than DNS is dropped while it is on, so HTTP/3 and WebRTC cannot
  * reveal the real address. Billed per GiB moved through the proxy.

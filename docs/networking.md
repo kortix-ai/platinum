@@ -326,7 +326,7 @@ The policy survives stop and start. Read it back with `GET /v1/sandboxes/$ID/net
 
 ## Exit through a residential IP
 
-A residential proxy sends the sandbox's web traffic (ports 80 and 443) out through a home-network IP address instead of the datacenter address. Use it when a site blocks or challenges datacenter traffic. Each sandbox keeps one exit IP for its whole life.
+A residential proxy sends the sandbox's web traffic (ports 80 and 443) out through a home-network IP address instead of the datacenter address. Use it when a site blocks or challenges datacenter traffic. Each sandbox gets its own exit IP and keeps it while that home connection stays online. When the connection drops, the sandbox moves to another residential IP (in the same country, when you set one). A request made during the switch can fail; it never leaves through the datacenter address.
 
 ```ts
 const sbx = await client.sandboxes.create({ network: { residentialProxy: true } });

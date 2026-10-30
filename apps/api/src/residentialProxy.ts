@@ -27,8 +27,10 @@ type Provider = {
   proxyUrl: (sandboxId: string, opts: ResidentialOptions) => string;
 };
 
-/** A sticky session id per sandbox: one exit IP for the sandbox's life, which a
- *  browser session needs (a login that changes IP mid-flow is a bot signal). */
+/** A sticky session id per sandbox: the provider keeps one exit IP for it while
+ *  that residential device stays online, which a browser session needs (a login
+ *  that changes IP mid-flow is a bot signal), and moves it to another when the
+ *  device drops (measured 2026-10-30: one change within ~10 min of a session). */
 function sessionId(sandboxId: string): string {
   return createHash('sha256').update(`pt-resi:${sandboxId}`).digest('hex').slice(0, 8);
 }
