@@ -127,6 +127,18 @@ export function isConnectTimeoutError(err: unknown): boolean {
 }
 
 /**
+ * The connection died before the statement reached a backend that could run
+ * it. Our postgres.js patch (patches/postgres@3.4.9.patch, unsent()) marks the
+ * error `unsent: true` only when that is certain: the statement's bytes were
+ * never handed to the socket, or the server had already ended the session
+ * (a FATAL) and this was not the statement it was running. Nothing ran, so a
+ * re-run is safe whatever the statement is, a write included.
+ */
+export function isUnsentStatementError(err: unknown): boolean {
+  return anyLink(err, (link) => (link as { unsent?: unknown } | null | undefined)?.unsent === true);
+}
+
+/**
  * A stable grouping key for infrastructure errors, so ONE episode is ONE alert.
  *
  * Without this every failing statement is its own exception — different SQL,

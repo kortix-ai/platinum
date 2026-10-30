@@ -1,8 +1,37 @@
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..60942f73a78e810b3573ea139d313b1042972c6b 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..163ba10a0309b38b263a2b14ebb1149cf1b4a29c 100644
 --- a/src/connection.js
 +++ b/src/connection.js
-@@ -252,6 +252,21 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -106,6 +106,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     , nonce = null
+     , query = null
+     , final = null
++    , fatal = null
++    , unflushed = []
+ 
+   const connection = {
+     queue: queues.closed,
+@@ -136,7 +138,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       error(e)
+       return
+     }
+-    x.on('error', error)
++    x.on('error', lost)
+     x.on('close', closed)
+     x.on('drain', drain)
+     return x
+@@ -170,7 +172,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+         : (query = q, query.active = true)
+ 
+       build(q)
+-      return write(toBuffer(q))
++      const buffer = toBuffer(q)
++      unflushed.push(q)
++      return write(buffer)
+         && !q.describeFirst
+         && !q.cursorFn
+         && sent.length < max_pipeline
+@@ -252,9 +256,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function nextWrite(fn) {
@@ -24,7 +53,11 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..60942f73a78e810b3573ea139d313b10
      const x = socket.write(chunk, fn)
      nextWriteTimer !== null && clearImmediate(nextWriteTimer)
      chunk = nextWriteTimer = null
-@@ -286,7 +301,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
++    unflushed = []
+     return x
+   }
+ 
+@@ -286,9 +306,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        Object.assign(options, ssl)
  
      socket.removeAllListeners()
@@ -38,17 +71,21 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..60942f73a78e810b3573ea139d313b10
 +    // still receives every byte. Harmless where the runtime does not duplicate.
 +    plain.on('data', noop)
      socket.on('secureConnect', connected)
-     socket.on('error', error)
+-    socket.on('error', error)
++    socket.on('error', lost)
      socket.on('close', closed)
-@@ -425,6 +448,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+     socket.on('drain', drain)
+   }
+@@ -425,6 +453,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        error(Errors.connection('CONNECTION_DESTROYED', options))
  
      clearImmediate(nextWriteTimer)
 +    chunk = nextWriteTimer = null
++    unflushed = []
      if (socket) {
        socket.removeListener('data', data)
        socket.removeListener('connect', connected)
-@@ -433,11 +457,31 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -433,11 +463,69 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      ended && (ended(), ending = ended = null)
    }
  
@@ -61,9 +98,47 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..60942f73a78e810b3573ea139d313b10
 +  // the old 57P01, or resolved with `rows` leading holes (undefined rows ahead
 +  // of its own). Cleared here, the next statement starts from nothing.
 +  function reset() {
-+    query = results = errorResponse = null
++    query = results = errorResponse = fatal = null
 +    result = new Result()
 +    rows = 0
++    unflushed = []
++  }
++
++  // Whether a statement provably never reached a backend that could run it,
++  // so re-running it cannot apply it twice, a write included. Two cases:
++  //   - its bytes were still in `chunk` (write() defers small payloads to a
++  //     setImmediate) when the socket went away: they were never handed to it;
++  //   - the backend had already ended the session (a FATAL: 57P01 from
++  //     pg_terminate_backend or a provider recycling backends) and this is not
++  //     the statement it was running. A backend runs one statement at a time,
++  //     so a statement written after the FATAL, or pipelined behind the one it
++  //     ended, was never started.
++  // The statement the FATAL interrupted is not: it may have committed.
++  function unsent(q) {
++    return unflushed.indexOf(q) !== -1 || (fatal !== null && q !== fatal.query)
++  }
++
++  function unsentError(err) {
++    const e = Object.assign(new Error(err.message), err, { unsent: true })
++    e.stack = err.stack
++    return e
++  }
++
++  // error() for a connection that went away: socket error or close. Each
++  // statement that provably never ran is failed with an error marked
++  // `unsent: true`, so a caller may safely run it again.
++  function lost(err) {
++    if (fatal === null && unflushed.length === 0)
++      return error(err)
++    if (connection.queue === queues.connecting && options.host[retries + 1])
++      return
++    stream && (stream.destroy(err), stream = null)
++    query && queryError(query, unsent(query) ? unsentError(err) : err)
++    initial && (queryError(initial, err), initial = null)
++    while (sent.length) {
++      const q = sent.shift()
++      queryError(q, unsent(q) ? unsentError(err) : err)
++    }
 +  }
 +
    async function closed(hadError) {
@@ -80,15 +155,33 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..60942f73a78e810b3573ea139d313b10
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -448,9 +492,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -448,9 +536,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      socket = null
  
      if (initial)
 -      return reconnect()
 +      return (reset(), reconnect())
  
-     !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
+-    !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
++    !hadError && (query || sent.length) && lost(Errors.connection('CONNECTION_CLOSED', options, socket))
 +    reset()
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
+@@ -810,11 +899,14 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   }
+ 
+   function ErrorResponse(x) {
++    const e = parseError(x)
++    // A FATAL or PANIC ends the session: the backend exits after sending it.
++    ;(e.severity === 'FATAL' || e.severity === 'PANIC') && fatal === null && (fatal = { query })
+     if (query) {
+       (query.cursorFn || query.describeFirst) && write(Sync)
+-      errorResponse = Errors.postgres(parseError(x))
++      errorResponse = Errors.postgres(e)
+     } else {
+-      errored(Errors.postgres(parseError(x)))
++      errored(Errors.postgres(e))
+     }
+   }
+ 

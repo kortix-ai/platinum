@@ -100,6 +100,25 @@ describe('a statement that never got a connection is re-run', () => {
   });
 });
 
+describe('a statement lost before it ran (driver-marked unsent) is re-run', () => {
+  const unsent = () => Object.assign(ended(), { code: 'CONNECTION_CLOSED', unsent: true });
+  test('a write, and a transaction whose BEGIN never ran', async () => {
+    const w = fakeClient([unsent(), 'ok']);
+    expect((await quiet(() => w.sql`UPDATE t SET n = n + 1`)).value).toBe('ok');
+    expect(w.calls.executed).toBe(2);
+    const t = fakeClient([unsent(), undefined]);
+    expect(await quiet(() => t.sql.begin(async () => 'committed'))).toBe('committed');
+    expect(t.calls.begins).toBe(2);
+  });
+
+  test('not a transaction body that already ran', async () => {
+    const { sql, calls } = fakeClient([undefined]);
+    const e = await rejection(sql.begin(async () => { throw unsent(); }));
+    expect(e.unsent).toBe(true);
+    expect(calls.begins).toBe(1);
+  });
+});
+
 describe('nothing that may have run is re-run', () => {
   test('a write that died mid-statement (CONNECTION_ENDED) surfaces at once', async () => {
     const { sql, calls } = fakeClient([ended(), 'ok']);
