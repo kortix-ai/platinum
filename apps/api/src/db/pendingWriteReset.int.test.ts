@@ -28,7 +28,7 @@ dbTest('a close that lands before the deferred flush does not stall the next con
       s.once('error', reject);
       last = s;
     }),
-  });
+  } as any); // `socket` is a runtime option the 3.4.9 typings omit
   try {
     await pg`SELECT 1`;
     for (let round = 0; round < 3; round++) {
