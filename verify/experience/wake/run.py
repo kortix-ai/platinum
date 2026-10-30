@@ -59,13 +59,19 @@ def api(method, path, body=None, raw=None, timeout=200):
     h = {"authorization": f"Bearer {TOKEN}", "user-agent": "ptxp-wake-e2e/1"}
     if raw is None:
         h["content-type"] = "application/json"
-    req = urllib.request.Request(API + path, data=data, method=method, headers=h)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            t = r.read()
-            return r.status, (json.loads(t) if t[:1] in (b"{", b"[") else t.decode(errors="replace"))
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode(errors="replace")[:500]
+    # This computer's own network may blip (it is a laptop): retried.
+    for attempt in range(30):
+        req = urllib.request.Request(API + path, data=data, method=method, headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                t = r.read()
+                return r.status, (json.loads(t) if t[:1] in (b"{", b"[") else t.decode(errors="replace"))
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode(errors="replace")[:500]
+        except (urllib.error.URLError, OSError):
+            if attempt == 29:
+                raise
+            time.sleep(2)
 
 
 def sh_box(sid, script, timeout_ms=120000):
