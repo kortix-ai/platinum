@@ -797,7 +797,7 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string, captureToken ...s
 // writeDiskOnlyStopMeta replaces snapDir with a disk-only stop-meta.json: no
 // memory image, so the next start cold-boots the kept rootfs.
 func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ramMb int, token string) error {
-	if err := os.RemoveAll(snapDir); err != nil {
+	if err := trashStopSnapDir(sandboxID, snapDir); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
@@ -1231,7 +1231,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	}
 
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
-	if err := os.RemoveAll(snapDir); err != nil {
+	if err := trashStopSnapDir(sandboxID, snapDir); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
