@@ -107,6 +107,39 @@ func residentDataFraction(f *os.File, exts []fileExtent, dataBytes int64) float6
 	return float64(resident) / float64(dataBytes)
 }
 
+// residencySampleAbove: an image with more data than this has its residency
+// sampled (residentDataSample) instead of walked page by page. A
+// residencySampleWindow is read every residencySampleStride bytes of data.
+// Vars for tests.
+var (
+	residencySampleAbove  int64 = 1 << 30
+	residencySampleWindow int64 = 1 << 20
+	residencySampleStride int64 = 64 << 20
+)
+
+// residentDataSample is residentDataFraction over a 1/64 sample of the data
+// extents (a 1 MiB window every 64 MiB) once there is more than 1 GiB of data.
+// The answer only decides whether a warm is worth doing (>= syncWarmHotFrac),
+// so an estimate is enough. Small images are still measured exactly.
+func residentDataSample(f *os.File, exts []fileExtent, dataBytes int64) float64 {
+	if dataBytes <= residencySampleAbove {
+		return residentDataFraction(f, exts, dataBytes)
+	}
+	var sample []fileExtent
+	var sampled int64
+	for _, e := range exts {
+		for off, end := e.off, e.off+e.length; off < end; off += residencySampleStride {
+			n := residencySampleWindow
+			if rem := end - off; n > rem {
+				n = rem
+			}
+			sample = append(sample, fileExtent{off: off, length: n})
+			sampled += n
+		}
+	}
+	return residentDataFraction(f, sample, sampled)
+}
+
 // HOT-ONLY WARM (PT_RESUME_SYNC_WARM_HOT=1). CH patch 0008 records the pages an
 // on-demand restore served first (the guest's wake-up set) in memory-hot, and
 // the next restore replays them before anything else. The sync warm above reads
@@ -250,7 +283,31 @@ func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (re
 	if dataBytes <= 0 {
 		return 0, residentBefore, "no data extents"
 	}
-	residentBefore = residentDataFraction(f, exts, dataBytes)
+	// The plan: every data extent in syncWarmChunk pieces, or (hot-only) the
+	// runs memory-hot names.
+	var plan [][2]int64
+	mode := "data"
+	var hotBytes int64
+	if stopSnapHotWarmOn() {
+		if runs, hb, herr := hotWarmRuns(snapDir, fi.Size()); herr == nil && hb < dataBytes/2 {
+			plan, mode, hotBytes = runs, "hot", hb
+		} else if herr != nil {
+			log.Printf("[host-agent] %s: hot-only warm not used (%v); warming every data byte", sandboxID, herr)
+		}
+	}
+	// Residency of what this warm would read: the hot runs exactly, or a sample
+	// of the data. mincore over a whole 12 GiB image walks ~3M page-cache slots
+	// and took 211-320 ms on prod (2026-10-30), longer than the hot warm it
+	// gated (132-233 ms).
+	if mode == "hot" {
+		runExts := make([]fileExtent, len(plan))
+		for i, r := range plan {
+			runExts[i] = fileExtent{off: r[0], length: r[1]}
+		}
+		residentBefore = residentDataFraction(f, runExts, hotBytes)
+	} else {
+		residentBefore = residentDataSample(f, exts, dataBytes)
+	}
 	if residentBefore >= syncWarmHotFrac {
 		return 0, residentBefore, "hot"
 	}
@@ -259,18 +316,6 @@ func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (re
 	limit := readaheadBudget(dataBytes, memAvailableBytes())
 	if limit <= 0 {
 		return 0, residentBefore, "memory tight"
-	}
-
-	// The plan: every data extent in syncWarmChunk pieces, or (hot-only) the
-	// runs memory-hot names.
-	var plan [][2]int64
-	mode := "data"
-	if stopSnapHotWarmOn() {
-		if runs, hotBytes, herr := hotWarmRuns(snapDir, fi.Size()); herr == nil && hotBytes < dataBytes/2 {
-			plan, mode = runs, "hot"
-		} else if herr != nil {
-			log.Printf("[host-agent] %s: hot-only warm not used (%v); warming every data byte", sandboxID, herr)
-		}
 	}
 	if plan == nil {
 		for _, e := range exts {

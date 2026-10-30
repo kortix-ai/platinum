@@ -165,3 +165,36 @@ func TestSyncWarmBudgetKnob(t *testing.T) {
 		}
 	}
 }
+
+// Past residencySampleAbove the residency is sampled, not walked page by page
+// (a full mincore of a 12 GiB image cost 211-320 ms on prod), and the sample
+// still tells a cold image from a warm one.
+func TestResidencyIsSampledOnALargeImage(t *testing.T) {
+	dir, data := coldSparseImage(t)
+	oldAbove, oldWin, oldStride := residencySampleAbove, residencySampleWindow, residencySampleStride
+	residencySampleAbove, residencySampleWindow, residencySampleStride = 1*mib, 256<<10, 1*mib
+	t.Cleanup(func() {
+		residencySampleAbove, residencySampleWindow, residencySampleStride = oldAbove, oldWin, oldStride
+	})
+	f, err := os.Open(filepath.Join(dir, "memory-ranges"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	exts, got := dataExtents(int(f.Fd()), 256*mib)
+	if got != data {
+		t.Fatalf("data = %d, want %d", got, data)
+	}
+	if r := residentDataSample(f, exts, data); r > 0.1 {
+		t.Fatalf("a cold image sampled %.0f%% resident", 100*r)
+	}
+	buf := make([]byte, data)
+	for _, e := range exts {
+		if _, err := f.ReadAt(buf[:e.length], e.off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := residentDataSample(f, exts, data); r < 0.9 {
+		t.Fatalf("a fully read image sampled only %.0f%% resident", 100*r)
+	}
+}
