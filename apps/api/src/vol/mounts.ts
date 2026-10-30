@@ -303,10 +303,17 @@ const shareFields = (s: MountSpec): Pick<PreparedMount, 'share' | 'shareFallback
  * merge landing under it would fence it). Rechecked under the volume's
  * advisory lock in the create and attach transactions (assertSingleWriter).
  */
-export async function assertMountableBeside(vol: { id: string; name: string }, exclusive: boolean, ex: Tx = db): Promise<void> {
+export async function assertMountableBeside(
+  vol: { id: string; name: string }, exclusive: boolean, ex: Tx = db, opts: { refuseRootUse?: boolean } = {},
+): Promise<void> {
   const live = await ex.execute(sql`
-    SELECT exclusive, sandbox_id FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL
-  `) as Array<{ exclusive: boolean; sandbox_id: string }>;
+    SELECT exclusive, sandbox_id, mount_path FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL
+  `) as Array<{ exclusive: boolean; sandbox_id: string; mount_path: string }>;
+  // A head mount's root-use refusal comes from the same read (it was a query
+  // of its own in front of this one: one more round trip per mount).
+  if (opts.refuseRootUse && live.some((r) => r.mount_path === '/')) {
+    throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
+  }
   const holder = live.find((r) => r.exclusive === true);
   if (holder) {
     throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by sandbox ${holder.sandbox_id}; it has one writer`, { sandbox_id: holder.sandbox_id });
@@ -329,11 +336,18 @@ export async function assertNothingMovesHead(vol: { id: string; name: string }, 
   // replica not yet closed (it commits as a writer of its own).
   // A parked job whose side, base or given commit is purged cannot land
   // (dispatch parks it again, retry refuses it), so it does not count.
-  const [jobs] = await ex.execute(sql`
+  // Both reads go out together (neither depends on the other) and are judged
+  // in order: one round trip, inside every exclusive create and attach.
+  const jobsQ = ex.execute(sql`
     SELECT count(*) FILTER (WHERE j.state IN ('pending', 'running'))::int AS queued,
            count(*) FILTER (WHERE j.state = 'failed' AND j.superseded_at IS NULL AND ${mergeInputsLive(sql`j`)})::int AS parked
       FROM volume_merge_jobs j WHERE j.volume_id = ${vol.id} AND j.state IN ('pending', 'running', 'failed')
-  `) as Array<{ queued: number; parked: number }>;
+  `) as Promise<Array<{ queued: number; parked: number }>>;
+  const replicaQ = ex.execute(sql`
+    SELECT id, state FROM volume_node_replicas WHERE volume_id = ${vol.id} AND closed_at IS NULL LIMIT 1
+  `) as Promise<Array<{ id: string; state: string }>>;
+  replicaQ.catch(() => {}); // judged below, unless the job count refuses first
+  const [jobs] = await jobsQ;
   if (Number(jobs?.queued ?? 0) > 0) {
     throw new VolConflict(409, 'volume_busy', `volume ${vol.name} still has a merge queued; retry once it lands`, { retry_after: 5 });
   }
@@ -345,9 +359,7 @@ export async function assertNothingMovesHead(vol: { id: string; name: string }, 
       `volume ${vol.name} has ${jobs!.parked} unmerged change(s) waiting on support to be settled; it cannot be mounted exclusively until then`,
       { parked_merge_jobs: Number(jobs!.parked) });
   }
-  const [replica] = await ex.execute(sql`
-    SELECT id, state FROM volume_node_replicas WHERE volume_id = ${vol.id} AND closed_at IS NULL LIMIT 1
-  `) as Array<{ id: string; state: string }>;
+  const [replica] = await replicaQ;
   if (replica) {
     throw new VolConflict(409, 'volume_busy', `volume ${vol.name} still has a node replica (${replica.id}, ${replica.state}); retry once it has closed`,
       { retry_after: 10, replica_id: replica.id });
@@ -384,11 +396,7 @@ export async function prepareMounts(
     vol = (await resolveVolume(orgId, s.volume)) ?? vol;
     mark('pm_departing');
     if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
-    const [rootUse] = await db.execute(sql`
-      SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND mount_path = '/' AND unmounted_at IS NULL LIMIT 1
-    `) as any[];
-    if (rootUse) throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
-    await assertMountableBeside(vol, s.exclusive === true);
+    await assertMountableBeside(vol, s.exclusive === true, db, { refuseRootUse: true });
     mark('pm_checks');
     if (s.subdir) {
       const { ensureDir } = await import('./files');
