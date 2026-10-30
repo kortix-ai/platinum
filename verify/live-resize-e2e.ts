@@ -21,6 +21,8 @@
  *           capacity). Read it in-process; never pass it on a command line.
  *   PT_E2E_CPU / PT_E2E_RAM_MB: the boot size (default 4 / 16384).
  *   PT_E2E_BILLING=0 skips the billing hold (saves ~3 min).
+ *   PT_E2E_HOST=<host id>: run on that host (a canary). Needs an admin key: the
+ *           box is stopped and started there (`/start?host=`), a cold boot.
  * Exit 0 only when every check passed. The sandbox is deleted at the end.
  */
 
@@ -33,6 +35,7 @@ const NAME = `e2e-resize-${RUN}`;
 const CPU0 = Number(process.env.PT_E2E_CPU ?? 4);
 const RAM0 = Number(process.env.PT_E2E_RAM_MB ?? 16384);
 const BILLING = process.env.PT_E2E_BILLING !== '0';
+const PIN = process.env.PT_E2E_HOST ?? '';
 
 let pass = 0, fail = 0;
 const failures: string[] = [];
@@ -123,7 +126,16 @@ async function main() {
   id = c.body?.id ?? '';
   ok(c.status === 201 && c.body?.state === 'running', 'boots running', `${c.status} in ${c.ms} ms on ${c.body?.host_id}`);
   if (!id) throw new Error(`create failed: ${JSON.stringify(c.body).slice(0, 300)}`);
-  const hostId = c.body.host_id;
+  let hostId = c.body.host_id;
+  if (PIN && hostId !== PIN) {
+    // A root-volume box holds nothing on a host while stopped: its next start
+    // can be placed on the canary.
+    const st = await j(`/v1/sandboxes/${id}/stop?wait_for_state=stopped&wait_timeout_ms=120000`, { method: 'POST' }, 150_000);
+    const sa = await j(`/v1/sandboxes/${id}/start?host=${encodeURIComponent(PIN)}&wait_for_state=running&wait_timeout_ms=150000`, { method: 'POST' }, 180_000);
+    hostId = (await row(id)).hostId;
+    ok(sa.status < 300 && hostId === PIN, `moved to ${PIN} for the run`, `stop ${st.status}, start ${sa.status}, on ${hostId}`);
+    if (hostId !== PIN) throw new Error('could not place the box on the requested host');
+  }
   let g = await guest(id);
   const boot0 = g.boot;
   ok(g.nproc === CPU0, `guest has ${CPU0} CPU`, `nproc=${g.nproc}`);
