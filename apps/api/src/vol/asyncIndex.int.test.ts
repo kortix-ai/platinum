@@ -270,3 +270,60 @@ dbTest('an image identical to an indexed base without an index is a noop, even f
     imageSha: sha('1'), indexSha: '', indexPending: true, sizeBytes: 1073741824 });
   expect([r.status, (r.body as any).outcome]).toEqual([200, 'noop']);
 });
+
+dbTest('volume.index names the newest live indexed commit of the same volume, made at or before the commit, as its base', async () => {
+  const { kickIndex, indexBase } = await import('./lateIndex');
+  const { commitById } = await import('./commits');
+  const { hostCommitIndexed } = await import('./hostApi');
+  const v = await volume('/');
+  const p1 = await hostCommit(v, v.b, true);
+  const other = await volume('/'); // another volume's indexed commit, made after p1
+  const c1 = (await commitById(p1.id))!;
+  expect(await kickIndex(c1, { onDemand: true })).toBeTruthy();
+  const [cmd] = await pg`SELECT payload FROM host_commands WHERE op = 'volume.index' AND payload->>'volumeId' = ${v.id}`;
+  expect(cmd!.payload.base).toEqual({ commitId: v.b, imageSha: sha('1'), indexSha: sha('2'), sizeBytes: 1073741824 });
+  // An indexed commit made after it is not its base.
+  const p2 = await hostCommit(v, p1.id, true, hostId, { imageSha: sha('c') });
+  expect((await hostCommitIndexed(hostId, p2.id, { volumeId: v.id, indexSha: sha('9') })).status).toBe(200);
+  await pg`UPDATE volume_commits SET created_at = now() + interval '1 minute' WHERE id = ${p2.id}`;
+  expect((await indexBase(c1))?.commitId).toBe(v.b);
+  expect((await indexBase({ id: p1.id, volumeId: other.id }))).toBe(null); // never across volumes
+  // Expired or purged: never named. Then there is none, and the command carries no base.
+  await pg`UPDATE volume_commits SET purged_at = now() WHERE id = ${v.b}`;
+  expect(await indexBase(c1)).toBe(null);
+  await pg`UPDATE volume_commits SET purged_at = NULL, expired_at = now() WHERE id = ${v.b}`;
+  expect(await indexBase(c1)).toBe(null);
+  await pg`UPDATE volume_commits SET stats = stats - 'index_kicked_at' WHERE id = ${p1.id}`;
+  expect(await kickIndex(c1, { onDemand: true })).toBeTruthy();
+  const cmds = await pg`SELECT payload FROM host_commands WHERE op = 'volume.index' AND payload->>'volumeId' = ${v.id} ORDER BY created_at`;
+  expect(cmds.length).toBe(2);
+  expect(cmds[1]!.payload.base).toBeUndefined();
+  // The newest live one wins: p2 is the base of a commit made after it.
+  const p3 = await hostCommit(v, p2.id, true, hostId, { imageSha: sha('d') });
+  await pg`UPDATE volume_commits SET created_at = now() + interval '2 minutes' WHERE id = ${p3.id}`;
+  expect((await indexBase({ id: p3.id, volumeId: v.id }))?.commitId).toBe(p2.id);
+});
+
+dbTest('a late index built from a base that is no longer live is refused (index_base_gone); without a base it lands as before', async () => {
+  const { hostCommitIndexed } = await import('./hostApi');
+  const v = await volume('/');
+  const other = await volume('/');
+  const { id } = await hostCommit(v, v.b, true);
+  await pg`UPDATE volume_commits SET expired_at = now() WHERE id = ${v.b}`;
+  const gone = await hostCommitIndexed(hostId, id, { volumeId: v.id, indexSha: sha('5'), baseCommitId: v.b });
+  expect([gone.status, (gone.body as any).code]).toEqual([409, 'index_base_gone']);
+  const foreign = await hostCommitIndexed(hostId, id, { volumeId: v.id, indexSha: sha('5'), baseCommitId: other.b });
+  expect([foreign.status, (foreign.body as any).code]).toEqual([409, 'index_base_gone']);
+  const missing = await hostCommitIndexed(hostId, id, { volumeId: v.id, indexSha: sha('5'), baseCommitId: newCommitId() });
+  expect([missing.status, (missing.body as any).code]).toEqual([409, 'index_base_gone']);
+  const [c] = await pg`SELECT index_sha FROM volume_commits WHERE id = ${id}`;
+  expect(c!.index_sha).toBe(null);
+  // A report that names no base (the parent's delta, or a full index) is not affected.
+  expect((await hostCommitIndexed(hostId, id, { volumeId: v.id, indexSha: sha('6') })).status).toBe(200);
+  const [c2] = await pg`SELECT index_sha FROM volume_commits WHERE id = ${id}`;
+  expect(c2!.index_sha).toBe(sha('6'));
+  // A live base lands.
+  const v2 = await volume('/');
+  const { id: id2 } = await hostCommit(v2, v2.b, true);
+  expect((await hostCommitIndexed(hostId, id2, { volumeId: v2.id, indexSha: sha('7'), baseCommitId: v2.b })).status).toBe(200);
+});
