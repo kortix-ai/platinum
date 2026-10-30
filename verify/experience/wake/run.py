@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""PTXP windows through a sleep, a network drop and broken DNS, live.
+
+Creates a throwaway machine `e2e-wake-<id>` (and a 4 h API key for it), puts
+the ptxp under test on it, starts a Linux container as "this computer" with
+the same ptxp, and runs driver.py there: N windows (N-1 with a Claude
+Code-like TUI, one plain shell), then each scenario. Checks on the box that
+nothing typed during an outage reached a program. Deletes the machine, the
+key and the container at the end (also on failure).
+
+    python3 -I verify/experience/wake/run.py --box-bin <linux ptxp for the box> \\
+        --client-bin <linux ptxp for the container> [--windows 7] \\
+        [--scenarios net:30,sleep:30,dnsafter:30,net:300,sleep:3600] [--keep]
+
+Scenarios: net:<s> cut the network for s seconds (Wi-Fi gone, awake);
+sleep:<s> cut it and SIGSTOP every ptxp process (a laptop asleep: the
+clocks jump); dns:<s> DNS fails only; dnsafter:<s> cut, then back with DNS
+broken for 10 s more (measured from DNS back).
+
+The operator's token is read in-process from ~/.config/platinum/credentials
+and only sent in a header; the minted key reaches the container through the
+environment, never an argument; nothing secret is printed.
+"""
+import argparse
+import json
+import os
+import secrets
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+API = os.environ.get("PT_API", "https://api.platinum.dev")
+TEMPLATE = "pt-experience-4"
+
+
+def token():
+    for line in open(os.path.expanduser("~/.config/platinum/credentials")):
+        k, _, v = line.partition("=")
+        if k.strip() == os.environ.get("PROFILE", "default"):
+            return v.strip()
+    raise SystemExit("no default profile")
+
+
+TOKEN = token()
+
+
+def api(method, path, body=None, raw=None, timeout=200):
+    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    h = {"authorization": f"Bearer {TOKEN}", "user-agent": "ptxp-wake-e2e/1"}
+    if raw is None:
+        h["content-type"] = "application/json"
+    req = urllib.request.Request(API + path, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            t = r.read()
+            return r.status, (json.loads(t) if t[:1] in (b"{", b"[") else t.decode(errors="replace"))
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")[:500]
+
+
+def sh_box(sid, script, timeout_ms=120000):
+    st, v = api("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": ["sh", "-c", script], "timeout_ms": timeout_ms})
+    r = v.get("result", v) if isinstance(v, dict) else {}
+    return r.get("exit_code", -1), r.get("stdout", ""), r.get("stderr", "")
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--box-bin", required=True)
+    ap.add_argument("--client-bin", required=True)
+    ap.add_argument("--windows", type=int, default=7)
+    ap.add_argument("--scenarios", default="net:30,sleep:30,dnsafter:30")
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--label", default="")
+    a = ap.parse_args()
+    rid = secrets.token_hex(3)
+    name = f"e2e-wake-{rid}"
+    sid = key_id = None
+    container = f"ptxp-{name}"
+    results = []
+    try:
+        exp = (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat().replace("+00:00", "Z")
+        st, k = api("POST", "/v1/auth/api-keys", {"name": name, "scopes": ["*"], "expires_at": exp})
+        assert st in (200, 201), f"key: {st}"
+        key_id, key = k.get("id"), k.get("token")
+        assert key, "the key's secret is not in the answer"
+        t0 = time.time()
+        st, sb = api(
+            "POST",
+            "/v1/sandboxes?wait_for_state=running&wait_timeout_ms=180000",
+            {
+                "template": TEMPLATE,
+                "name": f"box-{name}",
+                "cpu": 2,
+                "ram_mb": 4096,
+                "root_volume": True,
+                "metadata": {"pt.experience": "box", "pt.box": name},
+                "auto_stop_minutes": 240,
+                "auto_archive_days": 0,
+                "auto_delete_days": 1,
+            },
+        )
+        assert st in (200, 201), f"create: {st} {sb}"
+        sid = sb["id"]
+        log(f"created {name} ({sid}) in {time.time() - t0:.1f} s")
+        for path, src, mode in [("/tmp/ptxp.new", a.box_bin, "755"), ("/tmp/tui.py", os.path.join(HERE, "tui.py"), "644")]:
+            st, _ = api("PUT", f"/v1/sandboxes/{sid}/files?path={path}&mode={mode}", raw=open(src, "rb").read())
+            assert st in (200, 201, 204), f"put {path}: {st}"
+        code, out, err = sh_box(
+            sid,
+            "set -e; install -m 755 /tmp/ptxp.new /usr/local/bin/ptxp; chmod 644 /tmp/tui.py; "
+            "id dev >/dev/null 2>&1 || useradd -m -s /usr/bin/zsh -u 1000 dev; "
+            "[ -f /home/dev/.zshrc ] || { touch /home/dev/.zshrc; chown dev /home/dev/.zshrc; }; "
+            "rm -f /tmp/tui-in-*.log; command -v python3 >/dev/null; /usr/local/bin/ptxp --version",
+        )
+        assert code == 0, f"box setup: {code} {err[-300:]}"
+        log(f"box runs {out.strip()}")
+        env = dict(os.environ, PLATINUM_API_KEY=key)
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        r = subprocess.run(
+            ["docker", "run", "-d", "--name", container, "--cap-add", "NET_ADMIN", "-e", "PLATINUM_API_KEY",
+             "-v", f"{os.path.abspath(a.client_bin)}:/usr/local/bin/ptxp:ro", "-v", f"{HERE}:/w:ro",
+             "debian:bookworm-slim", "sleep", "infinity"],
+            env=env, capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        r = subprocess.run(["docker", "exec", container, "sh", "-c",
+                            "apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pyte iptables procps ca-certificates >/dev/null 2>&1 && ptxp --version"],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-500:]
+        log(f"computer runs {r.stdout.strip()}")
+        p = subprocess.Popen(["docker", "exec", container, "python3", "-u", "/w/driver.py", name, str(a.windows), a.scenarios],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in p.stdout:
+            line = line.strip()
+            if not line.startswith("{"):
+                log("driver:", line[:300])
+                continue
+            v = json.loads(line)
+            if "error" in v or v.get("ready"):
+                log("driver:", line[:300])
+                if "error" in v:
+                    break
+                continue
+            results.append(v)
+            back = [x for x in v["back_s"].values() if x is not None]
+            log(f"{v['kind']}:{int(v['secs'])}s  back max {max(back) if back else None} s  all {v['back_s']}  "
+                f"stray {[k for k, s in v['stray'].items() if s]}  modes {all(v['modes_ok'].values())}  "
+                f"screens {all(v['screen_ok'].values())}  shell clean {v.get('shell_clean')}")
+        p.wait()
+        # On the box: what each program read. Allowed: the keys and moves sent
+        # while connected (a, p…, the move, Q); nothing of an outage.
+        code, out, _ = sh_box(sid, "for f in /tmp/tui-in-*.log; do echo \"== $f\"; cat \"$f\"; done")
+        stray = []
+        ok = {b"a", b"Q", b"\x1b[<35;81;6M"}
+        for l in out.splitlines():
+            if l.startswith("==") or not l.strip():
+                continue
+            _, hx = l.split(" ", 1)
+            d = bytes.fromhex(hx.strip())
+            if d in ok or set(d) == {ord("p")}:
+                continue
+            stray.append(d[:80])
+        summary = {"label": a.label, "box": name, "results": [{k: v[k] for k in ("kind", "secs", "back_s", "stray", "modes_ok", "screen_ok", "shell_clean")} for v in results], "box_stray": [s.decode("latin1") for s in stray[:20]], "box_stray_n": len(stray)}
+        log("box-side stray input:", len(stray), [s.decode("latin1") for s in stray[:8]])
+        print("SUMMARY " + json.dumps(summary), flush=True)
+        for v in results:
+            if not all(v["screen_ok"].values()):
+                log("screens:", json.dumps(v.get("screens"))[:1500])
+            if v.get("shell_clean") is False:
+                log("shell:", v.get("shell_screen", "")[-600:])
+            log(f"link log tail ({v['kind']}):\n{v['link_log'][-1500:]}")
+    finally:
+        if a.keep:
+            log(f"kept {name} ({sid}) and {container}")
+        else:
+            subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+            if sid:
+                st, _ = api("DELETE", f"/v1/sandboxes/{sid}")
+                log(f"deleted {name}: {st}")
+            if key_id:
+                st, _ = api("DELETE", f"/v1/auth/api-keys/{key_id}")
+                log(f"revoked the key: {st}")
+
+
+if __name__ == "__main__":
+    main()

@@ -440,7 +440,10 @@ pub(crate) async fn run_timed_gated<R: Remote>(
 
 /// How long a ready session keeps reconnecting before it gives up (the
 /// session itself stays on the box: `ptxp attach` comes back to it).
-const RECONNECT_FOR: Duration = Duration::from_secs(30 * 60);
+/// A whole day: an open window keeps coming back through any outage (a
+/// train, a night's sleep on a machine whose clock runs while asleep);
+/// two Ctrl-C leave it sooner.
+const RECONNECT_FOR: Duration = Duration::from_secs(24 * 3600);
 /// How often a waiting reconnect asks whether the link came back.
 const LINK_POLL: Duration = Duration::from_millis(200);
 /// How long a reconnect waits to learn whether the box went to sleep.
@@ -849,6 +852,10 @@ impl<R: Remote> Session<'_, R> {
                     // Advisory: a call that hangs (a pooled connection from before a
                     // sleep) never holds the reconnect.
                     if let Ok(Ok(nb)) = guard!(self, tokio::time::timeout(PEEK_WAIT, remote.peek(&b)), ever_ready) {
+                        // Deleted or failed under the window: nothing to come back to.
+                        if nb.state.is_dead() {
+                            return Err(self.lost());
+                        }
                         let asleep = matches!(nb.state, BoxState::Stopped | BoxState::Stopping | BoxState::Archived | BoxState::Paused);
                         self.b = nb;
                         if asleep {
