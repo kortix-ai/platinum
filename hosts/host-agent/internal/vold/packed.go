@@ -109,10 +109,19 @@ type packState struct {
 	locs  map[string]*list.Element
 	lru   *list.List
 	ahead map[string]time.Time
+	hits  map[string]packHit
 
 	Reads, Blocks, Fallbacks, Ahead, AheadBlocks atomic.Int64
-	logged                                       atomic.Int64
+	logged, statAt                               atomic.Int64
 }
+
+type packHit struct {
+	blk int64
+	at  time.Time
+}
+
+// packHitWindow: two cold reads of one pack this close start its readahead.
+const packHitWindow = time.Minute
 
 type locItem struct {
 	k string
@@ -121,7 +130,7 @@ type locItem struct {
 
 func (p *packState) init() {
 	if p.locs == nil {
-		p.locs, p.lru, p.ahead = map[string]*list.Element{}, list.New(), map[string]time.Time{}
+		p.locs, p.lru, p.ahead, p.hits = map[string]*list.Element{}, list.New(), map[string]time.Time{}, map[string]packHit{}
 	}
 }
 
@@ -175,6 +184,18 @@ func (d *Daemon) rememberLocator(org string, seg Sha, l *Locator) {
 		p.lru.Remove(e)
 		delete(p.locs, e.Value.(locItem).k)
 	}
+}
+
+// packStats logs the format 3 read counters at most every 30 s.
+func (d *Daemon) packStats() {
+	now := time.Now().Unix()
+	last := d.packs.statAt.Load()
+	if now-last < 30 || !d.packs.statAt.CompareAndSwap(last, now) {
+		return
+	}
+	p := &d.packs
+	log.Printf("[vold] packed reads: requests=%d demand_blocks=%d ahead_packs=%d ahead_blocks=%d fallbacks=%d",
+		p.Reads.Load(), p.Blocks.Load(), p.Ahead.Load(), p.AheadBlocks.Load(), p.Fallbacks.Load())
 }
 
 // packLog logs at most once a second.
@@ -258,6 +279,7 @@ func (d *Daemon) fetchAt(org string, base *ImageMap, blk int64, sha Sha, useL2 b
 		d.packs.Reads.Add(1)
 		d.packs.Blocks.Add(1)
 		d.packAhead(org, base, loc, lo, e.Pack, blk)
+		d.packStats()
 		return got[0], nil
 	}
 }
@@ -300,6 +322,20 @@ func (d *Daemon) packAhead(org string, base *ImageMap, loc *Locator, lo int64, p
 	if len(p.ahead) > 1<<16 {
 		p.ahead = map[string]time.Time{}
 	}
+	// The first block read out of a pack reads only itself: a scattered
+	// reader (small files all over a big image) touches each pack once, and
+	// reading every pack it touches whole would multiply its traffic by the
+	// pack's size. A second distinct block of the same pack within
+	// packHitWindow is a reader working through what the pack holds.
+	if h, ok := p.hits[k]; !ok || h.blk == skip || time.Since(h.at) > packHitWindow {
+		if len(p.hits) > 1<<16 {
+			p.hits = map[string]packHit{}
+		}
+		p.hits[k] = packHit{blk: skip, at: time.Now()}
+		p.mu.Unlock()
+		return
+	}
+	delete(p.hits, k)
 	p.ahead[k] = time.Now()
 	p.mu.Unlock()
 	var ws []groupBlock
@@ -468,12 +504,12 @@ func (m *Mount) writeLocators(ctx context.Context, base, next *ImageMap, desc *I
 					more++
 				}
 			}
-			if more == 0 && sameLocator(old, l) {
+			n += more
+			if sameLocator(old, l) {
 				wrote++
 				entries += n
 				continue
 			}
-			n += more
 		}
 		if err := d.cfg.Packs.PutLocator(ctx, org, seg, l); err != nil {
 			log.Printf("[vold] %s locator of segment %d (%s): %v; its blocks read through their recipes", m.key(), s, seg, err)
