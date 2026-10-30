@@ -80,7 +80,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
-import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
+import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { snapshotRefusal } from '../snapshotRefusal';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
@@ -3462,6 +3462,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // caller asked for.
     const capRefusal = createCapabilityRefusal(runtime, { gpus: raw.gpus, image: raw.image });
     if (capRefusal) return c.json(capRefusal.body, capRefusal.status);
+
+    // A cell's runner is managed: no template means the cell runner template,
+    // not the microVM default below (which cellTemplateRefusal would refuse).
+    const cellTpl = defaultCellTemplate(runtime, raw.template, raw.image);
+    if (cellTpl) raw.template = cellTpl;
 
     // Default template. No template (or the documented `pt-base` alias) means
     // "the default": a registered template of that name when this environment

@@ -2280,13 +2280,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [err, setErr]         = useState('');
   // Spawn modal is shared with /_admin (apps/web/shared/spawn-sandbox-modal.js).
   // Caller (this view) owns: visibility, the data the modal selects from
-  // (templates / regions / secrets), and what to do post-create (refresh +
+  // (templates / secrets), and what to do post-create (refresh +
   // toast). The form state, lifecycle knobs, and submit wiring live inside
   // the shared module so the two panels can't drift.
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [tpls,     setTpls]       = useState([]);
   const [tplsLoaded, setTplsLoaded] = useState(false);   // false while /v1/templates is in flight → modal shows "loading" vs "no templates"
-  const [regions,  setRegions]    = useState([]);
   const [secrets,  setSecrets]    = useState([]);
   const [volumes,  setVolumes]    = useState([]);
   const gpuEnabled = !!me?.features?.gpuEnabled;
@@ -2304,12 +2303,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const { sorted, sort, onSort } = useSorted(data.rows);
   if (!loading) remRows('sbx', sorted.length);   // so next load's skeleton matches this row count
 
-  // Load templates + regions + secrets once + on org switch. Independent GETs
+  // Load templates + secrets once + on org switch. Independent GETs
   // run in parallel — none blocks the others.
   useEffect(() => {
     setTplsLoaded(false);
     api.get('/v1/templates').then(rows => setTpls((rows || []).filter(t => t.state === 'ready'))).catch(() => {}).finally(() => setTplsLoaded(true));
-    api.get('/v1/regions').then(rows => setRegions(rows || [])).catch(() => {});
     // Org secrets, for the Secrets block in the New-sandbox drawer. `quiet`
     // because a control plane with no keyring 503s every route here — that is a
     // deployment state, not a page failure, and the block simply doesn't render.
@@ -2516,7 +2514,6 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     templates: tpls,
     templatesLoaded: tplsLoaded,
     runtimes,
-    regions,
     secrets,
     gpuEnabled,
     residentialProxyEnabled,
@@ -2539,13 +2536,14 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         STATES.map(s => h('option', { key: s, value: s }, s)),
       ),
       // Only shown once a second runtime exists: a filter with one choice is noise.
-      runtimes.length > 1 ? h(PlatinumSelect, {
+      // Planned runtimes have no sandboxes to filter for.
+      runtimes.filter(r => r.status !== 'planned').length > 1 ? h(PlatinumSelect, {
         value: runtimeFilter, onChange: e => setRuntimeFilter(e.target.value),
         className: 'input', style: { width: 'auto', minWidth: 130 },
         title: 'filter by runtime',
       },
         h('option', { value: 'all' }, 'all runtimes (cells are under Workers)'),
-        runtimes.map(r => h('option', { key: r.key, value: r.key }, r.label || r.key)),
+        runtimes.filter(r => r.status !== 'planned').map(r => h('option', { key: r.key, value: r.key }, (r.label || r.key) + (r.stage ? ` (${r.stage})` : ''))),
       ) : null,
       h('button', {
         onClick: () => setSpawnOpen(true), className: 'btn-primary whitespace-nowrap',
