@@ -1177,6 +1177,28 @@ async fn keys_typed_in_a_blip_still_arrive_without_reports() {
     let _ = done(h).await;
 }
 
+/// A key typed in the first moment of an outage that turned out long is
+/// never delivered when the window is back (the user typed into a frozen
+/// window, a while ago).
+#[tokio::test]
+async fn keys_typed_at_the_start_of_a_long_outage_never_arrive() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend([Mode::Held(0), Mode::Held(0)]);
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    *r.fake.connect_delay.lock().unwrap() = Duration::from_millis(3500);
+    r.ctl(0, Ctl::Cut).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    r.key(b"old").await;
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    r.no_key_within(Duration::from_millis(200)).await;
+    r.key(b"new").await;
+    assert_eq!(r.next().await, Ev::Key(1, b"new".to_vec()));
+    r.ctl(1, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
 /// The holder names the program's modes where the stream resumes: the
 /// terminal is put in them (a TUI that started while the window was away
 /// gets its mouse and alternate screen), and the mouse reaches it.

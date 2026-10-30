@@ -452,6 +452,8 @@ const LINK_POLL: Duration = Duration::from_millis(200);
 const PEEK_WAIT: Duration = Duration::from_millis(1500);
 /// A reconnect this long shows in the window title.
 const TITLE_AFTER: Duration = Duration::from_secs(1);
+/// Keys typed in a blip reach the box only if it is back within this.
+const HELD_FOR: Duration = Duration::from_secs(3);
 /// How often a window over a sleeping box looks whether it runs again.
 const ASLEEP_CHECK: Duration = Duration::from_secs(30);
 /// A machine that stopped under a live shell (a restart, a resize) is
@@ -1157,6 +1159,11 @@ impl<R: Remote> Session<'_, R> {
         macro_rules! ready {
             ($self:ident) => {{
                 $self.trace(&format!("ready at {:?} (stream {:?}, modes {})", reveal.offset(), reveal.total(), reveal.modes().map(|m| m.encode()).unwrap_or_default()));
+                // Keys kept through a blip go only if the blip stayed one: a
+                // window back long after they were typed types nothing old.
+                if *ever_ready && $self.down_since.is_some_and(|t| t.elapsed() > HELD_FOR) {
+                    $self.held.clear();
+                }
                 *ever_ready = true;
                 *attempt = 0;
                 $self.slow_at = None;
