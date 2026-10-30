@@ -13,6 +13,7 @@ import { ingestNetUsage, sampleEgressBilling } from './egressMetering';
 import { residentialGrants } from './residentialGrants';
 import { decodeEventCursor, listBillingEvents } from './billingEvents';
 import { normalizeNetwork } from './api/network';
+import { applyCreditAdjustment } from './credits';
 
 const ACTOR = 'residentialProxy.int';
 const MIB = 1024 * 1024;
@@ -42,6 +43,12 @@ beforeAll(async () => {
   BROKE = await makeOrg(pg);
   await makeCreditAccount(pg, ORG, 100_000_000);
   await makeCreditAccount(pg, BROKE, 0);
+  // The proxy is for orgs that have paid real money (residentialGrants.ts), so
+  // ORG bought its credit; residentialProxy.paid.int.test.ts covers the rest.
+  await applyCreditAdjustment({
+    orgId: ORG, amountMicros: 10_000_000, cashDeltaCents: 1000, type: 'purchase',
+    idempotencyKey: `purchase:resi-int:${ORG}`, actorType: 'stripe',
+  });
   TPL = await makeTemplate(pg);
   await makeHost(pg, { id: HOST });
   await makeHost(pg, { id: OTHER });

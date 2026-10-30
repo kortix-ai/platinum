@@ -20,7 +20,7 @@
 // Run: `bun test src/config.validate.test.ts`
 import { test, expect, describe } from 'bun:test';
 import {
-  REGISTRY, K, configValidationError, cfgJson, cfgNumber, cfgString, isBillingPolicyKey,
+  REGISTRY, K, ORG_OVERRIDE_PATCH_FIELDS, configValidationError, cfgJson, cfgNumber, cfgString, isBillingPolicyKey,
   validateCreditPacks, validateCustomAmount, validateOrgIdList, validateMicrosPrice,
   validateTierLadder, validateTierMode,
 } from './config';
@@ -151,6 +151,17 @@ describe('limits.org_overrides product grants', () => {
 
   test('fields a retired product left behind are still accepted as stored', () => {
     ok(K.ORG_OVERRIDES, { org_a: { sharedVolumes: true, localVolumeMaxCount: 3 } });
+  });
+
+  // residentialGrants.ts reads anything but a boolean as "no override", so a
+  // number here would look applied and change nothing.
+  test('the residential proxy grant is a boolean and nothing else, and patchable', () => {
+    ok(K.ORG_OVERRIDES, { org_a: { residentialProxy: true } });
+    ok(K.ORG_OVERRIDES, { org_a: { residentialProxy: false, tier: 'pro' } });
+    for (const badValue of [1, 0, 'true', null, {}, []]) {
+      expect(bad(K.ORG_OVERRIDES, { org_a: { residentialProxy: badValue } })).toContain('residentialProxy must be a boolean');
+    }
+    expect(ORG_OVERRIDE_PATCH_FIELDS.has('residentialProxy')).toBe(true);
   });
 });
 

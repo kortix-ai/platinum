@@ -62,6 +62,14 @@ export class ResidentialProxyUnavailable extends Error {
   constructor() { super('residential proxies are not available on this deployment'); }
 }
 
+/** The org has not paid real money yet (residentialGrants.ts residentialProxyPaidFor). Answered 402. */
+export class ResidentialProxyRequiresPayment extends Error {
+  readonly code = 'residential_proxy_requires_payment';
+  constructor() {
+    super('the residential proxy is available once your organization has bought credits; trial and promotional credit do not count. Buy credits on the billing page, then try again');
+  }
+}
+
 /** A provider credential is configured for this deployment. */
 export function residentialProxyConfigured(): boolean {
   return !!provider()?.configured();

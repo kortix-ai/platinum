@@ -20,8 +20,8 @@ import {
   lockSandboxPolicy, PolicyCapError, PolicyLockBusyError, policyCapCode,
   type NetworkPolicy,
 } from './network';
-import { ResidentialProxyUnavailable } from '../residentialProxy';
-import { residentialProxyEnabled } from '../residentialGrants';
+import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
+import { residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
@@ -3315,6 +3315,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // operator kill-switch applies after all.
     if (createDisabled) {
       return c.json({ error: 'sandbox creation is temporarily disabled', code: 'creation_disabled' }, 503);
+    }
+    // The residential proxy is for orgs that have paid (residentialGrants.ts
+    // explains why a trial balance is not enough). After the replay, like the
+    // credit gate, so a retry of a create that already succeeded gets its
+    // sandbox; before the inline build, capacity and the row, so a refusal
+    // costs nothing. No admin exemption: the host's grant re-check asks the same
+    // question of the sandbox's org, so a box an admin made here for an org that
+    // has not paid would only fail its web connections later.
+    if (netPolicy?.residential && !(await residentialProxyPaidFor(auth.orgId))) {
+      const e = new ResidentialProxyRequiresPayment();
+      return c.json({ error: e.message, code: e.code }, 402);
     }
 
     // ── org secrets, attached in the same request that creates the box ───────
@@ -6631,6 +6642,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         return c.json({ id, backup_state: 'pending', root_volume: true, command_id: cmdId });
       }
     }
+    // Prepaid-credit gate, as fork and clone have: a rootfs backup tars the
+    // disk and uploads a new object to S3. Placed AFTER the root-volume branch
+    // on purpose. That branch only commits early a disk that commits
+    // continuously anyway, so it adds no stored bytes the box was not about to
+    // add, and commits from running sandboxes are the volume write the volume
+    // gate deliberately leaves open (api/volumes.ts volumeSpendGate). Gated on
+    // the sandbox's org; admin exempt, like fork.
+    const backupGate = auth.role !== 'admin' && await creditGateBlockReason(sbx.orgId);
+    if (backupGate === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (backupGate === 'org_suspended') return suspendedResponse(c, sbx.orgId);
+    if (backupGate === 'insufficient_credits') {
+      return c.json({ error: 'insufficient credits — add credits to back up sandboxes', code: 'insufficient_credits' }, 402);
+    }
     // Atomic claim — the previous "read-then-write" was a race: two clients
     // POSTing /backup at the same time could both see backupState=null on
     // their read, both write 'pending', and both queue a hostCommand. The
@@ -8059,6 +8085,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     };
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // Prepaid-credit gate, as fork and clone have. A user snapshot bills its
+    // bytes by the hour until it is deleted (snapshotMetering.ts), and the
+    // sandbox it is taken from is a RUNNING one: an org at $0 inside the
+    // reaper's grace window could otherwise keep adding stored bytes, billed
+    // long after the reaper stops its boxes, for that whole hour. Gated on the
+    // sandbox's org, which the snapshot bills; admin exempt, like fork.
+    const snapGate = auth.role !== 'admin' && await creditGateBlockReason(sbx.orgId);
+    if (snapGate === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (snapGate === 'org_suspended') return suspendedResponse(c, sbx.orgId);
+    if (snapGate === 'insufficient_credits') {
+      return c.json({ error: 'insufficient credits — add credits to snapshot sandboxes', code: 'insufficient_credits' }, 402);
+    }
     if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
       return err(c, 409, 'root_volume', 'a memory snapshot is not available for a sandbox whose root disk is a volume: fork it (POST /fork) or fork its root volume');
     }
@@ -9423,6 +9463,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (policy.residential && !residentialProxyEnabled()) {
       const e = new ResidentialProxyUnavailable();
       return c.json({ error: e.message, code: e.code }, 400);
+    }
+    // Same paid-org rule as create, asked of the SANDBOX's org: that is the org
+    // the host's grant re-check asks about. A missing or deleted row falls
+    // through to applyNetworkPolicy's own 404.
+    if (policy.residential) {
+      const { sbx } = await loadSbxLite(c);
+      if (sbx && !sbx.deletedAt && !(await residentialProxyPaidFor(sbx.orgId))) {
+        const e = new ResidentialProxyRequiresPayment();
+        return c.json({ error: e.message, code: e.code }, 402);
+      }
     }
     const res = await applyNetworkPolicy(c, id, policy);
     if (!res.ok) return res.response;

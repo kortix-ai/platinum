@@ -27,6 +27,7 @@ Usage debits the org balance. At **balance ≤ 0**:
 |---|---|
 | New compute — create, start, resume, restore, restore-from-backup, clone, fork | `402 insufficient_credits` |
 | New volume data — create, fork, write, upload, copy | `402 insufficient_credits`; reading and deleting volumes still work |
+| New sandbox copies — memory snapshot, backup | `402 insufficient_credits`; a sandbox that boots from a volume can still save its root disk with `/backup` |
 | Running sandboxes | 60-minute grace period; then auto-**stopped** (never deleted) |
 | Stopped sandboxes | Platinum keeps the disk. After the balance is positive, call `/start` or `/resume`. Credits alone do not restart them. |
 | Preview URLs | Traffic to an exposed port does not restart a stopped sandbox |
