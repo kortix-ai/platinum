@@ -53,12 +53,14 @@ package main
 // ipc_lock). Dev has no GPU host, so the uid path there is unproven for VFIO.
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const chUIDEnv = "PT_CH_UID"
@@ -250,4 +252,67 @@ func chownJailForCH(jailDir string) {
 		return
 	}
 	chownTreeForCH(jailDir)
+}
+
+// chLaunchOwner is the uid/gid a launch with these args runs CH as when it was
+// not given a uid of its own (PT_CH_UID_PER_VM): the PT_CH_UID user, or uid 0
+// for a VFIO launch (CAP_IPC_LOCK, see chPrivDropPrefixAs), a capability drop
+// without a user, or no drop at all.
+func chLaunchOwner(chArgs []string) (uid, gid int) {
+	if len(chKeepCaps(chArgs)) == 0 {
+		if uid, gid, ok := chUIDForDrop(); ok {
+			return uid, gid
+		}
+	}
+	return 0, 0
+}
+
+// chScratchForLaunch hands the sandbox's scratch file to the user the launch
+// with chArgs runs CH as, right before it starts, and makes sure that user can
+// reach it. The file lives outside the jail, in a root-owned 0700 dir, and is
+// kept across stops, so it carries whoever opened it last: a file made under a
+// uid 0 CH (before PT_CH_UID was set) is root 0600, and the dir is closed to
+// platinum-vmm, so the first boot after the flag landed died with EACCES on
+// every attempt (node-5, 2026-10-30). The reverse holds as well: a capability-
+// free uid 0 CH cannot open a platinum-vmm 0600 file after the flag is removed.
+//
+// The dir stays root-owned. A non-root CH gets traverse through the dir's group,
+// set to that user's primary gid (0710). A launch with a uid of its own is
+// handled by chPerVMPrepareLaunch (a file chown and an ACL entry per uid).
+func chScratchForLaunch(sandboxID string, chArgs []string) error {
+	if chPerVMEnabled() && len(chKeepCaps(chArgs)) == 0 {
+		return nil
+	}
+	if !scratchIDRe.MatchString(sandboxID) {
+		return nil
+	}
+	sp := scratchPath(sandboxID)
+	if !chArgsNamePath(chArgs, sp) {
+		return nil
+	}
+	uid, gid := chLaunchOwner(chArgs)
+	if err := chLchown(sp, uid, gid); err != nil {
+		return fmt.Errorf("scratch disk %s: %w", sp, err)
+	}
+	if uid == 0 {
+		return nil // the dir's owner: rwx without any capability
+	}
+	dir := filepath.Dir(sp)
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("scratch dir %s: %w", dir, err)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Gid) != gid {
+		if err := chLchown(dir, -1, gid); err != nil {
+			return fmt.Errorf("scratch dir %s: %w", dir, err)
+		}
+	}
+	// With POSIX ACL entries (left by PT_CH_UID_PER_VM) the group bits are the
+	// mask; adding x there keeps every per-uid traverse entry working.
+	if mode := fi.Mode().Perm(); mode&0o010 == 0 {
+		if err := os.Chmod(dir, mode|0o010); err != nil {
+			return fmt.Errorf("scratch dir %s: %w", dir, err)
+		}
+	}
+	return nil
 }

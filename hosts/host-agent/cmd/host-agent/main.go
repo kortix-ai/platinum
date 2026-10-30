@@ -2928,6 +2928,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// have a retry left; the handler publishes the authoritative final state.
 		setBootRetrying(p.SandboxID, true)
 		for attempt := 1; attempt <= guestBootAttempts; attempt++ {
+			chLogOff := chLogSize(jailDirFor(p.SandboxID))
 			ip, err = startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, p.Egress)
 			log.Printf("[perf] %s startVM=%dms (attempt %d/%d)", p.SandboxID, time.Since(t0).Milliseconds(), attempt, guestBootAttempts)
 			if err != nil {
@@ -2959,6 +2960,14 @@ func handle(ctx context.Context, c hostCommand) {
 					bootDiag = diagnoseGuestBootFailure(v.jailDir)
 				}
 				vmsMu.Unlock()
+			}
+			// CH refused a host file (a disk's owner or mode): every relaunch on
+			// the same inputs dies the same way, so stop here and say why.
+			if denied := chLaunchDenied(jailDirFor(p.SandboxID), chLogOff); denied != "" {
+				bootDiag = denied
+				stopVM(p.SandboxID)
+				log.Printf("[host-agent] %s %s — not relaunching (attempt %d/%d)", p.SandboxID, denied, attempt, guestBootAttempts)
+				break
 			}
 			// Not ready: tear the whole VM down (frees CH+TAP+IP) so the
 			// next attempt starts from a clean slate. On the last attempt this is

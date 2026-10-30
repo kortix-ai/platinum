@@ -239,6 +239,10 @@ func launchCHAs(sandboxID string, cpu, ramMb int, chArgs []string, id *chVMIdent
 	// uid numbers is corrected before CH touches it. A no-op when the flag is unset.
 	if id == nil {
 		chownJailForCH(jailDirFor(sandboxID))
+		// The scratch disk is outside the jail and kept across stops.
+		if err := chScratchForLaunch(sandboxID, chArgs); err != nil {
+			log.Printf("[scratch] %s: hand to the CH user: %v", sandboxID, err)
+		}
 	}
 	// chBinary, or chBinary behind the PT_CH_PRIVDROP setpriv drop (ch_privdrop.go).
 	exe := chExecArgvAs(chArgs, id)
