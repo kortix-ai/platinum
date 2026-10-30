@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -277,6 +278,17 @@ func main() {
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
+	// The host asks agent_info right after a boot's first ping, and its answer
+	// carries a sha256 of this binary (~15 MB, ~8 ms in a 2-vCPU guest) that is
+	// computed once, on first use. With a spare CPU, start it now, beside the
+	// boot work below, so the create's completion does not wait for it; a
+	// 1-vCPU guest starts it once the listener is up instead, so it never
+	// competes with the path to that listener.
+	hashEarly := runtime.NumCPU() > 1
+	if hashEarly {
+		go currentAgentImageSHA256()
+	}
+
 	// An agent_upgrade re-execs THIS pid with PT_AGENT_HANDOFF pointing at a
 	// state file. On that path the guest is already configured — modules
 	// loaded, eth0 up — and the vsock listener is an
@@ -293,6 +305,9 @@ func main() {
 		l = coldListen()
 	}
 	defer l.Close()
+	if !hashEarly {
+		go currentAgentImageSHA256()
+	}
 
 	// Retention sweep for exited managed processes. Deliberately not tied to
 	// any connection: records must expire whether or not anyone is still
