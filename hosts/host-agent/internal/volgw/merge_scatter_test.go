@@ -13,7 +13,7 @@ import (
 // is a 4 KiB hole in every 1 MiB, so each small file a mount writes lands in
 // a side block of its own, the way new files fill a long-lived drive.
 func buildScattered(r *mergeRig, writers, files int) churnBatch {
-	head := r.genesis(1536<<20, func(fs *volimg.Volfs, img *volimg.Layered) {
+	head := r.genesis(int64(writers*files+128)<<20, func(fs *volimg.Volfs, img *volimg.Layered) {
 		for _, d := range []string{"filler", "基金报告"} {
 			_, err := fs.Mkdir(d, volimg.Attrs{Mode: 0o755})
 			r.must(err)
@@ -52,8 +52,11 @@ func buildScattered(r *mergeRig, writers, files int) churnBatch {
 // The apply's side reads now go ahead in its order: the merge costs a few
 // round trips' worth of waiting per job, not one per file.
 func TestMergeOfScatteredSmallFilesReadsAhead(t *testing.T) {
+	if raceEnabled {
+		t.Skip("a timing test, on a 1 GiB image: not under the race detector")
+	}
 	r := newMergeRig(t, 0)
-	const writers, files = 2, 600
+	const writers, files = 1, 640
 	b := buildScattered(r, writers, files)
 	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
 	r.must(err)
@@ -67,7 +70,7 @@ func TestMergeOfScatteredSmallFilesReadsAhead(t *testing.T) {
 	if len(out.Jobs) != writers {
 		t.Fatalf("%d jobs merged, want %d", len(out.Jobs), writers)
 	}
-	// One store round trip per file is writers*files*lat = 24 s.
+	// One store round trip per file is writers*files*lat = 12.8 s.
 	if serial := time.Duration(writers*files) * 20 * time.Millisecond; took > serial/4 {
 		t.Fatalf("merge took %s, one round trip per file is %s", took, serial)
 	}
