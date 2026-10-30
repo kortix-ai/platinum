@@ -141,13 +141,21 @@ fn spawn_stdin(tx: mpsc::Sender<Input>, stop: Arc<AtomicBool>) {
             let mut buf = vec![0u8; 64 * 1024];
             while !stop.load(Ordering::SeqCst) {
                 let mut p = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+                let (mono, wall) = (Instant::now(), std::time::SystemTime::now());
                 // SAFETY: one valid pollfd.
                 let r = unsafe { libc::poll(&mut p, 1, 200) };
+                // The poll came back far later than it could: this process was
+                // stopped (or the machine asleep), and what is there now was
+                // typed into a frozen window. It is read and dropped.
+                let stale = ptxp_api::wake::jumped(mono.elapsed(), std::time::SystemTime::now().duration_since(wall).ok(), Duration::from_millis(200)).is_some();
                 if r == 0 || (r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)) {
                     continue;
                 }
                 // SAFETY: buf is valid for its length.
                 let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 && stale {
+                    continue;
+                }
                 if n > 0 {
                     if tx.blocking_send(Input::Data(Bytes::copy_from_slice(&buf[..n as usize]))).is_err() {
                         return;
@@ -1255,6 +1263,10 @@ impl<R: Remote> Session<'_, R> {
             ran_at = Instant::now();
             tokio::select! {
                 m = ws.next() => {
+                    // Whatever woke the loop first after a stop, it is a resume.
+                    if ran_at.elapsed() > STALLED {
+                        return self.resumed(ran_at);
+                    }
                     last_rx = Instant::now();
                     let data: Bytes = match m {
                         Some(Ok(Message::Binary(d))) => d,
@@ -1392,6 +1404,9 @@ impl<R: Remote> Session<'_, R> {
                 // This computer slept: this connection is from before, and
                 // its far end, the NAT or the Wi-Fi forgot it. Redial now.
                 _ = woke(&mut self.wakes) => {
+                    if ran_at.elapsed() > STALLED {
+                        return self.resumed(ran_at);
+                    }
                     self.trace("woke: dropping the connection from before");
                     return End::Dropped;
                 }
@@ -1420,6 +1435,9 @@ impl<R: Remote> Session<'_, R> {
                     }
                 }
                 _ = ping.tick() => {
+                    if ran_at.elapsed() > STALLED {
+                        return self.resumed(ran_at);
+                    }
                     let dead = if pong_seen { tune.dead } else { tune.dead_unproven };
                     if last_rx.elapsed() > dead {
                         self.trace(&format!("dead: nothing for {} ms", last_rx.elapsed().as_millis()));
