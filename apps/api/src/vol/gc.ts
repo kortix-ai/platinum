@@ -14,6 +14,7 @@ import { reconcileDriveSync } from './driveSync';
 import { compactDriveLog } from './driveLog';
 import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { createHash, randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { db, sql as rawSql } from '../db/client';
@@ -615,7 +616,7 @@ export function setSweepDbRetryWaits(ms: number[]): void { dbRetryWaitMs = ms; }
 async function dbRetry<T>(what: string, fn: () => Promise<T>): Promise<T> {
   for (let i = 0; ; i++) {
     try { return await fn(); } catch (e: any) {
-      if (i >= dbRetryWaitMs.length || !(isInfrastructureDbError(e) || connectionReset(e))) throw e;
+      if (stopRequested || i >= dbRetryWaitMs.length || !(isInfrastructureDbError(e) || connectionReset(e))) throw e;
       console.warn(`[vol-gc] sweep ${what}: ${e?.message ?? e}; retrying`);
       await pause(dbRetryWaitMs[i]!);
     }
@@ -903,6 +904,8 @@ let stopRequested = false;
 let wakeStop: () => void = () => {};
 let stopped = new Promise<void>((r) => { wakeStop = r; });
 let activeRun: Promise<unknown> | null = null;
+/** Lets the running sweep's lease go now and records it interrupted (set while a run holds the lease). */
+let releaseActive: (() => Promise<void>) | null = null;
 
 /** Sleep `ms`, or less once a stop is requested. */
 const pause = (ms: number) => Promise.race([Bun.sleep(ms), stopped]);
@@ -918,7 +921,14 @@ export async function stopBlockSweep(timeoutMs = 15_000): Promise<boolean> {
   const run = activeRun;
   if (!run) return true;
   const done = await Promise.race([run.then(() => true, () => true), Bun.sleep(timeoutMs).then(() => false)]);
-  if (!done) console.warn(`[vol-gc] sweep did not stop within ${timeoutMs} ms of shutdown; its lease lapses on its own`);
+  if (!done) {
+    // Still in a read (a slow statement or object): it starts no further
+    // batch of deletes, and the process is about to exit, so its lease goes
+    // now rather than lapsing 15 min later (prod 2026-10-30 19:27, a deploy).
+    // Every finished shard is already saved.
+    await releaseActive?.().catch(() => {});
+    console.warn(`[vol-gc] sweep did not stop within ${timeoutMs} ms of shutdown; its lease is released and the run recorded interrupted`);
+  }
   return done;
 }
 
@@ -944,6 +954,7 @@ function leaseKeeper(holder: string) {
   let lost: string | null = null;
   let renewing = false;
   let stalled = false;
+  let beatWritten = 0;
   const leaseMs = () => SWEEP_LEASE_S * 1000;
   const t = setInterval(async () => {
     if (renewing || lost) return;
@@ -957,8 +968,17 @@ function leaseKeeper(holder: string) {
     try {
       // Bounded: a renewal that never settles must not stop every later one.
       const ok = await Promise.race([leaseRequest(holder), Bun.sleep(leaseMs() / 4).then(() => { throw new Error('timed out'); })]);
-      if (ok) renewedAt = Date.now();
-      else {
+      if (ok) {
+        renewedAt = Date.now();
+        // The run's last progress, for the alert: a big org's walk and shards
+        // take days, and "no completed run for a day and a half" alone paged
+        // on a sweep that was advancing (2026-10-31). Best effort.
+        if (lastBeat > beatWritten) {
+          const at = lastBeat;
+          await rawSql`UPDATE region_state SET value = value || jsonb_build_object('progressAt', ${at}::bigint)
+                        WHERE key = ${SWEEP_STATE}`.then(() => { beatWritten = at; }, () => {});
+        }
+      } else {
         lost = 'sweep lease lost to another control plane';
         console.error(`[vol-gc] ALERT sweep: ${lost}`);
       }
@@ -976,6 +996,8 @@ function leaseKeeper(holder: string) {
       lastBeat = Date.now();
     },
     stop: () => clearInterval(t),
+    /** Stop renewing: the lease is being let go. */
+    release: () => { clearInterval(t); lost = lost ?? 'sweep lease released'; },
   };
 }
 
@@ -1001,6 +1023,16 @@ async function blockSweepRun(opts: { dryRun?: boolean; infraRetryWaitMs?: number
   const startedAt = Date.now();
   let complete = false;
   let interrupted = false;
+  let released = false;
+  if (lease) {
+    releaseActive = async () => {
+      if (released) return;
+      released = true;
+      lease.release();
+      await rawSql`DELETE FROM leader_lease WHERE scope = ${SWEEP_SCOPE} AND holder = ${holder}`;
+      await markLoop(SWEEP_STATE, { lastRunAt: startedAt, interruptedAt: Date.now() });
+    };
+  }
   try {
     if (!opts.dryRun) await markLoop(SWEEP_STATE, { lastRunAt: startedAt });
     const orgs = await dbRetry('sweep orgs', () => rawSql<{ org: string }[]>`
@@ -1009,12 +1041,18 @@ async function blockSweepRun(opts: { dryRun?: boolean; infraRetryWaitMs?: number
     let lost = false;
     let lostWhy = '';
     let infraRetries = 0;
+    let round = 0;
     while (pending.length && !lost) {
       const next: string[] = [];
       const retry: string[] = [];
+      // Sliced in the first round only, so every org gets its turn early.
+      // After that a paused org runs to its end: each call walks the org's
+      // roots again, and a 9,841-volume org sliced every round spent its
+      // turns re-walking (prod 2026-10-30).
+      const sliceMs = round++ === 0 ? ORG_SLICE_MS : undefined;
       for (const org of pending) {
         try { lease?.alive(); } catch (e: any) { lost = true; lostWhy = e?.message ?? String(e); break; }
-        const r = await sweepOrg(org, { dryRun: opts.dryRun, alive: lease?.alive, sliceMs: ORG_SLICE_MS });
+        const r = await sweepOrg(org, { dryRun: opts.dryRun, alive: lease?.alive, sliceMs });
         // Stopped for a deploy: not the org's fault, and its finished shards are saved.
         if (stopRequested && !r.ran) { lost = true; lostWhy = SHUTDOWN_REASON; break; }
         if (r.paused) { next.push(org); continue; }
@@ -1056,12 +1094,13 @@ async function blockSweepRun(opts: { dryRun?: boolean; infraRetryWaitMs?: number
     }
   } finally {
     lease?.stop();
+    releaseActive = null;
     if (!opts.dryRun) {
       if (complete) {
         const aborted = out.filter((r) => r.reason?.startsWith('aborted')).map((r) => r.org);
         await markLoop(SWEEP_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), orgs: out.length, abortedOrgs: aborted.slice(0, 50), abortedCount: aborted.length })
           .catch((e) => console.warn(`[vol-gc] sweep state: ${e?.message ?? e}`));
-      } else if (interrupted) {
+      } else if (interrupted && !released) {
         await markLoop(SWEEP_STATE, { lastRunAt: startedAt, interruptedAt: Date.now() })
           .catch((e) => console.warn(`[vol-gc] sweep state: ${e?.message ?? e}`));
       }
@@ -1088,7 +1127,7 @@ async function waitHoldingLease(ms: number, alive?: () => void): Promise<boolean
 export const SWEEP_STATE = 'vol.gc.block_sweep';
 export const RETENTION_STATE = 'vol.gc.retention';
 const PARKED_STALE_STATE = 'vol.gc.merge_parked_stale';
-export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; interruptedAt?: number; abortedCount?: number; abortedOrgs?: string[]; orgs?: number; failedCount?: number; failedVolumes?: string[] };
+export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; interruptedAt?: number; progressAt?: number; abortedCount?: number; abortedOrgs?: string[]; orgs?: number; failedCount?: number; failedVolumes?: string[] };
 
 export async function readLoop(key: string): Promise<LoopState> {
   const [row] = await db.select().from(regionState).where(eq(regionState.key, key)).limit(1);
@@ -1358,14 +1397,37 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   every(10 * 60_000, 'sweep-bills', async () => {
     await retryPendingSweepBills().catch((e) => console.warn(`[vol-gc] pending sweep bills: ${e?.message ?? e}`));
   });
+  // Out of process where its unit is installed (platinum-vol-sweep.timer):
+  // a deploy restarts this process many times a day and cannot stop it there.
+  if (blockSweepOutOfProcess()) {
+    console.log(`[vol-gc] the block sweep runs out of process (${VOL_SWEEP_UNIT}); not scheduled on this control plane`);
+    return;
+  }
   // Checked every two minutes: a run a deploy stopped is resumed on the next
   // control plane's first ticks, not ten minutes or an hour later.
-  every(2 * 60_000, 'block-sweep', async () => {
-    if (stopRequested) return;
-    const st = await readLoop(SWEEP_STATE);
-    if (!loopDue(st, Date.now(), DAY, sweepRetryMs(st))) return;
-    await runBlockSweep();
-  });
+  every(2 * 60_000, 'block-sweep', runBlockSweepIfDue);
+}
+
+/**
+ * The block sweep's own unit on the control-plane box (infra/systemd,
+ * installed by deploy-bundle.sh). A big org's sweep runs for days, longer than
+ * the control plane stays up between deploys (prod 2026-10-30: ~12 restarts),
+ * and every in-process restart redid that org's walk. Where the unit is
+ * installed it runs the sweep (scripts/vol-sweep.ts) and the control plane
+ * does not; a box without it (a laptop, a self-hosted install) keeps the
+ * in-process tick. Single holder either way: the sweep lease.
+ */
+export const VOL_SWEEP_UNIT = '/etc/systemd/system/platinum-vol-sweep.timer';
+export function blockSweepOutOfProcess(unit = VOL_SWEEP_UNIT): boolean {
+  try { return existsSync(unit); } catch { return false; }
+}
+
+/** One run of the block sweep if one is due (region_state), else nothing. */
+export async function runBlockSweepIfDue(): Promise<OrgSweepResult[] | null> {
+  if (stopRequested) return null;
+  const st = await readLoop(SWEEP_STATE);
+  if (!loopDue(st, Date.now(), DAY, sweepRetryMs(st))) return null;
+  return runBlockSweep();
 }
 
 // ── claiming an expired commit (restore, fork, tag) ───────────────────────

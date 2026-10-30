@@ -396,6 +396,18 @@ install -m 0644 /opt/platinum/infra/systemd/platinum-cas-gc.service \
   /opt/platinum/infra/systemd/platinum-cas-gc-alert.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now platinum-cas-gc.timer
+
+# The volume block sweep runs as its own unit too: a big org's run lasts days
+# and the control plane is redeployed many times a day (prod 2026-10-30), so
+# in-process it never completed. The control plane does not schedule the sweep
+# where this timer is installed (apps/api/src/vol/gc.ts blockSweepOutOfProcess).
+# Installed before the swap: the new colour sees the timer at boot. A run in
+# progress is not restarted by this; its next start picks up the new code.
+install -m 0644 /opt/platinum/infra/systemd/platinum-vol-sweep.service \
+  /opt/platinum/infra/systemd/platinum-vol-sweep.timer \
+  /opt/platinum/infra/systemd/platinum-vol-sweep-alert.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now platinum-vol-sweep.timer
 EOF
 T_INSTALL=$(since "$t")
 log "$CP_HOST: install ${T_INSTALL}s"
