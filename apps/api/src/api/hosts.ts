@@ -67,7 +67,7 @@ import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, VOL_SAVE_MAX } from '../vol/hostApi';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { markUnflushedOnDelete } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 
@@ -2877,6 +2877,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Lazy: several hosts.ts unit tests mock db/client without dbControl.
     const { releasePreviousAgentClaims } = await import('../hostCommandReaper');
     const { retried, failed } = await releasePreviousAgentClaims(id);
+    // A merge failed here still holds its jobs (and the volume's FIFO): send
+    // them on now, as the heartbeat's dead-agent check would have.
+    await afterVolCommandsDiedWithAgent(id, failed);
     if (retried.length + failed.length) {
       console.warn(`[hosts] ${id}: the restarted agent released ${retried.length + failed.length} claim(s) its predecessor never finished: ` +
         `${retried.length} re-queued, ${failed.length} failed (${[...retried, ...failed].map((r) => r.op).join(', ')})`);

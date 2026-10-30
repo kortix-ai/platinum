@@ -171,6 +171,12 @@ const POLICIES: Record<string, OpPolicy> = {
   // A drive mount applying another writer's change log entries (vol/driveLog.ts).
   // Advisory: the next append, or volume.sync, covers one that never ran.
   'volume.logapply':              { visibilityTimeoutS: 120,  maxAttempts: 2 },
+  // A merge is not re-queued as sent: its payload pins the head it merges
+  // onto, and a second attempt would also have the visibility reaper re-run a
+  // merge past its deadline on the same deadline instead of failing it so the
+  // next dispatch doubles it (mergeVisibilityTimeoutS). One that died with the
+  // agent is failed, and its jobs go straight back to the FIFO
+  // (vol/hostApi.ts afterVolCommandsDiedWithAgent).
   'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
   'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
   'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },

@@ -873,7 +873,22 @@ export async function failVolCommandsOfDeadAgent(hostId: string, held: string[])
     console.warn(`[hosts] fail commands of the previous agent on ${hostId}: ${e?.message ?? e}`);
     return;
   }
+  await afterVolCommandsDiedWithAgent(hostId, dead);
+}
+
+/**
+ * What waits on volume commands an earlier agent process held goes on now:
+ * a merge's jobs go back to the FIFO and the next batch is sent (an outage,
+ * nobody charged), a sync is sent again, a sub_path image is derived again.
+ * Shared by the heartbeat's held-command check above and the restarted
+ * agent's release-claims (hostCommandReaper.ts releasePreviousAgentClaims),
+ * which fails these rows first, before the agent's first poll. Left to the
+ * minute merge reaper instead, a merge's jobs stayed running under a failed
+ * command and held the volume's FIFO for up to 90 s.
+ */
+export async function afterVolCommandsDiedWithAgent(hostId: string, dead: Array<{ id: string; op: string; payload: any }>): Promise<void> {
   for (const c of dead) {
+    if (!DIES_WITH_AGENT.includes(c.op)) continue;
     const p = (c.payload ?? {}) as any;
     try {
       if (c.op === 'volume.gateway.merge') await onMergeCommandFailed(c.id, AGENT_RESTARTED, { retryable: true, code: 'unavailable' });
