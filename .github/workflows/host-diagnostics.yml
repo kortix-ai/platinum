@@ -305,8 +305,14 @@ jobs:
             [ -z "$v" ] || database_url=$v
           done
           [ -n "$database_url" ] || { echo 'DATABASE_URL is unavailable'; exit 1; }
-          # PlanetScale wants a verified chain; psql looks for ~/.postgresql/root.crt.
-          [ -n "${PGSSLROOTCERT:-}" ] || [ -f ~/.postgresql/root.crt ] || export PGSSLROOTCERT=system
+          # A verify-* URL (PlanetScale) needs a root: ~/.postgresql/root.crt if
+          # there is one, else the system roots (us-cp has none). Only then:
+          # sslrootcert=system makes libpq 16+ verify the host name, which the
+          # Dev CP's local Postgres on 127.0.0.1 fails.
+          case "$database_url" in
+            *sslmode=verify-*)
+              [ -n "${PGSSLROOTCERT:-}" ] || [ -f ~/.postgresql/root.crt ] || export PGSSLROOTCERT=system ;;
+          esac
           psql "$database_url" -X -v ON_ERROR_STOP=1 -P pager=off -c \
             "select id, public_ip, region, zone, state, secret_policy_v, last_heartbeat, agent_version, proxy_reachable,
                     cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
