@@ -2100,10 +2100,11 @@ async fn move_cmd(g: &Global, path: &str, box_name: Option<&str>, worktrees: boo
         if sessions {
             for s in carry_sessions(&c, &b, &moved, &ui).await {
                 if let Some(r) = rows.iter_mut().find(|r| r["dest"].as_str().is_some_and(|d| s.box_cwd == d || s.box_cwd.starts_with(&format!("{d}/")))) {
-                    if !r["sessions"].is_array() {
-                        r["sessions"] = json!([]);
+                    if let Some(a) = r["sessions"].as_array_mut() {
+                        a.push(json!(s));
+                    } else {
+                        r["sessions"] = json!([s]);
                     }
-                    r["sessions"].as_array_mut().map(|a| a.push(json!(s)));
                 }
             }
         }

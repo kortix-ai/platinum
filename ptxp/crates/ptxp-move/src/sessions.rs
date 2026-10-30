@@ -202,7 +202,7 @@ pub fn codex(home: &Path, moves: &[Moved], now_ms: u64) -> Option<Session> {
             }
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
     for (_, p) in found {
         let Some(cwd) = recorded_cwd(&p) else { continue };
         let Some(box_cwd) = moves.iter().find_map(|m| m.map(&cwd)) else { continue };
