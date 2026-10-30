@@ -154,6 +154,10 @@ fn spawn_stdin(tx: mpsc::Sender<Input>, stop: Arc<AtomicBool>) {
                 // SAFETY: buf is valid for its length.
                 let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
                 if n > 0 && stale {
+                    // All of it: the terminal hands a backlog over in pieces.
+                    let mut q = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+                    // SAFETY: one valid pollfd; buf is valid for its length.
+                    while unsafe { libc::poll(&mut q, 1, 50) } > 0 && unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
                     continue;
                 }
                 if n > 0 {
