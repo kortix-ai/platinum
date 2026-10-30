@@ -340,11 +340,13 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       return { status: 409, body: { error: 'this commit must carry its file index', code: 'index_required' } };
     }
     const meta = verifyInlineMeta(b.meta, b);
-    // The same per-volume slots as the /v1 file writers (writeSlots.ts): a
-    // submit ends on the volume row lock, and past the cap it waits here, in
-    // memory, instead of holding a pooled connection in the lock queue. Prod
+    // Per-volume slots like the /v1 file writers' (writeSlots.ts): a submit
+    // ends on the volume row lock, and past the cap it waits here, in memory,
+    // instead of holding a pooled connection in the lock queue. Prod
     // 2026-10-30: host submits sat 30 s in that queue and came back 503.
-    const r = await withVolumeWriteSlot(b.volumeId, () => withRetry(() => submitCommit({
+    // A pool of their own (`host:` key): a /v1 writer holds its slot across a
+    // gateway call, so a host submit must never queue behind one.
+    const r = await withVolumeWriteSlot(`host:${b.volumeId}`, () => withRetry(() => submitCommit({
       volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
       mountId: b.mountId ?? null, sandboxId: auth.kind === 'mount' ? auth.mount.sandboxId : null, subPath,
       imageSha: b.imageSha, indexSha: noIndex ? null : b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,

@@ -39,10 +39,12 @@ describe('withVolumeWriteSlot', () => {
 });
 
 // Host commit submits end on the same volume row lock as the /v1 writers, so
-// they take the same slots (prod 2026-10-30: host submits waited 30 s in the
-// lock queue, each holding a pooled connection, and came back 503).
-test('host commit submits take the volume write slots too', async () => {
+// they are capped too (prod 2026-10-30: host submits waited 30 s in the lock
+// queue, each holding a pooled connection, and came back 503). Their pool is
+// separate: a /v1 writer holds its slot across a gateway call, and a host
+// submit queued behind it could deadlock if that call ever waited on one.
+test('host commit submits take a write slot of their own pool', async () => {
   const src = await Bun.file(new URL('./hostApi.ts', import.meta.url)).text();
   const submit = src.slice(src.indexOf('export async function hostSubmitCommit'), src.indexOf('async function commitAuthority'));
-  expect(submit).toContain('withVolumeWriteSlot(b.volumeId, () => withRetry(() => submitCommit({');
+  expect(submit).toContain('withVolumeWriteSlot(`host:${b.volumeId}`, () => withRetry(() => submitCommit({');
 });
