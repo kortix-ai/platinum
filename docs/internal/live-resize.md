@@ -248,7 +248,18 @@ Resize (16 GiB box, a PTY shell and a 1 GiB process running):
   also gives back while the box is `stopping`).
 - [x] No hypervisor, jail dir or cgroup scope left on the host after the boxes
   were deleted.
-- [x] The production canary: see the PR for the run.
+- [x] The production canary (51.158.248.126, rolled with `PT_LIVE_RESIZE=root`,
+  caps 32 vCPU / 128 GiB, free page reporting on; 30 VMs before and after the
+  agent restart), `verify/live-resize-e2e.ts` with `PT_E2E_HOST`, 2026-10-30:
+  grow 4c/16g → 8c/32g in 1.3 s, back to 2c/16g in 1.7 s, billed 32842
+  MB·s/s and 8.02 vCPU·s/s while at 8c/32g, stop and start come back with
+  headroom and resize live again. It also found that prod boxes got no floor
+  (prod runs without `PT_PLATFORM_AGENT`), and that an older guest agent
+  (the PTXP template's) could not be resized at all: fixed by the exec
+  fallback, checked on dev with a 2026-10-04 agent (boot plug 2.7 s; 8c/32g
+  2.8 s, down to the 4 GiB floor 5.6 s, back up 2.6 s). The admin
+  `hosts.json` allocation figures did not move on prod during the run (they
+  did on dev); not explained yet.
 
 Not covered (root mode has none of these paths): memory-snapshot stop/restore,
 cross-host migration and S3 snapshot push, fork/clone and user snapshots of a
