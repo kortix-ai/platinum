@@ -287,6 +287,12 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
             }
             return reply(sock, "502 Bad Gateway", "").await;
         }
+        Err(DialError::Unreachable(e)) => {
+            // No network to the box: the window takes the platform's terminal
+            // or tries again; the link is kept.
+            log(&format!("terminal: {e} (the link is kept)"));
+            return reply(sock, "502 Bad Gateway", "").await;
+        }
         Err(DialError::Other(e)) => {
             // The agent is not answering (a box that restarted): prepare again,
             // unless `/ports` proves this transport reaches it.

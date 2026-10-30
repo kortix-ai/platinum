@@ -9,6 +9,7 @@ bracketed paste, hides the cursor, and logs every byte it reads to
     python3 tui.py <n>
 """
 import os
+import re
 import select
 import signal
 import sys
@@ -56,8 +57,10 @@ try:
         log.write(b"%.3f %s\n" % (time.time(), d.hex().encode()))
         if d == b"Q":
             break
-        if not d.startswith(b"\x1b"):
-            keys.extend(c for c in d.decode("latin1") if c.isprintable())
+        # Mouse and focus reports are logged only; keys show on the keys line.
+        typed = re.sub(rb"\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[IO]", b"", d)
+        if typed:
+            keys.extend(c for c in typed.decode("latin1") if c.isprintable())
             draw()
 finally:
     w("\x1b[?2004l\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?25h\x1b[?1049l")

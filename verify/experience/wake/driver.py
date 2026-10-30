@@ -41,6 +41,7 @@ class Win:
         pid, fd = pty.fork()
         if pid == 0:
             os.environ["TERM"] = "xterm-256color"
+            os.environ["PTXP_TRACE_ATTACH"] = "/root/wake/attach.trace"
             os.execvp("ptxp", ["ptxp", "attach", "--box", box])
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         fl = fcntl.fcntl(fd, fcntl.F_GETFL)
@@ -144,6 +145,8 @@ def scenario(wins, tuis, shell, kind, secs):
     frozen = []
     if kind in ("net", "sleep", "dnsafter"):
         cut()
+        probe = sh("curl -sS -m 3 -o /dev/null -w '%{http_code}' https://api.platinum.dev/health").stdout
+        assert probe in ("", "000"), f"the blackhole lets the API through: {probe}"
     if kind == "dns":
         cut(dns_only=True)
     if kind == "sleep":
@@ -214,7 +217,13 @@ def scenario(wins, tuis, shell, kind, secs):
     res["shell_clean"] = "blind" not in st and ";6M" not in st and ";5M" not in st
     if not res["shell_clean"]:
         res["shell_screen"] = st[-1500:]
-    res["link_log"] = sh("tail -n 40 ~/.config/platinum/link-*.log 2>/dev/null").stdout[-4000:]
+    res["link_log"] = sh("tail -n 60 ~/.config/platinum/link-*.log 2>/dev/null").stdout[-6000:]
+    trace = []
+    for l in open("/root/wake/attach.trace", errors="replace"):
+        t = float(l.split(" ", 1)[0])
+        if t_out - 2 <= t <= t_back + 60:
+            trace.append(f"{t - t_back:+.2f} {l.split(' ', 1)[1].strip()}")
+    res["trace"] = trace[-80:]
     res["t_out"], res["t_back"] = t_out, t_back
     return res
 
@@ -241,6 +250,8 @@ def main():
     shell.send(b"echo REA$((1+1))DY\r")
     wait("the shell", lambda: "REA2DY" in shell.text())
     print(json.dumps({"ready": True, "pids": {w.i: w.pid_seen for w in tuis}, "t": time.time()}), flush=True)
+    # A link that has run a while (its heartbeat cadence known), as on a laptop.
+    time.sleep(20)
     for s in scen:
         kind, _, secs = s.partition(":")
         r = scenario(wins, tuis, shell, kind, float(secs or 0))

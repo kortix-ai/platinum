@@ -262,8 +262,12 @@ struct ApiRemote<'a> {
 
 /// How often a window reads what its box cost today (its title).
 const COST_EVERY: Duration = Duration::from_secs(10 * 60);
-/// How long the link's terminal may take at all.
-const LINK_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
+/// How long the link's terminal may take at all. The platform's joins
+/// after [`HEAD_START`], so this only bounds a window whose platform path
+/// failed too: then the link's own redials (hedged, every 750 ms) are the
+/// way back, and cutting them short left windows waiting out a backoff
+/// after the network was back.
+const LINK_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// The lead's head start over the other path (the link opens in ~150 ms
 /// from Berlin, `/terminal` in ~70 ms through the edge).
 const HEAD_START: Duration = Duration::from_millis(400);

@@ -9,8 +9,13 @@ nothing typed during an outage reached a program. Deletes the machine, the
 key and the container at the end (also on failure).
 
     python3 -I verify/experience/wake/run.py --box-bin <linux ptxp for the box> \\
-        --client-bin <linux ptxp for the container> [--windows 7] \\
+        --client-bin <linux ptxp for the computer> [--windows 7] \\
         [--scenarios net:30,sleep:30,dnsafter:30,net:300,sleep:3600] [--keep]
+        [--computer docker | --computer <sandbox id>]
+
+"This computer" is a Linux container (Docker, NET_ADMIN), or a throwaway
+sandbox of its own (`--computer <id>`: root, iptables, python3-pyte; the
+blackhole there does not cut the API's exec channel to it).
 
 Scenarios: net:<s> cut the network for s seconds (Wi-Fi gone, awake);
 sleep:<s> cut it and SIGSTOP every ptxp process (a laptop asleep: the
@@ -24,6 +29,7 @@ environment, never an argument; nothing secret is printed.
 import argparse
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -68,6 +74,60 @@ def sh_box(sid, script, timeout_ms=120000):
     return r.get("exit_code", -1), r.get("stdout", ""), r.get("stderr", "")
 
 
+def computer_docker(a, name, key, container):
+    env = dict(os.environ, PLATINUM_API_KEY=key)
+    subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+    r = subprocess.run(
+        ["docker", "run", "-d", "--name", container, "--cap-add", "NET_ADMIN", "-e", "PLATINUM_API_KEY",
+         "-v", f"{os.path.abspath(a.client_bin)}:/usr/local/bin/ptxp:ro", "-v", f"{HERE}:/w:ro",
+         "debian:bookworm-slim", "sleep", "infinity"],
+        env=env, capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    r = subprocess.run(["docker", "exec", container, "sh", "-c",
+                        "apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pyte iptables procps ca-certificates >/dev/null 2>&1 && ptxp --version"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-500:]
+    log(f"computer runs {r.stdout.strip()}")
+    p = subprocess.Popen(["docker", "exec", container, "python3", "-u", "/w/driver.py", name, str(a.windows), a.scenarios],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    yield from p.stdout
+    p.wait()
+
+
+def put(sid, path, data, mode):
+    st, _ = api("PUT", f"/v1/sandboxes/{sid}/files?path={path}&mode={mode}", raw=data)
+    assert st in (200, 201, 204), f"put {path}: {st}"
+
+
+def computer_sandbox(a, name, key):
+    """The driver on a sandbox of its own, in the background; its lines read as they come."""
+    pc = a.computer
+    put(pc, "/root/ptxp.new", open(a.client_bin, "rb").read(), "755")
+    put(pc, "/root/.wake-key", key.encode(), "600")
+    for f in ("driver.py", "tui.py"):
+        put(pc, f"/root/wake/{f}", open(os.path.join(HERE, f), "rb").read(), "755")
+    code, out, err = sh_box(pc, "set -e; install -m 755 /root/ptxp.new /usr/local/bin/ptxp; rm -rf /root/.config /root/.local/state/ptxp /root/wake/attach.trace; "
+                                "iptables -F INPUT; iptables -F OUTPUT; /usr/bin/python3 -c 'import pyte'; ptxp --version")
+    assert code == 0, f"computer setup: {err[-300:]}"
+    log(f"computer runs {out.strip()}")
+    # A managed process: an exec's children end when it answers.
+    script = f"cd /root/wake && rm -f out.jsonl && PLATINUM_API_KEY=$(cat /root/.wake-key) exec /usr/bin/python3 -u driver.py {name} {a.windows} {a.scenarios} > out.jsonl 2>&1 < /dev/null"
+    st, v = api("POST", f"/v1/sandboxes/{pc}/processes", {"cmd": ["sh", "-c", script], "timeout_ms": 4 * 3600 * 1000})
+    assert st in (200, 201), f"driver: {st} {v}"
+    seen = 0
+    while True:
+        time.sleep(5)
+        code, out, _ = sh_box(pc, f"tail -n +{seen + 1} /root/wake/out.jsonl; pgrep -f '[d]river.py {name}' >/dev/null && echo __RUNNING__ || echo __DONE__", 60000)
+        lines = out.splitlines()
+        state = lines.pop() if lines else "__RUNNING__"
+        for l in lines:
+            seen += 1
+            yield l
+        if state == "__DONE__":
+            return
+
+
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
@@ -80,6 +140,7 @@ def main():
     ap.add_argument("--scenarios", default="net:30,sleep:30,dnsafter:30")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--label", default="")
+    ap.add_argument("--computer", default="docker")
     a = ap.parse_args()
     rid = secrets.token_hex(3)
     name = f"e2e-wake-{rid}"
@@ -123,23 +184,8 @@ def main():
         )
         assert code == 0, f"box setup: {code} {err[-300:]}"
         log(f"box runs {out.strip()}")
-        env = dict(os.environ, PLATINUM_API_KEY=key)
-        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
-        r = subprocess.run(
-            ["docker", "run", "-d", "--name", container, "--cap-add", "NET_ADMIN", "-e", "PLATINUM_API_KEY",
-             "-v", f"{os.path.abspath(a.client_bin)}:/usr/local/bin/ptxp:ro", "-v", f"{HERE}:/w:ro",
-             "debian:bookworm-slim", "sleep", "infinity"],
-            env=env, capture_output=True, text=True,
-        )
-        assert r.returncode == 0, r.stderr
-        r = subprocess.run(["docker", "exec", container, "sh", "-c",
-                            "apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pyte iptables procps ca-certificates >/dev/null 2>&1 && ptxp --version"],
-                           capture_output=True, text=True)
-        assert r.returncode == 0, r.stderr[-500:]
-        log(f"computer runs {r.stdout.strip()}")
-        p = subprocess.Popen(["docker", "exec", container, "python3", "-u", "/w/driver.py", name, str(a.windows), a.scenarios],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        for line in p.stdout:
+        lines = computer_docker(a, name, key, container) if a.computer == "docker" else computer_sandbox(a, name, key)
+        for line in lines:
             line = line.strip()
             if not line.startswith("{"):
                 log("driver:", line[:300])
@@ -155,20 +201,20 @@ def main():
             log(f"{v['kind']}:{int(v['secs'])}s  back max {max(back) if back else None} s  all {v['back_s']}  "
                 f"stray {[k for k, s in v['stray'].items() if s]}  modes {all(v['modes_ok'].values())}  "
                 f"screens {all(v['screen_ok'].values())}  shell clean {v.get('shell_clean')}")
-        p.wait()
         # On the box: what each program read. Allowed: the keys and moves sent
         # while connected (a, p…, the move, Q); nothing of an outage.
         code, out, _ = sh_box(sid, "for f in /tmp/tui-in-*.log; do echo \"== $f\"; cat \"$f\"; done")
         stray = []
-        ok = {b"a", b"Q", b"\x1b[<35;81;6M"}
+        ok = {b"a", b"p", b"Q", b"\x1b[<35;81;6M"}
+        tok = re.compile(rb"\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[IO]|\x1b|.", re.S)
         for l in out.splitlines():
             if l.startswith("==") or not l.strip():
                 continue
             _, hx = l.split(" ", 1)
             d = bytes.fromhex(hx.strip())
-            if d in ok or set(d) == {ord("p")}:
-                continue
-            stray.append(d[:80])
+            bad = [t for t in tok.findall(d) if t not in ok]
+            if bad:
+                stray.append(d[:80])
         summary = {"label": a.label, "box": name, "results": [{k: v[k] for k in ("kind", "secs", "back_s", "stray", "modes_ok", "screen_ok", "shell_clean")} for v in results], "box_stray": [s.decode("latin1") for s in stray[:20]], "box_stray_n": len(stray)}
         log("box-side stray input:", len(stray), [s.decode("latin1") for s in stray[:8]])
         print("SUMMARY " + json.dumps(summary), flush=True)
@@ -177,12 +223,16 @@ def main():
                 log("screens:", json.dumps(v.get("screens"))[:1500])
             if v.get("shell_clean") is False:
                 log("shell:", v.get("shell_screen", "")[-600:])
-            log(f"link log tail ({v['kind']}):\n{v['link_log'][-1500:]}")
+            log(f"link log tail ({v['kind']}):\n{v['link_log'][-2500:]}")
+            log("attach trace (s from back):\n" + "\n".join(v.get("trace", [])))
     finally:
         if a.keep:
             log(f"kept {name} ({sid}) and {container}")
         else:
-            subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+            if a.computer == "docker":
+                subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+            else:
+                sh_box(a.computer, "pkill -f driver.py; pkill -x ptxp; iptables -F INPUT; iptables -F OUTPUT; rm -f /root/.wake-key; rm -rf /root/.config/platinum")
             if sid:
                 st, _ = api("DELETE", f"/v1/sandboxes/{sid}")
                 log(f"deleted {name}: {st}")

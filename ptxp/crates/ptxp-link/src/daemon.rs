@@ -477,7 +477,14 @@ pub async fn prepare(ctx: &Ctx, b: &DevBox, span: &mut ptxp_api::metrics::Span) 
 pub(crate) enum DialError {
     /// 401/403/404 from the preview or the agent: the transport is stale.
     Refused(u16),
+    /// An answer that is not the upgrade (a 502 from the preview: its agent
+    /// is gone).
     Other(String),
+    /// No answer at all (no network, DNS, a timeout): says nothing about
+    /// the transport, which is kept. Preparing again needs the same network,
+    /// and its backoff outlived the outage (the link was back ~30 s after the
+    /// network, 2026-10-30).
+    Unreachable(String),
 }
 
 struct Forward {
@@ -813,7 +820,7 @@ impl Session {
                 Ok((ws, _)) => Ok(ws),
                 Err(E::Http(r)) if matches!(r.status().as_u16(), 401 | 403 | 404) => Err(DialError::Refused(r.status().as_u16())),
                 Err(E::Http(r)) => Err(DialError::Other(format!("{path}: {}", r.status()))),
-                Err(e) => Err(DialError::Other(format!("{path}: {e}"))),
+                Err(e) => Err(DialError::Unreachable(format!("{path}: {e}"))),
             }
         };
         // Up to three tries side by side, the next one started when the
@@ -831,7 +838,8 @@ impl Session {
                 r = tries.next(), if !tries.is_empty() => match r {
                     Some(Ok(ws)) => return Ok(ws),
                     Some(Err(e @ DialError::Refused(_))) => return Err(e),
-                    Some(Err(DialError::Other(e))) => {
+                    Some(Err(DialError::Other(e))) => return Err(DialError::Other(e)),
+                    Some(Err(DialError::Unreachable(e))) => {
                         last = Some(e);
                         if tries.is_empty() {
                             if started >= 3 {
@@ -851,7 +859,7 @@ impl Session {
                 _ = tokio::time::sleep_until(deadline) => break,
             }
         }
-        Err(DialError::Other(match last {
+        Err(DialError::Unreachable(match last {
             Some(e) if tries.is_empty() => e,
             _ => format!("{path}: timed out"),
         }))
@@ -906,7 +914,7 @@ impl Session {
                     }
                     tokio::time::sleep(Duration::from_secs(60)).await;
                 }
-                Err(DialError::Refused(_)) | Err(DialError::Other(_)) => {
+                Err(DialError::Refused(_)) | Err(DialError::Other(_)) | Err(DialError::Unreachable(_)) => {
                     fails += 1;
                     self.pause(backoff(fails, 300, REDIAL_CAP)).await;
                 }
@@ -1024,6 +1032,14 @@ impl Session {
                     // (which restarts it).
                     if (fails.is_multiple_of(3) || std::mem::take(&mut suspect)) && !(path == "/link" && self.ports_live.load(Relaxed)) {
                         self.invalidate(&t);
+                    }
+                    self.pause(backoff(fails, 300, REDIAL_CAP)).await;
+                }
+                Err(DialError::Unreachable(e)) => {
+                    // The network, not the link: redial over it until it is back.
+                    fails += 1;
+                    if fails <= 3 || fails.is_multiple_of(30) {
+                        log(&format!("link: {e}"));
                     }
                     self.pause(backoff(fails, 300, REDIAL_CAP)).await;
                 }
@@ -1728,7 +1744,7 @@ impl Session {
                 log(&format!("box port {box_port}: a connection from {peer} was refused ({code}): preparing the link again"));
                 self.invalidate(&t)
             }
-            Err(DialError::Other(e)) => log(&format!("box port {box_port}: a connection from {peer} dropped: {e}")),
+            Err(DialError::Other(e) | DialError::Unreachable(e)) => log(&format!("box port {box_port}: a connection from {peer} dropped: {e}")),
         }
     }
 

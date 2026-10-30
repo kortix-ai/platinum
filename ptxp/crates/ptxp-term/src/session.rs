@@ -447,7 +447,7 @@ const RECONNECT_FOR: Duration = Duration::from_secs(24 * 3600);
 /// How often a waiting reconnect asks whether the link came back.
 const LINK_POLL: Duration = Duration::from_millis(200);
 /// How long a reconnect waits to learn whether the box went to sleep.
-const PEEK_WAIT: Duration = Duration::from_secs(3);
+const PEEK_WAIT: Duration = Duration::from_millis(1500);
 /// A reconnect this long shows in the window title.
 const TITLE_AFTER: Duration = Duration::from_secs(1);
 /// How often a window over a sleeping box looks whether it runs again.
@@ -548,6 +548,18 @@ impl<R: Remote> Session<'_, R> {
 
     fn ms(&self) -> u64 {
         self.t0.elapsed().as_millis() as u64
+    }
+
+    /// One line in `$PTXP_TRACE_ATTACH` (a file), when set: how this
+    /// window's connections went (diagnosis; nothing secret).
+    fn trace(&self, what: &str) {
+        if let Some(p) = std::env::var_os("PTXP_TRACE_ATTACH") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+                let _ = writeln!(f, "{wall:.3} {} {} {what}", std::process::id(), self.session);
+            }
+        }
     }
 
     /// The window title while reconnecting (the title stack keeps the user's).
@@ -851,7 +863,11 @@ impl<R: Remote> Session<'_, R> {
                     let b = self.b.clone();
                     // Advisory: a call that hangs (a pooled connection from before a
                     // sleep) never holds the reconnect.
-                    if let Ok(Ok(nb)) = guard!(self, tokio::time::timeout(PEEK_WAIT, remote.peek(&b)), ever_ready) {
+                    let peeked = guard!(self, tokio::time::timeout(PEEK_WAIT, remote.peek(&b)), ever_ready);
+                    if peeked.is_err() {
+                        self.trace("peek timed out");
+                    }
+                    if let Ok(Ok(nb)) = peeked {
                         // Deleted or failed under the window: nothing to come back to.
                         if nb.state.is_dead() {
                             return Err(self.lost());
@@ -877,9 +893,14 @@ impl<R: Remote> Session<'_, R> {
             }
             let size = (self.term.size)();
             let b = self.b.clone();
+            self.trace(&format!("connect attempt {attempt}"));
             let ws = match guard!(self, remote.connect(&b), ever_ready) {
-                Ok(ws) => ws,
+                Ok(ws) => {
+                    self.trace(&format!("connected via {}", if remote.via_link() { "link" } else { "api" }));
+                    ws
+                }
                 Err(e) => {
+                    self.trace(&format!("connect failed: {e}"));
                     if let Some(fatal) = fatal(&e, &self.b) {
                         return Err(fatal);
                     }
@@ -934,7 +955,10 @@ impl<R: Remote> Session<'_, R> {
             }
             match self.connected(ws, size, &mut ever_ready, &mut attempt).await {
                 End::Done(r) => return r,
-                End::Dropped => attempt += 1,
+                End::Dropped => {
+                    self.trace("dropped");
+                    attempt += 1
+                }
             }
         }
     }
@@ -1126,6 +1150,7 @@ impl<R: Remote> Session<'_, R> {
 
         macro_rules! ready {
             ($self:ident) => {{
+                $self.trace(&format!("ready at {:?} (stream {:?}, modes {})", reveal.offset(), reveal.total(), reveal.modes().map(|m| m.encode()).unwrap_or_default()));
                 *ever_ready = true;
                 *attempt = 0;
                 $self.slow_at = None;
@@ -1317,7 +1342,10 @@ impl<R: Remote> Session<'_, R> {
                 }
                 // This computer slept: this connection is from before, and
                 // its far end, the NAT or the Wi-Fi forgot it. Redial now.
-                _ = woke(&mut self.wakes) => return End::Dropped,
+                _ = woke(&mut self.wakes) => {
+                    self.trace("woke: dropping the connection from before");
+                    return End::Dropped;
+                }
                 Some(usd) = next_cost(&mut self.cost) => self.cost_title(usd),
                 _ = names.tick() => self.follow_rename(),
                 _ = &mut reveal_at, if !reveal.is_open() => {
@@ -1345,6 +1373,7 @@ impl<R: Remote> Session<'_, R> {
                 _ = ping.tick() => {
                     let dead = if pong_seen { tune.dead } else { tune.dead_unproven };
                     if last_rx.elapsed() > dead {
+                        self.trace(&format!("dead: nothing for {} ms", last_rx.elapsed().as_millis()));
                         return End::Dropped;
                     }
                     if !send(&mut ws, Message::Ping(Bytes::new()), self.tune.dead).await {
@@ -1360,6 +1389,7 @@ impl<R: Remote> Session<'_, R> {
     }
 
     async fn closed(&mut self, code: u16, reason: &str, reveal: &Reveal, tail: &[u8]) -> End {
+        self.trace(&format!("closed {code} {reason}"));
         if self.ended {
             // The holder's end while the machine goes down (its idle timer, a
             // stop): its shells were stopped, the user did not exit. The window
