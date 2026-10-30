@@ -40,6 +40,9 @@ pub const COMPUTER_QUIET: std::time::Duration = std::time::Duration::from_secs(7
 /// The ceiling: three beats of an agent before 5 s beats. A connection's own
 /// limit is three of the beats it sees (15 s for a 5 s agent): `pulse.rs`.
 pub const HEARTBEAT_LIMIT_MS: u64 = 3 * HEARTBEAT_OLD_MS;
+/// How a link connection that ended because this computer slept (or its
+/// network changed) says so: it redials at once.
+pub const WOKE: &str = "this computer slept or its network changed";
 
 /// `/link` closed for a newer one from the same client (the same computer
 /// and config: its pidfile lock allows one daemon, so the older connection is

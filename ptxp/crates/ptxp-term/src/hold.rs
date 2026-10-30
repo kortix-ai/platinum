@@ -36,8 +36,16 @@ const PAUSE_AT: usize = 1 << 20;
 /// An older client this far behind is dropped (its connection is dead; it
 /// comes back with `--from`).
 const DROP_AT: usize = 8 << 20;
+/// How often the foreground is looked at while a program's reports are on.
+const SHELL_CHECK: Duration = Duration::from_millis(200);
 /// Printed by the client when the shell ended: attach strips it and ends the window.
 pub const END: &[u8] = b"\x1b_ptxp-end\x1b\\";
+/// `PTXP_HOLD_PROTO=2` in the client's environment (attach's init line
+/// sets it): its marker also names where the replay ends and the terminal
+/// modes the program had set where the stream resumes,
+/// `ESC _ptxp;<tty>;<offset>;<total>;<modes> ESC \`. Without it the marker
+/// is the old `<tty>;<offset>` an older attach parses.
+pub const PROTO_ENV: &str = "PTXP_HOLD_PROTO";
 
 #[doc(hidden)]
 pub const HELLO: u8 = 1;
@@ -472,6 +480,27 @@ struct Server {
     typeahead: Option<Typeahead>,
     /// The window was closed on purpose (KILL): nothing to bring back.
     killed: bool,
+    /// The terminal modes at the ring's first byte, and at its last.
+    ring_modes: crate::modes::Modes,
+    cur: crate::modes::Modes,
+    /// Who turned the reports (mouse, focus, theme) and the key encodings
+    /// (kitty, modifyOtherKeys) on: the shell itself (left alone), or a
+    /// program in front of it (turned off once the shell is back in front).
+    reports_by_shell: bool,
+    keys_by_shell: bool,
+    /// The shell's binary (a shell that `exec`ed a program is that program).
+    shell_exe: Option<PathBuf>,
+    /// When the foreground was last looked at.
+    fg_checked: Instant,
+    /// Input while a program that asked for reports is gone.
+    in_filter: crate::modes::Filter,
+    /// When what waits in `in_filter` goes as it is.
+    in_filter_at: Option<Instant>,
+    /// [`RING`] (`$PTXP_HOLD_RING` in tests).
+    ring_max: usize,
+    /// Tests: whether the shell is in front.
+    #[cfg(test)]
+    front: Option<bool>,
 }
 
 /// What the server records of its session, and when it last did.
@@ -534,6 +563,127 @@ fn restart_note(r: &record::Record, machine: Option<&str>, same_boot: bool, cwd:
 }
 
 impl Server {
+    fn new(listener: UnixListener, master: RawFd, pid: libc::pid_t, count_file: PathBuf, act: activity::Recorder) -> Server {
+        Server {
+            listener,
+            master,
+            pid,
+            ring: Default::default(),
+            total: 0,
+            clients: Vec::new(),
+            count_file,
+            counted: None,
+            act,
+            keep: None,
+            restored: None,
+            typeahead: None,
+            killed: false,
+            ring_modes: Default::default(),
+            cur: Default::default(),
+            reports_by_shell: false,
+            keys_by_shell: false,
+            shell_exe: None,
+            fg_checked: Instant::now(),
+            in_filter: Default::default(),
+            in_filter_at: None,
+            ring_max: std::env::var("PTXP_HOLD_RING").ok().and_then(|v| v.parse().ok()).unwrap_or(RING),
+            #[cfg(test)]
+            front: None,
+        }
+    }
+
+    /// The shell itself is in front on its terminal (no program it started
+    /// runs there now, and it did not `exec` one).
+    fn shell_in_front(&self) -> bool {
+        #[cfg(test)]
+        if let Some(f) = self.front {
+            return f;
+        }
+        // SAFETY: tcgetpgrp on our PTY master.
+        let pg = unsafe { libc::tcgetpgrp(self.master) };
+        if pg <= 0 || pg != self.pid {
+            return false;
+        }
+        match (&self.shell_exe, std::fs::read_link(format!("/proc/{}/exe", self.pid))) {
+            (Some(want), Ok(is)) => *want == is,
+            _ => true,
+        }
+    }
+
+    /// The program in front repaints (it was sent SIGWINCH): a window that
+    /// came back after a gap in its replay sees the screen as it is now.
+    fn redraw(&self) {
+        // SAFETY: tcgetpgrp on our PTY master; a signal to that group.
+        unsafe {
+            let pg = libc::tcgetpgrp(self.master);
+            if pg > 0 {
+                libc::kill(-pg, libc::SIGWINCH);
+            }
+        }
+    }
+
+    /// A program that turned mouse (or focus, theme) reports or a key
+    /// encoding on and ended without turning them off (it crashed, it was
+    /// killed): the shell is in front again and would type every mouse move
+    /// (`35;81;6M`). The modes are turned off in the stream, so every
+    /// window's terminal stops sending them; until then they are dropped
+    /// from the input.
+    fn guard_shell(&mut self) {
+        let st = &self.cur.state;
+        let (reports, keys) = (st.reports() && !self.reports_by_shell, st.keys() && !self.keys_by_shell);
+        if !(reports || keys) || self.fg_checked.elapsed() < SHELL_CHECK {
+            return;
+        }
+        self.fg_checked = Instant::now();
+        if !self.shell_in_front() {
+            return;
+        }
+        let off = st.to(&st.without(reports, keys));
+        self.broadcast(&off);
+    }
+
+    /// What goes to the PTY of what a window typed. A shell in front reads
+    /// mouse, focus and theme reports only when it asked for them itself:
+    /// any other (a terminal still in a dead program's mode, an older
+    /// attach) is dropped, a report cut across two frames included.
+    fn typed(&mut self, p: Vec<u8>) -> Vec<u8> {
+        let shell_asked = self.cur.state.reports() && self.reports_by_shell;
+        if !shell_asked && (p.contains(&0x1b) || self.in_filter.waiting()) && self.shell_in_front() {
+            let keys = self.in_filter.keys(&crate::modes::State::default(), &p);
+            self.in_filter_at = self.in_filter.waiting().then(|| Instant::now() + crate::modes::Filter::WAIT);
+            return keys;
+        }
+        if self.in_filter.waiting() {
+            let mut v = self.in_filter.flush(&crate::modes::State::default());
+            self.in_filter_at = None;
+            v.extend_from_slice(&p);
+            return v;
+        }
+        p
+    }
+
+    /// A key that waited for the rest of a report that never came (an Escape).
+    fn typed_late(&mut self) {
+        if self.in_filter_at.is_some_and(|t| Instant::now() >= t) {
+            self.in_filter_at = None;
+            let v = self.in_filter.flush(&crate::modes::State::default());
+            if !v.is_empty() {
+                write_all_fd(self.master, &v);
+            }
+        }
+    }
+
+    /// The terminal modes at stream offset `at` (within the ring).
+    fn modes_at(&self, at: u64) -> crate::modes::State {
+        let mut m = self.ring_modes.clone();
+        let n = at.saturating_sub(self.oldest()).min(self.ring.len() as u64) as usize;
+        let (a, b) = self.ring.as_slices();
+        let a_n = n.min(a.len());
+        m.observe(&a[..a_n]);
+        m.observe(&b[..n - a_n]);
+        m.state
+    }
+
     fn start(listener: UnixListener, d: &Path, o: &HoldOpts, rec: Option<(record::Record, Vec<u8>)>) -> io::Result<Server> {
         let (mut m, mut s) = (0, 0);
         // SAFETY: two fds out; null name/termios/winsize are allowed.
@@ -604,7 +754,8 @@ impl Server {
         }
         let count_file = d.join(format!("{}.clients", o.session));
         let act = activity::Recorder::new(activity::act_path(d, &o.session), activity::now());
-        let mut sv = Server { listener, master: m, pid, ring: Default::default(), total: 0, clients: Vec::new(), count_file, counted: None, act, keep: None, restored: None, typeahead: None, killed: false };
+        let mut sv = Server::new(listener, m, pid, count_file, act);
+        sv.shell_exe = std::fs::canonicalize(&shell).ok();
         let boot = record::boot_id();
         if let Some((r, tail)) = rec {
             // The old screen's tail, the note, then the new shell: from a new block.
@@ -613,6 +764,8 @@ impl Server {
             sv.total = base;
             sv.ring.extend(tail.iter().copied());
             sv.ring.extend(note.iter().copied());
+            sv.cur.observe(&tail);
+            sv.cur.observe(&note);
             sv.total += sv.ring.len() as u64;
             sv.restored = Some(Restored { base, old_total: r.total, tail: tail.len() as u64 });
             sv.typeahead = r.agent.as_ref().and_then(|a| agents::typed(a, &cwd)).map(|l| Typeahead { line: l.into_bytes(), since: Instant::now(), out_at: None });
@@ -679,6 +832,7 @@ impl Server {
         let rows = u16::from_be_bytes([p.get(2).copied().unwrap_or(0), p.get(3).copied().unwrap_or(0)]);
         self.sized(cols, rows);
         let from = (p.get(4) == Some(&1) && p.len() >= 13).then(|| u64::from_be_bytes(p[5..13].try_into().unwrap_or_default()));
+        let asked = from.filter(|f| *f <= self.total && self.restored.is_none_or(|r| *f >= r.base));
         let from = match (from, self.restored) {
             // A window of the session before the restart (its offsets are below
             // this one's block): the old bytes it missed, if the tail has them,
@@ -690,11 +844,26 @@ impl Server {
             (from, _) => self.resume_at(from),
         };
         let bytes = self.since(from);
+        // START: the offset, where the stream is now, and the modes at the
+        // offset (an older client reads the offset only).
+        let mut start = from.to_be_bytes().to_vec();
+        start.extend_from_slice(&self.total.to_be_bytes());
+        start.extend_from_slice(self.modes_at(from).encode().as_bytes());
+        // The replay does not start where the window stopped (more was
+        // written meanwhile than the ring holds), or a fresh window gets a
+        // part: a program on its own screen repaints it whole.
+        let gap = match asked {
+            Some(f) => f < from,
+            None => from > 0,
+        };
         let c = &mut self.clients[i];
         c.hello = true;
-        c.out.extend(encode(START, &from.to_be_bytes()));
+        c.out.extend(encode(START, &start));
         if !bytes.is_empty() {
             c.out.extend(encode(DATA, &bytes));
+        }
+        if gap && (self.cur.state.alt != 0 || !self.shell_in_front()) {
+            self.redraw();
         }
     }
 
@@ -741,10 +910,24 @@ impl Server {
     }
 
     fn broadcast(&mut self, data: &[u8]) {
+        let (had_reports, had_keys) = (self.cur.state.reports(), self.cur.state.keys());
+        self.cur.observe(data);
+        if (!had_reports && self.cur.state.reports()) || (!had_keys && self.cur.state.keys()) {
+            let shell = self.shell_in_front();
+            if !had_reports && self.cur.state.reports() {
+                self.reports_by_shell = shell;
+            }
+            if !had_keys && self.cur.state.keys() {
+                self.keys_by_shell = shell;
+            }
+        }
         self.ring.extend(data.iter().copied());
         self.total += data.len() as u64;
-        let over = self.ring.len().saturating_sub(RING);
-        self.ring.drain(..over);
+        let over = self.ring.len().saturating_sub(self.ring_max);
+        if over > 0 {
+            let gone: Vec<u8> = self.ring.drain(..over).collect();
+            self.ring_modes.observe(&gone);
+        }
         let f = encode(DATA, data);
         for c in self.clients.iter_mut().filter(|c| c.hello) {
             c.out.extend_from_slice(&f);
@@ -766,7 +949,18 @@ impl Server {
                 fds.push(libc::pollfd { fd: c.s.as_raw_fd(), events: ev, revents: 0 });
             }
             // SAFETY: fds is a valid array of pollfd.
-            let wait = if shell_done { 50 } else if self.typeahead.is_some() { 100 } else { 1000 };
+            let guarding = (self.cur.state.reports() && !self.reports_by_shell) || (self.cur.state.keys() && !self.keys_by_shell);
+            let wait = if self.in_filter_at.is_some() {
+                crate::modes::Filter::WAIT.as_millis() as i32
+            } else if shell_done {
+                50
+            } else if self.typeahead.is_some() {
+                100
+            } else if guarding {
+                SHELL_CHECK.as_millis() as i32
+            } else {
+                1000
+            };
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait) };
             if n < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                 return 1;
@@ -848,6 +1042,7 @@ impl Server {
                                         if let Some(k) = &mut self.keep {
                                             k.dirty = true;
                                         }
+                                        let p = self.typed(p);
                                         write_all_fd(self.master, &p)
                                     }
                                     RESIZE if p.len() >= 4 => self.sized(u16::from_be_bytes([p[0], p[1]]), u16::from_be_bytes([p[2], p[3]])),
@@ -897,8 +1092,10 @@ impl Server {
                 return 0;
             }
             if !shell_done {
+                self.typed_late();
                 self.type_ahead();
                 self.save();
+                self.guard_shell();
             }
         }
     }
@@ -976,7 +1173,16 @@ fn attach(d: &Path, o: &HoldOpts) -> io::Result<i32> {
     Ok(code)
 }
 
+/// `;<total>;<modes>` from a START frame of a server that sent them (an
+/// older server sends the offset only).
+fn start_extra(p: &[u8]) -> Option<String> {
+    let total = u64::from_be_bytes(p.get(8..16)?.try_into().ok()?);
+    let modes = std::str::from_utf8(p.get(16..)?).ok().filter(|m| crate::modes::State::decode(m).is_some())?;
+    Some(format!(";{total};{modes}"))
+}
+
 fn pump(s: &mut UnixStream, tty: &str) -> i32 {
+    let proto2 = std::env::var(PROTO_ENV).as_deref() == Ok("2");
     let mut inbuf = Vec::new();
     let mut buf = vec![0u8; 64 << 10];
     let out = |d: &[u8]| write_all_fd(1, d);
@@ -1020,7 +1226,11 @@ fn pump(s: &mut UnixStream, tty: &str) -> i32 {
                             START => {
                                 let off = u64::from_be_bytes(p.get(..8).and_then(|b| b.try_into().ok()).unwrap_or_default());
                                 let mut m = crate::READY.to_vec();
-                                m.extend_from_slice(format!("{tty};{off}\x1b\\").as_bytes());
+                                m.extend_from_slice(format!("{tty};{off}").as_bytes());
+                                if let Some(more) = proto2.then(|| start_extra(&p)).flatten() {
+                                    m.extend_from_slice(more.as_bytes());
+                                }
+                                m.extend_from_slice(b"\x1b\\");
                                 out(&m);
                             }
                             DATA => out(&p),
@@ -1180,7 +1390,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let listener = UnixListener::bind(d.path().join("s")).unwrap();
         let (c, _) = UnixStream::pair().unwrap();
-        let mut sv = Server { listener, master: -1, pid: 0, ring: Default::default(), total: 0, clients: Vec::new(), count_file: d.path().join("c"), counted: None, act: activity::Recorder::new(d.path().join("a"), activity::now()), keep: None, restored: None, typeahead: None, killed: false };
+        let mut sv = Server::new(listener, -1, 0, d.path().join("c"), activity::Recorder::new(d.path().join("a"), activity::now()));
         sv.broadcast(total_out);
         sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now() });
         let mut hello = vec![0, 80, 0, 24];
@@ -1204,7 +1414,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let listener = UnixListener::bind(d.path().join("s")).unwrap();
         let (c, _) = UnixStream::pair().unwrap();
-        let mut sv = Server { listener, master: -1, pid: 0, ring: Default::default(), total: 0, clients: Vec::new(), count_file: d.path().join("c"), counted: None, act: activity::Recorder::new(d.path().join("a"), activity::now()), keep: None, restored: None, typeahead: None, killed: false };
+        let mut sv = Server::new(listener, -1, 0, d.path().join("c"), activity::Recorder::new(d.path().join("a"), activity::now()));
         let base = restored_base(old_total);
         sv.total = base;
         sv.broadcast(tail);
@@ -1267,6 +1477,67 @@ mod tests {
         // machine restarted) and the new prompt (live, 2026-10-28: it was
         // told 2000, said nothing and showed a blank line).
         assert_eq!(resumed(b"new prompt $ ", Some(2000)), (0, b"new prompt $ ".to_vec()));
+    }
+
+    /// With the shell in front, reports it never asked for are dropped
+    /// (whole, when cut across frames), keys pass, and a lone Escape goes on
+    /// by itself after the wait instead of with the next key.
+    #[test]
+    fn the_shell_in_front_gets_keys_not_reports_and_escape_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(d.path().join("s")).unwrap();
+        let mut fds = [0; 2];
+        // SAFETY: two fds out.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let mut sv = Server::new(listener, fds[1], 0, d.path().join("c"), activity::Recorder::new(d.path().join("a"), activity::now()));
+        sv.front = Some(true);
+        assert_eq!(sv.typed(b"ab\x1b[<35;1;1Mc".to_vec()), b"abc");
+        assert_eq!(sv.typed(b"x\x1b[<35;".to_vec()), b"x");
+        assert_eq!(sv.typed(b"2;1My".to_vec()), b"y");
+        assert_eq!(sv.typed(b"\x1b".to_vec()), b"");
+        std::thread::sleep(crate::modes::Filter::WAIT + Duration::from_millis(5));
+        sv.typed_late();
+        let mut buf = [0u8; 8];
+        // SAFETY: a valid buffer.
+        let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(&buf[..n as usize], b"\x1b", "the Escape went by itself");
+        // A program in front gets everything as typed.
+        sv.front = Some(false);
+        assert_eq!(sv.typed(b"\x1b[<35;1;1M".to_vec()), b"\x1b[<35;1;1M");
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    /// START names the stream's end and the modes where the window resumes.
+    #[test]
+    fn start_names_the_modes_at_the_offset_it_resumes_from() {
+        let d = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(d.path().join("s")).unwrap();
+        let (c, _) = UnixStream::pair().unwrap();
+        let mut sv = Server::new(listener, -1, 0, d.path().join("c"), activity::Recorder::new(d.path().join("a"), activity::now()));
+        sv.broadcast(b"$ claude\r\n");
+        let on = sv.total;
+        sv.broadcast(b"\x1b[?1049h\x1b[?1003h\x1b[?1006hTUI");
+        sv.broadcast(b"\x1b[?1003l\x1b[?1049l$ ");
+        let start = |sv: &mut Server, from: u64| {
+            sv.clients.clear();
+            sv.clients.push(Client { s: c.try_clone().unwrap(), inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now() });
+            let mut hello = vec![0, 80, 0, 24, 1];
+            hello.extend_from_slice(&from.to_be_bytes());
+            sv.welcome(0, &hello);
+            let mut out = std::mem::take(&mut sv.clients[0].out);
+            frames(&mut out)[0].1.clone()
+        };
+        let p = start(&mut sv, on);
+        assert_eq!(u64::from_be_bytes(p[8..16].try_into().unwrap()), sv.total);
+        assert_eq!(std::str::from_utf8(&p[16..]).unwrap(), "-", "before the TUI: defaults");
+        let p = start(&mut sv, on + 24);
+        assert_eq!(std::str::from_utf8(&p[16..]).unwrap(), "m1003,e1006,a1049", "inside it");
+        let end = sv.total;
+        let p = start(&mut sv, end);
+        assert_eq!(std::str::from_utf8(&p[16..]).unwrap(), "e1006", "after it");
     }
 
     #[test]

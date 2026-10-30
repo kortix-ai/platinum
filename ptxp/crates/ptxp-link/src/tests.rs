@@ -2553,3 +2553,78 @@ fn a_link_writes_the_machines_name_when_it_differs() {
     let n = std::process::Command::new("/bin/sh").arg("-n").arg("-c").arg(daemon::name_script("x")).status().unwrap();
     assert!(n.success());
 }
+
+// ── this computer slept, or its network changed ─────────────────────────────
+
+/// After a sleep every connection is from before: its far end, the NAT and
+/// the Wi-Fi forgot it while its own timers stood still (prod 2026-10-30:
+/// 12 s after a wake, ~80 s on a busy day). A wake ends `/ports`, `/link`
+/// and the terminals at once, and the channels redial with no backoff.
+#[tokio::test]
+async fn a_wake_redials_every_connection_and_ends_every_terminal_at_once() {
+    // An edge that answers for a box that beats forever: nothing would end on its own.
+    let (addr, dials) = scripted_edge(|_, _| Some(("boot-1", Duration::from_millis(50), usize::MAX))).await;
+    let s = scripted_session(addr, SCALED);
+    let ch = [tokio::spawn(s.clone().channel_for_tests("/ports")), tokio::spawn(s.clone().channel_for_tests("/link"))];
+    wait_until("both connected", || dials_of(&dials, "/ports").len() == 1 && dials_of(&dials, "/link").len() == 1).await;
+    let (t, _dir, h) = edge_term(&s).await;
+    let mut ws = open_term(&t, &t.token, "").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let t0 = std::time::Instant::now();
+    s.wakes.bump();
+    let (_, code, reason) = until_closed(&mut ws, Duration::from_secs(2)).await;
+    assert_eq!(code, 1012, "{reason}");
+    assert_eq!(reason, super::protocol::WOKE);
+    wait_until("both redialled", || dials_of(&dials, "/ports").len() == 2 && dials_of(&dials, "/link").len() == 2).await;
+    assert!(t0.elapsed() < Duration::from_millis(600), "redialled in {:?}", t0.elapsed());
+    ch.iter().for_each(|c| c.abort());
+    h.abort();
+}
+
+/// A redial waiting out its backoff (the network was down) goes the moment
+/// the network is back (a wake or a new address), not when the backoff ends.
+#[tokio::test]
+async fn a_wake_cuts_a_backoff_short() {
+    let s = scripted_session("127.0.0.1:9".parse().unwrap(), SCALED);
+    let t0 = std::time::Instant::now();
+    let p = { let s = s.clone(); tokio::spawn(async move { s.pause(Duration::from_secs(30)).await }) };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    s.wakes.bump();
+    tokio::time::timeout(Duration::from_secs(1), p).await.expect("the pause ended").unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(500));
+}
+
+/// A dial whose handshake is lost (an edge that takes the connection and
+/// never answers, as on a Wi-Fi that just came back) gets a second try
+/// beside it: open in ~2.5 s, not after the 10 s timeout.
+#[tokio::test]
+async fn a_lost_handshake_is_hedged() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut n = 0;
+        loop {
+            let (sock, _) = l.accept().await.unwrap();
+            n += 1;
+            if n == 1 {
+                // Swallowed: never read, never answered.
+                tokio::spawn(async move {
+                    let _keep = sock;
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                });
+                continue;
+            }
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else { return };
+                while let Some(Ok(_)) = ws.next().await {}
+            });
+        }
+    });
+    let s = scripted_session(addr, SCALED);
+    let t = s.current().await;
+    let t0 = std::time::Instant::now();
+    let ws = s.dial(&t, "/ports").await;
+    assert!(ws.is_ok(), "the second try connects");
+    let took = t0.elapsed();
+    assert!(took >= Duration::from_millis(2400) && took < Duration::from_secs(4), "{took:?}");
+}

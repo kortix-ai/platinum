@@ -14,9 +14,9 @@ pub const REFUSED_BUDGET: Duration = Duration::from_secs(60);
 const USER_AGENT: &str = concat!("ptxp/", env!("PTXP_BUILD_VERSION"));
 
 /// The process's control pool: every [`Client`], pinned or not, shares it.
+/// Renewed after a wake ([`renew_pools`]).
 fn http() -> reqwest::Client {
-    static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
-    HTTP.get_or_init(build).clone()
+    lane(None)
 }
 
 /// Pools (each its own TCP connection under HTTP/2) for bulk block PUTs:
@@ -24,9 +24,32 @@ fn http() -> reqwest::Client {
 /// TCP stream, and several congestion windows carry a lossy uplink.
 pub const BULK_LANES: usize = 3;
 
-fn bulk_http(lane: usize) -> reqwest::Client {
-    static BULK: OnceLock<Vec<reqwest::Client>> = OnceLock::new();
-    BULK.get_or_init(|| (0..BULK_LANES).map(|_| build()).collect())[lane % BULK_LANES].clone()
+fn bulk_http(lane_no: usize) -> reqwest::Client {
+    lane(Some(lane_no % BULK_LANES))
+}
+
+/// The pools: index 0 control, 1.. bulk lanes.
+fn pools() -> &'static std::sync::RwLock<Vec<Option<reqwest::Client>>> {
+    static POOLS: OnceLock<std::sync::RwLock<Vec<Option<reqwest::Client>>>> = OnceLock::new();
+    POOLS.get_or_init(|| std::sync::RwLock::new(vec![None; 1 + BULK_LANES]))
+}
+
+fn lane(bulk: Option<usize>) -> reqwest::Client {
+    let i = bulk.map_or(0, |l| 1 + l);
+    if let Some(c) = pools().read().unwrap_or_else(|e| e.into_inner())[i].clone() {
+        return c;
+    }
+    let mut w = pools().write().unwrap_or_else(|e| e.into_inner());
+    w[i].get_or_insert_with(build).clone()
+}
+
+/// Drop every pooled connection: the next call dials afresh. After this
+/// computer slept, a pooled connection looks idle for only a moment (its
+/// clock did not run) and a call on it hangs until its timeout
+/// ([`crate::wake`]). Calls in flight keep the connection they have.
+pub fn renew_pools() {
+    let mut w = pools().write().unwrap_or_else(|e| e.into_inner());
+    w.iter_mut().for_each(|c| *c = None);
 }
 
 fn build() -> reqwest::Client {
@@ -56,13 +79,24 @@ pub struct Client {
 }
 
 pub(crate) struct ClientInner {
-    http: reqwest::Client,
+    /// The pool: None the control pool, Some(n) bulk lane n (fetched per
+    /// call, so a renewed pool takes effect at once).
+    lane: Option<usize>,
     api_url: String,
     /// The API the user configured: every pin is checked against it, so a
     /// pinned client cannot hop to a third origin.
     configured: String,
     token: Secret,
     recorder: Option<Arc<dyn Recorder>>,
+}
+
+impl ClientInner {
+    fn http(&self) -> reqwest::Client {
+        match self.lane {
+            None => http(),
+            Some(l) => bulk_http(l),
+        }
+    }
 }
 
 impl Client {
@@ -73,7 +107,7 @@ impl Client {
             _ => return Err(ApiError::Invalid(format!("not an API URL: {api_url}"))),
         }
         Ok(Client {
-            inner: Arc::new(ClientInner { http: http(), configured: api_url.clone(), api_url, token, recorder: None }),
+            inner: Arc::new(ClientInner { lane: None, configured: api_url.clone(), api_url, token, recorder: None }),
         })
     }
     /// This client, reporting every call to `r` (pinned clients made from it too).
@@ -81,7 +115,7 @@ impl Client {
         let i = &self.inner;
         Client {
             inner: Arc::new(ClientInner {
-                http: i.http.clone(),
+                lane: i.lane,
                 api_url: i.api_url.clone(),
                 configured: i.configured.clone(),
                 token: i.token.clone(),
@@ -94,7 +128,7 @@ impl Client {
         let i = &self.inner;
         Client {
             inner: Arc::new(ClientInner {
-                http: bulk_http(lane),
+                lane: Some(lane % BULK_LANES),
                 api_url: i.api_url.clone(),
                 configured: i.configured.clone(),
                 token: i.token.clone(),
@@ -123,7 +157,7 @@ impl Client {
                 let i = &self.inner;
                 Client {
                     inner: Arc::new(ClientInner {
-                        http: i.http.clone(),
+                        lane: i.lane,
                         api_url: o,
                         configured: i.configured.clone(),
                         token: i.token.clone(),
@@ -408,7 +442,7 @@ impl<'a> Call<'a> {
         let mut req = self
             .client
             .inner
-            .http
+            .http()
             .request(self.method.clone(), url)
             .bearer_auth(self.client.inner.token.expose());
         if !self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {

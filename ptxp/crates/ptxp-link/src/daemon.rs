@@ -36,6 +36,13 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 /// Next free port tries when the box's port is taken here.
 pub const PORT_TRIES: u16 = 20;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// A dial not open after this gets a second one beside it (and a third
+/// after twice this): a handshake lost on a network that just came back
+/// (a fresh Wi-Fi association drops packets) never costs the full timeout.
+const HEDGE_AFTER: Duration = Duration::from_millis(2500);
+/// The longest pause between two redials of a connection: a network that
+/// is back is found within this, at most.
+const REDIAL_CAP: Duration = Duration::from_secs(2);
 /// A forwarded connection slower than this to reach the box is logged.
 const SLOW_TUNNEL: Duration = Duration::from_secs(2);
 /// A send that does not complete in this long is a dead connection.
@@ -82,6 +89,17 @@ const PREVIEW_TTL: Duration = Duration::from_secs(7 * 86_400);
 const LOG_MAX: u64 = 1 << 20;
 
 pub(crate) type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+use tokio_tungstenite::tungstenite::handshake::client as tungstenite_request;
+
+/// A WebSocket request again (each try of a dial sends its own).
+fn clone_request(r: &tungstenite_request::Request) -> tungstenite_request::Request {
+    let mut c = tungstenite_request::Request::new(());
+    *c.method_mut() = r.method().clone();
+    *c.uri_mut() = r.uri().clone();
+    *c.version_mut() = r.version();
+    *c.headers_mut() = r.headers().clone();
+    c
+}
 
 // ── the pidfile ──────────────────────────────────────────────────────────────
 
@@ -562,6 +580,9 @@ pub(crate) struct Session {
     standby: std::sync::atomic::AtomicBool,
     /// The box as the open terminals need it (term.rs).
     pub(crate) terms: super::term::Lifeline,
+    /// This computer slept or its network changed ([`ptxp_api::wake`]):
+    /// every connection from before is dropped and redialled at once.
+    pub wakes: ptxp_api::wake::Wakes,
 }
 
 /// The API client's recorder and the box an event is about.
@@ -672,6 +693,7 @@ impl Session {
             competing: Mutex::default(),
             agent_build: Mutex::default(),
             standby: Default::default(),
+            wakes: ptxp_api::wake::Wakes::manual(),
         })
     }
 
@@ -786,12 +808,61 @@ impl Session {
             let p = format!("{SECRET_PROTOCOL}{}", t.secret.expose());
             h.insert("sec-websocket-protocol", HeaderValue::from_str(&p).map_err(|_| DialError::Other("a secret that is not a token".into()))?);
         }
-        match tokio::time::timeout(DIAL_TIMEOUT, ptxp_api::ws::connect_request(req, Some(ws_config()))).await {
-            Err(_) => Err(DialError::Other(format!("{path}: timed out"))),
-            Ok(Ok((ws, _))) => Ok(ws),
-            Ok(Err(E::Http(r))) if matches!(r.status().as_u16(), 401 | 403 | 404) => Err(DialError::Refused(r.status().as_u16())),
-            Ok(Err(E::Http(r))) => Err(DialError::Other(format!("{path}: {}", r.status()))),
-            Ok(Err(e)) => Err(DialError::Other(format!("{path}: {e}"))),
+        let one = |req: tungstenite_request::Request| async move {
+            match ptxp_api::ws::connect_request(req, Some(ws_config())).await {
+                Ok((ws, _)) => Ok(ws),
+                Err(E::Http(r)) if matches!(r.status().as_u16(), 401 | 403 | 404) => Err(DialError::Refused(r.status().as_u16())),
+                Err(E::Http(r)) => Err(DialError::Other(format!("{path}: {}", r.status()))),
+                Err(e) => Err(DialError::Other(format!("{path}: {e}"))),
+            }
+        };
+        // Up to three tries side by side, the next one started when the
+        // last has not answered within HEDGE_AFTER (or failed). The first
+        // connection wins; a refusal is an answer; network errors wait for
+        // the tries still going.
+        let mut tries = futures_util::stream::FuturesUnordered::new();
+        tries.push(one(clone_request(&req)));
+        let mut started = 1;
+        let mut last: Option<String> = None;
+        let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+        let mut next_at = tokio::time::Instant::now() + HEDGE_AFTER;
+        loop {
+            tokio::select! {
+                r = tries.next(), if !tries.is_empty() => match r {
+                    Some(Ok(ws)) => return Ok(ws),
+                    Some(Err(e @ DialError::Refused(_))) => return Err(e),
+                    Some(Err(DialError::Other(e))) => {
+                        last = Some(e);
+                        if tries.is_empty() {
+                            if started >= 3 {
+                                break;
+                            }
+                            // It failed fast (no network yet): the next try soon.
+                            next_at = next_at.min(tokio::time::Instant::now() + Duration::from_millis(250));
+                        }
+                    }
+                    None => {}
+                },
+                _ = tokio::time::sleep_until(next_at), if started < 3 => {
+                    started += 1;
+                    tries.push(one(clone_request(&req)));
+                    next_at = tokio::time::Instant::now() + HEDGE_AFTER;
+                }
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+        Err(DialError::Other(match last {
+            Some(e) if tries.is_empty() => e,
+            _ => format!("{path}: timed out"),
+        }))
+    }
+
+    /// `d`, or less: a wake ends it (the network may be back).
+    pub(crate) async fn pause(&self, d: Duration) {
+        let mut w = self.wakes.subscribe();
+        tokio::select! {
+            _ = tokio::time::sleep(d) => {}
+            _ = ptxp_api::wake::next(&mut w) => {}
         }
     }
 
@@ -823,11 +894,11 @@ impl Session {
                         log("/mux connected");
                     }
                     let live = self.live;
-                    let watch = mux::Watch { live, known: &|| self.terms.every(), boots: self.terms.boot_rx() };
+                    let watch = mux::Watch { live, known: &|| self.terms.every(), boots: self.terms.boot_rx(), wakes: self.wakes.subscribe() };
                     let why = mux::drive(ws, &self.mux[i], live.ping.min(Duration::from_secs(5)), live.idle.min(Duration::from_secs(15)), watch).await;
                     log(&format!("/mux {i} disconnected: {why}"));
-                    fails = if t0.elapsed() > Duration::from_secs(10) { 0 } else { fails + 1 };
-                    tokio::time::sleep(backoff(fails, 200, Duration::from_secs(5))).await;
+                    fails = if t0.elapsed() > Duration::from_secs(10) || why.starts_with(super::protocol::WOKE) { 0 } else { fails + 1 };
+                    self.pause(backoff(fails, 200, REDIAL_CAP)).await;
                 }
                 Err(DialError::Refused(404)) => {
                     if i == 0 {
@@ -837,7 +908,7 @@ impl Session {
                 }
                 Err(DialError::Refused(_)) | Err(DialError::Other(_)) => {
                     fails += 1;
-                    tokio::time::sleep(backoff(fails, 300, Duration::from_secs(10))).await;
+                    self.pause(backoff(fails, 300, REDIAL_CAP)).await;
                 }
             }
         }
@@ -921,10 +992,11 @@ impl Session {
                         _ => {}
                     }
                     log(&format!("{path} disconnected: {why}"));
-                    if answered {
+                    let woke = why.starts_with(super::protocol::WOKE);
+                    if answered || woke {
                         fails = 0;
                         suspect = why.starts_with(super::pulse::QUIET);
-                        tokio::time::sleep(Duration::from_millis(if suspect { 50 } else { 300 })).await;
+                        tokio::time::sleep(Duration::from_millis(if suspect || woke { 50 } else { 300 })).await;
                         continue;
                     }
                     // Opened and closed with nothing from the agent: the edge
@@ -935,14 +1007,14 @@ impl Session {
                     if (fails >= 2 || std::mem::take(&mut suspect)) && !self.ports_live.load(Relaxed) {
                         self.invalidate(&t);
                     }
-                    tokio::time::sleep(backoff(fails, 300, Duration::from_secs(10))).await;
+                    self.pause(backoff(fails, 300, REDIAL_CAP)).await;
                 }
                 Err(DialError::Refused(code)) => {
                     log(&format!("{path}: {code}, preparing the link again"));
                     suspect = false;
                     self.invalidate(&t);
                     fails += 1;
-                    tokio::time::sleep(backoff(fails, 250, Duration::from_secs(5))).await;
+                    self.pause(backoff(fails, 250, REDIAL_CAP)).await;
                 }
                 Err(DialError::Other(e)) => {
                     fails += 1;
@@ -953,7 +1025,7 @@ impl Session {
                     if (fails.is_multiple_of(3) || std::mem::take(&mut suspect)) && !(path == "/link" && self.ports_live.load(Relaxed)) {
                         self.invalidate(&t);
                     }
-                    tokio::time::sleep(backoff(fails, 300, Duration::from_secs(10))).await;
+                    self.pause(backoff(fails, 300, REDIAL_CAP)).await;
                 }
             }
         }
@@ -983,6 +1055,7 @@ impl Session {
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         check.tick().await;
         let mut boots = self.terms.boot_rx();
+        let mut wakes = self.wakes.subscribe();
         // This computer's own heartbeat on /link: the agent's /mac fails fast
         // once these stop (WebSocket pings may be answered by the edge alone).
         let mut beat_out = tokio::time::interval(super::protocol::COMPUTER_BEAT);
@@ -1048,6 +1121,9 @@ impl Session {
                         return format!("{} restarted (a new boot id on another connection)", self.label());
                     }
                 }
+                // Its timers did not run while this computer slept: the
+                // connection is from before, and its far end forgot it.
+                _ = ptxp_api::wake::next(&mut wakes) => return super::protocol::WOKE.to_string(),
                 _ = check.tick() => {
                     if let Some(super::pulse::Gone::Quiet(q)) = pulse.check(self.terms.every(), live.heartbeat_min, live.heartbeat, live.check()) {
                         return format!("{} for {} s", super::pulse::QUIET, q.as_secs());
@@ -1953,6 +2029,19 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
     }
     s.publish();
     log(&format!("link to {} ({})", b.name, b.id));
+    // This computer's sleeps and network changes: every connection redials.
+    {
+        let watcher = ptxp_api::wake::Wakes::spawn();
+        let s = s.clone();
+        tokio::spawn(async move {
+            let mut rx = watcher.subscribe();
+            loop {
+                ptxp_api::wake::next(&mut rx).await;
+                log("this computer slept or its network changed: every connection redials now");
+                s.wakes.bump();
+            }
+        });
+    }
     let mut channels = s.spawn_channels();
     // Terminals over the link (term.rs); attach uses the platform's without it.
     let endpoint = match super::term::bind(&ptxp_api::paths::link_term(&b.name)).await {
@@ -1997,7 +2086,7 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                             Err(e) => {
                                 log(&format!("link: {e}"));
                                 tries += 1;
-                                tokio::time::sleep(backoff(tries, 1000, Duration::from_secs(30))).await;
+                                s.pause(backoff(tries, 1000, Duration::from_secs(30))).await;
                                 continue;
                             }
                         }
@@ -2005,7 +2094,7 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                     Err(e) => {
                         log(&format!("link: {e}"));
                         tries += 1;
-                        tokio::time::sleep(backoff(tries, 1000, Duration::from_secs(30))).await;
+                        s.pause(backoff(tries, 1000, Duration::from_secs(30))).await;
                         continue;
                     }
                     Ok(b) if b.state.is_dead() => return Ok(()),
@@ -2038,7 +2127,7 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                         log(&format!("link: {e:#}"));
                         s.record(span, false, Some(&ptxp_api::metrics::error_code_of(&e)));
                         tries += 1;
-                        tokio::time::sleep(backoff(tries, 1000, Duration::from_secs(30))).await;
+                        s.pause(backoff(tries, 1000, Duration::from_secs(30))).await;
                     }
                 }
             }

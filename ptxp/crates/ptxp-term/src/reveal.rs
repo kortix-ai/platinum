@@ -21,6 +21,10 @@ pub struct Reveal {
     open: bool,
     tty: Option<String>,
     offset: Option<u64>,
+    /// The stream's end when the holder answered: the bytes up to it are a replay.
+    total: Option<u64>,
+    /// The program's terminal modes where the stream resumes.
+    modes: Option<crate::modes::State>,
 }
 
 impl Reveal {
@@ -40,9 +44,14 @@ impl Reveal {
             // The tty path ends at ST; wait for it (it is a few bytes away).
             let end = find(&self.held[start..], ST)?;
             let said = String::from_utf8_lossy(&self.held[start..start + end]).trim().to_string();
-            let (tty, off) = said.split_once(';').unwrap_or((&said, ""));
+            // `<tty>;<offset>`, and from a holder that knows them (asked
+            // with PTXP_HOLD_PROTO=2) `;<total>;<modes>`.
+            let mut f = said.split(';');
+            let tty = f.next().unwrap_or("");
             self.tty = (!tty.is_empty()).then(|| tty.to_string());
-            self.offset = off.parse().ok();
+            self.offset = f.next().and_then(|o| o.parse().ok());
+            self.total = f.next().and_then(|t| t.parse().ok());
+            self.modes = f.next().and_then(crate::modes::State::decode);
             self.open = true;
             let rest = self.held.split_off(start + end + ST.len());
             self.held = Vec::new();
@@ -78,6 +87,16 @@ impl Reveal {
     /// The session stream offset the bytes after the marker start at.
     pub fn offset(&self) -> Option<u64> {
         self.offset
+    }
+
+    /// Where the stream was when the holder answered (the replay ends there).
+    pub fn total(&self) -> Option<u64> {
+        self.total
+    }
+
+    /// The terminal modes the program had set at [`Reveal::offset`].
+    pub fn modes(&self) -> Option<crate::modes::State> {
+        self.modes.clone()
     }
 }
 
@@ -143,6 +162,19 @@ mod tests {
         let mut r = Reveal::new();
         assert_eq!(r.push(&wire("/dev/pts/3;12345")).unwrap(), b"\x1b[?1h\x1b=\x1b[H\x1b[2Jdev@box $ ");
         assert_eq!((r.tty(), r.offset()), (Some("/dev/pts/3"), Some(12345)));
+    }
+
+    #[test]
+    fn a_new_holder_names_the_replays_end_and_the_modes() {
+        let mut r = Reveal::new();
+        assert_eq!(r.push(&wire("/dev/pts/3;100;250;m1003,e1006,a1049")).unwrap(), b"\x1b[?1h\x1b=\x1b[H\x1b[2Jdev@box $ ");
+        assert_eq!((r.offset(), r.total()), (Some(100), Some(250)));
+        let st = r.modes().unwrap();
+        assert_eq!((st.mouse, st.encoding, st.alt), (1003, 1006, 1049));
+        // An older holder: offset only.
+        let mut r = Reveal::new();
+        r.push(&wire("/dev/pts/3;100")).unwrap();
+        assert_eq!((r.offset(), r.total(), r.modes()), (Some(100), None, None));
     }
 
     #[test]

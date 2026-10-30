@@ -21,7 +21,9 @@ pub const RESET: &str = concat!(
     "\x1b[0m",                                       // SGR
     "\x1b7\x1b[r\x1b8",                              // scroll region
     "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l", // mouse
+    "\x1b[?1005l\x1b[?1015l\x1b[?1016l",            // mouse encodings
     "\x1b[?1004l",                                   // focus events
+    "\x1b[?2031l",                                   // theme reports
     "\x1b[?2004l",                                   // bracketed paste (the local shell turns it back on)
     "\x1b[>4m",                                      // modifyOtherKeys
     "\x1b[?1l\x1b>",                                 // cursor keys, keypad

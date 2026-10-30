@@ -9,6 +9,7 @@
 //! - [`exec`], [`sandbox`]: commands, managed processes, files, mounts, previews.
 //! - [`volumes`]: the home volume's files API and the missing-blocks upload.
 //! - [`ws`]: WebSocket connect (terminal, link) on the same TLS stack.
+//! - [`wake`]: this computer slept (or the process was stopped): redial everything.
 //!
 //! Every fn is async on the caller's tokio runtime; nothing here spawns a
 //! runtime or blocks a worker (hashing runs in `spawn_blocking`).
@@ -22,7 +23,7 @@ pub use bytes::Bytes;
 pub use reqwest::Method;
 pub use serde_json::Value;
 
-pub use client::{pinnable_origin, Call, Client, Ctx};
+pub use client::{pinnable_origin, renew_pools, Call, Client, Ctx};
 pub use error::{ApiError, CliError, Reported};
 
 pub mod auth;
@@ -41,6 +42,7 @@ pub mod root_disk;
 pub mod sandbox;
 pub mod util;
 pub mod volumes;
+pub mod wake;
 pub mod ws;
 
 #[cfg(test)]

@@ -21,6 +21,9 @@ enum Mode {
     Exit,
     /// Like Ready, the marker naming this stream offset (the holder's).
     Held(u64),
+    /// A holder that knows the protocol of PTXP_HOLD_PROTO=2: offset,
+    /// total, the modes token, then the replay (no `drawn<n>`).
+    Proto(u64, u64, &'static str, &'static [u8]),
 }
 
 enum Ctl {
@@ -69,6 +72,12 @@ async fn serve(listener: TcpListener, st: Arc<Server>, log: mpsc::UnboundedSende
                 Mode::Held(off) => {
                     let mut m = READY.to_vec();
                     m.extend_from_slice(format!("/dev/pts/{};{off}\x1b\\drawn{n}", 9 + n).as_bytes());
+                    ws.send(Message::Binary(m.into())).await.unwrap();
+                }
+                Mode::Proto(off, total, modes, replay) => {
+                    let mut m = READY.to_vec();
+                    m.extend_from_slice(format!("/dev/pts/{};{off};{total};{modes}\x1b\\", 9 + n).as_bytes());
+                    m.extend_from_slice(replay);
                     ws.send(Message::Binary(m.into())).await.unwrap();
                 }
                 Mode::Silent => ws.send(Message::Binary(format!("plain{n}").into_bytes().into())).await.unwrap(),
@@ -198,6 +207,8 @@ struct Rig {
     out: Captured,
     size: Arc<Mutex<(u16, u16)>>,
     term: Option<Term>,
+    /// This computer's sleeps, as the session sees them.
+    wakes: ptxp_api::wake::Wakes,
 }
 
 fn dev_box() -> DevBox {
@@ -264,6 +275,7 @@ async fn rig(tty: bool) -> Rig {
     let out = Captured::default();
     let size = Arc::new(Mutex::new((80u16, 24u16)));
     let sz = size.clone();
+    let wakes = ptxp_api::wake::Wakes::manual();
     let term = Term {
         input,
         events: erx,
@@ -272,8 +284,9 @@ async fn rig(tty: bool) -> Rig {
         tty,
         guard: None,
         stop: Arc::new(AtomicBool::new(false)),
+        wakes: Some(wakes.clone()),
     };
-    Rig { fake, st, log, keys, events, out, size, term: Some(term) }
+    Rig { fake, st, log, keys, events, out, size, term: Some(term), wakes }
 }
 
 impl Rig {
@@ -1080,4 +1093,186 @@ mod gate {
         r.ctl(0, Ctl::Close(1000)).await;
         let _ = done(h).await;
     }
+}
+
+
+// ── sleep, outages and the terminal's modes ─────────────────────────────────
+
+/// What a Claude Code-like TUI turns on: the alternate screen, any-motion
+/// mouse in SGR, focus events, bracketed paste.
+const TUI_ON: &[u8] = b"\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[?2004h";
+const MOVE: &[u8] = b"\x1b[<35;81;6M";
+
+impl Rig {
+    async fn no_key_within(&mut self, d: Duration) {
+        let t = tokio::time::Instant::now() + d;
+        while let Ok(Some(ev)) = tokio::time::timeout_at(t, self.log.recv()).await {
+            assert!(!matches!(ev, Ev::Key(..)), "a byte reached the box: {ev:?}");
+        }
+    }
+}
+
+/// The incident (prod 2026-10-30): mouse moves and keys during an outage
+/// were held and typed into the box at once on reconnect, where a shell
+/// printed `35;81;6M35;81;7M…`. Now nothing typed after the window says it
+/// is reconnecting reaches the box, no report ever does, the terminal stops
+/// sending reports for the outage and gets the program's modes back after.
+#[tokio::test]
+async fn an_outage_types_nothing_into_the_box_and_the_modes_come_back() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend([Mode::Held(0), Mode::Proto(100, 100, "m1003,e1006,f,p,a1049", b"")]);
+    let h = r.start(AttachOpts::default());
+    let Ev::Init(0, init) = r.next().await else { panic!() };
+    assert!(init.contains("PTXP_HOLD_PROTO=2"), "{init}");
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Send(TUI_ON)).await;
+    r.until_out("?2004h").await;
+    // Live, the program asked for the mouse: a move reaches it.
+    r.key(MOVE).await;
+    assert_eq!(r.next().await, Ev::Key(0, MOVE.to_vec()));
+    // The outage: the box is unreachable for 1.6 s.
+    *r.fake.connect_delay.lock().unwrap() = Duration::from_millis(1600);
+    r.ctl(0, Ctl::Cut).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.key(MOVE).await;
+    r.key(b"\x1b[<35;81;7M\x1b[<35;81;").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // The window says it is reconnecting: its reports are off, what is typed goes nowhere.
+    assert!(r.out.text().contains("reconnecting"), "{:?}", r.out.text());
+    let quiet_at = r.out.text().rfind("\x1b[?1003l").expect("the terminal stopped sending moves");
+    r.key(b"8M\x1b[<64;108;44Mtyped blind\r").await;
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    r.until_out("\x1b[?1003h\x1b[?1004h").await;
+    let t = r.out.text();
+    assert!(t.rfind("\x1b[?1003h").unwrap() > quiet_at, "the program's mouse mode back after the outage: {t:?}");
+    assert!(!t.contains("35;81") && !t.contains("typed blind"), "nothing echoed here: {t:?}");
+    // Nothing of the outage reached the box; the first byte after it is the next key.
+    r.no_key_within(Duration::from_millis(150)).await;
+    r.key(b"z").await;
+    assert_eq!(r.next().await, Ev::Key(1, b"z".to_vec()));
+    r.key(MOVE).await;
+    assert_eq!(r.next().await, Ev::Key(1, MOVE.to_vec()), "the mouse works again");
+    r.ctl(1, Ctl::Send(b"[exited]")).await;
+    r.ctl(1, Ctl::Close(1000)).await;
+    assert_eq!(done(h).await.unwrap(), 0);
+}
+
+/// A blip shorter than a second loses nothing typed (only reports).
+#[tokio::test]
+async fn keys_typed_in_a_blip_still_arrive_without_reports() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend([Mode::Held(0), Mode::Held(0)]);
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Send(TUI_ON)).await;
+    r.until_out("?2004h").await;
+    *r.fake.connect_delay.lock().unwrap() = Duration::from_millis(300);
+    r.ctl(0, Ctl::Cut).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    r.key(b"ab\x1b[<35;1;1Mc").await;
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    assert_eq!(r.next().await, Ev::Key(1, b"abc".to_vec()));
+    r.ctl(1, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
+/// The holder names the program's modes where the stream resumes: the
+/// terminal is put in them (a TUI that started while the window was away
+/// gets its mouse and alternate screen), and the mouse reaches it.
+#[tokio::test]
+async fn the_window_takes_the_modes_the_holder_names() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Proto(0, 0, "m1003,e1006,p,a1049,h", b"tui"));
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("tui").await;
+    assert!(r.out.text().starts_with("\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?25ltui"), "{:?}", r.out.text());
+    r.key(MOVE).await;
+    assert_eq!(r.next().await, Ev::Key(0, MOVE.to_vec()));
+    r.ctl(0, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
+/// A reconnect's replay re-runs what the program asked the terminal
+/// (cursor position, colours): answered again, the answers would be typed
+/// into whatever runs now. Stripped from the replay; live queries pass.
+#[tokio::test]
+async fn a_replay_never_asks_the_terminal_again() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Proto(10, 27, "-", b"x\x1b[6ny\x1b]11;?\x07zLIVE"));
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("LIVE").await;
+    assert_eq!(r.out.text(), "xyzLIVE");
+    r.ctl(0, Ctl::Send(b"\x1b[6n")).await;
+    r.until_out("\x1b[6n").await;
+    r.ctl(0, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
+/// This computer slept: the connection from before is dropped at once (its
+/// own dead-connection timer did not run while asleep) and the window
+/// reconnects.
+#[tokio::test]
+async fn a_wake_redials_at_once() {
+    let mut r = rig(true).await;
+    let h = r.start_tuned(AttachOpts::default(), Tuning { dead: Duration::from_secs(30), dead_unproven: Duration::from_secs(30), ..tune() });
+    r.next().await;
+    r.until_out("drawn0").await;
+    // The far end forgot the connection: no frame, no close, ever.
+    r.ctl(0, Ctl::Freeze).await;
+    let t = std::time::Instant::now();
+    r.wakes.bump();
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    assert!(t.elapsed() < Duration::from_millis(500), "redialled in {:?}", t.elapsed());
+    r.until_out("drawn1").await;
+    r.ctl(1, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
+/// A report cut across two reads is put back together: whole to a program
+/// that asked for the mouse, nothing of it to one that did not.
+#[tokio::test]
+async fn a_report_cut_across_reads_is_whole_or_nothing() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.key(b"\x1b[<35;8").await;
+    r.key(b"1;6Ma").await;
+    assert_eq!(r.next().await, Ev::Key(0, b"a".to_vec()), "no mouse asked for: not a byte of it");
+    r.ctl(0, Ctl::Send(b"\x1b[?1000h\x1b[?1006h")).await;
+    r.until_out("1006h").await;
+    r.key(b"\x1b[<0;8").await;
+    r.key(b"1;6M").await;
+    assert_eq!(r.next().await, Ev::Key(0, b"\x1b[<0;81;6M".to_vec()));
+    // A lone Escape goes after a moment.
+    r.key(b"\x1b").await;
+    assert_eq!(r.next().await, Ev::Key(0, b"\x1b".to_vec()));
+    r.ctl(0, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
+/// Over a sleeping box, a mouse move is not the key that wakes it.
+#[tokio::test]
+async fn a_mouse_move_never_wakes_a_sleeping_box() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Send(TUI_ON)).await;
+    r.until_out("?2004h").await;
+    r.fake.asleep.store(true, Ordering::SeqCst);
+    r.ctl(0, Ctl::Close(1011)).await;
+    r.until_out("went to sleep").await;
+    r.key(MOVE).await;
+    r.key(b"\x1b[I\x1b[O").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(r.fake.lookups.load(Ordering::SeqCst), 0, "a mouse move woke the box");
+    r.fake.asleep.store(false, Ordering::SeqCst);
+    r.key(b"k").await;
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    r.ctl(1, Ctl::Close(1000)).await;
+    let _ = done(h).await;
 }

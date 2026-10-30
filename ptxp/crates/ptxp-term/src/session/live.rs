@@ -126,6 +126,7 @@ async fn one(live: &Live, b: &DevBox, keys: usize) -> (Timings, u64, Vec<u64>) {
         tty: true,
         guard: None,
         stop: Arc::new(AtomicBool::new(false)),
+        wakes: Some(ptxp_api::wake::Wakes::manual()),
     };
     let t0 = Instant::now();
     let opts = AttachOpts::default();

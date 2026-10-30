@@ -34,6 +34,8 @@ pub use session::{Answered, Gate, GateOutcome, Question, Timings};
 
 /// ptxp on the box (box setup puts it there).
 pub const BOX_PTXP: &str = "/usr/local/bin/ptxp";
+/// What attach asks of the box's holder ([`hold::PROTO_ENV`]).
+const HOLD_PROTO: &str = "PTXP_HOLD_PROTO=2";
 /// A box-side `ptxp hold` call as dev (an exec runs as root; the sessions are dev's).
 fn as_dev_hold(args: &str) -> String {
     format!("runuser -u dev -- {BOX_PTXP} hold {args} 2>/dev/null")
@@ -159,7 +161,9 @@ pub fn session_name(tab: Option<&str>) -> String {
 /// The first line sent on the socket, typed into the box's root `bash -l`:
 /// TERM; the PTY size, no echo and no signals (keys typed while the session
 /// starts can neither show twice nor ^C it); then `exec su - dev -c "ptxp
-/// hold <session> …"`, whose client prints [`READY`].
+/// hold <session> …"`, whose client prints [`READY`]. `PTXP_HOLD_PROTO=2`
+/// asks a holder that knows it to name, in the marker, where its replay
+/// ends and the terminal modes the program had set (an older one ignores it).
 pub fn init_line(session: &str, cols: u16, rows: u16) -> String {
     init_line_via(session, cols, rows, false, None, None)
 }
@@ -168,7 +172,7 @@ pub fn init_line(session: &str, cols: u16, rows: u16) -> String {
 /// link, the agent's shell that already runs as dev. `dir`: where a new
 /// session starts; `from`: the stream offset a reconnect resumes at.
 pub fn init_line_via(session: &str, cols: u16, rows: u16, link: bool, dir: Option<&str>, from: Option<u64>) -> String {
-    let mut hold = format!("{BOX_PTXP} hold {session} --cols {cols} --rows {rows}");
+    let mut hold = format!("env {HOLD_PROTO} {BOX_PTXP} hold {session} --cols {cols} --rows {rows}");
     if let Some(d) = dir.filter(|d| safe_dir(d)) {
         hold.push_str(&format!(" --dir '{d}'"));
     }
@@ -399,7 +403,7 @@ mod tests {
         let l = init_line("tab-abc", 120, 40);
         assert!(l.ends_with('\n') && l.matches('\n').count() == 1);
         assert!(l.contains("stty cols 120 rows 40 -echo -icanon -isig -ixon"));
-        assert!(l.contains("exec su - dev -c \"exec /usr/local/bin/ptxp hold tab-abc --cols 120 --rows 40\""));
+        assert!(l.contains("exec su - dev -c \"exec env PTXP_HOLD_PROTO=2 /usr/local/bin/ptxp hold tab-abc --cols 120 --rows 40\""), "{l}");
         // The echo of the line never contains the marker's bytes.
         assert!(!l.as_bytes().windows(READY.len()).any(|w| w == READY));
         assert!(!l.contains('\x1b'));
@@ -416,14 +420,14 @@ mod tests {
         let stubbed = format!("stty() {{ :; }}; su() {{ echo \"su:$*\"; }}; {}", l.replacen("exec su", "su", 1));
         let Ok(out) = std::process::Command::new("bash").arg("--norc").arg("-c").arg(&stubbed).output() else { return };
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "su:- dev -c exec /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "su:- dev -c exec env PTXP_HOLD_PROTO=2 /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24");
     }
 
     /// Over the link the shell is dev's already: no su.
     #[test]
     fn the_link_init_line_runs_the_holder_directly() {
         let l = init_line_via("tab-x", 80, 24, true, None, Some(7));
-        assert!(l.contains("; exec /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24 --from 7\n") && !l.contains("su -"), "{l}");
+        assert!(l.contains("; exec env PTXP_HOLD_PROTO=2 /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24 --from 7\n") && !l.contains("su -"), "{l}");
     }
 
     #[test]

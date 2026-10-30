@@ -319,3 +319,116 @@ fn the_server_records_the_directory_and_the_agent_in_the_foreground() {
     assert_eq!(r.cmd.as_ref().and_then(|c| c.first()).map(String::as_str), Some("claude"));
     frame(&mut c, KILL, &[]).unwrap();
 }
+
+// ── modes: what a program leaves on, and a window coming back ───────────────
+
+/// Frames from `c` until `done` holds over the DATA seen (or 20 s):
+/// (every START payload, DATA).
+fn frames_until(c: &mut UnixStream, done: impl Fn(&[u8]) -> bool) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let (mut starts, mut got, mut inbuf, mut buf) = (Vec::new(), Vec::new(), Vec::new(), vec![0u8; 65536]);
+    c.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let t0 = std::time::Instant::now();
+    while !done(&got) && t0.elapsed() < Duration::from_secs(20) {
+        let k = match c.read(&mut buf) {
+            Ok(0) => break,
+            Ok(k) => k,
+            Err(_) => continue,
+        };
+        inbuf.extend_from_slice(&buf[..k]);
+        for (kind, p) in frames(&mut inbuf) {
+            match kind {
+                START => starts.push(p),
+                DATA => got.extend_from_slice(&p),
+                _ => {}
+            }
+        }
+    }
+    (starts, got)
+}
+
+fn has(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A program that turned the mouse on and died without turning it off
+/// (killed, crashed): the shell is in front again, and would type every
+/// mouse move as `35;1;1M`. The holder turns the modes off in the stream
+/// (every window's terminal stops sending) and drops the reports meanwhile.
+#[test]
+fn a_program_that_dies_with_the_mouse_on_leaves_the_shell_untyped() {
+    let d = tempfile::Builder::new().prefix("ptxp-hold-").tempdir_in("/tmp").unwrap();
+    let o = HoldOpts { session: "tab-m".into(), cols: 80, rows: 24, dir: Some("/".into()), from: None, records: None };
+    std::env::set_var("SHELL", "/bin/sh");
+    let mut c = ensure(d.path(), &o).unwrap();
+    frame(&mut c, HELLO, &[0, 80, 0, 24, 0]).unwrap();
+    frame(&mut c, DATA, b"stty -echo; sh -c 'printf \"\\033[?1003h\\033[?1006hTUI\"; kill -9 $$'; echo AFTER$((1+1))\n").unwrap();
+    let (_, got) = frames_until(&mut c, |g| has(g, b"AFTER2") && has(g, b"\x1b[?1003l"));
+    assert!(has(&got, b"\x1b[?1003h") && has(&got, b"TUI"), "{:?}", String::from_utf8_lossy(&got));
+    let on = got.windows(8).position(|w| w == b"\x1b[?1003h").unwrap();
+    let off = got.windows(8).rposition(|w| w == b"\x1b[?1003l").expect("the dead program's mouse mode turned off in the stream");
+    assert!(off > on);
+    // A move the terminal sent before it saw that: never typed.
+    frame(&mut c, DATA, b"\x1b[<35;1;1M\x1b[<35;2;1Mecho Q$((2+1))\n").unwrap();
+    let (_, more) = frames_until(&mut c, |g| has(g, b"Q3"));
+    let text = String::from_utf8_lossy(&more);
+    assert!(text.contains("Q3") && !text.contains("35;1;1M") && !text.contains("35;2;1M"), "{text:?}");
+    frame(&mut c, KILL, &[]).unwrap();
+}
+
+/// The shell's own modes (a shell that asked for reports) are its own:
+/// left on, and its reports reach it.
+#[test]
+fn a_shell_that_asks_for_the_mouse_keeps_it() {
+    let d = tempfile::Builder::new().prefix("ptxp-hold-").tempdir_in("/tmp").unwrap();
+    let o = HoldOpts { session: "tab-s".into(), cols: 80, rows: 24, dir: Some("/".into()), from: None, records: None };
+    std::env::set_var("SHELL", "/bin/sh");
+    let mut c = ensure(d.path(), &o).unwrap();
+    frame(&mut c, HELLO, &[0, 80, 0, 24, 0]).unwrap();
+    // A builtin: the shell itself prints it.
+    frame(&mut c, DATA, b"stty -echo; printf '\\033[?1000hON\\n'; echo R$((0+1))\n").unwrap();
+    let (_, got) = frames_until(&mut c, |g| has(g, b"R1"));
+    std::thread::sleep(Duration::from_millis(600));
+    frame(&mut c, DATA, b"echo R$((1+1))\n").unwrap();
+    let (_, more) = frames_until(&mut c, |g| has(g, b"R2"));
+    assert!(has(&got, b"\x1b[?1000hON") && !has(&more, b"\x1b[?1000l"), "{:?}", String::from_utf8_lossy(&more));
+    frame(&mut c, KILL, &[]).unwrap();
+}
+
+/// A window back after more output than the ring holds (a long sleep over a
+/// busy program): its START says where the stream is and the modes where
+/// its replay starts, and the program in front is asked to repaint.
+#[test]
+fn a_window_back_after_a_gap_gets_the_modes_and_a_repaint() {
+    let d = tempfile::Builder::new().prefix("ptxp-hold-").tempdir_in("/tmp").unwrap();
+    let o = HoldOpts { session: "tab-g".into(), cols: 80, rows: 24, dir: Some("/".into()), from: None, records: None };
+    std::env::set_var("SHELL", "/bin/sh");
+    // A ring of 256 KiB (4 MiB on a box), read when the server starts.
+    std::env::set_var("PTXP_HOLD_RING", "262144");
+    let mut c = ensure(d.path(), &o).unwrap();
+    std::env::remove_var("PTXP_HOLD_RING");
+    frame(&mut c, HELLO, &[0, 80, 0, 24, 0]).unwrap();
+    // A full-screen program that repaints on SIGWINCH, after 400 KB of output.
+    frame(
+        &mut c,
+        DATA,
+        b"stty -echo; sh -c 'trap \"echo REP\\$((6*7))\" WINCH; printf \"\\033[?1049h\\033[?1003h\\033[?1006h\"; head -c 400000 /dev/zero | tr \"\\\\0\" x; echo; echo BU$((1))SY; while :; do sleep 0.05; done'\n",
+    )
+    .unwrap();
+    let (_, got) = frames_until(&mut c, |g| has(g, b"BU1SY"));
+    assert!(got.len() > 400_000, "{} {:?}", got.len(), String::from_utf8_lossy(&got[got.len().saturating_sub(300)..]));
+    drop(c);
+    // Back from byte 10: long gone from the ring.
+    let mut c = connect(d.path(), "tab-g").unwrap();
+    let mut hello = vec![0, 80, 0, 24, 1];
+    hello.extend_from_slice(&10u64.to_be_bytes());
+    frame(&mut c, HELLO, &hello).unwrap();
+    let (starts, again) = frames_until(&mut c, |g| has(g, b"REP42"));
+    let p = &starts[0];
+    let (from, total) = (u64::from_be_bytes(p[..8].try_into().unwrap()), u64::from_be_bytes(p[8..16].try_into().unwrap()));
+    assert!(from > 10 && total >= from && total - from <= 256 << 10, "{from} {total}");
+    let modes = std::str::from_utf8(&p[16..]).unwrap();
+    assert!(modes.contains("m1003") && modes.contains("e1006") && modes.contains("a1049"), "{modes}");
+    assert!(has(&again, b"REP42"), "the program repainted");
+    frame(&mut c, KILL, &[]).unwrap();
+}
+

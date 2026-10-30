@@ -313,6 +313,8 @@ pub(crate) struct Watch<'a> {
     /// The link's cadence of beats, as its other connections saw it.
     pub known: &'a (dyn Fn() -> Option<Duration> + Sync),
     pub boots: tokio::sync::watch::Receiver<Option<String>>,
+    /// This computer's sleeps and network changes ([`ptxp_api::wake`]).
+    pub wakes: tokio::sync::watch::Receiver<u64>,
 }
 
 /// Run one dialled `/mux` connection until it drops or stalls; `slot`
@@ -330,7 +332,7 @@ where
     *slot.lock().unwrap() = Some(c.clone());
     let mut tick = tokio::time::interval(ping);
     tick.tick().await;
-    let Watch { live, known, mut boots } = w;
+    let Watch { live, known, mut boots, mut wakes } = w;
     let mut pulse = super::pulse::Pulse::new(false, live.burst());
     let mut check = tokio::time::interval(live.check());
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -362,6 +364,7 @@ where
                     break "the box restarted (a new boot id on another connection)".into();
                 }
             }
+            _ = ptxp_api::wake::next(&mut wakes) => break super::protocol::WOKE.to_string(),
             _ = check.tick() => {
                 if let Some(super::pulse::Gone::Quiet(q)) = pulse.check(known(), live.heartbeat_min, live.heartbeat, live.check()) {
                     break format!("{} for {} s", super::pulse::QUIET, q.as_secs());

@@ -8,15 +8,20 @@
 //! before 5 s beats send every 15 s: 45 s, as before), and at once when
 //! another connection of the same link hears a new boot id.
 //!
-//! Not flapping on a slow box: the cadence is the slowest gap seen (a slow
-//! beat only ever lengthens the limit), and a verdict is never given right
-//! after this process itself stalled (the beats may be sitting unread in
-//! the socket): only on a check that ran on time.
+//! Not flapping on a slow box: the cadence is the slowest of the last
+//! [`GAPS`] gaps (a slow beat lengthens the limit for a while, not for the
+//! connection's life: one hiccup left a link at 45 s instead of 15 s for
+//! hours, prod 2026-10-30), and a verdict is never given right after this
+//! process itself stalled (the beats may be sitting unread in the socket):
+//! only on a check that ran on time.
 use std::time::{Duration, Instant};
 
 /// How a connection that ended on a quiet heartbeat says so (the channel
 /// prepares the link again at its first failed redial after one).
 pub const QUIET: &str = "the box stopped answering (no heartbeat)";
+
+/// How many of the last gaps between beats set the cadence.
+pub const GAPS: usize = 8;
 
 /// How long beats may go missing: three at `every`, within `min..=max`.
 pub fn limit(every: Option<Duration>, min: Duration, max: Duration) -> Duration {
@@ -29,8 +34,8 @@ pub struct Pulse {
     /// The last beat (or the connection's start, once the agent is known to
     /// beat: a connection that never carries one is dead from its start).
     last: Option<Instant>,
-    /// The slowest gap between two beats on this connection.
-    every: Option<Duration>,
+    /// The last [`GAPS`] gaps between two beats on this connection.
+    gaps: std::collections::VecDeque<Duration>,
     /// The boot this connection reached (its first beat's).
     boot: Option<String>,
     /// When the last check ran: a late one says this process stalled.
@@ -50,7 +55,7 @@ impl Pulse {
     /// `expect`: the agent is known to beat, so the clock runs from now.
     pub fn new(expect: bool, burst: Duration) -> Pulse {
         let now = Instant::now();
-        Pulse { last: expect.then_some(now), every: None, boot: None, checked: now, burst }
+        Pulse { last: expect.then_some(now), gaps: Default::default(), boot: None, checked: now, burst }
     }
 
     /// A beat with the box's boot id; the gap since the previous one.
@@ -59,7 +64,10 @@ impl Pulse {
         // From the previous beat, never from the connection's start.
         let gap = self.boot.as_ref().and(self.last).map(|p| now.duration_since(p));
         if let Some(g) = gap.filter(|g| *g >= self.burst) {
-            self.every = Some(self.every.map_or(g, |e| e.max(g)));
+            if self.gaps.len() == GAPS {
+                self.gaps.pop_front();
+            }
+            self.gaps.push_back(g);
         }
         self.last = Some(now);
         if self.boot.is_none() {
@@ -76,7 +84,7 @@ impl Pulse {
 
     /// The cadence seen on this connection, else `known` (the link's).
     pub fn every(&self, known: Option<Duration>) -> Option<Duration> {
-        self.every.or(known)
+        self.gaps.iter().max().copied().or(known)
     }
 
     /// On a check tick: gone when quiet past [`limit`]. `check` is how
@@ -129,6 +137,23 @@ mod tests {
         p.beat("a");
         assert_eq!(p.every(None), Some(slow));
         assert_eq!(p.boot(), Some("a"));
+    }
+
+    #[test]
+    fn one_slow_beat_lengthens_the_limit_for_a_while_only() {
+        let mut p = Pulse::new(false, Duration::from_millis(1));
+        p.beat("a");
+        std::thread::sleep(Duration::from_millis(40));
+        p.beat("a");
+        let slow = p.every(None).unwrap();
+        for _ in 0..GAPS - 1 {
+            std::thread::sleep(Duration::from_millis(5));
+            p.beat("a");
+        }
+        assert_eq!(p.every(None), Some(slow), "still within the last gaps");
+        std::thread::sleep(Duration::from_millis(5));
+        p.beat("a");
+        assert!(p.every(None).unwrap() < slow, "the slow one aged out");
     }
 
     #[test]

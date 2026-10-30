@@ -134,6 +134,11 @@ Each is a rule now; the PR that encodes it is the source of truth.
   replacing each other froze every terminal (#2068). A machine restart or
   link change ends every terminal stream within ~15 s so windows reconnect
   (#2086).
+- **A sleep or a network change redials everything at once; an outage types
+  nothing.** The link's own timers stop while a laptop sleeps (2026-10-30: 12–80 s
+  to come back, and an outage's mouse moves typed into a shell as `35;81;6M…`).
+  A window holds no reports and keys only through a sub-second blip, and comes
+  back in the program's modes the box names.
 - **Tests never read the developer's real config**: CI runs with an empty
   `XDG_CONFIG_HOME`.
 - **The control plane's disk is production**: crashed sweep spill filled it
