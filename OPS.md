@@ -644,6 +644,43 @@ Watch for:
 
 ---
 
+## 6c. Residential proxy traffic (IPRoyal)
+
+A residential sandbox (`network.residential_proxy`, `docs/networking.md`) exits
+through IPRoyal with this deployment's credential. That credential is an IPRoyal
+**sub-user**, one per environment (`IPROYAL_PROXY_USERNAME` /
+`IPROYAL_PROXY_PASSWORD`, dotenvx in `apps/api/.env.<env>`). A sub-user with no
+traffic left answers `407`, and every residential connection fails closed.
+
+Traffic is bought on demand and moved where it is used:
+
+1. **IPRoyal buys.** Dashboard → Residential → Automatic top-up is on, paid by
+   card: when the account pool reaches the threshold it buys 10 GB. There is no
+   API for this setting.
+2. **Platinum moves.** Every 5 minutes the global leader tops this
+   environment's sub-user up to `residential.keep_gb` (default 2) from the pool,
+   with `IPROYAL_API_TOKEN` (`residentialRefill.ts`). Moving traffic spends
+   nothing.
+3. **The cap.** Once the account's orders this UTC month (every environment
+   together) reach `residential.monthly_cap_gb` (default 100), the leader stops
+   moving traffic. The most a month can spend is the cap plus one top-up.
+
+Pages (`alertKey`), once per condition until it clears:
+
+| `alertKey` | Meaning | Action |
+|---|---|---|
+| `residential.pool_empty` | The pool is empty and the sub-user is below `keep_gb` | Check the auto top-up switch and its card in the IPRoyal dashboard |
+| `residential.capped` | The month's orders reached `monthly_cap_gb` | Raise the cap: `PUT /internal/admin/config/residential.monthly_cap_gb {"value":200}`, or wait for the month |
+| `residential.failing` | Three passes in a row failed (token revoked, API down) | `journalctl -u platinum-control-plane \| grep residential-refill` |
+
+```bash
+# The pool and every sub-user, read-only:
+curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" https://resi-api.iproyal.com/v1/me
+curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" "https://resi-api.iproyal.com/v1/residential-subusers?per_page=50"
+```
+
+---
+
 ## 7. What to read when
 
 - "How does feature X actually work end-to-end?" → `research/spawn-flow.md` (kortix path traced live).
