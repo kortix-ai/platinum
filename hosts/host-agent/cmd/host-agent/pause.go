@@ -2248,7 +2248,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// WILLNEED below covers whatever the budget leaves.
 	timing.begin("memory_pagecache_warm")
 	<-syncWarmDone
-	warmStopSnapMemoryAsync(sandboxID, snapDir)
+	if !resumeReadaheadAfterReady() {
+		warmStopSnapMemoryAsync(sandboxID, snapDir)
+	}
 	timing.begin("hypervisor_spawn")
 	cmd, err := startCH(sandboxID, meta.Cpu, meta.RamMb, args, openLogShared(jailDir, "ch.log"))
 	if err != nil {
@@ -2322,6 +2324,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		// on a 12-core box). Keep the stop-snap on disk so /start can retry.
 		stopVMKeepDisk(sandboxID)
 		return "", fmt.Errorf("guest not ready post-resume")
+	}
+	if resumeReadaheadAfterReady() {
+		warmStopSnapMemoryAsync(sandboxID, snapDir)
 	}
 	// Re-arm the CH-v52 post-restore virtio-net RX-stall keepalive on THIS
 	// session. The resume path previously relied solely on the 30 s
@@ -2406,3 +2411,12 @@ func waitForUFFDPrefault(jailDir string, timeout time.Duration) bool {
 		time.Sleep(200 * time.Millisecond)
 	}
 }
+
+// resumeReadaheadAfterReady (PT_RESUME_READAHEAD_AFTER_READY=1) issues a
+// resume's whole-image WILLNEED once the guest answers instead of just before
+// CH starts. On a 12 GiB image that readahead is ~12 GB of reads queued in the
+// same seconds the guest's first faults (the pages outside its hot set) read
+// the same disk (prod .121 2026-10-30: issued 30.063-30.213, guest ready at
+// 30.497). The hot set is already cached by the sync warm either way. Off by
+// default until a paired canary shows guest_ready gains and no later-fault cost.
+func resumeReadaheadAfterReady() bool { return os.Getenv("PT_RESUME_READAHEAD_AFTER_READY") == "1" }
