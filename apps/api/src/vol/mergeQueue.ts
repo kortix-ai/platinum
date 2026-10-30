@@ -108,6 +108,21 @@ export function classifyMergeFailure(error: string | null | undefined, result: u
   return { failedJobId, transient: false };
 }
 
+/**
+ * The failures count at which selectMergeBatch's next batch is at most half
+ * of a batch of n that ran past its deadline. The batch size halves from
+ * MERGE_BATCH_MAX per failure, so a batch of 16 that timed out came back as
+ * 16 (64 >> 2) and timed out again, its deadline doubling each time while
+ * the volume's FIFO stood still. A lone job is not split further.
+ */
+export function halvingFailures(n: number): number {
+  if (n <= 1) return 0;
+  const target = Math.max(1, Math.floor(n / 2));
+  let f = 0;
+  while ((MERGE_BATCH_MAX >> f) > target) f++;
+  return f;
+}
+
 export type JobUpdate =
   | { id: string; state: 'pending'; attempts: number; failures: number; notBefore: number | null; error: string | null }
   | { id: string; state: 'failed'; attempts: number; failures: number; error: string };
@@ -139,7 +154,7 @@ export function planMergeFailure(jobs: Array<Omit<QueuedJob, 'notBefore'>>, f: M
       return { id: j.id, state: 'pending', attempts, failures: j.failures, notBefore: now + mergeBackoffMs(attempts), error };
     }
     if (culprit) return { id: j.id, state: 'pending', attempts: j.attempts, failures: 0, notBefore: null, error: null };
-    const failures = j.failures + 1;
+    const failures = f.deadline ? Math.max(j.failures + 1, halvingFailures(jobs.length)) : j.failures + 1;
     return { id: j.id, state: 'pending', attempts: j.attempts, failures, notBefore: now + mergeBackoffMs(failures), error };
   });
 }

@@ -271,6 +271,11 @@ export async function sweepBalanceNotifications(deps: SweepDeps = {}): Promise<S
  * purchased is precisely the org that gets blocked the instant enforcement goes
  * live, and it is the population with no other signal at all.
  *
+ * Except when no owner has verified their address. That is a fresh email
+ * signup: its trial waits for verification (auth/index.ts), so it would be
+ * told "credits exhausted" minutes after signing up, at an address nobody has
+ * shown is theirs. An org that ever held credit keeps every notice.
+ *
  * Excluded, matching the gate's own exemptions: the warm pool, orgs flagged
  * internal or postpaid (neither is blocked or stopped at $0, so both emails
  * would threaten what never happens), and soft-deleted tenants (org_tombstones). Scoped to
@@ -300,6 +305,11 @@ async function loadCandidates(warnMicros: number, only?: string[]): Promise<any[
        AND COALESCE(o.metadata->>'internal', '') <> 'true'
        AND COALESCE(o.metadata->>'postpaid', '') <> 'true'
        AND NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = o.id)
+       AND (
+             ca.org_id IS NOT NULL
+          OR EXISTS (SELECT 1 FROM bauth_member m JOIN bauth_user u ON u.id = m.user_id
+                      WHERE m.organization_id = o.id AND m.role = 'owner' AND u.email_verified)
+           )
        AND (
              COALESCE(ca.balance_micros, 0) <= ${warnMicros}
           OR COALESCE(n.low_active, false)

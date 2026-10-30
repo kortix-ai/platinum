@@ -240,11 +240,30 @@ async function statusFields(orgId: string) {
     return {};
   }
 }
+// The signup trial still owed to a personal org: it is granted when the
+// owner's email verifies, once per mailbox (grantTrialCredits). A mailbox that
+// already had its trial on another account still reads as owed here; verifying
+// then grants nothing, which the ledger decides, not this hint.
+export async function pendingTrialUsd(orgId: string): Promise<number> {
+  try {
+    const usd = cfgNumber(K.TRIAL_CREDIT_USD);
+    if (!(usd > 0)) return 0;
+    const rows = await db.execute(sql`
+      SELECT (o.metadata->>'personal') = 'true' AS personal,
+             EXISTS (SELECT 1 FROM credit_ledger l WHERE l.stripe_event_id = ${`trial:${orgId}`}) AS granted
+        FROM bauth_organization o WHERE o.id = ${orgId}`) as any[];
+    return rows[0]?.personal === true && rows[0]?.granted === false ? usd : 0;
+  } catch {
+    return 0;   // a hint, never a reason for /account to fail
+  }
+}
+
 export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/account', async (c) => {
     const auth = c.get('auth');
     const acct = await getAccount(auth.orgId);
+    const trialOnVerifyUsd = await pendingTrialUsd(auth.orgId);
     const [cust] = await db.select().from(billingCustomers).where(sql`${billingCustomers.orgId} = ${auth.orgId}`).limit(1);
     // enforced + low_balance_warn_usd drive the dashboard's low-credit banner.
     // enforced is PER-ORG truth (flag + allowlist scope + internal bypass) so
@@ -301,6 +320,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Same gate as POST /promotions/redeem, so the redeem link only shows
       // where a code can actually be redeemed.
       promotions_available: cfgBool(K.PROMOTIONS),
+      // What verifying the owner's email still grants this org: the signup trial,
+      // while it waits (auth/index.ts). 0 once granted, or for a non-personal org.
+      trial_on_verify_usd: trialOnVerifyUsd,
     });
   })
 

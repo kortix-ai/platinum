@@ -1,0 +1,120 @@
+// The New sandbox form follows the runtime. A microVM picks a template (whose
+// region it runs in) and its size. A durable cell's runner is managed, so the
+// form asks for a Worker and nothing about the machine. A planned runtime is
+// never offered, and no runtime offers a region: a sandbox runs where its
+// template is.
+import { afterEach, expect, mock, test } from 'bun:test';
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { Window } from 'happy-dom';
+
+// Radix Select needs pointer events happy-dom lacks; a native select keeps the
+// same contract (value + onChange({ target: { value } })).
+mock.module('@/components/platinum-select', () => ({
+  PlatinumSelect: ({ value, onChange, children, className, title, disabled, ...rest }) =>
+    React.createElement('select', {
+      value, disabled, title, className, 'aria-label': rest['aria-label'] ?? title,
+      onChange: (e) => onChange?.({ target: { value: e.target.value } }),
+    }, children),
+}));
+mock.module('@/lib/use-is-mobile', () => ({ useIsMobile: () => false }));
+
+const RUNTIMES = [
+  { key: 'microvm', label: 'Cloud Hypervisor microVM', status: 'available', description: 'Full Linux microVM.',
+    capabilities: { volumes: true, gpu: true, snapshot: true } },
+  { key: 'wasm', label: 'WebAssembly', status: 'planned', description: 'not built',
+    capabilities: { volumes: false, gpu: false, snapshot: false } },
+  { key: 'cell', label: 'Durable cell', status: 'available', stage: 'beta', description: 'A stateful V8 isolate.',
+    capabilities: { volumes: false, gpu: false, snapshot: false } },
+];
+const TEMPLATES = [{ id: 'tpl_1', name: 'pt-base', state: 'ready', region: 'eu-west', defaultCpu: 1, defaultRamMb: 512, defaultDiskGb: 4 }];
+
+const cleanups = [];
+afterEach(async () => { for (const c of cleanups.splice(0).reverse()) await c(); });
+
+async function open(extra = {}) {
+  const window = new Window();
+  const prev = Object.fromEntries(['window', 'document', 'navigator', 'IS_REACT_ACT_ENVIRONMENT'].map(k => [k, globalThis[k]]));
+  Object.assign(globalThis, { window, document: window.document, navigator: window.navigator, IS_REACT_ACT_ENVIRONMENT: true });
+  const { SpawnSandboxModal } = await import('@/components/spawn-sandbox-modal');
+  const node = window.document.createElement('div');
+  window.document.body.append(node);
+  const root = createRoot(node);
+  const posts = [];
+  await act(async () => root.render(React.createElement(SpawnSandboxModal, {
+    open: true, onClose: () => {}, runtimes: RUNTIMES, templates: TEMPLATES,
+    gpuEnabled: true, residentialProxyEnabled: true,
+    volumesEnabled: true, volumes: [{ id: 'vol_1', name: 'data' }],
+    apiPost: async (_p, body) => { posts.push(body); return { id: 'sbx_x' }; },
+    ...extra,
+  })));
+  cleanups.push(async () => {
+    await act(async () => root.unmount());
+    await window.happyDOM.close();
+    Object.assign(globalThis, prev);
+  });
+  const doc = window.document;
+  const text = () => node.textContent ?? '';
+  const runtimeSelect = () => [...doc.querySelectorAll('select')].find(s => [...s.querySelectorAll('option')].some(o => o.getAttribute('value') === 'cell'));
+  const pick = async (value) => act(async () => {
+    const s = runtimeSelect();
+    s.value = value;
+    s.dispatchEvent(new window.Event('change', { bubbles: true }));
+  });
+  const create = async () => act(async () => {
+    const b = [...doc.querySelectorAll('button')].find(x => x.textContent === 'Create sandbox');
+    b.click();
+    await new Promise(r => setTimeout(r, 0));
+  });
+  return { text, runtimeSelect, pick, create, posts };
+}
+
+test('the runtime picker offers what can be created, and labels the beta', async () => {
+  const f = await open();
+  const labels = [...f.runtimeSelect().querySelectorAll('option')].map(o => o.textContent);
+  expect(labels).toEqual(['Cloud Hypervisor microVM', 'Durable cell (beta)']);
+  expect(f.text()).not.toContain('WebAssembly');
+});
+
+test('a microVM picks a template and a size, and never a region', async () => {
+  const f = await open();
+  for (const field of ['Template', 'CPU · cores', 'RAM · MiB', 'Disk · GiB', 'GPUs', 'Auto-archive · days', 'Exit IP', 'Volumes']) {
+    expect(f.text()).toContain(field);
+  }
+  expect(f.text()).toContain('Runs in eu-west, the template’s region.');
+  expect(f.text()).not.toMatch(/\bRegion\b/);
+  expect(f.text()).not.toContain('Worker');
+  await f.create();
+  expect(f.posts).toHaveLength(1);
+  expect(f.posts[0]).toMatchObject({ template: 'pt-base', cpu: 1, ram_mb: 512, disk_gb: 4, auto_archive_days: 7 });
+  expect(f.posts[0]).not.toHaveProperty('region');
+  expect(f.posts[0]).not.toHaveProperty('runtime');
+});
+
+test('a durable cell asks for a Worker and nothing about its managed runner', async () => {
+  const f = await open();
+  await f.pick('cell');
+  expect(f.text()).toContain('Worker');
+  expect(f.text()).toContain('Platinum runs and sizes the cell’s runner.');
+  for (const field of ['Template', 'CPU · cores', 'RAM · MiB', 'Disk · GiB', 'GPUs', 'Auto-archive · days', 'Exit IP', 'Volumes', 'Runs in']) {
+    expect(f.text()).not.toContain(field);
+  }
+  for (const field of ['Auto-stop · min', 'Auto-delete · days', 'Network access', 'Env variables']) {
+    expect(f.text()).toContain(field);
+  }
+  await f.create();
+  expect(f.posts).toHaveLength(1);
+  const body = f.posts[0];
+  expect(body).toMatchObject({ runtime: 'cell', auto_archive_days: 0 });
+  for (const key of ['template', 'cpu', 'ram_mb', 'disk_gb', 'gpus', 'volumes', 'network', 'region']) {
+    expect(body).not.toHaveProperty(key);
+  }
+});
+
+test('a cell can be created before any template has loaded', async () => {
+  const f = await open({ templates: [], templatesLoaded: false });
+  await f.pick('cell');
+  await f.create();
+  expect(f.posts).toHaveLength(1);
+  expect(f.posts[0].runtime).toBe('cell');
+});

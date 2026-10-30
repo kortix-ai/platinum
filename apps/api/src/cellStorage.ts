@@ -209,6 +209,21 @@ export function cellTemplateAllowlist(): string[] {
   return raw.split(',').map((t) => t.trim()).filter(Boolean);
 }
 
+// The template a host-managed runtime gets when the caller names none. A cell's
+// runner is managed: the caller picks a Worker, not an image, so create fills in
+// the first allowlisted runner template. Without this, no template meant the
+// default (pt-base), which cellTemplateRefusal then refused. Null keeps the
+// caller's choice: a microVM, a named template, or an inline image.
+export function defaultCellTemplate(
+  runtimeKey: string | null | undefined,
+  template: string | null | undefined,
+  image: unknown,
+): string | null {
+  if (!storageIsHostManaged(runtimeKey || DEFAULT_RUNTIME)) return null;
+  if ((template ?? '').trim() || image != null) return null;
+  return cellTemplateAllowlist()[0] ?? null;
+}
+
 // Returns null when the pairing is acceptable, or the reason it is not.
 export function cellTemplateRefusal(
   runtimeKey: string | null | undefined,

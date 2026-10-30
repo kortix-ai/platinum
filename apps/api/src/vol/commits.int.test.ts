@@ -734,3 +734,41 @@ dbTest('two conditional writes from the same head: exactly one lands, the other 
     expect(await pg`SELECT 1 FROM volume_merge_jobs WHERE volume_id = ${v.id}`).toHaveLength(0);
   }
 });
+
+// A batch about to run past its deadline lands its first jobs and names only
+// those: the rest go straight back to the FIFO, uncharged, and head the next
+// batch. Left running, they waited for the reaper and were charged a failure.
+dbTest('a partial merge hand-off requeues the jobs it left out', async () => {
+  const { submitCommit, completeMerge, dispatchMerge } = await import('./commits');
+  const v = await volume();
+  const mounts = [newMountId(), newMountId(), newMountId(), newMountId()];
+  for (const m of mounts) {
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+             VALUES (${m}, ${v.id}, ${orgId}, ${'sbx_' + m.slice(3)}, ${hostId}, '/data', 1, ${v.head}, ${v.head}, 'mounted')`;
+  }
+  // The first commit is fast-forwarded; the three behind it queue.
+  for (const [i, m] of mounts.entries()) {
+    await submitCommit({ volumeId: v.id, commitId: newCommitId(), baseCommitId: v.head, mountId: m, hostId, imageSha: sha(String(i + 1)),
+      indexSha: sha('f'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' });
+  }
+  // Each queued commit dispatched what was there; send the three as one batch.
+  await pg`UPDATE volume_merge_jobs SET state = 'pending', command_id = NULL WHERE volume_id = ${v.id} AND state = 'running'`;
+  await dispatchMerge(v.id);
+  const running = await pg`SELECT id, command_id FROM volume_merge_jobs WHERE volume_id = ${v.id} AND state = 'running' ORDER BY seq`;
+  expect(running.length).toBe(3);
+  const [cmd] = await pg`SELECT payload FROM host_commands WHERE id = ${running[0]!.command_id}`;
+  expect(cmd!.payload.allowPartial).toBe(true);
+  const [{ head }] = await pg`SELECT head_commit_id AS head FROM volumes WHERE id = ${v.id}`;
+  await completeMerge(hostId, { commandId: running[0]!.command_id, headCommitId: head, commitId: newCommitId(),
+    imageSha: sha('c'), indexSha: sha('d'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, jobs: [{ jobId: running[0]!.id }] });
+  const after = await pg`SELECT id, state, command_id, failures, attempts FROM volume_merge_jobs WHERE volume_id = ${v.id} ORDER BY seq`;
+  const byId = new Map(after.map((j: any) => [j.id, j]));
+  expect(byId.get(running[0]!.id)!.state).toBe('done');
+  for (const j of running.slice(1)) {
+    const row = byId.get(j.id)! as any;
+    // Back in the FIFO (or already in the next batch the hand-off sent), never charged.
+    expect(['pending', 'running']).toContain(row.state);
+    expect(row.command_id === null || row.command_id !== running[0]!.command_id).toBe(true);
+    expect([Number(row.failures), Number(row.attempts)]).toEqual([0, 0]);
+  }
+});

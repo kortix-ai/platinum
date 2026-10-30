@@ -6,7 +6,7 @@
 // so every writer — a mount commit from vold, a gateway mutation, a merge, a
 // restore — is serialized per volume by Postgres and nothing else.
 
-import { and, asc, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { cfgNumber, K } from '../config';
@@ -967,7 +967,9 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     const newId = newCommitId();
     const cmd = await enqueueHostCommand({
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.merge',
-      payload: { volumeId, orgId: vol.orgId, head: refOf(head), newCommitId: newId, jobs: payloadJobs, allowUnchanged: true },
+      // allowPartial: a batch about to run past its deadline lands the jobs
+      // it applied and hands the rest back (completeMerge requeues them).
+      payload: { volumeId, orgId: vol.orgId, head: refOf(head), newCommitId: newId, jobs: payloadJobs, allowUnchanged: true, allowPartial: true },
       visibilityTimeoutS: mergeVisibilityTimeoutS(dirtyBlocks, changedPaths, failures),
     }, tx);
     // Attempts are charged on failure, and only to the job at fault
@@ -1211,6 +1213,10 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
     if (jobs.some((j: any) => j.commandId !== body.commandId || j.state !== 'running')) {
       throw new VolConflict(409, 'conflict', 'merge jobs are not running under this command');
     }
+    // A partial hand-off names the batch's first jobs only: the gateway
+    // stopped before the rest to land these inside its deadline. The rest go
+    // straight back to the FIFO, uncharged (they head the next batch).
+    await requeueLeftOut(tx, body.commandId, jobIds);
     // A merge that ran while an exclusive mount took the volume never lands.
     const holder = body.unchanged ? null : await exclusiveHolder(tx, volumeId);
     if (holder) {
@@ -1245,9 +1251,8 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       logicalBytes: body.logicalBytes, fileCount: body.fileCount, stats: body.stats ?? {}, createdAt: now,
     }).returning();
     // Drive mode: what the batch changed, for the sub_path mounts it did
-    // not reach. Every job the command carried, not only those the body
-    // names: a job folded into this commit that the body left out still
-    // changed head. A sub_path job only ever writes under its sub_path (the
+    // not reach: every job still running under the command (a partial
+    // hand-off's left-out jobs were requeued above). A sub_path job only ever writes under its sub_path (the
     // gateway refuses any change that leaves it), so the batch's subtrees
     // are the whole change; one whole-volume job and nothing is skipped.
     const changed = vol.syncMode === 'drive'
@@ -1278,6 +1283,12 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
     throw new VolConflict(409, 'conflict', 'the head moved while the merge ran; the jobs were requeued', { head_commit_id: res.headCommitId });
   }
   return { headCommitId: res.headCommitId, seq: res.seq };
+}
+
+/** Put the jobs of a merge command its hand-off did not name back in the FIFO. */
+export function requeueLeftOut(tx: Tx, commandId: string, named: string[]): PromiseLike<unknown> {
+  return tx.update(volumeMergeJobs).set({ state: 'pending', commandId: null, notBefore: null })
+    .where(and(eq(volumeMergeJobs.commandId, commandId), eq(volumeMergeJobs.state, 'running'), notInArray(volumeMergeJobs.id, named)));
 }
 
 /** Mark each merged job done on `resultCommitId` and record its side commit's overwritten paths. */

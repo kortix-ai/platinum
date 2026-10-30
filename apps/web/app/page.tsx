@@ -61,7 +61,7 @@ export default async function Home() {
                   '@type': 'Offer',
                   price: '0.0324',
                   priceCurrency: 'USD',
-                  description: '$0.0324 per vCPU-hour + $0.0108 per GB RAM-hour, billed per second. $10 free credit at signup.',
+                  description: '$0.0324 per vCPU-hour + $0.0108 per GB RAM-hour, billed per second. Egress $0.04 per GiB. $10 free credit once your email is verified (Google sign-in counts as verified).',
                 },
                 provider: { '@id': `${SITE_ORIGIN}/#org` },
               },

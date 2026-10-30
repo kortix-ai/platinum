@@ -36,6 +36,7 @@ import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
 import { sendEmail, appBaseUrl } from '../email/client';
 import { renderVerifyEmail } from '../email/templates/verify';
+import { renderResetPasswordEmail } from '../email/templates/reset';
 import { INVITE_TTL_MS } from '../invites';
 import {
   OAUTH_SUPPORTED_SCOPES,
@@ -107,6 +108,11 @@ export const TRUSTED_ORIGINS = [
 // short-circuits on an already-verified user before afterEmailVerification
 // runs, so the milestone credit cannot fire twice off one link.
 const EMAIL_VERIFY_TTL_SECONDS = 60 * 60 * 24;   // 24h
+
+// Password-reset link lifetime: Better Auth's 1h default, stated. Unlike the
+// verification link this one is a stored, single-use token, and it can take
+// over an account, so it stays short.
+const RESET_PASSWORD_TTL_SECONDS = 60 * 60;   // 1h
 
 // Resolve the signing-out user from the session cookie. The /sign-out endpoint
 // runs no session middleware, so the after-hook has no ctx.context.session; the
@@ -333,6 +339,30 @@ export const auth = betterAuth({
     maxPasswordLength: 256,
     autoSignIn: true,
     requireEmailVerification: false,
+    // Password reset by emailed link: POST /request-password-reset sends it
+    // (throttled per address and per IP in verifyEmailGate.ts), the link lands
+    // on the dashboard with ?token=, and POST /reset-password sets the new
+    // password. Every session is revoked with it: a reset after a stolen
+    // password must end the thief's session too.
+    resetPasswordTokenExpiresIn: RESET_PASSWORD_TTL_SECONDS,
+    revokeSessionsOnPasswordReset: true,
+    sendResetPassword: async ({ user, url }) => {
+      try {
+        const { subject, html, text } = renderResetPasswordEmail({
+          resetUrl: pinCallbackToAppOrigin(url),
+          recipientEmail: user.email,
+          expiresInHours: RESET_PASSWORD_TTL_SECONDS / 3600,
+        });
+        const res = await sendEmail({ to: user.email, subject, html, text, category: 'password-reset' });
+        if (!res.sent && !res.skipped) {
+          console.warn(`[bauth] password reset email not sent to ${user.email}: ${res.error ?? res.status}`);
+        }
+      } catch (e: any) {
+        // Best-effort, like the verification mail: a throw here would 500 the
+        // request and tell the caller whether the address has an account.
+        console.warn(`[bauth] password reset email render/send failed for ${user.id}: ${e?.message ?? e}`);
+      }
+    },
     // PT_SIGNUP_MODE=invite-only relies on the user.create.before hook (below)
     // as the sole gate, so an invitee can still sign up. Setting disableSignUp
     // here would refuse the invitee at the framework layer, before the hook
@@ -399,10 +429,15 @@ export const auth = betterAuth({
     afterEmailVerification: async (user) => {
       try {
         const rows = await db.execute(sql`
-          SELECT organization_id FROM bauth_member WHERE user_id = ${user.id} AND role = 'owner'
+          SELECT m.organization_id, (o.metadata->>'personal') = 'true' AS personal
+            FROM bauth_member m JOIN bauth_organization o ON o.id = m.organization_id
+           WHERE m.user_id = ${user.id} AND m.role = 'owner'
         `) as any[];
         for (const row of rows) {
           const orgId = row.organization_id as string;
+          // The signup trial waits for this moment (user.create.after). It goes
+          // to the personal org only: the one the signup made for this address.
+          if (row.personal === true) void grantTrialCredits(orgId, user.email);
           void grantEmailMilestone(orgId, user.id);   // one-time email-verified bonus (new event)
           void maybeEvaluateOrg(orgId);                // email verification unlocks t1
         }
@@ -517,9 +552,12 @@ export const auth = betterAuth({
             await dbGlobal.update(schema.bauthSession)
               .set({ activeOrganizationId: orgId })
               .where(eq(schema.bauthSession.userId, user.id));
-            // One-time trial credit so the first spawn isn't 402'd when
-            // billing enforcement is on. Idempotent per org; never throws.
-            await grantTrialCredits(orgId);
+            // One-time trial credit, for a VERIFIED address only, once per
+            // mailbox. A Google sign-up arrives verified and gets it now; an
+            // email/password sign-up gets it from afterEmailVerification below.
+            // An unverified address got it here before, and with no captcha or
+            // verification that was an unlimited supply of $10 accounts.
+            if (user.emailVerified) await grantTrialCredits(orgId, user.email);
             // Enroll the brand-new org into the tier engine. Covers OAuth sign-ins
             // that arrive already email-verified (no later verification event fires):
             // grant the one-time email bonus if verified, and evaluate for t1. Both
