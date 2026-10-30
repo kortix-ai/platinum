@@ -51,6 +51,9 @@ type Layered struct {
 	readSet map[int64]bool
 	warmMu  sync.Mutex
 	warm    map[SHA]*warmBlock
+	// read: while a WarmStream runs, the blocks read on demand before it
+	// got to them, which it then skips (read ahead, they were never read).
+	read map[SHA]bool
 
 	Fetched atomic.Int64 // blocks read from the store
 	Spilled atomic.Int64 // copied-up blocks stored early (SpillToStore)
@@ -301,6 +304,88 @@ type warmBlock struct {
 	done chan struct{}
 	raw  []byte
 	err  error
+	// slots, for a block WarmStream read ahead: the window slot it holds
+	// until its first read takes it out of warm (once).
+	slots chan struct{}
+	freed sync.Once
+}
+
+// take removes a streamed block from warm at its first read and frees its
+// window slot: the store's block cache serves any later read of it.
+func (l *Layered) take(sha SHA, w *warmBlock) {
+	if w.slots == nil {
+		return
+	}
+	w.freed.Do(func() {
+		l.warmMu.Lock()
+		if l.warm[sha] == w {
+			delete(l.warm, sha)
+		}
+		l.warmMu.Unlock()
+		<-w.slots
+	})
+}
+
+// WarmStream reads ahead the stored blocks at idx in the order given, at
+// most par at a time and at most window of them read ahead and not read yet,
+// so a long list (an apply writing thousands of small files, each in its own
+// side block) costs a few round trips' worth of waiting instead of one per
+// block, in bounded memory. Warm takes at most maxReads blocks; past them an
+// apply read every block on demand, one store round trip after another.
+// stop ends the read-ahead (blocks already read stay until read or dropped
+// with the image).
+func (l *Layered) WarmStream(idx []int64, par, window int) (stop func()) {
+	ctx, cancel := context.WithCancel(l.ctx)
+	if len(idx) == 0 {
+		return cancel
+	}
+	l.warmMu.Lock()
+	if l.read == nil {
+		l.read = map[SHA]bool{}
+	}
+	l.warmMu.Unlock()
+	slots := make(chan struct{}, max(window, 1))
+	sem := make(chan struct{}, max(par, 1))
+	go func() {
+		for _, i := range idx {
+			sha, _ := l.base.BlockSHA(i)
+			if sha.IsZero() {
+				continue
+			}
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			l.warmMu.Lock()
+			if l.warm[sha] != nil || l.read[sha] {
+				l.warmMu.Unlock()
+				<-slots
+				continue
+			}
+			w := &warmBlock{done: make(chan struct{}), slots: slots}
+			l.warm[sha] = w
+			l.warmMu.Unlock()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				// Never fetched: a reader waiting on it reads it itself.
+				w.err = ctx.Err()
+				close(w.done)
+				return
+			}
+			go func() {
+				defer func() { <-sem }()
+				defer close(w.done)
+				w.err = Safely(func() error {
+					var err error
+					w.raw, err = l.st.Get(ctx, l.org, sha.String())
+					return err
+				})
+			}()
+		}
+	}()
+	return cancel
 }
 
 // Warm reads the stored blocks at idx (as the image's base has them) in the
@@ -406,6 +491,9 @@ func (l *Layered) fetch(sha SHA) ([]byte, error) {
 	l.Fetched.Add(1)
 	l.warmMu.Lock()
 	w := l.warm[sha]
+	if w == nil && l.read != nil {
+		l.read[sha] = true
+	}
 	l.warmMu.Unlock()
 	var raw []byte
 	var err error
@@ -416,6 +504,7 @@ func (l *Layered) fetch(sha SHA) ([]byte, error) {
 			return nil, l.ctx.Err()
 		}
 		raw, err = w.raw, w.err
+		l.take(sha, w)
 	}
 	if w == nil || err != nil {
 		// Not read ahead, or the read ahead failed: read it now, and

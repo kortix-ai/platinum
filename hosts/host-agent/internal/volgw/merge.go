@@ -111,7 +111,16 @@ type MergeReq struct {
 	// AllowUnchanged: the CP takes a batch that changes nothing as
 	// Unchanged (head stays), so the gateway writes no commit for it.
 	AllowUnchanged bool `json:"allowUnchanged,omitempty"`
+	// AllowPartial: the CP takes a hand-off naming only the batch's first
+	// jobs and puts the rest back in the FIFO. A batch that would run past
+	// its deadline then lands what it applied instead of losing all of it.
+	AllowPartial bool `json:"allowPartial,omitempty"`
 }
+
+// mergeApplyShare is the share of a merge's deadline its applies may use
+// when the CP takes a partial hand-off: past it no further job is started,
+// and the rest is left for publishing what was applied.
+var mergeApplyShare = 0.5
 
 // JobResult is one job's report.
 type JobResult struct {
@@ -218,9 +227,25 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	s.steps.mark("load")
 	given := map[string]*givenCommit{}
 	results := make([]JobResult, len(r.Jobs))
-	folded := 0
+	applied := make([]bool, len(r.Jobs))
+	folded, deferred, applies := 0, 0, 0
+	var cutAt time.Time
+	if dl, ok := ctx.Deadline(); ok && r.AllowPartial {
+		cutAt = start.Add(time.Duration(float64(dl.Sub(start)) * mergeApplyShare))
+	}
 	for u := range units {
 		un := &units[u]
+		// Past its share of the deadline the batch stops at a job boundary
+		// and publishes what it has: the rest go back to the FIFO. Run to
+		// the deadline, every try redid the whole batch and failed again.
+		if u > 0 && !cutAt.IsZero() && time.Now().After(cutAt) {
+			for _, rest := range units[u:] {
+				deferred += len(rest.jobs)
+			}
+			g.cfg.Logf("[volgw] merge %s %s: past %.0f%% of its deadline after %d of %d applies; landing them, %d job(s) back to the queue",
+				r.VolumeID, r.NewCommitID, mergeApplyShare*100, u, len(units), deferred)
+			break
+		}
 		// A folded apply's failure is blamed on its first job: the CP's
 		// retries split the batch until that job merges alone, unfolded.
 		if un.in.err != nil {
@@ -237,6 +262,10 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 		if err != nil {
 			return nil, jobFailed(un.job.JobID, err)
 		}
+		applies++
+		for _, j := range un.jobs {
+			applied[j] = true
+		}
 		if un.in.fold == nil {
 			results[un.jobs[0]] = *res
 		} else {
@@ -247,14 +276,22 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 		}
 		un.in = jobInput{}
 	}
-	out.Jobs = results
+	out.Jobs = results[:0:0]
+	for i, ok := range applied {
+		if ok {
+			out.Jobs = append(out.Jobs, results[i])
+		}
+	}
 	g.mergeReads.Store(r.VolumeID, s.img.Reads())
 	if r.AllowUnchanged && noActions(out.Jobs) {
 		// Moving head for nothing would send every other drive mount a sync,
 		// each of which commits and merges again.
 		out.Unchanged = true
 		out.ImageSha, out.IndexSha, out.SizeBytes = r.Head.ImageSha, r.Head.IndexSha, r.Head.SizeBytes
-		out.Stats = map[string]any{"jobs": len(r.Jobs), "applies": len(units), "folded": folded, "duration_ms": time.Since(start).Milliseconds(), "unchanged": true}
+		out.Stats = map[string]any{"jobs": len(out.Jobs), "applies": applies, "folded": folded, "duration_ms": time.Since(start).Milliseconds(), "unchanged": true}
+		if deferred > 0 {
+			out.Stats["deferred_jobs"] = deferred
+		}
 		if g.cfg.CP != nil {
 			if _, err := g.cfg.CP.CompleteMerge(ctx, *out); err != nil {
 				return nil, batchFailed(fmt.Errorf("volgw: merge complete: %w", err))
@@ -269,8 +306,11 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	out.ImageSha, out.IndexSha, out.SizeBytes = co.Commit.ImageSha, co.Commit.IndexSha, co.Commit.SizeBytes
 	out.LogicalBytes, out.FileCount = co.LogicalBytes, co.FileCount
 	out.Stats = co.Stats
-	out.Stats["jobs"] = len(r.Jobs)
-	out.Stats["applies"], out.Stats["folded"] = len(units), folded
+	out.Stats["jobs"] = len(out.Jobs)
+	if deferred > 0 {
+		out.Stats["deferred_jobs"] = deferred
+	}
+	out.Stats["applies"], out.Stats["folded"] = applies, folded
 	if s.checkIndex {
 		out.Stats["index_checked"] = true
 		if s.diverged > 0 {
@@ -510,6 +550,44 @@ func sideReads(in jobInput) []int64 {
 	return out
 }
 
+// applyReadPar and applyReadWindow bound an apply's side read-ahead: reads
+// in flight, and blocks read ahead and not read yet (1 MiB each).
+const (
+	applyReadPar    = 32
+	applyReadWindow = 256
+)
+
+// applyReads lists the side blocks a plan's puts read, in apply order: the
+// partial blocks at the edges of each written file's extents (sideReads).
+func applyReads(plan *volimg.Plan, sideMap *volimg.ImageMap) []int64 {
+	seen := map[int64]bool{}
+	var out []int64
+	add := func(off uint64) {
+		i := int64(off / volimg.BlockSize)
+		if sha, _ := sideMap.BlockSHA(i); !sha.IsZero() && !seen[i] {
+			seen[i] = true
+			out = append(out, i)
+		}
+	}
+	for _, a := range plan.Actions {
+		if a.Kind != volimg.ActPut || a.Entry == nil || a.Entry.Type != volimg.TypeFile {
+			continue
+		}
+		for _, x := range a.Entry.Extents {
+			if x.Len == 0 {
+				continue
+			}
+			if x.ImageOff%volimg.BlockSize != 0 || x.Len < volimg.BlockSize {
+				add(x.ImageOff)
+			}
+			if end := x.ImageOff + x.Len; end%volimg.BlockSize != 0 && end/volimg.BlockSize != x.ImageOff/volimg.BlockSize {
+				add(end - 1)
+			}
+		}
+	}
+	return out
+}
+
 // mergeJobSafe is mergeJob with a bug it trips (the side image is guest
 // written) turned into that job's failure, never the host-agent's crash.
 func (g *Gateway) mergeJobSafe(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput, given map[string]*givenCommit) (res *JobResult, err error) {
@@ -721,6 +799,11 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		sha, _ := sideMap.BlockSHA(i)
 		return sha, true // a hole shares as a hole
 	}
+	// Every side block the apply reads, in the order it reads them, read
+	// ahead in a bounded window: a side whose new files sit in more blocks
+	// than Warm takes was otherwise read one block per file, a store round
+	// trip each, and a busy drive's batch ran for many minutes.
+	defer side.WarmStream(applyReads(plan, sideMap), applyReadPar, applyReadWindow)()
 	for _, a := range plan.Actions {
 		switch a.Kind {
 		case volimg.ActRemove:
