@@ -134,3 +134,22 @@ test('any other refusal shows no Billing link', async () => {
   expect(f.text()).toContain('template not ready');
   expect(f.text()).not.toContain('Open Billing');
 });
+
+// Prod, 2026-10-30: the ONE shared template a new org saw was pt-celld, the
+// cell runner, so it was preselected for every first microVM.
+test('a new org gets the Platinum default image, never the cell runner', async () => {
+  const f = await open({ templates: [{ id: 'tpl_c', name: 'pt-celld', state: 'ready', region: 'eu-west' }] });
+  expect(f.text()).toContain('Platinum default image');
+  const opts = [...document.querySelectorAll('option')].map(o => o.textContent);
+  expect(opts).not.toContain('pt-celld');
+  await f.create();
+  expect(f.posts).toHaveLength(1);
+  expect(f.posts[0]).not.toHaveProperty('template');
+  expect(f.posts[0]).toMatchObject({ cpu: 1, ram_mb: 512, disk_gb: 2 });
+});
+
+test('an org template still wins over the default', async () => {
+  const f = await open({ templates: [{ id: 'tpl_x', name: 'my-app', state: 'ready', region: 'eu-west', defaultCpu: 2, defaultRamMb: 1024, defaultDiskGb: 5 }] });
+  await f.create();
+  expect(f.posts[0]).toMatchObject({ template: 'my-app', cpu: 2, ram_mb: 1024, disk_gb: 5 });
+});

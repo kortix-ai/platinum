@@ -124,6 +124,12 @@ function Modal({ title, subtitle, onClose, children, footer, wide, panel }: any)
   );
 }
 
+// "No template": the API boots its default image (defaultTemplate.ts), which
+// every org can use. Always offered, and chosen when the org has no template.
+const DEFAULT_TPL = '__platinum_default__';
+const DEFAULT_SPEC = { cpu: 1, ramMb: 512, diskGb: 2 };   // defaultImageSpec() in apps/api
+const CELL_RUNNER = /(^|__)pt-celld$/;
+
 // One standard control across the whole panel so every field lines up: same
 // height (h-9 = 36px) and text size for name, template, resources,
 // lifecycle and env inputs. `inputCls` is the height-less base so multi-line
@@ -161,12 +167,16 @@ export function SpawnSandboxModal({
   volumes = [],
   volumesEnabled = false,
 }: SpawnSandboxModalProps) {
-  const ready = (templates || []).filter(t => t.state === 'ready');
+  // The microVM template list. A cell's runner template (pt-celld; an org's
+  // inline build is <org>__pt-celld) only runs cells, and on prod it was the
+  // ONE shared template a new org saw — so it was preselected for every first
+  // microVM. It never belongs here: a cell picks its runner by itself.
+  const ready = (templates || []).filter(t => t.state === 'ready' && !CELL_RUNNER.test(t.name));
   const initialTpl = (
     ready.find(t => t.name === 'kortix-computer') ??
     ready.find(t => t.name === 'pt-base') ??
     ready[0]
-  )?.name ?? '';
+  )?.name ?? DEFAULT_TPL;
 
   const [name, setName] = useState('');
   const [tpl,  setTpl]  = useState<string>(initialTpl);
@@ -239,6 +249,7 @@ export function SpawnSandboxModal({
 
   // Snap CPU/RAM/disk to chosen template defaults whenever it changes.
   useEffect(() => {
+    if (tpl === DEFAULT_TPL) { setCpu(DEFAULT_SPEC.cpu); setRam(DEFAULT_SPEC.ramMb); setDisk(DEFAULT_SPEC.diskGb); return; }
     const t = ready.find(x => x.name === tpl);
     if (!t) return;
     setCpu (t.defaultCpu     ?? t.default_cpu      ?? 1);
@@ -254,7 +265,7 @@ export function SpawnSandboxModal({
   // (disabled: busy || !tpl) so the click silently no-ops. Re-sync to a valid
   // default once templates load, without clobbering an explicit user pick.
   useEffect(() => {
-    if (ready.length && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
+    if (tpl !== DEFAULT_TPL && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready.length]);
 
@@ -369,7 +380,7 @@ export function SpawnSandboxModal({
     try {
       const body = {
         // A sandbox runs where its template is: there is no region to send.
-        ...(managed ? {} : { template: tpl }),
+        ...(managed || tpl === DEFAULT_TPL ? {} : { template: tpl }),
         // Omitted for the default so a request from this modal is byte-identical
         // to one from before runtimes existed; the API defaults to microvm.
         ...(runtime && runtime !== 'microvm' ? { runtime } : {}),
@@ -505,17 +516,15 @@ export function SpawnSandboxModal({
         h(PlatinumSelect, {
           value: tpl,
           onChange: (e: any) => setTpl(e.target.value),
-          disabled: ready.length === 0,
           className: fieldCls,
         },
-          ready.length === 0
-            ? h('option', { value: '' }, templatesLoaded ? 'no templates in this organization' : 'loading templates…')
-            // Name only: long ppwarm-<uuid> names already reach the edge. The
-            // region shows under the field instead.
-            : ready.map(t => h('option', { key: t.id, value: t.name }, t.name)),
+          h('option', { key: DEFAULT_TPL, value: DEFAULT_TPL }, 'Platinum default image'),
+          // Name only: long ppwarm-<uuid> names already reach the edge. The
+          // region shows under the field instead.
+          ...ready.map(t => h('option', { key: t.id, value: t.name }, t.name)),
         ),
-        (templatesLoaded && ready.length === 0)
-          ? h('span', { className: hintWarnCls }, 'None available here — build one in the Templates tab, or switch organization.')
+        tpl === DEFAULT_TPL
+          ? h('span', { className: hintCls }, 'A general-purpose Linux image. Build your own in Templates.')
           : tplRegion && h('span', { className: hintCls }, `Runs in ${tplRegion}, the template’s region.`),
       ),
 
