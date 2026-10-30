@@ -18,7 +18,14 @@ sleeps when you are idle, and keeps your work through restarts.
 
 1. Install `ptxp` and sign in: `ptxp docs install`.
 2. Move your whole development setup: run `ptxp`, or tell your coding agent `Set me up on PTXP: run ptxp migrate --print and follow it`.
-3. Or move only the work in front of you. Tell your coding agent, in that repository:
+3. Or move one project, with everything it needs from this computer. Click
+   **Copy for your agent** on this page (or in `ptxp open`) and paste it into
+   any coding agent started in that project. It reads like this, with a link
+   that works for a day for your organization only:
+
+> Move this project to PTXP: https://platinum.dev/ptxp/move.md?k=…
+
+   With `ptxp` installed, this sentence works too:
 
 > Move this work to my PTXP box: run `ptxp docs move` and follow it.
 
@@ -26,9 +33,9 @@ sleeps when you are idle, and keeps your work through restarts.
 
 - `ptxp docs install`: install, sign in, update, uninstall.
 - `ptxp docs daily`: windows, ports, links, sharing, size, more machines, sleep, save and restore.
-- `ptxp docs moving-work`: move a repository (with its uncommitted work and the agent conversation) onto your computer.
+- `ptxp docs moving-work`: move a project (its uncommitted work, env, variables, logins and the agent conversation) onto your computer.
 - `ptxp docs agents`: coding agents on your computer on Platinum.
 - `ptxp docs troubleshooting`: when something does not work.
-- `ptxp docs move`: the step-by-step prompt a coding agent follows to move your current work.
+- `ptxp docs move`: the runbook a coding agent follows to move a project.
 
 The same pages are at `https://platinum.dev/ptxp/docs` once you are signed in.

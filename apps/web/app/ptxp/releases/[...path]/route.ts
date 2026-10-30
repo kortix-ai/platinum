@@ -15,6 +15,7 @@
 // (PTXP_RELEASES_GITHUB_TOKEN) and passed through; the token never reaches
 // the client. Nothing is cached where another caller could read it.
 import { API_ORIGIN } from '../../../../lib/site';
+import { linkAccess, linkToken } from '../../../../lib/ptxp-access';
 
 const REPO = process.env.PTXP_RELEASES_REPO ?? 'kortix-ai/platinum';
 const VERSION = /^ptxp-v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -47,6 +48,10 @@ function text(status: number, body: string): Response {
 /** null when the caller may have releases, else the refusal. */
 async function refused(req: Request): Promise<Response | null> {
   const auth = req.headers.get('authorization') ?? '';
+  // An agent link (the installer run from the move runbook): checked by the
+  // control plane like the proxy does; it opens downloads, nothing more.
+  const link = linkToken(new URL(req.url), req.headers);
+  if (link) return (await linkAccess(link, { api: process.env.PTXP_RELEASES_API_ORIGIN ?? API_ORIGIN })) ? null : text(401, 'this agent link is not valid any more: copy a new one from platinum.dev/ptxp/docs');
   if (!/^Bearer \S+$/.test(auth)) return text(401, 'ptxp releases need your Platinum key: ptxp login (or PLATINUM_API_KEY)');
   let r: Response;
   try {

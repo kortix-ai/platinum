@@ -3,6 +3,7 @@
 // Server-rendered from ./pages.ts; no client code.
 import { Markdown } from '../app/markdown';
 import { PtxpLogo } from '../app/mark';
+import { AgentLinkButton } from '../app/agent-link';
 import { linkTopics, PAGES, type DocPage } from './pages';
 
 const TOKENS = `
@@ -26,7 +27,8 @@ export function DocsView({ doc }: { doc: DocPage }) {
         <div className="mx-auto flex h-14 max-w-5xl items-center gap-4 px-4 sm:px-6">
           <a href="/ptxp/docs" className="shrink-0 text-[var(--x-fg)]" aria-label="PTXP docs"><PtxpLogo suffix="docs" /></a>
           <BetaBadge />
-          <a href="/ptxp/app" className="ml-auto shrink-0 text-[11px] text-[var(--x-mut)] hover:text-[var(--x-fg)]">Open the app →</a>
+          <AgentLinkButton className="ml-auto" />
+          <a href="/ptxp/app" className="shrink-0 text-[11px] text-[var(--x-mut)] hover:text-[var(--x-fg)]">Open the app →</a>
         </div>
       </header>
       <div className="mx-auto grid max-w-5xl gap-8 px-4 py-8 sm:px-6 md:grid-cols-[12rem_1fr]">

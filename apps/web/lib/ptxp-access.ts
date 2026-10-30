@@ -62,3 +62,35 @@ export const PTXP_PRIVATE_HEADERS: ReadonlyArray<readonly [string, string]> = [
   ['x-robots-tag', 'noindex, nofollow'],
   ['vary', 'Cookie, Authorization'],
 ];
+
+/** What an agent link opens, and nothing else. */
+export const LINK_PATHS = /^\/ptxp\/(?:move\.md|install\.sh|releases\/.+)$/;
+export const LINK_PREFIX = 'ptxpl_';
+
+/** The agent link a request carries: `?k=` or `Authorization: Bearer ptxpl_…`. */
+export function linkToken(url: URL, headers: Headers): string | null {
+  const k = url.searchParams.get('k');
+  if (k && k.startsWith(LINK_PREFIX) && k.length <= 512) return k;
+  const m = /^Bearer\s+(ptxpl_\S{1,506})$/i.exec(headers.get('authorization') ?? '');
+  return m ? m[1] : null;
+}
+
+/** Whether the control plane accepts this agent link. Never throws; fails closed. */
+export async function linkAccess(token: string, opts: { fetch?: Fetch; api?: string; timeoutMs?: number } = {}): Promise<boolean> {
+  const f = opts.fetch ?? fetch;
+  try {
+    const r = await f(`${(opts.api ?? API_ORIGIN).replace(/\/$/, '')}/v1/ptxp/agent-link/check`, {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify({ token }),
+      cache: 'no-store',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(opts.timeoutMs ?? 5000),
+    });
+    if (!r.ok) return false;
+    const v = (await r.json()) as { ok?: unknown } | null;
+    return v?.ok === true;
+  } catch {
+    return false;
+  }
+}

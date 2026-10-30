@@ -6,18 +6,30 @@ You are in a terminal with work in progress: a repository or a worktree with
 uncommitted changes, maybe a coding-agent conversation. Move it onto your
 computer on Platinum and carry on there.
 
-## The one-liner
+## Hand it to any agent
 
-Tell any coding agent (Claude Code, Codex, Cursor, opencode, pi), started in
-that repository:
+Click **Copy for your agent** at the top of these pages (or in `ptxp open`),
+and paste the sentence into any coding agent (Claude Code, Codex, Cursor,
+opencode, pi) started in the project:
+
+> Move this project to PTXP: https://platinum.dev/ptxp/move.md?k=…
+
+The link opens the move runbook for that agent with no sign-in of its own. It
+works for a day, for your organization only, and opens nothing else: no
+account, no machine, no other page. It is not an API key. The agent installs
+`ptxp` if it is missing, has you click Authorize once in the browser, and does
+the rest: finds the project and branch, everything it reads from this whole
+computer (env files, shell variables, Keychain items, CLI logins, toolchains,
+local services), moves it, rebuilds dependencies on the box, proves the copy
+is identical and runs, carries the conversation over, opens a window there,
+and reports what moved and what it left here (production secrets stay unless
+you say so). Your local copy is not touched.
+
+With `ptxp` already installed, this sentence does the same:
 
 > Move this work to my PTXP box: run `ptxp docs move` and follow it.
 
-It needs nothing else. `ptxp docs move` prints the steps: find the repository
-and branch, move it with everything uncommitted, bring the env files it needs,
-prove the copy is identical and runs, carry the conversation over, and tell you
-how to continue. Your local copy is not touched. Agents with the ptxp skill
-also act on just "move this work to my PTXP box".
+Agents with the ptxp skill also act on just "move this project to PTXP".
 
 ## What moves
 
@@ -29,6 +41,7 @@ also act on just "move this work to my PTXP box".
 | Stashes | in the same order |
 | Env files (`.env*`, `*.local`, `.envrc`, `.dev.vars`, under 1 MB) | to `~/.pt/secrets/` (0600), linked into the repository; `--skip-prod` keeps production-grade ones here |
 | Linked worktrees under the folder | as worktrees of the moved repository (`--no-worktrees` leaves them) |
+| Variables the project reads from your shell, Keychain items, CLI logins | by the agent, with `ptxp move-secret --env`, `ptxp move-secret --keychain`, `ptxp move-file` and `ptxp onboard --only`; values are never shown to it |
 | The agent conversation in progress (`--sessions`) | Claude Code's and Codex's session for that repository, so `claude --resume <id>` or `codex resume <id>` continues it there |
 
 The repository lands at its path under your home: `~/code/app` is
@@ -41,7 +54,7 @@ a repository of its own, with every branch and stash.
 - Dependencies, build output and caches (`node_modules`, `target`, `.next`, …): install and build on your computer on Platinum.
 - Other ignored files, and env files of 1 MB or more.
 - Local databases and Docker volumes: dump and restore them if you need the data.
-- Logins and agent settings: `ptxp onboard` moves those once, or `ptxp move-file <path>` and `ptxp move-secret` one at a time.
+- Production secrets, unless you ask for them (the agent lists what it left).
 - Nothing changes on this computer. From the move on, the two copies are separate: continue in one of them.
 
 ## By hand

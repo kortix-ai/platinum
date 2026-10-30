@@ -17,7 +17,11 @@ every machine shares. Setup (`ptxp`) moves them from this computer once.
 Paste one sentence into any coding agent on this computer:
 
 - Set up your computer on Platinum: `Set me up on PTXP: run ptxp migrate --print and follow it`
-- Move the work in front of you:
+- Move one project with everything it needs: **Copy for your agent** on the docs or in the app, then paste:
+
+> Move this project to PTXP: https://platinum.dev/ptxp/move.md?k=…
+
+- The same with `ptxp` installed:
 
 > Move this work to my PTXP box: run `ptxp docs move` and follow it.
 

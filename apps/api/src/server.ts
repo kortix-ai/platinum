@@ -55,6 +55,7 @@ import { adminRoute } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
+import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
@@ -1637,6 +1638,11 @@ app.get('/v1/apps/github/callback', handleGithubCallback);
 // endpoints above. Abuse-bounded by its own per-IP token bucket in the route.
 app.route('/v1/contact', contactRoute);
 
+// PTXP agent links — the check is PUBLIC (the web gate holds only the link,
+// verified by its HMAC and the org's PTXP flag), so it sits before the /v1/*
+// authMiddleware. Minting a link is authenticated (mounted below).
+app.post(`${PTXP_LINK_PATH}/check`, ptxpAgentLinkCheck);
+
 // Worker storage — an S3 endpoint over one worker's folder, so stock `celld
 // deploy` (and `celld r2`, `celld cell list`) work against Platinum. PUBLIC in
 // the sense the Stripe webhook is: registered BEFORE the bearer middleware,
@@ -2860,6 +2866,7 @@ app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
 app.route(PTXP_ADMIN_PATH, ptxpAdminRoute);
+app.route(PTXP_LINK_PATH, ptxpAgentLinkRoute);
 // Payments + operator-issued refunds. Mounted at the same prefix as adminRoute
 // (Hono falls through to the next router when the first does not match), so the
 // org-scoped levers here read as /internal/admin/orgs/:id/… alongside the
@@ -2915,6 +2922,8 @@ const hiddenApiPrefixes = (): string[] => [
   // The PTXP internal-beta switch (api/ptxpAdmin.ts): an operator surface that
   // names PTXP, so never in the public spec, whatever the flag says.
   PTXP_ADMIN_PATH,
+  // PTXP agent links (api/ptxpAgentLink.ts): private beta, never in the public spec.
+  '/v1/ptxp',
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',
