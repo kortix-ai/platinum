@@ -75,6 +75,9 @@ const meterEventTypes = () => sql.raw(`'sandbox.egress','sandbox.residential_pro
 // old is correct for every decision anyone makes from this panel, and the
 // alternative is recomputing a multi-hundred-thousand-row aggregate per poll.
 const ANALYTICS_TTL_MS = 60_000;
+// Display-only fleet counts/history may lag by ten seconds. Live host health,
+// placement limits and regional authentication are always evaluated per request.
+const CAPACITY_HISTORY_TTL_MS = 10_000;
 
 // Upper bound on rows a pagination total is allowed to touch.
 //
@@ -1431,16 +1434,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE h.state != 'lost'
          ORDER BY h.ram_allocated_mb::float / NULLIF(h.ram_total_mb, 0) DESC NULLS LAST
       `),
-      db.execute(sql`
+      cachedAnalytics('admin:capacity:states', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
         SELECT state, count(*)::int AS n
           FROM sandboxes
          WHERE deleted_at IS NULL
            AND org_id != 'org_pool_warm_internal'
          GROUP BY state
-      `),
+      `)),
       // No-capacity rejections in the last hour — emitted by /v1/sandboxes
       // when the scheduler returns no placement.
-      db.execute(sql`
+      cachedAnalytics('admin:capacity:rejections', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
         SELECT created_at, org_id, resource_id, ip,
                metadata->'excluded_hosts' AS excluded_hosts,
                metadata->>'pool' AS pool, metadata->>'pool_fallback' AS pool_fallback
@@ -1449,17 +1452,17 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND created_at > NOW() - INTERVAL '1 hour'
          ORDER BY created_at DESC, id DESC
          LIMIT 51
-      `),
+      `)),
       // Hourly histogram of created sandboxes — last 24 h, includes the
       // current bucket. Excludes pool VMs (which would dwarf real activity).
-      db.execute(sql`
+      cachedAnalytics('admin:capacity:hourly', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
         SELECT date_trunc('hour', created_at) AS hour, count(*)::int AS n
           FROM sandboxes
          WHERE org_id != 'org_pool_warm_internal'
            AND created_at > NOW() - INTERVAL '24 hours'
          GROUP BY 1
          ORDER BY 1
-      `),
+      `)),
       // Warm-pool fill rate.
       db.execute(sql`
         SELECT count(*)::int AS n
@@ -1546,6 +1549,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // current. Empty (older CP) → the UI falls back to sourceVersion.
       hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '')
         .split(',').map((x) => x.trim()).filter(Boolean),
+      stats,
       cluster: {
         hosts_total:        hosts.length,
         hosts_ready,
@@ -1795,7 +1799,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Cluster overview — one fetch returns everything the dashboard needs.
   // Sandbox list excludes warm-pool VMs (they're not actionable from the panel).
   // Cluster-wide stats DO include pool VMs so the dashboard tiles tell the truth.
+  // ?view=hosts or templates reads only that panel's data; the default retains
+  // the full response for older clients. Templates are a global catalogue.
   .get('/overview.json', async (c) => {
+    const view = c.req.query('view');
+    const hostsOnly = view === 'hosts';
+    const templatesOnly = view === 'templates';
+    const full = !hostsOnly && !templatesOnly;
     const [hostRows, sbxRows, statsRows, tplRows, cmdRows, peers] = await Promise.all([
       // Hide lost hosts (no heartbeat for >5 min, marked by the reconciler)
       // that own nothing: the dashboard should show the live cluster, not
@@ -1812,38 +1822,38 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // recently sorted first and the row order ping-ponged in the
       // dashboard every poll. last_heartbeat freshness is still visible
       // in each row's hb_age field; row position now stays put.
-      (c.req.query('include_lost') === 'true'
+      templatesOnly ? Promise.resolve([]) : (c.req.query('include_lost') === 'true'
         ? db.execute(sql`SELECT * FROM hosts ORDER BY region, zone, id`)
         : db.execute(sql`SELECT * FROM hosts h
                           WHERE h.state != 'lost'
                              OR EXISTS (SELECT 1 FROM sandboxes s
                                          WHERE s.host_id = h.id AND s.deleted_at IS NULL)
                           ORDER BY region, zone, id`)),
-      db.execute(sql`
+      full ? db.execute(sql`
         SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes
          WHERE deleted_at IS NULL
            AND org_id != 'org_pool_warm_internal'
-         ORDER BY created_at DESC LIMIT 200`),
-      db.execute(sql`
+         ORDER BY created_at DESC LIMIT 200`) : Promise.resolve([]),
+      full ? db.execute(sql`
         SELECT state, count(*)::int AS n FROM sandboxes
          WHERE deleted_at IS NULL
-         GROUP BY state`),
+         GROUP BY state`) : Promise.resolve([]),
       // Exclude build_logs — multi-KB blob each, ~60 KiB total wasted on a
       // 50-row list view that doesn't render it. /v1/templates does the same.
       // build_spec is replaced by its stored size; see TEMPLATE_SPEC_SUMMARY.
-      db.execute(sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
+      hostsOnly ? Promise.resolve([]) : db.execute(sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
                             default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
                             image, entrypoint, ready_cmd, ${sql.raw(TEMPLATE_SPEC_SUMMARY)}, created_at
                        FROM templates ORDER BY created_at DESC LIMIT 50`),
       // Excludes payload + result — tenant env and build logs, never rendered.
       // See HOST_COMMAND_COLS.
-      db.execute(sql`SELECT ${sql.raw(HOST_COMMAND_LIST_COLS)} FROM host_commands ORDER BY created_at DESC LIMIT 50`),
-      wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
+      full ? db.execute(sql`SELECT ${sql.raw(HOST_COMMAND_LIST_COLS)} FROM host_commands ORDER BY created_at DESC LIMIT 50`) : Promise.resolve([]),
+      !templatesOnly && wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
         ? fanOut(c, pickRegionalOverview) : Promise.resolve([]),
     ]);
     const stats: Record<string, number> = {};
     for (const r of statsRows as any[]) stats[r.state] = r.n;
-    return c.json(mergeRegionalOverview({
+    const overview = mergeRegionalOverview({
       hosts:     camelizeAll(hostRows as any[]).map(h => ({
         ...h,
         publicRegion: publicRegionForDatacenter(h.region),
@@ -1872,7 +1882,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '')
         .split(',').map((x) => x.trim()).filter(Boolean),
       now: new Date().toISOString(),
-    }, peers));
+    }, peers);
+    // A peer on the previous revision may return the full response to a view.
+    if (!full) {
+      overview.sandboxes = [];
+      overview.commands = [];
+      overview.stats = {};
+      if (hostsOnly) overview.templates = [];
+    }
+    return c.json(overview);
   })
 
   // Operator catalogue includes quarantined regions. Customer availability is
