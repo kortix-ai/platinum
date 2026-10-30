@@ -399,6 +399,14 @@ func loadKernelModules() {
 	// Empty params string for init_module's uargs.
 	emptyParams := [...]byte{0}
 	for _, p := range candidates {
+		// pt-init has normally loaded these already, and init_module checks a
+		// module's signature before it finds the copy already loaded: reading
+		// and re-submitting all four that exist cost ~15 ms of every cold boot,
+		// in front of the vsock listen (prod 2026-10-30). A loaded module, or a
+		// built-in one with parameters, has a /sys/module entry; skip those.
+		if moduleLoaded(strings.TrimSuffix(filepath.Base(p), ".ko")) {
+			continue
+		}
 		buf, err := os.ReadFile(p)
 		if err != nil {
 			continue
@@ -416,6 +424,16 @@ func loadKernelModules() {
 			log.Printf("[invm-agent] init_module %s: %v", p, errno)
 		}
 	}
+}
+
+// sysModuleDir lists the modules the running kernel has loaded or built in. A
+// var for tests.
+var sysModuleDir = "/sys/module"
+
+// moduleLoaded reports whether the kernel already has the named module.
+func moduleLoaded(name string) bool {
+	_, err := os.Stat(filepath.Join(sysModuleDir, name))
+	return err == nil
 }
 
 // openFuseDevice gives /dev/fuse the 0666 udev gives it on every distribution;
