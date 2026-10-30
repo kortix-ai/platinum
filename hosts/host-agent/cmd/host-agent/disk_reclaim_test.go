@@ -41,7 +41,10 @@ func TestReclaimUnderDiskPressureNoOpBelowMark(t *testing.T) {
 	// The tempdir is on the runner's real disk: a CI runner that is itself at
 	// or above the mark cannot express "below the mark" (staging deploy
 	// 2026-10-30: the runner's /tmp at 85% failed this twice).
-	if pct, ok := dataDiskUsedPct(); ok && pct >= diskPressureHighWaterPct {
+	// A margin, not the mark itself: the runner's disk moves while the test runs,
+	// so one at 84% when this check reads it can be at 85% when the reclaim reads
+	// it (prod deploys 2026-10-30 failed exactly so, again and again).
+	if pct, ok := dataDiskUsedPct(); ok && pct >= diskPressureHighWaterPct-5 {
 		t.Skipf("this machine's tempdir disk is at %d%% (>= %d%%): the below-the-mark case cannot be set up here", pct, diskPressureHighWaterPct)
 	}
 	setEvictState(nil, map[string]string{"live-tpl": "tpl/live-tpl/manifest.json"})
