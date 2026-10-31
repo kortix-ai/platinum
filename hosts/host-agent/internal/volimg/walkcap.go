@@ -480,6 +480,10 @@ func HeldNow() int64 { return walkHeld.Load() }
 // paths (the pages it encodes): it fails with ErrWalkBusy like a walk.
 func ChargeHeld(ctx context.Context, n int64) error { return holdOf(ctx).charge(n) }
 
+// ReleaseHeld gives back memory charged by ChargeHeld once its last owner
+// drops it. It does not release the rest of the commit's hold.
+func ReleaseHeld(ctx context.Context, n int64) { holdOf(ctx).release(n) }
+
 // PathBudget bounds the paths one image walk keeps. Join refuses a path the
 // index cannot hold before allocating it, so nothing below it is walked
 // either, and fails the walk once what it keeps would pass the budget.

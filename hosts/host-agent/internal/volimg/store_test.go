@@ -68,9 +68,17 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, `<CopyObjectResult><LastModified>%s</LastModified><ETag>"x"</ETag></CopyObjectResult>`, time.Now().UTC().Format(time.RFC3339))
 			return
 		}
-		b, _ := io.ReadAll(r.Body)
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "incomplete PUT body", http.StatusBadRequest)
+			return
+		}
 		if strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
-			b = unchunk(b)
+			b, err = unchunk(b)
+			if err != nil {
+				http.Error(w, "incomplete streaming PUT", http.StatusBadRequest)
+				return
+			}
 		}
 		f.objs[key] = b
 		f.mod[key] = time.Now()
@@ -106,23 +114,40 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // unchunk strips the aws-chunked framing of a streaming-signed PUT body:
 // "<hex size>;chunk-signature=...\r\n<data>\r\n", ending with size 0.
-func unchunk(b []byte) []byte {
+func unchunk(b []byte) ([]byte, error) {
 	var out []byte
 	for len(b) > 0 {
 		i := bytes.Index(b, []byte("\r\n"))
 		if i < 0 {
-			break
+			return nil, io.ErrUnexpectedEOF
 		}
 		hdr, _, _ := strings.Cut(string(b[:i]), ";")
 		n, err := strconv.ParseInt(hdr, 16, 64)
-		if err != nil || n == 0 {
-			break
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("invalid streaming chunk length %q", hdr)
+		}
+		if n == 0 {
+			return out, nil
 		}
 		b = b[i+2:]
+		if len(b) < 2 || n > int64(len(b)-2) || string(b[n:n+2]) != "\r\n" {
+			return nil, io.ErrUnexpectedEOF
+		}
 		out = append(out, b[:n]...)
 		b = b[n+2:]
 	}
-	return out
+	return nil, io.ErrUnexpectedEOF
+}
+
+func TestFakeS3RejectsIncompleteStreamingPut(t *testing.T) {
+	f := &fakeS3{objs: map[string][]byte{}, mod: map[string]time.Time{}}
+	r := httptest.NewRequest(http.MethodPut, "/bkt/incomplete", strings.NewReader("8;chunk-signature=x\r\nabc"))
+	r.Header.Set("X-Amz-Content-Sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+	w := httptest.NewRecorder()
+	f.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest || len(f.objs) != 0 {
+		t.Fatalf("incomplete PUT: status=%d objects=%d", w.Code, len(f.objs))
+	}
 }
 
 func notFound(w http.ResponseWriter) {

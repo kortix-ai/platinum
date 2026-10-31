@@ -756,6 +756,15 @@ type ChunkedReq struct {
 	Files []FileExtents
 	// Known looks up a chunk an earlier try of this commit stored.
 	Known func(Sha) (ChunkRef, bool)
+	// OnStored is handed each pack's chunks once the pack is stored, from
+	// the upload that stored it (concurrently): what the next try passes as
+	// Known. A memory refusal fails this attempt before publication; records
+	// already buffered remain on disk for the next attempt.
+	OnStored func([]ChunkRef) error
+	// Prefetch are packs Known names that the write claims ahead, in
+	// parallel, before it reuses their chunks: an earlier process stored
+	// them, so this one's store has claimed none.
+	Prefetch []Sha
 }
 
 // ChunkedResult describes a format 2 write.
@@ -764,8 +773,6 @@ type ChunkedResult struct {
 	NewChunks, DedupChunks, WaitedChunks, CatalogErrors int
 	NewBytes, UploadedBytes                             int64
 	PlanMs, WaitMs                                      int64
-	// Stored are the chunks the write stored, set even when it fails.
-	Stored []ChunkRef
 }
 
 // ChunkRef is where a format 2 write stored one chunk (volimg.ChunkRef).

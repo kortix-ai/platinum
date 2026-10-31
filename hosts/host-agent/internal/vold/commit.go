@@ -1144,8 +1144,10 @@ func minTime(a, b time.Time) time.Time {
 // taken as live for up to volimg.PackTrustedFor after S3 last touched it,
 // and the head CAS lands up to commitCap later. The sweep keeps a dropped
 // pack in its trash for at least gcTrashFloor, so the sum must stay below
-// it (TestCommitCapKeepsTheGCMargin): a longer cap, or a Known set that
-// outlives one process, needs the claim refreshed first.
+// it (TestCommitCapKeepsTheGCMargin): a longer cap needs the claim
+// refreshed first. The chunk journal outlives a process, and is safe only
+// because a new process's store has claimed nothing: its first claim of
+// each pack asks S3 again (chunkjournal.go).
 var (
 	commitStall = 10 * time.Minute
 	commitCap   = 90 * time.Minute
@@ -1394,8 +1396,29 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	if herr != nil {
 		return failIntent(herr)
 	}
-	releaseHold := func() { e.holdNeed = max(e.holdNeed, release()) }
+	var journal *chunkJournal
+	releaseHold := func() {
+		if journal != nil {
+			journal.unload()
+		}
+		e.holdNeed = max(e.holdNeed, release())
+	}
 	defer releaseHold()
+	if chunked {
+		// Nothing from a journal is materialized before this try has a hold.
+		// A pending epoch keeps its records on disk, not an unpooled index.
+		journal = m.journal(e)
+		j := journal
+		j.memory = func(n int64) error {
+			if m.d.cfg.JournalMemory != nil {
+				return m.d.cfg.JournalMemory(hctx, n)
+			}
+			return nil
+		}
+		if err := j.load(); err != nil {
+			return failIntent(err)
+		}
+	}
 
 	// 1. Compose and hash every dirty block locally (into L1). A block the
 	// write-behind already stored, and not written since, is taken as is.
@@ -1499,6 +1522,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	defer func() {
 		if landed {
 			e.dropIndex()
+			e.dropJournal(m.dir)
 		} else if idxBuilt {
 			e.keepIndex(m.dir, idxKey, idx, idxStored)
 		}

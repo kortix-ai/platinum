@@ -72,6 +72,10 @@ type Config struct {
 	// busy (retried) when the host's other commits hold the memory the try
 	// needs. Optional.
 	Hold func(ctx context.Context, r HoldReq) (context.Context, func() int64, error)
+	// JournalMemory charges a try's journal allocations before they happen;
+	// negative n releases memory no longer owned. A refused charge must not
+	// leave a debit. Optional, like Hold (tests may use an unpooled daemon).
+	JournalMemory func(ctx context.Context, n int64) error
 }
 
 // HoldReq is what a commit try asks of the host's commit memory.
@@ -818,6 +822,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		m.st.NextEpoch++
 	}
 	m.st.Epochs = recs
+	cleanJournals(dir, m.org(), m.st.VolumeID, recs)
 	m.ls.Store(ls)
 	return m, m.saveState()
 }

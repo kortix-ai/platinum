@@ -59,8 +59,35 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 			return volimg.ChunkRef{Sha: volimg.SHA(k.Sha), Pack: volimg.SHA(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}, ok
 		}
 	}
+	var onStored func([]volimg.ChunkRef) error
+	if r.OnStored != nil {
+		onStored = func(refs []volimg.ChunkRef) error {
+			bytes := int64(len(refs)) * (32 + 32 + 8 + 4*4)
+			if err := volimg.ChargeHeld(ctx, bytes); err != nil {
+				volimg.ReleaseHeld(ctx, bytes)
+				return err
+			}
+			defer volimg.ReleaseHeld(ctx, bytes)
+			out := make([]vold.ChunkRef, len(refs))
+			for i, k := range refs {
+				out[i] = vold.ChunkRef{Sha: vold.Sha(k.Sha), Pack: vold.Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}
+			}
+			return r.OnStored(out)
+		}
+	}
+	prefetchBytes := int64(len(r.Prefetch)) * 32
+	if err := volimg.ChargeHeld(ctx, prefetchBytes); err != nil {
+		volimg.ReleaseHeld(ctx, prefetchBytes)
+		return vold.ChunkedResult{}, err
+	}
+	defer volimg.ReleaseHeld(ctx, prefetchBytes)
+	prefetch := make([]volimg.SHA, len(r.Prefetch))
+	for i, p := range r.Prefetch {
+		prefetch[i] = volimg.SHA(p)
+	}
 	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{
 		Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Catalog: cat, Shas: shas, Logf: logf, Known: known,
+		OnStored: onStored, Prefetch: prefetch,
 		Plan: volimg.ChunkPlanIn{
 			Blocks: blocks, Files: files, Dirty: r.Dirty,
 			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
@@ -82,16 +109,11 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 			},
 		},
 	})
-	stored := make([]vold.ChunkRef, len(res.Stored))
-	for i, k := range res.Stored {
-		stored[i] = vold.ChunkRef{Sha: vold.Sha(k.Sha), Pack: vold.Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}
-	}
 	return vold.ChunkedResult{
 		Recipes: res.Recipes, RawBlocks: res.RawBlocks, Packs: res.Packs,
 		NewChunks: res.NewChunks, DedupChunks: res.DedupChunks, WaitedChunks: res.WaitedChunks, CatalogErrors: res.CatalogErrors,
 		NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes,
 		PlanMs: res.PlanDur.Milliseconds(), WaitMs: res.WaitDur.Milliseconds(),
-		Stored: stored,
 	}, err
 }
 

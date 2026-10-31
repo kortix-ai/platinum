@@ -31,9 +31,11 @@ func (c chunkStore) Has(ctx context.Context, org, sha string) (bool, error) {
 // testChunker is cmd/host-agent's volChunker in miniature: volimg.WriteChunked
 // over the same MemStore, no catalog.
 type testChunker struct {
-	st   *volimg.MemStore
-	mu   sync.Mutex
-	reqs []ChunkedReq
+	st *volimg.MemStore
+	// store, when set, is what the writer stores to (a wrapper over st).
+	store volimg.ChunkWriteStore
+	mu    sync.Mutex
+	reqs  []ChunkedReq
 }
 
 func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedResult, error) {
@@ -62,7 +64,26 @@ func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedRe
 			return volimg.ChunkRef{Sha: volimg.SHA(k.Sha), Pack: volimg.SHA(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}, ok
 		}
 	}
-	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Shas: shas, Known: known,
+	var onStored func([]volimg.ChunkRef) error
+	if r.OnStored != nil {
+		onStored = func(refs []volimg.ChunkRef) error {
+			out := make([]ChunkRef, len(refs))
+			for i, k := range refs {
+				out[i] = ChunkRef{Sha: Sha(k.Sha), Pack: Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}
+			}
+			return r.OnStored(out)
+		}
+	}
+	var prefetch []volimg.SHA
+	for _, p := range r.Prefetch {
+		prefetch = append(prefetch, volimg.SHA(p))
+	}
+	st := c.store
+	if st == nil {
+		st = c.st
+	}
+	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: st, Shas: shas, Known: known,
+		OnStored: onStored, Prefetch: prefetch,
 		Plan: volimg.ChunkPlanIn{Blocks: blocks, Files: files, Dirty: r.Dirty,
 			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
 			Base: func(blk int64) (*volimg.Recipe, error) {
@@ -77,9 +98,6 @@ func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedRe
 			}}})
 	out := ChunkedResult{Recipes: res.Recipes, RawBlocks: res.RawBlocks, Packs: res.Packs, NewChunks: res.NewChunks,
 		DedupChunks: res.DedupChunks, NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes}
-	for _, k := range res.Stored {
-		out.Stored = append(out.Stored, ChunkRef{Sha: Sha(k.Sha), Pack: Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw})
-	}
 	return out, err
 }
 
@@ -242,7 +260,7 @@ func TestChunkedRetryReusesStoredChunks(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, second := ch.res[0], ch.res[1]
-	if first.NewChunks == 0 || len(first.Stored) != first.NewChunks {
+	if first.NewChunks == 0 {
 		t.Fatalf("first try %+v", first)
 	}
 	if second.NewChunks != 0 || second.DedupChunks < first.NewChunks {
