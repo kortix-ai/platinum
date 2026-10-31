@@ -3,12 +3,18 @@ package volimg
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 )
+
+// ErrIndexPageMissing identifies a missing path or inode page reached through
+// an index root. It also wraps ErrNotFound; a caller can discard this base and
+// rebuild without confusing it with a missing block in the current image.
+var ErrIndexPageMissing = errors.New("volimg: index page is missing")
 
 // Index is a loaded index root with lazily fetched, cached pages.
 type Index struct {
@@ -120,6 +126,9 @@ func (x *Index) loadPage(ctx context.Context, i int) ([]Entry, error) {
 	}
 	raw, err := x.st.GetMeta(WithVolume(ctx, x.vol), KindIdx, x.org, sha)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("volimg: index page: %w: %w", ErrIndexPageMissing, err)
+		}
 		return nil, fmt.Errorf("volimg: index page: %w", err)
 	}
 	p, err := DecodePage(raw)
@@ -137,6 +146,9 @@ func (x *Index) loadInoPage(ctx context.Context, i int) ([]InoRow, error) {
 	}
 	raw, err := x.st.GetMeta(WithVolume(ctx, x.vol), KindIdx, x.org, sha)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, fmt.Errorf("volimg: ino page: %w: %w", ErrIndexPageMissing, err)
+		}
 		return nil, fmt.Errorf("volimg: ino page: %w", err)
 	}
 	p, err := DecodeInoPage(raw)

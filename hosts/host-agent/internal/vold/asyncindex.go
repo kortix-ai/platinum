@@ -424,7 +424,10 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 		indexSha := sum(idx.Root).String()
 		rep := IndexReport{VolumeID: j.VolumeID, IndexSha: indexSha, LogicalBytes: idx.LogicalBytes, FileCount: idx.FileCount,
 			ChangedPaths: idx.ChangedPaths, DeletedPaths: idx.DeletedPaths}
-		if pick.diff {
+		// Parent/cursor deltas reuse index pages too, even when their dirty
+		// extents need no image diff. Every reused base must be checked by
+		// the control plane before its dependent index is published.
+		if base.IndexSha != "" {
 			rep.BaseCommitID = base.CommitID
 		}
 		if err := d.reportIndex(ctx, cp, j, rep); err != nil {

@@ -54,3 +54,38 @@ func TestMetaFallback(t *testing.T) {
 		t.Fatal("ErrNotFound must be an fs.ErrNotExist")
 	}
 }
+
+// An inline root remains readable before index.bin reaches S3. Its missing
+// lazy pages must retain both the index-specific marker and ErrNotFound.
+func TestIndexRootFallbackAndMissingPages(t *testing.T) {
+	st, _ := newFakeStore(t)
+	ctx := context.Background()
+	nonce := t.TempDir() // each invocation must miss the process-global root cache
+	root := &Root{
+		Pages:      []PageRef{{FirstKey: "fallback-file", Sha: Sum([]byte("missing-path-for-inline-root" + nonce)), Entries: 1}},
+		InoPages:   []InoPageRef{{FirstIno: 42, Sha: Sum([]byte("missing-inode-for-inline-root" + nonce))}},
+		EntryCount: 1,
+	}
+	raw := root.Encode()
+	hash := Sum(raw).String()
+	reads := 0
+	st.SetMetaFallback(func(ctx context.Context, kind, org, sha string) ([]byte, error) {
+		if kind == "index" && sha == hash && VolumeOf(ctx) == "vol_inline_base" {
+			reads++
+			return raw, nil
+		}
+		return nil, errors.New("not held")
+	})
+	x, err := LoadIndex(ctx, st, "org", "vol_inline_base", CommitRef{CommitID: "vc_inline_base", IndexSha: hash})
+	if err != nil || reads != 1 {
+		t.Fatalf("inline root fallback: reads=%d err=%v", reads, err)
+	}
+	_, _, err = x.Lookup(ctx, "fallback-file")
+	if !errors.Is(err, ErrIndexPageMissing) || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing path page: %v", err)
+	}
+	_, err = x.loadInoPage(ctx, 0)
+	if !errors.Is(err, ErrIndexPageMissing) || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing inode page: %v", err)
+	}
+}

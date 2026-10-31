@@ -149,6 +149,17 @@ func volRescanWhy(st volimg.DeltaStats) string {
 // pages they touch.
 type volIndexer struct{ st volimg.BlockStore }
 
+// Base pages load lazily during both the delta walk and index rewrite. Only
+// their missing-page sentinel makes the base unusable; current-image errors
+// keep their original classification. Leave the store's optional interfaces
+// intact, including the control-plane fallback for an inline index.bin.
+func volIndexBaseErr(err error) error {
+	if errors.Is(err, volimg.ErrIndexPageMissing) {
+		return fmt.Errorf("base index page: %w: %w", vold.ErrBaseUnusable, err)
+	}
+	return err
+}
+
 func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResult, error) {
 	// What the walk keeps and the pages it writes count in the host's pool
 	// of index memory until the build returns: the commits of every mount
@@ -216,6 +227,7 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 		}
 		sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
 		if ops, stats, err = volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID); err != nil {
+			err = volIndexBaseErr(err)
 			volLogIndexStages(r, base, time.Since(t0), 0, stats, err)
 			return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
 		}
@@ -229,6 +241,7 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	}
 	t1 := time.Now()
 	idx, ups, err := volimg.BuildIndex(ctx, x.st, r.Org, base, ops)
+	err = volIndexBaseErr(err)
 	volLogIndexStages(r, base, tDiff, time.Since(t1), stats, err)
 	if err != nil {
 		return vold.IndexResult{}, fmt.Errorf("build index: %w", err)

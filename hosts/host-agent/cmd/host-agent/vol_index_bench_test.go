@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -453,6 +454,43 @@ func TestVolumeIndexPreservesFullAndDeltaContent(t *testing.T) {
 	}
 	for _, path := range []string{"d00/f000", "d00/f001", "d00/new", "d00", "d01", "d01/f002"} {
 		delete(versions, path)
+	}
+	// A root can survive while a lazily loaded page has been collected.
+	// Such a base must select the no-base rebuild, not retry indefinitely.
+	for _, kind := range []string{"path", "inode"} {
+		t.Run("missing-base-"+kind+"-page", func(t *testing.T) {
+			root, err := volimg.DecodeRoot(result.Root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			missing := volimg.Sum([]byte("collected-base-" + kind))
+			if kind == "path" {
+				root.Pages[0].Sha = missing
+			} else {
+				root.InoPages[0].Sha = missing
+			}
+			raw := root.Encode()
+			const stale = "vc_01M3WG3BS070W35862W6HM9S99"
+			if err := f.store.PutFile(f.ctx, volimg.CommitDir(indexFixtureOrg, indexFixtureVolume, stale)+"/index.bin", raw); err != nil {
+				t.Fatal(err)
+			}
+			broken := vold.CommitRef{CommitID: stale, IndexSha: volimg.Sum(raw).String(), SizeBytes: f.size}
+			got, err := f.indexer.Build(f.ctx, f.request(delta, broken, dirty))
+			if !errors.Is(err, vold.ErrBaseUnusable) || !errors.Is(err, volimg.ErrNotFound) {
+				t.Fatalf("missing %s page: got %v, want retryable unusable base", kind, err)
+			}
+			if got.RootStored {
+				t.Fatal("published an incomplete index")
+			}
+			if _, err := f.store.GetFile(f.ctx, volimg.CommitDir(indexFixtureOrg, indexFixtureVolume, delta)+"/index.bin"); !errors.Is(err, volimg.ErrNotFound) {
+				t.Fatalf("failed build published a root: %v", err)
+			}
+			fresh, err := f.indexer.Build(f.ctx, f.request(rebuild, vold.CommitRef{}, dirty))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.check(t, fresh, rebuild, nil)
+		})
 	}
 	result, err = f.indexer.Build(f.ctx, f.request(delta, base, dirty))
 	if err != nil {
