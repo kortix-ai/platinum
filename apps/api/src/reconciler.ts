@@ -917,12 +917,18 @@ const RECOVERABLE = sql`(${RESTORABLE} OR archive_s3_key IS NOT NULL)`;
  *  retention expiring is not the platform destroying data. Folding it in would
  *  retain 12 rows / 87 GB instead of 2 rows / 1 923 MB — 45× the storage for
  *  zero recovery value — and would have paged 6 times in 24 hours for a policy
- *  working correctly. */
+ *  working correctly.
+ *
+ *  OFFSET 0 keeps this a per-row probe of sbx_del_sandbox_idx. Without it the
+ *  planner may rewrite the EXISTS as a hashed ANY and seq-scan the WHOLE ledger
+ *  to answer for a 200-row purge batch. Prod, 2026-10-31, cold: hashed = 135k
+ *  ledger rows, 150 MB, 470 ms per batch; probed = 30 index lookups, 81 ms. */
 const SYSTEM_DESTROYED = sql`EXISTS (
   SELECT 1 FROM sandbox_deletions d
    WHERE d.sandbox_id = sandboxes.id
      AND COALESCE(d.error_message, '') <> ''
-     AND d.prev_state IS DISTINCT FROM 'archived')`;
+     AND d.prev_state IS DISTINCT FROM 'archived'
+  OFFSET 0)`;
 
 /** Rows whose objects the exemption is holding past the ordinary 30 days, so
  *  the retained set is countable in one query from anywhere. */
@@ -936,6 +942,45 @@ export const HELD_FROM_PURGE = sql`(
 export const PURGE_DAYS = 30;
 export const PURGE_DAYS_SYSTEM_DESTROYED = 90;
 
+// ── The purge must also FINISH ───────────────────────────────────────────────
+//
+// Until 2026-10-31 this was one DELETE whose cutoff was
+// `NOW() - CASE WHEN <recoverable> AND <system> THEN 90d ELSE 30d END`. The
+// cutoff depended on each row's own columns, so sandboxes_deleted_at_idx could
+// not bound it: every pass walked ALL soft-deleted rows, not the expired ones.
+// Measured read-only on prod that morning: 124 115 soft-deleted rows in a
+// 2.7 GB table, and the SELECT half alone ran past 28 s. The ctl pool's 30 s
+// statement_timeout cancelled it on every 5-minute pass, so it purged NOTHING
+// from about 10-21 on (12 038 rows overdue). It also cost a 30 s heap read
+// every 5 minutes on a small DB instance, and its exception escaped into the
+// cycle, which silently skipped every TTL sweep after it.
+//
+// Now the 30-day cutoff is a constant that the index range-scans. The 90-day
+// exemption is applied only inside that range. Rows go oldest first,
+// PURGE_BATCH per statement, for as many statements as PURGE_BUDGET_MS allows.
+// A backlog drains over a few passes instead of never.
+
+/** Rows per DELETE. Each one also runs the hard-delete ledger trigger and the
+ *  FK actions (volumes.attached_to has no index, so SET NULL scans volumes
+ *  once per row), so a batch stays small enough to finish in about a second. */
+export const PURGE_BATCH = 200;
+/** Wall-clock one pass may spend deleting. A backlog continues next pass. */
+export const PURGE_BUDGET_MS = 10_000;
+
+/** Tombstoned more than 30 days ago: a constant cutoff, so the index bounds it. */
+const PAST_PURGE_DAYS = sql`(
+  deleted_at IS NOT NULL
+  AND deleted_at < NOW() - make_interval(days => ${PURGE_DAYS}))`;
+
+/** Past retention: past 30 days, and past 90 when the exemption covers the row.
+ *  The exemption is tested with IS NOT TRUE, not NOT: RESTORABLE is NULL for a
+ *  half-written backup or snap ref, and the old CASE sent a NULL to its ELSE
+ *  (30 days). Plain NOT would hold those rows to 90 days. */
+const PURGE_ELIGIBLE = sql`(
+  ${PAST_PURGE_DAYS}
+  AND (deleted_at < NOW() - make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
+       OR (${RECOVERABLE} AND ${SYSTEM_DESTROYED}) IS NOT TRUE))`;
+
 /**
  * Hard-delete sandbox rows past their retention and reap the S3 objects they
  * were the last pointer to. billing_events keeps the per-sandbox usage row
@@ -946,21 +991,42 @@ export const PURGE_DAYS_SYSTEM_DESTROYED = 90;
  * still holds recoverable data (RECOVERABLE / SYSTEM_DESTROYED above) — those
  * get 90, so an incident a customer reports thirty hours later (2026-08-12) is
  * still recoverable when someone gets to it.
+ *
+ * Bounded: at most `budgetMs` of PURGE_BATCH-row statements per call (see "The
+ * purge must also FINISH" above). The knobs are parameters only so a test can
+ * prove the loop with a handful of rows.
  */
-export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; held: number }> {
-  const reapedSbxs = await db.execute(sql`
-    DELETE FROM ${sandboxes}
-     WHERE deleted_at IS NOT NULL
-       AND deleted_at < NOW() - (CASE WHEN ${RECOVERABLE} AND ${SYSTEM_DESTROYED}
-                                      THEN make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
-                                      ELSE make_interval(days => ${PURGE_DAYS}) END)
-     RETURNING id,
-               archive_s3_key, archive_s3_bucket,
-               backup_s3_key, backup_s3_bucket,
-               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket
-  `);
-  if ((reapedSbxs as any[]).length > 100) {
-    console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>${PURGE_DAYS}d)`);
+export async function purgeSoftDeletedSandboxes(
+  { batch = PURGE_BATCH, budgetMs = PURGE_BUDGET_MS }: { batch?: number; budgetMs?: number } = {},
+): Promise<{ purged: number; held: number; more: boolean }> {
+  const reapedSbxs: any[] = [];
+  const started = Date.now();
+  let more = false;
+  for (;;) {
+    // The subquery picks the batch through the index. The outer re-check runs
+    // on the row being deleted, so a sandbox restored mid-statement (deleted_at
+    // back to NULL) is skipped rather than deleted from a stale subquery result.
+    // Only the tombstone can change under us; the exemption's inputs on a
+    // 30-day-old tombstone cannot.
+    const rows = await db.execute(sql`
+      DELETE FROM ${sandboxes}
+       WHERE id IN (SELECT id FROM ${sandboxes}
+                     WHERE ${PURGE_ELIGIBLE}
+                     ORDER BY deleted_at
+                     LIMIT ${batch})
+         AND ${PAST_PURGE_DAYS}
+       RETURNING id,
+                 archive_s3_key, archive_s3_bucket,
+                 backup_s3_key, backup_s3_bucket,
+                 snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket
+    `) as any[];
+    reapedSbxs.push(...rows);
+    if (rows.length < batch) break;
+    if (Date.now() - started >= budgetMs) { more = true; break; }
+  }
+  if (reapedSbxs.length > 100 || more) {
+    console.log(`[reconciler] purged ${reapedSbxs.length} soft-deleted sandboxes (>${PURGE_DAYS}d)`
+      + (more ? ` — ${budgetMs} ms budget spent, the backlog continues next pass` : ''));
   }
   // The retained set, COUNTED. An exemption nobody can see the size of is how a
   // storage leak starts; this makes it one grep. Bytes are the sandbox's own
@@ -980,7 +1046,7 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
   // a second region it is the difference between reaping a US archive and
   // trying to delete its key out of the EU bucket (a silent 404, and a leak).
   const s3Objects: S3Ref[] = [];
-  for (const r of (reapedSbxs as any[])) {
+  for (const r of reapedSbxs) {
     if (r.archive_s3_key) s3Objects.push({ key: r.archive_s3_key as string, bucket: (r.archive_s3_bucket as string | null) ?? null });
     if (r.backup_s3_key)  s3Objects.push({ key: r.backup_s3_key  as string, bucket: (r.backup_s3_bucket  as string | null) ?? null });
     // Cross-host fast-resume snap pointers. The MANIFESTS are per-sandbox and
@@ -996,7 +1062,7 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
     if (r.snap_refs_descriptor_key) s3Objects.push({ key: r.snap_refs_descriptor_key as string, bucket: snapBucket });
   }
   if (s3Objects.length) void reapS3Objects(s3Objects);
-  return { purged: (reapedSbxs as any[]).length, held: heldN };
+  return { purged: reapedSbxs.length, held: heldN, more };
 }
 
 export function startReconciler(): void {
@@ -2058,7 +2124,14 @@ async function cycle(): Promise<void> {
       console.warn(`[reconciler] audit retention err: ${e?.message ?? e}`);
     }
 
-    await purgeSoftDeletedSandboxes();
+    // Its own try, like the audit retention above. Until 2026-10-31 a purge
+    // timeout escaped into the cycle and skipped every sweep below it, every
+    // pass, without a single line saying they had stopped.
+    try {
+      await purgeSoftDeletedSandboxes();
+    } catch (e: any) {
+      console.warn(`[reconciler] soft-delete purge err: ${e?.message ?? e}`);
+    }
 
     // failed-start: a tighter TTL on terminal-failure rows. The general 30 d
     // sweep above still applies, but failed-start rows have no UX value past

@@ -28,6 +28,7 @@ import { sql as sqlExpr } from 'drizzle-orm';
 import { dbControl as db } from './db/client';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { purgeSoftDeletedSandboxes } from './reconciler';
+import { RESTORABLE } from './destruction';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '', tplId = '', hostId = '';
@@ -171,6 +172,55 @@ describe('the 30-day purge and the system-destroyed exemption', () => {
     expect(held, 'the row we just protected must appear in the count').toBeGreaterThan(0);
     await pg!`DELETE FROM sandbox_deletions WHERE sandbox_id = ${id}`;
     await pg!`DELETE FROM sandboxes WHERE id = ${id}`;
+  });
+
+  dbTest('an UNKNOWN exemption purges at 30 days, exactly as the old CASE did', async () => {
+    // A snap-ref generation with every key but no sidecar size makes RESTORABLE
+    // NULL, not false (`snap_refs_sidecar_size > 0` on NULL). The original CASE
+    // sent NULL to its ELSE (30 days). The batched predicate spells the
+    // exemption `IS NOT TRUE`; a plain NOT turns NULL into "keep", which would
+    // hold every half-written generation for 90 days.
+    const id = await tombstoned({ ageDays: 31, cause: 'host-agent: CH process exited', backup: null });
+    await pg!`UPDATE sandboxes
+                 SET snap_refs_descriptor_key = ${`null-exemption/${id}/resume-v2.json`},
+                     snap_refs_generation = 'null-exemption-generation',
+                     snap_refs_bucket = 'null-exemption-fixture',
+                     snap_refs_rootfs_key = ${`null-exemption/${id}/rootfs`},
+                     snap_refs_mem_key = ${`null-exemption/${id}/memory`},
+                     snap_refs_sidecar_key = ${`null-exemption/${id}/sidecar`},
+                     snap_refs_sidecar_size = NULL
+               WHERE id = ${id}`;
+    const [probe] = await db.execute(sqlExpr`
+      SELECT (${RESTORABLE}) IS NULL AS unknown FROM sandboxes WHERE id = ${id}`) as any[];
+    expect(probe.unknown, 'the fixture really is the NULL case').toBe(true);
+    await purgeSoftDeletedSandboxes();
+    expect(await alive(id), 'NULL is not a reason to keep').toBe(false);
+  });
+
+  dbTest('a backlog larger than one batch drains across statements in one pass', async () => {
+    // 2026-10-31: one unbounded DELETE over every soft-deleted row hit the 30 s
+    // statement cap on each pass and purged nothing for ten days. The purge now
+    // takes PURGE_BATCH rows per statement and keeps going while rows remain.
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) ids.push(await tombstoned({ ageDays: 31 + i, cause: null }));
+    const r = await purgeSoftDeletedSandboxes({ batch: 2, budgetMs: 60_000 });
+    for (const id of ids) expect(await alive(id), `${id} is past 30 days`).toBe(false);
+    expect(r.purged).toBeGreaterThanOrEqual(5);
+    expect(r.more, 'drained, nothing left for the next pass').toBe(false);
+  });
+
+  dbTest('the budget bounds a pass — it stops after a full batch and says the backlog continues', async () => {
+    // A pass that cannot finish must stop on its own clock, not the database's:
+    // the database's way of stopping it (statement_timeout) rolls back the work.
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) ids.push(await tombstoned({ ageDays: 31 + i, cause: null }));
+    const first = await purgeSoftDeletedSandboxes({ batch: 2, budgetMs: 0 });
+    expect(first.purged, 'exactly one batch').toBe(2);
+    expect(first.more, 'and it reports what it left behind').toBe(true);
+    const left = (await Promise.all(ids.map(alive))).filter(Boolean).length;
+    expect(left, 'at least the rest of ours is still waiting').toBeGreaterThanOrEqual(3);
+    await purgeSoftDeletedSandboxes();
+    for (const id of ids) expect(await alive(id), 'the next pass picks the backlog up').toBe(false);
   });
 
   dbTest('a row still inside the ordinary 30 days is untouched either way', async () => {
