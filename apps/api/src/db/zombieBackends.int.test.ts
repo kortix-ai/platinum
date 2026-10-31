@@ -92,11 +92,13 @@ async function until(fn: () => Promise<boolean>, ms = 5000) {
 run('a backend stranded mid-statement is terminated, a healthy idle one is left alone', async () => {
   const stuckApp = `${APP}-stuck`;
   const via = new URL(url!); via.hostname = '127.0.0.1'; via.port = String(proxy!.port);
-  const stuck = postgres(via.toString(), { max: 1, prepare: false, ssl: false, onnotice: () => {},
+  // fetch_types off: otherwise the connection's own type query is the one the
+  // proxy strands, and the statement under test is never sent.
+  const stuck = postgres(via.toString(), { max: 1, prepare: false, ssl: false, fetch_types: false, onnotice: () => {},
     connection: { application_name: stuckApp } as any });
-  clients.push(stuck);
   // A parameterized statement: Parse + Describe + Flush, then the proxy eats the Bind.
-  stuck.unsafe('select $1::int as v', [1]).catch(() => {});
+  // Its outcome is settled inside the test, so nothing rejects after it.
+  const outcome = stuck.unsafe('select $1::int as v', [1]).then(() => 'resolved', (e: any) => String(e?.code ?? e));
   expect(await until(async () => (await backends(stuckApp)).some((b) => b.state === 'active' && b.wait_event === 'ClientRead'))).toBe(true);
 
   const healthyApp = `${APP}-healthy`;
@@ -110,6 +112,10 @@ run('a backend stranded mid-statement is terminated, a healthy idle one is left 
   expect(reaped.map((r) => r.app)).toEqual([stuckApp]);
   expect(reaped[0].terminated).toBe(true);
   expect(await until(async () => (await backends(stuckApp)).length === 0)).toBe(true);
+  // The stranded statement fails with the backend, rather than hanging forever.
+  expect(['57P01', 'CONNECTION_CLOSED', 'CONNECTION_ENDED', 'CONNECTION_DESTROYED'])
+    .toContain(await Promise.race([outcome, Bun.sleep(5000).then(() => 'still pending')]));
+  await stuck.end({ timeout: 5 }).catch(() => {});
   expect((await backends(healthyApp)).length).toBe(1);
   expect((await healthy`select 2 as v`)[0].v).toBe(2); // still serving
 });

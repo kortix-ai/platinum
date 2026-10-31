@@ -56,7 +56,7 @@ export async function reapZombieBackends(
   const rows = await ex.execute(sql`
     SELECT pid, application_name AS app, state, wait_event,
            extract(epoch from now() - CASE WHEN state = 'active' THEN query_start ELSE state_change END)::int AS age_s,
-           left(regexp_replace(query, '\s+', ' ', 'g'), 160) AS query,
+           left(regexp_replace(query, '\\s+', ' ', 'g'), 160) AS query,
            CASE WHEN state = 'active' OR ${reapIdleInTx} THEN pg_terminate_backend(pid) ELSE false END AS terminated
       FROM pg_stat_activity
      WHERE backend_type = 'client backend'
