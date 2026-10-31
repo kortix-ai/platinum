@@ -185,3 +185,35 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..163ba10a0309b38b263a2b14ebb1149c
      }
    }
  
+diff --git a/src/index.js b/src/index.js
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..3b7d49eb6163cdd81c873cf359ab692067ac7613 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -239,6 +239,27 @@ function Postgres(a, b) {
+       , prepare = null
+ 
+     try {
++      // Platinum: a plain BEGIN is pipelined with the transaction's first
++      // statements instead of costing a round trip of its own (17 ms per
++      // transaction from the EU control plane to its database). The body
++      // starts as soon as BEGIN is on a connection, so its statements go out
++      // right behind it on that connection. Only a plain BEGIN: one with
++      // options could be refused (a bad isolation level) while the statements
++      // behind it ran outside a transaction; a plain one fails only with the
++      // connection, which fails every statement behind it too.
++      if (options === '') {
++        let assigned
++        const onConnection = new Promise(resolve => assigned = resolve)
++        const began = sql.unsafe('begin', [], { onexecute: c => (onexecute(c), assigned(), c) }).execute()
++        await Promise.race([onConnection, began])
++        const result = Promise.race([
++          scope(connection, fn),
++          new Promise((_, reject) => connection.onclose = reject)
++        ])
++        result.catch(() => {})
++        await began
++        return await result
++      }
+       await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
+       return await Promise.race([
+         scope(connection, fn),

@@ -1,0 +1,122 @@
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import postgres from 'postgres';
+
+// patches/postgres@3.4.9.patch: a plain BEGIN goes out with the transaction's
+// first statements instead of a round trip ahead of them. Proven through a
+// proxy that delays everything the server sends by DELAY_MS: a transaction of
+// one statement then takes two round trips (statement + COMMIT), not three.
+
+const url = process.env.DATABASE_URL;
+const DELAY_MS = 60;
+
+let server: ReturnType<typeof Bun.listen> | undefined;
+let sql: ReturnType<typeof postgres> | undefined;
+
+beforeAll(async () => {
+  if (!url) return;
+  const target = new URL(url);
+  // TCP proxy: client bytes pass straight through, server bytes wait DELAY_MS.
+  server = Bun.listen<{ upstream?: Awaited<ReturnType<typeof Bun.connect>>; pending: Uint8Array[] }>({
+    hostname: '127.0.0.1',
+    port: 0,
+    socket: {
+      async open(client) {
+        client.data = { pending: [] };
+        client.data.upstream = await Bun.connect({
+          hostname: target.hostname,
+          port: Number(target.port || 5432),
+          socket: {
+            data(_up, chunk) {
+              const copy = new Uint8Array(chunk);
+              setTimeout(() => client.write(copy), DELAY_MS);
+            },
+            close() { client.end(); },
+            error() { client.end(); },
+          },
+        });
+        for (const p of client.data.pending) client.data.upstream.write(p);
+        client.data.pending = [];
+      },
+      data(client, chunk) {
+        const copy = new Uint8Array(chunk);
+        if (client.data.upstream) client.data.upstream.write(copy);
+        else client.data.pending.push(copy);
+      },
+      close(client) { client.data.upstream?.end(); },
+      error(client) { client.data.upstream?.end(); },
+    },
+  });
+  const proxied = new URL(url);
+  proxied.hostname = '127.0.0.1';
+  proxied.port = String(server.port);
+  sql = postgres(proxied.toString(), { max: 4, prepare: false, ssl: false, onnotice: () => {} });
+  await sql`select 1`; // connect outside the timed window
+  await sql`create table if not exists begin_pipelined_probe (id int primary key, v text)`;
+  await sql`truncate begin_pipelined_probe`;
+});
+
+afterAll(async () => {
+  if (!sql) return;
+  await sql`drop table if exists begin_pipelined_probe`;
+  await sql.end({ timeout: 2 });
+  server?.stop(true);
+});
+
+const run = url ? test : test.skip;
+
+run('a one-statement transaction costs two round trips, not three', async () => {
+  const times: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    const t0 = performance.now();
+    await sql!.begin(async (tx) => { await tx`select 1`; });
+    times.push(performance.now() - t0);
+  }
+  times.sort((a, b) => a - b);
+  const median = times[2];
+  // Three round trips would be >= 180 ms; two are ~120 ms plus local overhead.
+  expect(median).toBeLessThan(2.6 * DELAY_MS);
+  expect(median).toBeGreaterThanOrEqual(2 * DELAY_MS - 5);
+});
+
+run('the pipelined transaction still commits, and still rolls back on an error', async () => {
+  await sql!.begin(async (tx) => {
+    await tx`insert into begin_pipelined_probe (id, v) values (1, 'kept')`;
+  });
+  await expect(sql!.begin(async (tx) => {
+    await tx`insert into begin_pipelined_probe (id, v) values (2, 'rolled back')`;
+    await tx`insert into begin_pipelined_probe (id, v) values (1, 'duplicate')`; // 23505
+  })).rejects.toThrow();
+  const rows = await sql!`select id, v from begin_pipelined_probe order by id`;
+  expect(rows.map((r) => [r.id, r.v])).toEqual([[1, 'kept']]);
+});
+
+run('statements issued together in the body still pipeline, and run inside the transaction', async () => {
+  const [[a], [b], [txid]] = await sql!.begin(async (tx) => Promise.all([
+    tx`select txid_current() as x`,
+    tx`select txid_current() as x`,
+    tx`select txid_current_if_assigned() as x`,
+  ]));
+  expect(a.x).toBe(b.x); // one transaction, not three autocommits
+  expect(txid.x).toBe(a.x);
+});
+
+run('a transaction with options keeps the old, separate BEGIN', async () => {
+  const [{ level }] = await sql!.begin('isolation level serializable', async (tx) =>
+    tx`select current_setting('transaction_isolation') as level`);
+  expect(level).toBe('serializable');
+});
+
+run('savepoints inside a pipelined transaction behave as before', async () => {
+  await sql!`truncate begin_pipelined_probe`;
+  await sql!.begin(async (tx) => {
+    await tx`insert into begin_pipelined_probe (id, v) values (10, 'outer')`;
+    await tx.savepoint(async (sp) => {
+      await sp`insert into begin_pipelined_probe (id, v) values (11, 'inner')`;
+    }).catch(() => {});
+    await tx.savepoint(async (sp) => {
+      await sp`insert into begin_pipelined_probe (id, v) values (10, 'dup')`;
+    }).catch(() => {});
+  });
+  const rows = await sql!`select id from begin_pipelined_probe order by id`;
+  expect(rows.map((r) => r.id)).toEqual([10, 11]);
+});
