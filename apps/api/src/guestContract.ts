@@ -33,10 +33,7 @@
 // 3 (2026-10-29): the rootfs keeps the file capabilities its image ships
 // (security.capability: ping's cap_net_raw, newuidmap/newgidmap's
 // cap_setuid/cap_setgid), so a non-root user can ping and map a user namespace.
-// 4 (2026-10-30, #2367): pt-init skips the .ko of a driver the kernel already
-// has (vsock and virtiofs are built into the Platinum guest kernel), and reads
-// the release, the cmdline and the hostname without forking: 16 ms per boot.
-export const GUEST_CONTRACT = 4;
+export const GUEST_CONTRACT = 3;
 
 /** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers.
  *  Digest-only bump 2026-10-23: the build chroot now gets a synthetic /dev
@@ -54,7 +51,13 @@ export const GUEST_CONTRACT = 4;
  *  call is unchanged; on, the built rootfs is identical in owner, group, mode
  *  and type for every entry (measured on Dev against alpine:3.20, debian:12,
  *  ubuntu:24.04, node:22 and a multi-stage build), so GUEST_CONTRACT does not
- *  move. */
+ *  move.
+ *  Digest-only bump 2026-10-31 (#2367): pt-init skips the .ko of a driver the
+ *  kernel already has and reads three files without forking, 16 ms per boot.
+ *  It does reach a guest, but it is a speed-up, not a fix, and with
+ *  templates.inline_guest_contract on a bump rebuilds every org's default
+ *  template. Named templates get it on their next build; default templates get
+ *  it with the next real GUEST_CONTRACT bump. */
 export const GUEST_CONTRACT_SCRIPT_SHA256 = '4253d0bb2d62b772c90ccf0e9bd7cb8d21d674fe1dc2857d41bba437ace3bd1d';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
