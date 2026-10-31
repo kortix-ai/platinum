@@ -279,6 +279,9 @@ func podmanImagePrune(rootfulAll, rootlessAll bool) {
 		return
 	}
 	defer releaseAllBuildSlots()
+	if rootfulAll {
+		reapStaleRootfulBuildContainers()
+	}
 	runPodmanPrune(podmanPruneArgs(rootfulAll, os.Geteuid() == 0), rootfulAll, "")
 	// PT_BUILD_ROOTLESS=1 builds commit to pt-builder's own store (build_rootless.go).
 	if buildRootless() {
@@ -452,4 +455,59 @@ func checkBuildDiskHeadroom() {
 		log.Printf("[build-gc] WARNING: build disk %s low on space — %d%% free (%d GiB of %d GiB). Builds may fail the capacity guard. Reap deprecated/failed templates + prune podman images or grow the disk.",
 			dataRoot, freePct, avail>>30, total>>30)
 	}
+}
+
+// staleBuildContainerAge: a buildah working container older than this belongs
+// to no build. No build outlives buildWallCeiling, and the reap runs only while
+// it holds every build slot.
+const staleBuildContainerAge = 2 * buildWallCeiling
+
+// staleBuildContainerArgs lists the rootful store's external (buildah) working
+// containers older than staleBuildContainerAge. podman ps hides them without
+// --external.
+func staleBuildContainerArgs(isRoot bool) []string {
+	args := []string{"podman", "ps", "-a", "--external", "-q", "--filter", "until=" + staleBuildContainerAge.String()}
+	if !isRoot {
+		args = append([]string{"sudo"}, args...)
+	}
+	return args
+}
+
+// staleBuildContainerRmArgs removes them from storage, unmounting each one's
+// own overlay: a killed build leaves its working container mounted, and
+// "podman rm --storage" refuses a mounted one without --force.
+func staleBuildContainerRmArgs(isRoot bool, ids []string) []string {
+	args := append([]string{"podman", "rm", "--storage", "--force"}, ids...)
+	if !isRoot {
+		args = append([]string{"sudo"}, args...)
+	}
+	return args
+}
+
+// reapStaleRootfulBuildContainers removes the working containers killed or
+// failed rootful builds left behind. Every image under one counts as in use,
+// so "prune -af" alone could not reclaim them. Prod .125 2026-10-31: 482 such
+// containers, 2-8 days old, every one still mounted, held 190 images (60 GB)
+// after the prune. The caller holds every build slot.
+func reapStaleRootfulBuildContainers() int {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	isRoot := os.Geteuid() == 0
+	list := staleBuildContainerArgs(isRoot)
+	out, err := exec.CommandContext(ctx, list[0], list[1:]...).Output()
+	if err != nil {
+		log.Printf("[build-gc] listing stale build containers failed (retries next cycle): %v", err)
+		return 0
+	}
+	ids := strings.Fields(string(out))
+	if len(ids) == 0 {
+		return 0
+	}
+	rm := staleBuildContainerRmArgs(isRoot, ids)
+	if out, err := exec.CommandContext(ctx, rm[0], rm[1:]...).CombinedOutput(); err != nil {
+		log.Printf("[build-gc] removing %d stale build container(s) failed (retries next cycle): %v — %s", len(ids), err, strings.TrimSpace(string(out)))
+		return 0
+	}
+	log.Printf("[build-gc] removed %d stale build container(s) older than %s", len(ids), staleBuildContainerAge)
+	return len(ids)
 }
