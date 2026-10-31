@@ -1969,6 +1969,26 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			meta.DiskOnly = true
 		}
 	}
+	// The sync warm (joined before CH starts) reads only the memory image, so it
+	// starts as soon as the image may be used and runs beside the volume reopen,
+	// the network and the config setup instead of after them: prod 2026-10-30,
+	// 12 GiB resumes spent warm 300-600 ms after network_setup + snapshot_config
+	// ~150 ms; 2026-10-31, 8 GiB+ resumes still spent metadata_read ~49 ms
+	// (volPrepareForRestore) before it began. A check below that discards the
+	// image cancels it, so a cold boot does not share its disk with reads it will
+	// never use. A resume that fails before the join leaves the read pages cached
+	// for its retry; the warm stops at its budget either way.
+	syncWarmDone := make(chan struct{})
+	warmCancel := make(chan struct{})
+	cancelWarm := sync.OnceFunc(func() { close(warmCancel) })
+	if meta.DiskOnly {
+		close(syncWarmDone)
+	} else {
+		go func() {
+			defer close(syncWarmDone)
+			warmStopSnapMemorySyncUntil(sandboxID, snapDir, stopSnapSyncWarmBudget(), warmCancel)
+		}()
+	}
 	if !meta.DiskOnly {
 		if gone := volShareDetachedFromImage(sandboxID, snapDir); gone != "" {
 			log.Printf("[host-agent] sandbox %s: node share %s of the memory image is not served on this host any more; cold-booting on the current mounts (memory image discarded)", sandboxID, gone)
@@ -2018,6 +2038,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// rootfsPath into jailDir/rootfs.ext4, so move the kept disk aside first
 	// (instant CoW; restored on failure so a retry is possible).
 	if meta.DiskOnly {
+		cancelWarm()
 		timing.mode = "disk_only"
 		timing.begin("disk_only_stage")
 		src := filepath.Join(jailDir, "rootfs-resume-src.ext4")
@@ -2126,16 +2147,6 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// address is still its own; simply releasing it re-opens the create-steals-it
 	// window this fix closes, for the sandbox that has already proven it is
 	// having trouble starting.
-	// The sync warm (below, before CH starts) reads only the memory image, so it
-	// runs beside the network and config setup instead of after them: prod
-	// 2026-10-30, 12 GiB resumes spent warm 300-600 ms after network_setup +
-	// snapshot_config ~150 ms. A resume that fails before the join leaves the
-	// read pages cached for its retry; the warm stops at its budget either way.
-	syncWarmDone := make(chan struct{})
-	go func() {
-		defer close(syncWarmDone)
-		warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
-	}()
 	timing.begin("network_setup")
 	ipIdx, ipErr := reclaimGuestIP(sandboxID, meta.IP)
 	if ipErr != nil {

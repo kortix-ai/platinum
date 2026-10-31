@@ -70,12 +70,47 @@ func stopSnapSyncWarmBudget() time.Duration {
 }
 
 // residentDataFraction reports the share of the file's DATA bytes that are in
-// the page cache (mincore over each data extent; holes are excluded). It
-// returns -1 when residency cannot be measured.
+// the page cache (holes are excluded). It returns -1 when residency cannot be
+// measured.
+//
+// cachestat(2) (Linux 6.5+) answers each extent in one syscall. The mincore
+// fallback maps every extent, and the hot-only warm asks about one extent per
+// hot run: prod .121 2026-10-31, a 12 GiB image's 12,668 runs took 121 ms by
+// mmap+mincore+munmap and 13.7 ms by cachestat, all of it on the resume's
+// critical path ahead of the first read.
 func residentDataFraction(f *os.File, exts []fileExtent, dataBytes int64) float64 {
 	if dataBytes <= 0 {
 		return -1
 	}
+	if r, ok := residentByCachestat(f, exts); ok {
+		if r > dataBytes {
+			r = dataBytes
+		}
+		return float64(r) / float64(dataBytes)
+	}
+	return residentByMincore(f, exts, dataBytes)
+}
+
+// residentByCachestat sums the cached bytes of each extent. ok is false when
+// the kernel has no cachestat (ENOSYS before 6.5) or it refuses the file.
+func residentByCachestat(f *os.File, exts []fileExtent) (resident int64, ok bool) {
+	page := int64(os.Getpagesize())
+	fd := uint(f.Fd())
+	for _, e := range exts {
+		if e.length <= 0 {
+			continue
+		}
+		var st unix.Cachestat_t
+		if err := unix.Cachestat(fd, &unix.CachestatRange{Off: uint64(e.off), Len: uint64(e.length)}, &st, 0); err != nil {
+			return 0, false
+		}
+		resident += int64(st.Cache) * page
+	}
+	return resident, true
+}
+
+// residentByMincore is residentDataFraction by mmap + mincore per extent.
+func residentByMincore(f *os.File, exts []fileExtent, dataBytes int64) float64 {
 	page := int64(os.Getpagesize())
 	var resident int64
 	for _, e := range exts {
@@ -266,6 +301,14 @@ func hotWarmRuns(snapDir string, fileSize int64) ([][2]int64, int64, error) {
 // read, the resident fraction found before reading (-1 if unmeasured), and a
 // short reason when it did nothing. It never fails the resume.
 func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (read int64, residentBefore float64, skipped string) {
+	return warmStopSnapMemorySyncUntil(sandboxID, snapDir, budget, nil)
+}
+
+// warmStopSnapMemorySyncUntil is warmStopSnapMemorySync that also stops reading
+// once cancel is closed: the resume starts it before deciding whether the memory
+// image is used at all, and a resume that turns into a cold boot must not keep
+// the disk busy reading an image it discarded.
+func warmStopSnapMemorySyncUntil(sandboxID, snapDir string, budget time.Duration, cancel <-chan struct{}) (read int64, residentBefore float64, skipped string) {
 	residentBefore = -1
 	if budget <= 0 {
 		return 0, residentBefore, "disabled"
@@ -344,8 +387,8 @@ func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (re
 			defer wg.Done()
 			buf := make([]byte, syncWarmChunk)
 			for j := range jobs {
-				if time.Now().After(deadline) {
-					continue // drain: the budget is spent
+				if time.Now().After(deadline) || isClosed(cancel) {
+					continue // drain: the budget is spent, or the image is not wanted
 				}
 				m, _ := f.ReadAt(buf[:j.n], j.off)
 				total.Add(int64(m))
@@ -355,7 +398,7 @@ func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (re
 	t0 := time.Now()
 	var queued int64
 	for _, r := range plan {
-		if queued >= limit || time.Now().After(deadline) {
+		if queued >= limit || time.Now().After(deadline) || isClosed(cancel) {
 			break
 		}
 		n := r[1]
@@ -368,7 +411,23 @@ func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (re
 	close(jobs)
 	wg.Wait()
 	read = total.Load()
+	if isClosed(cancel) {
+		skipped = "cancelled"
+	}
 	log.Printf("[perf] %s memWarmSync mode=%s read=%dMiB of data=%dMiB (resident before %.0f%%) in %dms budget=%dms",
 		sandboxID, mode, read>>20, dataBytes>>20, 100*residentBefore, time.Since(t0).Milliseconds(), budget.Milliseconds())
-	return read, residentBefore, ""
+	return read, residentBefore, skipped
+}
+
+// isClosed reports whether ch is closed; a nil channel never is.
+func isClosed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
