@@ -3105,14 +3105,33 @@ export const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
  * and every hard delete writes a ledger row (trg_record_sandbox_deletion,
  * trg_record_sandbox_hard_delete). Callers re-check their own predicates
  * against the sandbox row, so this only narrows, never decides.
+ *
+ * Run ON ITS OWN, and the ids handed to the sweeps as an array. As a
+ * MATERIALIZED CTE inside the sweeps, the planner could not see that it returns
+ * almost nothing. Prod, 2026-10-31: it estimated 40 176 rows, the real answer
+ * was 1. So it planned hash joins over every deleted sandbox: the close-out
+ * SELECT read 14k heap rows in 5.4 s, and the stale UPDATE read ~72k and died
+ * at the 30 s statement_timeout. Both ran every 5 minutes, against a 2.7 GB
+ * table, on a small DB instance. Alone, this query takes 1.5 s cold. An array
+ * of known length plans as primary-key lookups.
  */
 const DELETED_OPEN_WATERMARKS = sql`
   SELECT ow.sandbox_id FROM sandbox_billing_watermark ow
    WHERE ow.finalized_at IS NULL
      AND EXISTS (SELECT 1 FROM sandbox_deletions sd WHERE sd.sandbox_id = ow.sandbox_id)`;
 
+/** One text[] bind parameter. drizzle expands a JS array into a row of
+ *  parameters, which does not cast to text[]. Every element is quoted, and
+ *  `"` and `\` are escaped, so any string survives the array literal. */
+const textArray = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/["\\]/g, '\\$&')}"`).join(',')}}`;
+
 export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
+  let cand: string[] = [];
   try {
+    cand = ((await db.execute(DELETED_OPEN_WATERMARKS)) as any[]).map((r) => r.sandbox_id as string);
+  } catch (e: any) { console.warn(`[reconciler] watermark close candidates err: ${e.message}`); }
+
+  if (cand.length > 0) try {
     // CANDIDATES FIRST, FROM TWO SMALL INDEXES. Nearly every watermark of a
     // deleted sandbox is already finalized by the delete's own flush, so the
     // answer is almost always empty -- and proving that by walking a day of
@@ -3121,11 +3140,9 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
     // DELETED_OPEN_WATERMARKS; the sandbox rows are fetched for the survivors
     // only, under the unchanged predicates below.
     const open = await db.execute(sql`
-      WITH cand AS MATERIALIZED (${DELETED_OPEN_WATERMARKS})
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
              s.stopped_at, s.deleted_at, s.billable_since, d.prev_state
-        FROM cand
-        JOIN sandbox_billing_watermark w ON w.sandbox_id = cand.sandbox_id
+        FROM sandbox_billing_watermark w
         JOIN ${sandboxes} s ON s.id = w.sandbox_id
         -- The state the tombstone was written FROM. The row's own state is
         -- whatever the delete moved it to ('stopping', 'deleted'), which says
@@ -3136,7 +3153,8 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
           SELECT sd.prev_state FROM sandbox_deletions sd
            WHERE sd.sandbox_id = s.id AND sd.deleted_at = s.deleted_at
            ORDER BY sd.id DESC LIMIT 1) d ON true
-       WHERE s.deleted_at IS NOT NULL
+       WHERE w.sandbox_id = ANY(${textArray(cand)}::text[])
+         AND s.deleted_at IS NOT NULL
          AND s.deleted_at > now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
          AND w.finalized_at IS NULL
          -- Pool VMs are platform inventory, not customer compute. The sampler
@@ -3198,21 +3216,21 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
   // window, and pool VMs — is stamped closed so no later cycle can resurrect an
   // interval for a sandbox that is gone. Set-based and cheap: the WHERE only
   // matches rows that are deleted AND still open.
-  try {
+  if (cand.length > 0) try {
     // ONE snapshot for this whole stale close-out, not re-read per row: the
     // set-based UPDATE below and the segment close it drives must agree on
     // whether segments exist to close.
     const accWrite = billingSinks().accumulators;
     await db.transaction(async (tx) => {
       // Same candidates as the close-out above, so the join no longer reads
-      // every deleted sandbox (97k on prod) to find none.
+      // every deleted sandbox (97k on prod) to find none. The close-out may
+      // have finalized some of them since; finalized_at IS NULL drops those.
       const closed = await tx.execute(sql`
-        WITH cand AS MATERIALIZED (${DELETED_OPEN_WATERMARKS})
         UPDATE sandbox_billing_watermark w
            SET finalized_at = now(), updated_at = now()
           FROM ${sandboxes} s
          WHERE s.id = w.sandbox_id
-           AND w.sandbox_id IN (SELECT sandbox_id FROM cand)
+           AND w.sandbox_id = ANY(${textArray(cand)}::text[])
            AND s.deleted_at IS NOT NULL
            AND w.finalized_at IS NULL
            AND ((s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
