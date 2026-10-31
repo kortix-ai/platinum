@@ -52,7 +52,10 @@ const syncWarmReaders = 4
 // chunks. Prod 2026-10-30, cold stop-snaps on .121/.122/.124/.125/.126
 // (PM9A3 RAID1), the same plan read cold twice per count: 4 readers p50
 // 96 ms (max 854 ms at 798 MiB), 16 readers 41 ms (240 ms), 32 readers 39 ms.
-const syncWarmHotReaders = 16
+// With page-sized runs (hotWarmGap) the queue matters more: prod 2026-10-31,
+// 12 GiB images on .121/.124, 64 readers read the 4 KiB-gap plan in 81-89 ms
+// against 132-170 ms for the old 64 KiB plan at 16; 128 readers were slower.
+const syncWarmHotReaders = 64
 
 // syncWarmChunk is one ReadAt.
 const syncWarmChunk = 4 << 20 // 4 MiB
@@ -187,8 +190,17 @@ func residentDataSample(f *os.File, exts []fileExtent, dataBytes int64) float64 
 // up to the file) falls back to the full warm.
 func stopSnapHotWarmOn() bool { return os.Getenv("PT_RESUME_SYNC_WARM_HOT") == "1" }
 
-// hotWarmGap: hot pages closer than this are read as one run.
-const hotWarmGap = 64 << 10
+// hotWarmGap: hot pages closer than this are read as one run. Only touching or
+// one-page-apart pages merge: at 64 KiB a 12 GiB image's 256 MiB of hot pages
+// became 664-738 MiB of reads, and the disk spent most of the warm on pages
+// the guest does not want first (prod 2026-10-31, gapprobe: 16 KiB 102 ms,
+// 4 KiB 81-89 ms, exact pages 83-95 ms, 64 KiB 132-170 ms).
+const hotWarmGap = 4 << 10
+
+// hotResidencySample: at most this many hot runs are asked about before the
+// warm decides an image is already hot. A 4 KiB-gap plan has up to ~40,000
+// runs; asking about each costs ~1 µs, and the answer only gates the skip.
+const hotResidencySample = 4096
 
 // hotWarmMaxPages is CH's own cap on memory-hot (patch 0008 HOT_MAX_PAGES).
 const hotWarmMaxPages = 65536
@@ -330,10 +342,9 @@ func warmStopSnapMemorySyncUntil(sandboxID, snapDir string, budget time.Duration
 	// runs memory-hot names.
 	var plan [][2]int64
 	mode := "data"
-	var hotBytes int64
 	if stopSnapHotWarmOn() {
 		if runs, hb, herr := hotWarmRuns(snapDir, fi.Size()); herr == nil && hb < dataBytes/2 {
-			plan, mode, hotBytes = runs, "hot", hb
+			plan, mode = runs, "hot"
 		} else if herr != nil {
 			log.Printf("[host-agent] %s: hot-only warm not used (%v); warming every data byte", sandboxID, herr)
 		}
@@ -343,11 +354,14 @@ func warmStopSnapMemorySyncUntil(sandboxID, snapDir string, budget time.Duration
 	// and took 211-320 ms on prod (2026-10-30), longer than the hot warm it
 	// gated (132-233 ms).
 	if mode == "hot" {
-		runExts := make([]fileExtent, len(plan))
-		for i, r := range plan {
-			runExts[i] = fileExtent{off: r[0], length: r[1]}
+		step := (len(plan) + hotResidencySample - 1) / hotResidencySample
+		var runExts []fileExtent
+		var sampled int64
+		for i := 0; i < len(plan); i += step {
+			runExts = append(runExts, fileExtent{off: plan[i][0], length: plan[i][1]})
+			sampled += plan[i][1]
 		}
-		residentBefore = residentDataFraction(f, runExts, hotBytes)
+		residentBefore = residentDataFraction(f, runExts, sampled)
 	} else {
 		residentBefore = residentDataSample(f, exts, dataBytes)
 	}
@@ -375,6 +389,10 @@ func warmStopSnapMemorySyncUntil(sandboxID, snapDir string, budget time.Duration
 	readers := syncWarmReaders
 	if mode == "hot" {
 		readers = syncWarmHotReaders
+		// Page-sized reads: readahead on this file would only add pages the
+		// plan did not ask for. The 81-89 ms above were measured this way.
+		// This fd is the warm's own; CH's reads of the image keep theirs.
+		_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_RANDOM)
 	}
 	type job struct{ off, n int64 }
 	jobs := make(chan job, readers*2)
