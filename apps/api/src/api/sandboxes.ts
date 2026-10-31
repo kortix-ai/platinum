@@ -7161,7 +7161,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const poolEarly = auth.role !== 'admin' ? poolViolation(db, auth.orgId, poolAsked.cpu, poolAsked.ramMb, poolAsked.diskGb, id) : null;
     poolEarly?.catch(() => {}); // a refusal before the check never reads it
     // Set by the two branches below that rewrite this row (an unarchive, a
-    // relocation): only then is the row re-read before the enqueue.
+    // relocation): only then is the row re-read before the enqueue. ANY new
+    // branch that writes this sandbox's row before the enqueue must set it too,
+    // or the enqueue is built from the row read beside the claim.
     let rowMoved = false;
     await settleArchivedTail(sbx, (claimed as any[])[0]);
     timing.mark('settle');
