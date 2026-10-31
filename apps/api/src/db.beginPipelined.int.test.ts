@@ -150,3 +150,63 @@ run('concurrent transactions never share a backend: a locked read-modify-write l
     await small.end({ timeout: 2 });
   }
 });
+
+// A first statement that needs a describe round trip (parameterized, not yet
+// prepared on the connection) stops the pipeline: everything after it queues,
+// so statements issued together still run in issue order. One connection, so
+// transactions also queue behind each other.
+run('a first statement needing a describe round trip keeps every statement in order', async () => {
+  const one = postgres(url!, { max: 1, prepare: true, ssl: false, onnotice: () => {} });
+  try {
+    await one`create table if not exists begin_pipelined_order (id serial primary key, tx int not null, step int not null)`;
+    await one`truncate begin_pipelined_order`;
+    const results = await Promise.all(Array.from({ length: 6 }, (_, t) => one.begin(async (tx) => {
+      // A statement text this connection has never prepared: describe first.
+      const first = tx.unsafe(`select $1::int as v /* describe ${t} ${Date.now()} */`, [t]);
+      const steps = [1, 2, 3].map((step) => tx`insert into begin_pipelined_order (tx, step) values (${t}, ${step}) returning id`);
+      const [[{ v }], ...ids] = await Promise.all([first, ...steps]);
+      return { t, v, ids: ids.map((r) => r[0].id as number) };
+    })));
+    for (const r of results) {
+      expect(r.v).toBe(r.t);
+      expect(r.ids).toEqual([...r.ids].sort((a, b) => a - b)); // issue order = execution order
+    }
+    const rows = await one`select tx, step from begin_pipelined_order order by id`;
+    expect(rows.length).toBe(18);
+    // One connection: each transaction's three steps are contiguous and in order.
+    for (let i = 0; i < rows.length; i += 3) {
+      expect(rows.slice(i, i + 3).map((r) => r.step)).toEqual([1, 2, 3]);
+      expect(new Set(rows.slice(i, i + 3).map((r) => r.tx)).size).toBe(1);
+    }
+  } finally {
+    await one`drop table if exists begin_pipelined_order`;
+    await one.end({ timeout: 2 });
+  }
+});
+
+// The pipelined first statement fails: the transaction rolls back, and the
+// same (only) connection serves the next transaction on a clean session, not
+// one stuck in "current transaction is aborted".
+run('an error in the pipelined first statement rolls back and leaves the connection clean', async () => {
+  const one = postgres(url!, { max: 1, prepare: false, ssl: false, onnotice: () => {} });
+  try {
+    await one`create table if not exists begin_pipelined_clean (id int primary key)`;
+    await one`truncate begin_pipelined_clean`;
+    const [{ pid: before }] = await one`select pg_backend_pid() as pid`;
+    await expect(one.begin(async (tx) => Promise.all([
+      tx`select 1 / 0`,
+      tx`insert into begin_pipelined_clean (id) values (1)`,
+    ]))).rejects.toThrow();
+    const [{ pid: after }] = await one`select pg_backend_pid() as pid`;
+    expect(after).toBe(before); // same connection reused
+    const [state] = await one.begin(async (tx) => tx`
+      select txid_current_if_assigned() as assigned, (select count(*)::int from begin_pipelined_clean) as rows`);
+    expect(state.assigned).toBeNull(); // a fresh transaction, nothing left open
+    expect(state.rows).toBe(0); // the failed transaction's insert was rolled back
+    const [{ ok }] = await one`select 1 as ok`;
+    expect(ok).toBe(1);
+  } finally {
+    await one`drop table if exists begin_pipelined_clean`;
+    await one.end({ timeout: 2 });
+  }
+});
