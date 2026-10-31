@@ -981,6 +981,25 @@ const PURGE_ELIGIBLE = sql`(
   AND (deleted_at < NOW() - make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
        OR (${RECOVERABLE} AND ${SYSTEM_DESTROYED}) IS NOT TRUE))`;
 
+/** Rows a hard delete cannot remove, because a record that is ON DELETE
+ *  RESTRICT references them, either directly or through the volume_attachments
+ *  rows the delete cascades to. The JuiceFS lifecycle records are durable on
+ *  purpose (every one of their FKs is RESTRICT), so dropping them is not the
+ *  purge's call. These rows are skipped and counted.
+ *
+ *  Before this, ONE such row failed every batch it was in, and oldest-first put
+ *  it in the first batch of every pass. Prod, 2026-10-31, the first pass after
+ *  #2384: 27 rows held up a 12k backlog. */
+const PURGE_RESTRICTED = sql`(
+  EXISTS (SELECT 1 FROM juicefs_git_workspaces g WHERE g.sandbox_id = sandboxes.id)
+  OR EXISTS (SELECT 1 FROM volume_attachments va
+              WHERE va.sandbox_id = sandboxes.id
+                AND (EXISTS (SELECT 1 FROM juicefs_volume_operations j WHERE j.attachment_id = va.id)
+                     OR EXISTS (SELECT 1 FROM juicefs_git_workspaces g WHERE g.attachment_id = va.id))))`;
+
+const pgErrorCode = (e: any): string | undefined => e?.code ?? e?.cause?.code;
+const pgConstraint = (e: any): string | undefined => e?.constraint_name ?? e?.cause?.constraint_name;
+
 /**
  * Hard-delete sandbox rows past their retention and reap the S3 objects they
  * were the last pointer to. billing_events keeps the per-sandbox usage row
@@ -998,30 +1017,57 @@ const PURGE_ELIGIBLE = sql`(
  */
 export async function purgeSoftDeletedSandboxes(
   { batch = PURGE_BATCH, budgetMs = PURGE_BUDGET_MS }: { batch?: number; budgetMs?: number } = {},
-): Promise<{ purged: number; held: number; more: boolean }> {
+): Promise<{ purged: number; held: number; more: boolean; restricted: number }> {
   const reapedSbxs: any[] = [];
   const started = Date.now();
   let more = false;
+  // Rows this pass found held by a RESTRICT reference PURGE_RESTRICTED does not
+  // know about. They are excluded for the rest of the pass so they cannot fail
+  // every batch after them; the next pass tries them once more.
+  const skipped: string[] = [];
+  const pick = () => sql`
+    SELECT id FROM ${sandboxes}
+     WHERE ${PURGE_ELIGIBLE} AND NOT ${PURGE_RESTRICTED}
+       AND id <> ALL(${textArray(skipped)}::text[])
+     ORDER BY deleted_at
+     LIMIT ${batch}`;
+  // The outer re-check runs on the row being deleted, so a sandbox restored
+  // mid-statement (deleted_at back to NULL) is skipped rather than deleted from
+  // a stale subquery result. Only the tombstone can change under us; the
+  // exemption's inputs on a 30-day-old tombstone cannot.
+  const purge = (ids: SQL) => sql`
+    DELETE FROM ${sandboxes}
+     WHERE id IN (${ids})
+       AND ${PAST_PURGE_DAYS}
+     RETURNING id,
+               archive_s3_key, archive_s3_bucket,
+               backup_s3_key, backup_s3_bucket,
+               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket`;
   for (;;) {
-    // The subquery picks the batch through the index. The outer re-check runs
-    // on the row being deleted, so a sandbox restored mid-statement (deleted_at
-    // back to NULL) is skipped rather than deleted from a stale subquery result.
-    // Only the tombstone can change under us; the exemption's inputs on a
-    // 30-day-old tombstone cannot.
-    const rows = await db.execute(sql`
-      DELETE FROM ${sandboxes}
-       WHERE id IN (SELECT id FROM ${sandboxes}
-                     WHERE ${PURGE_ELIGIBLE}
-                     ORDER BY deleted_at
-                     LIMIT ${batch})
-         AND ${PAST_PURGE_DAYS}
-       RETURNING id,
-                 archive_s3_key, archive_s3_bucket,
-                 backup_s3_key, backup_s3_bucket,
-                 snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket
-    `) as any[];
-    reapedSbxs.push(...rows);
-    if (rows.length < batch) break;
+    let picked: number;
+    try {
+      const rows = await db.execute(purge(pick())) as any[];
+      reapedSbxs.push(...rows);
+      picked = rows.length;
+    } catch (e: any) {
+      if (pgErrorCode(e) !== '23503') throw e;
+      // A row in this batch is held by a RESTRICT reference that
+      // PURGE_RESTRICTED does not cover. Delete this batch one row at a time,
+      // so the rest of it is not lost with that row, and name the holder.
+      const ids = ((await db.execute(pick())) as any[]).map((r) => r.id as string);
+      picked = ids.length;
+      for (const id of ids) {
+        try {
+          reapedSbxs.push(...(await db.execute(purge(sql`${id}`)) as any[]));
+        } catch (e1: any) {
+          if (pgErrorCode(e1) !== '23503') throw e1;
+          skipped.push(id);
+          console.warn(`[reconciler] purge: ${id} is held by ${pgConstraint(e1) ?? 'a RESTRICT reference'}, skipped. `
+            + `Add that reference to PURGE_RESTRICTED, or resolve the record holding it.`);
+        }
+      }
+    }
+    if (picked < batch) break;
     if (Date.now() - started >= budgetMs) { more = true; break; }
   }
   if (reapedSbxs.length > 100 || more) {
@@ -1040,6 +1086,15 @@ export async function purgeSoftDeletedSandboxes(
     const gb = (Number((heldRows as any[])[0]?.bytes ?? 0) / 1e9).toFixed(1);
     console.log(`[reconciler] purge: holding back ${heldN} system-destroyed sandbox(es) past ${PURGE_DAYS}d (${gb} GB) — `
       + `restorable via POST /v1/sandboxes/:id/restore-from-backup until ${PURGE_DAYS_SYSTEM_DESTROYED}d, then purged for good`);
+  }
+  // The RESTRICT-held set, counted for the same reason: rows that never purge
+  // must stay visible, or they become a silent leak.
+  const [restrictedRow] = await db.execute(sql`
+    SELECT count(*)::int AS n FROM ${sandboxes} WHERE ${PAST_PURGE_DAYS} AND ${PURGE_RESTRICTED}`) as any[];
+  const restricted = Number(restrictedRow?.n ?? 0) + skipped.length;
+  if (restricted > 0) {
+    console.log(`[reconciler] purge: ${restricted} sandbox(es) past ${PURGE_DAYS}d are held by a RESTRICT reference `
+      + `(JuiceFS lifecycle records${skipped.length ? `, ${skipped.length} unrecognised` : ''}) and are not purged`);
   }
   // Each key travels with the bucket its row says it was written to. The
   // columns were write-only until now: with one bucket that was harmless, with
@@ -1062,7 +1117,7 @@ export async function purgeSoftDeletedSandboxes(
     if (r.snap_refs_descriptor_key) s3Objects.push({ key: r.snap_refs_descriptor_key as string, bucket: snapBucket });
   }
   if (s3Objects.length) void reapS3Objects(s3Objects);
-  return { purged: reapedSbxs.length, held: heldN, more };
+  return { purged: reapedSbxs.length, held: heldN, more, restricted };
 }
 
 export function startReconciler(): void {

@@ -395,3 +395,64 @@ describe('the ledger the exemption is keyed on', () => {
     expect((rows[0] as any).had_backup, 'and frozen that a completed backup existed').toBe(true);
   });
 });
+
+describe('rows a RESTRICT reference holds', () => {
+  dbTest('a sandbox a JuiceFS lifecycle record still references is skipped, and the rest of its batch purges', async () => {
+    // Prod 2026-10-31, the first pass after #2384: 27 overdue sandboxes had
+    // volume_attachments that a juicefs_volume_operations row references ON
+    // DELETE RESTRICT. Oldest first put them in every first batch, so every
+    // batch failed and nothing purged. The record is durable on purpose; the
+    // purge leaves it, and its sandbox, alone.
+    const held = await tombstoned({ ageDays: 400, cause: null });
+    const others = [await tombstoned({ ageDays: 399, cause: null }), await tombstoned({ ageDays: 398, cause: null })];
+    const tag = `${process.pid}_${Date.now().toString(36)}`;
+    const vol = `vol_purge_${tag}`, att = `va_purge_${tag}`, op = `jvo_purge_${tag}`;
+    await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+                gateway_host_id, vol_format, commit_seq, mount_path)
+              VALUES (${vol}, ${orgId}, ${vol}, 'shared', 'juicefs', 'volume', 'available', 1, 1073741824, ${'f'.repeat(64)},
+                ${hostId}, NULL, 1, '/')`;
+    await pg!`INSERT INTO volume_attachments (id, volume_id, sandbox_id, mount_path, driver)
+              VALUES (${att}, ${vol}, ${held}, '/mnt/purge', 'juicefs')`;
+    await pg!`INSERT INTO juicefs_volume_operations (id, org_id, volume_id, attachment_id, kind, idempotency_key, request_hash)
+              VALUES (${op}, ${orgId}, ${vol}, ${att}, 'attach', ${op}, ${'a'.repeat(64)})`;
+    try {
+      const warns: string[] = [];
+      const warn = console.warn;
+      console.warn = (...a: any[]) => { warns.push(a.join(' ')); };
+      let r: Awaited<ReturnType<typeof purgeSoftDeletedSandboxes>>;
+      try { r = await purgeSoftDeletedSandboxes({ batch: 2, budgetMs: 60_000 }); } finally { console.warn = warn; }
+      // Excluded up front by PURGE_RESTRICTED, not found by failing a batch:
+      // the fallback is for holders nobody has named yet, and it costs a
+      // failed statement plus a row-by-row retry on every pass.
+      expect(warns.filter((w) => w.includes(held)), 'a known holder never reaches the fallback').toEqual([]);
+      expect(await alive(held), 'a RESTRICT record holds it').toBe(true);
+      for (const id of others) expect(await alive(id), `${id} is not held by anything`).toBe(false);
+      expect(r.restricted, 'and the held row is counted, not silent').toBeGreaterThanOrEqual(1);
+    } finally {
+      await pg!`DELETE FROM juicefs_volume_operations WHERE id = ${op}`;
+      await pg!`DELETE FROM volume_attachments WHERE id = ${att}`;
+      await pg!`DELETE FROM volumes WHERE id = ${vol}`;
+    }
+  });
+
+  dbTest('a RESTRICT holder the purge does not know about costs only its own row', async () => {
+    // The next RESTRICT reference someone adds must not stall the purge the way
+    // the JuiceFS one did. A failed batch is retried row by row; the held row is
+    // skipped for the rest of the pass and named in the log.
+    const table = `purge_holder_${process.pid}_${Date.now().toString(36)}`;
+    await pg!.unsafe(`CREATE TABLE ${table} (sandbox_id text REFERENCES sandboxes(id) ON DELETE RESTRICT)`);
+    try {
+      const held = await tombstoned({ ageDays: 401, cause: null });
+      const others: string[] = [];
+      for (let i = 0; i < 3; i++) others.push(await tombstoned({ ageDays: 400 - i, cause: null }));
+      await pg!.unsafe(`INSERT INTO ${table} VALUES ($1)`, [held]);
+      const r = await purgeSoftDeletedSandboxes({ batch: 2, budgetMs: 60_000 });
+      expect(await alive(held)).toBe(true);
+      for (const id of others) expect(await alive(id), `${id} was in a batch with the held row, or after it`).toBe(false);
+      expect(r.restricted).toBeGreaterThanOrEqual(1);
+      await pg!.unsafe(`DELETE FROM ${table}`);
+    } finally {
+      await pg!.unsafe(`DROP TABLE IF EXISTS ${table}`);
+    }
+  });
+});
