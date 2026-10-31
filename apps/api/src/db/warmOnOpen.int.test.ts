@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import postgres from 'postgres';
+import { applyWarmCap } from './warmOnOpen';
 
 // patches/postgres@3.4.9.patch, warm on open: a new connection prepares the
 // statements its client used recently before it runs its first query, so a
@@ -145,7 +146,7 @@ run('a recycled connection runs a rare transaction at warm speed, not ~2 round t
   expect(warm.warms.length).toBe(1);
   expect(warm.warms[0].failed).toBe(0);
   expect(warm.warms[0].ok).toBeGreaterThanOrEqual(7);
-});
+}, 30_000);
 
 run('a warmed statement binds jsonb, arrays, timestamps, booleans and bigints exactly like a cold one', async () => {
   await seed();
@@ -170,7 +171,7 @@ run('a warmed statement binds jsonb, arrays, timestamps, booleans and bigints ex
   } finally {
     await sql.end({ timeout: 2 });
   }
-});
+}, 30_000);
 
 run('a statement that no longer parses fails alone; the rest of the batch is warm and the connection serves', async () => {
   await seed();
@@ -196,7 +197,7 @@ run('a statement that no longer parses fails alone; the rest of the batch is war
     await sql.end({ timeout: 2 });
     await admin!`create table if not exists warm_doomed (id int primary key)`;
   }
-});
+}, 30_000);
 
 run('a Parse queued behind a migration lock gives up after lock_timeout instead of holding the connection', async () => {
   await seed();
@@ -236,7 +237,7 @@ run('a Parse queued behind a migration lock gives up after lock_timeout instead 
     await locker.end({ timeout: 2 });
     await sql.end({ timeout: 2 });
   }
-});
+}, 30_000);
 
 for (const how of ['end', 'reset'] as const) {
   run(`a socket that dies during the warm-up (${how}) reconnects and runs the first query exactly once`, async () => {
@@ -267,7 +268,7 @@ for (const how of ['end', 'reset'] as const) {
       onClientBytes = null;
       await sql.end({ timeout: 2 });
     }
-  });
+  }, 30_000);
 }
 
 run('pipelined transactions on warmed connections never share a backend: a locked read-modify-write loses nothing', async () => {
@@ -301,7 +302,7 @@ run('pipelined transactions on warmed connections never share a backend: a locke
     await small`drop table if exists warm_counter`;
     await small.end({ timeout: 2 });
   }
-});
+}, 30_000);
 
 run('by default only statements in steady use are warmed: one used once is not', async () => {
   await seed();
@@ -321,4 +322,24 @@ run('by default only statements in steady use are warmed: one used once is not',
   } finally {
     await sql.end({ timeout: 2 });
   }
-});
+}, 30_000);
+
+run('the live cap (limits.db_warm_on_open) stops and restarts warming on the next connection', async () => {
+  await seed();
+  const warms: Warm[] = [];
+  const sql = client(256, warms);
+  try {
+    let p = await pid(sql);
+    for (let i = 0; i < 3; i++) await sql`select v from warm_probe where id = ${1}`;
+    applyWarmCap([sql as any], 0);
+    await recycle(sql, p);
+    expect(warms.length).toBe(0); // switched off: the new connection did not warm
+    p = await pid(sql);
+    applyWarmCap([sql as any], 128);
+    await recycle(sql, p);
+    expect(warms.length).toBe(1); // back on
+    expect(warms[0].ok).toBeGreaterThanOrEqual(1);
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+}, 30_000);

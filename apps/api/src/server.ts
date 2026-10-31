@@ -9,6 +9,7 @@ import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout 
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
+import { applyWarmCap } from './db/warmOnOpen';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
@@ -3057,6 +3058,13 @@ initSnapshotSig();
 // in sync.
 if (import.meta.main) await loadConfig();
 startConfigRefresh();
+// Warm on open's live cap (db/warmOnOpen.ts) follows app_config on the config
+// refresh beat, so limits.db_warm_on_open=0 stops it without a deploy.
+{
+  const warmClients = [sql, sqlControl];
+  applyWarmCap(warmClients, cfgNumber(K.DB_WARM_ON_OPEN));
+  setInterval(() => applyWarmCap(warmClients, cfgNumber(K.DB_WARM_ON_OPEN)), 20_000).unref();
+}
 // A key revoked or a member removed on ANOTHER control-plane process (the other
 // blue-green colour, the other region) leaves this process's auth cache within
 // about a second rather than at its 30 s TTL. Runs on every process, leader or

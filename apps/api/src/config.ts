@@ -808,6 +808,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // stops.
   'limits.usage_export_max_backlog': { type: 'number', default: 1_000_000, min: 0, max: 100_000_000, category: 'limits', description: 'Undelivered shadow usage rows tolerated before capture sheds. At the ceiling new capture is skipped and recorded as a coverage gap; native settlement is never blocked by shadow metering. 0 disables the ceiling.' },
   'limits.usage_export_batch_size': { type: 'number', default: 100, min: 1, max: 1000, category: 'limits', description: 'Shadow usage rows claimed and delivered per export batch.' },
+  'limits.db_warm_on_open': { type: 'number', default: 128, min: 0, max: 512, category: 'limits', description: 'Warm on open (db/warmOnOpen.ts): how many of a pool\'s most used prepared statements a NEW database connection prepares before its first query, so a rare route does not pay a describe round trip per statement on a fresh connection. 0 stops it within one config refresh, no deploy. Each prepared statement holds ~13-66 KB of server memory for the connection\'s life; PT_DB_WARM_ON_OPEN=0 in the environment removes it entirely.' },
   // How often each writer process re-reads the backlog. The ceiling is what
   // protects the settlement transaction, so EVERY process that settles samples
   // for itself -- a leader-only sample leaves followers blind to a ceiling that
@@ -1225,6 +1226,7 @@ export const K = {
   USAGE_EXPORT_DELIVERY_ENABLED: 'flags.usage_export_delivery_enabled',
   USAGE_EXPORT_MAX_BACKLOG:      'limits.usage_export_max_backlog',
   USAGE_EXPORT_BATCH_SIZE:       'limits.usage_export_batch_size',
+  DB_WARM_ON_OPEN:               'limits.db_warm_on_open',
   USAGE_EXPORT_RECONCILE_ENABLED: 'flags.usage_export_reconcile_enabled',
   USAGE_EXPORT_BACKLOG_SAMPLE_SECONDS: 'limits.usage_export_backlog_sample_seconds',
   USAGE_EXPORT_CONCURRENCY:      'limits.usage_export_concurrency',

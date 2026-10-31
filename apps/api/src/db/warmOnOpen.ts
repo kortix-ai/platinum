@@ -16,6 +16,8 @@
 // cap is deliberately modest; `[db.warm] eligible=` shows how many qualified.
 //
 // PT_DB_WARM_ON_OPEN: unset = 128, 0 = off, n = at most n (clamped to 512).
+// app_config limits.db_warm_on_open lowers or raises the cap live (0 stops
+// warming within one config refresh); it has no effect when the env turned it off.
 
 export type WarmStats = { eligible: number; sent: number; ok: number; failed: number; ms: number };
 
@@ -38,4 +40,16 @@ export function warmOptsFor(pool: string, prepare: boolean, env: string | undefi
     onwarm: (s: WarmStats) => console.log(
       `[db.warm] pool=${pool} eligible=${s.eligible} sent=${s.sent} ok=${s.ok} failed=${s.failed} ms=${Math.round(s.ms)}`),
   };
+}
+
+/** The live cap: app_config limits.db_warm_on_open, applied to every pool that warms. */
+export function applyWarmCap(clients: Array<{ options?: any }>, cap: number): void {
+  const n = Number.isFinite(cap) ? Math.max(0, Math.min(WARM_MAX, Math.floor(cap))) : WARM_DEFAULT;
+  for (const c of clients) {
+    const warm = c?.options?.warm;
+    if (warm && warm.max !== n) {
+      console.log(`[db.warm] cap ${warm.max} -> ${n} (limits.db_warm_on_open)`);
+      warm.max = n;
+    }
+  }
 }
