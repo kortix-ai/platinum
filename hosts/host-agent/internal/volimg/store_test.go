@@ -3,6 +3,7 @@ package volimg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -364,4 +365,166 @@ func TestHedgedPutOwnsBodyUntilEveryRequestFinishes(t *testing.T) {
 		}
 	}
 	roundTrips.Wait()
+}
+
+// The HTTP transport can time out awaiting headers while the final GET round
+// still has a budget. Such a timeout must not prematurely end that round.
+func TestFinalGetRoundRetriesHeaderTimeout(t *testing.T) {
+	for _, mode := range []string{"recover", "exhaust", "cancel", "round", "missing", "partial", "hedge", "range"} {
+		t.Run(mode, func(t *testing.T) {
+			raw := bytes.Repeat([]byte{42}, BlockSize)
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := requests.Add(1)
+				if mode == "missing" {
+					notFound(w)
+					return
+				}
+				if mode == "exhaust" || mode == "cancel" || mode == "round" || ((mode == "recover" || mode == "hedge" || mode == "range") && n == 1) {
+					<-r.Context().Done()
+					return
+				}
+				w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+				w.Header().Set("ETag", `"fixture"`)
+				if mode == "range" {
+					w.Header().Set("Content-Length", "16")
+					w.Header().Set("Content-Range", "bytes 10-25/1048576")
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(raw[10:26])
+					return
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+				if mode == "partial" {
+					_, _ = w.Write(raw[:5])
+					return
+				}
+				_, _ = w.Write(raw)
+			}))
+			defer server.Close()
+			u, _ := url.Parse(server.URL)
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			defer tr.CloseIdleConnections()
+			tr.ResponseHeaderTimeout = 30 * time.Millisecond
+			if mode == "hedge" {
+				tr.ResponseHeaderTimeout = 500 * time.Millisecond
+			}
+			mc, err := minio.New(u.Host, &minio.Options{Creds: credentials.NewStaticV4("fixture", "fixture-only", ""), Region: "us-east-1", BucketLookup: minio.BucketLookupPath, Transport: tr})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := NewS3Store(S3Config{Client: mc, Bucket: "bkt", Root: "vol", Parallelism: 4})
+			// This test exercises a single worker's cap deterministically.
+			if mode != "hedge" {
+				st.hedges.Store(int64(maxHedges(st.sem.size)))
+			}
+			timeout := time.Second
+			caller := context.Background()
+			cancel := func() {}
+			if mode == "cancel" {
+				caller, cancel = context.WithTimeout(caller, 55*time.Millisecond)
+			}
+			defer cancel()
+			if mode == "round" {
+				timeout = 90 * time.Millisecond
+			}
+			start := time.Now()
+			off, length := int64(0), int64(-1)
+			want := raw
+			if mode == "range" {
+				off, length, want = 10, 16, raw[10:26]
+			}
+			got, err := st.getHedgedRange(caller, "vol/org/blocks/key", timeout, BlockSize+1, false, off, length)
+			count := requests.Load()
+			switch mode {
+			case "recover", "hedge", "range":
+				if err != nil || !bytes.Equal(got, want) || count != 2 {
+					t.Fatalf("recovery: len=%d err=%v requests=%d", len(got), err, count)
+				}
+			case "exhaust":
+				if err == nil || len(got) != 0 || count != 5 {
+					t.Fatalf("cap: len=%d err=%v requests=%d", len(got), err, count)
+				}
+			case "cancel", "round":
+				if !errors.Is(err, context.DeadlineExceeded) || len(got) != 0 || count > 2 || time.Since(start) > 500*time.Millisecond {
+					t.Fatalf("deadline: len=%d err=%v requests=%d elapsed=%s", len(got), err, count, time.Since(start))
+				}
+			case "missing":
+				if !errors.Is(err, ErrNotFound) || count != 1 {
+					t.Fatalf("missing: err=%v requests=%d", err, count)
+				}
+			case "partial":
+				if err == nil || len(got) != 0 || count != 1 {
+					t.Fatalf("partial: len=%d err=%v requests=%d", len(got), err, count)
+				}
+			}
+			// The losing hedge exits asynchronously after the winner cancels it.
+			deadline := time.Now().Add(time.Second)
+			for {
+				st.sem.mu.Lock()
+				inflight := st.sem.inflight
+				st.sem.mu.Unlock()
+				if inflight == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("leaked %d request slots", inflight)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if mode == "hedge" && st.hedges.Load() != 0 {
+				t.Fatalf("leaked hedge: %d", st.hedges.Load())
+			}
+		})
+	}
+}
+
+// Verify the actual block-read path keeps checksum enforcement after the
+// final round recovers from a response-header timeout.
+func TestGetVerifiedAfterHeaderTimeout(t *testing.T) {
+	for _, corrupt := range []bool{false, true} {
+		t.Run(strconv.FormatBool(corrupt), func(t *testing.T) {
+			raw := bytes.Repeat([]byte{42}, BlockSize)
+			wrong := bytes.Repeat([]byte{43}, BlockSize)
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := requests.Add(1)
+				if n <= 3 {
+					<-r.Context().Done()
+					return
+				}
+				w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+				w.Header().Set("ETag", `"fixture"`)
+				w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+				if corrupt {
+					_, _ = w.Write(wrong)
+					return
+				}
+				_, _ = w.Write(raw)
+			}))
+			defer server.Close()
+			u, _ := url.Parse(server.URL)
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			defer tr.CloseIdleConnections()
+			tr.ResponseHeaderTimeout = 30 * time.Millisecond
+			mc, err := minio.New(u.Host, &minio.Options{Creds: credentials.NewStaticV4("fixture", "fixture-only", ""), Region: "us-east-1", BucketLookup: minio.BucketLookupPath, Transport: tr})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := NewS3Store(S3Config{Client: mc, Bucket: "bkt", Root: "vol", Parallelism: 4})
+			st.hedges.Store(int64(maxHedges(st.sem.size)))
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			got, err := st.getVerified(ctx, "vol/org/blocks/key", Sum(raw))
+			if corrupt {
+				if err == nil || len(got) != 0 {
+					t.Fatalf("corrupt object accepted: len=%d err=%v", len(got), err)
+				}
+			} else if err != nil || !bytes.Equal(got, raw) {
+				t.Fatalf("verified read failed: len=%d err=%v", len(got), err)
+			}
+			if requests.Load() != 4 {
+				t.Fatalf("requests=%d want 4", requests.Load())
+			}
+		})
+	}
 }
