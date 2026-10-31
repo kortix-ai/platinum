@@ -87,3 +87,26 @@ func TestEvictThresholdSitsAboveTheEnospcAlarm(t *testing.T) {
 			buildCacheEvictPct, buildDiskLowWaterPct)
 	}
 }
+
+// The rootful store yields at the stop-snapshot line, under the rootless
+// store's own (deeper) eviction threshold, so a disk on its way to the line
+// gives up build layers before stopped sandboxes' memory images.
+func TestRootfulCacheYieldsAtTheStopSnapshotLine(t *testing.T) {
+	if want := int64(100 - (stopSnapLongTTLMaxDiskPct - stopSnapLineHysteresisPct)); rootfulCacheYieldPct != want {
+		t.Fatalf("rootfulCacheYieldPct = %d, want %d (the stop-snapshot line's hysteresis target)", rootfulCacheYieldPct, want)
+	}
+	if rootfulCacheYieldPct <= buildCacheEvictPct {
+		t.Fatalf("rootfulCacheYieldPct (%d) must exceed buildCacheEvictPct (%d): the rootful store yields first", rootfulCacheYieldPct, buildCacheEvictPct)
+	}
+	cases := []struct {
+		freePct int64
+		want    bool
+	}{
+		{50, false}, {rootfulCacheYieldPct, false}, {rootfulCacheYieldPct - 1, true}, {buildCacheEvictPct - 1, true}, {-1, false},
+	}
+	for _, c := range cases {
+		if got := shouldYieldRootfulCache(c.freePct); got != c.want {
+			t.Fatalf("shouldYieldRootfulCache(%d) = %v, want %v", c.freePct, got, c.want)
+		}
+	}
+}
