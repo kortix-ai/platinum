@@ -165,13 +165,13 @@ describe('the sweep and format 2', () => {
     expect(w.store.has(tkey('packs', sha('p7')))).toBe(true);
   });
 
-  test('a recipe read error aborts the sweep before it deletes anything', async () => {
+  test.each(['error', 'listed-but-missing'])('a recipe read %s aborts the sweep before it deletes anything', async (failure) => {
     const w = world();
     const before = [...w.store.keys()].sort();
     const seen = { recipeReads: [] as string[], forgotten: [] as string[], saved: [] as string[] };
     const io = fakeIO(w, seen);
-    io.readRecipe = async () => { throw new Error('GET 503'); };
-    await expect(sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4 })).rejects.toThrow('GET 503');
+    io.readRecipe = async () => { if (failure === 'error') throw new Error('GET 503'); return null; };
+    await expect(sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4 })).rejects.toThrow(failure === 'error' ? 'GET 503' : 'listed recipe');
     expect([...w.store.keys()].sort()).toEqual(before);
   });
 });

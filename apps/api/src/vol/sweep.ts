@@ -824,7 +824,10 @@ async function resolvePacks(
         await eachLimit(found, par, async ({ sha, owner }) => {
           reads++;
           const got = await io.readRecipe!(sha);
-          if (!got) return;
+          // A listed recipe was part of the live reach calculation. If it
+          // disappears before GET, its packs are unknown, not unreachable.
+          // Abort before collection; a later sweep can take a fresh listing.
+          if (!got) throw new SweepAbort(`listed recipe ${sha} disappeared before its pack references could be read`);
           const packs = Buffer.from(got.buffer, got.byteOffset, got.byteLength);
           if (packs.length % SHA) throw new SweepAbort(`recipes/${sha} is torn`);
           const sink = toSpill(owner);
@@ -1007,7 +1010,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     };
     const reach = async (v: SweepVolume, owner: number) => {
       alive();
-      const roots = await io.roots(v);
+      let roots = await io.roots(v);
       rootsSeen += roots.length;
       const base = join(spill.dir, `v${seq++}`);
       // The volume's working memory, held until its reach is in the spill.
@@ -1020,6 +1023,23 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           reached += await into.drain(reachSink(v, owner));
           if (!opts.dryRun) await io.dropReach?.(v).catch(() => {});
           return;
+        }
+        // An index.bin can appear while its DB hash is still pending. Its
+        // pages are mutable reach despite the unchanged image/key identity.
+        // Walk those roots each pass and keep them outside the cached union;
+        // settled roots can still reuse their bounded reach record.
+        const pending = roots.filter((r) => r.indexPending);
+        if (pending.length) {
+          const fresh = new ShaRun(`${base}-pending`, ws);
+          try {
+            await walkRoots(v, pending, fresh);
+            reached += await fresh.drain(reachSink(v, owner));
+          } finally { await fresh.dispose(); }
+          roots = roots.filter((r) => !r.indexPending);
+          if (!roots.length) {
+            if (!opts.dryRun) await io.dropReach?.(v).catch(() => {});
+            return;
+          }
         }
         const rids = roots.map(rootId);
         const cur = new Set(rids);

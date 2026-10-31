@@ -210,6 +210,35 @@ function bigWorld(n: number, opts: { whole?: boolean; vols?: number } = {}): Wor
 const newSeen = (): Seen => ({ gets: [], lists: [], saved: [] });
 
 describe('chunked volumes: recorded reach, packs resolved from a listing', () => {
+  test.each([false, true])('a pending index is re-read across trash retention (chunked=%s)', async (chunked) => {
+    const w = bigWorld(1, { whole: !chunked });
+    w.vols[0]!.chunked = chunked;
+    w.chunkedOrg = chunked;
+    const pendingId = w.vols[0]!.roots[0]!.id;
+    w.vols[0]!.roots.push({ id: 'settled-root', segs: [...w.vols[0]!.roots[0]!.segs], pages: [] });
+    const page = sha('old-base-page-reused-by-late-index');
+    w.store.set(okey('idx', page), { size: 100, mtimeMs: T0 - 100 * H });
+    const io = fakeIO(w, newSeen());
+    const roots = io.roots;
+    // Seed the pre-fix cache shape: it included the pending root's ID.
+    // That flag is absent from rootId, so suppressing it writes exactly
+    // the record that the earlier implementation would have written.
+    await sweepToEnd(io, T0);
+    expect(w.store.has(tkey('idx', page))).toBe(true);
+    io.roots = async (v) => (await roots(v)).map((r) => ({ ...r, indexPending: r.commitId === pendingId }));
+    // index.bin is uploaded but its DB report has not arrived. The reused
+    // page is old; a stale reach cache must not erase it after trash grace.
+    w.vols[0]!.roots[0]!.pages.push(page);
+    const expected = reference(clone(w), T0 + 49 * H, TRASH_MS);
+    const [out] = await sweepToEnd(io, T0 + 49 * H);
+    expect(w.store.has(okey('idx', page))).toBe(true);
+    expect(w.store.has(tkey('idx', page))).toBe(false);
+    expect([out!.rootReads, out!.reachHits]).toEqual([2, 0]); // invalidates the pre-fix cache
+    expect(billOf(out!)).toEqual(expected.bill); // shared SHAs are charged only once
+    const [next] = await sweepToEnd(io, T0 + 50 * H);
+    expect([next!.rootReads, next!.reachHits]).toEqual([1, 1]); // settled root still uses its cache
+  });
+
   test('A1: a block shared by many volumes is read once, whatever the cache holds', async () => {
     const w = bigWorld(3000, { vols: 2 });
     const seen = newSeen();
