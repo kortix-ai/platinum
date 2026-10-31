@@ -476,6 +476,27 @@ async function leaseRequest(holder: string): Promise<boolean> {
   return rows.length > 0 && rows[0]!.holder === holder;
 }
 
+/**
+ * Renew a lease this holder still has. Never creates one: a renewal already
+ * in flight when a run ends lands after the run's own DELETE, and as the upsert
+ * above it re-created the lease for a run that was over. The next run then
+ * found it held by someone else and returned at once, doing nothing, for up
+ * to SWEEP_LEASE_S (15 min on prod). Seen as sweepLease.int.test.ts
+ * flaking in CI (2026-10-31): the steal test's run ended in ~10 ms.
+ */
+async function leaseRenew(holder: string): Promise<boolean> {
+  const ttl = `${SWEEP_LEASE_S} seconds`;
+  const rows = await rawSql<{ holder: string }[]>`
+    UPDATE leader_lease SET renewed_at = now(), expires_at = now() + ${ttl}::interval
+     WHERE scope = ${SWEEP_SCOPE} AND holder = ${holder}
+    RETURNING holder
+  `;
+  return rows.length > 0;
+}
+
+/** The two lease statements, for sweepLease.int.test.ts. */
+export const sweepLeaseForTests = { request: leaseRequest, renew: leaseRenew };
+
 const GC_PARALLEL = 32;
 
 /**
@@ -969,7 +990,7 @@ function leaseKeeper(holder: string) {
     renewing = true;
     try {
       // Bounded: a renewal that never settles must not stop every later one.
-      const ok = await Promise.race([leaseRequest(holder), Bun.sleep(leaseMs() / 4).then(() => { throw new Error('timed out'); })]);
+      const ok = await Promise.race([leaseRenew(holder), Bun.sleep(leaseMs() / 4).then(() => { throw new Error('timed out'); })]);
       if (ok) renewedAt = Date.now();
       else {
         lost = 'sweep lease lost to another control plane';
