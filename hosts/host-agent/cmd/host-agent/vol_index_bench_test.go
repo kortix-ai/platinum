@@ -35,7 +35,7 @@ type indexBuildFixture struct {
 	helper  string
 	image   *os.File
 	size    int64
-	store   *volimg.MemStore
+	store   volimg.BlockStore
 	indexer volIndexer
 	want    map[string]indexBuildExpected
 	partial []vold.Extent
@@ -105,7 +105,16 @@ func indexBuildAttrs(mode uint32, ordinal int) volimg.Attrs {
 }
 
 func newIndexBuildFixture(tb testing.TB) *indexBuildFixture {
+	return newIndexBuildFixtureOptions(tb, 64, 256<<20, "", nil)
+}
+
+// The scale benchmark prepares one immutable corpus shared by both source
+// arms. Ordinary tests keep the compact fixture and automatic cleanup.
+func newIndexBuildFixtureOptions(tb testing.TB, files int, size int64, persistent string, store volimg.BlockStore) *indexBuildFixture {
 	tb.Helper()
+	if files < 64 || files > 100_000 || size < 256<<20 || size > 2<<30 {
+		tb.Fatal("index fixture must have 64..100000 regular files and a 256 MiB..2 GiB image")
+	}
 	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
 	if helper == "" {
 		tb.Skip("unqualified real-image indexing: PT_VOLFS_TEST_HELPER is not set")
@@ -115,9 +124,13 @@ func newIndexBuildFixture(tb testing.TB) *indexBuildFixture {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	tb.Cleanup(cancel)
-	dir := tb.TempDir()
+	dir := persistent
+	if dir == "" {
+		dir = tb.TempDir()
+	} else if err := os.Mkdir(dir, 0o700); err != nil {
+		tb.Fatalf("claim fresh fixture directory: %v", err)
+	}
 	imagePath := filepath.Join(dir, "image.ext4")
-	const size = 256 << 20
 	if out, err := exec.CommandContext(ctx, helper, "mkfs", "--size", fmt.Sprint(size), "--out", imagePath).CombinedOutput(); err != nil {
 		tb.Fatalf("mkfs: %v: %s", err, out)
 	}
@@ -129,14 +142,18 @@ func newIndexBuildFixture(tb testing.TB) *indexBuildFixture {
 		if err := image.Close(); err != nil {
 			tb.Errorf("close fixture image: %v", err)
 		}
-		if err := os.RemoveAll(dir); err != nil {
-			tb.Errorf("remove fixture directory: %v", err)
-		}
-		if _, err := os.Stat(dir); !os.IsNotExist(err) {
-			tb.Errorf("fixture directory remains after cleanup: %v", err)
+		if persistent == "" {
+			if err := os.RemoveAll(dir); err != nil {
+				tb.Errorf("remove fixture directory: %v", err)
+			}
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				tb.Errorf("fixture directory remains after cleanup: %v", err)
+			}
 		}
 	})
-	store := volimg.NewMemStore()
+	if store == nil {
+		store = volimg.NewMemStore()
+	}
 	f := &indexBuildFixture{ctx: ctx, helper: helper, image: image, size: size, store: store, indexer: volIndexer{st: store}, want: map[string]indexBuildExpected{}}
 	f.edit(tb, func(fs *volimg.Volfs, writes *indexBuildWrites) {
 		// Use the same compact working tree for correctness and benchmarks:
@@ -176,6 +193,25 @@ func newIndexBuildFixture(tb testing.TB) *indexBuildFixture {
 			tb.Fatal(err)
 		}
 		f.want["d03/link"] = indexBuildExpected{typ: volimg.TypeSymlink, attrs: a, target: target}
+		for i := 64; i < files; i++ {
+			dir := fmt.Sprintf("bulk%03d", (i-64)/512)
+			if (i-64)%512 == 0 {
+				a := indexBuildAttrs(0o750, 3000+i)
+				if _, err := fs.Mkdir(dir, a); err != nil {
+					tb.Fatal(err)
+				}
+				f.want[dir] = indexBuildExpected{typ: volimg.TypeDir, attrs: a}
+			}
+			path := fmt.Sprintf("%s/f%06d", dir, i)
+			n := []int{0, 37, 127, 511}[i%4]
+			pattern := []byte(path + "\x00\xff")
+			data := bytes.Repeat(pattern, (n+len(pattern)-1)/len(pattern))[:n]
+			var runs []volimg.AllocRun
+			if n > 0 {
+				runs = []volimg.AllocRun{{NBlk: 1, Phase: volimg.NoPhase}}
+			}
+			f.create(tb, fs, writes, path, indexBuildAttrs(0o640, 4000+i), data, runs)
+		}
 		// Seed system entries too: assertions must not pin mke2fs defaults.
 		f.want[""] = indexBuildExpected{typ: volimg.TypeDir, attrs: indexBuildAttrs(0o751, 2300)}
 		f.want[volimg.LostFound] = indexBuildExpected{typ: volimg.TypeDir, attrs: indexBuildAttrs(0o700, 2301)}
