@@ -1,4 +1,5 @@
 import { dbPrepareFor, withPreparedStatements } from './prepare';
+import { warmOptsFor } from './warmOnOpen';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
@@ -302,6 +303,7 @@ publishRequestPoolMax(poolMax);
 // to prepare:false whatever the client was built with (db/prepare.ts).
 export const sql = withReadOnlyRetry(withPreparedStatements(postgres(url, {
   ...baseOpts,
+  ...warmOptsFor('cp', dbPrepare),
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
@@ -354,6 +356,7 @@ const controlMax = controlMaxRequested;
 // cp_sampler_stale page, with no indication a write had been refused.
 export const sqlControl = withReadOnlyRetry(withPreparedStatements(postgres(url, {
   ...baseOpts,
+  ...warmOptsFor('ctl', dbPrepare),
   max: controlMax,
   connection: {
     application_name: `platinum-cp-ctl-${process.pid}`,
@@ -371,6 +374,7 @@ export const dbControl = drizzle(sqlControl, { schema });
 export function makeClient(dbUrl: string, max: number, applicationName: string): { sql: ReturnType<typeof postgres>; db: ReturnType<typeof drizzle<typeof schema>> } {
   const s = withReadOnlyRetry(withPreparedStatements(postgres(dbUrl, {
     ...baseOpts,
+    ...warmOptsFor(applicationName, dbPrepareFor(dbUrl)),
     max,
     connection: { application_name: applicationName } as any,
   }), dbPrepareFor(dbUrl)));
