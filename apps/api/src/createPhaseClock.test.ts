@@ -82,6 +82,42 @@ test('the create handler marks its phases in order and logs before it waits', ()
   expect([...order].sort((a, b) => a - b)).toEqual(order);
 });
 
+// The same for POST /:id/start. Its line is logged AFTER the wait on purpose:
+// the wait is the host's resume plus the completion handler, and the parts
+// around it (before the enqueue, after the wake) are what the line is for.
+test('the start handler marks its phases in order around its wait', () => {
+  const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
+  const start = src.indexOf("  .post('/:id/start', async (c) => {");
+  const end = src.indexOf("  .post('/:id/resize', async (c) => {", start);
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  const handler = src.slice(start, end);
+  const at = (needle: string) => {
+    const i = handler.indexOf(needle);
+    expect(i).toBeGreaterThan(-1);
+    return i;
+  };
+  const order = [
+    'const timing = createPhaseClock();',
+    "timing.mark('load');",
+    "timing.mark('credit');",
+    "timing.mark('claim');",
+    "timing.mark('settle');",
+    "timing.mark('reads');",
+    "timing.mark('src_host');",
+    "timing.mark('ip_neighbour');",
+    "timing.mark('fresh');",
+    "timing.mark('owned');",
+    "timing.mark('enqueue');",
+    "timing.mark('audit');",
+    "const finalState = await maybeWait(c, id, 'starting'",
+    "timing.mark('wait');",
+    "timing.mark('restore_fields');",
+    'console.log(`[start-timing] ',
+  ].map(at);
+  expect([...order].sort((a, b) => a - b)).toEqual(order);
+});
+
 // p_mounts holds only what prepareMounts leaves (template caps, placement
 // affinity) when the handler hands it the clock. prepareMounts prepares every
 // mount at once, each on its own clock with a pm_ name per step, and charges
