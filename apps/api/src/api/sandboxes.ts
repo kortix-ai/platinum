@@ -7074,6 +7074,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const timing = createPhaseClock();
     const middlewareMs = Math.round(performance.now() - ((c as any).get('reqStart') ?? performance.now()));
     const id = c.req.param('id');
+    // The credit gate depends only on the payer org, and a caller scoped to its own
+    // org can only load its own rows (sandboxRowById), so the payer is the caller.
+    // Its one round trip goes out beside the row read instead of after it, as
+    // create's does; the answer is still read at the gate, in its place in the
+    // order. A cross-org caller, or a stale answer, asks again there.
+    const creditGateAsked = Date.now();
+    const creditGateEarly = auth.orgId && !isCrossOrgActor(auth) ? creditGateBlockReason(auth.orgId) : null;
+    creditGateEarly?.catch(() => {}); // a refusal above the gate never reads it
     const loaded = await loadSbxWithEnv(c);
     let sbx = loaded.sbx;
     timing.mark('load');
@@ -7110,7 +7118,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // orgs / allowlist scoping still exempt inside creditGateBlockReason.
     // A deleted organization must not be told it is short of credits: that
     // implies paying would fix it. One query, two distinct answers.
-    const gateReason = await creditGateBlockReason(sbx.orgId);
+    const gateReason = await (creditGateEarly && sbx.orgId === auth.orgId && Date.now() - creditGateAsked < CREDIT_GATE_REUSE_MS
+      ? creditGateEarly : creditGateBlockReason(sbx.orgId));
     timing.mark('credit');
     if (gateReason === 'org_deleted') {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
@@ -7144,6 +7153,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     let claim: StartClaim = { state: (claimed as any[])[0].state, token: (claimed as any[])[0].claim_token };
+    // The org pool check below reads the org's running sum, which counts this box
+    // from the claim above on. Nothing between here and the check changes it
+    // unless the start waits inline (an unarchive or an S3 fetch), so its round
+    // trip goes out now, beside the reads; a start that waited asks again.
+    const poolAsked = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb };
+    const poolEarly = auth.role !== 'admin' ? poolViolation(db, auth.orgId, poolAsked.cpu, poolAsked.ramMb, poolAsked.diskGb, id) : null;
+    poolEarly?.catch(() => {}); // a refusal before the check never reads it
+    // Set by the two branches below that rewrite this row (an unarchive, a
+    // relocation): only then is the row re-read before the enqueue.
+    let rowMoved = false;
     await settleArchivedTail(sbx, (claimed as any[])[0]);
     timing.mark('settle');
     // The row read at the top can be one transition behind the claim (a sweep
@@ -7196,6 +7215,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const needsUnarchive = !!sbx.archiveS3Key
       && (sbx.state === 'archived' || sbx.state === 'failed-start');
     if (needsUnarchive) {
+      rowMoved = true;
       let targetHostId = sbx.hostId!;
       if (sbx.archiveS3Key && sbx.hostId) {
         const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
@@ -7454,8 +7474,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let capacityRefused = false;
       // P7: node attachments do not pin (vol/nodeShareMove.ts); private mounts do.
       const nsm = volNeeds.minVolV ? await import('../vol/nodeShareMove') : null;
-      const nodeAttachments = nsm ? (await nsm.nodeAttachmentsOf(id)).length : 0;
-      const privateMounts = nsm ? await nsm.privateMountCount(id) : 0;
+      // Independent reads: one round trip, not two.
+      const [nodeAttachments, privateMounts] = nsm
+        ? await Promise.all([nsm.nodeAttachmentsOf(id).then((rows) => rows.length), nsm.privateMountCount(id)])
+        : [0, 0];
       if (nsm) timing.mark('vol_mounts');
       // Never book a wedged source: the box is leaving it regardless.
       // A cell starts where its Worker's live cells run, or waits: on any other
@@ -7495,6 +7517,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           code: 'capacity', state: 'stopped', retry_after: 10 }, 503, { 'Retry-After': '10' });
       }
       if (mustRelocate) {
+        rowMoved = true;
         let reservedTarget: string | null = null;
         try {
           // The stop-snap carries the guest IP; a host that already claims it
@@ -7639,15 +7662,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }
 
-    // Re-load to pick up any host_id rebind from the unarchive branch above.
-    const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    // Re-load to pick up a host_id rebind from the unarchive or relocation branch
+    // above. Otherwise nothing has written this row since the read beside the
+    // claim, and the tombstone re-check below still guards the claim itself.
+    const [fresh] = rowMoved || !taken ? await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1) : [taken];
     timing.mark('fresh');
     // Resuming re-enters the org resource pool (a stopped box had freed it). Check
     // before re-reserving host capacity. This box is already claimed 'starting' here, so
     // it IS in the running-sum — exclude it and add its size (others' total + this box).
     // On reject, roll the claim back to 'stopped' (mirrors the capacity-503 path below).
     if (auth.role !== 'admin') {
-      const pv = await poolViolation(db, auth.orgId, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, id);
+      const pv = poolEarly && !rowMoved && fresh!.cpu === poolAsked.cpu && fresh!.ramMb === poolAsked.ramMb && fresh!.diskGb === poolAsked.diskGb
+        ? await poolEarly
+        : await poolViolation(db, auth.orgId, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, id);
       timing.mark('pool');
       if (pv) {
         // A cross-host relocation has already been booked by schedule(). Same-
@@ -7809,10 +7836,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       console.warn(`[start] ${id}: failed to enqueue start on ${fresh!.hostId}: ${e?.message ?? e}`);
       return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
     }
-    await audit(auth, 'sandbox.start', id, c);
-    timing.mark('audit');
+    // The audit row and the wait need nothing from each other: the row goes in
+    // while the host resumes, and the answer still waits for it.
+    const audited = audit(auth, 'sandbox.start', id, c);
+    audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
     const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
     timing.mark('wait');
+    await audited;
+    timing.mark('audit');
     const restore = await startRestoreFields(id, finalState, waitSince);
     timing.mark('restore_fields');
     console.log(`[start-timing] ${id} org=${sbx.orgId} host=${fresh!.hostId} state=${finalState} mw=${middlewareMs} ${timing.line()}`);

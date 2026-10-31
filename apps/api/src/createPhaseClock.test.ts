@@ -109,9 +109,11 @@ test('the start handler marks its phases in order around its wait', () => {
     "timing.mark('fresh');",
     "timing.mark('owned');",
     "timing.mark('enqueue');",
-    "timing.mark('audit');",
+    "const audited = audit(auth, 'sandbox.start', id, c);",
     "const finalState = await maybeWait(c, id, 'starting'",
     "timing.mark('wait');",
+    'await audited;',
+    "timing.mark('audit');",
     "timing.mark('restore_fields');",
     'console.log(`[start-timing] ',
   ].map(at);
