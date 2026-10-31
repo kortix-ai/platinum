@@ -9,14 +9,14 @@ import postgres from 'postgres';
 const url = process.env.DATABASE_URL;
 const DELAY_MS = 60;
 
-let server: ReturnType<typeof Bun.listen> | undefined;
+let server: { port: number; stop(closeActive?: boolean): void } | undefined;
 let sql: ReturnType<typeof postgres> | undefined;
 
 beforeAll(async () => {
   if (!url) return;
   const target = new URL(url);
   // TCP proxy: client bytes pass straight through, server bytes wait DELAY_MS.
-  server = Bun.listen<{ upstream?: Awaited<ReturnType<typeof Bun.connect>>; pending: Uint8Array[] }>({
+  const listener = Bun.listen<{ upstream?: Awaited<ReturnType<typeof Bun.connect>>; pending: Uint8Array[] }>({
     hostname: '127.0.0.1',
     port: 0,
     socket: {
@@ -46,9 +46,10 @@ beforeAll(async () => {
       error(client) { client.data.upstream?.end(); },
     },
   });
+  server = listener;
   const proxied = new URL(url);
   proxied.hostname = '127.0.0.1';
-  proxied.port = String(server.port);
+  proxied.port = String(listener.port);
   sql = postgres(proxied.toString(), { max: 4, prepare: false, ssl: false, onnotice: () => {} });
   await sql`select 1`; // connect outside the timed window
   await sql`create table if not exists begin_pipelined_probe (id int primary key, v text)`;
