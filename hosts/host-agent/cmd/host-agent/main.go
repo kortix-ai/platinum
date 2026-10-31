@@ -797,6 +797,7 @@ func main() {
 	tuneKSM()
 	tuneGuestRAMHugePages()
 	initLaunchMode()
+	go chScopeIndexLoop()
 	var err error
 	// Unconditional: this used to be nil unless PT_REGIONAL_CACHE_ENABLED=1,
 	// which froze the decision at boot and meant flipping the control-plane

@@ -89,6 +89,7 @@ func setLaunchMode(m launchMode) {
 	launchModeState.cur = m
 	if !m.VMSlice {
 		launchModeState.everDegraded = true
+		chScopeExact.Store(false) // launches no longer land in a scope (chscope.go)
 	}
 	launchModeState.mu.Unlock()
 }
@@ -105,6 +106,7 @@ func noteUncappedVM() {
 	launchModeState.mu.Lock()
 	launchModeState.uncappedVMs++
 	launchModeState.everDegraded = true
+	chScopeExact.Store(false) // this VM has no scope (chscope.go)
 	launchModeState.mu.Unlock()
 }
 
