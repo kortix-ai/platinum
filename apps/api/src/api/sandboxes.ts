@@ -3931,7 +3931,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Each mount resolved to the image it will serve. Before the transaction:
     // it may take a gateway round trip (a missing subdir, a sub_path image).
     let preparedMounts: PreparedMount[] = [];
-    let mountNeeds: { minVolV: number; volFingerprint: string | null; preferHostIds?: string[] | null } = { minVolV: 0, volFingerprint: null };
+    let mountNeeds: { minVolV: number; volFingerprint: string | null; preferHostIds?: string[] | null; preferYieldsAtRamLine?: boolean } = { minVolV: 0, volFingerprint: null };
     if (mountSpecs.length) {
       try {
         // A template whose in-VM agent predates volumes would boot with the
@@ -3946,7 +3946,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         preparedMounts = await prepareMounts(auth.orgId, mountSpecs, {
           subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth), openBehindHead: true, charge: (phase, ms) => timing.charge(phase, ms),
         });
-        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds };
+        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         if (e instanceof VolPathError) return err(c, 400, 'bad_request', e.message);
@@ -3978,7 +3978,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
         preparedMounts = [await prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, author), ...preparedMounts];
         // Placement goes where the volume's blocks are warm, like any mount.
-        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds };
+        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         throw e;
@@ -4000,7 +4000,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const placeDiskGb = body.disk_gb + (scratchReq?.sizeGb ?? 0);
     if (scratchReq?.fromHostId) {
       const fromHost = scratchReq.fromHostId;
-      mountNeeds = { ...mountNeeds, preferHostIds: [fromHost, ...(mountNeeds.preferHostIds ?? []).filter((h) => h !== fromHost)] };
+      // The scratch disk's source host is where its bytes are, not a cache:
+      // that preference does not yield (preferYieldsAtRamLine off).
+      mountNeeds = { ...mountNeeds, preferHostIds: [fromHost, ...(mountNeeds.preferHostIds ?? []).filter((h) => h !== fromHost)], preferYieldsAtRamLine: false };
     }
 
     type SpawnOutcome =
@@ -7663,6 +7665,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // (prod 2026-10-15: 4,156 storms in 30 h, up to 881 503s on one box).
         // A refusal from the start queue (full, or its bounded wait ran out) says so.
         const ra = res.refusal?.retryAfterS ?? 10;
+        // Logged: prod 2026-10-31's 118 of these in two minutes left no line
+        // saying which host was full or why.
+        console.warn(`[start] ${id}: host ${fresh!.hostId} has no room for ${fresh!.cpu}c/${fresh!.ramMb}MB`
+          + `${res.refusal ? ` (${res.refusal.reason}, queued ${res.refusal.waitedMs} ms)` : ''} → 503 capacity, retry in ${ra} s`);
         return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: ra,
           ...(res.refusal ? { reason: res.refusal.reason, queued_ms: res.refusal.waitedMs } : {}) },
           503, { 'Retry-After': String(ra) });
