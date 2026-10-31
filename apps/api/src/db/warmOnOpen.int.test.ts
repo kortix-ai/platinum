@@ -1,0 +1,349 @@
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import postgres from 'postgres';
+import { applyWarmCap, armWarm } from './warmOnOpen';
+
+// patches/postgres@3.4.9.patch, warm on open: a new connection prepares the
+// statements its client used recently before it runs its first query, so a
+// rare route does not pay a describe round trip per statement on whichever
+// connection it lands on. Proven through a proxy that delays every server byte
+// by DELAY_MS, with connections recycled by a 1 s idle_timeout inside one
+// client (the remembered set lives on the client, not the connection).
+
+const url = process.env.DATABASE_URL;
+const DELAY_MS = 30;
+
+type Up = Awaited<ReturnType<typeof Bun.connect>>;
+let server: { port: number; stop(closeActive?: boolean): void } | undefined;
+let proxied = '';
+let admin: ReturnType<typeof postgres> | undefined;
+// Set by a test: called with every client chunk; return 'end' or 'reset' to kill that socket.
+let onClientBytes: ((chunk: Uint8Array) => 'end' | 'reset' | void) | null = null;
+
+beforeAll(async () => {
+  if (!url) return;
+  const target = new URL(url);
+  const listener = Bun.listen<{ upstream?: Up; pending: Uint8Array[] }>({
+    hostname: '127.0.0.1',
+    port: 0,
+    socket: {
+      async open(client) {
+        client.data = { pending: [] };
+        client.data.upstream = await Bun.connect({
+          hostname: target.hostname,
+          port: Number(target.port || 5432),
+          socket: {
+            data(_up, chunk) {
+              const copy = new Uint8Array(chunk);
+              setTimeout(() => client.write(copy), DELAY_MS);
+            },
+            close() { client.end(); },
+            error() { client.end(); },
+          },
+        });
+        for (const p of client.data.pending) client.data.upstream.write(p);
+        client.data.pending = [];
+      },
+      data(client, chunk) {
+        const copy = new Uint8Array(chunk);
+        const verdict = onClientBytes?.(copy);
+        if (verdict) {
+          client.data.upstream?.end();
+          verdict === 'reset' ? client.terminate() : client.end();
+          return;
+        }
+        if (client.data.upstream) client.data.upstream.write(copy);
+        else client.data.pending.push(copy);
+      },
+      close(client) { client.data.upstream?.end(); },
+      error(client) { client.data.upstream?.end(); },
+    },
+  });
+  server = listener;
+  const u = new URL(url);
+  u.hostname = '127.0.0.1';
+  u.port = String(listener.port);
+  proxied = u.toString();
+  admin = postgres(url, { max: 1, ssl: false, onnotice: () => {} });
+  await admin`create table if not exists warm_probe (id int primary key, v text, doc jsonb, tags text[], at timestamptz, ok boolean, big bigint)`;
+  await admin`create table if not exists warm_doomed (id int primary key)`;
+});
+
+afterAll(async () => {
+  if (!admin) return;
+  await admin`drop table if exists warm_probe`;
+  await admin`drop table if exists warm_doomed`;
+  await admin.end({ timeout: 2 });
+  server?.stop(true);
+});
+
+const run = url ? test : test.skip;
+
+type Warm = { eligible: number; sent: number; ok: number; failed: number; ms: number };
+function client(warm: number, warms: Warm[] = []) {
+  return postgres(proxied, {
+    max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
+    warm_statements: warm, warm_min_per_min: 0, onwarm: (s: Warm) => warms.push(s),
+  } as any);
+}
+
+// Shaped like vol/rootVolume.ts assertSingleWriter: a lock, a row lock, four
+// parameterized reads and an update, all sent before anything is awaited.
+async function writerTx(sql: ReturnType<typeof postgres>, tag: string) {
+  await sql.begin(async (tx) => {
+    const sent: Promise<unknown>[] = [];
+    const send = (q: any) => { sent.push(q); q.catch(() => {}); return q; };
+    send(tx`select pg_advisory_xact_lock(hashtext(${'warm:' + tag}))`);
+    send(tx`select 1 from warm_probe where id in (${1}, ${2}) order by id for no key update`);
+    send(tx`select v from warm_probe where id = ${1}`);
+    send(tx`select id, v from warm_probe where id = ${2} and v is not null`);
+    send(tx`select count(*) from warm_probe where v = ${'x'}`);
+    send(tx`select max(id) from warm_probe where id > ${0}`);
+    send(tx`update warm_probe set v = ${'y'} where id = ${2} and v <> ${'never'}`);
+    await Promise.all(sent);
+  });
+}
+
+async function pid(sql: ReturnType<typeof postgres>): Promise<number> {
+  const [{ p }] = await sql`select pg_backend_pid() as p`;
+  return p;
+}
+
+// The client's single connection closes after 1 s idle; the next query opens a new one.
+async function recycle(sql: ReturnType<typeof postgres>, before: number) {
+  await Bun.sleep(1500);
+  const after = await pid(sql);
+  expect(after).not.toBe(before);
+}
+
+async function seed() {
+  await admin!`truncate warm_probe`;
+  await admin!`insert into warm_probe (id, v) values (1, 'x'), (2, 'y')`;
+}
+
+run('a recycled connection runs a rare transaction at warm speed, not ~2 round trips per statement', async () => {
+  await seed();
+  const timeOnNewConnection = async (warm: number) => {
+    const warms: Warm[] = [];
+    const sql = client(warm, warms);
+    try {
+      const first = await pid(sql);
+      await writerTx(sql, 'a'); // runs (and is remembered) on connection 1
+      await recycle(sql, first); // connection 2 is open and idle, warm-up done
+      const t0 = performance.now();
+      await writerTx(sql, 'b');
+      return { rt: (performance.now() - t0) / DELAY_MS, warms };
+    } finally {
+      await sql.end({ timeout: 2 });
+    }
+  };
+  const cold = await timeOnNewConnection(0);
+  const warm = await timeOnNewConnection(256);
+  // Stock: each of the 7 parameterized statements describes first (~20 round trips).
+  expect(cold.rt).toBeGreaterThan(10);
+  // Warm: BEGIN rides with the body, the body pipelines, then COMMIT.
+  expect(warm.rt).toBeLessThan(4);
+  expect(cold.warms).toEqual([]);
+  expect(warm.warms.length).toBe(1);
+  expect(warm.warms[0].failed).toBe(0);
+  expect(warm.warms[0].ok).toBeGreaterThanOrEqual(7);
+}, 30_000);
+
+run('a warmed statement binds jsonb, arrays, timestamps, booleans and bigints exactly like a cold one', async () => {
+  await seed();
+  const sql = client(256);
+  try {
+    const doc = { a: 1, nested: { b: [1, 'two'] } };
+    const at = new Date('2026-10-31T10:00:00.000Z');
+    const write = (id: number) => sql`
+      insert into warm_probe (id, v, doc, tags, at, ok, big)
+      values (${id}, ${'v' + id}, ${sql.json(doc)}, ${['x', 'y']}, ${at}, ${true}, ${9007199254740993n as any})`;
+    const read = (id: number) => sql`select v, doc, tags, at, ok, big from warm_probe where id = ${id}`;
+    const first = await pid(sql);
+    await write(10);
+    const [cold] = await read(10);
+    await recycle(sql, first);
+    await write(11);
+    const [warm] = await read(11);
+    expect(warm.v).toBe('v11');
+    expect({ ...warm, v: null }).toEqual({ ...cold, v: null });
+    expect(warm.doc).toEqual(doc);
+    expect(warm.at.toISOString()).toBe(at.toISOString());
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+}, 30_000);
+
+run('a statement that no longer parses fails alone; the rest of the batch is warm and the connection serves', async () => {
+  await seed();
+  await admin!`create table if not exists warm_doomed (id int primary key)`;
+  const warms: Warm[] = [];
+  const sql = client(256, warms);
+  try {
+    const first = await pid(sql);
+    await sql`select id from warm_doomed where id = ${1}`;
+    await writerTx(sql, 'c');
+    await admin!`drop table warm_doomed`; // a migration between the two connections
+    await recycle(sql, first);
+    expect(warms.length).toBe(1);
+    expect(warms[0].failed).toBe(1);
+    expect(warms[0].ok).toBeGreaterThanOrEqual(7);
+    const t0 = performance.now();
+    await writerTx(sql, 'd');
+    expect((performance.now() - t0) / DELAY_MS).toBeLessThan(4);
+    // A postgres.js query runs when its own then() is called; settle it explicitly.
+    const err = await sql`select id from warm_doomed where id = ${1}`.then(() => null, (e: Error) => e);
+    expect(String(err?.message)).toMatch(/warm_doomed/);
+  } finally {
+    await sql.end({ timeout: 2 });
+    await admin!`create table if not exists warm_doomed (id int primary key)`;
+  }
+}, 30_000);
+
+run('a Parse queued behind a migration lock gives up after lock_timeout instead of holding the connection', async () => {
+  await seed();
+  const warms: Warm[] = [];
+  const sql = client(256, warms);
+  const locker = postgres(url!, { max: 1, ssl: false, onnotice: () => {} });
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  try {
+    const first = await pid(sql);
+    await sql`select id from warm_doomed where id = ${1}`;
+    // An ALTER-style lock on warm_doomed, held until released.
+    let locked!: () => void;
+    const isLocked = new Promise<void>((r) => (locked = r));
+    const lockTx = locker.begin(async (tx) => {
+      await tx`lock table warm_doomed in access exclusive mode`;
+      locked();
+      await held;
+    });
+    await isLocked;
+    await Bun.sleep(1500); // connection 1 closes idle
+    const t0 = performance.now();
+    const [{ p }] = await sql`select pg_backend_pid() as p`; // opens connection 2, which warms
+    const ms = performance.now() - t0;
+    expect(p).not.toBe(first);
+    expect(warms.length).toBe(1);
+    expect(warms[0].failed).toBe(1); // only the statement on the locked table
+    // Startup + type fetch + warm-up + the query: a handful of round trips, not a lock wait.
+    expect(ms).toBeLessThan(15 * DELAY_MS + 500);
+    release();
+    await lockTx;
+    // The session's lock_timeout is back to its default after the warm-up.
+    const [{ lt }] = await sql`select current_setting('lock_timeout') as lt`;
+    expect(lt).toBe('0');
+  } finally {
+    release?.();
+    await locker.end({ timeout: 2 });
+    await sql.end({ timeout: 2 });
+  }
+}, 30_000);
+
+for (const how of ['end', 'reset'] as const) {
+  run(`a socket that dies during the warm-up (${how}) reconnects and runs the first query exactly once`, async () => {
+    await seed();
+    const warms: Warm[] = [];
+    const sql = client(256, warms);
+    try {
+      const first = await pid(sql);
+      await writerTx(sql, 'e');
+      await sql`insert into warm_probe (id, v) values (${100}, ${'seed'})`;
+      await Bun.sleep(1500); // connection 1 closes idle
+      let killed = 0;
+      onClientBytes = (chunk) => {
+        // The warm-up batch opens with a simple-query SET lock_timeout.
+        if (killed === 0 && Buffer.from(chunk).includes('SET lock_timeout')) { killed++; return how; }
+      };
+      // A write as the query that opens the connection: it must run once, on the next socket.
+      const [row] = await sql`insert into warm_probe (id, v) values (${101}, ${'once'}) returning id`;
+      onClientBytes = null;
+      expect(killed).toBe(1);
+      expect(row.id).toBe(101);
+      const [{ n }] = await admin!`select count(*)::int as n from warm_probe where id = 101`;
+      expect(n).toBe(1);
+      expect(await pid(sql)).not.toBe(first);
+      // The socket after a failed warm-up skips it once, so warm-ups cannot loop.
+      expect(warms.length).toBe(0);
+    } finally {
+      onClientBytes = null;
+      await sql.end({ timeout: 2 });
+    }
+  }, 30_000);
+}
+
+run('pipelined transactions on warmed connections never share a backend: a locked read-modify-write loses nothing', async () => {
+  // Bursts through a 4-connection pool with 1 s idle closes between them, so
+  // every burst opens connections that warm up while other work is queued.
+  const warms: Warm[] = [];
+  const small = postgres(url!, {
+    max: 4, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
+    warm_statements: 256, warm_min_per_min: 0, onwarm: (s: Warm) => warms.push(s),
+  } as any);
+  try {
+    await small`create table if not exists warm_counter (id int primary key, n int not null, doc jsonb)`;
+    await small`insert into warm_counter (id, n, doc) values (1, 0, '{}') on conflict (id) do update set n = 0, doc = '{}'`;
+    const ROUNDS = 6, PER = 30;
+    const round = (r: number) => Promise.all(Array.from({ length: PER }, (_, k) => small.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(${424243})`;
+      const [{ n }] = await tx`select n from warm_counter where id = ${1}`;
+      await tx`update warm_counter set n = ${n + 1}, doc = ${small.json({ r, k })} where id = ${1}`;
+      const [{ d }] = await tx`select doc->>'k' as d from warm_counter where id = ${1} and n = ${n + 1}`;
+      expect(d).toBe(String(k)); // read our own write, in our own transaction
+    })));
+    for (let r = 0; r < ROUNDS; r++) {
+      await round(r);
+      await Bun.sleep(1200); // all four close idle; the next burst opens warmed ones
+    }
+    const [{ n }] = await small`select n from warm_counter where id = ${1}`;
+    expect(n).toBe(ROUNDS * PER);
+    expect(warms.length).toBeGreaterThan(ROUNDS - 1);
+    expect(warms.every((w) => w.failed === 0)).toBe(true);
+  } finally {
+    await small`drop table if exists warm_counter`;
+    await small.end({ timeout: 2 });
+  }
+}, 30_000);
+
+run('by default only statements in steady use are warmed: one used once is not', async () => {
+  await seed();
+  const warms: Warm[] = [];
+  const sql = postgres(proxied, {
+    max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
+    warm_statements: 256, onwarm: (s: Warm) => warms.push(s),
+  } as any);
+  try {
+    const first = await pid(sql);
+    await sql`select v from warm_probe where id = ${1}`; // once
+    for (let i = 0; i < 12; i++) await sql`select id from warm_probe where v = ${'x'}`; // ~1 min of use at 1/min, at once
+    await recycle(sql, first);
+    expect(warms.length).toBe(1);
+    expect(warms[0].sent).toBe(1); // the twelve-times statement only
+    expect(warms[0].eligible).toBe(1);
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+}, 30_000);
+
+run('an armed pool warms only while the live cap (limits.db_warm_on_open) is open', async () => {
+  await seed();
+  const warms: Warm[] = [];
+  const sql = armWarm(client(256, warms));
+  try {
+    let p = await pid(sql);
+    for (let i = 0; i < 3; i++) await sql`select v from warm_probe where id = ${1}`;
+    await recycle(sql, p);
+    expect(warms.length).toBe(0); // armed, cap never applied: what a script importing db/client does
+    p = await pid(sql);
+    applyWarmCap(128);
+    await recycle(sql, p);
+    expect(warms.length).toBe(1); // opened
+    expect(warms[0].ok).toBeGreaterThanOrEqual(1);
+    p = await pid(sql);
+    applyWarmCap(0);
+    await recycle(sql, p);
+    expect(warms.length).toBe(1); // closed again: the next connection did not warm
+  } finally {
+    applyWarmCap(0);
+    await sql.end({ timeout: 2 });
+  }
+}, 30_000);
