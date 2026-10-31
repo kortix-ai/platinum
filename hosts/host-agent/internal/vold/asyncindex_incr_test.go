@@ -79,8 +79,8 @@ func TestLateIndexAfterRestartDeltas(t *testing.T) {
 	if !reflect.DeepEqual(r.Dirty, []Extent{unit(BlockSize + 8192)}) {
 		t.Fatalf("dirty %v, want the commit's own extent", r.Dirty)
 	}
-	if rep, _ := cp.report(b.CommitID); rep.BaseCommitID != "" {
-		t.Fatalf("a delta from the parent reported base %s", rep.BaseCommitID)
+	if rep, ok := cp.report(b.CommitID); !ok || rep.BaseCommitID != a.CommitID {
+		t.Fatalf("report %+v %v, want reused parent base %s", rep, ok, a.CommitID)
 	}
 }
 
@@ -267,33 +267,43 @@ func TestStaleCursorFallsBack(t *testing.T) {
 // The control plane refuses an index whose base expired meanwhile: the job
 // builds again from another base (here none: the whole tree) and lands.
 func TestBaseGoneAtReportRedoes(t *testing.T) {
-	m, cp, idx, _ := newAsyncMount(t)
-	a := commitAt(t, m, BlockSize, 'a')
-	drainIndex(t, m.d)
-	a = indexedAs(t, cp, a)
-	c := commitAt(t, m, BlockSize+8192, 'c')
-	if err := os.RemoveAll(m.d.indexJobDir()); err != nil {
-		t.Fatal(err)
-	}
-	restartIndexQueue(m.d)
-	cp.mu.Lock()
-	cp.baseGone[a.CommitID] = true
-	cp.mu.Unlock()
-	before := len(idx.reqs)
-	if _, err := m.d.IndexCommit(IndexCommitReq{OrgID: "org", VolumeID: "vol_fast", Commit: c, Base: &a}); err != nil {
-		t.Fatal(err)
-	}
-	drainIndex(t, m.d)
-	got := idx.reqs[before:]
-	if len(got) != 2 || got[0].Base.CommitID != a.CommitID || got[1].Base.IndexSha != "" {
-		t.Fatalf("builds %d; want a delta from %s, then the whole tree", len(got), a.CommitID)
-	}
-	rep, ok := cp.report(c.CommitID)
-	if !ok || rep.BaseCommitID != "" {
-		t.Fatalf("report %+v %v, want the full index landed", rep, ok)
-	}
-	if n := m.d.IndexBacklog()["vol_fast"]; n != 0 {
-		t.Fatalf("backlog %d", n)
+	for _, source := range []string{"cp", "parent", "restarted-parent"} {
+		t.Run(source, func(t *testing.T) {
+			m, cp, idx, _ := newAsyncMount(t)
+			a := commitAt(t, m, BlockSize, 'a')
+			drainIndex(t, m.d)
+			a = indexedAs(t, cp, a)
+			c := commitAt(t, m, BlockSize+8192, 'c')
+			if source == "cp" {
+				if err := os.RemoveAll(m.d.indexJobDir()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if source != "parent" {
+				restartIndexQueue(m.d)
+			}
+			cp.mu.Lock()
+			cp.baseGone[a.CommitID] = true
+			cp.mu.Unlock()
+			before := len(idx.reqs)
+			if source == "cp" {
+				if _, err := m.d.IndexCommit(IndexCommitReq{OrgID: "org", VolumeID: "vol_fast", Commit: c, Base: &a}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			drainIndex(t, m.d)
+			got := idx.reqs[before:]
+			if len(got) != 2 || got[0].Base.CommitID != a.CommitID || got[1].Base.IndexSha != "" {
+				t.Fatalf("builds %d; want a delta from %s, then the whole tree", len(got), a.CommitID)
+			}
+			rep, ok := cp.report(c.CommitID)
+			if !ok || rep.BaseCommitID != "" {
+				t.Fatalf("report %+v %v, want the full index landed", rep, ok)
+			}
+			if n := m.d.IndexBacklog()["vol_fast"]; n != 0 {
+				t.Fatalf("backlog %d", n)
+			}
+		})
 	}
 }
 
