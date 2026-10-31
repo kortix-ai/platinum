@@ -312,3 +312,33 @@ dbTest('the delete barrier still holds both ways', async () => {
   expect(second).toContain(del);
   expect(second).not.toContain(after);
 });
+
+// A lost host's backlog stays linear: the barrier is a hash anti-join on
+// sandbox_id, not a scan of the unfinished set per candidate.
+dbTest('a 10k-command backlog is claimed in one linear pass', async () => {
+  const host = await makeHost(pg!, { state: 'ready' });
+  try {
+    await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+              SELECT 'cmd_backlog_' || ${host} || '_' || g, ${host}, CASE WHEN g % 10 = 0 THEN NULL ELSE 'sbx_backlog_' || (g % 4000) END,
+                     CASE WHEN g % 97 = 0 THEN 'sandbox.delete' ELSE 'volume.sync' END, '{}'::jsonb, 'pending',
+                     now() - (g || ' milliseconds')::interval
+                FROM generate_series(1, 10000) g`;
+    await pg!.unsafe('ANALYZE host_commands');
+    const { db } = await import('./db/client');
+    const { sql } = await import('drizzle-orm');
+    const { claimHostCommandsSql } = await import('./hostCommandClaim');
+    const [row] = await db.execute(sql`EXPLAIN (FORMAT JSON) ${claimHostCommandsSql(host, 8)}`) as any[];
+    const types: string[] = [];
+    (function walk(n: any) { types.push(n['Node Type'] + (n['Join Type'] ? ':' + n['Join Type'] : '')); (n.Plans ?? []).forEach(walk); })(row['QUERY PLAN'][0].Plan);
+    expect(types.some((t) => t.endsWith(':Anti'))).toBe(true);
+    const t0 = performance.now();
+    const got = await claimHostCommands(host, 8);
+    const ms = performance.now() - t0;
+    expect(got.length).toBe(8);
+    expect(ms).toBeLessThan(2000);
+  } finally {
+    await pg!`DELETE FROM host_commands WHERE host_id = ${host}`;
+    await pg!`DELETE FROM hosts WHERE id = ${host}`;
+  }
+});
+

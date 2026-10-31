@@ -83,7 +83,13 @@ export function claimHostCommandsSql(hostId: string, max: number) {
        -- Without this, a poll could hand a live backup and sandbox.delete to
        -- two goroutines at once.  The host guard then has to refuse the
        -- delete (correctly), but immediate retries only race the same backup.
-       AND (hc.sandbox_id IS NULL OR NOT EXISTS (
+       --
+       -- A bare NOT EXISTS, so Postgres plans it as a hash anti-join on
+       -- sandbox_id: linear in this host's unfinished commands. Wrapped in
+       -- 'sandbox_id IS NULL OR ...' (which adds nothing: a NULL sandbox_id
+       -- equals no barrier row, so NOT EXISTS is already true for it) it was a
+       -- per-row scan of the CTE, quadratic in a lost host's backlog.
+       AND NOT EXISTS (
          SELECT 1 FROM unfinished barrier
           WHERE barrier.sandbox_id = hc.sandbox_id
             AND (barrier.created_at, barrier.id) < (hc.created_at, hc.id)
@@ -91,7 +97,7 @@ export function claimHostCommandsSql(hostId: string, max: number) {
               hc.op = 'sandbox.delete'
               OR barrier.op = 'sandbox.delete'
             )
-       ))
+       )
     ), archive_next AS (
       -- Chosen from RUNNABLE archives only: one fenced behind a delete must
       -- not take a slot, or it starves the archives that could run.
