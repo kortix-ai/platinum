@@ -2152,31 +2152,26 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	if ipErr != nil {
 		return "", ipErr
 	}
-	// Recreate TAP with the same name+MAC so the snapshot's net config matches.
-	teardownTAP(meta.Tap) // best-effort cleanup of any zombie
-	if err := setupTAP(meta.Tap, meta.Mac, meta.IP); err != nil {
+	// Recreate TAP with the same name+MAC so the snapshot's net config matches,
+	// clearing any zombie of the previous life first, and re-apply the network
+	// policy onto it before CH is relaunched (prepareTapNetwork, side by side).
+	//
+	// The zombie clearing deletes the per-sandbox nft chain, so WITHOUT the
+	// re-apply a stop→start hands a locked-down sandbox back its full open egress —
+	// silently, with the control plane still reporting the restrictive policy. The
+	// control plane replays metadata.network into this command's payload for
+	// exactly this reason; the same hazard is why migration.ts replays it across a
+	// host move.
+	if linkErr, policyErr := prepareTapNetwork(sandboxID, meta.Tap, meta.Mac, meta.IP, egress, true); linkErr != nil || policyErr != nil {
 		if ipIdx >= 0 {
 			holdStoppedIP(sandboxID, ipIdx)
 		}
-		return "", fmt.Errorf("setupTAP %s: %w", meta.Tap, err)
+		if linkErr != nil {
+			return "", fmt.Errorf("setupTAP %s: %w", meta.Tap, linkErr)
+		}
+		return "", fmt.Errorf("re-apply network policy on start: %w", policyErr)
 	}
 	meterBindTap(sandboxID, meta.Tap, meta.IP)
-	// Re-apply the network policy onto the fresh TAP, before CH is relaunched.
-	//
-	// teardownTAP deletes the per-sandbox nft chain, so WITHOUT this a stop→start
-	// hands a locked-down sandbox back its full open egress — silently, with the
-	// control plane still reporting the restrictive policy. The control plane
-	// replays metadata.network into this command's payload for exactly this
-	// reason; the same hazard is why migration.ts replays it across a host move.
-	if egress != nil {
-		if err := applyEgressPolicyToTap(sandboxID, meta.Tap, meta.IP, *egress); err != nil {
-			teardownTAP(meta.Tap)
-			if ipIdx >= 0 {
-				holdStoppedIP(sandboxID, ipIdx)
-			}
-			return "", fmt.Errorf("re-apply network policy on start: %w", err)
-		}
-	}
 	step("tap-ready")
 
 	apiSock := filepath.Join(jailDir, "api.sock")

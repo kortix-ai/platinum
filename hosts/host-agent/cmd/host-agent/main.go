@@ -5746,10 +5746,24 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// change: loadAndResume reads the STORED meta.Tap and entryFromDisk reads the
 	// live CH config's tap, so already-running boxes keep their old masked names.
 	tapName := fmt.Sprintf("pt-tap-%d", vsockCid)
-	if err := setupTAP(tapName, mac, ip); err != nil {
+	// The TAP and the create-time network policy, both BEFORE cloud-hypervisor is
+	// launched, set up side by side (prepareTapNetwork). The policy before the
+	// launch is the whole point: a policy installed once the guest is running has
+	// already lost, because the guest had unfiltered egress for the width of its
+	// own boot. A sandbox created with `allowInternetAccess:false` must never have
+	// had a route out.
+	//
+	// Fail the START, don't downgrade to open: a caller who asked for a locked
+	// sandbox and got an open one is strictly worse off than one who got an
+	// error.
+	if linkErr, policyErr := prepareTapNetwork(sandboxID, tapName, mac, ip, egress, false); linkErr != nil || policyErr != nil {
 		freeIP()
-		return "", fmt.Errorf("setupTAP: %w", err)
+		if linkErr != nil {
+			return "", fmt.Errorf("setupTAP: %w", linkErr)
+		}
+		return "", fmt.Errorf("apply create-time network policy: %w", policyErr)
 	}
+	// setupTAP= includes the network policy since prepareTapNetwork (2026-10-31).
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
 	// Egress meter: a fresh counter for this lifecycle, before CH launches.
 	meterBindTap(sandboxID, tapName, ip)
@@ -5759,22 +5773,6 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// running guest. A no-op for every sandbox that has no cell identity, which
 	// is all of them today.
 	bindCellS3IdentityIP(sandboxID, ip)
-	// Create-time network policy, applied to the TAP BEFORE cloud-hypervisor is
-	// launched. Doing it here rather than after the boot is the whole point: a
-	// policy installed once the guest is running has already lost, because the
-	// guest had unfiltered egress for the width of its own boot. A sandbox
-	// created with `allowInternetAccess:false` must never have had a route out.
-	//
-	// Fail the START, don't downgrade to open: a caller who asked for a locked
-	// sandbox and got an open one is strictly worse off than one who got an
-	// error.
-	if egress != nil {
-		if err := applyEgressPolicyToTap(sandboxID, tapName, ip, *egress); err != nil {
-			teardownTAP(tapName)
-			freeIP()
-			return "", fmt.Errorf("apply create-time network policy: %w", err)
-		}
-	}
 	tTap := time.Now()
 
 	// Network config passed via custom kernel cmdline tokens — pt-init parses these.
