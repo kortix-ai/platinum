@@ -387,6 +387,20 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	if err := chargePlan(ctx, charged); err != nil {
 		return ChunkedResult{}, err
 	}
+	// Prefetch can retain claims for packs from earlier tries that do not
+	// appear in the current plan. Charge their map, channel and entry
+	// overhead independently of the plan before starting any workers.
+	prefetchClaims := int64(len(w.Prefetch)) * prefetchClaimBytes
+	if err := ChargeHeld(ctx, prefetchClaims); err != nil {
+		ReleaseHeld(ctx, prefetchClaims)
+		if ctx.Err() != nil {
+			return ChunkedResult{}, ctx.Err()
+		}
+		// Prefetch is only a hint. The planner can claim needed packs itself.
+		w.Prefetch = nil
+	} else {
+		defer ReleaseHeld(ctx, prefetchClaims)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	cw := &chunkWriter{w: &w, ctx: ctx, gone: map[SHA]bool{}, claimed: map[SHA]*packClaim{},
 		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, packsAhead: make(chan struct{}, packsAheadMax)}
@@ -433,6 +447,11 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 // its plan entry, its ref, its stored ref and the caller's copy of that
 // (measured at about 0.6 KB a chunk over millions of small files).
 const plannedChunkBytes = 640
+
+// Allow for both claimed and missing-pack maps, their growth, and the
+// per-pack claim object and channel on 64-bit hosts. This is separate from
+// the per-chunk plan budget and intentionally also charges duplicate hints.
+const prefetchClaimBytes = 512
 
 // chunksPerBlock is about how many chunks a block of large files' data is
 // cut into.

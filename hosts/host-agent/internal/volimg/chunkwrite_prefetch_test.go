@@ -3,6 +3,7 @@ package volimg
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -285,5 +286,147 @@ func TestKnownReuseThroughAFreshStore(t *testing.T) {
 		if err != nil || string(got) != string(f.img[b*BlockSize:(b+1)*BlockSize]) {
 			t.Fatalf("block %d does not read back: %v", b, err)
 		}
+	}
+}
+
+// TestHistoricalClaimAccounting holds two retry planners while their historical
+// pack claims complete, then checks both admission and release.
+func TestHistoricalClaimAccounting(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing=%t", missing), func(t *testing.T) {
+			const n = 20000
+			before := HeldNow()
+			ctx1, release1 := WithWalkHold(context.Background())
+			ctx2, release2 := WithWalkHold(context.Background())
+			defer release1()
+			defer release2()
+			st := &alwaysClaimStore{MemStore: NewMemStore(), missing: missing}
+			unblock := make(chan struct{})
+			started := make(chan struct{}, 2)
+			var wg sync.WaitGroup
+			for k, ctx := range []context.Context{ctx1, ctx2} {
+				f := newRetryFixture(1<<20, 4)
+				packs := make([]SHA, n)
+				for i := range packs {
+					packs[i] = testPack(i)
+					packs[i][31] = byte(k + 1)
+				}
+				w := ChunkedWrite{Org: "org", VolumeID: "vol", Upload: "vc_test", Store: st, Shas: f.shas, Prefetch: packs,
+					Plan: ChunkPlanIn{Blocks: f.blocks, Files: f.files, Dirty: func(int64) bool { return true }, Read: func(off int64, p []byte) error { started <- struct{}{}; <-unblock; return context.Canceled }}}
+				wg.Add(1)
+				go func() { defer wg.Done(); _, _ = WriteChunked(ctx, w) }()
+			}
+			<-started
+			<-started
+			deadline := time.Now().Add(10 * time.Second)
+			for st.claims.Load() < 2*n && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			count := st.claims.Load()
+			charged := HeldNow() - before
+			t.Logf("prefetched_claims=%d admitted_bytes=%d", count, charged)
+			close(unblock)
+			wg.Wait()
+			release1()
+			release2()
+			if count != 2*n {
+				t.Fatalf("prefetch claims %d want %d", count, 2*n)
+			}
+			if charged < int64(2*n)*512 {
+				t.Fatalf("prefetch claim memory not charged: %d", charged)
+			}
+			if held := HeldNow() - before; held != 0 {
+				t.Fatalf("held after workers: %d", held)
+			}
+
+		})
+	}
+}
+
+type alwaysClaimStore struct {
+	*MemStore
+	claims  atomic.Int64
+	missing bool
+}
+
+func (s *alwaysClaimStore) ClaimPack(context.Context, string, SHA) error {
+	s.claims.Add(1)
+	if s.missing {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func TestHistoricalPrefetchAdmissionFallback(t *testing.T) {
+	old := walkPool.Load()
+	walkPool.Store(1 << 20)
+	defer walkPool.Store(old)
+	before := HeldNow()
+	other, releaseOther := WithWalkHold(context.Background())
+	defer releaseOther()
+	KeepHeld(other, 900<<10)
+	ctx, release := WithWalkHold(context.Background())
+	defer release()
+	st := &alwaysClaimStore{MemStore: NewMemStore()}
+	f := newRetryFixture(1<<20, 4)
+	packs := make([]SHA, 10000)
+	for i := range packs {
+		packs[i] = testPack(i)
+	}
+	w := ChunkedWrite{Org: "org", VolumeID: "vol", Upload: "vc_test", Store: st, Shas: f.shas, Prefetch: packs,
+		Plan: ChunkPlanIn{Blocks: f.blocks, Files: f.files, Dirty: func(int64) bool { return true }, Read: func(off int64, p []byte) error { copy(p, f.img[off:]); return nil }}}
+	if _, err := WriteChunked(ctx, w); err != nil {
+		t.Fatalf("fallback write: %v", err)
+	}
+	if st.claims.Load() != 0 {
+		t.Fatalf("refused prefetch issued %d claims", st.claims.Load())
+	}
+	release()
+	releaseOther()
+	if got := HeldNow() - before; got != 0 {
+		t.Fatalf("holds leaked %d", got)
+	}
+}
+
+// Cancellation while a prefetch claim is in flight joins it and releases its
+// accounting before the caller releases the commit hold.
+func TestHistoricalPrefetchCancellationReleases(t *testing.T) {
+	before := HeldNow()
+	base, cancel := context.WithCancel(context.Background())
+	ctx, release := WithWalkHold(base)
+	defer release()
+	st := &slowClaimStore{MemStore: NewMemStore(), delay: time.Hour}
+	f := newRetryFixture(1<<20, 4)
+	packs := make([]SHA, 10000)
+	for i := range packs {
+		packs[i] = testPack(i)
+	}
+	reading := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	w := ChunkedWrite{Org: "org", VolumeID: "vol", Upload: "vc_test", Store: st, Shas: f.shas, Prefetch: packs,
+		Plan: ChunkPlanIn{Blocks: f.blocks, Files: f.files, Dirty: func(int64) bool { return true }, Read: func(off int64, p []byte) error { reading <- struct{}{}; <-ctx.Done(); return ctx.Err() }}}
+	go func() { _, err := WriteChunked(ctx, w); done <- err }()
+	<-reading
+	deadline := time.Now().Add(5 * time.Second)
+	for st.claims.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if st.claims.Load() == 0 {
+		cancel()
+		<-done
+		t.Fatal("no prefetch entered")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("workers did not join on cancellation")
+	}
+	if held := HeldNow() - before; held >= int64(len(packs))*512 {
+		t.Fatalf("prefetch charge retained after writer returned: %d", held)
+	}
+	release()
+	if held := HeldNow() - before; held != 0 {
+		t.Fatalf("held after cancellation: %d", held)
 	}
 }

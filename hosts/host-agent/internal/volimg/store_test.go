@@ -332,7 +332,7 @@ func TestHedgedPutOwnsBodyUntilEveryRequestFinishes(t *testing.T) {
 		body, err := io.ReadAll(r.Body)
 		r.Body.Close()
 		if err == nil && strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
-			body = unchunk(body)
+			body, err = unchunk(body)
 		}
 		if err == nil {
 			body, err = Decode(body)
