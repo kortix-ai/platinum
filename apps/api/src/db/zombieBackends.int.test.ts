@@ -106,7 +106,7 @@ run('a backend stranded mid-statement is terminated, a healthy idle one is left 
   await healthy`select 1`; // connected and idle
 
   await Bun.sleep(1200);
-  const reaped = await reapZombieBackends(drizzle(admin!), { clientReadS: 1, idleInTxS: 1, appPrefix: APP });
+  const reaped = await reapZombieBackends(drizzle(admin!), { clientReadS: 1, idleInTxS: 1, appPrefix: APP, reapIdleInTx: false });
   expect(reaped.map((r) => r.app)).toEqual([stuckApp]);
   expect(reaped[0].terminated).toBe(true);
   expect(await until(async () => (await backends(stuckApp)).length === 0)).toBe(true);
@@ -114,7 +114,7 @@ run('a backend stranded mid-statement is terminated, a healthy idle one is left 
   expect((await healthy`select 2 as v`)[0].v).toBe(2); // still serving
 });
 
-run('a backend idle inside an open transaction past the limit is terminated', async () => {
+run('a backend idle inside an open transaction is reported, and terminated only when that is switched on', async () => {
   const app = `${APP}-idletx`;
   const c = postgres(url!, { max: 1, prepare: false, ssl: false, onnotice: () => {},
     connection: { application_name: app } as any });
@@ -124,8 +124,11 @@ run('a backend idle inside an open transaction past the limit is terminated', as
   const tx = c.begin(async (t) => { await t`select 1`; await held; }).catch(() => {});
   expect(await until(async () => (await backends(app)).some((b) => b.state === 'idle in transaction'))).toBe(true);
   await Bun.sleep(1200);
-  const reaped = await reapZombieBackends(drizzle(admin!), { clientReadS: 60, idleInTxS: 1, appPrefix: APP });
-  expect(reaped.map((r) => r.state)).toEqual(['idle in transaction']);
+  const reported = await reapZombieBackends(drizzle(admin!), { clientReadS: 60, idleInTxS: 1, appPrefix: APP, reapIdleInTx: false });
+  expect(reported.map((r) => [r.state, r.terminated])).toEqual([['idle in transaction', false]]);
+  expect((await backends(app)).length).toBe(1); // report-only: still there
+  const reaped = await reapZombieBackends(drizzle(admin!), { clientReadS: 60, idleInTxS: 1, appPrefix: APP, reapIdleInTx: true });
+  expect(reaped.map((r) => [r.state, r.terminated])).toEqual([['idle in transaction', true]]);
   release();
   await tx;
   expect(await until(async () => (await backends(app)).length === 0)).toBe(true);
