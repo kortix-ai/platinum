@@ -3130,6 +3130,9 @@ startSeqPump(() => regionLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
+  // Ends this region's control-plane backends stuck mid-statement or idle in a
+  // transaction (db/zombieBackends.ts, the 2026-10-31 hosts-lock incident).
+  void import('./db/zombieBackends').then(({ startZombieBackendReaper }) => startZombieBackendReaper(dbControl));
   startHostReachabilityProbe();
   // Metering is regional: the sampler reads this region's sandboxes and
   // hosts, the status sampler this region's components, CAS GC this region's
