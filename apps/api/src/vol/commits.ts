@@ -855,6 +855,8 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
         ...getTableColumns(volumeMergeJobs),
         sideDirtyBlocks: sql<string | null>`${volumeCommits.stats}->>'dirty_blocks'`,
         sideChangedPaths: sql<string | null>`${volumeCommits.stats}->>'changed_paths'`,
+        sideResubmitOf: sql<string | null>`${volumeCommits.stats}->>'resubmit_of'`,
+        sideCreatedAt: volumeCommits.createdAt,
         sideMountId: volumeCommits.mountId,
       }).from(volumeMergeJobs).leftJoin(volumeCommits, eq(volumeCommits.id, volumeMergeJobs.sideCommitId))
         .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
@@ -872,7 +874,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     // A job whose blocks are still in flight waits like one backing off: the
     // batch stops short of it, and it heads the next one (blocksFlushed, or
     // this batch's hand-off, dispatches that).
-    const pick = selectMergeBatch(pending.map((j: any) => {
+    let pick = selectMergeBatch(pending.map((j: any) => {
       const backoff = j.notBefore ? new Date(j.notBefore).getTime() : null;
       const blocks = waits.get(j.id) ?? null;
       return {
@@ -883,6 +885,21 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       };
     }), now);
     if (pick.retryAt !== null) { retryAt = pick.retryAt; return null; }
+    // A zero-delta resubmission can carry an unmerged origin's large save.
+    // Its cumulative work can only cut this initial batch earlier: do not
+    // walk ancestry past a retry barrier or a heavy job already left out.
+    // Reuse that ancestry below for the payload and deadline, and read only
+    // the needed stats fields, not each candidate's whole stats JSON.
+    const candidates = new Set(pick.batch.map((j) => j.id));
+    const own = await ownCommitsOf(tx, volumeId, pending.flatMap((j: any) => candidates.has(j.id) && j.sideCreatedAt ? [{
+      id: j.sideCommitId, mountId: j.sideMountId ?? null, createdAt: j.sideCreatedAt,
+      stats: { dirty_blocks: j.sideDirtyBlocks, changed_paths: j.sideChangedPaths, resubmit_of: j.sideResubmitOf },
+    }] : []));
+    const work = new Map<string, OwnCommits | undefined>(pending.map((j: any) => [j.id, own.get(j.sideCommitId)]));
+    pick = selectMergeBatch(pick.batch.map((j) => {
+      const carried = work.get(j.id);
+      return carried ? { ...j, dirtyBlocks: carried.dirtyBlocks, changedPaths: carried.changedPaths } : j;
+    }), now);
     const picked = new Set(pick.batch.map((b) => b.id));
     const jobs = pending.filter((j: any) => picked.has(j.id));
     if (!jobs.length) return null;
@@ -928,7 +945,6 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
         if (s.mountId && !isReplica(s.mountId) && !found.has(s.mountId)) givenLost.add(s.mountId);
       }
     }
-    const own = await ownCommitsOf(tx, volumeId, sides as CommitRecord[]);
     let dirtyBlocks = 0, changedPaths = 0, failures = 0;
     const payloadJobs: any[] = [];
     for (const j of jobs) {
@@ -1056,7 +1072,7 @@ function statNum(stats: unknown, k: string): number {
  * side's own vid is its commit id. One bounded query per resubmission, oldest
  * first; more than MAX_OWN_COMMITS is reported (overflow), never truncated.
  */
-export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord[]): Promise<Map<string, OwnCommits>> {
+export async function ownCommitsOf(tx: Tx, volumeId: string, sides: Array<Pick<CommitRecord, 'id' | 'mountId' | 'stats' | 'createdAt'>>): Promise<Map<string, OwnCommits>> {
   const out = new Map<string, OwnCommits>();
   for (const side of sides) {
     const origin = resubmitOf(side.stats);
