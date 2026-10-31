@@ -182,3 +182,57 @@ func TestResumePrelaunchesBeforeTheNetworkAndReleasesAtTheSpawn(t *testing.T) {
 		t.Fatal("PT_CH_PRELAUNCH=0 (pre == nil) must keep the classic launch")
 	}
 }
+
+func TestReleaseRefusesArgumentsTheGateCannotCarry(t *testing.T) {
+	var out gateOut
+	p := startTestGate(t, &out)
+	pid := p.cmd.Process.Pid
+	if _, err := p.release([]string{"-c", "echo first\necho second"}); err != errPrelaunchArgs {
+		t.Fatalf("release with a newline argument = %v, want errPrelaunchArgs (the caller then uses startCH)", err)
+	}
+	// release ended the gate and reaps it in the background (the EOF exit itself
+	// is TestAbortEndsTheGateWithoutRunningAnything): it must be gone, having run nothing.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat("/proc/" + strconv.Itoa(pid)); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the gate outlived a refused release")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a refused release ran something: %q", out.String())
+	}
+}
+
+// The create: prelaunch once its jail exists (no GPUs), release where startCH
+// was, startCH when the gate cannot carry the arguments.
+func TestCreatePrelaunchesAfterTheJailAndReleasesAtTheSpawn(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn := string(src)
+	fn = fn[strings.Index(fn, "func startVMAt("):]
+	fn = fn[:strings.Index(fn, "\n}\n")]
+	at := func(s string) int {
+		i := strings.Index(fn, s)
+		if i < 0 {
+			t.Fatalf("%q not found in startVMAt", s)
+		}
+		return i
+	}
+	jail, pre, abort := at("os.MkdirAll(jailDir, chPerVMPrivateDirPerm())"), at("pre = prelaunchCH(sandboxID, cpu, ramMb, nil, chLog)"), at("defer pre.abort()")
+	tap, rel, classic := at("prepareTapNetwork(sandboxID, tapName"), at("cmd, err = pre.release(args)"), at("cmd, err = startCH(sandboxID, cpu, ramMb, args, chLog)")
+	if !(jail < pre && pre < abort && abort < tap && tap < rel && rel < classic) {
+		t.Fatalf("order: jail %d, prelaunch %d, abort %d, tap %d, release %d, classic %d", jail, pre, abort, tap, rel, classic)
+	}
+	if !strings.Contains(fn[:pre], "if gpus == 0 {") {
+		t.Fatal("a launch with GPUs must keep the classic path")
+	}
+	if !strings.Contains(fn, "if pre == nil || errors.Is(err, errPrelaunchArgs) {") {
+		t.Fatal("startCH must take over when there is no prelaunch or the gate refused the arguments")
+	}
+}

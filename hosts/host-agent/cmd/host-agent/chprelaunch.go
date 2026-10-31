@@ -27,6 +27,7 @@ package main
 // is handed to CH's user at release, after the resume's own writes to it.
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -52,9 +53,11 @@ type chPrelaunch struct {
 	done      bool
 }
 
-// prelaunchCH starts the gated launcher for a resume whose CH arguments are
-// args, or returns nil when the classic launch must be used: the switch is off,
-// there is no systemd scope to hide, the launch keeps capabilities (VFIO), or an
+// prelaunchCH starts the gated launcher for a VM whose CH arguments are args
+// (nil for a create, which builds them later: only a VFIO launch's arguments
+// change its privilege drop, and a create with GPUs does not prelaunch), or
+// returns nil when the classic launch must be used: the switch is off, there is
+// no systemd scope to hide, the launch keeps capabilities (VFIO), or an
 // argument cannot travel on one line.
 func prelaunchCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) *chPrelaunch {
 	if !chPrelaunchEnabled() || !useSystemdRun() || len(chKeepCaps(args)) > 0 {
@@ -103,14 +106,25 @@ func (p *chPrelaunch) start(build func() *exec.Cmd, chLog *os.File) {
 	p.cmd, p.w = cmd, w
 }
 
+// errPrelaunchArgs: the gate takes CH's command on one line, and an argument
+// held a newline or NUL. The gate is ended; launch the classic way (startCH).
+var errPrelaunchArgs = errors.New("CH arguments cannot travel through the gate")
+
 // release hands the jail to CH's user, then the gate its command line: from the
 // write on, the process is CH. An error means CH never ran: the gate is aborted
 // and the caller's start-failure cleanup applies, exactly as for startCH.
+// errPrelaunchArgs alone means "use startCH instead".
 func (p *chPrelaunch) release(args []string) (*exec.Cmd, error) {
 	<-p.ready
 	if p.err != nil {
 		p.finish()
 		return nil, p.err
+	}
+	for _, a := range args {
+		if strings.ContainsAny(a, "\n\x00") {
+			p.finish()
+			return nil, errPrelaunchArgs
+		}
 	}
 	if p.id != nil {
 		if err := chUIDs.grantLaunch(p.sandboxID, p.id, args); err != nil {

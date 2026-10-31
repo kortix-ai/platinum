@@ -5500,6 +5500,18 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return "", err
 	}
+	// CH's launcher starts now, behind a gate (chprelaunch.go), so systemd builds
+	// its scope while the rootfs is cloned and the TAP is set up: ~25 ms of every
+	// create. A launch with GPUs keeps the classic path, because its capabilities
+	// depend on the devices it is handed.
+	chLog := openLogShared(jailDir, "ch.log")
+	var pre *chPrelaunch
+	if gpus == 0 {
+		pre = prelaunchCH(sandboxID, cpu, ramMb, nil, chLog)
+	}
+	if pre != nil {
+		defer pre.abort() // every exit before the release; a no-op after it
+	}
 	apiSock := filepath.Join(jailDir, "api.sock")
 	overlayPath := filepath.Join(jailDir, "rootfs.ext4")
 	if rootVol {
@@ -5952,7 +5964,14 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		vmGpuAssignments[sandboxID] = assigned
 		vmGpuAssignmentsMu.Unlock()
 	}
-	cmd, err := startCH(sandboxID, cpu, ramMb, args, openLogShared(jailDir, "ch.log"))
+	var cmd *exec.Cmd
+	var err error
+	if pre != nil {
+		cmd, err = pre.release(args)
+	}
+	if pre == nil || errors.Is(err, errPrelaunchArgs) {
+		cmd, err = startCH(sandboxID, cpu, ramMb, args, chLog)
+	}
 	if err != nil {
 		// The vmEntry isn't tracked until below, so watchCHExit() won't run to
 		// reap these — release everything startVM acquired above, or a failed CH
