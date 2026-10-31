@@ -121,3 +121,32 @@ run('savepoints inside a pipelined transaction behave as before', async () => {
   const rows = await sql!`select id from begin_pipelined_probe order by id`;
   expect(rows.map((r) => r.id)).toEqual([10, 11]);
 });
+
+// The bug the first version of the patch had (#2376 CI, 2026-10-31): BEGIN's
+// onexecute returned the connection, the pool took that as "busy, more work
+// welcome" and pipelined OTHER transactions' BEGINs onto the same backend, so
+// they ran as one transaction and every advisory lock was re-entrant. Many
+// transactions through a 2-connection pool, each a locked read-modify-write:
+// any two sharing a backend lose an increment.
+run('concurrent transactions never share a backend: a locked read-modify-write loses nothing', async () => {
+  const small = postgres(url!, { max: 2, prepare: false, ssl: false, onnotice: () => {} });
+  try {
+    await small`create table if not exists begin_pipelined_counter (id int primary key, n int not null)`;
+    await small`insert into begin_pipelined_counter (id, n) values (1, 0) on conflict (id) do update set n = 0`;
+    const N = 40;
+    await Promise.all(Array.from({ length: N }, () => small.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(424242)`;
+      const [{ n }] = await tx`select n from begin_pipelined_counter where id = 1`;
+      await tx`select pg_sleep(0.002)`;
+      await tx`update begin_pipelined_counter set n = ${n + 1} where id = 1`;
+      const [{ pid }] = await tx`select pg_backend_pid() as pid`;
+      const [{ open }] = await tx`select count(*)::int as open from pg_stat_activity where pid = ${pid} and xact_start is not null`;
+      expect(open).toBe(1);
+    })));
+    const [{ n }] = await small`select n from begin_pipelined_counter where id = 1`;
+    expect(n).toBe(N);
+  } finally {
+    await small`drop table if exists begin_pipelined_counter`;
+    await small.end({ timeout: 2 });
+  }
+});
