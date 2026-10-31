@@ -710,7 +710,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// 3/4. Apply: deletes deepest first, then writes shallowest first.
 
 	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: sh.step}
-	g.noReplace = volGuestNoReplace(ctx, sandboxID)
+	g.noReplace, g.batchStage = volGuestStageCaps(ctx, sandboxID)
 	// SQLite databases are applied whole, one guarded set each
 	// (vol_sync_sqlite.go), never file by file.
 	fams, err := volSQLiteFamilies(ctx, mIdx, hIdx, changes)
