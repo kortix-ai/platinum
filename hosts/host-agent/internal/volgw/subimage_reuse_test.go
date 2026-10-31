@@ -481,3 +481,75 @@ func TestSubImageReadAhead(t *testing.T) {
 		t.Fatalf("%d goroutines left after a failed build (%d before)", n, before)
 	}
 }
+
+// Both folder images must describe the same requested committed head. An
+// unchanged folder can reuse its old image while its sibling rebuilds, and a
+// metadata-only change must reverse those decisions on the next head. This
+// exercises gateway derivation, not the control plane's live mount barrier.
+func TestSubImageTwoFoldersRequestedHead(t *testing.T) {
+	r := newSubRig(t, 0)
+	derive := func(c volimg.CommitRef, folder string, from *SubImageFrom) *SubImageResult {
+		t.Helper()
+		req := subReq(r.mergeRig, c, from)
+		req.SubPath = folder
+		res, err := r.g.SubImage(r.ctx, req)
+		r.must(err)
+		return res
+	}
+	forget := func(c volimg.CommitRef, folder string) {
+		dir := volimg.SubDir(r.org, r.vol, c.CommitID, folder)
+		r.st.Delete("file:" + dir + "/image.json")
+		r.st.Delete("file:" + dir + "/index.bin")
+	}
+	describe := func(c volimg.CommitRef, folder string, res *SubImageResult) string {
+		ref := volimg.CommitRef{CommitID: c.CommitID, ImageSha: res.ImageSha, IndexSha: res.IndexSha, SizeBytes: res.SizeBytes, SubPath: folder}
+		idx, err := volimg.LoadIndex(r.ctx, r.st, r.org, r.vol, ref)
+		r.must(err)
+		m, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, ref)
+		r.must(err)
+		img := volimg.NewLayered(r.ctx, r.st, r.org, m, 1<<30)
+		var sb strings.Builder
+		r.must(idx.Walk(r.ctx, "", func(e *volimg.Entry) bool {
+			fmt.Fprintf(&sb, "%q t=%d m=%o uid=%d gid=%d size=%d mtime=%d ctime=%d nlink=%d vid=%x x=%x l=%q", e.Path, e.Type, e.Mode, e.UID, e.GID, e.Size, e.MtimeNs, e.CtimeNs, e.Nlink, e.Vid, e.Xattrs, e.Target)
+			if e.Type == volimg.TypeFile {
+				buf := make([]byte, e.Size)
+				_, err := (&volimg.ImageFile{Img: img, Entry: e}).ReadAt(buf, 0)
+				r.must(err)
+				fmt.Fprintf(&sb, " sum=%x", volimg.Sum(buf))
+			}
+			sb.WriteByte('\n')
+			return true
+		}))
+		return sb.String()
+	}
+	check := func(c volimg.CommitRef, folder string, prior volimg.CommitRef, earlier *SubImageResult, wantReuse bool) *SubImageResult {
+		t.Helper()
+		mark := r.mark()
+		got := derive(c, folder, fromOf(prior, earlier))
+		if reused := r.logged(mark, " reuse from="+prior.CommitID); reused != wantReuse {
+			t.Fatalf("%s@%s reused=%v want=%v", folder, c.CommitID, reused, wantReuse)
+		}
+		observed := describe(c, folder, got)
+		forget(c, folder)
+		fresh := derive(c, folder, nil)
+		if rebuilt := describe(c, folder, fresh); observed != rebuilt {
+			t.Fatalf("%s at requested head %s differs from a fresh build\n--- got ---\n%s\n--- rebuilt ---\n%s", folder, c.CommitID, observed, rebuilt)
+		}
+		return fresh
+	}
+	base := subGenesis(r.mergeRig, true)
+	baseA, baseB := derive(base, "a", nil), derive(base, "b", nil)
+	next := r.side(base, changeB(r.mergeRig, 111))
+	nextA := check(next, "a", base, baseA, true)
+	nextB := check(next, "b", base, baseB, false)
+	metadata := r.side(next, func(fs *volimg.Volfs, _ *volimg.Layered) {
+		e, err := fs.Stat("a/f003")
+		r.must(err)
+		a := volimg.AttrsOf(e)
+		a.Mode = 0o600
+		_, err = fs.SetAttr("a/f003", a, false, nil)
+		r.must(err)
+	})
+	check(metadata, "a", next, nextA, false)
+	check(metadata, "b", next, nextB, true)
+}
