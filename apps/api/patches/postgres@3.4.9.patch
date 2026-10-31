@@ -1,5 +1,5 @@
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68872ace36 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..f4e2a7acadc6555ac10baaf53ea558527509c42c 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -106,6 +106,13 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -36,11 +36,11 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68
          && !q.describeFirst
          && !q.cursorFn
          && sent.length < max_pipeline
-@@ -241,6 +250,149 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -241,6 +250,160 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        : { string, types, name: q.prepare ? statementId + statementCount++ : '' }
  
      typeof options.debug === 'function' && options.debug(id, string, parameters, types)
-+    q.prepare && types.length && options.warm && !q.onlyDescribe && !q.options.simple && remember(q.signature, string, types)
++    q.prepare && types.length && options.warm && !q.onlyDescribe && !q.options.simple && remember(q.signature, string, types, q.inTx === true)
 +  }
 +
 +  // Platinum: warm on open. A connection prepares a statement the first time
@@ -58,33 +58,44 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68
 +  // A prepared statement costs the server memory for the connection's life
 +  // (~13-66 KB for this codebase's statements, measured), so the set is the
 +  // statements a connection is likely to run anyway, not everything ever seen.
-+  function remember(signature, string, types) {
++  //
++  // Which ones, measured on prod (2026-10-31): 296-322 statements were in use
++  // at >= 1/min, and the 32 most used were the poll, heartbeat and auth reads
++  // that every connection prepares within seconds of its birth anyway; the
++  // create's transaction (~12/min per statement) never made the cut and its
++  // cold cluster did not move. So a statement above `warm.max_score` (default
++  // 30/min) is left to warm itself, and a statement ever run inside a
++  // transaction ranks first: its describe stalls a pipelined, lock-holding
++  // transaction (create, start, stop, the volume writes), not one read.
++  function remember(signature, string, types, inTx) {
 +    const seen = options.warm.seen
 +        , known = seen.get(signature)
 +        , now = performance.now()
 +    if (known) {
 +      known.n = known.n * Math.pow(0.5, (now - known.at) / options.warm.half_life_ms) + 1
 +      known.at = now
++      inTx && (known.tx = true)
 +      seen.delete(signature)
 +      seen.set(signature, known)
 +      return
 +    }
 +    if (string.length > 16384 || types.length > 256)
 +      return
-+    seen.set(signature, { signature, string, types: types.slice(), n: 1, at: now })
++    seen.set(signature, { signature, string, types: types.slice(), n: 1, at: now, tx: inTx })
 +    seen.size > options.warm.track && seen.delete(seen.keys().next().value)
 +  }
 +
-+  // The `warm.max` most used statements at or above `warm.min_score`, most used first.
++  // At most `warm.max` statements whose use rate is between `warm.min_score`
++  // and `warm.max_score`: those run inside a transaction first, then the most used.
 +  function warmList() {
-+    const { seen, max, half_life_ms, min_score } = options.warm
++    const { seen, max, half_life_ms, min_score, max_score } = options.warm
 +        , now = performance.now()
 +        , scored = []
 +    for (const e of seen.values()) {
 +      const score = e.n * Math.pow(0.5, (now - e.at) / half_life_ms)
-+      score >= min_score && scored.push({ e, score })
++      score >= min_score && score <= max_score && scored.push({ e, score })
 +    }
-+    scored.sort((a, b) => b.score - a.score)
++    scored.sort((a, b) => (b.e.tx - a.e.tx) || (b.score - a.score))
 +    warmEligible = scored.length
 +    return scored.slice(0, max).map(x => x.e)
 +  }
@@ -186,7 +197,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68
    }
  
    function write(x, fn) {
-@@ -252,9 +404,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -252,9 +415,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function nextWrite(fn) {
@@ -212,7 +223,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68
      return x
    }
  
-@@ -286,9 +454,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -286,9 +465,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        Object.assign(options, ssl)
  
      socket.removeAllListeners()
@@ -231,7 +242,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68
      socket.on('close', closed)
      socket.on('drain', drain)
    }
-@@ -365,6 +541,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -365,6 +552,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function connected() {
      try {
        statements = {}
@@ -239,7 +250,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68
        needsTypes = options.fetch_types
        statementId = Math.random().toString(36).slice(2)
        statementCount = 1
-@@ -425,6 +602,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -425,6 +613,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        error(Errors.connection('CONNECTION_DESTROYED', options))
  
      clearImmediate(nextWriteTimer)
@@ -248,7 +259,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68
      if (socket) {
        socket.removeListener('data', data)
        socket.removeListener('connect', connected)
-@@ -433,11 +612,74 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -433,11 +623,74 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      ended && (ended(), ending = ended = null)
    }
  
@@ -323,7 +334,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -447,10 +689,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -447,10 +700,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      socket.removeAllListeners()
      socket = null
  
@@ -338,7 +349,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -459,6 +703,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -459,6 +714,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* Handlers */
    function handle(xs, x = xs[0]) {
@@ -349,7 +360,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68
      (
        x === 68 ? DataRow :                   // D
        x === 100 ? CopyData :                 // d
-@@ -564,6 +812,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -564,6 +823,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          return fetchArrayTypes()
        }
  
@@ -359,7 +370,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68
        initial && !initial.reserve && execute(initial)
        options.shared.retries = retries = 0
        initial = null
-@@ -810,11 +1061,14 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -810,11 +1072,14 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ErrorResponse(x) {
@@ -377,7 +388,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d7fa15207a60e7a9592dc719626cc68
    }
  
 diff --git a/src/index.js b/src/index.js
-index c7fba3dace20173f4cb13f3f138bb6d213b43683..fd7e54517a55740a2b38caf1ce24f30956092ec9 100644
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..c99e221b328c5b8657c761cc5986b6dd0f6761a4 100644
 --- a/src/index.js
 +++ b/src/index.js
 @@ -237,8 +237,37 @@ function Postgres(a, b) {
@@ -418,10 +429,11 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..fd7e54517a55740a2b38caf1ce24f309
        await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
        return await Promise.race([
          scope(connection, fn),
-@@ -290,6 +319,16 @@ function Postgres(a, b) {
+@@ -290,6 +319,17 @@ function Postgres(a, b) {
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
++        q.inTx = true // Platinum: warm on open ranks a transaction's statements first
 +        if (behindBegin && c.queue === full) {
 +          // Platinum: right behind a pipelined BEGIN, on the connection the
 +          // pool parked as full for this transaction. Stop at the first
@@ -435,7 +447,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..fd7e54517a55740a2b38caf1ce24f309
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -496,6 +535,20 @@ function parseOptions(a, b) {
+@@ -496,6 +536,23 @@ function parseOptions(a, b) {
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },
@@ -449,6 +461,9 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..fd7e54517a55740a2b38caf1ce24f309
 +      track: 8 * (o.warm_statements | 0),
 +      half_life_ms: 300000,
 +      min_score: ('warm_min_per_min' in o ? +o.warm_min_per_min : 1) * 5 / Math.LN2,
++      // `warm_max_per_min` (default 30): a statement used more often than this
++      // is prepared by any connection within seconds of its birth; not warmed.
++      max_score: ('warm_max_per_min' in o ? +o.warm_max_per_min : 30) * 5 / Math.LN2,
 +      lock_timeout_ms: (o.warm_lock_timeout_ms | 0) || 5,
 +      seen: new Map(),
 +      onwarm: o.onwarm

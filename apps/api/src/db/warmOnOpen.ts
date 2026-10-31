@@ -9,9 +9,12 @@
 // it inside the public create time (docs/internal/db-cold-prepared-statements.md).
 //
 // With this on, the driver remembers the statements each client prepares, and
-// a new connection prepares that client's most used ones (decayed use rate of
-// at least 1/min, at most the live cap of them) in one round trip before
-// its first query. Each prepared statement holds ~13-66 KB of server memory
+// a new connection prepares up to the live cap of them in one round trip before
+// its first query: statements used between 1/min and 30/min (busier ones every
+// connection prepares within seconds anyway; prod's top 32 by use were polls and
+// heartbeats, 2026-10-31), those ever run inside a transaction first, then the
+// most used. That puts the create, start and stop transactions' statements in.
+// Each prepared statement holds ~13-66 KB of server memory
 // for the connection's life, and prod's database has ~1.3 GB of RAM, so the
 // cap is deliberately modest; `[db.warm] eligible=` shows how many qualified.
 //

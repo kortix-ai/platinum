@@ -347,3 +347,58 @@ run('an armed pool warms only while the live cap (limits.db_warm_on_open) is ope
     await sql.end({ timeout: 2 });
   }
 }, 30_000);
+
+// Ranking (prod 2026-10-31: 296-322 statements eligible, the top 32 by use were
+// polls and heartbeats every connection prepares within seconds anyway).
+async function rtOfFirstRun(sql: ReturnType<typeof postgres>, q: () => Promise<unknown>) {
+  const t0 = performance.now();
+  await q();
+  return (performance.now() - t0) / DELAY_MS;
+}
+
+run('a statement used above warm_max_per_min is left to warm itself; one inside the band is warmed', async () => {
+  await seed();
+  const warms: Warm[] = [];
+  const sql = postgres(proxied, {
+    max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
+    warm_statements: 256, warm_min_per_min: 0, warm_max_per_min: 1, // band: score <= ~7.2
+    onwarm: (s: Warm) => warms.push(s),
+  } as any);
+  try {
+    const p = await pid(sql);
+    for (let i = 0; i < 20; i++) await sql`select v from warm_probe where id = ${1}`; // hot: above the band
+    for (let i = 0; i < 2; i++) await sql`select id from warm_probe where v = ${'x'}`; // in the band
+    await recycle(sql, p);
+    expect(warms.length).toBe(1);
+    expect(warms[0].eligible).toBe(1);
+    expect(warms[0].sent).toBe(1);
+    // The band statement is prepared (one round trip); the hot one is not (describe first: two).
+    expect(await rtOfFirstRun(sql, () => sql`select id from warm_probe where v = ${'x'}`)).toBeLessThan(1.6);
+    expect(await rtOfFirstRun(sql, () => sql`select v from warm_probe where id = ${1}`)).toBeGreaterThan(1.8);
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+}, 30_000);
+
+run('with a tight cap, a statement run inside a transaction is warmed before a busier one outside', async () => {
+  await seed();
+  const warms: Warm[] = [];
+  const sql = postgres(proxied, {
+    max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
+    warm_statements: 1, warm_min_per_min: 0, onwarm: (s: Warm) => warms.push(s),
+  } as any);
+  try {
+    const p = await pid(sql);
+    for (let i = 0; i < 10; i++) await sql`select v from warm_probe where id = ${1}`; // outside, busier
+    await sql.begin(async (tx) => { await tx`select id from warm_probe where v = ${'y'}`; }); // inside, once
+    await recycle(sql, p);
+    expect(warms.length).toBe(1);
+    expect(warms[0].sent).toBe(1);
+    expect(warms[0].eligible).toBe(2);
+    // Measured outside a transaction so BEGIN/COMMIT do not blur the count.
+    expect(await rtOfFirstRun(sql, () => sql`select id from warm_probe where v = ${'y'}`)).toBeLessThan(1.6);
+    expect(await rtOfFirstRun(sql, () => sql`select v from warm_probe where id = ${1}`)).toBeGreaterThan(1.8);
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+}, 30_000);
