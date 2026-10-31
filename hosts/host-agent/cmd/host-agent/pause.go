@@ -2152,47 +2152,10 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	if ipErr != nil {
 		return "", ipErr
 	}
-	// Recreate TAP with the same name+MAC so the snapshot's net config matches,
-	// clearing any zombie of the previous life first, and re-apply the network
-	// policy onto it before CH is relaunched (prepareTapNetwork, side by side).
-	//
-	// The zombie clearing deletes the per-sandbox nft chain, so WITHOUT the
-	// re-apply a stop→start hands a locked-down sandbox back its full open egress —
-	// silently, with the control plane still reporting the restrictive policy. The
-	// control plane replays metadata.network into this command's payload for
-	// exactly this reason; the same hazard is why migration.ts replays it across a
-	// host move.
-	if linkErr, policyErr := prepareTapNetwork(sandboxID, meta.Tap, meta.Mac, meta.IP, egress, true); linkErr != nil || policyErr != nil {
-		if ipIdx >= 0 {
-			holdStoppedIP(sandboxID, ipIdx)
-		}
-		if linkErr != nil {
-			return "", fmt.Errorf("setupTAP %s: %w", meta.Tap, linkErr)
-		}
-		return "", fmt.Errorf("re-apply network policy on start: %w", policyErr)
-	}
-	meterBindTap(sandboxID, meta.Tap, meta.IP)
-	step("tap-ready")
-
+	// CH's launcher starts now, behind a gate, so systemd builds its scope while
+	// the network is set up instead of after it (chprelaunch.go): ~25 ms of every
+	// resume. Its arguments are fixed paths, so they are known here.
 	apiSock := filepath.Join(jailDir, "api.sock")
-	// Unlink stale unix sockets left behind by the previous CH process.
-	// pauseAndSave SIGTERM/SIGKILLs CH but the kernel does NOT auto-unlink the
-	// bound file path on process death, so the new CH's bind() fails with
-	// EADDRINUSE and exits silently → "CH died unexpectedly" → failed-start.
-	// This was causing every snapshot/restore round-trip on the /stop+/start
-	// path to flip the sandbox to failed-start.
-	_ = os.Remove(apiSock)
-	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
-
-	// Drop any virtio-fs device from the restore config (see
-	// rewriteSnapConfigForRestore for the CH --restore stall it causes) and
-	// clear mergeable so legacy v51 stop-snaps restore.
-	timing.begin("snapshot_config")
-	if err := rewriteSnapConfigForRestore(filepath.Join(snapDir, "config.json")); err != nil {
-		log.Printf("[host-agent] resume %s: rewrite snap config: %v", sandboxID, err)
-	}
-	step("config-ready")
-
 	// Restore mode = UFFD ONDEMAND on patched CH (v52.0 + upstream
 	// cherry-pick 6ef9b586158e). Userfaultfd lazy-loads guest memory:
 	// CH spawns a handler thread that drains source-file pages in the
@@ -2225,6 +2188,51 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		"--restore", "source_url=file://" + snapDir + ",resume=true,memory_restore_mode=ondemand",
 		"--seccomp", "true",
 	}
+	chLog := openLogShared(jailDir, "ch.log")
+	pre := prelaunchCH(sandboxID, meta.Cpu, meta.RamMb, args, chLog)
+	if pre != nil {
+		defer pre.abort() // every exit before the release; a no-op after it
+	}
+	// Recreate TAP with the same name+MAC so the snapshot's net config matches,
+	// clearing any zombie of the previous life first, and re-apply the network
+	// policy onto it before CH is relaunched (prepareTapNetwork, side by side).
+	//
+	// The zombie clearing deletes the per-sandbox nft chain, so WITHOUT the
+	// re-apply a stop→start hands a locked-down sandbox back its full open egress —
+	// silently, with the control plane still reporting the restrictive policy. The
+	// control plane replays metadata.network into this command's payload for
+	// exactly this reason; the same hazard is why migration.ts replays it across a
+	// host move.
+	if linkErr, policyErr := prepareTapNetwork(sandboxID, meta.Tap, meta.Mac, meta.IP, egress, true); linkErr != nil || policyErr != nil {
+		if ipIdx >= 0 {
+			holdStoppedIP(sandboxID, ipIdx)
+		}
+		if linkErr != nil {
+			return "", fmt.Errorf("setupTAP %s: %w", meta.Tap, linkErr)
+		}
+		return "", fmt.Errorf("re-apply network policy on start: %w", policyErr)
+	}
+	meterBindTap(sandboxID, meta.Tap, meta.IP)
+	step("tap-ready")
+
+	// Unlink stale unix sockets left behind by the previous CH process.
+	// pauseAndSave SIGTERM/SIGKILLs CH but the kernel does NOT auto-unlink the
+	// bound file path on process death, so the new CH's bind() fails with
+	// EADDRINUSE and exits silently → "CH died unexpectedly" → failed-start.
+	// This was causing every snapshot/restore round-trip on the /stop+/start
+	// path to flip the sandbox to failed-start.
+	_ = os.Remove(apiSock)
+	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
+
+	// Drop any virtio-fs device from the restore config (see
+	// rewriteSnapConfigForRestore for the CH --restore stall it causes) and
+	// clear mergeable so legacy v51 stop-snaps restore.
+	timing.begin("snapshot_config")
+	if err := rewriteSnapConfigForRestore(filepath.Join(snapDir, "config.json")); err != nil {
+		log.Printf("[host-agent] resume %s: rewrite snap config: %v", sandboxID, err)
+	}
+	step("config-ready")
+
 	// Consume the memory image BEFORE the guest can run: resume=true lets CH
 	// start the vCPUs on its own, and from then on the disk may move past the
 	// image. Every failure below this point therefore leaves a disk-only stop
@@ -2258,7 +2266,12 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		warmStopSnapMemoryAsync(sandboxID, snapDir)
 	}
 	timing.begin("hypervisor_spawn")
-	cmd, err := startCH(sandboxID, meta.Cpu, meta.RamMb, args, openLogShared(jailDir, "ch.log"))
+	var cmd *exec.Cmd
+	if pre != nil {
+		cmd, err = pre.release(args)
+	} else {
+		cmd, err = startCH(sandboxID, meta.Cpu, meta.RamMb, args, chLog)
+	}
 	if err != nil {
 		if uerr := undoConsume(); uerr != nil {
 			log.Printf("[host-agent] resume %s: CH never started but the memory image stays consumed (next start cold-boots the disk): %v", sandboxID, uerr)
