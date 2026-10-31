@@ -1986,6 +1986,11 @@ func volAfterRestore(sandboxID, snapDir string) {
 	if json.Unmarshal(b, &metas) != nil {
 		return
 	}
+	// Each mount is thawed, then reported, in that order; the reports go to the
+	// control plane at once instead of one ~40 ms round trip after another (the
+	// CP's reportMount touches only its own row), and the resume returns only
+	// once every one has landed. Same shape as volAfterBoot (#2377).
+	var reports sync.WaitGroup
 	for _, m := range metas {
 		if !m.ReadOnly || m.View {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1995,9 +2000,15 @@ func volAfterRestore(sandboxID, snapDir string) {
 			cancel()
 		}
 		// Read-only mounts too: the start left every row pending.
-		volReport(sandboxID, m.Mount.MountID, vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
-			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial})
+		r := vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
+			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial}
+		reports.Add(1)
+		go func(id string) {
+			defer reports.Done()
+			volReport(sandboxID, id, r)
+		}(m.Mount.MountID)
 	}
+	reports.Wait()
 	// The memory image had to come back on the commit it was frozen at. Other
 	// mounts may have committed while the sandbox was stopped, and a merged
 	// final commit leaves the head past it, so each mount now pulls to head.

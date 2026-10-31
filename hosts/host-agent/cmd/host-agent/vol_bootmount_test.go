@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -207,6 +210,64 @@ func TestVolAfterBootReportsEveryMountAtOnce(t *testing.T) {
 	for _, s := range states {
 		if s != "mounted" {
 			t.Fatalf("report states %v, want all mounted", states)
+		}
+	}
+	if took > 200*time.Millisecond {
+		t.Fatalf("three 80 ms reports took %v: they ran one after another", took)
+	}
+}
+
+// A memory resume reports its mounts the same way: thawed then reported each,
+// the reports overlapping, and the resume returning only once every one has
+// landed. Read-only mounts, so no guest thaw is needed.
+func TestVolAfterRestoreReportsEveryMountAtOnce(t *testing.T) {
+	snap := t.TempDir()
+	metas := []volMeta{
+		{Mount: vold.VolMount{MountID: "vm_ra", Generation: 3}, ReadOnly: true, Serial: "s_a"},
+		{Mount: vold.VolMount{MountID: "vm_rb", Generation: 5}, ReadOnly: true, Serial: "s_b"},
+		{Mount: vold.VolMount{MountID: "vm_rc", Generation: 7}, ReadOnly: true, Serial: "s_c"},
+	}
+	b, _ := json.Marshal(metas)
+	if err := os.WriteFile(filepath.Join(snap, volMetaFile), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	got := map[string]vold.MountReport{}
+	oldReport, oldPull := volReportFn, volPullAfterResumeFn
+	volReportFn = func(_ context.Context, mountID string, r vold.MountReport) error {
+		time.Sleep(80 * time.Millisecond)
+		mu.Lock()
+		got[mountID] = r
+		mu.Unlock()
+		return nil
+	}
+	// The pull to head runs after the resume returns; the test waits for it so
+	// the seams are not restored under it.
+	pulled := make(chan string, len(metas))
+	volPullAfterResumeFn = func(_ context.Context, _, mountID string, _ *vold.CommitRef) (map[string]any, error) {
+		pulled <- mountID
+		return map[string]any{}, nil
+	}
+	t.Cleanup(func() { volReportFn, volPullAfterResumeFn = oldReport, oldPull })
+	t0 := time.Now()
+	volAfterRestore("sbx_restore_par", snap)
+	took := time.Since(t0)
+	for range metas {
+		select {
+		case <-pulled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("pull after restore never ran")
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("got %d reports before volAfterRestore returned, want 3", len(got))
+	}
+	for _, m := range metas {
+		r := got[m.Mount.MountID]
+		if r.State != "mounted" || r.Generation != m.Mount.Generation || r.Serial != m.Serial {
+			t.Fatalf("report for %s = %+v, want mounted at generation %d serial %s", m.Mount.MountID, r, m.Mount.Generation, m.Serial)
 		}
 	}
 	if took > 200*time.Millisecond {
