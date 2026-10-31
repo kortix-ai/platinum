@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import postgres from 'postgres';
-import { applyWarmCap } from './warmOnOpen';
+import { applyWarmCap, armWarm } from './warmOnOpen';
 
 // patches/postgres@3.4.9.patch, warm on open: a new connection prepares the
 // statements its client used recently before it runs its first query, so a
@@ -324,22 +324,26 @@ run('by default only statements in steady use are warmed: one used once is not',
   }
 }, 30_000);
 
-run('the live cap (limits.db_warm_on_open) stops and restarts warming on the next connection', async () => {
+run('an armed pool warms only while the live cap (limits.db_warm_on_open) is open', async () => {
   await seed();
   const warms: Warm[] = [];
-  const sql = client(256, warms);
+  const sql = armWarm(client(256, warms));
   try {
     let p = await pid(sql);
     for (let i = 0; i < 3; i++) await sql`select v from warm_probe where id = ${1}`;
-    applyWarmCap([sql as any], 0);
     await recycle(sql, p);
-    expect(warms.length).toBe(0); // switched off: the new connection did not warm
+    expect(warms.length).toBe(0); // armed, cap never applied: what a script importing db/client does
     p = await pid(sql);
-    applyWarmCap([sql as any], 128);
+    applyWarmCap(128);
     await recycle(sql, p);
-    expect(warms.length).toBe(1); // back on
+    expect(warms.length).toBe(1); // opened
     expect(warms[0].ok).toBeGreaterThanOrEqual(1);
+    p = await pid(sql);
+    applyWarmCap(0);
+    await recycle(sql, p);
+    expect(warms.length).toBe(1); // closed again: the next connection did not warm
   } finally {
+    applyWarmCap(0);
     await sql.end({ timeout: 2 });
   }
 }, 30_000);

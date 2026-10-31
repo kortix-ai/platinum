@@ -10,14 +10,18 @@
 //
 // With this on, the driver remembers the statements each client prepares, and
 // a new connection prepares that client's most used ones (decayed use rate of
-// at least 1/min, at most PT_DB_WARM_ON_OPEN of them) in one round trip before
+// at least 1/min, at most the live cap of them) in one round trip before
 // its first query. Each prepared statement holds ~13-66 KB of server memory
 // for the connection's life, and prod's database has ~1.3 GB of RAM, so the
 // cap is deliberately modest; `[db.warm] eligible=` shows how many qualified.
 //
-// PT_DB_WARM_ON_OPEN: unset = 128, 0 = off, n = at most n (clamped to 512).
-// app_config limits.db_warm_on_open lowers or raises the cap live (0 stops
-// warming within one config refresh); it has no effect when the env turned it off.
+// Only the control plane's request pool warms: it serves the creates, starts and
+// stops whose transactions pay for cold statements. The control loops and the
+// global pool are latency-tolerant and would only add server memory.
+//
+// PT_DB_WARM_ON_OPEN is the ceiling (unset = 128, 0 = off entirely, max 512).
+// app_config limits.db_warm_on_open is the live cap under it (default 32), applied
+// by server.ts on the config refresh beat: 0 stops warming within ~20 s.
 
 export type WarmStats = { eligible: number; sent: number; ok: number; failed: number; ms: number };
 
@@ -42,13 +46,31 @@ export function warmOptsFor(pool: string, prepare: boolean, env: string | undefi
   };
 }
 
-/** The live cap: app_config limits.db_warm_on_open, applied to every pool that warms. */
-export function applyWarmCap(clients: Array<{ options?: any }>, cap: number): void {
-  const n = Number.isFinite(cap) ? Math.max(0, Math.min(WARM_MAX, Math.floor(cap))) : WARM_DEFAULT;
-  for (const c of clients) {
-    const warm = c?.options?.warm;
-    if (warm && warm.max !== n) {
-      console.log(`[db.warm] cap ${warm.max} -> ${n} (limits.db_warm_on_open)`);
+// Pools that may warm, each with its env ceiling. armWarm() starts a pool at 0:
+// only a process that applies the live cap (server.ts, on the config refresh
+// beat) ever warms, so a script that imports db/client (cas-sweep, migrations,
+// one-off tools) never prepares statements it was not asked to, and
+// limits.db_warm_on_open is the switch for every pool that does warm.
+const armed = new Map<{ options?: any }, number>();
+
+/** Register a postgres() client built with warmOptsFor(); it stays cold until applyWarmCap(). */
+export function armWarm<T extends { options?: any }>(client: T): T {
+  const warm = client?.options?.warm;
+  if (warm) {
+    armed.set(client, warm.max);
+    warm.max = 0;
+  }
+  return client;
+}
+
+/** The live cap (app_config limits.db_warm_on_open) for every armed pool, clamped to its env ceiling. */
+export function applyWarmCap(cap: number): void {
+  const want = Number.isFinite(cap) ? Math.max(0, Math.floor(cap)) : 0;
+  for (const [client, ceiling] of armed) {
+    const warm = client.options.warm;
+    const n = Math.min(want, ceiling);
+    if (warm.max !== n) {
+      console.log(`[db.warm] cap ${warm.max} -> ${n} (limits.db_warm_on_open=${want}, ceiling ${ceiling})`);
       warm.max = n;
     }
   }

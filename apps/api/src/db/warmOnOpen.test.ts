@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { applyWarmCap, warmCapFor, warmOptsFor, WARM_DEFAULT, WARM_MAX } from './warmOnOpen';
+import { applyWarmCap, armWarm, warmCapFor, warmOptsFor, WARM_DEFAULT, WARM_MAX } from './warmOnOpen';
 
 test('PT_DB_WARM_ON_OPEN: unset is the default, 0 or junk is off, a number caps it', () => {
   expect(warmCapFor(undefined)).toBe(WARM_DEFAULT);
@@ -20,18 +20,21 @@ test('an unprepared pool (PgBouncer, PT_DB_PREPARE=0) never warms', () => {
   expect(typeof on.onwarm).toBe('function');
 });
 
-test('the live cap reaches every warming pool, is clamped, and skips pools the env turned off', () => {
-  const a = { options: { warm: { max: 128 } } };
-  const b = { options: { warm: { max: 128 } } };
-  const off = { options: { warm: null } };
-  applyWarmCap([a, b, off], 0);
+test('an armed pool starts cold; the live cap opens it up to its env ceiling and closes it again', () => {
+  const a = armWarm({ options: { warm: { max: 128 } } });
+  const b = armWarm({ options: { warm: { max: 16 } } });
+  const off = armWarm({ options: { warm: null } });
+  expect(a.options.warm.max).toBe(0); // a process that never applies the cap never warms
+  expect(b.options.warm.max).toBe(0);
+  applyWarmCap(64);
+  expect(a.options.warm.max).toBe(64);
+  expect(b.options.warm.max).toBe(16); // the env ceiling wins
+  expect(off.options.warm).toBeNull();
+  applyWarmCap(0);
   expect(a.options.warm.max).toBe(0);
   expect(b.options.warm.max).toBe(0);
-  expect(off.options.warm).toBeNull();
-  applyWarmCap([a], 9999);
-  expect(a.options.warm.max).toBe(WARM_MAX);
-  applyWarmCap([a], 64.7);
-  expect(a.options.warm.max).toBe(64);
-  applyWarmCap([a], NaN);
-  expect(a.options.warm.max).toBe(WARM_DEFAULT);
+  applyWarmCap(40.9);
+  expect(a.options.warm.max).toBe(40);
+  applyWarmCap(NaN); // an unreadable config value closes it rather than opening it
+  expect(a.options.warm.max).toBe(0);
 });
