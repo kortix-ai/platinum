@@ -26,6 +26,7 @@ import { cfgBool, K } from '../config';
 import { refOf, type CommitRecord } from './commits';
 import type { CommitRef } from './format';
 import { VOL_V_ASYNC_INDEX } from './meta';
+import { volumeFormat } from './service';
 
 export const VOL_INDEX_OP = 'volume.index';
 /** A commit the writing host has not indexed after this long is the reconciler's. */
@@ -36,13 +37,13 @@ export const ON_DEMAND_EVERY_MS = 2 * 60_000;
 const PER_PASS = 50;
 
 /** A host that can build the index: ready, vol_v >= 12, on the volume's object store. Its gateway first. */
-async function indexHost(volumeId: string): Promise<{ id: string } | null> {
-  const [v] = await db.select({ fp: volumes.storageConfigFingerprint, gw: volumes.gatewayHostId }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+async function indexHost(volumeId: string): Promise<{ id: string; format: number } | null> {
+  const [v] = await db.select({ fp: volumes.storageConfigFingerprint, gw: volumes.gatewayHostId, volFormat: volumes.volFormat }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
   if (!v?.fp) return null;
   const rows = await db.select({ id: hosts.id }).from(hosts)
     .where(and(eq(hosts.state, 'ready'), gte(hosts.volV, VOL_V_ASYNC_INDEX), eq(hosts.volConfigFingerprint, v.fp)))
     .orderBy(sql`${hosts.id} = ${v.gw ?? ''} DESC`, sql`random()`).limit(1);
-  return rows[0] ?? null;
+  return rows[0] ? { id: rows[0].id, format: volumeFormat(v) } : null;
 }
 
 /**
@@ -88,7 +89,7 @@ export async function kickIndex(c: Pick<CommitRecord, 'id' | 'volumeId' | 'orgId
   const { enqueueHostCommand } = await import('../hostCommandPolicy');
   const id = await enqueueHostCommand({
     hostId: host.id, sandboxId: null, op: VOL_INDEX_OP,
-    payload: { orgId: c.orgId, volumeId: c.volumeId, commit: refOf(c as CommitRecord), l2: cfgBool(K.VOL_L2_ENABLED), ...(base ? { base } : {}) },
+    payload: { orgId: c.orgId, volumeId: c.volumeId, commit: refOf(c as CommitRecord), l2: cfgBool(K.VOL_L2_ENABLED), format: host.format, ...(base ? { base } : {}) },
   } as any);
   return id ?? null;
 }

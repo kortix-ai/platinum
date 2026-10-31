@@ -276,12 +276,14 @@ dbTest('volume.index names the newest live indexed commit of the same volume, ma
   const { commitById } = await import('./commits');
   const { hostCommitIndexed } = await import('./hostApi');
   const v = await volume('/');
+  await pg`UPDATE volumes SET vol_format = NULL WHERE id = ${v.id}`; // legacy rows are format 1
   const p1 = await hostCommit(v, v.b, true);
   const other = await volume('/'); // another volume's indexed commit, made after p1
   const c1 = (await commitById(p1.id))!;
   expect(await kickIndex(c1, { onDemand: true })).toBeTruthy();
   const [cmd] = await pg`SELECT payload FROM host_commands WHERE op = 'volume.index' AND payload->>'volumeId' = ${v.id}`;
   expect(cmd!.payload.base).toEqual({ commitId: v.b, imageSha: sha('1'), indexSha: sha('2'), sizeBytes: 1073741824 });
+  expect(cmd!.payload.format).toBe(1);
   // An indexed commit made after it is not its base.
   const p2 = await hostCommit(v, p1.id, true, hostId, { imageSha: sha('c') });
   expect((await hostCommitIndexed(hostId, p2.id, { volumeId: v.id, indexSha: sha('9') })).status).toBe(200);
@@ -302,6 +304,11 @@ dbTest('volume.index names the newest live indexed commit of the same volume, ma
   const p3 = await hostCommit(v, p2.id, true, hostId, { imageSha: sha('d') });
   await pg`UPDATE volume_commits SET created_at = now() + interval '2 minutes' WHERE id = ${p3.id}`;
   expect((await indexBase({ id: p3.id, volumeId: v.id }))?.commitId).toBe(p2.id);
+  // The actual volume's format must reach vold's conservative fallback.
+  await pg`UPDATE volumes SET vol_format = 2 WHERE id = ${v.id}`;
+  expect(await kickIndex((await commitById(p3.id))!, { onDemand: true })).toBeTruthy();
+  const [chunkedCmd] = await pg`SELECT payload FROM host_commands WHERE op = 'volume.index' AND payload->'commit'->>'commitId' = ${p3.id}`;
+  expect(chunkedCmd!.payload.format).toBe(2);
 });
 
 dbTest('a late index built from a base that is no longer live is refused (index_base_gone); without a base it lands as before', async () => {
