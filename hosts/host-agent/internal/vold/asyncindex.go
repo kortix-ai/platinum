@@ -266,11 +266,15 @@ func (q *indexQueue) next(now time.Time) (*indexJob, []*indexJob) {
 		if j.Explicit {
 			// A reader waits on this commit: it goes alone, first.
 			q.jobs[pick] = append(append([]*indexJob{j}, js[:i]...), js[i+1:]...)
-			return j, q.jobs[pick][:1]
+			job := *j
+			return &job, q.jobs[pick][:1]
 		}
 	}
 	if len(js) <= indexBehindMax {
-		return js[0], js[:1]
+		// The queued job can receive an on-demand base while this build
+		// runs. Keep the worker's input immutable after releasing q.mu.
+		job := *js[0]
+		return &job, js[:1]
 	}
 	// Fold: one index for the newest, from the oldest's parent, over every
 	// job's extents. A break in the chain (a job whose parent is not the

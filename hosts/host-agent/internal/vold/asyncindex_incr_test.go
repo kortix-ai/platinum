@@ -8,7 +8,9 @@ import (
 	"os"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // The late index deltas from an indexed commit of the same volume whenever
@@ -60,6 +62,66 @@ func lastBuild(t *testing.T, idx *lateIndex) IndexReq {
 }
 
 func unit(off int64) Extent { return Extent{Off: off, Len: UnitSize} }
+
+// An on-demand kick can add a base to an already queued job while its
+// worker is selecting a base. The worker keeps the snapshot it selected;
+// the queued job keeps the new base for a retry.
+func TestIndexActiveJobKeepsBaseSnapshot(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		t.Run(map[bool]string{false: "queued", true: "explicit"}[explicit], func(t *testing.T) {
+			m, _, _, _ := newAsyncMount(t)
+			ref := commitAt(t, m, BlockSize, 'x')
+			q := m.d.idxQ()
+			q.mu.Lock()
+			q.jobs["vol_fast"][0].Full = true // no usable dirty extent chain
+			q.mu.Unlock()
+			if explicit {
+				if _, err := m.d.IndexCommit(IndexCommitReq{OrgID: "org", VolumeID: "vol_fast", Commit: ref}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			job, _ := q.next(time.Now())
+			if job == nil || job.Base != nil {
+				t.Fatal("no selected job without a base")
+			}
+			started, stop := make(chan struct{}), make(chan struct{})
+			var changed atomic.Bool
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				close(started)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						if job.Base != nil {
+							changed.Store(true)
+						}
+					}
+				}
+			}()
+			<-started
+			base := CommitRef{CommitID: "vc_base", ImageSha: "image", IndexSha: "index", SizeBytes: 8 * BlockSize}
+			_, err := m.d.IndexCommit(IndexCommitReq{OrgID: "org", VolumeID: "vol_fast", Commit: ref, Base: &base})
+			close(stop)
+			wg.Wait()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changed.Load() || job.Base != nil {
+				t.Fatal("the kick changed the active worker's base snapshot")
+			}
+			q.mu.Lock()
+			queuedBase := q.jobs["vol_fast"][0].Base
+			q.mu.Unlock()
+			if queuedBase == nil || *queuedBase != base {
+				t.Fatal("the queued job lost the base supplied for its retry")
+			}
+		})
+	}
+}
 
 // A restart used to lose the chain: the next commit's parent was indexed,
 // but only the process that indexed it knew, so its index walked the whole
