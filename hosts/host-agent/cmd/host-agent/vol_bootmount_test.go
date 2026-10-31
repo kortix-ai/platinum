@@ -180,3 +180,36 @@ func TestVolBootPullTargetsAreGitModeMounts(t *testing.T) {
 		t.Fatalf("pull targets %v, want %v", ids, want)
 	}
 }
+
+// The reports of a boot's mounts are independent, so they overlap: a boot with
+// three mounts whose reports each take 80 ms waits ~80 ms for them, not 240,
+// and still returns only after every report has landed.
+func TestVolAfterBootReportsEveryMountAtOnce(t *testing.T) {
+	g := withFakeBootGuest(t, nil)
+	inner := volReportFn
+	volReportFn = func(ctx context.Context, mountID string, r vold.MountReport) error {
+		time.Sleep(80 * time.Millisecond)
+		return inner(ctx, mountID, r)
+	}
+	stageBootDisks("sbx_par", "/a", "/b", "/c")
+	t0 := time.Now()
+	if refused := volAfterBoot(context.Background(), "sbx_par", volBootFailCreate); refused != nil {
+		t.Fatalf("refused: %v", refused)
+	}
+	took := time.Since(t0)
+	g.mu.Lock()
+	n := len(g.reports)
+	states := []string{g.reports["vm_a"].State, g.reports["vm_b"].State, g.reports["vm_c"].State}
+	g.mu.Unlock()
+	if n != 3 {
+		t.Fatalf("got %d reports before volAfterBoot returned, want 3", n)
+	}
+	for _, s := range states {
+		if s != "mounted" {
+			t.Fatalf("report states %v, want all mounted", states)
+		}
+	}
+	if took > 200*time.Millisecond {
+		t.Fatalf("three 80 ms reports took %v: they ran one after another", took)
+	}
+}

@@ -424,6 +424,19 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 				disks: disks, mountFailed: true}
 		}
 	}
+	// Every report is its own mount's state, so they go to the control plane at
+	// once rather than one round trip after another: a Kortix create with two
+	// mounts spent ~50 ms per report in sequence before it could finish (prod
+	// .121 2026-10-31: report=65ms report=49ms). The boot still returns only
+	// once every report has landed.
+	var reports sync.WaitGroup
+	report := func(id string, r vold.MountReport) {
+		reports.Add(1)
+		go func() {
+			defer reports.Done()
+			volReport(sandboxID, id, r)
+		}()
+	}
 	for i, d := range disks {
 		r := vold.MountReport{State: "mounted", Generation: d.Mount.Generation, MountedCommitID: d.Mount.Commit.CommitID,
 			BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
@@ -443,8 +456,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 			// guest is up (sandbox.resize_boot).
 			r.GuestCaps = caps
 		}
-		volReport(sandboxID, d.Mount.MountID, r)
-		steps.mark("report")
+		report(d.Mount.MountID, r)
 	}
 	for i, a := range shares {
 		r := vold.MountReport{State: "mounted"}
@@ -461,8 +473,10 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 		if cerr == nil {
 			r.GuestCaps = caps
 		}
-		volReport(sandboxID, a.AttachmentID, r)
+		report(a.AttachmentID, r)
 	}
+	reports.Wait()
+	steps.mark("report")
 	return refused
 }
 
