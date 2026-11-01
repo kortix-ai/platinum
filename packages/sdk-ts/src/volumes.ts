@@ -308,6 +308,10 @@ const BLOCK_TIMEOUT_MIN_MS = 60_000;
 const BLOCK_TIMEOUT_MAX_MS = 300_000;
 const TEMP_HEARTBEAT_MS = 30_000;
 const LONG_CALL_MS = 180_000;
+/** How long `SandboxVolume.commit()` waits, in all, for a commit still running. */
+const COMMIT_WAIT_BUDGET_MS = 15 * 60_000;
+/** Seconds one commit request asks the server to wait before it answers 202 (the server caps it). */
+const COMMIT_POLL_WAIT_S = 20;
 
 const VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const VOLUME_ID = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -1362,16 +1366,37 @@ export class SandboxVolume {
 
   /**
    * Commit this mount's changes now and wait until they are durable in S3
-   * (and merged, when another writer got there first). `commit_failed` is
-   * retried a few times before it is thrown. A read-only mount throws
-   * `ReadOnlyMountError`.
+   * (and merged, when another writer got there first). A commit still
+   * running is polled until it lands, for up to `timeoutMs` (default 15 min)
+   * in all; past that a `PlatinumTimeoutError` names its `command_id`, and the
+   * commit carries on. `commit_failed` is retried a few times before it is
+   * thrown. A read-only mount throws `ReadOnlyMountError`.
    */
-  commit(): Promise<CommitResult>;
+  commit(opts?: { timeoutMs?: number }): Promise<CommitResult>;
   commit(opts: { wait: false }): Promise<{ command_id: string }>;
-  commit(opts?: { wait?: boolean }): Promise<CommitResult | { command_id: string }>;
-  async commit(opts?: { wait?: boolean }): Promise<CommitResult | { command_id: string }> {
-    const wait = opts?.wait ?? true;
-    return withCommitRetry(() => this.client.request('POST', `${this.base}/commit`, { wait }, { timeoutMs: LONG_CALL_MS }));
+  commit(opts?: { wait?: boolean; timeoutMs?: number }): Promise<CommitResult | { command_id: string }>;
+  async commit(opts?: { wait?: boolean; timeoutMs?: number }): Promise<CommitResult | { command_id: string }> {
+    const path = `${this.base}/commit`;
+    if (opts?.wait === false) return withCommitRetry(() => this.client.request('POST', path, { wait: false }, { timeoutMs: LONG_CALL_MS }));
+    const deadline = Date.now() + (opts?.timeoutMs ?? COMMIT_WAIT_BUDGET_MS);
+    // A 202 is the commit still running: ask again by its id. A retry after a
+    // commit_failed starts over without one (the server joins any commit
+    // still in flight on this mount, so a resend never doubles the work).
+    return withCommitRetry(async () => {
+      let commandId: string | undefined;
+      for (;;) {
+        const left = deadline - Date.now();
+        if (left <= 0) {
+          throw new PlatinumTimeoutError({ command_id: commandId }, `POST ${path}: the commit is still running after the caller's timeout (command ${commandId}); it continues on the host`);
+        }
+        const waitS = Math.max(1, Math.min(COMMIT_POLL_WAIT_S, Math.floor(left / 1000)));
+        const res = await this.client.request<Response>('POST', path, commandId ? { wait: true, command_id: commandId } : { wait: true },
+          { timeoutMs: LONG_CALL_MS, rawResponse: true, headers: { prefer: `respond-async, wait=${waitS}` } });
+        const body = await res.json() as CommitResult & { command_id?: string };
+        if (res.status !== 202) return body;
+        commandId = body.command_id ?? commandId;
+      }
+    });
   }
 
   /** Commit pending changes, then switch the mount to the latest head.
