@@ -201,23 +201,28 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	)
 	seen := make(map[Sha]bool, len(m.Blocks))
 	// pick turns image blocks into the distinct non-zero blocks not yet
-	// taken by an earlier phase.
-	pick := func(blks []int64) []Sha {
-		var out []Sha
+	// taken by an earlier phase (with the first block each is at: a format
+	// 3 image reads it through that block's pack).
+	type pickedBlock struct {
+		sha Sha
+		blk int64
+	}
+	pick := func(blks []int64) []pickedBlock {
+		var out []pickedBlock
 		for _, blk := range blks {
 			if blk < 0 || blk >= int64(len(m.Blocks)) {
 				continue
 			}
 			if s := m.Blocks[blk]; !s.IsZero() && !seen[s] {
 				seen[s] = true
-				out = append(out, s)
+				out = append(out, pickedBlock{s, blk})
 			}
 		}
 		return out
 	}
 	// run fetches order with prewarmParallel workers and returns once every
 	// block is local, failed or skipped. It reports whether all are local.
-	run := func(order []Sha) bool {
+	run := func(order []pickedBlock) bool {
 		var next, done atomic.Int64
 		var wg sync.WaitGroup
 		for w := 0; w < min(max(1, prewarmParallel), max(1, len(order))); w++ {
@@ -229,7 +234,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 					if i >= int64(len(order)) {
 						return
 					}
-					h := order[i].String()
+					h := order[i].sha.String()
 					if d.l1.Has(req.OrgID, h) {
 						local.Add(1)
 						done.Add(1)
@@ -240,7 +245,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 						skip.Add(1)
 						continue
 					}
-					raw, err := d.l1.Ensure(lctx, req.OrgID, h, func(c context.Context) ([]byte, error) {
+					raw, err := d.ensureAt(lctx, req.OrgID, m, order[i].blk, order[i].sha, req.L2, req.Format, func(c context.Context) ([]byte, error) {
 						b, err := d.fetch(c, req.OrgID, h, req.L2)
 						if err != nil && !req.L2 && errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
 							// A fast-acked block is on the L2 before it is in S3.

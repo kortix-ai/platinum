@@ -96,6 +96,9 @@ func newRefreshRig(t *testing.T) *refreshRig {
 func (r *refreshRig) age(d time.Duration) {
 	r.t.Helper()
 	r.store.setMTime(r.chunkKey, time.Now().Add(-d))
+	// The object only got older because time passed, and it passed for this
+	// host's record of having written it too.
+	elapseKnownChunks(r.t, d)
 }
 
 // dedupUpload runs the second upload — the one that HEAD-hits — and returns the

@@ -78,6 +78,7 @@ func New(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("s3: transport: %w", err)
 	}
 	tr.MaxIdleConnsPerHost = 256
+	tr.DialContext = DialContext
 	mc, err := minio.New(endpoint, &minio.Options{
 		Creds:     credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
 		Secure:    secure,

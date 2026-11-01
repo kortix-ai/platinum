@@ -5,12 +5,13 @@
 
 import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
+import { startQuery } from '../db/startQuery';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
-import { resolveRef, resolveVolume, LIVE_MOUNT_STATES, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
+import { resolveRef, resolveVolume, LIVE_MOUNT_STATES, volumeFormat, VOL_FORMAT_CHUNKED, VOL_FORMAT_PACKED } from './service';
 import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import type { CommitRef } from './format';
@@ -231,7 +232,7 @@ export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, su
   const { ensureGateway } = await import('./gateway');
   const { enqueueHostCommand } = await import('../hostCommandPolicy');
   const { wakeHost } = await import('../commandWake');
-  const gw = await ensureGateway(vol);
+  const gw = await ensureGateway(vol, false); // the derivation is a host command
   // One derivation per (commit, subPath). Every mount of that folder asks at
   // once after a new head (and each host retries while it is derived), and a
   // look-then-enqueue without the lock let two callers both enqueue. The two
@@ -350,14 +351,14 @@ export async function assertNothingMovesHead(vol: { id: string; name: string }, 
   // (dispatch parks it again, retry refuses it), so it does not count.
   // Both reads go out together (neither depends on the other) and are judged
   // in order: one round trip, inside every exclusive create and attach.
-  const jobsQ = ex.execute(sql`
+  const jobsQ = startQuery(ex.execute(sql`
     SELECT count(*) FILTER (WHERE j.state IN ('pending', 'running'))::int AS queued,
            count(*) FILTER (WHERE j.state = 'failed' AND j.superseded_at IS NULL AND ${mergeInputsLive(sql`j`)})::int AS parked
       FROM volume_merge_jobs j WHERE j.volume_id = ${vol.id} AND j.state IN ('pending', 'running', 'failed')
-  `) as Promise<Array<{ queued: number; parked: number }>>;
-  const replicaQ = ex.execute(sql`
+  `) as Promise<Array<{ queued: number; parked: number }>>);
+  const replicaQ = startQuery(ex.execute(sql`
     SELECT id, state FROM volume_node_replicas WHERE volume_id = ${vol.id} AND closed_at IS NULL LIMIT 1
-  `) as Promise<Array<{ id: string; state: string }>>;
+  `) as Promise<Array<{ id: string; state: string }>>);
   replicaQ.catch(() => {}); // judged below, unless the job count refuses first
   const [jobs] = await jobsQ;
   if (Number(jobs?.queued ?? 0) > 0) {
@@ -436,10 +437,11 @@ async function prepareOne(
   vol = (await resolveVolume(orgId, s.volume)) ?? vol;
   mark('pm_departing');
   if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
-  // Without a sub_path the head read here is the one mounted: it goes out
-  // with the checks rather than after them (a refusal still wins).
-  const headP = s.subdir ? null : commitById(vol.headCommitId);
-  headP?.catch(() => {});
+  // Without a subdir the head is the one just read: its commit row goes out
+  // with the checks (a read, judged after them), one round trip fewer. A
+  // subdir may make a new head (ensureDir), so its read waits for that.
+  const headRead = s.subdir ? null : commitById(vol.headCommitId);
+  headRead?.catch(() => {});
   await assertMountableBeside(vol, s.exclusive === true, db, { refuseRootUse: true });
   mark('pm_checks');
   if (s.subdir) {
@@ -447,7 +449,7 @@ async function prepareOne(
     vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs });
     mark('pm_dir');
   }
-  const head = await (headP ?? commitById(vol.headCommitId!));
+  const head = headRead ? await headRead : await commitById(vol.headCommitId!);
   if (!head) throw new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`);
   mark('pm_head');
   let commit: CommitRef = refOf(head);
@@ -1075,7 +1077,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
   if (format >= VOL_FORMAT_CHUNKED && !root) {
-    policy.format = VOL_FORMAT_CHUNKED;
+    policy.format = format >= VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
     policy.writeBehind = false;
     policy.fastAck = false;
   }
@@ -1092,7 +1094,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   // mount) never merges, so nothing about its save needs the index, and its
   // RPO is enforced. Never a chunked mount (its blocks are cut along the
   // files the index names).
-  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && policy.format !== VOL_FORMAT_CHUNKED) {
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && policy.format === undefined) {
     if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
     if (volRpoEnabled(orgId)) {
       const lim = volRpoLimits();
@@ -1273,7 +1275,11 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       continue;
     }
     if (op === 'sandbox.create') {
-      const c = row.mountedCommitId ? await commitById(row.mountedCommitId, ex) : null;
+      // A create's mount opens at the head it was prepared on, almost always
+      // still the head read above with the volume: a read per mount here was
+      // a round trip each, one after another, inside the create's transaction.
+      const c = !row.mountedCommitId ? null
+        : vinfo?.head?.id === row.mountedCommitId ? vinfo.head : await commitById(row.mountedCommitId, ex);
       if (!c) continue;
       const ref = row.subPath ? await subimageOf(row.volumeId, c.id, row.subPath, ex) : refOf(c);
       if (ref) { out.push(volMountPayload(row, ref, volV, mode, format)); privateDisks++; }
@@ -1707,6 +1713,7 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
       .returning({ id: volumeMounts.id, volumeId: volumeMounts.volumeId, replicaId: volumeMounts.replicaId });
     // A node replica whose last attachment this was closes (final commit).
     await releaseReplicasOf(changed);
+    reapOwnedNow(changed.map((r) => r.volumeId));
   }
   // A drive mount reports itself mounted while the sandbox is still
   // starting, so that report's catch-up finds no running sandbox and the
@@ -1715,6 +1722,20 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
   for (const r of changed) notifyVol(mountKey(r.id));
   // A mount waiting on this writer to leave (waitForDepartingWriters) looks again.
   for (const v of new Set(changed.map((r) => r.volumeId))) notifyVol(headKey(v));
+}
+
+/**
+ * Delete the volumes among these that belonged to a sandbox now gone and that
+ * nothing mounts any more (rootVolume.ts reapRootVolumes, the same checks and
+ * the same delete as the minute reaper). In the background: the host's report
+ * or completion that ended the mount does not wait on it, and a failure is
+ * left to the minute reaper.
+ */
+function reapOwnedNow(volumeIds: string[]): void {
+  const ids = [...new Set(volumeIds)];
+  if (!ids.length) return;
+  void import('./rootVolume').then((r) => r.reapRootVolumes({ volumeIds: ids }))
+    .catch((e) => console.warn(`[rootvol] reap of ${ids.join(',')}: ${e?.message ?? e}`));
 }
 
 /**
@@ -1909,6 +1930,9 @@ export async function reportMount(hostId: string, mountId: string, r: {
   notifyVol(mountKey(mountId));
   if (r.mountedCommitId) notifyVol(appliedKey(row.m.volumeId));
   if (state !== 'mounted') notifyVol(headKey(row.m.volumeId));
+  // The last mount of a deleted sandbox's own volume (its root fork) ended:
+  // the volume goes now, not at the next reaper pass.
+  if (row.sbxDeleted && (state === 'unmounted' || state === 'failed')) reapOwnedNow([row.m.volumeId]);
   // A drive mount that comes up behind head (a memory resume shows the
   // commit it stopped at) catches up now, not at the next head move.
   else void import('./driveSync').then((d) => d.scheduleMountSync(mountId));

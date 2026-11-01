@@ -917,7 +917,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: { volume: { type: 'string' }, read_only: { type: 'boolean' }, subdir: { type: 'string' }, ref: { type: 'string', description: 'Read-only mounts only: a tag or commit id to serve instead of the head.' }, mount_path: { type: 'string', description: 'The mount path, when {mount} is not one.' }, share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.' }, share_fallback: { type: 'string', enum: ['refuse', 'private'], description: 'What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.' } },
     required: ['volume'],
   },
-  'POST /v1/sandboxes/{id}/volumes/{mount}/commit': { type: 'object', properties: { wait: { type: 'boolean', default: true } } },
+  'POST /v1/sandboxes/{id}/volumes/{mount}/commit': { type: 'object', properties: { wait: { type: 'boolean', default: true }, command_id: { type: 'string', description: 'Poll a commit this mount already started (the command_id of its 202) instead of starting one.' } } },
   'POST /v1/sandboxes/{id}/volumes/{mount}/pull': { type: 'object', properties: {} },
   'POST /v1/sandboxes/{id}/clone': {
     type: 'object',
@@ -1530,7 +1530,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/commit': {
     '200': ref('CommitResult'),
-    '202': { type: 'object', properties: { command_id: { type: 'string' } }, required: ['command_id'] },
+    '202': { type: 'object', description: 'The commit is still running (or wait was false): POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others get the retryable 503 commit_failed.', properties: { command_id: { type: 'string' }, state: { type: 'string', enum: ['running'] } }, required: ['command_id'] },
     '409': ref('ApiError'), '503': ref('ApiError'),
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/pull': {

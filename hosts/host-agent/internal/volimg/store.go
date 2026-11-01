@@ -411,15 +411,25 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	fetch := func(hedge bool) {
-		if hedge {
-			defer s.endHedge()
-		} else {
+		held := hedge // startHedge already admitted the hedge
+		if !hedge {
 			if err := s.acquire(cctx); err != nil {
 				ch <- res{nil, err}
 				return
 			}
-			defer s.release()
+			held = true
 		}
+		release := func() {
+			if held {
+				if hedge {
+					s.endHedge()
+				} else {
+					s.release()
+				}
+				held = false
+			}
+		}
+		defer release()
 		rctx, rcancel := context.WithCancel(cctx)
 		defer rcancel()
 		var stalled atomic.Bool
@@ -429,7 +439,7 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 			wd = time.AfterFunc(getStallAfter(0), func() { stalled.Store(true); rcancel() })
 			defer wd.Stop()
 		}
-		b, err := func() ([]byte, error) {
+		read := func() ([]byte, error) {
 			var obj io.ReadCloser
 			if n >= 0 {
 				// A ranged read goes through Core, which sends the Range as
@@ -469,7 +479,44 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 					return nil, rerr
 				}
 			}
-		}()
+		}
+		var b []byte
+		var err error
+		for attempt := 0; ; attempt++ {
+			b, err = read()
+			// MinIO treats a response-header timeout as a context deadline
+			// and does not retry it. On the last, long round, resend only
+			// while this round still has time; never reset its deadline.
+			// Earlier rounds use their existing stall watchdog instead.
+			if cut || attempt >= 4 || !errors.Is(err, context.DeadlineExceeded) || rctx.Err() != nil {
+				break
+			}
+			release() // do not hold a scarce request slot during backoff
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-rctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				err = rctx.Err()
+			}
+			if rctx.Err() != nil {
+				break
+			}
+			if hedge {
+				if !s.startHedge() {
+					break
+				}
+			} else if aerr := s.acquire(rctx); aerr != nil {
+				err = aerr
+				break
+			}
+			held = true
+		}
 		if err != nil && stalled.Load() && cctx.Err() == nil {
 			err = fmt.Errorf("%w after %s: %v", errGetStalled, time.Since(start).Round(time.Millisecond), err)
 		}

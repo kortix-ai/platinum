@@ -2944,6 +2944,9 @@ func handle(ctx context.Context, c hostCommand) {
 				// These aren't helped by a relaunch on the same inputs; fail now.
 				break
 			}
+			// The root disk is the guest's from the launch: its report goes
+			// out now, beside the boot, not after it.
+			volReportRootWhileBooting(p.SandboxID)
 			// Templates already present across an agent upgrade never pass through
 			// post-materialize compaction. The first create is the demand signal:
 			// enqueue after its clone so the measured ~4.9 s rewrite never delays

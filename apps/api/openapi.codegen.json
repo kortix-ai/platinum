@@ -7851,6 +7851,10 @@
                   "wait": {
                     "type": "boolean",
                     "default": true
+                  },
+                  "command_id": {
+                    "type": "string",
+                    "description": "Poll a commit this mount already started (the command_id of its 202) instead of starting one."
                   }
                 }
               }
@@ -7879,9 +7883,16 @@
               "application/json": {
                 "schema": {
                   "type": "object",
+                  "description": "The commit is still running (or wait was false): POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others get the retryable 503 commit_failed.",
                   "properties": {
                     "command_id": {
                       "type": "string"
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "running"
+                      ]
                     }
                   },
                   "required": [

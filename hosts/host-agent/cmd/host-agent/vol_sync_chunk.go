@@ -635,21 +635,18 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		}
 	}
 
+	stageErrors := make([]string, len(items))
 	batched := g.batchStage && volStageBatchable(items)
 	if batched {
 		// One call stages the whole chunk, owner, mode and mtime included
-		// (a guest agent with vol1.stage). A file it could not stage is
-		// missing from prepStaged's answer below, so it is kept back.
+		// (a guest agent with vol1.stage). Any failed metadata blocks the
+		// chunk so the sync cannot report head applied without that file.
 		res, err := g.stageFiles(ctx, abs, items, read)
 		if err != nil {
 			cleanup(true, abs)
 			return n, err
 		}
-		for i, e := range res {
-			if e != "" {
-				log.Printf("[host-agent] %s: stage %s: %s (kept back)", mi.MountID, items[i].path, e)
-			}
-		}
+		stageErrors = res
 	} else {
 		// Stage, a few at a time: each is one round trip to the guest agent.
 		errs := make([]error, len(items))
@@ -661,7 +658,17 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 			go func() {
 				defer func() { <-sem; wg.Done() }()
 				e := items[i].e
-				errs[i] = g.stageAt(ctx, tmps[i], e, func(w io.Writer) error { return read(e, w) })
+				if g.batchStage {
+					// Large files still use native metadata, one streamed file
+					// per call, without widening the small-file batch limits.
+					var res []string
+					res, errs[i] = g.stageFiles(ctx, abs[i:i+1], items[i:i+1], read)
+					if errs[i] == nil {
+						stageErrors[i] = res[0]
+					}
+				} else {
+					errs[i] = g.stageAt(ctx, tmps[i], e, func(w io.Writer) error { return read(e, w) })
+				}
 			}()
 		}
 		wg.Wait()
@@ -672,7 +679,13 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 			}
 		}
 	}
-	ids, err := g.prepStaged(ctx, abs, items, batched)
+	for i, e := range stageErrors {
+		if e != "" {
+			cleanup(false, abs)
+			return n, fmt.Errorf("sync: stage %s: %s", items[i].path, e)
+		}
+	}
+	ids, err := g.prepStaged(ctx, abs, items, g.batchStage)
 	if err != nil {
 		cleanup(false, abs)
 		return n, err
@@ -942,12 +955,13 @@ exit 0`
 // returns each one's stat line (the guarded batch's format), by
 // guest-absolute path. A file missing from the answer did not stage.
 //
-// metaDone: stage_files already set owner, mode and mtime; only the stat runs.
+// metaDone: stage_files already set owner, mode and nonzero mtime. Epoch
+// zero still needs touch: the native verb treats zero as an omitted mtime.
 func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volStageItem, metaDone bool) (map[string]string, error) {
 	args := []string{"sh", "-c", volPrepScript, "sh"}
 	for i, it := range items {
-		if metaDone {
-			break
+		if metaDone && it.e.MtimeNs != 0 {
+			continue
 		}
 		sparse := "0"
 		var data uint64
@@ -988,6 +1002,22 @@ func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volSta
 			continue // a path with a newline in it: that file is kept back
 		}
 		out[f[4]] = strings.Join(f[:4], "|")
+	}
+	if metaDone {
+		for i, it := range items {
+			raw, ok := out[abs[i]]
+			if !ok {
+				return nil, fmt.Errorf("guest sync prep %s: staged file stat missing", it.path)
+			}
+			if _, _, _, ok := volParseStatLine(raw); !ok {
+				return nil, fmt.Errorf("guest sync prep %s: invalid staged file stat", it.path)
+			}
+			f := strings.SplitN(raw, "|", 4)
+			mt, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
+			if err != nil || mt.UnixNano() != it.e.MtimeNs {
+				return nil, fmt.Errorf("guest sync prep %s: mtime does not match head", it.path)
+			}
+		}
 	}
 	return out, nil
 }
