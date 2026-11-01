@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -707,7 +708,8 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		return hImg, nil
 	}
 
-	// 3/4. Apply: deletes deepest first, then writes shallowest first.
+	// 3/4. Apply: writes (folders shallowest first, files oldest first),
+	// then deletes deepest first (volSyncLateDels).
 
 	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: sh.step}
 	g.noReplace = volGuestNoReplace(ctx, sandboxID)
@@ -824,9 +826,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// Files are removed and replaced by one guarded batch per sync (see
 	// volGuardedOps): each op re-checks the path right before it acts, so a
 	// write the guest makes meanwhile is never thrown away.
-	// A git directory's removals wait for every write of the pass (see
-	// volSyncGitDels).
-	dels, gitDels := volSyncGitDels(dels)
+	// Removals wait for every write of the pass, but those that clear the
+	// way for one (see volSyncLateDels).
+	dels, lateDels := volSyncLateDels(dels, writes)
 	// Held from the removals through their records as head's.
 	remove := func(dels []volimg.Change) error {
 		if len(dels) > 0 {
@@ -1069,7 +1071,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		volPlaced(ctx, c, mountID, mi.Generation, links)
 	}
 	sh.off()
-	volSyncGitFirst(staged)
+	volSyncStageOrder(staged)
 	for i := 0; i < len(staged); {
 		if i > 0 && (time.Since(start) > volSyncBudget || volMountOpWanted(mountID)) {
 			partial = true
@@ -1116,12 +1118,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, err
 		}
 	}
-	// A git directory's removals, once every write is in: a pass cut short
-	// leaves them to the next one (the mount still holds them, so its diff
-	// still has them).
-	if !partial && len(gitDels) > 0 {
+	// The removals, once every write is in: a pass cut short leaves them to
+	// the next one (the mount still holds them, so its diff still has them).
+	if !partial && len(lateDels) > 0 {
 		yield()
-		if err := remove(gitDels); err != nil {
+		if err := remove(lateDels); err != nil {
 			return nil, err
 		}
 	}
@@ -1352,9 +1353,11 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		}
 	}
 
-	// Deletes deepest first, then directories shallowest first (batch 1);
-	// files are staged into the directories that now exist, then renamed
-	// into place with the symlinks and the SQLite databases (batch 2).
+	// Directories shallowest first, with the deletes that clear the way for
+	// a write (batch 1); files are staged into the directories that now
+	// exist, then renamed into place oldest first with the symlinks and the
+	// SQLite databases (batch 2); then the other deletes, deepest first
+	// (batch 3; see volSyncLateDels).
 	// A database and its sidecars are one "sqlite" op (volViewSQLite),
 	// never a file each: a database beside the other version's -wal or
 	// -journal is a corrupt one. A database head removes goes before the
@@ -1376,7 +1379,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	}
 	sort.SliceStable(dels, func(i, j int) bool { return volimg.Depth(dels[i].Path) > volimg.Depth(dels[j].Path) })
 	sort.SliceStable(writes, func(i, j int) bool { return volimg.Depth(writes[i].Path) < volimg.Depth(writes[j].Path) })
-	var first, second []volApplyOp
+	var first, second, third []volApplyOp
 	var files []*volimg.Entry
 	var x, sx *volimg.ImageMap
 	headImg := func() (*volimg.ImageMap, error) {
@@ -1440,8 +1443,12 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	for _, f := range famGone {
 		first = append(first, volApplyOp{Op: "sqlite", Path: f.key})
 	}
-	for _, ch := range dels {
+	clearing, lateDels := volSyncLateDels(dels, writes)
+	for _, ch := range clearing {
 		first = append(first, volApplyOp{Op: "rm", Path: ch.Path})
+	}
+	for _, ch := range lateDels {
+		third = append(third, volApplyOp{Op: "rm", Path: ch.Path})
 	}
 	for _, ch := range writes {
 		e := ch.M
@@ -1486,6 +1493,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	// has it (volViewOwed).
 	logWrote, untrack := volLogTrackExact(mountID)
 	defer untrack()
+	slices.SortStableFunc(files, func(a, b *volimg.Entry) int { return cmp.Compare(a.MtimeNs, b.MtimeNs) })
 	for i, e := range files {
 		if i > 0 && i%volViewYieldEvery == 0 {
 			volFileGateYield(mountID)
@@ -1530,12 +1538,15 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		dropStaged()
 		return nil, fmt.Errorf("sync: %w", err)
 	}
+	if err := apply(third); err != nil {
+		return nil, fmt.Errorf("sync: %w", err)
+	}
 	steps.mark("apply")
 	if failed > 0 {
 		// The view stays at what it showed, part way to head (Toward): the
 		// next sync diffs from there and writes every change again, and
 		// every path this one may have changed.
-		return nil, fmt.Errorf("sync: %d of %d changes could not be applied to the read-only view", failed, len(first)+len(second))
+		return nil, fmt.Errorf("sync: %d of %d changes could not be applied to the read-only view", failed, len(first)+len(second)+len(third))
 	}
 	if err := c.SetMounted(ctx, mountID, mi.Generation, h); err != nil {
 		return nil, fmt.Errorf("sync: record the view's commit: %w", err)
@@ -2317,31 +2328,46 @@ func volGoneDirs(writes []volimg.Change, locals map[string]volLocal) map[string]
 	return gone
 }
 
-// volSyncGitDels splits head's removals into those in a git directory and
-// the rest. A git directory's are applied after every write of the pass, and
-// not at all in a pass cut short: git writes objects before the refs that
-// name them and prunes only after, and a sync must keep that order. A gc on
-// the writer packs its loose objects into a new pack and removes them; a
-// sync that removed them first, then ran out of budget before the new pack
-// (writes go shallowest first across the whole volume, behind thousands of
-// other files) left the repo on that mount with refs and no objects for
-// minutes ("missing blob" from every git command).
-func volSyncGitDels(dels []volimg.Change) (rest, git []volimg.Change) {
-	for _, ch := range dels {
-		if volInGitDir(ch.Path) {
-			git = append(git, ch)
-		} else {
-			rest = append(rest, ch)
+// volSyncLateDels splits head's removals into the few that clear the way
+// for a write (paths under one that head turned into a file or a link) and
+// the rest, which go after every write of the pass, and not at all in a pass
+// cut short. A writer adds its new files before it removes the ones they
+// replace (an index of data files is rewritten, then the files it no longer
+// names go; git writes objects before the refs that name them and prunes
+// only after), so no tree it ever had lacks a file it still named. A sync
+// that removed first showed the guest such a tree until its writes landed,
+// and a pass cut short kept it until the next one: a folder's index naming
+// files already gone, a repo with refs and no objects ("missing blob").
+func volSyncLateDels(dels, writes []volimg.Change) (first, later []volimg.Change) {
+	notDir := map[string]bool{}
+	for _, ch := range writes {
+		if ch.M != nil && ch.M.Type != volimg.TypeDir {
+			notDir[ch.Path] = true
 		}
 	}
-	return rest, git
+	for _, ch := range dels {
+		clears := false
+		for d := volimg.ParentOf(ch.Path); d != "" && !clears; d = volimg.ParentOf(d) {
+			clears = notDir[d]
+		}
+		if clears {
+			first = append(first, ch)
+		} else {
+			later = append(later, ch)
+		}
+	}
+	return first, later
 }
 
-// volSyncGitFirst orders the staged copies so that a git directory's files
-// go in the first chunks, its objects before anything else: a pass cut short
-// leaves a repo with every object its refs name, and a busy volume never
-// keeps a repo waiting behind a tree of other files.
-func volSyncGitFirst(staged []volStageItem) {
+// volSyncStageOrder orders the staged copies the way the writer made them,
+// oldest mtime first: a file written after the ones it names (an index, a
+// manifest, a ref) lands after them, so a guest reading during the pass, or
+// after one cut short, never finds it naming a file that is not there yet.
+// A git directory's files still go in the first chunks, its objects before
+// anything else: a busy volume never keeps a repo waiting behind a tree of
+// other files.
+func volSyncStageOrder(staged []volStageItem) {
+	slices.SortStableFunc(staged, func(a, b volStageItem) int { return cmp.Compare(a.e.MtimeNs, b.e.MtimeNs) })
 	rank := func(p string) int {
 		switch {
 		case !volInGitDir(p):
