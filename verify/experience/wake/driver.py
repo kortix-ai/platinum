@@ -42,6 +42,9 @@ class Win:
         if pid == 0:
             os.environ["TERM"] = "xterm-256color"
             os.environ["PTXP_TRACE_ATTACH"] = "/root/wake/attach.trace"
+            # Every other window on the platform's terminal only: both paths covered.
+            if i % 2 == 1:
+                os.environ["PT_LINK_TERM"] = "0"
             os.execvp("ptxp", ["ptxp", "attach", "--box", box])
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         fl = fcntl.fcntl(fd, fcntl.F_GETFL)

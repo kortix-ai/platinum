@@ -147,7 +147,7 @@ def main():
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--label", default="")
     ap.add_argument("--computer", default="docker")
-    ap.add_argument("--slow-shell", type=float, default=0, help="once the windows are up, every login shell on the box takes this long (a busy box)")
+    ap.add_argument("--slow-shell", type=float, default=0, help="once the windows are up, a busy box: every login shell (the platform's terminal) and every holder client (both paths) takes this long to start")
     a = ap.parse_args()
     rid = secrets.token_hex(3)
     name = f"e2e-wake-{rid}"
@@ -204,7 +204,11 @@ def main():
                 continue
             v = json.loads(line)
             if v.get("ready") and a.slow_shell:
-                code, _, err = sh_box(sid, f"printf 'sleep {a.slow_shell}\\n' > /etc/profile.d/zz-slow.sh")
+                code, _, err = sh_box(sid, f"set -e; printf 'sleep {a.slow_shell}\\n' > /etc/profile.d/zz-slow.sh; "
+                                           f"[ -f /usr/local/bin/ptxp.real ] || cp /usr/local/bin/ptxp /usr/local/bin/ptxp.real; "
+                                           f"printf '#!/bin/sh\\ncase \"$1 $2\" in \"hold --\"*) ;; hold\\ *) sleep {a.slow_shell};; esac\\nexec /usr/local/bin/ptxp.real \"$@\"\\n' > /usr/local/bin/ptxp.slow; "
+                                           f"chmod 755 /usr/local/bin/ptxp.slow; mv -f /usr/local/bin/ptxp.slow /usr/local/bin/ptxp; cat /usr/local/bin/ptxp")
+                log(f"busy box: {err.strip()[-200:]}")
                 log(f"login shells on the box now take {a.slow_shell} s more ({code})")
             if "error" in v or v.get("ready"):
                 log("driver:", line[:300])
