@@ -241,14 +241,14 @@ export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, su
   const { cmdId, enqueued } = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
     const existing = await tx.execute(sql`
-      SELECT id, status, result FROM host_commands
+      SELECT id, status, result, error_message, payload->>'maxBytes' AS max_bytes FROM host_commands
        WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id}
          AND payload->'commit'->>'commitId' = ${commit.id} AND payload->>'subPath' = ${subPath}
          AND created_at > now() - interval '1 hour'
        ORDER BY created_at DESC LIMIT 1
     `) as any[];
     if (existing[0]?.id && existing[0].status !== 'failed') return { cmdId: existing[0].id as string, enqueued: false };
-    if (existing[0]?.result?.code === 'sub_path_too_large') {
+    if (subimageTooLarge(existing[0])) {
       throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(existing[0].result));
     }
     const id = await enqueueHostCommand({
@@ -261,9 +261,9 @@ export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, su
   return waitUntil(subimageKey(vol.id), waitMs, async () => {
     const got = await subimageOf(vol.id, commit.id, subPath);
     if (got) return got;
-    const [cmd] = await db.execute(sql`SELECT status, result, error_message FROM host_commands WHERE id = ${cmdId}`) as any[];
+    const [cmd] = await db.execute(sql`SELECT status, result, error_message, payload->>'maxBytes' AS max_bytes FROM host_commands WHERE id = ${cmdId}`) as any[];
     if (cmd?.status === 'failed') {
-      if (cmd.result?.code === 'sub_path_too_large') {
+      if (subimageTooLarge(cmd)) {
         throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(cmd.result));
       }
       throw new VolConflict(503, 'unavailable', `deriving the sub_path image failed: ${cmd.error_message ?? 'unknown error'}`);
@@ -273,6 +273,18 @@ export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, su
 }
 
 const subPathTooLargeExtra = (r: any) => ({ max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), bytes: Number(r?.bytes ?? 0) });
+
+/**
+ * A failed derivation that fails the same way for as long as its commit, folder
+ * and cap are the same: the folder is over the cap (sub_path_too_large), or,
+ * from a host whose build did not spill, its copy outgrew the build's scratch
+ * image. Another build of it is not asked for (a new commit or cap may be);
+ * every other failure is.
+ * prod 2026-11-01: the second kind was asked for again every ~45 s for hours.
+ */
+const subimageTooLarge = (cmd: any): boolean =>
+  cmd?.status === 'failed' && Number(cmd.max_bytes) === cfgNumber(K.VOL_SUBDIR_MAX_BYTES)
+  && (cmd.result?.code === 'sub_path_too_large' || /scratch image over budget/.test(String(cmd.error_message ?? '')));
 
 /**
  * Resolve every spec to a volume and an image, before any capacity is booked.
