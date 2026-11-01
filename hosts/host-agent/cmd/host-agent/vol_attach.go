@@ -81,24 +81,46 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 		return errVolUnavailable
 	}
 	volNoteSandbox(sandboxID)
-	disks := make([]volBootDisk, 0, len(mounts))
 	steps := newVolSteps()
 	defer func() { log.Printf("[perf] %s volPrepareBoot mounts=%d%s", sandboxID, len(mounts), steps) }()
-	for _, m := range mounts {
-		mi, err := c.Open(ctx, volSpec(sandboxID, m))
-		steps.mark("open")
-		if err != nil {
-			for _, d := range disks {
+	// The mounts are opened at once. Each open is the daemon's own work on its
+	// own generation (state files with their fsyncs, a ublk device), and the
+	// daemon gates opens per generation, so nothing orders one mount's open
+	// before another's. One after another, a root disk and two volumes paid
+	// three opens before the VM could start.
+	disks := make([]volBootDisk, len(mounts))
+	errs := make([]error, len(mounts))
+	var wg sync.WaitGroup
+	for i, m := range mounts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mi, err := c.Open(ctx, volSpec(sandboxID, m))
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			if m.Reopen && m.Fallback != nil && mi.Generation == m.Fallback.Generation {
+				// The unflushed generation was gone: the daemon opened the next
+				// one at head, and that is what the mount report must name.
+				m = *m.Fallback
+			}
+			disks[i] = volBootDisk{Mount: m, Device: mi.Device}
+		}()
+	}
+	wg.Wait()
+	steps.mark("open")
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		// Every device that did open goes again: the boot never uses them.
+		for j, d := range disks {
+			if errs[j] == nil {
 				_, _ = c.Close(context.Background(), d.Mount.MountID, d.Mount.Generation, true, false)
 			}
-			return fmt.Errorf("open volume mount %s: %w", m.MountID, err)
 		}
-		if m.Reopen && m.Fallback != nil && mi.Generation == m.Fallback.Generation {
-			// The unflushed generation was gone: the daemon opened the next
-			// one at head, and that is what the mount report must name.
-			m = *m.Fallback
-		}
-		disks = append(disks, volBootDisk{Mount: m, Device: mi.Device})
+		return fmt.Errorf("open volume mount %s: %w", mounts[i].MountID, err)
 	}
 	volBootMu.Lock()
 	volBootDisks[sandboxID] = disks
@@ -363,9 +385,14 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 	if len(disks) == 0 && len(shares) == 0 {
 		return nil
 	}
+	// The root disk's report went out while the guest booted. Every report
+	// below is sent after it has landed, so the boot's outcome is the last
+	// word on the row; the probe and the mounts do not wait for it.
+	rootReported := sync.OnceValue(func() bool { return volAwaitRootReport(sandboxID) })
 	supported, caps, cerr := volGuestSupportFn(ctx, sandboxID, false)
 	steps.mark("caps")
 	if cerr == nil && !supported {
+		rootReported()
 		ce := volUnsupportedErr()
 		ce.GuestCaps = caps
 		if ce.GuestCaps == nil {
@@ -381,15 +408,46 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 		}
 		return &volBootRefused{CodedError: ce, disks: disks}
 	}
+	// The guest mounts go out together. Each is its own disk at its own path
+	// (the CP refuses volume mounts that nest), the agent serves every request
+	// on its own connection, and a mount's time is mostly its first reads of
+	// the filesystem, which come through the daemon from cache or S3. One
+	// after another, a sandbox with two volumes waited for both in turn. A
+	// guest served through exec (an agent without the verbs, or one the probe
+	// could not reach) keeps them one at a time: each call there may stage
+	// the host's agent at the same path in the guest.
+	together := cerr == nil && !slices.Contains(caps, volExecCap)
 	errs := make([]error, len(disks))
-	var refused *volBootRefused
+	var mounts sync.WaitGroup
+	guestMounts := 0
 	for i, d := range disks {
 		if d.Mount.Root {
 			continue // the kernel mounted the root disk as /
 		}
-		_, err := volGuestMount(ctx, sandboxID, volGuestMountReq(d.Mount.MountPath, d.Mount.ReadOnly, d.Mount.View, d.Device))
+		guestMounts++
+		mount := func() {
+			_, errs[i] = volGuestMount(ctx, sandboxID, volGuestMountReq(d.Mount.MountPath, d.Mount.ReadOnly, d.Mount.View, d.Device))
+		}
+		if !together {
+			mount()
+			continue
+		}
+		mounts.Add(1)
+		go func() {
+			defer mounts.Done()
+			mount()
+		}()
+	}
+	mounts.Wait()
+	if guestMounts > 0 {
 		steps.mark("guestMount")
-		errs[i] = err
+	}
+	var refused *volBootRefused
+	for i, d := range disks {
+		if d.Mount.Root {
+			continue
+		}
+		err := errs[i]
 		if err == nil {
 			if d.Mount.ReadOnly && d.Mount.View {
 				go volViewEnsureWALAfterMount(sandboxID, d.Mount.MountID)
@@ -437,9 +495,12 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 			volReport(sandboxID, id, r)
 		}()
 	}
+	early := rootReported()
 	for i, d := range disks {
-		r := vold.MountReport{State: "mounted", Generation: d.Mount.Generation, MountedCommitID: d.Mount.Commit.CommitID,
-			BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
+		if d.Mount.Root && early && refused == nil {
+			continue // reported mounted while the guest booted (volReportRootWhileBooting)
+		}
+		r := volMountedReport(d)
 		switch {
 		case refused != nil:
 			r = vold.MountReport{State: failState, Generation: d.Mount.Generation, Error: "not mounted: " + refused.Msg}
@@ -480,8 +541,73 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 	return refused
 }
 
+// volMountedReport is the report of a boot disk the guest has mounted.
+func volMountedReport(d volBootDisk) vold.MountReport {
+	return vold.MountReport{State: "mounted", Generation: d.Mount.Generation, MountedCommitID: d.Mount.Commit.CommitID,
+		BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
+}
+
+// volRootReports are the root-disk reports a boot sent while its guest came
+// up, by sandbox; each channel closes once its report has landed.
+var (
+	volRootReportsMu sync.Mutex
+	volRootReports   = map[string]chan struct{}{}
+)
+
+// volReportRootWhileBooting reports a boot's root disk mounted as soon as CH
+// has it, while the guest boots. The guest's kernel mounts the root disk
+// itself, so nothing after the launch changes what the report says, and it
+// was a round trip to the control plane (and its two statements there) on
+// every root-volume create and start, after the guest was up and before the
+// boot could complete. Sent once per boot; volAfterBoot and volAbortBoot wait
+// for it before anything else is reported, so the boot's own outcome is
+// always the last word on the row. A boot without a root volume sends nothing.
+func volReportRootWhileBooting(sandboxID string) {
+	volBootMu.Lock()
+	var roots []volBootDisk
+	for _, d := range volBootDisks[sandboxID] {
+		if d.Mount.Root {
+			roots = append(roots, d)
+		}
+	}
+	volBootMu.Unlock()
+	if len(roots) == 0 {
+		return
+	}
+	volRootReportsMu.Lock()
+	if _, sent := volRootReports[sandboxID]; sent {
+		volRootReportsMu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	volRootReports[sandboxID] = done
+	volRootReportsMu.Unlock()
+	go func() {
+		defer close(done)
+		for _, d := range roots {
+			volReport(sandboxID, d.Mount.MountID, volMountedReport(d))
+		}
+	}()
+}
+
+// volAwaitRootReport waits for the root report volReportRootWhileBooting
+// sent for this boot, and says whether there was one.
+func volAwaitRootReport(sandboxID string) bool {
+	volRootReportsMu.Lock()
+	done, sent := volRootReports[sandboxID]
+	delete(volRootReports, sandboxID)
+	volRootReportsMu.Unlock()
+	if sent {
+		<-done
+	}
+	return sent
+}
+
 // volAbortBoot drops the devices of a boot that failed.
 func volAbortBoot(sandboxID string) {
+	// A root report sent while the guest booted lands first: the boot's
+	// failure (its completion, or the reports below) is what the row ends on.
+	volAwaitRootReport(sandboxID)
 	volBootMu.Lock()
 	disks := volBootDisks[sandboxID]
 	delete(volBootDisks, sandboxID)
