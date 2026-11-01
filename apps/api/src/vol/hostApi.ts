@@ -4,11 +4,13 @@
 // route requires volume_mounts.host_id = the caller, a gateway route requires
 // volumes.gateway_host_id = the caller. Anything else is a 403.
 
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
-import { hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
+import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
+import { enqueueHostCommand } from '../hostCommandPolicy';
+import { wakeHost } from '../commandWake';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
 import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
@@ -947,6 +949,28 @@ async function onReplicaSyncComplete(replicaId: string, epoch: number, body: Com
   }
 }
 
+/**
+ * A hot attach the host finished after the mount stopped being wanted: a
+ * detach ended the row (its host found nothing to unmount while the attach
+ * was still opening), or it is ending on a detach the host already ran. The
+ * disk is in the guest all the same, so it comes out again, its writes
+ * discarded when the row already ended (the detach answered that nothing was
+ * mounted). A host that holds nothing of it answers the unmount at once.
+ */
+async function unmountUnwantedAttach(cmd: Cmd, mountId: string): Promise<void> {
+  const [m] = await db.select({ state: volumeMounts.state, endedAt: volumeMounts.unmountedAt, hostId: volumeMounts.hostId, sandboxId: volumeMounts.sandboxId,
+    detach: hostCommands.status, detachPayload: hostCommands.payload, sbxState: sandboxes.state, sbxHost: sandboxes.hostId })
+    .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId)).leftJoin(hostCommands, eq(hostCommands.id, volumeMounts.commandId))
+    .where(eq(volumeMounts.id, mountId)).limit(1);
+  if (!m || !m.sandboxId || m.sandboxId !== cmd.sandboxId || m.sbxState !== 'running' || m.sbxHost !== cmd.hostId) return;
+  const ended = !!m.endedAt;
+  if (!ended && !(m.state === 'unmounting' && m.detach === 'done')) return;
+  const commit = ended ? false : (m.detachPayload as any)?.commit !== false;
+  await enqueueHostCommand({ hostId: cmd.hostId, sandboxId: m.sandboxId, op: 'volume.unmount', payload: { sandboxId: m.sandboxId, mountId, commit } } as any);
+  wakeHost(cmd.hostId);
+  console.warn(`[vol] mount ${mountId} attached on host ${cmd.hostId} after it was ${ended ? 'detached' : 'being detached'}; unmounting it`);
+}
+
 type Completion = { status: 'done' | 'failed'; result?: any; errorMessage?: string };
 
 /**
@@ -991,9 +1015,11 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
             ...(r.mountedCommitId ? { mountedCommitId: r.mountedCommitId, subCurrentCommitId: clearSubCurrent(r.mountedCommitId) } : {}), error: null, updatedAt: now,
           }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending')));
         } else {
+          // A detach in flight owns the row: its own completion ends it.
           await db.update(volumeMounts).set({ state: 'failed', error: body.errorMessage ?? r.code ?? 'mount failed', unmountedAt: now, updatedAt: now })
-            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.state, 'unmounting')));
         }
+        if (body.status === 'done') await unmountUnwantedAttach(cmd, mountId);
         notifyVol(mountKey(mountId));
         return;
       }

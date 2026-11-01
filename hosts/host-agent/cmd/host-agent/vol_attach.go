@@ -760,6 +760,11 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	att := volBeginAttach(p.Mount.MountID)
+	if att == nil {
+		return nil, errVolMountGone // detached before this attach started
+	}
+	defer volEndAttach(p.Mount.MountID, att)
 	steps := newVolSteps()
 	defer func() { log.Printf("[perf] %s volume.mount %s%s", p.SandboxID, p.Mount.MountID, steps) }()
 	volNoteSandbox(p.SandboxID)
@@ -771,6 +776,10 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	d := mi.Device
 	rollback := func() {
 		_, _ = c.Close(context.Background(), p.Mount.MountID, p.Mount.Generation, true, false)
+	}
+	if !att.wanted() {
+		rollback()
+		return nil, errVolMountGone
 	}
 	ok, caps, cerr := volEnsureGuestSupport(ctx, p.SandboxID, true)
 	if errors.Is(cerr, errGuestBusy) {
@@ -788,11 +797,20 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	}
 	steps.mark("caps")
 	volEnsureHelperListener(p.SandboxID)
+	if !att.wanted() {
+		rollback()
+		return nil, errVolMountGone
+	}
 	if err := volAddDisk(p.SandboxID, apiSock, d); err != nil {
 		rollback()
 		return nil, err
 	}
 	steps.mark("addDisk")
+	if !att.wanted() {
+		_ = volRemoveDisk(apiSock, d.CHID)
+		rollback()
+		return nil, errVolMountGone
+	}
 	// A hot attach that cannot be mounted fails as a whole: the disk comes
 	// out again and the CP ends the mount, so nothing reads as attached.
 	guestDev, err := volGuestMount(ctx, p.SandboxID, volGuestMountReq(p.Mount.MountPath, p.Mount.ReadOnly, p.Mount.View, d))
@@ -817,7 +835,7 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	return res, nil
 }
 
-func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
+func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err error) {
 	var p struct {
 		SandboxID string `json:"sandboxId"`
 		MountID   string `json:"mountId"`
@@ -826,6 +844,21 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil {
 		return nil, fmt.Errorf("volume.unmount: invalid payload")
 	}
+	// An attach of this mount still running here stops before the guest
+	// sees the disk, and the detach answers only once it has: answered
+	// while the attach went on, the CP ended the row and the guest then
+	// mounted a volume nothing tracked.
+	if done := volStopAttach(p.MountID); done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	defer func() {
+		if err != nil {
+			volForgetDetach(p.MountID) // refused: the mount stays attached
+		}
+	}()
 	// One device swap at a time per sandbox: a pull that raced this detach
 	// swapped the disk out from under it and failed on the device the detach
 	// had just removed.
@@ -935,6 +968,80 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 	}
 	volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unmounted"})
 	return map[string]any{"finalCommit": final}, nil
+}
+
+// A hot attach in flight, by mount id, and the detaches this process ran,
+// so that an attach and a detach of one mount never both win. A detach
+// marks a running attach unwanted and waits for it: the attach checks after
+// the daemon's open (the slow step, which is not cut short: a half-open
+// device would outlive it in the daemon) and around the add-disk, and
+// closes what it opened instead of handing it to the guest. A detach that
+// ran first leaves a mark that refuses the attach outright. A restart loses
+// both, and the attach with them; a late completion the CP no longer wants
+// is unmounted by the CP (vol/hostApi.ts).
+type volAttach struct {
+	unwanted bool
+	done     chan struct{}
+}
+
+const volDetachedTTL = 30 * time.Minute
+
+var (
+	volAttachMu sync.Mutex
+	volAttaches = map[string]*volAttach{}
+	volDetached = map[string]time.Time{}
+)
+
+// volBeginAttach registers an attach of mountID; nil if it was detached already.
+func volBeginAttach(mountID string) *volAttach {
+	volAttachMu.Lock()
+	defer volAttachMu.Unlock()
+	if at, ok := volDetached[mountID]; ok && time.Since(at) < volDetachedTTL {
+		return nil
+	}
+	a := &volAttach{done: make(chan struct{})}
+	volAttaches[mountID] = a
+	return a
+}
+
+func (a *volAttach) wanted() bool {
+	volAttachMu.Lock()
+	defer volAttachMu.Unlock()
+	return !a.unwanted
+}
+
+func volEndAttach(mountID string, a *volAttach) {
+	volAttachMu.Lock()
+	if volAttaches[mountID] == a {
+		delete(volAttaches, mountID)
+	}
+	volAttachMu.Unlock()
+	close(a.done)
+}
+
+// volStopAttach records a detach of mountID and returns what to wait on
+// when an attach of it is running (nil when none is).
+func volStopAttach(mountID string) <-chan struct{} {
+	volAttachMu.Lock()
+	defer volAttachMu.Unlock()
+	now := time.Now()
+	for id, at := range volDetached {
+		if now.Sub(at) >= volDetachedTTL {
+			delete(volDetached, id)
+		}
+	}
+	volDetached[mountID] = now
+	if a := volAttaches[mountID]; a != nil {
+		a.unwanted = true
+		return a.done
+	}
+	return nil
+}
+
+func volForgetDetach(mountID string) {
+	volAttachMu.Lock()
+	delete(volDetached, mountID)
+	volAttachMu.Unlock()
 }
 
 // errVolMountGone answers a command for a mount that a detach, stop or
