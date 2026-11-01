@@ -161,9 +161,19 @@ test('saved progress resumes on its own clock for its whole MAX_RUN_AGE_MS, save
   stopAfter = Infinity;
   listed.length = 0;
   const warn = spyOn(console, 'warn');
+  const log = spyOn(console, 'log').mockImplementation(() => {});
   const out = await sweepSharded(sweepIO, { now: T0 + 100 * H, trashMs: TRASH_MS, parallel: 16, alive, label: 'org_x' });
   const warned = warn.mock.calls.map((c) => String(c[0]));
+  const logged = log.mock.calls.map((c) => String(c[0]));
   warn.mockRestore();
+  log.mockRestore();
+  // Where it is, how fast, and when it would start over.
+  expect(logged.some((l) => l.startsWith('[vol-gc] sweep org_x: walk done, ') && l.includes(`(resumed, run clock ${new Date(T0).toISOString()})`))).toBe(true);
+  const passes = logged.filter((l) => / shards, \d+\/h, ETA ~/.test(l));
+  expect(passes.length).toBeGreaterThan(0);
+  expect(passes.at(-1)).toContain('256/256 shards');
+  expect(passes.at(-1)).toContain(`starts over at ${new Date(T0 + MAX_RUN_AGE_MS).toISOString()} if unfinished`);
+  expect(passes.at(-1)).toMatch(/live set \d+, rss \d+ MB$/);
   expect(out.complete).toBe(true);
   expect(out.resumed).toBe(true);
   expect(out.now).toBe(T0);

@@ -797,6 +797,11 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const spare: Workspace[] = [];
   const ioPool = new Pool(MAP_READS_BYTES, meter);
   const spill = await Spill.open(passes.length, new Pool(SPILL_PENDING_BYTES, meter), meter, opts.tmpDir);
+  // Progress lines, for a run that takes days: where it is, how fast, and
+  // when it would start over. Only for a named sweep (gc.ts): a handful per
+  // org per call, never inside the delete loop.
+  const say = (line: string) => { if (opts.label) console.log(`[vol-gc] sweep ${opts.label}: ${line}`); };
+  const walkStart = Date.now();
   try {
     // 1. Every sha every retained root reaches, once, into the spill of its
     //    pass. Owner: the index of the volume, a deleted one (still in the
@@ -978,6 +983,10 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     if (!reached && rootsSeen) throw new SweepAbort('empty live set while retained commits exist');
     if (!resumed) counters.deletedMissing = missing.n;
     await spill.seal();
+    say(`walk done, ${rootsSeen} roots, ${reachHits} record hits, in ${Math.round((Date.now() - walkStart) / 60_000)} min; `
+      + `${done.size}/${nShards} shards done${resumed ? ` (resumed, run clock ${iso(now)})` : ''}`);
+    const passStart = Date.now();
+    const doneAtWalk = done.size;
     peakReachBytes = meter.peak;
     const stopAt = opts.sliceMs !== undefined ? Date.now() + opts.sliceMs : opts.deadline;
 
@@ -1082,6 +1091,10 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         done.add(i);
         await save();
       });
+      const hours = Math.max(1e-9, (Date.now() - passStart) / 3_600_000);
+      const rate = (done.size - doneAtWalk) / hours;
+      say(`${done.size}/${nShards} shards, ${Math.round(rate)}/h, ETA ~${rate > 0 ? Math.ceil((nShards - done.size) / rate) : '?'}h; `
+        + `starts over at ${iso(now + MAX_RUN_AGE_MS)} if unfinished; live set ${live.size}, rss ${Math.round(process.memoryUsage().rss / 1048576)} MB`);
     }
   } finally {
     await spill.close().catch(() => {});

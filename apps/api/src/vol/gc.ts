@@ -1115,6 +1115,7 @@ async function blockSweepRun(opts: BlockSweepOpts): Promise<OrgSweepResult[]> {
     const orgs = await dbRetry('sweep orgs', () => rawSql<{ org: string }[]>`
       SELECT org_id AS org FROM volumes WHERE driver = 'vold' GROUP BY org_id ORDER BY count(*), org_id`);
     let pending = orgs.map((o) => o.org);
+    console.log(`[vol-gc] sweep run starting: ${orgs.length} org(s), smallest first`);
     let lost = false;
     let lostWhy = '';
     // Per org: a big org's run lasts days, and a run-wide count spent on other
@@ -1138,6 +1139,8 @@ async function blockSweepRun(opts: BlockSweepOpts): Promise<OrgSweepResult[]> {
         const r = await sweep(org, { dryRun: opts.dryRun, alive: lease?.alive, sliceMs });
         // Stopped for a deploy or a pause: not the org's fault, and its finished shards are saved.
         if (halted() && !r.ran) { lost = true; lostWhy = haltReason(); break; }
+        console.log(`[vol-gc] sweep ${org}: ${r.paused ? 'sliced, resumes next round' : r.reason ? 'stopped' : 'finished'}${r.resumed ? ' (resumed)' : ''}: `
+          + `live ${r.live}, listed ${r.listed}, quarantined ${r.quarantined}, trash deleted ${r.trashDeleted}, restored ${r.trashRestored}`);
         if (r.paused) { next.push(org); continue; }
         const tries = infraTries.get(org) ?? 0;
         if (r.infra && tries < waits.length) {
@@ -1183,8 +1186,11 @@ async function blockSweepRun(opts: BlockSweepOpts): Promise<OrgSweepResult[]> {
     releaseActive = null;
     if (!opts.dryRun) {
       if (complete) {
-        const aborted = out.filter((r) => r.reason?.startsWith('aborted')).map((r) => r.org);
-        await markLoopEnd(SWEEP_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), orgs: out.length, abortedOrgs: aborted.slice(0, 50), abortedCount: aborted.length }, 'completed');
+        const abortedRuns = out.filter((r) => r.reason?.startsWith('aborted'));
+        const aborted = abortedRuns.map((r) => r.org);
+        // Why, next to who: the page reads it (alert-cron vol_sweep_aborted).
+        const abortedWhy = Object.fromEntries(abortedRuns.slice(0, 50).map((r) => [r.org, r.reason!.slice(0, 300)]));
+        await markLoopEnd(SWEEP_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), orgs: out.length, abortedOrgs: aborted.slice(0, 50), abortedWhy, abortedCount: aborted.length }, 'completed');
       } else if (interrupted && !released) {
         await markLoopEnd(SWEEP_STATE, { lastRunAt: startedAt, interruptedAt: Date.now() }, 'interrupted');
       }
@@ -1211,7 +1217,7 @@ async function waitHoldingLease(ms: number, alive?: () => void): Promise<boolean
 export const SWEEP_STATE = 'vol.gc.block_sweep';
 export const RETENTION_STATE = 'vol.gc.retention';
 const PARKED_STALE_STATE = 'vol.gc.merge_parked_stale';
-export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; interruptedAt?: number; progressAt?: number; abortedCount?: number; abortedOrgs?: string[]; orgs?: number; failedCount?: number; failedVolumes?: string[] };
+export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; interruptedAt?: number; progressAt?: number; abortedCount?: number; abortedOrgs?: string[]; abortedWhy?: Record<string, string>; orgs?: number; failedCount?: number; failedVolumes?: string[] };
 
 export async function readLoop(key: string): Promise<LoopState> {
   const [row] = await db.select().from(regionState).where(eq(regionState.key, key)).limit(1);

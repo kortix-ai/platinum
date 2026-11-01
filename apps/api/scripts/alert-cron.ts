@@ -570,7 +570,7 @@ export function dbUnreachableAlert(detail: string): Alert {
 // cordonedDetail is context, not a metric: it is the human-readable 'ip (reason)'
 // list that makes the cordon page actionable at a glance. Metrics stays strictly
 // numeric so every value in it is threshold-comparable.
-type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail' | 'staleBackupDetail' | 'diskTrendDetail' | 'volSweepPausedDetail';
+type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail' | 'staleBackupDetail' | 'diskTrendDetail' | 'volSweepPausedDetail' | 'volSweepAbortedDetail';
 
 export interface GatherResult {
   metrics: Metrics;
@@ -589,6 +589,8 @@ export interface GatherResult {
   diskTrendDetail: string;
   /** 'set by <who> at <when> UTC' while vol.gc.block_sweep_paused is true, else ''. */
   volSweepPausedDetail: string;
+  /** 'org: reason' for up to three orgs the last block sweep aborted, else ''. */
+  volSweepAbortedDetail: string;
   /** The check keys, in the exact order their queries were issued. The unit
    *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
    *  this to bind scripted rows to metrics BY NAME. Without it, inserting a
@@ -1673,13 +1675,18 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     ['volSweepPausedDetail', sql`SELECT COALESCE((SELECT 'set by ' || COALESCE(updated_by, '?') || ' at '
           || to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') || ' UTC' FROM app_config
         WHERE key = 'vol.gc.block_sweep_paused' AND value = 'true'::jsonb), '')::text AS n`],
+    // Why the last run's aborted orgs aborted (gc.ts abortedWhy), so that page
+    // carries its own reason.
+    ['volSweepAbortedDetail', sql`SELECT COALESCE((SELECT string_agg(w.key || ': ' || left(w.value, 200), '; ')
+          FROM (SELECT key, value FROM jsonb_each_text((SELECT value->'abortedWhy' FROM region_state WHERE key = 'vol.gc.block_sweep'
+                  AND jsonb_typeof(value->'abortedWhy') = 'object')) ORDER BY key LIMIT 3) w), '')::text AS n`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
   const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
-  let detail = '', destroyed = '', staleBk = '', sweepPaused = '';
+  let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '';
   // Every check shares one run budget, attached in this same tick (see run()'s
   // ordering note): a check still unanswered at the deadline is cancelled and
   // counted failed, so the rest of the run still evaluates and delivers.
@@ -1701,6 +1708,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       else if (key === 'staleBackupDetail') staleBk = typeof n === 'string' ? n : '';
       else if (key === 'diskTrendDetail') diskDet = typeof n === 'string' ? n : '';
       else if (key === 'volSweepPausedDetail') sweepPaused = typeof n === 'string' ? n : '';
+      else if (key === 'volSweepAbortedDetail') sweepAborted = typeof n === 'string' ? n : '';
       // Returned as text so 'Infinity' survives the wire; a malformed value
       // degrades to Infinity, i.e. no alert.
       else if (key === 'diskDaysToValve') {
@@ -1714,7 +1722,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
     }
   });
-  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, keys: checks.map((c) => c[0]) };
+  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, keys: checks.map((c) => c[0]) };
 }
 
 // Where alert-cron keeps its own bookkeeping, and why it moved.
@@ -1906,7 +1914,7 @@ export function volSweepVerdict(m: Pick<Metrics, 'volSweepStaleSec' | 'volSweepS
   return null;
 }
 
-export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = '', volSweepPausedDetail: string = ''): Alert[] {
+export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = '', volSweepPausedDetail: string = '', volSweepAbortedDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
@@ -2234,7 +2242,7 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.volSweepAborted > 0)
     alerts.push({ key: 'vol_sweep_aborted', severity: 'warning', count: m.volSweepAborted,
       message: `the last volume block sweep aborted for ${m.volSweepAborted} org(s): their unique_bytes (the bill) was not refreshed and `
-        + `nothing of theirs was reclaimed. region_state 'vol.gc.block_sweep' -> abortedOrgs names them; 'journalctl -u platinum-vol-sweep' on the CP box `
+        + `nothing of theirs was reclaimed.${volSweepAbortedDetail ? ` ${volSweepAbortedDetail}.` : ''} region_state 'vol.gc.block_sweep' -> abortedOrgs and abortedWhy name them; 'journalctl -u platinum-vol-sweep' on the CP box `
         + `(or the CP's '[vol-gc]' lines where the unit is not installed) says why` });
   if (m.volMetaFlushLag > 0)
     alerts.push({ key: 'vol_meta_flush_lag', severity: 'warning', count: m.volMetaFlushLag,
@@ -2662,7 +2670,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   } else {
     const adopted = await adoptLegacyAlertState(sql, deps.home ?? alertRegion().home);
     if (adopted.length) console.log(`[alert-cron] adopted legacy alert state from app_config: ${adopted.join(', ')}`);
-    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail } = await gather(sql, cfg);
+    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail } = await gather(sql, cfg);
     // Unconditional, and BEFORE any early return: the anchor has to be written
     // on the very first tick or no slope is ever computable, and it must keep
     // rolling on ticks that raise nothing — which is most of them. Placing it
@@ -2681,7 +2689,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
       const guestDisk = await trackGuestDiskFull(sql, cfg, (deps.now ?? (() => new Date()))().getTime());
       metrics.guestDiskFull = guestDisk.count;
-      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail);
+      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail, volSweepAbortedDetail);
     }
   }
   // The node's own disk, whatever the database said.

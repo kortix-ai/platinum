@@ -477,6 +477,8 @@ const CHECK_KEYS = [
   'volLiveSaveStalled',
   // The block sweep's pause switch, and who set it (2026-11-01).
   'volSweepPausedSec', 'volSweepPausedDetail',
+  // Why the last sweep run's aborted orgs aborted.
+  'volSweepAbortedDetail',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -1252,6 +1254,12 @@ describe('volumes v1 alerts', () => {
     expect(paused!.message).toContain('global');
     // Counted in hours: still paused is not worse every tick.
     expect(paused!.count).toBe(7);
+  });
+  test('the aborted page carries the reasons', () => {
+    const why = 'org_a: aborted, nothing deleted in this pass: maps/ab is referenced but missing';
+    const [a] = evaluate({ ...zero, volSweepAborted: 1 } as Metrics, cfg, Number.MAX_SAFE_INTEGER, '', '', '', '', '', '', why);
+    expect(a!.message).toContain(why);
+    expect(a!.message).toContain('journalctl -u platinum-vol-sweep');
   });
 });
 

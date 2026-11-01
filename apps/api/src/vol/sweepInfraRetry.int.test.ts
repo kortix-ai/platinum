@@ -65,8 +65,10 @@ process.env.PT_S3_SECRET_KEY = 'test';
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 let org = '';
 let orgB = '';
+let orgC = '';
 const vol = 'vol_0000000000000000000INFRA1';
 const volB = 'vol_0000000000000000000INFRA2';
+const volC = 'vol_0000000000000000000INFRA3';
 const commit = 'vc_00000000000000000000INFRA1';
 const ok = (kind: string, s: string) => `it/vol/${org}/${kind}/${s.slice(0, 2)}/${s}`;
 
@@ -95,6 +97,15 @@ beforeAll(async () => {
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, created_at)
            VALUES (${volB}, ${orgB}, 'v', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, ${new Date(OLD)})`;
 });
+
+/** An org whose sweep aborts every time: a commit's inline metadata unflushed for over an hour. */
+async function makeAbortingOrg() {
+  orgC = await makeOrg(pg);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, created_at)
+           VALUES (${volC}, ${orgC}, 'v', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, ${new Date(OLD)})`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, meta_flushed, created_at)
+           VALUES ('vc_00000000000000000000INFRA3', ${volC}, ${orgC}, 1, true, 'fast', 'system', ${sha('ci')}, ${sha('cx')}, 1073741824, true, false, ${new Date(OLD)})`;
+}
 afterAll(async () => {
   server.stop(true);
   if (!DB_READY) return pg.end();
@@ -102,6 +113,11 @@ afterAll(async () => {
   await pg`DELETE FROM volumes WHERE org_id = ${org}`;
   await pg`DELETE FROM region_state WHERE key = ${'vol.gc.block_sweep.org.' + org}`;
   await pg`DELETE FROM volumes WHERE org_id = ${orgB}`;
+  if (orgC) {
+    await pg`DELETE FROM volume_commits WHERE org_id = ${orgC}`;
+    await pg`DELETE FROM volumes WHERE org_id = ${orgC}`;
+    await cleanupOrg(pg, orgC);
+  }
   await pg`DELETE FROM region_state WHERE key = ${'vol.gc.block_sweep.org.' + orgB}`;
   await cleanupOrg(pg, org);
   await cleanupOrg(pg, orgB);
@@ -196,4 +212,22 @@ dbTest('the first round\'s last org runs to its end in one call unless an org it
   for (const c of b.round0) expect(c).toMatchObject({ sliced: true, paused: true });
   for (const c of b.calls.slice(b.round0.length)) expect(c).toMatchObject({ sliced: false, paused: false, resumed: true });
   expect(b.calls.length).toBe(2 * b.round0.length);
+}, 60_000);
+
+// An org that aborts says why where the page reads it: region_state's
+// abortedWhy, next to abortedOrgs.
+dbTest('an org whose sweep aborts is recorded with its reason', async () => {
+  const { runBlockSweep, readLoop, SWEEP_STATE, resetBlockSweepStopForTests } = await import('./gc');
+  resetBlockSweepStopForTests();
+  await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+  await makeAbortingOrg();
+  const errors: string[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => { errors.push(a.map(String).join(' ')); };
+  try { await runBlockSweep(); } finally { console.error = orig; }
+  const st = await readLoop(SWEEP_STATE);
+  expect(st.abortedOrgs).toContain(orgC);
+  expect(st.abortedWhy?.[orgC]).toContain('inline metadata unflushed for over an hour');
+  expect(st.abortedWhy?.[org]).toBeUndefined();
+  expect(errors.some((l) => l.includes(`ALERT sweep ${orgC}`))).toBe(true);
 }, 60_000);
