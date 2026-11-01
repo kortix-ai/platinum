@@ -1150,11 +1150,9 @@ async function blockSweepRun(opts: { dryRun?: boolean; infraRetryWaitMs?: number
     if (!opts.dryRun) {
       if (complete) {
         const aborted = out.filter((r) => r.reason?.startsWith('aborted')).map((r) => r.org);
-        await markLoop(SWEEP_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), orgs: out.length, abortedOrgs: aborted.slice(0, 50), abortedCount: aborted.length })
-          .catch((e) => console.warn(`[vol-gc] sweep state: ${e?.message ?? e}`));
+        await markLoopEnd(SWEEP_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now(), orgs: out.length, abortedOrgs: aborted.slice(0, 50), abortedCount: aborted.length }, 'completed');
       } else if (interrupted && !released) {
-        await markLoop(SWEEP_STATE, { lastRunAt: startedAt, interruptedAt: Date.now() })
-          .catch((e) => console.warn(`[vol-gc] sweep state: ${e?.message ?? e}`));
+        await markLoopEnd(SWEEP_STATE, { lastRunAt: startedAt, interruptedAt: Date.now() }, 'interrupted');
       }
       await rawSql`DELETE FROM leader_lease WHERE scope = ${SWEEP_SCOPE} AND holder = ${holder}`.catch(() => {});
     }
@@ -1186,10 +1184,40 @@ export async function readLoop(key: string): Promise<LoopState> {
   return (row?.value as LoopState) ?? {};
 }
 
+/**
+ * Merges `patch` into the loop's state in one statement. A read and a later
+ * write lost whatever landed between them: the running sweep's progressAt
+ * heartbeat (leaseKeeper) is written concurrently with these.
+ */
 async function markLoop(key: string, patch: LoopState): Promise<void> {
-  const value = { ...(await readLoop(key)), ...patch };
-  await db.insert(regionState).values({ key, value, updatedBy: hostname() })
-    .onConflictDoUpdate({ target: regionState.key, set: { value, updatedBy: hostname(), updatedAt: new Date() } });
+  await db.insert(regionState).values({ key, value: patch, updatedBy: hostname() })
+    .onConflictDoUpdate({ target: regionState.key, set: { value: sql`${regionState.value} || excluded.value`, updatedBy: hostname(), updatedAt: new Date() } });
+}
+
+/** Waits between tries of the write that records a sweep run's end. Well inside the unit's TimeoutStopSec (90 s). */
+const LOOP_END_RETRY_WAIT_MS = [2_000, 5_000, 10_000];
+
+/**
+ * Records a sweep run's end, retried through a blip. Not dbRetry: that gives
+ * up once the sweep is halted, which a stop is. A completed run whose success
+ * is lost is a fresh run for every org on the next tick: each org's saved
+ * progress went when it finished.
+ */
+async function markLoopEnd(key: string, patch: LoopState, what: 'completed' | 'interrupted'): Promise<void> {
+  for (let i = 0; ; i++) {
+    try { await markLoop(key, patch); return; } catch (e: any) {
+      const why = e?.message ?? String(e);
+      if (i >= LOOP_END_RETRY_WAIT_MS.length) {
+        if (what === 'completed') {
+          console.error(`[vol-gc] ALERT sweep completed but its success was not recorded: ${why}`);
+          captureMessage('volume block sweep completed but its success was not recorded', 'error', { alertKey: 'vol_sweep_success_unrecorded', reason: why });
+        } else console.warn(`[vol-gc] sweep state (interrupted) not recorded: ${why}`);
+        return;
+      }
+      console.warn(`[vol-gc] sweep state (${what}): ${why}; retrying`);
+      await Bun.sleep(LOOP_END_RETRY_WAIT_MS[i]!);
+    }
+  }
 }
 
 /**
