@@ -19,6 +19,7 @@ import (
 	"github.com/minio/minio-go/v7"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
+	pts3 "github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
 // S3Uploader is the minimal slice of an S3 client we need. The host-agent's
@@ -759,6 +760,102 @@ var primeLocal = primeLocalCache
 // long after the upload's real work, and one a cancelled upload had to wait out.
 var primeSlots = make(chan struct{}, 8)
 
+// casHedges bounds the straggler twins in flight across the host. A twin
+// does not take a hostInflight slot: a stop snapshot keeps all of them busy,
+// and a straggler holds its slot without moving bytes.
+var casHedges = make(chan struct{}, max(2, defaultParallelism/8))
+
+// hedgeRetry is how soon a straggler refused a twin asks again; maxTwins is
+// the most twins one attempt sends.
+const (
+	hedgeRetry = 100 * time.Millisecond
+	maxTwins   = 2
+)
+
+// putTail learns this host's PUT latency and rations twins; a variable so
+// tests can give each case its own.
+var putTail = pts3.DefaultPutTail
+
+// putAttempt is one attempt of putWithRetry, holding a hostInflight slot it
+// gives back. About one PUT in 500 to Scaleway gets no response for 26-30 s
+// (measured 2026-11-01), so a snapshot of 1000+ chunks nearly always waited
+// on one for its whole length. A request still running past
+// putTail.HedgeAfter gets one twin, within the tracker's budget; the first
+// to succeed wins, and the other is cancelled. A chunk key names its bytes,
+// so both write the same object.
+//
+// The loser can still be reading body when putAttempt returns: callers must
+// never write to body afterwards (ChunkAndUpload hands over a fresh buffer
+// per chunk and per manifest, and keeps it read-only).
+func putAttempt(ctx context.Context, s3 S3Uploader, bucket, key string, body []byte, contentType string, perTry time.Duration) error {
+	actx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch := make(chan error, 1+maxTwins)
+	send := func(release func()) {
+		pctx, pcancel := context.WithTimeout(actx, perTry)
+		start := time.Now()
+		_, err := s3.Mc().PutObject(pctx, bucket, key,
+			bytes.NewReader(body), int64(len(body)),
+			minio.PutObjectOptions{ContentType: contentType})
+		pcancel()
+		if err == nil {
+			putTail.Observe(len(body), time.Since(start))
+		}
+		release() // before the result, so a failed attempt has given back every slot
+		ch <- err
+	}
+	putTail.Started()
+	go send(func() { <-hostInflight })
+	after := putTail.HedgeAfter(len(body))
+	timer := time.NewTimer(after)
+	defer timer.Stop()
+	pending, sent := 1, 1
+	var last error
+	for {
+		select {
+		case <-timer.C:
+			// Stalls come in bursts, and a twin sent into one can stall too:
+			// a twin still running after another HedgeAfter gets one more.
+			if pending == sent && sent <= maxTwins {
+				if startCASHedge() {
+					pending++
+					sent++
+					go send(func() { <-casHedges })
+					timer.Reset(after)
+				} else {
+					// A burst can spend the budget; it refills as other
+					// PUTs start, so ask again shortly.
+					timer.Reset(hedgeRetry)
+				}
+			}
+		case err := <-ch:
+			pending--
+			if err == nil {
+				return nil
+			}
+			last = err
+			if pending == 0 {
+				return last
+			}
+		}
+	}
+}
+
+// startCASHedge admits one straggler twin: a casHedges slot without waiting,
+// and one twin from putTail's budget.
+func startCASHedge() bool {
+	select {
+	case casHedges <- struct{}{}:
+	default:
+		return false
+	}
+	if !putTail.Spend() {
+		<-casHedges
+		return false
+	}
+	return true
+}
+
 func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body []byte, contentType string, perTry time.Duration, tries int) error {
 	var last error
 	for a := 0; a < tries; a++ {
@@ -784,13 +881,10 @@ func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body [
 		// a request for an upload that has already been abandoned.
 		err := ctx.Err()
 		if err == nil {
-			pctx, cancel := context.WithTimeout(ctx, perTry)
-			_, err = s3.Mc().PutObject(pctx, bucket, key,
-				bytes.NewReader(body), int64(len(body)),
-				minio.PutObjectOptions{ContentType: contentType})
-			cancel()
+			err = putAttempt(ctx, s3, bucket, key, body, contentType, perTry)
+		} else {
+			<-hostInflight
 		}
-		<-hostInflight
 		if err == nil {
 			return nil
 		}
