@@ -22,7 +22,7 @@ import { db, sql as rawSql } from '../db/client';
 // stub would fail at load on a name their stub lacks (db/poolSize.ts).
 import * as dbClient from '../db/client';
 import { SWEEP_DB_MAX } from '../db/poolSize';
-import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
+import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
 import { cfgBool, cfgNumber, K, VOL_SIZE_CLASSES_GIB } from '../config';
 import { volS3, commitDir, objKey, platformObjKey, trashKey, orgPrefix, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
@@ -938,6 +938,19 @@ let stopRequested = false;
 // reclamation and the volume bill's unique bytes.
 const PAUSED_REASON = 'paused by vol.gc.block_sweep_paused';
 const sweepPaused = (): boolean => { try { return cfgBool(K.VOL_BLOCK_SWEEP_PAUSED); } catch { return false; } };
+/** Whether vol.gc.block_sweep_paused is set (as this process last read it). */
+export const blockSweepPaused = sweepPaused;
+/**
+ * Who set the pause and when, for the line a paused unit logs every tick
+ * (a pause left on for a day said nothing anywhere: prod 2026-10-31). Never
+ * throws: '' when the row cannot be read.
+ */
+export async function blockSweepPauseDetail(): Promise<string> {
+  try {
+    const [row] = await db.select({ by: appConfig.updatedBy, at: appConfig.updatedAt }).from(appConfig).where(eq(appConfig.key, K.VOL_BLOCK_SWEEP_PAUSED)).limit(1);
+    return row ? `set by ${row.by ?? '?'} at ${new Date(row.at).toISOString()}` : '';
+  } catch { return ''; }
+}
 const halted = (): boolean => stopRequested || sweepPaused();
 const haltReason = (): string => (stopRequested ? SHUTDOWN_REASON : PAUSED_REASON);
 let wakeStop: () => void = () => {};
