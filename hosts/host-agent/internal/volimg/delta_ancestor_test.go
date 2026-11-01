@@ -286,8 +286,12 @@ func (c *churn) step(fs *Volfs) {
 		}
 	}
 	// Second links, through debugfs once the helper is closed.
+	// Two names of one inode can both be linked again in one step: the
+	// count goes up once per new link, from the inode's, not the name's.
+	// An undercount frees the inode under a name that still points at it.
 	var reqs []string
 	seen := map[string]bool{}
+	nlink := map[uint64]uint32{}
 	for i := 0; i+1 < len(links); i += 2 {
 		src, dst := links[i], links[i+1]
 		if !c.files[src] || seen[src] || !c.dirs[ParentOf(dst)] {
@@ -299,7 +303,11 @@ func (c *churn) step(fs *Volfs) {
 			continue
 		}
 		seen[src] = true
-		reqs = append(reqs, fmt.Sprintf("ln /%s /%s", src, dst), fmt.Sprintf("sif <%d> links_count %d", e.Ino, e.Nlink+1))
+		if _, ok := nlink[e.Ino]; !ok {
+			nlink[e.Ino] = e.Nlink
+		}
+		nlink[e.Ino]++
+		reqs = append(reqs, fmt.Sprintf("ln /%s /%s", src, dst), fmt.Sprintf("sif <%d> links_count %d", e.Ino, nlink[e.Ino]))
 		c.files[dst] = true
 		c.linked = append(c.linked, dst)
 	}
