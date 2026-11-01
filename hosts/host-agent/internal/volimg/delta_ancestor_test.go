@@ -44,8 +44,10 @@ type ancestorSnap struct {
 
 func ancestorDeltaRun(t *testing.T, seed int64) {
 	rng := rand.New(rand.NewSource(seed))
-	// Every 25th history has a directory past 1 MiB of entries.
-	big := seed%25 == 0
+	// Every 25th history has a directory past 1 MiB of entries. Under the
+	// race detector each takes minutes, so only the first runs there; the
+	// plain run still covers all of them.
+	big := seed%25 == 0 && (!raceEnabled || seed == 25)
 	var r *deltaRig
 	if big {
 		r = newDeltaRigSized(t, 256<<20, 120000)
