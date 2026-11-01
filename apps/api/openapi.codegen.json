@@ -495,6 +495,366 @@
           "error"
         ]
       },
+      "StoredResourceKind": {
+        "type": "string",
+        "enum": [
+          "volume",
+          "volume_snapshot",
+          "scratch",
+          "worker_storage"
+        ],
+        "description": "What the volume meter bills."
+      },
+      "MountImagePinCommit": {
+        "type": "object",
+        "properties": {
+          "commit_id": {
+            "type": "string"
+          },
+          "sub_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "last_used_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "pinned_until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "logical_bytes": {
+            "type": "integer"
+          },
+          "beyond_retention": {
+            "type": "boolean",
+            "description": "True when retention alone would have expired this commit."
+          }
+        },
+        "required": [
+          "commit_id",
+          "sub_paths",
+          "last_used_at",
+          "pinned_until",
+          "logical_bytes",
+          "beyond_retention"
+        ]
+      },
+      "BillingEventResource": {
+        "type": "object",
+        "description": "The stored resource a `volume.storage` event bills: one volume, scratch disk or Worker storage folder over one span inside one UTC day.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/StoredResourceKind"
+          },
+          "id": {
+            "type": "string",
+            "description": "The volume id; the sandbox id for a scratch disk; `<org>/<worker>` for Worker storage."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The volume or Worker name when the event was written."
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The region whose meter settled the event."
+          },
+          "bytes": {
+            "type": "integer",
+            "description": "The billed bytes over the span: compressed unique bytes for a volume, allocated bytes for a scratch disk, listed bytes for Worker storage."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "debited_micros": {
+            "type": "integer",
+            "description": "The part of amount_micros taken from the balance. 0 while the org is not enforced."
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "name",
+          "region",
+          "bytes",
+          "started_at",
+          "ended_at",
+          "debited_micros"
+        ]
+      },
+      "BillingEvent": {
+        "type": "object",
+        "description": "One settled charge. Immutable: use `id` as the idempotency key.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string",
+            "description": "Pass back as `?cursor=` to read the events after this one."
+          },
+          "sandbox_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event_type": {
+            "type": "string",
+            "description": "The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`."
+          },
+          "size_class": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind."
+          },
+          "quantity": {
+            "type": "number",
+            "description": "Units of size_class. GiB-hours for `volume.storage`."
+          },
+          "unit_price_micros": {
+            "type": "number",
+            "description": "µ$ per unit (per GiB-hour for `volume.storage`)."
+          },
+          "amount_micros": {
+            "type": "integer",
+            "description": "The metered charge in µ$."
+          },
+          "ts": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the charge settled."
+          },
+          "resource": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BillingEventResource"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set on `volume.storage` events; null on the others."
+          }
+        },
+        "required": [
+          "id",
+          "cursor",
+          "sandbox_id",
+          "event_type",
+          "size_class",
+          "quantity",
+          "unit_price_micros",
+          "amount_micros",
+          "ts",
+          "resource"
+        ]
+      },
+      "BillingEventPage": {
+        "type": "object",
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BillingEvent"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null when every available event has been read. Events appear 2 minutes after they settle."
+          }
+        },
+        "required": [
+          "events",
+          "next_cursor"
+        ]
+      },
+      "MountImagePins": {
+        "type": "object",
+        "description": "What a volume's derived sub_path images keep retained and billed. Each image pins its source commit for 7 days after its last use.",
+        "properties": {
+          "mount_images": {
+            "type": "integer"
+          },
+          "mount_image_bytes": {
+            "type": "integer",
+            "description": "The stored size of the images themselves."
+          },
+          "retained_commits": {
+            "type": "integer",
+            "description": "Commits retention would have expired, kept only by an image."
+          },
+          "retained_logical_bytes": {
+            "type": "integer",
+            "description": "Logical size of those commits: an upper bound on the bytes they keep billed."
+          },
+          "pinned_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "commits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MountImagePinCommit"
+            }
+          }
+        },
+        "required": [
+          "mount_images",
+          "mount_image_bytes",
+          "retained_commits",
+          "retained_logical_bytes",
+          "pinned_until",
+          "commits"
+        ]
+      },
+      "VolumeUsageKindTotal": {
+        "type": "object",
+        "properties": {
+          "resource_kind": {
+            "type": "string"
+          },
+          "gib_hours": {
+            "type": "number"
+          },
+          "metered_micros": {
+            "type": "integer"
+          },
+          "debited_micros": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "resource_kind",
+          "gib_hours",
+          "metered_micros",
+          "debited_micros"
+        ]
+      },
+      "VolumeUsageResource": {
+        "type": "object",
+        "properties": {
+          "resource_kind": {
+            "$ref": "#/components/schemas/StoredResourceKind"
+          },
+          "resource_id": {
+            "type": "string"
+          },
+          "gib_hours": {
+            "type": "number"
+          },
+          "metered_micros": {
+            "type": "integer",
+            "description": "What the meter computed, whether or not anyone was charged."
+          },
+          "debited_micros": {
+            "type": "integer",
+            "description": "What was charged. 0 while the org is not enforced."
+          },
+          "uniform": {
+            "type": "boolean",
+            "description": "False when a day was not one run at one size and one price."
+          },
+          "days": {
+            "type": "integer"
+          },
+          "mount_image_pins": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MountImagePins"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Volumes only. null when no mount image was used in 7 days."
+          }
+        },
+        "required": [
+          "resource_kind",
+          "resource_id",
+          "gib_hours",
+          "metered_micros",
+          "debited_micros",
+          "uniform",
+          "days"
+        ]
+      },
+      "VolumeUsage": {
+        "type": "object",
+        "description": "Stored-resource metering (volumes, scratch disks, Worker storage) per UTC day receipts. Metered and debited are separate numbers.",
+        "properties": {
+          "from_day": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to_day": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total_gib_hours": {
+            "type": "number"
+          },
+          "total_metered_micros": {
+            "type": "integer"
+          },
+          "total_debited_micros": {
+            "type": "integer",
+            "description": "Taken from the balance."
+          },
+          "total_pending_micros": {
+            "type": "integer",
+            "description": "Charged on the receipts, not yet taken from the balance."
+          },
+          "by_kind": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VolumeUsageKindTotal"
+            }
+          },
+          "resources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VolumeUsageResource"
+            }
+          }
+        },
+        "required": [
+          "from_day",
+          "to_day",
+          "total_gib_hours",
+          "total_metered_micros",
+          "total_debited_micros",
+          "total_pending_micros",
+          "by_kind",
+          "resources"
+        ]
+      },
       "Worker": {
         "type": "object",
         "description": "A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.",
@@ -4210,6 +4570,118 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/v1/billing/events": {
+      "get": {
+        "operationId": "getV1BillingEvents",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The `cursor` of the last event you processed."
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Only this meter, e.g. `volume.storage` or `sandbox.residential_proxy`."
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "description": "Default 100."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingEventPage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/billing/volume-usage": {
+      "get": {
+        "operationId": "getV1BillingVolumeusage",
+        "parameters": [
+          {
+            "name": "since_ms",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "Window start, epoch ms (default 30 days ago)."
+            }
+          },
+          {
+            "name": "until_ms",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "Window end, epoch ms (default now)."
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "description": "Resources listed (default 200). Totals always cover the whole window."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeUsage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
           }
         }
       }

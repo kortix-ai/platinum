@@ -105,7 +105,7 @@ export function attributeUniqueBytes(volumesByAge: Array<{ id: string; shas: Set
 
 // ── retention pass (hourly) ───────────────────────────────────────────────
 
-export async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
+export async function pinnedCommitIds(volumeId: string, opts: { subimages?: boolean } = {}): Promise<Set<string>> {
   const pins = new Set<string>();
   const add = (v: string | null | undefined) => { if (v) pins.add(v); };
   const [tags, mounts, jobs, subs, intents] = await Promise.all([
@@ -151,7 +151,7 @@ export async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
         LEFT JOIN volume_mounts m ON m.id = s.mount_id
        WHERE j.volume_id = ${volumeId} AND j.state IN ('pending','running','failed')`) as unknown as Promise<Array<{ c: string; b: string | null; o: string | null; g: string | null }>>,
     db.select({ c: volumeSubimages.commitId }).from(volumeSubimages)
-      .where(and(eq(volumeSubimages.volumeId, volumeId), sql`${volumeSubimages.lastUsedAt} > now() - interval '7 days'`)),
+      .where(and(eq(volumeSubimages.volumeId, volumeId), sql`${volumeSubimages.lastUsedAt} > now() - make_interval(days => ${SUBIMAGE_PIN_DAYS})`)),
     db.select({ c: volumeCommitIntents.commitId, b: volumeCommitIntents.baseCommitId }).from(volumeCommitIntents)
       .where(and(eq(volumeCommitIntents.volumeId, volumeId), eq(volumeCommitIntents.state, 'active'))),
   ]);
@@ -160,11 +160,73 @@ export async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
   // commits are merged against them (commits.ts givenBase).
   for (const m of mounts) { add(m.b); add(m.m); add(m.pb); add(m.pm); }
   for (const j of jobs) { add(j.c); add(j.b); add(resubmitOf({ resubmit_of: j.o })); add(j.g); }
-  for (const s of subs) add(s.c);
+  if (opts.subimages !== false) for (const s of subs) add(s.c);
   for (const i of intents) { add(i.c); add(i.b); }
   // A node replica's open commit and its last one: what its next commit diffs against.
   for (const c of await (await import('./nodeReplicas')).replicaPinnedCommits(volumeId)) add(c);
   return pins;
+}
+
+/** How long a derived sub_path image pins its source commit after its last use (pinnedCommitIds). */
+export const SUBIMAGE_PIN_DAYS = 7;
+
+export type MountImagePins = {
+  /** Derived sub_path images used in the last SUBIMAGE_PIN_DAYS days. */
+  mount_images: number;
+  /** Their stored size: billed as part of the volume, like its commits. */
+  mount_image_bytes: number;
+  /** Commits retention would have expired, kept only by a mount image. */
+  retained_commits: number;
+  /** The logical size of those commits: an upper bound on the bytes they keep
+   *  billed (a block they share with a retained commit is billed once). */
+  retained_logical_bytes: number;
+  /** When the last of these pins lapses if no mount uses its image again. */
+  pinned_until: string | null;
+  commits: Array<{ commit_id: string; sub_paths: string[]; last_used_at: string; pinned_until: string; logical_bytes: number; beyond_retention: boolean }>;
+};
+
+/**
+ * What a volume's derived sub_path images keep stored and billed. A mount of a
+ * sub_path boots from an image derived from one commit, and that image pins
+ * its commit for SUBIMAGE_PIN_DAYS days after its last use: the commit, and
+ * the history it reaches, stays retained and billed past the volume's own
+ * retention. GET /v1/billing/volume-usage reports it per volume, so an org can
+ * see why it is billed for history it thought expired. null: no recent image.
+ */
+export async function mountImagePins(volumeId: string, now = Date.now()): Promise<MountImagePins | null> {
+  const subs = await db.select({ c: volumeSubimages.commitId, p: volumeSubimages.subPath, u: volumeSubimages.lastUsedAt, b: volumeSubimages.sizeBytes })
+    .from(volumeSubimages)
+    .where(and(eq(volumeSubimages.volumeId, volumeId), sql`${volumeSubimages.lastUsedAt} > ${new Date(now - SUBIMAGE_PIN_DAYS * DAY).toISOString()}::timestamptz`));
+  if (!subs.length) return null;
+  const keepLast = cfgNumber(K.VOL_RETENTION_COMMITS) || 50;
+  const days = cfgNumber(K.VOL_RETENTION_DAYS) || 7;
+  const rows = await db.select({ id: volumeCommits.id, seq: volumeCommits.seq, onHead: volumeCommits.onHead, kind: volumeCommits.kind,
+    createdAt: volumeCommits.createdAt, logical: volumeCommits.logicalBytes })
+    .from(volumeCommits).where(and(eq(volumeCommits.volumeId, volumeId), isNull(volumeCommits.purgedAt)));
+  const without = computeRetained(rows.map((r) => ({ id: r.id, seq: r.seq === null ? null : Number(r.seq), onHead: r.onHead, kind: r.kind, createdAt: new Date(r.createdAt).getTime() })),
+    await pinnedCommitIds(volumeId, { subimages: false }), now, { keepLast, days });
+  const logical = new Map(rows.map((r) => [r.id, Number(r.logical ?? 0)]));
+  const byCommit = new Map<string, { paths: string[]; used: number }>();
+  for (const s of subs) {
+    const e = byCommit.get(s.c) ?? { paths: [], used: 0 };
+    e.paths.push(s.p);
+    e.used = Math.max(e.used, new Date(s.u).getTime());
+    byCommit.set(s.c, e);
+  }
+  const commits = [...byCommit].map(([id, e]) => ({
+    commit_id: id, sub_paths: e.paths.sort(), last_used_at: new Date(e.used).toISOString(),
+    pinned_until: new Date(e.used + SUBIMAGE_PIN_DAYS * DAY).toISOString(),
+    logical_bytes: logical.get(id) ?? 0, beyond_retention: logical.has(id) && !without.has(id),
+  })).sort((a, b) => a.pinned_until.localeCompare(b.pinned_until));
+  const beyond = commits.filter((c) => c.beyond_retention);
+  return {
+    mount_images: subs.length,
+    mount_image_bytes: subs.reduce((a, s) => a + Number(s.b ?? 0), 0),
+    retained_commits: beyond.length,
+    retained_logical_bytes: beyond.reduce((a, c) => a + c.logical_bytes, 0),
+    pinned_until: commits.length ? commits[commits.length - 1]!.pinned_until : null,
+    commits,
+  };
 }
 
 /** Ids one retention UPDATE names: a busy volume holds tens of thousands of commits, and a statement binds at most 65,535 parameters. */
@@ -1086,7 +1148,11 @@ async function blockSweepRun(opts: { dryRun?: boolean; infraRetryWaitMs?: number
       const sliceMs = round++ === 0 ? ORG_SLICE_MS : undefined;
       for (const org of pending) {
         try { lease?.alive(); } catch (e: any) { lost = true; lostWhy = e?.message ?? String(e); break; }
+        const t0 = Date.now();
         const r = await sweepOrg(org, { dryRun: opts.dryRun, alive: lease?.alive, sliceMs });
+        // Absorbed work, per org (internalCosts.ts): never billed, never throws.
+        if (!opts.dryRun) void import('../internalCosts').then(({ noteInternalCost }) => noteInternalCost({ orgId: org, source: 'vol_gc', op: 'vol.gc.sweep',
+          outcome: r.reason ? 'aborted' : r.paused ? 'paused' : 'done', secs: (Date.now() - t0) / 1000, units: r.listed }));
         // Stopped for a deploy or a pause: not the org's fault, and its finished shards are saved.
         if (halted() && !r.ran) { lost = true; lostWhy = haltReason(); break; }
         if (r.paused) { next.push(org); continue; }

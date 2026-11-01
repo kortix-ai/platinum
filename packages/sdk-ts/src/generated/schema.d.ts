@@ -212,6 +212,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/billing/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BillingEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/billing/volume-usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BillingVolumeusage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inference/models": {
         parameters: {
             query?: never;
@@ -1330,6 +1362,115 @@ export interface components {
                 type?: string;
                 code?: number | string;
             };
+        };
+        /**
+         * @description What the volume meter bills.
+         * @enum {string}
+         */
+        StoredResourceKind: "volume" | "volume_snapshot" | "scratch" | "worker_storage";
+        MountImagePinCommit: {
+            commit_id: string;
+            sub_paths: string[];
+            /** Format: date-time */
+            last_used_at: string;
+            /** Format: date-time */
+            pinned_until: string;
+            logical_bytes: number;
+            /** @description True when retention alone would have expired this commit. */
+            beyond_retention: boolean;
+        };
+        /** @description The stored resource a `volume.storage` event bills: one volume, scratch disk or Worker storage folder over one span inside one UTC day. */
+        BillingEventResource: {
+            kind: components["schemas"]["StoredResourceKind"];
+            /** @description The volume id; the sandbox id for a scratch disk; `<org>/<worker>` for Worker storage. */
+            id: string;
+            /** @description The volume or Worker name when the event was written. */
+            name: string | null;
+            /** @description The region whose meter settled the event. */
+            region: string | null;
+            /** @description The billed bytes over the span: compressed unique bytes for a volume, allocated bytes for a scratch disk, listed bytes for Worker storage. */
+            bytes: number;
+            /** Format: date-time */
+            started_at: string;
+            /** Format: date-time */
+            ended_at: string;
+            /** @description The part of amount_micros taken from the balance. 0 while the org is not enforced. */
+            debited_micros: number;
+        };
+        /** @description One settled charge. Immutable: use `id` as the idempotency key. */
+        BillingEvent: {
+            id: string;
+            /** @description Pass back as `?cursor=` to read the events after this one. */
+            cursor: string;
+            sandbox_id: string | null;
+            /** @description The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`. */
+            event_type: string;
+            /** @description The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind. */
+            size_class: string | null;
+            /** @description Units of size_class. GiB-hours for `volume.storage`. */
+            quantity: number;
+            /** @description µ$ per unit (per GiB-hour for `volume.storage`). */
+            unit_price_micros: number;
+            /** @description The metered charge in µ$. */
+            amount_micros: number;
+            /**
+             * Format: date-time
+             * @description When the charge settled.
+             */
+            ts: string;
+            /** @description Set on `volume.storage` events; null on the others. */
+            resource: components["schemas"]["BillingEventResource"] | null;
+        };
+        BillingEventPage: {
+            events: components["schemas"]["BillingEvent"][];
+            /** @description null when every available event has been read. Events appear 2 minutes after they settle. */
+            next_cursor: string | null;
+        };
+        /** @description What a volume's derived sub_path images keep retained and billed. Each image pins its source commit for 7 days after its last use. */
+        MountImagePins: {
+            mount_images: number;
+            /** @description The stored size of the images themselves. */
+            mount_image_bytes: number;
+            /** @description Commits retention would have expired, kept only by an image. */
+            retained_commits: number;
+            /** @description Logical size of those commits: an upper bound on the bytes they keep billed. */
+            retained_logical_bytes: number;
+            /** Format: date-time */
+            pinned_until: string | null;
+            commits: components["schemas"]["MountImagePinCommit"][];
+        };
+        VolumeUsageKindTotal: {
+            resource_kind: string;
+            gib_hours: number;
+            metered_micros: number;
+            debited_micros: number;
+        };
+        VolumeUsageResource: {
+            resource_kind: components["schemas"]["StoredResourceKind"];
+            resource_id: string;
+            gib_hours: number;
+            /** @description What the meter computed, whether or not anyone was charged. */
+            metered_micros: number;
+            /** @description What was charged. 0 while the org is not enforced. */
+            debited_micros: number;
+            /** @description False when a day was not one run at one size and one price. */
+            uniform: boolean;
+            days: number;
+            /** @description Volumes only. null when no mount image was used in 7 days. */
+            mount_image_pins?: components["schemas"]["MountImagePins"] | null;
+        };
+        /** @description Stored-resource metering (volumes, scratch disks, Worker storage) per UTC day receipts. Metered and debited are separate numbers. */
+        VolumeUsage: {
+            from_day: string | null;
+            to_day: string | null;
+            total_gib_hours: number;
+            total_metered_micros: number;
+            /** @description Taken from the balance. */
+            total_debited_micros: number;
+            /** @description Charged on the receipts, not yet taken from the balance. */
+            total_pending_micros: number;
+            by_kind: components["schemas"]["VolumeUsageKindTotal"][];
+            resources: components["schemas"]["VolumeUsageResource"][];
         };
         /** @description A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from. */
         Worker: {
@@ -2995,6 +3136,68 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Health"];
                 };
+            };
+        };
+    };
+    getV1BillingEvents: {
+        parameters: {
+            query?: {
+                cursor?: string;
+                event_type?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BillingEventPage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BillingVolumeusage: {
+        parameters: {
+            query?: {
+                since_ms?: number;
+                until_ms?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

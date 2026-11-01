@@ -189,6 +189,104 @@ class InferenceError(BaseModel):
     error: Error
 
 
+class StoredResourceKind(Enum):
+    """
+    What the volume meter bills.
+    """
+    volume = 'volume'
+    volume_snapshot = 'volume_snapshot'
+    scratch = 'scratch'
+    worker_storage = 'worker_storage'
+
+
+class MountImagePinCommit(BaseModel):
+    commit_id: str
+    sub_paths: list[str]
+    last_used_at: AwareDatetime
+    pinned_until: AwareDatetime
+    logical_bytes: int
+    beyond_retention: bool = Field(..., description='True when retention alone would have expired this commit.')
+
+
+class BillingEventResource(BaseModel):
+    """
+    The stored resource a `volume.storage` event bills: one volume, scratch disk or Worker storage folder over one span inside one UTC day.
+    """
+    kind: StoredResourceKind
+    id: str = Field(..., description='The volume id; the sandbox id for a scratch disk; `<org>/<worker>` for Worker storage.')
+    name: str | None = Field(..., description='The volume or Worker name when the event was written.')
+    region: str | None = Field(..., description='The region whose meter settled the event.')
+    bytes: int = Field(..., description='The billed bytes over the span: compressed unique bytes for a volume, allocated bytes for a scratch disk, listed bytes for Worker storage.')
+    started_at: AwareDatetime
+    ended_at: AwareDatetime
+    debited_micros: int = Field(..., description='The part of amount_micros taken from the balance. 0 while the org is not enforced.')
+
+
+class BillingEvent(BaseModel):
+    """
+    One settled charge. Immutable: use `id` as the idempotency key.
+    """
+    id: str
+    cursor: str = Field(..., description='Pass back as `?cursor=` to read the events after this one.')
+    sandbox_id: str | None
+    event_type: str = Field(..., description='The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`.')
+    size_class: str | None = Field(..., description='The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind.')
+    quantity: float = Field(..., description='Units of size_class. GiB-hours for `volume.storage`.')
+    unit_price_micros: float = Field(..., description='µ$ per unit (per GiB-hour for `volume.storage`).')
+    amount_micros: int = Field(..., description='The metered charge in µ$.')
+    ts: AwareDatetime = Field(..., description='When the charge settled.')
+    resource: BillingEventResource | None = Field(..., description='Set on `volume.storage` events; null on the others.')
+
+
+class BillingEventPage(BaseModel):
+    events: list[BillingEvent]
+    next_cursor: str | None = Field(..., description='null when every available event has been read. Events appear 2 minutes after they settle.')
+
+
+class MountImagePins(BaseModel):
+    """
+    What a volume's derived sub_path images keep retained and billed. Each image pins its source commit for 7 days after its last use.
+    """
+    mount_images: int
+    mount_image_bytes: int = Field(..., description='The stored size of the images themselves.')
+    retained_commits: int = Field(..., description='Commits retention would have expired, kept only by an image.')
+    retained_logical_bytes: int = Field(..., description='Logical size of those commits: an upper bound on the bytes they keep billed.')
+    pinned_until: AwareDatetime | None
+    commits: list[MountImagePinCommit]
+
+
+class VolumeUsageKindTotal(BaseModel):
+    resource_kind: str
+    gib_hours: float
+    metered_micros: int
+    debited_micros: int
+
+
+class VolumeUsageResource(BaseModel):
+    resource_kind: StoredResourceKind
+    resource_id: str
+    gib_hours: float
+    metered_micros: int = Field(..., description='What the meter computed, whether or not anyone was charged.')
+    debited_micros: int = Field(..., description='What was charged. 0 while the org is not enforced.')
+    uniform: bool = Field(..., description='False when a day was not one run at one size and one price.')
+    days: int
+    mount_image_pins: MountImagePins | None = Field(None, description='Volumes only. null when no mount image was used in 7 days.')
+
+
+class VolumeUsage(BaseModel):
+    """
+    Stored-resource metering (volumes, scratch disks, Worker storage) per UTC day receipts. Metered and debited are separate numbers.
+    """
+    from_day: str | None
+    to_day: str | None
+    total_gib_hours: float
+    total_metered_micros: int
+    total_debited_micros: int = Field(..., description='Taken from the balance.')
+    total_pending_micros: int = Field(..., description='Charged on the receipts, not yet taken from the balance.')
+    by_kind: list[VolumeUsageKindTotal]
+    resources: list[VolumeUsageResource]
+
+
 class Worker(BaseModel):
     """
     A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.

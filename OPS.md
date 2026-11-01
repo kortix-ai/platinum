@@ -434,6 +434,8 @@ which lanes are braked.
 
 **S3 backup an org's data:** `POST /v1/sandboxes/:id/backup` per sandbox; set `backup_interval_min` for continuous.
 
+**Absorbed work per org (never billed):** `GET /v1/admin/billing/internal-costs?days=7[&org_id=<org>][&limit=200]` lists, heaviest first, what Platinum does for an org and bills nobody for: every finished host command by op and outcome (`volume.gateway.subimage` derivations, `volume.gateway.merge`, node-share replica ops, `sandbox.create` boots that failed, and their `retries`), plus the volume block sweep (`vol_gc`, `units` = objects listed). `run_secs` is picked-to-finished time. The billing loop rolls `host_commands` into `org_internal_costs` every 10 minutes (`internalCosts.ts`, cursor `internal_costs.host_commands` in `region_state`); the first run backfills the 7 days `host_commands` keeps, one day per pass. A derivation re-enqueued every 45 s for 5 h (2026-11-01) reads as ~400 `volume.gateway.subimage` events on one org.
+
 **Pause the warm pool (e.g. during maintenance):** edit `POOL_CONFIGS` in `apps/api/src/warmPool.ts` (set `size: 0`) + restart CP.
 
 ---

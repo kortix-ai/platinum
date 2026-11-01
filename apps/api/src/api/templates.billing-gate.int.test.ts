@@ -10,7 +10,8 @@
 //      so the /commands/complete ratify path is a no-op) and billed nothing — a
 //      start→cancel loop was free compute on the shared build fleet.
 //   3. A build that stalls past its visibility timeout and is terminalized by
-//      the §3.1 reaper bills too (same hole, slower exploit).
+//      the §3.1 reaper bills only when its streamed log shows the tenant's own
+//      step failed; a stall from a host fault is not billed.
 //
 // Run:
 //   DATABASE_URL=... bun test src/api/templates.billing-gate.int.test.ts
@@ -163,19 +164,55 @@ dbTest('cancelling a build that was never picked up bills nothing', async () => 
   expect(Number(n)).toBe(0);
 });
 
-// ── gap 1a: a stalled build (visibility-timeout reaper) bills too ──────────
+// ── a stalled build bills only when the tenant's own build failed ─────────
+//
+// The host enforces the build deadlines itself (45 min active, 90 min wall,
+// buildio.go) and reports the outcome, a timeout included, through
+// /commands/complete. The reaper only sees a build at 100 min, when the host
+// never reported: the agent crashed, the host died, or the completion was
+// lost. That is a platform fault, and docs/billing.md says a build that fails
+// from a platform fault does not bill. Before this fix the reaper billed every
+// such build. Now it bills one only when the log the host streamed shows the
+// tenant's own step failed (isTenantBuildFault), the case where the result,
+// not the build, was lost.
 
-dbTest('a build reaped for stalling past its visibility timeout is billed', async () => {
-  await enforce(true);
-  const { tpl, cmd } = await buildingBuild(120, { visibilityS: 1 });   // picked 120s ago, 1s visibility → expired
+async function reapStalled(cmd: string): Promise<void> {
   const { expired } = await reapExpiredHostCommands();
   const mine = (expired as any[]).find((r) => r.id === cmd);
   expect(mine, 'the reaper must terminalize the stalled build and expose picked_at/payload').toBeTruthy();
   expect(mine.picked_at).toBeTruthy();
-  expect((mine.payload as any).templateId).toBe(tpl);
   await meterStalledBuildCommands(expired as any[]);
+}
+
+dbTest('a build reaped because its host never reported (a platform fault) is not billed', async () => {
+  await enforce(true);
+  const { tpl, cmd } = await buildingBuild(120, { visibilityS: 1 });   // picked 120s ago, 1s visibility → expired
+  // The host streamed progress, then went silent: no tenant failure in the log.
+  await pg!`UPDATE templates SET build_logs = ${'STEP 1/3: FROM alpine:3.20\nSTEP 2/3: RUN apk add curl\n'} WHERE id = ${tpl}`;
+  await reapStalled(cmd);
+  await Bun.sleep(200);
+  const [{ n }] = await pg!`SELECT count(*)::int AS n FROM billing_events WHERE id = ${'bill_template-build:' + cmd}`;
+  expect(Number(n)).toBe(0);
+  const [{ l }] = await pg!`SELECT count(*)::int AS l FROM credit_ledger WHERE org_id = ${ORG} AND idempotency_key = ${'template-build:' + cmd}`;
+  expect(Number(l)).toBe(0);
+});
+
+dbTest('a build reaped with no streamed log at all is not billed', async () => {
+  await enforce(true);
+  const { cmd } = await buildingBuild(120, { visibilityS: 1 });
+  await reapStalled(cmd);
+  await Bun.sleep(200);
+  const [{ n }] = await pg!`SELECT count(*)::int AS n FROM billing_events WHERE id = ${'bill_template-build:' + cmd}`;
+  expect(Number(n)).toBe(0);
+});
+
+dbTest('a build reaped after its own RUN step failed (the result was lost) is billed', async () => {
+  await enforce(true);
+  const { tpl, cmd } = await buildingBuild(120, { visibilityS: 1 });
+  await pg!`UPDATE templates SET build_logs = ${'STEP 2/3: RUN make\nmake: *** [all] Error 2\nerror building at STEP "RUN make": while running runtime: exit status 2\n'} WHERE id = ${tpl}`;
+  await reapStalled(cmd);
   const [ev] = await pg!`SELECT quantity FROM billing_events WHERE id = ${'bill_template-build:' + cmd}`;
-  expect(ev, 'the stalled build must be metered').toBeTruthy();
+  expect(ev, 'the tenant-fault stall must be metered').toBeTruthy();
   expect(Number(ev.quantity)).toBeGreaterThanOrEqual(100);
   const [led] = await pg!`SELECT metadata->>'outcome' AS outcome FROM credit_ledger
     WHERE org_id = ${ORG} AND idempotency_key = ${'template-build:' + cmd}`;

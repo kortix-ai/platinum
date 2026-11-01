@@ -72,6 +72,8 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/inference/chat/completions': 'Create a chat completion (OpenAI-compatible)',
   'GET /v1/inference/models':             'List models, with prices and capabilities',
   'GET /v1/inference/usage':              'Inference usage: tokens, requests and cost',
+  'GET /v1/billing/events':               'Every charge, oldest first, on a resumable cursor (sandboxes and stored resources)',
+  'GET /v1/billing/volume-usage':         'Stored-resource usage: volumes, scratch disks, Worker storage, mount image pins',
   'POST /v1/sandboxes/{id}/exec':          'Run a command (argv, no shell)',
   'POST /v1/sandboxes/{id}/run-code':      'Run a code snippet (python | bash | node | sh)',
   'POST /v1/sandboxes/{id}/processes':                  'Start a managed process (outlives the request)',

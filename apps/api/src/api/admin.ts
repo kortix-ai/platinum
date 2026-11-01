@@ -1008,6 +1008,22 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // Work Platinum does and absorbs, per org (internalCosts.ts): derivations,
+  // merges, node-share replicas, boots, their failures and retries, and the
+  // block sweep. Never billed. Heaviest first, so a runaway (a derivation
+  // re-enqueued every 45 s for hours) is the first row.
+  //   ?days=1..30 (default 7)  ?org_id=<org>  ?limit=1..1000 (default 200)
+  .get('/billing/internal-costs', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const days = Math.min(30, Math.max(1, Math.trunc(Number(c.req.query('days') ?? 7)) || 7));
+    const limit = Math.min(1000, Math.max(1, Math.trunc(Number(c.req.query('limit') ?? 200)) || 200));
+    const orgId = c.req.query('org_id') || undefined;
+    const sinceDay = new Date(Date.now() - (days - 1) * 86_400_000).toISOString().slice(0, 10);
+    const { listInternalCosts } = await import('../internalCosts');
+    return c.json({ since_day: sinceDay, billed: false, rows: await listInternalCosts({ sinceDay, orgId, limit }) });
+  })
+
   .get('/billing/blast-radius', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
