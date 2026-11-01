@@ -43,3 +43,9 @@ test('a listing passes each object\'s etag through, unquoted, and none when the 
   expect(got.map((o) => o.etag)).toEqual(['0cc175b9c0f1b6a831c399e269772661', 'd41d8cd98f00b204e9800998ecf8427e-2', undefined]);
   expect('etag' in got[2]!).toBe(false);
 });
+
+test('a listing truncated without a continuation token throws rather than ending early', async () => {
+  const s3 = { cfg: {} as any, client: { list: async () => ({ contents: [{ key: 'a', size: 1 }], isTruncated: true }) } } as VolS3;
+  const got: string[] = [];
+  await expect((async () => { for await (const o of listObjects(s3, 'o/recipes/ab')) got.push(o.key); })()).rejects.toThrow('no continuation token');
+});

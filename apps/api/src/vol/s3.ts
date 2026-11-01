@@ -138,7 +138,12 @@ export async function* listObjects(s3: VolS3, prefix: string): AsyncGenerator<Li
       const etag = typeof obj.eTag === 'string' && obj.eTag ? obj.eTag.replace(/^"|"$/g, '') : undefined;
       yield { key: String(obj.key), size: typeof obj.size === 'number' ? obj.size : 0, mtimeMs: lm, ...(etag ? { etag } : {}) };
     }
-    token = page?.isTruncated ? page?.nextContinuationToken : undefined;
+    // A truncated page with no token would end the listing early. Callers treat
+    // a listing as complete (a sweep's live set, its candidates), so fail closed.
+    if (page?.isTruncated && !page?.nextContinuationToken) {
+      throw new Error(`s3 list under "${prefix}" is truncated but returned no continuation token; refusing a partial listing`);
+    }
+    token = page?.isTruncated ? page.nextContinuationToken : undefined;
   } while (token);
 }
 
