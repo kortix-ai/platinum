@@ -1073,6 +1073,8 @@ export type BlockSweepOpts = {
    * (in process), the lease lapses and the run ends at its next check.
    */
   onStall?: () => void | Promise<void>;
+  /** Tests only: stands in for sweepOrg. */
+  sweepOrg?: typeof sweepOrg;
 };
 
 export async function runBlockSweep(opts: BlockSweepOpts = {}): Promise<OrgSweepResult[]> {
@@ -1115,7 +1117,10 @@ async function blockSweepRun(opts: BlockSweepOpts): Promise<OrgSweepResult[]> {
     let pending = orgs.map((o) => o.org);
     let lost = false;
     let lostWhy = '';
-    let infraRetries = 0;
+    // Per org: a big org's run lasts days, and a run-wide count spent on other
+    // orgs' blips (or its own, hours earlier) aborted it after four in all.
+    const infraTries = new Map<string, number>();
+    const sweep = opts.sweepOrg ?? sweepOrg;
     let round = 0;
     while (pending.length && !lost) {
       const next: string[] = [];
@@ -1127,12 +1132,14 @@ async function blockSweepRun(opts: BlockSweepOpts): Promise<OrgSweepResult[]> {
       const sliceMs = round++ === 0 ? ORG_SLICE_MS : undefined;
       for (const org of pending) {
         try { lease?.alive(); } catch (e: any) { lost = true; lostWhy = e?.message ?? String(e); break; }
-        const r = await sweepOrg(org, { dryRun: opts.dryRun, alive: lease?.alive, sliceMs });
+        const r = await sweep(org, { dryRun: opts.dryRun, alive: lease?.alive, sliceMs });
         // Stopped for a deploy or a pause: not the org's fault, and its finished shards are saved.
         if (halted() && !r.ran) { lost = true; lostWhy = haltReason(); break; }
         if (r.paused) { next.push(org); continue; }
-        if (r.infra && infraRetries < waits.length) {
-          console.warn(`[vol-gc] sweep ${org}: database unavailable, retrying in this run: ${r.reason}`);
+        const tries = infraTries.get(org) ?? 0;
+        if (r.infra && tries < waits.length) {
+          console.warn(`[vol-gc] sweep ${org}: database unavailable, retrying in this run (${tries + 1} of ${waits.length}): ${r.reason}`);
+          infraTries.set(org, tries + 1);
           retry.push(org);
           continue;
         }
@@ -1149,8 +1156,9 @@ async function blockSweepRun(opts: BlockSweepOpts): Promise<OrgSweepResult[]> {
       if (retry.length && !lost) {
         // Paused orgs still to run are wait enough; otherwise give the
         // database time to come back, holding the lease while we do.
-        if (!next.length && !(await waitHoldingLease(waits[infraRetries]!, lease?.alive))) { lost = true; lostWhy = 'sweep lease lost while waiting out the database'; }
-        infraRetries++;
+        // The longest wait any of them is due: they wait together.
+        const wait = waits[Math.max(...retry.map((o) => infraTries.get(o)!)) - 1]!;
+        if (!next.length && !(await waitHoldingLease(wait, lease?.alive))) { lost = true; lostWhy = 'sweep lease lost while waiting out the database'; }
       }
       pending = [...next, ...retry];
     }

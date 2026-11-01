@@ -64,7 +64,9 @@ process.env.PT_S3_SECRET_KEY = 'test';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 let org = '';
+let orgB = '';
 const vol = 'vol_0000000000000000000INFRA1';
+const volB = 'vol_0000000000000000000INFRA2';
 const commit = 'vc_00000000000000000000INFRA1';
 const ok = (kind: string, s: string) => `it/vol/${org}/${kind}/${s.slice(0, 2)}/${s}`;
 
@@ -89,6 +91,9 @@ beforeAll(async () => {
            VALUES (${vol}, ${org}, 'v', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, ${new Date(OLD)})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at)
            VALUES (${commit}, ${vol}, ${org}, 1, true, 'fast', 'system', ${sha('i')}, ${sha('x')}, 1073741824, true, ${new Date(OLD)})`;
+  orgB = await makeOrg(pg);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, created_at)
+           VALUES (${volB}, ${orgB}, 'v', 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, ${new Date(OLD)})`;
 });
 afterAll(async () => {
   server.stop(true);
@@ -96,7 +101,10 @@ afterAll(async () => {
   await pg`DELETE FROM volume_commits WHERE org_id = ${org}`;
   await pg`DELETE FROM volumes WHERE org_id = ${org}`;
   await pg`DELETE FROM region_state WHERE key = ${'vol.gc.block_sweep.org.' + org}`;
+  await pg`DELETE FROM volumes WHERE org_id = ${orgB}`;
+  await pg`DELETE FROM region_state WHERE key = ${'vol.gc.block_sweep.org.' + orgB}`;
   await cleanupOrg(pg, org);
+  await cleanupOrg(pg, orgB);
   await pg.end();
 });
 
@@ -115,4 +123,41 @@ dbTest('an org whose sweep hit a database blip is swept again in the same run, n
   expect(Number(v!.b)).toBeGreaterThan(0);
   const st = await readLoop(SWEEP_STATE);
   expect(st.abortedCount).toBe(0);
+}, 60_000);
+
+// The retry budget is the org's, not the run's. A run-wide count let the
+// first org's blips use up every org's: here org B (the big org, sliced in
+// the first round) hit its first blip after A had spent the run's two.
+dbTest('each org gets its own database retries in a run', async () => {
+  const { runBlockSweep, sweepOrg, resetBlockSweepStopForTests } = await import('./gc');
+  resetBlockSweepStopForTests();
+  await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+  store.set(ok('blocks', sha('garbage')), new Uint8Array(100));
+  const script: Record<string, Array<'infra' | 'paused'>> = { [org]: ['infra', 'infra'], [orgB]: ['paused', 'infra', 'infra'] };
+  const calls: Record<string, number> = {};
+  const warns: string[] = [];
+  const orig = console.warn;
+  console.warn = (...a: unknown[]) => { warns.push(a.map(String).join(' ')); };
+  let out;
+  try {
+    out = await runBlockSweep({
+      infraRetryWaitMs: [50, 50],
+      sweepOrg: async (o, opts) => {
+        const step = script[o]?.[(calls[o] = (calls[o] ?? 0) + 1) - 1];
+        const base = { org: o, live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0 };
+        if (step === 'infra') return { ...base, ran: false, infra: true, reason: 'aborted, nothing deleted in this pass: CONNECTION_CLOSED' };
+        if (step === 'paused') return { ...base, ran: true, paused: true };
+        return sweepOrg(o, opts);
+      },
+    });
+  } finally { console.warn = orig; }
+  for (const o of [org, orgB]) {
+    const r = out.find((x) => x.org === o)!;
+    expect(r.reason).toBeUndefined();
+    expect(r.ran).toBe(true);
+    expect(warns.filter((l) => l.includes(`sweep ${o}: database unavailable, retrying in this run`)).length).toBe(2);
+  }
+  expect(calls[org]).toBe(3);
+  expect(calls[orgB]).toBe(4);
+  expect(store.has(ok('blocks', sha('garbage')))).toBe(false);
 }, 60_000);
