@@ -134,6 +134,12 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 			return nil, fmt.Errorf("volgw: subimage: drop lost+found: %w", err)
 		}
 	}
+	// Every byte of the folder that no source block shares is copied up, and
+	// the folder cap (10 GiB) is well past the scratch budget (2 GiB): a
+	// folder under the cap failed its build once it copied more than the
+	// budget, and failed the same way on every retry. Past the budget the
+	// copied-up blocks are stored early instead, as a merge's are.
+	s.img.SpillToStore()
 	src := volimg.NewLayered(ctx, st, r.OrgID, srcMap, 1)
 	blockSHA := func(i int64) (volimg.SHA, bool) {
 		sha, _ := srcMap.BlockSHA(i)
@@ -153,6 +159,11 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 		cp := *e
 		cp.Path = rel
 		if err := s.putFromSide(rel, &cp, src, blockSHA); err != nil {
+			if errors.Is(err, volimg.ErrScratchFull) {
+				// Same inputs, same outcome: a refusal, never a retry.
+				return nil, apiErr(422, "sub_path_too_large", "the subdirectory is larger than a sub_path mount can build",
+					map[string]any{"max_bytes": maxBytes, "bytes": content})
+			}
 			return nil, fmt.Errorf("volgw: subimage %s: %w", rel, err)
 		}
 		s.touch(rel, e.Vid)

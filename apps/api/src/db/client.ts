@@ -1,4 +1,5 @@
 import { dbPrepareFor, withPreparedStatements } from './prepare';
+import { armWarm, warmOptsFor } from './warmOnOpen';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
@@ -300,13 +301,14 @@ publishRequestPoolMax(poolMax);
 // withPreparedStatements sits INSIDE the retry proxy: drizzle's postgres-js
 // driver calls client.unsafe() with no options, and postgres.js defaults that
 // to prepare:false whatever the client was built with (db/prepare.ts).
-export const sql = withReadOnlyRetry(withPreparedStatements(postgres(url, {
+export const sql = withReadOnlyRetry(withPreparedStatements(armWarm(postgres(url, {
   ...baseOpts,
+  ...warmOptsFor('cp', dbPrepare),
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
   } as any,
-}), dbPrepare));
+})), dbPrepare));
 export const db = drizzle(sql, { schema });
 
 // POOL FLOOR. postgres.js opens connections lazily and closes them after

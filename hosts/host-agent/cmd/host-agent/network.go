@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
@@ -270,6 +271,19 @@ func guestMACToIP(mac string) string {
 // the agent and it carries an EBUSY-under-burst history (see the file header);
 // reordering it buys nothing here.
 func setupTAP(tapName, mac, ip string) error {
+	if err := createTapLink(tapName); err != nil {
+		return err
+	}
+	stageTapBindings(tapName, l2iso.Binding{IP: ip, MAC: mac})
+	if err := joinTapBridge(tapName); err != nil {
+		teardownTAP(tapName)
+		return err
+	}
+	return nil
+}
+
+// createTapLink replaces any stale link of that name with a fresh, unbridged TAP.
+func createTapLink(tapName string) error {
 	// Idempotent: if a TAP with this name exists (orphan from a previous failed
 	// create whose cleanup didn't run), delete it first. Avoids EBUSY collisions
 	// under burst load. Anything actively using a TAP with this exact name was
@@ -278,17 +292,93 @@ func setupTAP(tapName, mac, ip string) error {
 	if out, err := exec.Command("ip", "tuntap", "add", "dev", tapName, "mode", "tap").CombinedOutput(); err != nil {
 		return fmt.Errorf("ip tuntap add %s: %w: %s", tapName, err, out)
 	}
-	stageTapBindings(tapName, l2iso.Binding{IP: ip, MAC: mac})
+	return nil
+}
+
+// joinTapBridge bridges a TAP and brings it up. Its anti-spoof bindings must
+// already be staged: from here on its frames cross the bridge.
+func joinTapBridge(tapName string) error {
 	// One `ip` process runs both, in order: master, then up. `ip -batch` stops at
 	// the first failing line and exits non-zero.
 	if out, err := ipBatch(
 		fmt.Sprintf("link set dev %s master %s", tapName, bridgeName),
 		fmt.Sprintf("link set dev %s up", tapName),
 	); err != nil {
-		teardownTAP(tapName)
 		return fmt.Errorf("join %s to %s: %w: %s", tapName, bridgeName, err, out)
 	}
 	return nil
+}
+
+// tapNet is prepareTapNetwork's steps, swapped in tests to prove the ordering.
+var tapNet = struct {
+	createLink      func(tap string) error
+	joinBridge      func(tap string) error
+	releaseBindings func(tap string)
+	stageBindings   func(tap string, b l2iso.Binding)
+	clearEgress     func(tap string)
+	applyEgress     func(sandboxID, tap, ip string, w egresspolicy.Wire) error
+	teardown        func(tap string)
+}{
+	createLink:      createTapLink,
+	joinBridge:      joinTapBridge,
+	releaseBindings: releaseTapBindings,
+	stageBindings:   func(tap string, b l2iso.Binding) { stageTapBindings(tap, b) },
+	clearEgress:     clearEgressZombie,
+	applyEgress:     applyEgressPolicyToTap,
+	teardown:        teardownTAP,
+}
+
+// prepareTapNetwork makes a sandbox's TAP ready for its VM to start on: the link,
+// its anti-spoof bindings and its egress policy. Every ip and nft call is its own
+// process (2-7 ms each on a quiet prod host, up to ~30 ms on a busy one), and the
+// three live in independent places: the link, nft's bridge table (bindings keyed
+// by TAP name) and nft's inet filter (the egress chain, keyed by guest address,
+// never by interface). So the independent chains run at once instead of one after
+// another (33 ms of serial calls in a prod resume, traced 2026-10-31). What stays
+// ordered:
+//   - a previous life's bindings are released before the new ones are staged:
+//     the same TAP key;
+//   - the bindings and the link both exist before the TAP joins the bridge, so the
+//     TAP is never on the segment unbound (setupTAP's invariant);
+//   - a previous life's egress jumps, chain and proxy state go before the policy
+//     is applied, which re-creates them;
+//   - all of it finishes before this returns, and the VM starts only after.
+//
+// clearZombies (a resume, whose TAP name and address are reused) also clears what
+// teardownTAP clears. A create's TAP is new; createTapLink still drops a stale
+// link. On any error everything is torn down, after every step has finished.
+// policyErr is the egress policy's error, linkErr the link's or the bridge's.
+func prepareTapNetwork(sandboxID, tap, mac, ip string, egress *egresspolicy.Wire, clearZombies bool) (linkErr, policyErr error) {
+	if clearZombies {
+		// The link first, then the meter's final read of it, as teardownTAP does.
+		delLinkIfPresent(tap)
+		meterReleaseTap(tap)
+	}
+	linkDone := make(chan error, 1)
+	go func() { linkDone <- tapNet.createLink(tap) }()
+	policyDone := make(chan error, 1)
+	go func() {
+		if clearZombies {
+			tapNet.clearEgress(tap)
+		}
+		if egress == nil {
+			policyDone <- nil
+			return
+		}
+		policyDone <- tapNet.applyEgress(sandboxID, tap, ip, *egress)
+	}()
+	if clearZombies {
+		tapNet.releaseBindings(tap)
+	}
+	tapNet.stageBindings(tap, l2iso.Binding{IP: ip, MAC: mac})
+	if linkErr = <-linkDone; linkErr == nil {
+		linkErr = tapNet.joinBridge(tap)
+	}
+	policyErr = <-policyDone
+	if linkErr != nil || policyErr != nil {
+		tapNet.teardown(tap)
+	}
+	return linkErr, policyErr
 }
 
 // netClassDir lists every network interface the kernel has. A var for tests.
@@ -365,10 +455,17 @@ func teardownTAP(tapName string) {
 	// Drop the anti-spoof bindings with the interface. Best effort; the 60s
 	// reconcile is the real reaper.
 	releaseTapBindings(tapName)
-	// Clean any per-TAP egress chain on the way out. Remove the forward jump(s)
-	// pointing at the chain FIRST — nft won't delete a referenced chain (it
-	// fails silently), which would leak both the jump and the chain and let a
-	// recycled IP inherit a dead sandbox's egress policy.
+	// And any per-TAP egress chain, its jumps and its proxy state.
+	clearEgressZombie(tapName)
+}
+
+// clearEgressZombie removes a TAP's egress chain, its jumps and its proxy state:
+// teardownTAP's egress half, also run by a resume before its policy is re-applied
+// (prepareTapNetwork).
+func clearEgressZombie(tapName string) {
+	// Remove the forward jump(s) pointing at the chain FIRST — nft won't delete a
+	// referenced chain (it fails silently), which would leak both the jump and the
+	// chain and let a recycled IP inherit a dead sandbox's egress policy.
 	chain := egressChainName(tapName)
 	removeEgressJumps(chain)
 	// `nft delete chain` commits a ruleset transaction (~13 ms) even for an absent
