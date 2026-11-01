@@ -954,3 +954,30 @@ func TestJournalMemoryRefusalCannotPublish(t *testing.T) {
 		t.Fatalf("retry readback: %v", err)
 	}
 }
+
+// A landed commit drops its epoch's journal while the epoch's removal,
+// which runs once the retired layer sets drain, may drop it too.
+func TestJournalDropRacesEpochRemoval(t *testing.T) {
+	refs := testRefs(0, 1000, 100)
+	for i := 0; i < 20; i++ {
+		dir := t.TempDir()
+		e, err := openEpoch(dir, 2, 4*BlockSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.journal = newChunkJournal(dir, testJournalHdr)
+		e.journal.begin()
+		addPacks(e.journal, refs)
+		e.journal.end()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); <-start; e.dropJournal(dir) }()
+		go func() { defer wg.Done(); <-start; e.remove(dir) }()
+		close(start)
+		wg.Wait()
+		if _, err := os.Stat(journalPath(dir, 2)); !os.IsNotExist(err) {
+			t.Fatal("the landed epoch kept its journal")
+		}
+	}
+}

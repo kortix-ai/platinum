@@ -763,6 +763,8 @@ func (j *chunkJournal) close() {
 // journal returns the epoch's chunk journal without materializing its index.
 // Replay belongs to an admitted commit attempt. Under commitMu.
 func (m *Mount) journal(e *epoch) *chunkJournal {
+	e.jmu.Lock()
+	defer e.jmu.Unlock()
 	if e.journal == nil {
 		e.journal = newChunkJournal(m.dir, journalHeader{Org: m.org(), VolumeID: m.st.VolumeID, CommitID: e.commitID, Epoch: e.id})
 	}
@@ -771,16 +773,18 @@ func (m *Mount) journal(e *epoch) *chunkJournal {
 
 // dropJournal removes the epoch's journal once its commit landed.
 func (e *epoch) dropJournal(dir string) {
-	if e.journal != nil {
-		e.journal.remove()
-		e.journal = nil
-		return
+	e.jmu.Lock()
+	j := e.journal
+	e.journal = nil
+	if j == nil {
+		e.removeOldJournal(dir)
 	}
-	e.removeOldJournal(dir)
+	e.jmu.Unlock()
+	j.remove()
 }
 
 // removeOldJournal removes the journal an earlier mount of the epoch left
-// and this one never read, while the path still names that file.
+// and this one never read, while the path still names that file. Under jmu.
 func (e *epoch) removeOldJournal(dir string) {
 	if e.oldJournal == nil {
 		return

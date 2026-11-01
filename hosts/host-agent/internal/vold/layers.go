@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -51,12 +52,15 @@ type epoch struct {
 	// journal: what earlier tries to commit the epoch stored (format 2), so
 	// a try that fails part way leaves the next less to upload, in this
 	// process or after a restart (chunkjournal.go). Set by the first try,
-	// under commitMu.
+	// under commitMu and jmu.
 	journal *chunkJournal
 	// oldJournal: the journal file an earlier mount of the epoch left, as
 	// it was when the epoch opened (removed with the epoch even if no try
 	// read it).
 	oldJournal os.FileInfo
+	// jmu guards journal and oldJournal: a landed commit drops them while
+	// the epoch's removal, once its readers drain, may drop them too.
+	jmu sync.Mutex
 	// holdSince is the first try to commit the epoch, and holdNeed the
 	// most a try held of the host's commit memory (Config.Hold). In memory
 	// only, under commitMu.
@@ -98,7 +102,10 @@ func openEpoch(dir string, id int, size int64) (*epoch, error) {
 
 func (e *epoch) close() {
 	e.dropIndex()
-	e.journal.close()
+	e.jmu.Lock()
+	j := e.journal
+	e.jmu.Unlock()
+	j.close()
 	e.bm.close()
 	e.ovl.Close()
 	e.replay.Close()
