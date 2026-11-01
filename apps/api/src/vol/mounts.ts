@@ -436,6 +436,10 @@ async function prepareOne(
   vol = (await resolveVolume(orgId, s.volume)) ?? vol;
   mark('pm_departing');
   if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
+  // Without a sub_path the head read here is the one mounted: it goes out
+  // with the checks rather than after them (a refusal still wins).
+  const headP = s.subdir ? null : commitById(vol.headCommitId);
+  headP?.catch(() => {});
   await assertMountableBeside(vol, s.exclusive === true, db, { refuseRootUse: true });
   mark('pm_checks');
   if (s.subdir) {
@@ -443,7 +447,7 @@ async function prepareOne(
     vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs });
     mark('pm_dir');
   }
-  const head = await commitById(vol.headCommitId!);
+  const head = await (headP ?? commitById(vol.headCommitId!));
   if (!head) throw new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`);
   mark('pm_head');
   let commit: CommitRef = refOf(head);
@@ -1666,7 +1670,16 @@ export async function resetGuestCaps(templateId: string): Promise<boolean> {
 
 /** Can this host take a mount of this volume right now? */
 export async function hostCanMount(hostId: string, fingerprint: string | null): Promise<boolean> {
+  return hostMountsWith(await hostVolFacts(hostId), fingerprint);
+}
+
+/** What hostCanMount reads of a host, read once by a caller that also needs its volV. */
+export type HostVolFacts = { volV: number; fp: string | null } | null;
+export async function hostVolFacts(hostId: string): Promise<HostVolFacts> {
   const [h] = await db.select({ volV: hosts.volV, fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+  return h ? { volV: Number(h.volV ?? 0), fp: h.fp ?? null } : null;
+}
+export function hostMountsWith(h: HostVolFacts, fingerprint: string | null): boolean {
   return !!h && h.volV >= 1 && (!fingerprint || h.fp === fingerprint);
 }
 

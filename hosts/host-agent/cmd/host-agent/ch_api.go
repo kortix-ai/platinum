@@ -26,6 +26,11 @@ import (
 // answer is an error carrying the body, as ch-remote printed it. A request that
 // outlives timeout is reported as "(VMM wedged)", the wording callers test for.
 func chAPIRequest(apiSock string, timeout time.Duration, method, endpoint string) ([]byte, error) {
+	return chAPIRequestBody(apiSock, timeout, method, endpoint, nil)
+}
+
+// chAPIRequestBody is chAPIRequest with a JSON request body (nil for none).
+func chAPIRequestBody(apiSock string, timeout time.Duration, method, endpoint string, body []byte) ([]byte, error) {
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -34,9 +39,16 @@ func chAPIRequest(apiSock string, timeout time.Duration, method, endpoint string
 		},
 	}
 	defer tr.CloseIdleConnections()
-	req, err := http.NewRequest(method, "http://localhost/api/v1/"+endpoint, nil)
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, "http://localhost/api/v1/"+endpoint, rd)
 	if err != nil {
 		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := (&http.Client{Transport: tr, Timeout: timeout}).Do(req)
 	if err != nil {
@@ -46,11 +58,11 @@ func chAPIRequest(apiSock string, timeout time.Duration, method, endpoint string
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	out, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode/100 != 2 {
-		return body, fmt.Errorf("cloud-hypervisor %s: %s: %s", endpoint, resp.Status, bytes.TrimSpace(body))
+		return out, fmt.Errorf("cloud-hypervisor %s: %s: %s", endpoint, resp.Status, bytes.TrimSpace(out))
 	}
-	return body, nil
+	return out, nil
 }
 
 func isNetTimeout(err error) bool {

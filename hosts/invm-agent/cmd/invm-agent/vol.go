@@ -122,18 +122,67 @@ func findVolDisk(serial string) (volDisk, bool) {
 	return volDisk{}, false
 }
 
-// waitVolDisk polls for a disk that may still be arriving through hotplug.
+// volDiskRescan is the longest waitVolDisk goes without looking again: the
+// backstop for a uevent it did not get (no socket, a full receive buffer).
+const volDiskRescan = 10 * time.Millisecond
+
+// waitVolDisk finds the disk carrying serial, waiting up to wait for one still
+// arriving through hotplug. It looks again on each kernel uevent rather than
+// on a timer: a hot-added disk appears a few ms after the host's add-disk
+// returns, and a fixed 10 ms poll then cost most of an interval per attach.
 func waitVolDisk(serial string, wait time.Duration) (volDisk, bool) {
 	deadline := time.Now().Add(wait)
+	// Subscribed before the first scan, so a disk added in between still
+	// wakes the wait.
+	ue := openUevents()
+	if ue >= 0 {
+		defer unix.Close(ue)
+	}
+	var buf []byte
 	for {
 		if d, ok := findVolDisk(serial); ok {
 			return d, true
 		}
-		if time.Now().After(deadline) {
+		left := time.Until(deadline)
+		if left <= 0 {
 			return volDisk{}, false
 		}
-		time.Sleep(10 * time.Millisecond)
+		step := min(left, volDiskRescan)
+		if ue < 0 {
+			time.Sleep(step)
+			continue
+		}
+		fds := []unix.PollFd{{Fd: int32(ue), Events: unix.POLLIN}}
+		n, err := unix.Poll(fds, int((step+time.Millisecond-1)/time.Millisecond))
+		if err != nil && !errors.Is(err, unix.EINTR) {
+			time.Sleep(step)
+			continue
+		}
+		if n > 0 {
+			if buf == nil {
+				buf = make([]byte, 16<<10)
+			}
+			for { // one rescan for the whole burst (pci, virtio, block)
+				if _, _, err := unix.Recvfrom(ue, buf, unix.MSG_DONTWAIT); err != nil {
+					break
+				}
+			}
+		}
 	}
+}
+
+// openUevents subscribes to the kernel's uevent broadcast; -1 when it cannot,
+// and waitVolDisk then polls.
+func openUevents() int {
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_KOBJECT_UEVENT)
+	if err != nil {
+		return -1
+	}
+	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK, Groups: 1}); err != nil {
+		unix.Close(fd)
+		return -1
+	}
+	return fd
 }
 
 // readDevT parses a sysfs "MAJ:MIN" dev attribute.

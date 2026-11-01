@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -723,15 +724,32 @@ func volHotplugQueues(sandboxID string) int {
 	return min(max(cpu, 1), 8)
 }
 
+// volDiskConfig is volDiskSpec as CH's DiskConfig JSON (the shape vm.info
+// reports), with the disk rate limiter a cold boot gives the same disk.
+func volDiskConfig(d vold.Device, queues int, l vmRateLimits) map[string]any {
+	c := map[string]any{
+		"path": d.NodePath, "readonly": d.ReadOnly, "image_type": "Raw", "direct": true,
+		"num_queues": max(queues, 1), "queue_size": 256, "id": d.CHID, "serial": d.Serial,
+	}
+	if rl := l.diskRateLimiterJSON(); rl != nil {
+		c["rate_limiter_config"] = rl
+	}
+	return c
+}
+
+// volAddDisk hot-plugs a volume disk through CH's API socket, in process: a
+// ch-remote exec cost more than CH's own add-disk on every attach.
 func volAddDisk(sandboxID, apiSock string, d vold.Device) error {
 	if err := volEnsureNode(d); err != nil {
 		return err
 	}
 	// The same per-disk speed limit a cold boot gives this volume (vm_ratelimit.go).
-	spec := volDiskSpec(d, volHotplugQueues(sandboxID)) + vmRateLimitsFromEnv().diskOpts()
-	out, err := chRemoteCtx(apiSock, 30*time.Second, "add-disk", spec)
+	body, err := json.Marshal(volDiskConfig(d, volHotplugQueues(sandboxID), vmRateLimitsFromEnv()))
 	if err != nil {
-		return fmt.Errorf("ch add-disk: %w: %s", err, strings.TrimSpace(string(out)))
+		return err
+	}
+	if _, err := chAPIRequestBody(apiSock, 30*time.Second, http.MethodPut, "vm.add-disk", body); err != nil {
+		return fmt.Errorf("ch add-disk: %w", err)
 	}
 	return nil
 }
@@ -805,8 +823,9 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	if p.Mount.ReadOnly && p.Mount.View {
 		go volViewEnsureWALAfterMount(p.SandboxID, p.Mount.MountID)
 	}
-	volReport(p.SandboxID, p.Mount.MountID, vold.MountReport{State: "mounted", Generation: p.Mount.Generation,
-		MountedCommitID: p.Mount.Commit.CommitID, BaseCommitID: p.Mount.BaseCommitID, DeviceID: d.CHID, Serial: d.Serial})
+	// The completion is the mounted report: the CP applies it before it
+	// answers the attach (vol/hostApi.ts), one round trip fewer than a
+	// report sent first.
 	res := map[string]any{
 		"mountId": p.Mount.MountID, "deviceId": d.CHID, "serial": d.Serial, "guestDevice": guestDev,
 		"generation": p.Mount.Generation, "mountedCommitId": p.Mount.Commit.CommitID,
