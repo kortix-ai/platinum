@@ -3928,6 +3928,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     timing.mark('p_credit');
+    // Booting an existing volume as the root disk: its preparation is reads
+    // only (the volume, its live mounts, its head), so it starts here, beside
+    // the mounts' below, instead of after them. Only when every check the
+    // root_volume block makes would pass; its answer, or its refusal, is
+    // still judged there, after the mounts', so the same error wins.
+    // `root_volume: true` makes a volume, so it still waits for the mounts.
+    const rootAuthor = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
+    const rootVol = raw.root_volume ? await import('../vol/rootVolume') : null;
+    const earlyRoot = (() => {
+      if (!rootVol || !rootVolumeEnabled(auth.orgId) || mountSpecs.some((m) => m.mountPath === '/')) return null;
+      let opt: ReturnType<typeof rootVol.parseRootVolumeOpt>;
+      try { opt = rootVol.parseRootVolumeOpt(raw.root_volume); } catch { return null; }
+      if (!opt || opt === true) return null;
+      if (opt.volume !== c.get('rootVolumeGrant') && !mountScopeAllowed(auth, [{ readOnly: false }])) return null;
+      const prep = rootVol.prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, rootAuthor);
+      prep.catch(() => {}); // judged in the root_volume block, or dropped with a refused mount
+      return prep;
+    })();
     // Each mount resolved to the image it will serve. Before the transaction:
     // it may take a gateway round trip (a missing subdir, a sub_path image).
     let preparedMounts: PreparedMount[] = [];
@@ -3946,7 +3964,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         preparedMounts = await prepareMounts(auth.orgId, mountSpecs, {
           subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth), openBehindHead: true, charge: (phase, ms) => timing.charge(phase, ms),
         });
-        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
+        // With a root volume the placement is worked out once, below, over
+        // all of them: two passes were four round trips in a row.
+        if (!raw.root_volume) mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         if (e instanceof VolPathError) return err(c, 400, 'bad_request', e.message);
@@ -3957,7 +3977,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (!rootVolumeEnabled(auth.orgId)) return err(c, 404, 'not_found', 'root volumes are not enabled for this organization');
       if (mountSpecs.some((m) => m.mountPath === '/')) return err(c, 400, 'bad_request', 'root_volume and a volume mounted at / cannot be combined');
       try {
-        const { parseRootVolumeOpt, prepareRootMount } = await import('../vol/rootVolume');
+        const { parseRootVolumeOpt, prepareRootMount } = rootVol!;
         const opt = parseRootVolumeOpt(raw.root_volume)!;
         // Booting an EXISTING volume as the root disk reads and rewrites every
         // byte of it from a box the caller can exec in, so it needs what a
@@ -3975,8 +3995,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (opt !== true && opt.volume !== c.get('rootVolumeGrant') && !mountScopeAllowed(auth, [{ readOnly: false }])) {
           return c.json({ error: 'booting an existing volume as the root disk needs the volumes:write scope', code: 'insufficient_scope', required: 'volumes:write' }, 403);
         }
-        const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
-        preparedMounts = [await prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, author), ...preparedMounts];
+        preparedMounts = [await (earlyRoot ?? prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, rootAuthor)), ...preparedMounts];
         // Placement goes where the volume's blocks are warm, like any mount.
         mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
       } catch (e: any) {
