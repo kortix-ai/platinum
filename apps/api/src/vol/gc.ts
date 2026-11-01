@@ -818,7 +818,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       SELECT count(*)::int AS n FROM volume_commits WHERE org_id = ${org} AND meta_flushed = false
          AND created_at < ${new Date(now - META_UNFLUSHED_SWEEP_BLOCK_MS).toISOString()}::timestamptz`)) as any[];
     if (Number(stuck?.n ?? 0) > 0) throw new SweepAbort(`${stuck.n} commit(s) have held inline metadata unflushed for over an hour`);
-    const out = await sweepSharded(io, { now, trashMs, dryRun: opts.dryRun, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs });
+    const out = await sweepSharded(io, { now, trashMs, label: org, dryRun: opts.dryRun, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass, alive: opts.alive, sliceMs: opts.sliceMs });
     Object.assign(res, { live: out.live, listed: out.listed, quarantined: out.quarantined, skippedRelive: out.skippedRelive, trashDeleted: out.trashDeleted, trashRestored: out.trashRestored });
     if (out.resumed) res.resumed = true;
     if (out.deletedMissing) {

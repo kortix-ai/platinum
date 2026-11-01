@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { attributeUniqueBytes, sweepCandidates, type Listed } from './gc';
-import { MapCache, reapDeadSpills, sweepSharded, trashAction, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
+import { MapCache, MAX_RUN_AGE_MS, reapDeadSpills, sweepSharded, trashAction, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
 import type { ObjKind } from './s3';
 
 const H = 3_600_000;
@@ -425,8 +425,8 @@ describe('fail closed, resume', () => {
     expect(progress.p!.done).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
   });
 
-  test('stale progress from an older run is not resumed', async () => {
-    const progress = { p: { now: NOW - 80 * H, shards: 16, done: [0, 1, 2], bill: { vol000: 999 }, counters: { live: 1, listed: 1, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } } as SweepProgress };
+  test('progress of a run older than MAX_RUN_AGE_MS is not resumed', async () => {
+    const progress = { p: { now: NOW - MAX_RUN_AGE_MS - H, shards: 16, done: [0, 1, 2], bill: { vol000: 999 }, counters: { live: 1, listed: 1, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } } as SweepProgress };
     const out = await sweepSharded(fakeIO(world(2, 6, 10), progress), { now: NOW, trashMs: TRASH_MS, shards: 16 });
     expect(out.resumed).toBe(false);
     expect(out.now).toBe(NOW);
