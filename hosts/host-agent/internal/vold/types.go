@@ -657,11 +657,14 @@ type IndexResult struct {
 	// is nothing for a merge to fold in (see CommitReq.ForeignOnly).
 	ForeignOnly bool
 	// Unchanged: the delta against the base index is empty and no placed
-	// copy went missing. Every path is as the base has it (data writes move
-	// a file's mtime, ctime, size or extents, all of which the index keeps),
-	// so nothing in the commit is a change a merge could fold in: what moved
-	// is filesystem metadata alone (the superblock, the journal, group
-	// descriptors a mount or unmount rewrites).
+	// copy went missing. Every path is as the base's index has it, so a merge
+	// (which works from the index alone) has nothing to fold in; what moved
+	// is typically filesystem metadata (the superblock, the journal, group
+	// descriptors a mount or unmount rewrites). The index sees a write only
+	// through the inode (mtime, ctime, size, extents): an in-place write of
+	// the same size whose timestamp never reached the disk (lazytime, or the
+	// guest gone before jbd2 committed it) looks unchanged here, as it does
+	// to the merge.
 	Unchanged bool
 	// Removed are the placed copies (IndexReq.Adopt with PlacedAt) the
 	// image no longer holds and the delta does not decide: see RemovedCopy.

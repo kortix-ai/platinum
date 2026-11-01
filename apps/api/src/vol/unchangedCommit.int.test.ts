@@ -119,3 +119,35 @@ dbTest('a commit with a change of its own still queues its merge, and a departin
   expect((await submitCommit(carrier)).outcome).toBe('queued');
   expect((await jobOf(carrier.commitId))!.state).not.toBe('done');
 });
+
+// A commit settled on the head as it stands is what a tag, fork or restore of
+// it resolves to (service.ts restorableCommit). Behind an earlier job of the
+// same mount still pending, that head lacks the earlier commit's writes, and
+// they would be missing from the tag for good: such a commit queues instead,
+// and its job runs after the earlier one.
+dbTest('an unchanged commit behind its mount\'s own pending merge queues, and never resolves to the head before it', async () => {
+  const { submitCommit } = await import('./commits');
+  const { restorableCommit } = await import('./service');
+  const { commitById } = await import('./commits');
+  const v = await volumeWithEndedMount('a');
+
+  const c1 = commitArgs(v, 'a', { sideKind: 'side', stats: { changed_paths: 2, deleted_paths: 0, dirty_blocks: 4 } });
+  expect((await submitCommit(c1)).outcome).toBe('queued');
+  expect((await jobOf(c1.commitId))!.state).toBe('pending');
+
+  const c2 = commitArgs(v, 'a', { sideKind: 'side', baseCommitId: c1.commitId, unchanged: true });
+  expect((await submitCommit(c2)).outcome).toBe('queued');
+  const j2 = await jobOf(c2.commitId);
+  expect(j2!.state).not.toBe('done');
+
+  const [vol] = await pg`SELECT * FROM volumes WHERE id = ${v.id}`;
+  const rec = (await commitById(c2.commitId))!;
+  let resolved: string | null = null;
+  try { resolved = (await restorableCommit({ ...vol, id: v.id } as any, rec)).id; } catch (e: any) { expect(e.code).toBe('conflict'); }
+  expect(resolved).not.toBe(v.head);
+
+  // A foreign-only commit behind the same pending job queues too.
+  const c3 = commitArgs(v, 'a', { sideKind: 'side', baseCommitId: c2.commitId, foreignOnly: true });
+  expect((await submitCommit(c3)).outcome).toBe('queued');
+  expect((await jobOf(c3.commitId))!.state).not.toBe('done');
+});

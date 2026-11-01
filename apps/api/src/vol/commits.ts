@@ -538,8 +538,9 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   let foreignOnly = args.foreignOnly === true && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
   // A commit that carries removed copies has a change its image cannot show.
   const unchanged = args.unchanged === true && removedCopiesOf(args.stats).length === 0;
+  let queuedUnsettled = false; // the side commit's job was queued to run
   const result: SubmitResult = await db.transaction(async (tx: Tx) => {
-    clamped = null; droppedCopies = 0; // a retried transaction decides again
+    clamped = null; droppedCopies = 0; queuedUnsettled = false; // a retried transaction decides again
     // NO KEY UPDATE, not UPDATE: it still serializes every head mover, but
     // not the FK KEY SHARE each insert of a volume's child row takes. Under
     // FOR UPDATE a transaction holding this commit's mount row and then
@@ -563,6 +564,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       if (prior.volumeId !== vol.id) throw new VolConflict(409, 'conflict', 'commit id belongs to another volume');
       if (prior.onHead) return { outcome: 'fast', headCommitId: vol.headCommitId!, seq: Number(prior.seq), commitId: prior.id };
       const [job] = await tx.select().from(volumeMergeJobs).where(eq(volumeMergeJobs.sideCommitId, prior.id)).limit(1);
+      queuedUnsettled = job?.state !== 'done';
       return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id };
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
@@ -660,7 +662,22 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
         ...common, seq: null, onHead: false, kind: args.sideKind ?? 'side', parentId: null,
       }).returning();
       const jobId = newMergeJobId();
-      const settled = foreignOnly || unchanged;
+      // Settled on the head as it stands only when that head holds every
+      // earlier change of this mount: a job of its own still pending,
+      // running or parked would land after it, and the settled result
+      // (what a tag, fork or restore of this commit resolves to,
+      // service.ts restorableCommit) would then lack those writes for good.
+      // Behind such a job it queues like any side commit, in order.
+      let settled = foreignOnly || unchanged;
+      if (settled && args.mountId) {
+        const [behind] = await tx.execute(sql`
+          SELECT 1 FROM volume_merge_jobs j JOIN volume_commits c ON c.id = j.side_commit_id
+           WHERE j.volume_id = ${vol.id} AND c.mount_id = ${args.mountId} AND j.side_commit_id <> ${args.commitId}
+             AND (j.state IN ('pending', 'running') OR (j.state = 'failed' AND j.superseded_at IS NULL))
+           LIMIT 1`) as any[];
+        if (behind) settled = false;
+      }
+      queuedUnsettled = !settled;
       writes.push(tx.insert(volumeMergeJobs).values({
         id: jobId, volumeId: vol.id, sideCommitId: args.commitId, subPath,
         ...(settled ? { state: 'done', resultCommitId: vol.headCommitId, finishedAt: now } : {}),
@@ -703,7 +720,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   // merge lands (completeMerge schedules the syncs then).
   if (result.outcome === 'fast') void scheduleDriveSync(args.volumeId);
   if (args.mountId) notifyVol(mountKey(args.mountId));
-  if (result.outcome === 'queued' && !foreignOnly && !unchanged) void dispatchMerge(args.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${args.volumeId}: ${e?.message ?? e}`));
+  if (result.outcome === 'queued' && queuedUnsettled) void dispatchMerge(args.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${args.volumeId}: ${e?.message ?? e}`));
   return result;
 }
 
