@@ -10,6 +10,8 @@ const { newCommitId, newVolumeId } = await import('./paths');
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'd'.repeat(64);
+// The folder cap a free-tier org gets: vol.subdir_max_bytes, and its 10 GiB
+// volume is no smaller (a cap is never above the volume's own size).
 const CAP = 10737418240;
 let orgId = '';
 let hostId = '';
@@ -24,7 +26,7 @@ beforeAll(async () => {
   volId = newVolumeId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq)
-           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 0)`;
+           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 10, ${CAP}, ${FP}, ${hostId}, 1, 0)`;
 });
 
 afterAll(async () => {

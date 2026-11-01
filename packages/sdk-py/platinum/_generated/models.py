@@ -630,6 +630,98 @@ class SandboxVolumeSpec(BaseModel):
 class ApiError(BaseModel):
     error: str
     code: str
+    limit: str | None = Field(None, description='On a refusal of a limit: which one. Stable names: volumes, bytes, stored_bytes, mounts, total_mounts, tags, sub_path_bytes, file_bytes, transfer_bytes.')
+    max: int | None = Field(None, description='On a refusal of a limit: the limit.')
+    used: int | None = Field(None, description='On a refusal of a limit: what is held now, when known.')
+    requested: int | None = Field(None, description='On a refusal of a limit: what the call would add, when known.')
+
+
+class VolumeLimitsOfVolume(BaseModel):
+    """
+    The limits of one volume. A folder a sandbox mounts by sub_path holds at most sub_path_max_bytes; a write that would take a mounted folder past it is refused 422 sub_path_too_large.
+    """
+    size_bytes: int = Field(..., description='The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".')
+    stored_bytes: int = Field(..., description='Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes".')
+    sub_path_max_bytes: int = Field(..., description='The folder-mount cap: the sum of file sizes a sub_path mount may hold.')
+    max_file_bytes: int = Field(..., description='One file, at most. Past it an upload plan answers 413 file_too_large.')
+    single_put_max_bytes: int = Field(..., description='One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.')
+
+
+class Scope(Enum):
+    process = 'process'
+
+
+class VolumeTransfer(BaseModel):
+    """
+    Request bytes on the /v1 file API in the control-plane process that answered (scope "process"; counters start at "since"). Writes are admitted against max_inflight_bytes before their body is read; past it 429 transfer_limit_exceeded with Retry-After: 1.
+    """
+    scope: Scope
+    since: str
+    max_inflight_bytes: int | None = Field(..., description='null = no cap.')
+    inflight_bytes: int
+    inflight_requests: int
+    bytes_in: int = Field(..., description='Body bytes of writes and upload blocks received.')
+    bytes_out: int = Field(..., description='Declared bytes of file reads sent.')
+    requests: int
+    refused: int
+    max_inflight_bytes_per_volume: int | None = Field(None, description='Organization view only: the per-volume cap.')
+
+
+class Usage(BaseModel):
+    logical_bytes: int
+    free_bytes: int = Field(..., description='size_bytes - logical_bytes; the filesystem keeps some of it for metadata.')
+    stored_bytes: int = Field(..., description='Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations.')
+    file_count: int
+
+
+class Folder(BaseModel):
+    path: str
+    bytes: int | None
+    commit_id: str | None = None
+    measured_at: str | None = None
+    max_bytes: int
+    mountable: bool | None
+
+
+class VolumeDetail(Volume):
+    limits: VolumeLimitsOfVolume
+    usage: Usage
+    folders: list[Folder] = Field(..., description='Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.')
+    transfer: VolumeTransfer
+
+
+class Type4(Enum):
+    """
+    null: nothing at the path (a sub_path mount of it starts empty).
+    """
+    dir = 'dir'
+    file = 'file'
+    NoneType_None = None
+
+
+class Stopped(Enum):
+    """
+    Why the walk ended early: past the cap, or past 200,000 entries.
+    """
+    cap = 'cap'
+    entries = 'entries'
+    NoneType_None = None
+
+
+class VolumeFolderUsage(BaseModel):
+    """
+    A folder's size at one commit, summed as a sub_path mount counts it (the sizes of its regular files), against the folder-mount cap.
+    """
+    path: str
+    commit_id: str
+    type: Type4 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
+    bytes: int = Field(..., description='A lower bound when complete is false.')
+    files: int
+    dirs: int
+    complete: bool
+    stopped: Stopped | None = Field(..., description='Why the walk ended early: past the cap, or past 200,000 entries.')
+    sub_path_max_bytes: int
+    mountable: bool | None = Field(..., description='Whether a sub_path mount of this folder fits; null when the walk ended at the entry budget under the cap.')
 
 
 class State2(Enum):
