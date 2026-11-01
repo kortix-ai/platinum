@@ -136,7 +136,7 @@ export async function* listObjects(s3: VolS3, prefix: string): AsyncGenerator<Li
   } while (token);
 }
 
-function isNotFound(e: any): boolean {
+export function isNotFound(e: any): boolean {
   const code = String(e?.code ?? e?.name ?? '');
   const msg = String(e?.message ?? '');
   return code === 'NoSuchKey' || code === 'ENOENT' || code === 'NotFound' || /404|NoSuchKey|not found/i.test(msg);

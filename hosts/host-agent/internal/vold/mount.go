@@ -313,7 +313,9 @@ type Mount struct {
 
 	ra   readahead
 	meta metaState
-	wb   mountWB
+	// trace: the boot trace this mount records (boottrace.go).
+	trace bootTrace
+	wb    mountWB
 
 	// fdur: the dirty-since-flush set, made by the first flush under the
 	// node or peer level (flushdur.go). nil under commit.
@@ -651,6 +653,7 @@ func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off 
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)
 	}
+	m.noteTrace(blk)
 	m.noteBaseRead(blk)
 	return err
 }

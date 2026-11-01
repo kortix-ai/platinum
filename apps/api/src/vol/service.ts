@@ -14,7 +14,7 @@ import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, volumeNameProblem, validTagName } from './paths';
 import { tagsJson, type CommitRef } from './format';
-import { volS3, volStorageFingerprint, commitDir, objKey, platformEmptyDir, tagsKey, copyObject, putObject, withS3Retry, type VolS3 } from './s3';
+import { volS3, volStorageFingerprint, commitDir, objKey, platformEmptyDir, tagsKey, copyObject, putObject, withS3Retry, isNotFound, type VolS3 } from './s3';
 import { pickGatewayHost } from './gateway';
 import { ensureMetaFlushed, readWithMetaFallback } from './meta';
 import { growImage } from './grow';
@@ -174,11 +174,21 @@ function requireS3(): VolS3 {
  * P1, index_sha NULL); the copy is the image alone and its own index is
  * built by the next commit of whoever mounts it (a full one).
  */
-export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string, withIndex = true): Promise<void> {
+export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string, withIndex = true, withTrace = false): Promise<void> {
   await Promise.all([
     copyObject(s3, `${srcDir}image.json`, `${dstDir}image.json`),
     withIndex ? copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`) : Promise.resolve(),
+    withTrace ? copyBootTrace(s3, srcDir, dstDir) : Promise.resolve(),
   ]);
+}
+
+/** The host's boot trace of a commit (vold/boottrace.go): the blocks a mount of it read first, which the
+ *  next mount prefetches. Only a hint: most commits have none, and a copy that fails costs a cold start. */
+export const BOOT_TRACE_FILE = 'boottrace.bin';
+async function copyBootTrace(s3: VolS3, srcDir: string, dstDir: string): Promise<void> {
+  await copyObject(s3, `${srcDir}${BOOT_TRACE_FILE}`, `${dstDir}${BOOT_TRACE_FILE}`).catch((e) => {
+    if (!isNotFound(e)) console.warn(`[vol] boot trace copy ${srcDir} -> ${dstDir}: ${e?.message ?? e}`);
+  });
 }
 
 /** The volume-count limit, under the per-org advisory lock (contract section 12). */
@@ -315,8 +325,9 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
     putSegment: (sha, body) => withS3Retry(() => putObject(s3, objKey(s3.cfg, src.orgId, 'maps', sha), body)),
     putImage: (body) => withS3Retry(() => putObject(s3, `${dstDir}image.json`, body)),
   }, at.imageSha, growTo) : null;
-  if (grown) { if (!indexPending(at)) await copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`); }
-  else await copyCommitFiles(s3, srcDir, dstDir, !indexPending(at));
+  // Growing only appends blocks, so the source's boot trace still names the same ones.
+  if (grown) await Promise.all([indexPending(at) ? Promise.resolve() : copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`), copyBootTrace(s3, srcDir, dstDir)]);
+  else await copyCommitFiles(s3, srcDir, dstDir, !indexPending(at), true);
   const ref = { ...refOf(at), ...(grown ?? {}) };
   let head: CommitRecord | null = null;
   let row: VolumeRecord;
@@ -356,7 +367,7 @@ export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author:
   const s3 = requireS3();
   const commitId = newCommitId();
   await ensureMetaFlushed(to);
-  await copyCommitFiles(s3, commitDir(s3.cfg, vol.orgId, vol.id, to.id), commitDir(s3.cfg, vol.orgId, vol.id, commitId), !indexPending(to));
+  await copyCommitFiles(s3, commitDir(s3.cfg, vol.orgId, vol.id, to.id), commitDir(s3.cfg, vol.orgId, vol.id, commitId), !indexPending(to), true);
   const row = await db.transaction(async (tx: Tx) => {
     const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
     if (!locked || locked.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume not found');

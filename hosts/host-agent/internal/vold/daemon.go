@@ -570,6 +570,9 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		}
 	}
 	m.startLoop()
+	if serr != nil && traceable(spec) {
+		m.startBootTrace()
+	}
 	if serr != nil && spec.Policy.Prewarm && !spec.Root && !spec.Reopen {
 		go d.prewarmOpened(spec.VolMount)
 	}

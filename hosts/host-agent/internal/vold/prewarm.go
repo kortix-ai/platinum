@@ -48,6 +48,9 @@ type PrewarmReq struct {
 	// Drop evicts the image's blocks from L1 instead (pinned ones stay): a
 	// benchmark's way to make this host cold for the volume again.
 	Drop bool `json:"drop,omitempty"`
+	// Blocks, when set, are the only image blocks fetched, in this order: a
+	// mount's boot trace (boottrace.go). Never sent over the API.
+	Blocks []int64 `json:"-"`
 }
 
 // PrewarmResult says what a prewarm did.
@@ -119,6 +122,11 @@ func (d *Daemon) Prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		return d.prewarmDrop(ctx, req)
 	}
 	key := fmt.Sprintf("%p|%s|%s", d, req.OrgID, req.Commit.ImageSha)
+	slots := prewarmSlots
+	if req.Blocks != nil {
+		key += "|trace"
+		slots = traceSlots
+	}
 	c := &prewarmCall{done: make(chan struct{})}
 	if v, loaded := prewarms.LoadOrStore(key, c); loaded {
 		other := v.(*prewarmCall)
@@ -136,8 +144,8 @@ func (d *Daemon) Prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		close(c.done)
 	}()
 	select {
-	case prewarmSlots <- struct{}{}:
-		defer func() { <-prewarmSlots }()
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
 	case <-ctx.Done():
 		c.err = ctx.Err()
 		return PrewarmResult{}, c.err
@@ -193,7 +201,11 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	if mx := d.l1.Max(); mx > 0 && budget > mx/4 {
 		budget = mx / 4
 	}
-	lctx := d.format(d.lane(ctx, "pw/"+req.VolumeID), req.Format)
+	lane := "pw/" + req.VolumeID
+	if req.Blocks != nil {
+		lane = "pf/" + req.VolumeID
+	}
+	lctx := d.format(d.lane(ctx, lane), req.Format)
 	var (
 		local, fetched, failed, skip atomic.Int64
 		fetchedBytes, reserved       atomic.Int64
@@ -225,6 +237,16 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 			go func() {
 				defer wg.Done()
 				for {
+					if req.Blocks != nil && w >= traceUploadWorkers {
+						// A boot trace gives way to the host's commit
+						// uploads: past its first few workers, it waits.
+						for d.commitUploads.Load() > 0 && ctx.Err() == nil {
+							select {
+							case <-ctx.Done():
+							case <-time.After(traceUploadPoll):
+							}
+						}
+					}
 					i := next.Add(1) - 1
 					if i >= int64(len(order)) {
 						return
@@ -266,6 +288,15 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		return done.Load() == int64(len(order))
 	}
 
+	if req.Blocks != nil {
+		run(pick(req.Blocks))
+		res.Blocks = len(seen)
+		res.Local, res.Fetched, res.Failed, res.Skipped = int(local.Load()), int(fetched.Load()), int(failed.Load()), int(skip.Load())
+		res.FetchedBytes = fetchedBytes.Load()
+		res.MetaMs, res.DirMs = -1, -1
+		res.ElapsedMs = time.Since(start).Milliseconds()
+		return res, ctx.Err()
+	}
 	plan := d.prewarmPlanFor(ctx, req, m)
 	meta := pick(plan.meta)
 	res.MetaBlocks = len(meta)
