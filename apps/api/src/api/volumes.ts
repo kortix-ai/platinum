@@ -750,11 +750,13 @@ async function handoffWait(c: any, volumeId: string, mountId: string | null) {
 }
 
 /**
- * The API commit command for this mount: the one already pending or running,
- * or a new one. A commit asked for while another is in flight joins it rather
- * than queue a second behind it, so a client that resends a slow commit (an
- * older SDK retrying its 503) waits on the same command and never doubles the
- * work. The advisory lock makes two requests racing here agree on one row.
+ * The API commit command for this mount: one the host has not yet picked up,
+ * or a new one. A commit promises the writes made before it was asked for,
+ * so a request may only join a commit that cannot have frozen the guest yet:
+ * one still pending (picked_at unset; the host sets it as it takes the
+ * command, before anything freezes). A commit already running gets one
+ * follow-up, and every request until the host takes that follow-up joins it.
+ * The advisory lock makes two requests racing here agree on one row.
  */
 async function apiCommitCommand(sbx: { id: string; hostId: string }, commitMountId: string): Promise<{ cmdId: string; joined: boolean }> {
   const out = await db.transaction(async (tx: any) => {
@@ -762,7 +764,7 @@ async function apiCommitCommand(sbx: { id: string; hostId: string }, commitMount
     const [row] = await tx.execute(sql`
       SELECT id FROM host_commands
        WHERE sandbox_id = ${sbx.id} AND host_id = ${sbx.hostId} AND op = 'volume.commit'
-         AND status IN ('pending', 'in_progress')
+         AND status = 'pending' AND picked_at IS NULL
          AND payload->>'mountId' = ${commitMountId} AND payload->>'reason' = 'api'
        ORDER BY created_at DESC LIMIT 1`) as Array<{ id: string }>;
     if (row) return { cmdId: row.id, joined: true };

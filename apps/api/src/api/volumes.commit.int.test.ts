@@ -128,6 +128,32 @@ dbTest('a commit still running answers 202, and every repeat joins the one comma
   expect((await commitCommands(sbx)).length).toBe(2);
 }, 90_000);
 
+// A commit the host has picked may already have frozen the guest: a write
+// made after that is not in it, so a later request must not be handed it.
+dbTest('a commit already running is not joined: one follow-up starts after the request, and later requests join that', async () => {
+  const sbx = await mountedSandbox();
+  const a = (await (await commit(sbx, {}, ASYNC)).json() as any).command_id;
+  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now() WHERE id = ${a}`;
+  // ... the guest writes here, after A froze ...
+  const bAt = new Date((await pg`SELECT now() AS t`)[0].t);
+  const b = await commit(sbx, {}, ASYNC);
+  expect(b.status).toBe(202);
+  const follow = (await b.json() as any).command_id;
+  expect(follow).not.toBe(a);
+  const [row] = await pg`SELECT created_at, picked_at FROM host_commands WHERE id = ${follow}`;
+  expect(new Date(row.created_at).getTime()).toBeGreaterThanOrEqual(bAt.getTime());
+  expect(row.picked_at).toBeNull();
+  // Every request until the host takes the follow-up joins it; A's poll still answers for A.
+  for (let i = 0; i < 3; i++) expect((await (await commit(sbx, {}, ASYNC)).json() as any).command_id).toBe(follow);
+  expect((await (await commit(sbx, { command_id: a }, ASYNC)).json() as any).command_id).toBe(a);
+  expect((await commitCommands(sbx)).length).toBe(2);
+  // Once the host has picked the follow-up too, the next request gets its own.
+  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now() WHERE id = ${follow}`;
+  const c = (await (await commit(sbx, {}, ASYNC)).json() as any).command_id;
+  expect([a, follow]).not.toContain(c);
+  expect((await commitCommands(sbx)).length).toBe(3);
+}, 90_000);
+
 dbTest('a commit that failed keeps its error code', async () => {
   const sbx = await mountedSandbox();
   const first = await commit(sbx, {}, ASYNC);
