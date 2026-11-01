@@ -149,7 +149,7 @@ const TIER_NUMERIC_FIELDS = new Set([
   // into a 1 MB cap that rejects every build the org attempts.
   'maxTemplateSizeMb',
   // Volumes v1 tier bundle (volLimits below).
-  'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
+  'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -184,7 +184,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
-  'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
+  'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
   'volAsyncIndex', 'volRpo',
@@ -263,6 +263,18 @@ export function validateVolFileOrgRate(v: unknown): string | null {
     if (orgId !== '*' && !/^[A-Za-z0-9_-]+$/.test(orgId)) return `vol_file_org_rate[${JSON.stringify(orgId)}]: key must be an org id or "*"`;
     if (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0 || rate > 10_000) {
       return `vol_file_org_rate[${JSON.stringify(orgId)}] must be a number of requests per second in [0, 10000], got ${j(rate)}`;
+    }
+  }
+  return null;
+}
+
+/** limits.vol_transfer_org_inflight_bytes: {"<orgId>"|"*": bytes in [0, 1 TiB]}. */
+export function validateVolTransferOrgInflight(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT keyed by org id or "*", got ${j(v)}`;
+  for (const [orgId, n] of Object.entries(v as Record<string, unknown>)) {
+    if (orgId !== '*' && !/^[A-Za-z0-9_-]+$/.test(orgId)) return `vol_transfer_org_inflight_bytes[${JSON.stringify(orgId)}]: key must be an org id or "*"`;
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0 || n > 1099511627776) {
+      return `vol_transfer_org_inflight_bytes[${JSON.stringify(orgId)}] must be an integer number of bytes in [0, 1099511627776], got ${j(n)}`;
     }
   }
   return null;
@@ -965,6 +977,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // The IP bucket is trivially defeated by rotating source IPs with one valid
   // token; an org identity cannot be rotated. Both are live-reloadable here.
   'limits.vol_write_global_slots': { type: 'number', default: 8, min: 1, max: 64, category: 'limits', description: 'Process-wide cap on volume writers that may hold a database connection at once, counted separately for /v1 file writes and for host commit submits (vol/writeSlots.ts). Each writer queues on its volume row lock, so without a cap enough hot volumes can hold the whole 24-connection pool (prod 2026-10-30). Writers past the cap wait in memory. Read live.' },
+  'limits.vol_transfer_volume_inflight_bytes': { type: 'number', default: 268435456, min: 0, max: 1099511627776, category: 'limits', description: 'Request bytes one volume may have in flight on the /v1 file API in this CP process (vol/transfer.ts): file writes (PUT files/content, the declared length or 64 MiB when undeclared) and upload blocks (1 MiB each), counted from the moment a request is admitted until it answers. Past it a request gets 429 transfer_limit_exceeded with Retry-After: 1 and nothing is read. Bounds the bodies one volume holds in CP memory and sends at its gateway at once. 0 = no limit. Read live.' },
+  'limits.vol_transfer_org_inflight_bytes': { type: 'json', default: {}, validate: validateVolTransferOrgInflight, category: 'limits', description: 'The same in-flight byte cap per org, across all its volumes, in this CP process: {"<orgId>": 536870912, "*": 0}. "*" applies to orgs not listed; absent or 0 means no org cap (the default: one org can be a whole platform, Kortix). 429 transfer_limit_exceeded with scope "org". Read live.' },
   'limits.vol_file_org_rate': { type: 'json', default: {}, validate: validateVolFileOrgRate, category: 'limits', description: 'Live throttle on the /v1 volume file API per org, in requests per second: {"<orgId>": 2, "*": 0}. "*" applies to orgs not listed; absent or 0 means no limit. Over the rate a request gets 429 with Retry-After. Burst is 2 s of rate. In-memory per CP process. The lever for one tenant flooding volume files (prod 2026-10-30).' },
   'limits.spawn_org_rate_per_s': { type: 'number', default: 20, min: 0, max: 1000, category: 'limits', description: 'Per-ORG sandbox-spawn request rate (req/s sustained), across every IP and user in the org. Deliberately looser than the per-IP bucket: it is an anti-flood ceiling, not a fair-share quota. 0 disables the org bucket. Independent of PT_SPAWN_RATE_PER_S (the per-IP bucket). Note: in-memory per CP process, so on a multi-CP or blue-green-overlap deploy the effective rate is N x this value.' },
   'limits.spawn_org_burst':      { type: 'number', default: 100, min: 1, max: 10000, category: 'limits', description: 'Burst size for the per-org spawn bucket. Must comfortably exceed a legitimate fan-out (an org may hold 25-500 sandboxes by tier and creates them in bursts), so only abuse trips it.' },
@@ -1096,7 +1110,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.node_share_rebalance_cooldown_s': { type: 'number', default: 3600, min: 60, max: 604800, category: 'volumes', description: 'Node share rebalancer (P7): a sandbox moved (by the rebalancer or POST /move) within this many seconds is not moved again by the rebalancer.' },
   'vol.node_share_replica_cap': { type: 'number', default: 64, min: 1, max: 100000, category: 'volumes', description: 'Placement (P4, docs/internal/volume-node-share-plan.md): a host serving this many live node attachments of a volume stops being preferred for more sandboxes of it, so a fan-out of hundreds of children spills over the other hosts instead of filling one. A spilled node attachment runs private with share_fallback_reason "replica_host_full" until multi-host replicas (P2) land. Soft: CPU, RAM and the other placement gates still decide.' },
   'vol.prewarm_max_bytes': { type: 'number', default: 8589934592, min: 1048576, max: 1099511627776, category: 'volumes', description: 'The most one volume.prewarm pulls into a host block cache (bytes); the host also caps it at a quarter of its cache.' },
-  'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Largest subtree a sub_path mount may derive (bytes). Over it the mount fails with sub_path_too_large.' },
+  'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Default folder-mount cap: the largest folder (sum of its file sizes) a sub_path mount may derive, in bytes. Bounds the gateway work of one derivation. An org override volSubPathMaxGiB replaces it; a volume never gets more than its own size cap. Over it a mount fails 422 sub_path_too_large, and a file-API write that would take a mounted folder over it is refused with the same code (vol/folderUsage.ts). Published as sub_path_max_bytes on GET /v1/volumes/limits.' },
   'vol.subimage_settle_ms':   { type: 'number', default: 500, min: 0, max: 20000, category: 'volumes', description: 'How long a new sub_path mount of a drive volume waits for the head\'s sub_path image before it opens on the newest image of the folder derived at an earlier head; volume.sync then catches it up once the sandbox runs (vol/mounts.ts driveSubimage). 20000 = always wait for the head, as before.' },
   'vol.subimage_fallback_max_age_s': { type: 'number', default: 3600, min: 0, max: 604800, category: 'volumes', description: 'The oldest earlier-head sub_path image (by its commit\'s age, seconds) a new drive mount may open on while the head\'s is derived. 0 = never: every sub_path mount waits for the head\'s image.' },
   'vol.subimage_failed_fallback': { type: 'boolean', default: true, category: 'volumes', description: 'When a new drive mount\'s wait for the head\'s sub_path image ends without it (the derivation failed, or outlasted the wait), the mount opens on the newest retained image of the folder from an earlier head, whatever its age, instead of the create answering 503; volume.sync catches it up once the sandbox runs (vol/mounts.ts driveSubimage). Prod 2026-10-31: one stalled S3 block failed every derivation of one folder for 37 min and 75 creates answered 503. false = 503 as before.' },
@@ -1273,6 +1287,8 @@ export const K = {
   SPAWN_ORG_RATE_PER_S: 'limits.spawn_org_rate_per_s',
   VOL_WRITE_GLOBAL_SLOTS: 'limits.vol_write_global_slots',
   VOL_FILE_ORG_RATE: 'limits.vol_file_org_rate',
+  VOL_TRANSFER_VOLUME_INFLIGHT: 'limits.vol_transfer_volume_inflight_bytes',
+  VOL_TRANSFER_ORG_INFLIGHT: 'limits.vol_transfer_org_inflight_bytes',
   SPAWN_ORG_BURST:      'limits.spawn_org_burst',
   SPAWN_SKIP_LOCK_UNLIMITED_ORGS: 'limits.spawn_skip_lock_unlimited_orgs',
   ORG_OVERRIDES:    'limits.org_overrides',
@@ -2155,8 +2171,10 @@ export function volNodeShareDraining(): boolean {
 export type VolLimits = {
   volMaxCount: number | null; volMaxGiB: number; volCommitsPerMinute: number;
   volMaxMountsPerSandbox: number; volMaxStoredGiB: number | null;
+  /** The folder-mount cap in bytes (sub_path), at most volMaxGiB: volSubPathMaxGiB, else vol.subdir_max_bytes. */
+  volSubPathMaxBytes: number;
 };
-type VolDefaults = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute: number; volMaxMountsPerSandbox: number; volMaxStoredGiB?: number };
+type VolDefaults = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute: number; volMaxMountsPerSandbox: number; volMaxStoredGiB?: number; volSubPathMaxGiB?: number };
 
 /**
  * Code defaults per tier. A tier not listed here falls back to `free`. 0 is
@@ -2178,7 +2196,9 @@ export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
 /** The size classes an empty image exists for. volMaxGiB always resolves to one of them. */
 export const VOL_SIZE_CLASSES_GIB = [10, 50, 100] as const;
 /** Volume limit fields an org override may carry. */
-export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB'] as const;
+export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB'] as const;
+
+const GIB_BYTES = 1024 ** 3;
 
 function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): VolLimits {
   const tier = tierBundle(tierName);
@@ -2209,6 +2229,11 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
     // imports this file).
     volMaxMountsPerSandbox: Math.min(8, Math.floor(pick('volMaxMountsPerSandbox')!)),
     volMaxStoredGiB: stored > 0 ? Math.floor(stored) : null,
+    // A folder can never hold more than its volume, so a cap above the size
+    // class would only promise what no write can reach.
+    volSubPathMaxBytes: Math.min(sizeClass * GIB_BYTES, Math.floor(
+      (num(explicit.volSubPathMaxGiB, false) ?? num(tier.volSubPathMaxGiB, false) ?? 0) * GIB_BYTES
+      || cfgNumber(K.VOL_SUBDIR_MAX_BYTES) || 10 * GIB_BYTES)),
   };
 }
 

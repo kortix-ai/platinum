@@ -644,6 +644,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/files/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVFilesUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/health": {
         parameters: {
             query?: never;
@@ -1991,6 +2007,89 @@ export interface components {
         ApiError: {
             error: string;
             code: string;
+            /** @description On a refusal of a limit: which one. Stable names: volumes, bytes, stored_bytes, mounts, total_mounts, tags, sub_path_bytes, file_bytes, transfer_bytes. */
+            limit?: string;
+            /** @description On a refusal of a limit: the limit. */
+            max?: number;
+            /** @description On a refusal of a limit: what is held now, when known. */
+            used?: number;
+            /** @description On a refusal of a limit: what the call would add, when known. */
+            requested?: number;
+        };
+        /** @description The limits of one volume. A folder a sandbox mounts by sub_path holds at most sub_path_max_bytes; a write that would take a mounted folder past it is refused 422 sub_path_too_large. */
+        VolumeLimitsOfVolume: {
+            /** @description The filesystem size. A write past it: 403 quota_exceeded, limit "bytes". */
+            size_bytes: number;
+            /** @description Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes". */
+            stored_bytes: number;
+            /** @description The folder-mount cap: the sum of file sizes a sub_path mount may hold. */
+            sub_path_max_bytes: number;
+            /** @description One file, at most. Past it an upload plan answers 413 file_too_large. */
+            max_file_bytes: number;
+            /** @description One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol. */
+            single_put_max_bytes: number;
+        };
+        /** @description Request bytes on the /v1 file API in the control-plane process that answered (scope "process"; counters start at "since"). Writes are admitted against max_inflight_bytes before their body is read; past it 429 transfer_limit_exceeded with Retry-After: 1. */
+        VolumeTransfer: {
+            /** @enum {string} */
+            scope: "process";
+            since: string;
+            /** @description null = no cap. */
+            max_inflight_bytes: number | null;
+            inflight_bytes: number;
+            inflight_requests: number;
+            /** @description Body bytes of writes and upload blocks received. */
+            bytes_in: number;
+            /** @description Declared bytes of file reads sent. */
+            bytes_out: number;
+            requests: number;
+            refused: number;
+            /** @description Organization view only: the per-volume cap. */
+            max_inflight_bytes_per_volume?: number | null;
+        };
+        VolumeDetail: components["schemas"]["Volume"] & {
+            limits: components["schemas"]["VolumeLimitsOfVolume"];
+            usage: {
+                logical_bytes: number;
+                /** @description size_bytes - logical_bytes; the filesystem keeps some of it for metadata. */
+                free_bytes: number;
+                /** @description Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. */
+                stored_bytes: number;
+                file_count: number;
+            };
+            /** @description Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet. */
+            folders: {
+                path: string;
+                bytes: number | null;
+                commit_id?: string | null;
+                measured_at?: string | null;
+                max_bytes: number;
+                mountable: boolean | null;
+            }[];
+            transfer: components["schemas"]["VolumeTransfer"];
+        };
+        /** @description A folder's size at one commit, summed as a sub_path mount counts it (the sizes of its regular files), against the folder-mount cap. */
+        VolumeFolderUsage: {
+            path: string;
+            commit_id: string;
+            /**
+             * @description null: nothing at the path (a sub_path mount of it starts empty).
+             * @enum {string|null}
+             */
+            type: "dir" | "file" | null;
+            /** @description A lower bound when complete is false. */
+            bytes: number;
+            files: number;
+            dirs: number;
+            complete: boolean;
+            /**
+             * @description Why the walk ended early: past the cap, or past 200,000 entries.
+             * @enum {string|null}
+             */
+            stopped: "cap" | "entries" | null;
+            sub_path_max_bytes: number;
+            /** @description Whether a sub_path mount of this folder fits; null when the walk ended at the entry budget under the cap. */
+            mountable: boolean | null;
         };
         /** @description The exact CAS template is resident in the requested public region. No VM is started. */
         TemplatePreparationReady: {
@@ -2742,7 +2841,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Volume"];
+                    "application/json": components["schemas"]["VolumeDetail"];
                 };
             };
             /** @description Unauthorized */
@@ -4148,8 +4247,31 @@ export interface operations {
                         max_total_mounts_per_sandbox?: number;
                         /** @description True when a share "node" mount can run node-shared for this organization (node share on and not draining). False: such a mount runs private and counts toward max_mounts_per_sandbox. */
                         node_share?: boolean;
+                        /** @description The older name of sub_path_max_bytes; the same number. */
                         subdir_max_bytes?: number;
                         used_volumes: number;
+                        /** @description Against max_stored_bytes: the live volumes' unique bytes (last sweep) plus open write and upload reservations. */
+                        used_stored_bytes?: number;
+                        /** @description The folder-mount cap: the sum of file sizes one sub_path mount may hold, at most max_bytes_per_volume. A mount of a larger folder: 422 sub_path_too_large. A file-API write that would take a mounted folder past it: the same 422, limit "sub_path_bytes". */
+                        sub_path_max_bytes: number;
+                        /** @description One file, at most (the volume size). An upload plan naming a larger one: 413 file_too_large. */
+                        max_file_bytes: number;
+                        /** @description One PUT files/content body, at most (413 payload_too_large). Larger files use the upload protocol. */
+                        single_put_max_bytes: number;
+                        /** @description The API server's cap on any request body. */
+                        max_request_body_bytes?: number;
+                        upload: {
+                            max_files: number;
+                            max_blocks: number;
+                            block_bytes: number;
+                            /** @description Plans in progress per organization on one gateway; past it 429 rate_limited. */
+                            max_in_progress: number;
+                            /** @description A plan lapses this long after its last block. */
+                            lease_seconds: number;
+                        };
+                        /** @description The file API request rate this organization is held to (429 rate_limited past it). null = none. */
+                        file_requests_per_second?: number | null;
+                        transfer: components["schemas"]["VolumeTransfer"];
                     };
                 };
             };
@@ -4537,6 +4659,47 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1VolumesVFilesUsage: {
+        parameters: {
+            query?: {
+                path?: string;
+                at?: string;
+            };
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeFolderUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

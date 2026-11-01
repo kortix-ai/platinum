@@ -191,7 +191,7 @@ export async function assertCountQuota(tx: Tx, orgId: string): Promise<void> {
     SELECT count(*)::int AS n FROM volumes WHERE org_id = ${orgId} AND driver = 'vold' AND deleted_at IS NULL
        AND mount_path IS DISTINCT FROM '/'
   `) as any[];
-  if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `organization has reached its ${max} volume limit`, { limit: 'volumes', max });
+  if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `organization has reached its ${max} volume limit`, { limit: 'volumes', max, used: Number(n), requested: 1 });
 }
 
 function uniqueViolation(e: any): boolean {
@@ -586,7 +586,7 @@ export async function putTag(vol: VolumeRecord, name: string, commit: CommitReco
     const [{ n }] = await tx.execute(sql`
       SELECT count(*)::int AS n FROM volume_tags WHERE volume_id = ${vol.id} AND name <> ${name}
     `) as any[];
-    if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `a volume may have at most ${max} tags`, { limit: 'tags', max });
+    if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `a volume may have at most ${max} tags`, { limit: 'tags', max, used: Number(n), requested: 1 });
     const now = new Date();
     const [r] = await tx.insert(volumeTags).values({ volumeId: vol.id, name, commitId: commit.id, createdAt: now })
       .onConflictDoUpdate({ target: [volumeTags.volumeId, volumeTags.name], set: { commitId: commit.id, createdAt: now } })
@@ -854,7 +854,7 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
   if (est + Math.max(0, adding) > cap) {
     throw new VolConflict(403, 'quota_exceeded',
       `volume ${vol.name} stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Delete tags or wait for retention to expire old commits`,
-      { limit: 'stored_bytes', max: cap, bytes: est });
+      { limit: 'stored_bytes', scope: 'volume', max: cap, bytes: est, used: est, requested: Math.max(0, adding) });
   }
   const storedGiB = volLimits(vol.orgId).volMaxStoredGiB;
   if (storedGiB === null) return;
@@ -867,8 +867,22 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
   const orgEst = Number(o?.b ?? 0) + Number(o?.p ?? 0) - Number(vol.uniqueBytes ?? 0) + est;
   if (orgEst + Math.max(0, adding) > orgCap) {
     throw new VolConflict(403, 'quota_exceeded', `the organization stores about ${orgEst} bytes in volumes; its budget is ${orgCap}`,
-      { limit: 'stored_bytes', max: orgCap, bytes: orgEst });
+      { limit: 'stored_bytes', scope: 'org', max: orgCap, bytes: orgEst, used: orgEst, requested: Math.max(0, adding) });
   }
+}
+
+/**
+ * What the org stores in volumes, as its stored-bytes budget counts it: its
+ * live volumes' unique bytes (the last sweep's, kept by triggers) plus every
+ * open reservation of writes and upload plans (GET /v1/volumes/limits
+ * used_stored_bytes, against max_stored_bytes).
+ */
+export async function orgStoredBytes(orgId: string, ex: Tx = db): Promise<number> {
+  const [o] = await ex.execute(sql`
+    SELECT (SELECT COALESCE(max(unique_bytes), 0)::bigint FROM volume_org_usage WHERE org_id = ${orgId}) AS b,
+           ${pendingReserved(sql`org_id = ${orgId}`)} AS p
+  `) as any[];
+  return Number(o?.b ?? 0) + Number(o?.p ?? 0);
 }
 
 /**

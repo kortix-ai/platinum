@@ -394,6 +394,20 @@ const stat = defineCommand({
   }, { resourceIds: false }),
 });
 
+const du = defineCommand({
+  meta: { name: 'du', description: 'Show a folder\'s size and whether a sub_path mount of it fits the folder-mount cap: `pt vol du NAME:/folder`.' },
+  args: {
+    ...GLOBAL_ARGS,
+    target: { type: 'positional', required: true, description: 'NAME or NAME:/folder' },
+    at: { type: 'string', description: 'Read at a commit id or tag instead of head' },
+  },
+  run: handler(async (ctx, args) => {
+    const r = remoteArg(String(args.target).includes(':') ? args.target : `${args.target}:/`);
+    const v = await vol(ctx, r.volume);
+    render(await call(() => v.files.usage(r.path, { at: args.at })), ctx.output);
+  }, { resourceIds: false }),
+});
+
 const notFound = (e: unknown) => e instanceof NotFoundError || (e as any)?.status === 404;
 
 /** Stat a volume path, or null when it does not exist. */
@@ -889,7 +903,7 @@ export const volumeCommand = defineCommand({
   meta: { name: 'vol', description: 'Volumes: named, versioned filesystems you mount into sandboxes or reach directly.' },
   subCommands: {
     create, list, info, mounts, delete: del, rename, mode, limits,
-    ls, cat, stat, cp, mv, rm,
+    ls, cat, stat, du, cp, mv, rm,
     attach, detach, publish, wait,
     log, diff, tag, restore, fork,
     commit: mountOp('commit', 'Commit a mount now and wait until durable (inside a sandbox).'),

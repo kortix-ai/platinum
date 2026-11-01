@@ -52,12 +52,20 @@ import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff'
 import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
 import { throwIfElsewhere } from '../vol/directory';
 import { volumeHealth } from '../vol/health';
+import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, subPathMaxBytes, volumeLimitsOf, volumeSizeCap } from '../vol/limits';
+import { assertFolderFits, assertPlanFits, measureFolder, mountedFolderSizes } from '../vol/folderUsage';
+import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
+import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
+import { storedBytesEstimate, orgStoredBytes } from '../vol/service';
+import { MAX_REQUEST_BODY_BYTES } from '../limits';
+import { volumeFileRate } from '../vol/fileRate';
 
 type Env = { Variables: { auth: AuthCtx } };
 
-export const SINGLE_PUT_MAX_BYTES = 64 * 1024 * 1024;
+export { SINGLE_PUT_MAX_BYTES };
 const BUFFERED_WRITE_MAX_BYTES = 4 * 1024 * 1024;
-const BLOCK_MAX_BYTES = 1024 * 1024;
+/** Upload plans in progress per org on one gateway (volgw upload.go maxUploadsPerOrg). */
+const UPLOADS_PER_ORG = 4;
 const MOUNT_WAIT_MS = 30_000;
 const COMMIT_WAIT_MS = 60_000;
 /**
@@ -202,6 +210,28 @@ function copyTarget(b: Record<string, any>): { src: string; dst: string; into: b
   return { src, dst, into: dst === '' || (typeof b.dst === 'string' && b.dst.endsWith('/')) };
 }
 
+/** The size of the regular file at `path` on the head, 0 when there is none: what an overwrite frees. */
+async function replacedSize(vol: VolumeRecord, path: string): Promise<number> {
+  const head = vol.headCommitId ? await commitById(vol.headCommitId) : null;
+  if (!head) return 0;
+  return statFile(vol, head, path).then((st) => (st.type === 'file' ? st.size : 0), () => 0);
+}
+
+/**
+ * What a copy or move of `src` adds: the file's size, or the folder's
+ * (summed as a sub_path mount counts it). Asked only when the destination
+ * lies in a mounted folder.
+ */
+async function sizeAtHead(vol: VolumeRecord, src: string): Promise<number> {
+  const head = vol.headCommitId ? await commitById(vol.headCommitId) : null;
+  if (!head) return 0;
+  return (await measureFolder(vol, head, src, subPathMaxBytes(vol))).bytes;
+}
+
+/** The final path of a copy or move: into a directory keeps src's own name. */
+const finalDst = (t: { src: string; dst: string; into: boolean }) =>
+  t.into ? [t.dst, t.src.split('/').pop()!].filter(Boolean).join('/') : t.dst;
+
 /** The volume's head as it stands now (commit and pull answers must never report one older than what they did). */
 async function currentHead(volumeId: string): Promise<string | null> {
   const [row] = await db.select({ h: volumes.headCommitId }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
@@ -267,15 +297,28 @@ export const volumesRoute = new Hono<Env>()
         FROM volumes WHERE org_id = ${auth.orgId} AND driver = 'vold' AND deleted_at IS NULL
     `) as any[];
     const gib = 1024 ** 3;
-    // null = unlimited (max_volumes, max_stored_bytes).
+    const rate = volumeFileRate(auth.orgId);
+    // null = unlimited (max_volumes, max_stored_bytes, rates and caps that are off).
     return c.json({
       max_volumes: l.volMaxCount, max_bytes_per_volume: l.volMaxGiB * gib, commits_per_minute: l.volCommitsPerMinute,
       max_stored_bytes: l.volMaxStoredGiB === null ? null : l.volMaxStoredGiB * gib,
+      used_stored_bytes: await orgStoredBytes(auth.orgId),
       max_mounts_per_sandbox: l.volMaxMountsPerSandbox, max_total_mounts_per_sandbox: MAX_MOUNTS_PER_SANDBOX,
       // Whether a share "node" request can be served node-shared for this org
       // now. False: it falls back to private and counts toward max_mounts_per_sandbox.
       node_share: volNodeShareEnabled(auth.orgId) && !volNodeShareDraining(),
-      subdir_max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), used_volumes: Number(n),
+      // The folder-mount cap (sub_path), the same number twice: subdir_max_bytes is its older name.
+      subdir_max_bytes: l.volSubPathMaxBytes, sub_path_max_bytes: l.volSubPathMaxBytes,
+      max_file_bytes: l.volMaxGiB * gib,
+      single_put_max_bytes: SINGLE_PUT_MAX_BYTES,
+      max_request_body_bytes: MAX_REQUEST_BODY_BYTES,
+      upload: {
+        max_files: UPLOAD_MAX_FILES, max_blocks: UPLOAD_MAX_BLOCKS, block_bytes: BLOCK_MAX_BYTES,
+        max_in_progress: UPLOADS_PER_ORG, lease_seconds: Math.round(UPLOAD_LEASE_MS / 1000),
+      },
+      file_requests_per_second: rate > 0 ? rate : null,
+      transfer: orgTransfer(auth.orgId),
+      used_volumes: Number(n),
       ...(rootVolumeEnabled(auth.orgId) ? { root_volumes: Number(roots) } : {}),
     });
   }))
@@ -330,8 +373,20 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/:v', wrap(async (c) => {
     const vol = await loadVolume(c);
-    const counts = await liveMountCounts([vol.id]);
-    return c.json(serializeVolume(vol, counts.get(vol.id) ?? 0));
+    const [counts, stored, folders] = await Promise.all([liveMountCounts([vol.id]), storedBytesEstimate(vol), mountedFolderSizes(vol)]);
+    const factor = Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
+    const size = volumeSizeCap(vol);
+    return c.json({
+      ...serializeVolume(vol, counts.get(vol.id) ?? 0),
+      limits: volumeLimitsOf(vol, factor),
+      usage: {
+        logical_bytes: Number(vol.logicalBytes), free_bytes: Math.max(0, size - Number(vol.logicalBytes)),
+        stored_bytes: stored, file_count: Number(vol.fileCount),
+      },
+      // Folders sandboxes mount by sub_path, with the size their last derived image counted.
+      folders,
+      transfer: volumeTransfer(vol.id),
+    });
   }))
 
   .patch('/:v', wrap(async (c) => {
@@ -589,6 +644,25 @@ export const volumesRoute = new Hono<Env>()
     return c.json({ ...res, next_cursor: pinDiffCursor(from.id, to.id, res.next_cursor) });
   }))
 
+  // The size of a folder (its files' sizes summed, as a sub_path mount counts
+  // it) against the folder-mount cap: can this folder be mounted?
+  .get('/:v/files/usage', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const at = await refForRead(vol, c.req.query('at'));
+    const path = normalizeVolPath(c.req.query('path') ?? '/');
+    hideLostFound(path);
+    const u = await measureFolder(vol, at, path);
+    const cap = subPathMaxBytes(vol);
+    c.header('X-Pt-Commit', at.id);
+    return c.json({
+      path: `/${path}`, commit_id: at.id, type: u.kind === 'missing' ? null : u.kind,
+      bytes: u.bytes, files: u.files, dirs: u.dirs, complete: u.complete, stopped: u.stopped,
+      sub_path_max_bytes: cap,
+      // A sub_path mount needs a directory (a missing one starts empty) whose files fit.
+      mountable: u.kind === 'file' || path === '' ? false : u.bytes > cap ? false : u.complete ? true : null,
+    });
+  }))
+
   .get('/:v/files/stat', wrap(async (c) => {
     const vol = await loadVolume(c);
     const at = await refForRead(vol, c.req.query('at'));
@@ -622,6 +696,7 @@ export const volumesRoute = new Hono<Env>()
       const v = upstream.headers.get(h);
       if (v) headers.set(h, v);
     }
+    countOut(vol.orgId, vol.id, Number(upstream.headers.get('content-length') ?? 0));
     return contentResponse(upstream, headers);
   }))
 
@@ -636,24 +711,33 @@ export const volumesRoute = new Hono<Env>()
     const declared = c.req.header('content-length');
     const len = declared === undefined ? undefined : Number(declared);
     if (len !== undefined && (!Number.isFinite(len) || len > SINGLE_PUT_MAX_BYTES)) {
-      return err(c, 413, 'payload_too_large', `a single write is capped at ${SINGLE_PUT_MAX_BYTES} bytes; use the upload protocol`, { max_bytes: SINGLE_PUT_MAX_BYTES });
+      return err(c, 413, 'payload_too_large', `a single write is capped at ${SINGLE_PUT_MAX_BYTES} bytes; use the upload protocol`,
+        { limit: 'file_bytes', max: SINGLE_PUT_MAX_BYTES, max_bytes: SINGLE_PUT_MAX_BYTES, ...(Number.isFinite(len) ? { requested: len } : {}) });
     }
     const mode = parseModeParam(c.req.query('mode'));
-    // Without a declared length the body is buffered here, bounded by the cap.
-    // A small body is buffered too: the gateway call can then be sent again
-    // when its host is restarting, which a consumed stream cannot.
-    let body: ReadableStream<Uint8Array> | Uint8Array;
-    if (len === undefined || len <= BUFFERED_WRITE_MAX_BYTES) {
-      const buf = new Uint8Array(await c.req.arrayBuffer());
-      if (buf.byteLength > SINGLE_PUT_MAX_BYTES) return err(c, 413, 'payload_too_large', 'use the upload protocol', { max_bytes: SINGLE_PUT_MAX_BYTES });
-      body = buf;
-    } else {
-      body = c.req.raw.body ?? new Uint8Array();
-    }
-    // If-Match: the write lands only while the file is at that version (its
-    // read ETag); otherwise 412 and nothing is written.
-    const ifMatch = c.req.header('if-match');
-    const r = await withVolumeWriteSlot(vol.id, () => writeFile(vol, authorOf(auth), path, body, { overwrite: boolQ(c.req.query('overwrite'), true), mode, contentLength: len, ...(ifMatch !== undefined ? { ifMatch } : {}) }));
+    const overwrite = boolQ(c.req.query('overwrite'), true);
+    // An overwrite frees the file it replaces; asked only when the write does not fit otherwise.
+    const fits = (n: number) => assertFolderFits(vol, path, n, overwrite ? () => replacedSize(vol, path) : undefined);
+    // Before a byte is read: an undeclared length counts as the whole cap.
+    const r = await withTransfer(vol.orgId, vol.id, len ?? SINGLE_PUT_MAX_BYTES, async () => {
+      if (len !== undefined) await fits(len);
+      // Without a declared length the body is buffered here, bounded by the cap.
+      // A small body is buffered too: the gateway call can then be sent again
+      // when its host is restarting, which a consumed stream cannot.
+      let body: ReadableStream<Uint8Array> | Uint8Array;
+      if (len === undefined || len <= BUFFERED_WRITE_MAX_BYTES) {
+        const buf = new Uint8Array(await c.req.arrayBuffer());
+        if (buf.byteLength > SINGLE_PUT_MAX_BYTES) throw new VolConflict(413, 'payload_too_large', 'use the upload protocol', { limit: 'file_bytes', max: SINGLE_PUT_MAX_BYTES, max_bytes: SINGLE_PUT_MAX_BYTES, requested: buf.byteLength });
+        if (len === undefined) await fits(buf.byteLength);
+        body = buf;
+      } else {
+        body = c.req.raw.body ?? new Uint8Array();
+      }
+      // If-Match: the write lands only while the file is at that version (its
+      // read ETag); otherwise 412 and nothing is written.
+      const ifMatch = c.req.header('if-match');
+      return withVolumeWriteSlot(vol.id, () => writeFile(vol, authorOf(auth), path, body, { overwrite, mode, contentLength: len, ...(ifMatch !== undefined ? { ifMatch } : {}) }));
+    }, (w) => Number(w.extra.size ?? len ?? 0));
     await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id, outcome: r.outcome } });
     const version = r.extra.version ?? r.commit_id;
     if (r.extra.version) c.header('ETag', `"${r.extra.version}"`);
@@ -665,6 +749,8 @@ export const volumesRoute = new Hono<Env>()
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const plan = normalizePlan(await jsonObjectBody(c.req, { allowEmpty: false }));
+    // What the plan adds under each mounted folder (overwrites counted in full).
+    await assertPlanFits(vol, plan);
     const r = await planUpload(vol, plan);
     await audit(c, 'volume.upload.plan', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, files: plan.files.length, missing: r.missing.length } });
     return c.json(r);
@@ -686,12 +772,15 @@ export const volumesRoute = new Hono<Env>()
     const codec = c.req.header('x-pt-block-codec') || undefined;
     if (codec && !BLOCK_CODECS.has(codec)) return err(c, 400, 'bad_request', `unknown block codec ${codec}`);
     const len = Number(c.req.header('content-length') ?? NaN);
-    if (Number.isFinite(len) && len > BLOCK_MAX_BYTES) return err(c, 413, 'payload_too_large', 'a block is at most 1 MiB', { max_bytes: BLOCK_MAX_BYTES });
-    const buf = new Uint8Array(await c.req.arrayBuffer());
-    if (buf.byteLength > BLOCK_MAX_BYTES) return err(c, 413, 'payload_too_large', 'a block is at most 1 MiB', { max_bytes: BLOCK_MAX_BYTES });
+    if (Number.isFinite(len) && len > BLOCK_MAX_BYTES) return err(c, 413, 'payload_too_large', 'a block is at most 1 MiB', { limit: 'file_bytes', max: BLOCK_MAX_BYTES, max_bytes: BLOCK_MAX_BYTES, requested: len });
     // Per-MiB data-plane traffic: one audit row per block would bury the log.
     c.set('audited' as any, true);
-    await putUploadBlock(vol, c.req.param('uploadId'), sha, buf, codec);
+    await withTransfer(vol.orgId, vol.id, Number.isFinite(len) ? len : BLOCK_MAX_BYTES, async () => {
+      const buf = new Uint8Array(await c.req.arrayBuffer());
+      if (buf.byteLength > BLOCK_MAX_BYTES) throw new VolConflict(413, 'payload_too_large', 'a block is at most 1 MiB', { limit: 'file_bytes', max: BLOCK_MAX_BYTES, max_bytes: BLOCK_MAX_BYTES, requested: buf.byteLength });
+      await putUploadBlock(vol, c.req.param('uploadId'), sha, buf, codec);
+      return buf.byteLength;
+    }, (n) => n);
     return c.body(null, 204);
   }))
 
@@ -711,7 +800,10 @@ export const volumesRoute = new Hono<Env>()
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const b = await jsonObjectBody(c.req, { allowEmpty: false });
-    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'copy', ...copyTarget(b), recursive: boolField(b.recursive, 'recursive'), overwrite: boolField(b.overwrite, 'overwrite') }]));
+    const t = copyTarget(b);
+    let srcBytes: Promise<number> | null = null;
+    await assertFolderFits(vol, finalDst(t), () => (srcBytes ??= sizeAtHead(vol, t.src)));
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'copy', ...t, recursive: boolField(b.recursive, 'recursive'), overwrite: boolField(b.overwrite, 'overwrite') }]));
     await audit(c, 'volume.file.copy', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }))
@@ -720,7 +812,11 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const vol = await loadVolume(c);
     const b = await jsonObjectBody(c.req, { allowEmpty: false });
-    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'move', ...copyTarget(b), overwrite: boolField(b.overwrite, 'overwrite') }]));
+    const t = copyTarget(b);
+    let srcBytes: Promise<number> | null = null;
+    // A move within one mounted folder adds nothing to it.
+    await assertFolderFits(vol, finalDst(t), (f) => (t.src === f || t.src.startsWith(`${f}/`) ? Promise.resolve(0) : (srcBytes ??= sizeAtHead(vol, t.src))));
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'move', ...t, overwrite: boolField(b.overwrite, 'overwrite') }]));
     await audit(c, 'volume.file.move', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }))

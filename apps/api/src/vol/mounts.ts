@@ -11,6 +11,7 @@ import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volu
 import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
+import { subPathMaxBytes } from './limits';
 import { resolveRef, resolveVolume, LIVE_MOUNT_STATES, volumeFormat, VOL_FORMAT_CHUNKED, VOL_FORMAT_PACKED } from './service';
 import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
@@ -307,15 +308,15 @@ export async function ensureSubimage(
        ORDER BY created_at DESC LIMIT 1
     `) as any[];
     if (existing[0]?.id && existing[0].status !== 'failed') return { cmdId: existing[0].id as string, enqueued: false };
-    if (subimageTooLarge(existing[0])) {
-      throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(existing[0].result));
+    if (subimageTooLarge(existing[0], subPathMaxBytes(vol))) {
+      throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(existing[0].result, subPathMaxBytes(vol), subPath));
     }
     if (opts.reuseFailureS && existing[0]?.status === 'failed' && existing[0].recent === true) {
       throw deriveFailed(existing[0].error_message);
     }
     const id = await enqueueHostCommand({
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.subimage',
-      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(commit), subPath, maxBytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES) },
+      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(commit), subPath, maxBytes: subPathMaxBytes(vol) },
     }, tx);
     return { cmdId: id, enqueued: true };
   });
@@ -325,8 +326,8 @@ export async function ensureSubimage(
     if (got) return got;
     const [cmd] = await db.execute(sql`SELECT status, result, error_message, payload->>'maxBytes' AS max_bytes FROM host_commands WHERE id = ${cmdId}`) as any[];
     if (cmd?.status === 'failed') {
-      if (subimageTooLarge(cmd)) {
-        throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(cmd.result));
+      if (subimageTooLarge(cmd, subPathMaxBytes(vol))) {
+        throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(cmd.result, subPathMaxBytes(vol), subPath));
       }
       throw deriveFailed(cmd.error_message);
     }
@@ -342,16 +343,19 @@ const deriveFailed = (msg: string | null | undefined) =>
 const stillDeriving = () =>
   withHoldCode(new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 }), 'sub_path_deriving');
 
-const subPathTooLargeExtra = (r: any) => ({ max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), bytes: Number(r?.bytes ?? 0) });
+const subPathTooLargeExtra = (r: any, cap: number, subPath: string) => {
+  const bytes = Number(r?.bytes ?? 0);
+  return { limit: 'sub_path_bytes', max: cap, used: bytes, path: `/${subPath}`, max_bytes: cap, bytes };
+};
 
 /**
  * A derivation refused as sub_path_too_large fails the same way for as long as
  * its commit, folder and cap are the same, so it is not asked for again (a new
  * commit or cap may be); every other failure is.
  */
-const subimageTooLarge = (cmd: any): boolean =>
+const subimageTooLarge = (cmd: any, cap: number): boolean =>
   cmd?.status === 'failed' && cmd.result?.code === 'sub_path_too_large'
-  && Number(cmd.max_bytes) === cfgNumber(K.VOL_SUBDIR_MAX_BYTES);
+  && Number(cmd.max_bytes) === cap;
 
 /**
  * Resolve every spec to a volume and an image, before any capacity is booked.

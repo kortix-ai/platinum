@@ -878,6 +878,12 @@ class _VolumeFiles:
     def stat(self, path: str, *, at: Optional[str] = None) -> Dict[str, Any]:
         return dict(self._c.request("GET", f"{self._v._base}/files/stat", query={"path": _abs_path(path), "at": at}))
 
+    def usage(self, path: str = "/", *, at: Optional[str] = None) -> Dict[str, Any]:
+        """A folder's size (its files' sizes summed, as a sub_path mount counts
+        it) and whether a sub_path mount of it fits: ``bytes``, ``complete``,
+        ``sub_path_max_bytes``, ``mountable``."""
+        return dict(self._c.request("GET", f"{self._v._base}/files/usage", query={"path": _abs_path(path), "at": at}))
+
     def read(self, path: str, *, at: Optional[str] = None, offset: Optional[int] = None,
              length: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
         """A file's bytes, or the window ``[offset, offset+length)``. Symlinks
@@ -1545,6 +1551,10 @@ class _AsyncVolumeFiles:
 
     async def stat(self, path: str, *, at: Optional[str] = None) -> Dict[str, Any]:
         return dict(await self._c.request("GET", f"{self._v._base}/files/stat",
+                                          query={"path": _abs_path(path), "at": at}))
+
+    async def usage(self, path: str = "/", *, at: Optional[str] = None) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"{self._v._base}/files/usage",
                                           query={"path": _abs_path(path), "at": at}))
 
     async def read(self, path: str, *, at: Optional[str] = None, offset: Optional[int] = None,

@@ -2575,11 +2575,285 @@
           },
           "code": {
             "type": "string"
+          },
+          "limit": {
+            "type": "string",
+            "description": "On a refusal of a limit: which one. Stable names: volumes, bytes, stored_bytes, mounts, total_mounts, tags, sub_path_bytes, file_bytes, transfer_bytes."
+          },
+          "max": {
+            "type": "integer",
+            "description": "On a refusal of a limit: the limit."
+          },
+          "used": {
+            "type": "integer",
+            "description": "On a refusal of a limit: what is held now, when known."
+          },
+          "requested": {
+            "type": "integer",
+            "description": "On a refusal of a limit: what the call would add, when known."
           }
         },
         "required": [
           "error",
           "code"
+        ]
+      },
+      "VolumeLimitsOfVolume": {
+        "type": "object",
+        "description": "The limits of one volume. A folder a sandbox mounts by sub_path holds at most sub_path_max_bytes; a write that would take a mounted folder past it is refused 422 sub_path_too_large.",
+        "properties": {
+          "size_bytes": {
+            "type": "integer",
+            "description": "The filesystem size. A write past it: 403 quota_exceeded, limit \"bytes\"."
+          },
+          "stored_bytes": {
+            "type": "integer",
+            "description": "Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit \"stored_bytes\"."
+          },
+          "sub_path_max_bytes": {
+            "type": "integer",
+            "description": "The folder-mount cap: the sum of file sizes a sub_path mount may hold."
+          },
+          "max_file_bytes": {
+            "type": "integer",
+            "description": "One file, at most. Past it an upload plan answers 413 file_too_large."
+          },
+          "single_put_max_bytes": {
+            "type": "integer",
+            "description": "One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol."
+          }
+        },
+        "required": [
+          "size_bytes",
+          "stored_bytes",
+          "sub_path_max_bytes",
+          "max_file_bytes",
+          "single_put_max_bytes"
+        ]
+      },
+      "VolumeTransfer": {
+        "type": "object",
+        "description": "Request bytes on the /v1 file API in the control-plane process that answered (scope \"process\"; counters start at \"since\"). Writes are admitted against max_inflight_bytes before their body is read; past it 429 transfer_limit_exceeded with Retry-After: 1.",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "process"
+            ]
+          },
+          "since": {
+            "type": "string"
+          },
+          "max_inflight_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "null = no cap."
+          },
+          "inflight_bytes": {
+            "type": "integer"
+          },
+          "inflight_requests": {
+            "type": "integer"
+          },
+          "bytes_in": {
+            "type": "integer",
+            "description": "Body bytes of writes and upload blocks received."
+          },
+          "bytes_out": {
+            "type": "integer",
+            "description": "Declared bytes of file reads sent."
+          },
+          "requests": {
+            "type": "integer"
+          },
+          "refused": {
+            "type": "integer"
+          },
+          "max_inflight_bytes_per_volume": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Organization view only: the per-volume cap."
+          }
+        },
+        "required": [
+          "scope",
+          "since",
+          "max_inflight_bytes",
+          "inflight_bytes",
+          "inflight_requests",
+          "bytes_in",
+          "bytes_out",
+          "requests",
+          "refused"
+        ]
+      },
+      "VolumeDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Volume"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "limits": {
+                "$ref": "#/components/schemas/VolumeLimitsOfVolume"
+              },
+              "usage": {
+                "type": "object",
+                "properties": {
+                  "logical_bytes": {
+                    "type": "integer"
+                  },
+                  "free_bytes": {
+                    "type": "integer",
+                    "description": "size_bytes - logical_bytes; the filesystem keeps some of it for metadata."
+                  },
+                  "stored_bytes": {
+                    "type": "integer",
+                    "description": "Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations."
+                  },
+                  "file_count": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "logical_bytes",
+                  "free_bytes",
+                  "stored_bytes",
+                  "file_count"
+                ]
+              },
+              "folders": {
+                "type": "array",
+                "description": "Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "bytes": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "commit_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "measured_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "max_bytes": {
+                      "type": "integer"
+                    },
+                    "mountable": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "bytes",
+                    "max_bytes",
+                    "mountable"
+                  ]
+                }
+              },
+              "transfer": {
+                "$ref": "#/components/schemas/VolumeTransfer"
+              }
+            },
+            "required": [
+              "limits",
+              "usage",
+              "folders",
+              "transfer"
+            ]
+          }
+        ]
+      },
+      "VolumeFolderUsage": {
+        "type": "object",
+        "description": "A folder's size at one commit, summed as a sub_path mount counts it (the sizes of its regular files), against the folder-mount cap.",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "commit_id": {
+            "type": "string"
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "dir",
+              "file",
+              null
+            ],
+            "description": "null: nothing at the path (a sub_path mount of it starts empty)."
+          },
+          "bytes": {
+            "type": "integer",
+            "description": "A lower bound when complete is false."
+          },
+          "files": {
+            "type": "integer"
+          },
+          "dirs": {
+            "type": "integer"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "stopped": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "cap",
+              "entries",
+              null
+            ],
+            "description": "Why the walk ended early: past the cap, or past 200,000 entries."
+          },
+          "sub_path_max_bytes": {
+            "type": "integer"
+          },
+          "mountable": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether a sub_path mount of this folder fits; null when the walk ended at the entry budget under the cap."
+          }
+        },
+        "required": [
+          "path",
+          "commit_id",
+          "type",
+          "bytes",
+          "files",
+          "dirs",
+          "complete",
+          "stopped",
+          "sub_path_max_bytes",
+          "mountable"
         ]
       },
       "TemplatePreparationReady": {
@@ -4096,7 +4370,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Volume"
+                  "$ref": "#/components/schemas/VolumeDetail"
                 }
               }
             }
@@ -6369,16 +6643,81 @@
                       "description": "True when a share \"node\" mount can run node-shared for this organization (node share on and not draining). False: such a mount runs private and counts toward max_mounts_per_sandbox."
                     },
                     "subdir_max_bytes": {
-                      "type": "integer"
+                      "type": "integer",
+                      "description": "The older name of sub_path_max_bytes; the same number."
                     },
                     "used_volumes": {
                       "type": "integer"
+                    },
+                    "used_stored_bytes": {
+                      "type": "integer",
+                      "description": "Against max_stored_bytes: the live volumes' unique bytes (last sweep) plus open write and upload reservations."
+                    },
+                    "sub_path_max_bytes": {
+                      "type": "integer",
+                      "description": "The folder-mount cap: the sum of file sizes one sub_path mount may hold, at most max_bytes_per_volume. A mount of a larger folder: 422 sub_path_too_large. A file-API write that would take a mounted folder past it: the same 422, limit \"sub_path_bytes\"."
+                    },
+                    "max_file_bytes": {
+                      "type": "integer",
+                      "description": "One file, at most (the volume size). An upload plan naming a larger one: 413 file_too_large."
+                    },
+                    "single_put_max_bytes": {
+                      "type": "integer",
+                      "description": "One PUT files/content body, at most (413 payload_too_large). Larger files use the upload protocol."
+                    },
+                    "max_request_body_bytes": {
+                      "type": "integer",
+                      "description": "The API server's cap on any request body."
+                    },
+                    "upload": {
+                      "type": "object",
+                      "properties": {
+                        "max_files": {
+                          "type": "integer"
+                        },
+                        "max_blocks": {
+                          "type": "integer"
+                        },
+                        "block_bytes": {
+                          "type": "integer"
+                        },
+                        "max_in_progress": {
+                          "type": "integer",
+                          "description": "Plans in progress per organization on one gateway; past it 429 rate_limited."
+                        },
+                        "lease_seconds": {
+                          "type": "integer",
+                          "description": "A plan lapses this long after its last block."
+                        }
+                      },
+                      "required": [
+                        "max_files",
+                        "max_blocks",
+                        "block_bytes",
+                        "max_in_progress",
+                        "lease_seconds"
+                      ]
+                    },
+                    "file_requests_per_second": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "description": "The file API request rate this organization is held to (429 rate_limited past it). null = none."
+                    },
+                    "transfer": {
+                      "$ref": "#/components/schemas/VolumeTransfer"
                     }
                   },
                   "required": [
                     "max_volumes",
                     "max_bytes_per_volume",
-                    "used_volumes"
+                    "used_volumes",
+                    "sub_path_max_bytes",
+                    "max_file_bytes",
+                    "single_put_max_bytes",
+                    "upload",
+                    "transfer"
                   ]
                 }
               }
@@ -7079,6 +7418,67 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/files/usage": {
+      "get": {
+        "operationId": "getV1VolumesVFilesUsage",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeFolderUsage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }

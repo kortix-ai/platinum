@@ -48,6 +48,71 @@ export interface VolumeData {
   updated_at: string;
   last_commit_at: string | null;
   live_mounts: number;
+  /** GET /v1/volumes/{v} only (`get()`, `refresh()`): what this volume may hold. */
+  limits?: VolumeOwnLimits;
+  /** GET /v1/volumes/{v} only: what it holds now, against `limits`. */
+  usage?: { logical_bytes: number; free_bytes: number; stored_bytes: number; file_count: number };
+  /** GET /v1/volumes/{v} only: folders sandboxes mount by sub_path, with their last measured size. */
+  folders?: VolumeMountedFolder[];
+  /** GET /v1/volumes/{v} only: request bytes on the file API in the answering process. */
+  transfer?: VolumeTransfer;
+}
+
+/** The limits of one volume. */
+export interface VolumeOwnLimits {
+  /** The filesystem size. A write past it: 403 `quota_exceeded`, limit `bytes`. */
+  size_bytes: number;
+  /** Object-storage budget, history and pending uploads included. Past it: 403 `quota_exceeded`, limit `stored_bytes`. */
+  stored_bytes: number;
+  /** The folder-mount cap: the most a folder mounted by sub_path may hold (422 `sub_path_too_large`). */
+  sub_path_max_bytes: number;
+  /** One file, at most (413 `file_too_large`). */
+  max_file_bytes: number;
+  /** One `files.write` body, at most (413 `payload_too_large`); larger files go through `upload`. */
+  single_put_max_bytes: number;
+}
+
+export interface VolumeMountedFolder {
+  path: string;
+  /** null: no image of it was derived yet. */
+  bytes: number | null;
+  commit_id: string | null;
+  measured_at: string | null;
+  max_bytes: number;
+  mountable: boolean | null;
+}
+
+/** Request bytes on the /v1 file API, counted by the control-plane process that answered. */
+export interface VolumeTransfer {
+  scope: 'process';
+  since: string;
+  /** null = no cap. Past it: 429 `transfer_limit_exceeded`, Retry-After 1. */
+  max_inflight_bytes: number | null;
+  inflight_bytes: number;
+  inflight_requests: number;
+  bytes_in: number;
+  bytes_out: number;
+  requests: number;
+  refused: number;
+  /** Organization view only: the per-volume cap. */
+  max_inflight_bytes_per_volume?: number | null;
+}
+
+/** `files.usage()`: a folder's size as a sub_path mount counts it, against the folder-mount cap. */
+export interface VolumeFolderUsage {
+  path: string;
+  commit_id: string;
+  /** null: nothing at the path. */
+  type: 'dir' | 'file' | null;
+  /** A lower bound when `complete` is false. */
+  bytes: number;
+  files: number;
+  dirs: number;
+  complete: boolean;
+  stopped: 'cap' | 'entries' | null;
+  sub_path_max_bytes: number;
+  /** null: the walk stopped at its entry budget while still under the cap. */
+  mountable: boolean | null;
 }
 
 export interface VolumeFileEntry {
@@ -246,8 +311,22 @@ export interface VolumeLimits {
   max_total_mounts_per_sandbox?: number;
   /** True when share "node" mounts can run node-shared for this organization now. Absent from an older API. */
   node_share?: boolean;
+  /** The older name of `sub_path_max_bytes`. */
   subdir_max_bytes: number;
   used_volumes: number;
+  /** Against `max_stored_bytes`. Absent from an older API. */
+  used_stored_bytes?: number;
+  /** The folder-mount cap (sub_path), at most `max_bytes_per_volume`. Absent from an older API. */
+  sub_path_max_bytes?: number;
+  /** One file, at most. Absent from an older API. */
+  max_file_bytes?: number;
+  /** One `files.write` body, at most. Absent from an older API. */
+  single_put_max_bytes?: number;
+  max_request_body_bytes?: number;
+  upload?: { max_files: number; max_blocks: number; block_bytes: number; max_in_progress: number; lease_seconds: number };
+  /** null = no file-API rate limit for this organization. */
+  file_requests_per_second?: number | null;
+  transfer?: VolumeTransfer;
 }
 
 export interface VolumePage { volumes: Volume[]; nextCursor: string | null; }
@@ -1019,6 +1098,11 @@ export class Volume {
 
     stat: async (path: string, opts?: { at?: string }): Promise<VolumeStat> =>
       this.client.request('GET', `${this.base}/files/stat`, undefined, { query: { path: absPath(path), at: opts?.at } }),
+
+    /** A folder's size (its files' sizes summed, as a sub_path mount counts
+     *  it) and whether a sub_path mount of it fits the folder-mount cap. */
+    usage: async (path = '/', opts?: { at?: string }): Promise<VolumeFolderUsage> =>
+      this.client.request('GET', `${this.base}/files/usage`, undefined, { query: { path: absPath(path), at: opts?.at } }),
 
     /** Stream a file's bytes. Symlinks are never followed (`not_a_file`). */
     read: async (path: string, opts?: VolumeReadOptions): Promise<ReadableStream<Uint8Array>> => {
