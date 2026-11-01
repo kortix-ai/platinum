@@ -706,7 +706,12 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
       }
       for (const sub of await dbRetry(`${org} subimages of ${v.id}`, () => sdb.select().from(volumeSubimages).where(eq(volumeSubimages.volumeId, v.id)))) {
         const dir = `${orgPrefix(s3.cfg, org)}${v.id}/sub/${sub.commitId}/${createHash('sha256').update(sub.subPath).digest('hex')}/`;
-        roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin` });
+        // With its shas: a (commit, sub_path) derived again (recordSubimage
+        // upserts the new shas onto the same key) is other bytes at the same
+        // keys. Identified by its keys alone, it matched the volume's recorded
+        // reach, the new build's maps and pages were never walked, and they
+        // were reclaimed as garbage once past the trash window.
+        roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, imageSha: sub.imageSha, indexSha: sub.indexSha });
       }
       return roots;
     },
