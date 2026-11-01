@@ -5,8 +5,18 @@
 // template is.
 import { afterEach, expect, mock, test } from 'bun:test';
 import React, { act } from 'react';
-import { createRoot } from 'react-dom/client';
 import { Window } from 'happy-dom';
+
+// react-dom decides at import whether the DOM fires `input` events, and that
+// answer holds for every later test file in this bun process. So it loads under
+// a DOM, then the globals go back: imported statically, before any DOM, it left
+// forgot-password's typing unheard whenever CI ran this file first (web-unit
+// red on main, 2026-10-31; test/react-dom-import-order.test.mjs).
+const boot = new Window();
+const outside = Object.fromEntries(['window', 'document', 'navigator'].map(k => [k, globalThis[k]]));
+Object.assign(globalThis, { window: boot, document: boot.document, navigator: boot.navigator });
+const { createRoot } = await import('react-dom/client');
+Object.assign(globalThis, outside);
 
 // Radix Select needs pointer events happy-dom lacks; a native select keeps the
 // same contract (value + onChange({ target: { value } })).

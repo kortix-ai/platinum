@@ -237,6 +237,9 @@ jobs:
           DEPLOY_ENVIRONMENT: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
           DEVELOPMENT_HOSTS_KNOWN_HOSTS: ${{ vars.HOSTS_KNOWN_HOSTS }}
           DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+          # The hop for a host this runner cannot reach (see the check below).
+          CP_HOSTS: ${{ vars.CP_HOSTS }}
+          CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
         run: |
           hosts="$EXPLICIT_HOSTS"
           [ -n "$(printf %s "$hosts" | tr -d ' ')" ] || hosts="$ENVIRONMENT_HOSTS"
@@ -260,8 +263,24 @@ jobs:
             IdentityFile ~/.ssh/deploy
             IdentitiesOnly yes
             StrictHostKeyChecking yes
+            UserKnownHostsFile ~/.ssh/known_hosts ~/.ssh/known_hosts_cp
           EOF
           chmod 600 ~/.ssh/config
+          # CI runners are guests on the fleet this workflow rolls, and a guest
+          # can never reach its own host's public address: the preflight timed
+          # out on that host and failed the whole roll (prod 2026-10-30, run
+          # 41137132265, runner on 51.158.248.124). The control plane reaches
+          # every host, so such a host is reached through it instead. The first
+          # CP_HOSTS entry is the hop, pinned from CP_KNOWN_HOSTS like any CP.
+          jump=""
+          for pair in ${CP_HOSTS:-}; do jump="${pair#*=}"; break; done
+          case "$jump" in ''|*@*) ;; *) jump="ubuntu@$jump" ;; esac
+          [[ "$jump" =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9.:-]+$ ]] || jump=""
+          printf '%s\n' "${CP_KNOWN_HOSTS:-}" > ~/.ssh/known_hosts_cp
+          chmod 600 ~/.ssh/known_hosts_cp
+          for h in $hosts; do
+            [[ "$h" =~ ^[A-Za-z0-9.:-]+$ ]] || { echo "::error::host '$h' is not a plain address"; exit 1; }
+          done
           if [ "$DEPLOY_ENVIRONMENT" = Development ]; then
             # This is an authoritative, protected Environment variable containing
             # complete OpenSSH known_hosts tuples. Do not discover Development host
@@ -281,10 +300,15 @@ jobs:
             # carrier delivery is Development-only and cannot enter this branch.
             # A scan that times out leaves no pin, and the check below then
             # fails on the host key, so retry it like the check.
+            # A host this runner cannot reach is scanned by the hop: the same
+            # first-seen trust, read from our own control plane.
             for h in $hosts; do
               for try in 1 2 3; do
-                if ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null | grep -q .; then
-                  ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts
+                keys=$(ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null) || keys=""
+                [ -n "$keys" ] || [ -z "$jump" ] \
+                  || keys=$(ssh -o ConnectTimeout=15 -o BatchMode=yes "$jump" ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null) || keys=""
+                if [ -n "$keys" ]; then
+                  printf '%s\n' "$keys" >> ~/.ssh/known_hosts
                   break
                 fi
                 sleep $((try * 10))
@@ -308,6 +332,18 @@ jobs:
               case "$err" in
                 *"Permission denied"*) break ;;
               esac
+              # Through the hop: every later ssh, scp and rsync to this host
+              # reads the ProxyJump from ~/.ssh/config.
+              if [ -n "$jump" ]; then
+                if jerr=$(ssh -o ConnectTimeout=15 -o BatchMode=yes -o ProxyJump="$jump" "$h" true 2>&1); then
+                  printf 'Host %s\n  ProxyJump %s\n' "$h" "$jump" >> ~/.ssh/config
+                  echo "::notice title=$h reached through the control plane::direct ssh failed ($err); this runner is likely a guest on $h"
+                  ok=1; break
+                fi
+                case "$jerr" in
+                  *"Permission denied"*) err=$jerr; break ;;
+                esac
+              fi
               echo "::warning::ssh to $h failed (try $try of 4): $err"
               sleep $((try * 15))
             done

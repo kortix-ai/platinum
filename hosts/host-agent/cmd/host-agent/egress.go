@@ -61,7 +61,17 @@ var (
 	guardLastSpec   string
 	guardOffLogged  bool
 	guardBadModeLog bool
+	// guardProvenAt is when ensureEgressGuard last read the guard back intact
+	// (or installed it). Zero until the first success; reset by any failure.
+	guardProvenAt time.Time
 )
+
+// guardFreshFor is how long a read-back stays good enough for the per-sandbox
+// path. Every policy'd create and resume used to re-prove the guard with three
+// nft execs (~11 ms on prod, 2026-10-30: 30% of creates and 64% of resumes
+// carry a policy), and a burst of them proved the same chain again and again.
+// The 60s ticker still proves it on every tick.
+const guardFreshFor = 10 * time.Second
 
 // guardMode reads the enforcement mode from the environment.
 func guardMode() string {
@@ -144,6 +154,10 @@ func ensureEgressGuard() error {
 		return nil
 	}
 
+	// Unproven until this call reads the guard back or installs it: every
+	// error return below leaves the per-sandbox path re-checking.
+	guardProvenAt = time.Time{}
+
 	// The table is created by 01-bootstrap.sh's /etc/nftables.conf, not by us.
 	// After an operator's `nft flush ruleset` it is gone and every `add chain`
 	// would fail forever, so re-create it first. Idempotent.
@@ -176,6 +190,7 @@ func ensureEgressGuard() error {
 	// means a real window, every minute, forever, on every host, where the
 	// guard is absent.
 	if have, err := guardListRules(); err == nil && equalStrings(have, wantNorm) {
+		guardProvenAt = time.Now()
 		return nil
 	}
 
@@ -193,7 +208,21 @@ func ensureEgressGuard() error {
 		guardLastSpec = spec
 		log.Printf("[host-agent] egress guard installed: mode=%s rules=%d", mode, len(want))
 	}
+	guardProvenAt = time.Now()
 	return nil
+}
+
+// ensureEgressGuardFresh is ensureEgressGuard for the per-sandbox path: a guard
+// proven within guardFreshFor is taken as still there. Only an operator's
+// `nft flush` removes it, and the 60s ticker re-proves it regardless.
+func ensureEgressGuardFresh() error {
+	egressGuardMu.Lock()
+	fresh := !guardProvenAt.IsZero() && time.Since(guardProvenAt) < guardFreshFor
+	egressGuardMu.Unlock()
+	if fresh {
+		return nil
+	}
+	return ensureEgressGuard()
 }
 
 func equalStrings(a, b []string) bool {
@@ -275,7 +304,7 @@ func applyEgressPolicy(sandboxID string, w egresspolicy.Wire) error {
 func applyEgressPolicyToTap(sandboxID, tapName, vmIP string, w egresspolicy.Wire) error {
 	// Best-effort: makes it structurally impossible for a per-sandbox chain to
 	// exist without the always-on guard. Never fail the policy apply over it.
-	if err := ensureEgressGuard(); err != nil {
+	if err := ensureEgressGuardFresh(); err != nil {
 		log.Printf("[host-agent] WARN egress guard: %v", err)
 	}
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)

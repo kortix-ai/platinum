@@ -14,12 +14,14 @@ import { afterAll, beforeAll, describe, expect, mock } from 'bun:test';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { cleanupOrg } from './test/factories';
 
-const mails: Array<{ to: string; subject: string; text: string; category?: string }> = [];
+const sent: Array<{ to: string; subject: string; text: string; category?: string }> = [];
+// Sign-up mails a verification link too; this file is about the reset mails.
+const resets = () => sent.filter((m) => m.category === 'password-reset');
 const realEmail = await import('./email/client');
 mock.module('./email/client', () => ({
   ...realEmail,
   emailEnabled: () => true,
-  sendEmail: async (a: any) => { mails.push(a); return { sent: true, skipped: false, status: 200 }; },
+  sendEmail: async (a: any) => { sent.push(a); return { sent: true, skipped: false, status: 200 }; },
 }));
 
 const pg = intPg(2);
@@ -95,7 +97,7 @@ describe('password reset by emailed link', () => {
       method: 'POST', body: JSON.stringify({ email: `nobody-${crypto.randomUUID()}@example.com`, redirectTo: '/dashboard?reset=1' }),
     });
     expect(r.status).toBe(200);
-    expect(mails.length).toBe(0);
+    expect(resets().length).toBe(0);
   });
 
   dbTest('requesting a reset mails a link to the account address', async () => {
@@ -103,11 +105,11 @@ describe('password reset by emailed link', () => {
       method: 'POST', body: JSON.stringify({ email, redirectTo: '/dashboard?reset=1' }),
     });
     expect(r.status).toBe(200);
-    expect(mails.length).toBe(1);
-    expect(mails[0].to).toBe(email);
-    expect(mails[0].category).toBe('password-reset');
-    expect(mails[0].subject).toBe('Reset your Platinum password');
-    link = mails[0].text.split('\n').find((l) => l.startsWith(`${base}/api/auth/reset-password/`)) ?? '';
+    expect(resets().length).toBe(1);
+    expect(resets()[0].to).toBe(email);
+    expect(resets()[0].category).toBe('password-reset');
+    expect(resets()[0].subject).toBe('Reset your Platinum password');
+    link = resets()[0].text.split('\n').find((l) => l.startsWith(`${base}/api/auth/reset-password/`)) ?? '';
     expect(link).not.toBe('');
   });
 

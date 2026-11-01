@@ -29,6 +29,9 @@ import LaunchPane from './_launch/launch-pane';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
 const h = React.createElement as any;
+// Where an email-verification link returns: absolute and fragment-free (the
+// relative-callback allowlist has no '#'; see sendVerification below).
+const verifyReturnUrl = () => `${location.origin}/dashboard?verified=1&tab=billing`;
 // Fired on window when the org's balance changes in this tab (a redeemed promo),
 // so the out-of-credits banner re-reads it instead of waiting for its poll.
 const BALANCE_CHANGED = 'pt:balance-changed';
@@ -1494,6 +1497,29 @@ function apiErrorSummary(body) {
   return body?.error || body?.message || '';
 }
 
+// A 401 alone does not prove the session is gone. A request that left just
+// before a password change carries the cookie that change revoked: on prod
+// (2026-10-30) a Billing poll landed inside a 2 s change-password and the
+// dashboard dropped a signed-in user to the login gate. Sign out only after any
+// credential change in flight has landed AND /v1/auth/me, sent with the cookie
+// the browser holds now, refuses too. A probe that fails (network, 5xx) is not
+// a sign-out. Concurrent 401s share one probe.
+let credentialChange = null;
+let signedOutProbe = null;
+function trackCredentialChange(p) {
+  credentialChange = p;
+  p.finally(() => { if (credentialChange === p) credentialChange = null; }).catch(() => {});
+  return p;
+}
+function sessionGone(fetchFn = fetch) {
+  signedOutProbe ??= (async () => {
+    try { await credentialChange; } catch {}
+    try { return (await fetchFn(API + '/v1/auth/me', { credentials: 'include' })).status === 401; }
+    catch { return false; }
+  })().finally(() => { signedOutProbe = null; });
+  return signedOutProbe;
+}
+
 // ── API wrapper — cookie-only credentials, no client-stored token. ─
 function useApi(onAuthFail) {
   return useMemo(() => {
@@ -1501,7 +1527,7 @@ function useApi(onAuthFail) {
       const { quiet, ...fetchOpts } = opts;
       const headers = { ...(fetchOpts.headers || {}) };
       const r = await fetch(API + path, { ...fetchOpts, headers, credentials: 'include' });
-      // 401 = not authenticated → session is gone, drop to the login gate.
+      // 401 = not authenticated → the login gate, once sessionGone() confirms it.
       // 403 = authenticated but NOT authorized (e.g. owner/admin-only action on a
       // stale role) → must surface as a normal error/toast, NOT a surprise logout.
       // Falls through to the !r.ok handler below so the server message reaches the caller.
@@ -1651,7 +1677,11 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
     try {
       // Name is optional in the form but required by the sign-up endpoint (a
       // missing one is a 400), so a blank one falls back to the email's local part.
-      const body = mode === 'signup' ? { email, password, name: name.trim() || email.split('@')[0] } : { email, password };
+      // The API mails the verification link with the sign-up; callbackURL is
+      // where that link returns, the same place the Billing strip's resend uses.
+      const body = mode === 'signup'
+        ? { email, password, name: name.trim() || email.split('@')[0], callbackURL: verifyReturnUrl() }
+        : { email, password };
       const r = await fetch(API + '/api/auth/' + path, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -6663,7 +6693,7 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           email,
-          callbackURL: `${location.origin}/dashboard?verified=1&tab=billing`,
+          callbackURL: verifyReturnUrl(),
         }),
       });
       if (r.ok) {
@@ -6725,7 +6755,9 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
       acct?.trial_on_verify_usd > 0 ? `Verify your email to get $${acct.trial_on_verify_usd} of free credit.` : 'Verify your email address.',
       // Kept short on purpose: the strip is one flex row that wraps, and a longer
       // sentence pushes the button onto its own line at ordinary widths.
-      'We’ll send a link to ' + (me?.user?.email || 'your address') + '. One click confirms it.',
+      // Sign-up mails the first link; accounts older than that have none yet,
+      // so the copy does not claim one was sent.
+      'One click on the emailed link confirms ' + (me?.user?.email || 'your address') + '.',
       // No mail provider on this deployment means the button would return 200 and
       // deliver nothing, which is exactly the CTA-you-cannot-complete this
       // component refuses to render. State the reason instead of offering it.
@@ -9249,11 +9281,13 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
       // Better Auth: POST /api/auth/change-password expects camelCase
       // {newPassword, currentPassword, revokeOtherSessions?}. Direct fetch
       // (not via useApi) so we can attach Origin for the CSRF check.
-      const r = await fetch(API + '/api/auth/change-password', {
+      // Revokes this session too and sets a new cookie: 401s from requests
+      // already in flight wait for it (sessionGone) instead of signing out.
+      const r = await trackCredentialChange(fetch(API + '/api/auth/change-password', {
         method: 'POST', credentials: 'include',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ newPassword: pwNew, currentPassword: pwCur, revokeOtherSessions: true }),
-      });
+      }));
       if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.message || ('HTTP ' + r.status)); }
       setPwCur(''); setPwNew(''); setPwMsg('Password updated. Other sessions signed out.');
     } catch (e) { setPwMsg('Failed: ' + String(e?.message || e)); }
@@ -9808,7 +9842,7 @@ function App() {
     return () => { cancelled = true; };
   }, [authedAt]);
 
-  const onAuthFail = useCallback(() => { setSessionAuthed(false); }, []);
+  const onAuthFail = useCallback(() => { sessionGone().then((gone) => { if (gone) setSessionAuthed(false); }); }, []);
   const api = useApi(onAuthFail);
 
   useEffect(() => {

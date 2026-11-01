@@ -324,7 +324,7 @@ export async function getUserLimitsBulk(orgId: string): Promise<UserLimitsBulk> 
       WITH loc AS (
         SELECT user_id,
                COALESCE(SUM(${usageMicros()}), 0) AS micros
-          FROM ${usagePeriod(startMs)} usage_events
+          FROM ${usagePeriod(startMs, orgId)} usage_events
          WHERE org_id = ${orgId}
            AND user_id IS NOT NULL
          GROUP BY user_id

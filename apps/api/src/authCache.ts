@@ -73,12 +73,43 @@
 // The answer is a polled invalidations table — NOT a new dependency — and it
 // hooks in at exactly one place, invalidateFromRemote() below. The poller and
 // its replica-ordering argument live in authInvalidation.ts.
+//
+// WHEN THE DATABASE CANNOT ANSWER (cached() only)
+// The managed Postgres closes established connections from its side, sometimes
+// in bursts of a dozen within a second. A refresh that lands in one of those
+// bursts used to fail or stall, and every request for that credential missed at
+// once, each running its own lookup — a host agent with a few calls in flight
+// filled the internal auth lane by itself and its other calls were shed as
+// `503 overloaded`. Two rules now hold:
+//
+//   7. ONE LOAD PER KEY. Concurrent misses on the same key share one lookup.
+//      evict() detaches the shared load, so a request arriving after a revoke
+//      never joins a read that started before it.
+//
+//   8. A VERIFIED ROW OUTLIVES ITS TTL ONLY WHILE THE DATABASE CANNOT ANSWER.
+//      A positive row that expired less than STALE_GRACE_MS ago is served when
+//      the refresh fails on infrastructure (dbErrors.ts) or auth overload, and
+//      to concurrent callers while a refresh is in flight. Never a negative
+//      entry, never after evict(), never when the database answered: an answer
+//      from the database always replaces the row, including with null. The
+//      hash compare and expiresAt check still run on the served row (note 1, 2).
+//
+// REVOCATION WINDOW, stated once: revoked on this process — next request.
+// Revoked on another process — about one poll (~1 s). If the invalidation poll
+// is failing too, at most TTL_HIT_MS + STALE_GRACE_MS (60 s) after this process
+// last read the row from the database.
+
+import { isInfrastructureDbError } from './dbErrors';
+import { AuthOverloadedError } from './authSemaphore';
 
 /** Positive entries. Long enough to erase the round trip, short enough that a
  *  cross-process change converges without anyone thinking about it. */
 const TTL_HIT_MS = 30_000;
 /** Negative entries. Deliberately an order of magnitude shorter — see note 4. */
 const TTL_MISS_MS = 3_000;
+/** How long past TTL_HIT_MS a verified row may still be served when its
+ *  refresh cannot reach the database (note 8). */
+export const STALE_GRACE_MS = 30_000;
 /** Hard ceiling on entries, so a key-probing flood cannot grow the heap. The
  *  real working set is tiny (prod: 37 active keys, 25 memberships), so this is
  *  a bound on abuse, not on normal load. */
@@ -127,9 +158,20 @@ async function load<T>(key: string, loader: () => Promise<T | null>): Promise<{ 
   }
 }
 
+/** Shared load per key (note 7). Removed when it settles or when evict() runs. */
+const pending = new Map<string, Promise<{ value: unknown; storable: boolean }>>();
+
+/** A refresh failure that means "could not check", not "the answer is no". */
+function couldNotCheck(e: unknown): boolean {
+  if (isInfrastructureDbError(e)) return true;
+  const err = e as any;
+  return err instanceof AuthOverloadedError || err?.name === 'AuthOverloadedError';
+}
+
 let hits = 0;
 let misses = 0;
 let evictions = 0;
+let staleServed = 0;
 
 /** Wall clock, isolated so tests can drive expiry deterministically. */
 let now = () => Date.now();
@@ -156,13 +198,39 @@ export async function cached<T>(key: string, loader: () => Promise<T | null>): P
     return hit.value as T | null;
   }
   misses++;
-  const { value, storable } = await load(key, loader);
-  if (!storable) return value;
-  // Re-check the budget at insert time rather than on read: eviction is the
-  // rare path and must not cost anything on a hit.
-  if (store.size >= MAX_ENTRIES) evictOldest();
-  store.set(key, { value, expiresAt: now() + (value === null ? TTL_MISS_MS : TTL_HIT_MS) });
-  return value;
+  // A verified row still inside its grace (note 8). Read now, not after the
+  // load, so an evict() that lands during the load is honoured.
+  const servable = (): T | null | undefined => {
+    const e = store.get(key);
+    return e && e.value !== null && now() <= e.expiresAt + STALE_GRACE_MS ? e.value as T : undefined;
+  };
+  let shared = pending.get(key);
+  if (shared) {
+    const stale = servable();
+    if (stale !== undefined) { staleServed++; return stale; }
+  } else {
+    shared = load(key, loader).then((r) => {
+      if (r.storable) {
+        // Re-check the budget at insert time rather than on read: eviction is
+        // the rare path and must not cost anything on a hit.
+        if (!store.has(key) && store.size >= MAX_ENTRIES) evictOldest();
+        store.set(key, { value: r.value, expiresAt: now() + (r.value === null ? TTL_MISS_MS : TTL_HIT_MS) });
+      }
+      return r;
+    });
+    pending.set(key, shared);
+    const settle = () => { if (pending.get(key) === shared) pending.delete(key); };
+    shared.then(settle, settle);
+  }
+  try {
+    return (await shared).value as T | null;
+  } catch (e) {
+    if (couldNotCheck(e)) {
+      const stale = servable();
+      if (stale !== undefined) { staleServed++; return stale; }
+    }
+    throw e;
+  }
 }
 
 /**
@@ -175,6 +243,7 @@ export async function cached<T>(key: string, loader: () => Promise<T | null>): P
  */
 export function evict(key: string): void {
   if (store.delete(key)) evictions++;
+  pending.delete(key);
   const inFlight = loading.get(key);
   if (inFlight) for (const l of inFlight) l.stale = true;
 }
@@ -183,7 +252,7 @@ export function evict(key: string): void {
  *  a family at once — removing a member invalidates their role in that org, and
  *  every key they minted. */
 export function evictPrefix(prefix: string): void {
-  for (const k of [...store.keys(), ...loading.keys()]) if (k.startsWith(prefix)) evict(k);
+  for (const k of [...store.keys(), ...loading.keys(), ...pending.keys()]) if (k.startsWith(prefix)) evict(k);
 }
 
 /**
@@ -204,6 +273,7 @@ export function invalidateFromRemote(keys: string[]): void {
 export function invalidateAllFromRemote(): void {
   evictions += store.size;
   store.clear();
+  pending.clear();
   for (const set of loading.values()) for (const l of set) l.stale = true;
 }
 
@@ -278,15 +348,16 @@ export async function cachedPositive<T>(key: string, ttlMs: number, loader: () =
 }
 
 export function authCacheStats(): {
-  enabled: boolean; size: number; hits: number; misses: number; evictions: number; hitRate: number;
+  enabled: boolean; size: number; hits: number; misses: number; evictions: number; staleServed: number; hitRate: number;
 } {
   const total = hits + misses;
-  return { enabled: ENABLED, size: store.size, hits, misses, evictions, hitRate: total ? hits / total : 0 };
+  return { enabled: ENABLED, size: store.size, hits, misses, evictions, staleServed, hitRate: total ? hits / total : 0 };
 }
 
 /** Full reset. Tests only — production eviction is per-key on purpose. */
 export function __clearAuthCacheForTests(): void {
   store.clear();
   loading.clear();
-  hits = 0; misses = 0; evictions = 0;
+  pending.clear();
+  hits = 0; misses = 0; evictions = 0; staleServed = 0;
 }

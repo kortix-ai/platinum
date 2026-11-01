@@ -165,3 +165,91 @@ func TestSyncWarmBudgetKnob(t *testing.T) {
 		}
 	}
 }
+
+// Past residencySampleAbove the residency is sampled, not walked page by page
+// (a full mincore of a 12 GiB image cost 211-320 ms on prod), and the sample
+// still tells a cold image from a warm one.
+func TestResidencyIsSampledOnALargeImage(t *testing.T) {
+	dir, data := coldSparseImage(t)
+	oldAbove, oldWin, oldStride := residencySampleAbove, residencySampleWindow, residencySampleStride
+	residencySampleAbove, residencySampleWindow, residencySampleStride = 1*mib, 256<<10, 1*mib
+	t.Cleanup(func() {
+		residencySampleAbove, residencySampleWindow, residencySampleStride = oldAbove, oldWin, oldStride
+	})
+	f, err := os.Open(filepath.Join(dir, "memory-ranges"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	exts, got := dataExtents(int(f.Fd()), 256*mib)
+	if got != data {
+		t.Fatalf("data = %d, want %d", got, data)
+	}
+	if r := residentDataSample(f, exts, data); r > 0.1 {
+		t.Fatalf("a cold image sampled %.0f%% resident", 100*r)
+	}
+	buf := make([]byte, data)
+	for _, e := range exts {
+		if _, err := f.ReadAt(buf[:e.length], e.off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := residentDataSample(f, exts, data); r < 0.9 {
+		t.Fatalf("a fully read image sampled only %.0f%% resident", 100*r)
+	}
+}
+
+// cachestat and the mincore fallback must agree, extent by extent, on a
+// partially resident image: the warm's skip decision reads whichever the
+// kernel supports.
+func TestResidencyByCachestatMatchesMincore(t *testing.T) {
+	dir, _ := coldSparseImage(t)
+	f, err := os.Open(filepath.Join(dir, "memory-ranges"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// Bring back the first data extent and half of the second; leave the third cold.
+	buf := make([]byte, 8*mib)
+	if _, err := f.ReadAt(buf, 0); err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	if _, err := f.ReadAt(buf[:4*mib], 64*mib); err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	fi, _ := f.Stat()
+	exts, data := dataExtents(int(f.Fd()), fi.Size())
+	byCachestat, ok := residentByCachestat(f, exts)
+	if !ok {
+		t.Skip("kernel has no cachestat(2) (Linux < 6.5)")
+	}
+	byMincore := residentByMincore(f, exts, data)
+	got := float64(byCachestat) / float64(data)
+	if got < 0.4 || got > 0.6 || got-byMincore > 0.02 || byMincore-got > 0.02 {
+		t.Fatalf("resident: cachestat %.3f, mincore %.3f; want both ~0.5 and equal", got, byMincore)
+	}
+	// Hot runs, as the hot-only warm asks: unaligned, small, many.
+	runs := []fileExtent{{off: 4096 + 17, length: 3 * 4096}, {off: 66 * mib, length: 4096}, {off: 200 * mib, length: 2 * mib}}
+	var runBytes int64
+	for _, r := range runs {
+		runBytes += r.length
+	}
+	if c, m := residentDataFraction(f, runs, runBytes), residentByMincore(f, runs, runBytes); c-m > 0.01 || m-c > 0.01 {
+		t.Fatalf("hot runs: residentDataFraction %.3f, mincore %.3f", c, m)
+	}
+}
+
+// The resume starts the warm before it knows whether the memory image is used;
+// a resume that turns into a cold boot cancels it, and nothing more is read.
+func TestSyncWarmStopsReadingOnceCancelled(t *testing.T) {
+	dir, _ := coldSparseImage(t)
+	cancel := make(chan struct{})
+	close(cancel)
+	read, _, why := warmStopSnapMemorySyncUntil("sbx_test", dir, 5*time.Second, cancel)
+	if read != 0 || why != "cancelled" {
+		t.Fatalf("cancelled warm: read=%d reason=%q, want nothing read and reason \"cancelled\"", read, why)
+	}
+	if after := residentOf(t, dir); after > 0.2 {
+		t.Fatalf("cancelled warm left the image %.0f%% resident", 100*after)
+	}
+}
