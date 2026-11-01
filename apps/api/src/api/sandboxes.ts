@@ -7259,6 +7259,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // it (sourceHostRow); a box moved in between reads its new host. The
     // guest-IP neighbour check that rode beside the host read rides with it.
     // A refusal that returns before its answer is read leaves nothing unhandled.
+    // The columns a resident start reads from its source host, not the row.
+    // hosts.metadata is ~115 KB per prod host (templatePresence), and a full
+    // row read from the Frankfurt DB took several TCP round trips: src_host
+    // 33-106 ms on prod 2026-11-01 for a read whose answer is a few hundred
+    // bytes. The metadata keys kept are the ones the checks below read
+    // (hostReportsWedged, hostMeetsVol's volChunkV, the cordon flag).
+    const sourceHostQuery = (hostId: string) => db.select({
+      id: hosts.id, state: hosts.state, lastHeartbeat: hosts.lastHeartbeat, secretPolicyV: hosts.secretPolicyV,
+      volV: hosts.volV, volConfigFingerprint: hosts.volConfigFingerprint, family: hosts.family,
+      metadata: sqlExpr<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(
+        'wedgedSandboxes', ${hosts.metadata}->'wedgedSandboxes',
+        'volChunkV', ${hosts.metadata}->'volChunkV',
+        'cordoned', ${hosts.metadata}->'cordoned'))`,
+    }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
     const earlyHostId = sbx.hostId;
     const earlyIp = sbx.internalIp;
     const ipNeighbourActive = (hostId: string, ip: string) => db.select({ n: sandboxes.id })
@@ -7279,10 +7293,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       requiredSecretPolicyVForSandbox(id),
       sandboxMountPlacement(id),
       import('../vol/rootVolume').then((m) => m.isRootSandbox(id)),
-      earlyHostId ? db.select().from(hosts).where(eq(hosts.id, earlyHostId)).limit(1) : null,
+      earlyHostId ? sourceHostQuery(earlyHostId) : null,
     ]);
     const sourceHostRow = async (hostId: string) => (earlyHost && hostId === earlyHostId
-      ? earlyHost : await db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1))[0];
+      ? earlyHost : await sourceHostQuery(hostId))[0];
     timing.mark('reads');
     if (taken) sbx = { ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
