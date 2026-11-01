@@ -36,19 +36,29 @@ package vold
 // or traceMaxBlocks distinct blocks (or the mount closes), the first read of
 // each block is appended to an in-memory list (a set and a slice behind one
 // mutex, as the stream readahead's state is). Then it is merged with the
-// trace the mount inherited (entries the guest did not read again age, and
-// go after traceMaxAge mounts) and written once: beside the image in the
-// host's data dir, and as boottrace.bin in the commit's directory in S3.
-// Each later commit of the mount gets a copy, so a lineage keeps it, and the
-// control plane copies it with image.json when it forks or restores.
+// trace the mount inherited and written once: beside the image in the host's
+// data dir, and as boottrace.bin in the commit's directory in S3. Each later
+// commit of the mount gets a copy, so a lineage keeps it, and the control
+// plane copies it with image.json when it forks or restores.
 //
-// Prefetch: the trace runs through the prewarm (prewarm.go) with only its
-// blocks, in trace order, in a lane of its own ("pf/<volume>") that is not a
-// demand lane, so the store's slots kept for guest reads stay free. It is
-// bounded by traceBudget and the prewarm's own bounds (VOLD_PREWARM_PARALLEL
-// workers, a quarter of the cache, none once the cache refuses blocks), by
-// traceSlots traces at once on the host, and past traceUploadWorkers of its
-// workers it waits while a commit uploads. It stops when the mount closes.
+// Only what is stable is prefetched. Each entry keeps which of the last 8
+// recorded mounts read it (a bit per mount, shifted at each merge, so a
+// block nobody reads ages out), and a block is prefetched only when at least
+// traceStableMounts of the last traceStableOf mounts read it: a startup set
+// read every time qualifies from the third mount on, a one-off read never
+// does. And the trace remembers how its last prefetch did: a prefetch fetches
+// at most twice what the last one saw read, plus traceGrowBlocks, and one
+// whose blocks were read less than half the time makes the next mounts skip
+// the prefetch (1, 2, 4 ... traceMaxSkip mounts), while still recording. An
+// unhelpful trace costs one mount's prefetch, not every mount's.
+//
+// Prefetch: the chosen blocks run through the prewarm (prewarm.go) in trace
+// order, in a lane of its own ("pf/<volume>") that is not a demand lane, so
+// the store's slots kept for guest reads stay free. It is bounded by
+// traceBudget and the prewarm's own bounds (VOLD_PREWARM_PARALLEL workers, a
+// quarter of the cache, none once the cache refuses blocks), by traceSlots
+// traces at once on the host, and past traceUploadWorkers of its workers it
+// waits while a commit uploads. It stops when the mount closes.
 
 import (
 	"context"
@@ -58,6 +68,7 @@ import (
 	"hash/crc32"
 	"io/fs"
 	"log"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"sort"
@@ -71,12 +82,19 @@ const (
 	traceFile = "boottrace.bin"
 	// traceMagic starts an encoded trace; traceVersion follows it.
 	traceMagic   = "PTBT"
-	traceVersion = 1
+	traceVersion = 2
 	// traceMaxBlocks bounds a trace (and so its prefetch: 4 GiB).
 	traceMaxBlocks = 4096
-	// traceMaxAge: an entry the guest did not read during this many
-	// recorded mounts in a row is dropped.
-	traceMaxAge = 3
+	// A block is prefetched once traceStableMounts of the last
+	// traceStableOf recorded mounts read it; one none of them read is
+	// dropped.
+	traceStableMounts = 2
+	traceStableOf     = 4
+	// traceGrowBlocks: a prefetch takes at most twice the blocks the last
+	// prefetch saw read, plus these.
+	traceGrowBlocks = 64
+	// traceMaxSkip bounds the mounts a poor prefetch makes skip theirs.
+	traceMaxSkip = 16
 	// traceLocalKeep bounds the traces kept in the data dir.
 	traceLocalKeep = 512
 	// traceUploadWorkers keep prefetching while a commit uploads; the
@@ -96,25 +114,65 @@ var (
 	traceSlots = make(chan struct{}, 4)
 )
 
-// traceEntry is one block of a trace: an image block index, and how many
-// recorded mounts in a row have not read it.
+// traceEntry is one block of a trace: an image block index, and which of
+// the last 8 recorded mounts read it (bit 0: the latest).
 type traceEntry struct {
-	Blk int64
-	Age uint8
+	Blk  int64
+	Seen uint8
 }
 
-// encodeTrace: magic, version, the entry count, then per entry the
-// zig-zag varint delta from the previous block and its age, then a CRC-32
-// of everything before it.
-func encodeTrace(es []traceEntry) []byte {
-	b := make([]byte, 0, 16+len(es)*4)
+// stable reports whether the entry's block is prefetched.
+func (e traceEntry) stable() bool {
+	return bits.OnesCount8(e.Seen&(1<<traceStableOf-1)) >= traceStableMounts
+}
+
+// bootTraceDoc is a stored trace.
+type bootTraceDoc struct {
+	Entries []traceEntry
+	// Fetched and Used: how many blocks the last prefetch took, and how many
+	// of those its guest then read (Fetched 0: none ran).
+	Fetched, Used uint32
+	// Skip: the mounts left that do not prefetch; Backoff: how many the
+	// next poor prefetch makes skip.
+	Skip, Backoff uint8
+}
+
+// plan is what a mount with this trace prefetches, in order.
+func (d *bootTraceDoc) plan() []int64 {
+	if d == nil || d.Skip > 0 {
+		return nil
+	}
+	limit := traceMaxBlocks
+	if d.Fetched > 0 {
+		limit = min(limit, 2*int(d.Used)+traceGrowBlocks)
+	}
+	var out []int64
+	for _, e := range d.Entries {
+		if len(out) == limit {
+			break
+		}
+		if e.stable() {
+			out = append(out, e.Blk)
+		}
+	}
+	return out
+}
+
+// encodeTrace: magic, version, Fetched, Used, Skip, Backoff, the entry
+// count, then per entry the zig-zag varint delta from the previous block
+// and its Seen byte, then a CRC-32 of everything before it.
+func encodeTrace(d bootTraceDoc) []byte {
+	b := make([]byte, 0, 24+len(d.Entries)*4)
 	b = append(b, traceMagic...)
 	b = append(b, traceVersion)
-	b = binary.AppendUvarint(b, uint64(len(es)))
+	b = binary.AppendUvarint(b, uint64(d.Fetched))
+	b = binary.AppendUvarint(b, uint64(d.Used))
+	b = append(b, d.Skip, d.Backoff)
+	b = binary.AppendUvarint(b, uint64(len(d.Entries)))
 	prev := int64(0)
-	for _, e := range es {
+	for _, e := range d.Entries {
 		b = binary.AppendVarint(b, e.Blk-prev)
-		b = append(b, e.Age)
+		b = append(b, e.Seen)
 		prev = e.Blk
 	}
 	return binary.LittleEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
@@ -125,8 +183,8 @@ var errBadTrace = errors.New("vold: malformed boot trace")
 // decodeTrace parses an encoded trace. It refuses anything torn, of another
 // version, or longer than traceMaxBlocks; block numbers are not checked
 // against an image here (the prefetch skips those past its end).
-func decodeTrace(b []byte) ([]traceEntry, error) {
-	if len(b) < len(traceMagic)+1+1+4 || string(b[:len(traceMagic)]) != traceMagic {
+func decodeTrace(b []byte) (*bootTraceDoc, error) {
+	if len(b) < len(traceMagic)+1+5+4 || string(b[:len(traceMagic)]) != traceMagic {
 		return nil, errBadTrace
 	}
 	body, sum := b[:len(b)-4], binary.LittleEndian.Uint32(b[len(b)-4:])
@@ -137,55 +195,107 @@ func decodeTrace(b []byte) ([]traceEntry, error) {
 		return nil, fmt.Errorf("vold: boot trace version %d", body[len(traceMagic)])
 	}
 	p := body[len(traceMagic)+1:]
-	n, k := binary.Uvarint(p)
-	if k <= 0 || n > traceMaxBlocks {
+	uv := func() (uint64, bool) {
+		v, k := binary.Uvarint(p)
+		if k <= 0 {
+			return 0, false
+		}
+		p = p[k:]
+		return v, true
+	}
+	d := &bootTraceDoc{}
+	f, ok1 := uv()
+	u, ok2 := uv()
+	if !ok1 || !ok2 || f > traceMaxBlocks || u > f || len(p) < 2 {
 		return nil, errBadTrace
 	}
-	p = p[k:]
-	es := make([]traceEntry, 0, n)
+	d.Fetched, d.Used, d.Skip, d.Backoff = uint32(f), uint32(u), min(p[0], traceMaxSkip), min(p[1], traceMaxSkip)
+	p = p[2:]
+	n, ok := uv()
+	if !ok || n > traceMaxBlocks {
+		return nil, errBadTrace
+	}
+	d.Entries = make([]traceEntry, 0, n)
 	prev := int64(0)
 	for range n {
-		d, k := binary.Varint(p)
+		dl, k := binary.Varint(p)
 		if k <= 0 || len(p) < k+1 {
 			return nil, errBadTrace
 		}
-		prev += d
+		prev += dl
 		if prev < 0 {
 			return nil, errBadTrace
 		}
-		es = append(es, traceEntry{Blk: prev, Age: p[k]})
+		d.Entries = append(d.Entries, traceEntry{Blk: prev, Seen: p[k]})
 		p = p[k+1:]
 	}
 	if len(p) != 0 {
 		return nil, errBadTrace
 	}
-	return es, nil
+	return d, nil
 }
 
-// mergeTrace is the trace a mount leaves: the blocks it read, in the order
-// it first read them, then the inherited blocks it did not read, one mount
-// older, while younger than traceMaxAge; at most traceMaxBlocks.
-func mergeTrace(read []int64, inherited []traceEntry) []traceEntry {
-	out := make([]traceEntry, 0, min(traceMaxBlocks, len(read)+len(inherited)))
-	seen := make(map[int64]bool, len(read))
-	for _, b := range read {
-		if len(out) == traceMaxBlocks {
-			return out
+// mergeTrace is the trace a mount leaves. Entries: the blocks it read, in
+// the order it first read them, then the inherited blocks it did not read;
+// each one's Seen shifted by a mount, with this mount's bit set for a block
+// it read; a block none of the last traceStableOf mounts read, or past the
+// image's nb blocks, is dropped; at most traceMaxBlocks, stable blocks
+// first. Its prefetch record: prefetched are the blocks this mount's
+// prefetch took (nil: none ran), and a prefetch whose blocks were read less
+// than half the time makes the next mounts skip theirs.
+func mergeTrace(read []int64, inh *bootTraceDoc, prefetched []int64, nb int64) bootTraceDoc {
+	if inh == nil {
+		inh = &bootTraceDoc{}
+	}
+	old := make(map[int64]uint8, len(inh.Entries))
+	for _, e := range inh.Entries {
+		old[e.Blk] = e.Seen
+	}
+	var stable, rest []traceEntry
+	add := func(e traceEntry) {
+		if e.Seen&(1<<traceStableOf-1) == 0 || e.Blk >= nb {
+			return
 		}
-		if !seen[b] {
-			seen[b] = true
-			out = append(out, traceEntry{Blk: b})
+		if e.stable() {
+			stable = append(stable, e)
+		} else {
+			rest = append(rest, e)
 		}
 	}
-	for _, e := range inherited {
-		if len(out) == traceMaxBlocks {
-			break
+	isRead := make(map[int64]bool, len(read))
+	for _, b := range read {
+		if !isRead[b] {
+			isRead[b] = true
+			add(traceEntry{Blk: b, Seen: old[b]<<1 | 1})
 		}
-		if seen[e.Blk] || e.Age+1 >= traceMaxAge {
-			continue
+	}
+	for _, e := range inh.Entries {
+		if !isRead[e.Blk] {
+			add(traceEntry{Blk: e.Blk, Seen: e.Seen << 1})
 		}
-		seen[e.Blk] = true
-		out = append(out, traceEntry{Blk: e.Blk, Age: e.Age + 1})
+	}
+	out := bootTraceDoc{Entries: append(stable, rest...)}
+	if len(out.Entries) > traceMaxBlocks {
+		out.Entries = out.Entries[:traceMaxBlocks]
+	}
+	switch {
+	case prefetched != nil:
+		used := 0
+		for _, b := range prefetched {
+			if isRead[b] {
+				used++
+			}
+		}
+		out.Fetched, out.Used = uint32(len(prefetched)), uint32(used)
+		if 2*used < len(prefetched) {
+			out.Backoff = min(max(1, 2*inh.Backoff), traceMaxSkip)
+			out.Skip = out.Backoff
+		}
+	case inh.Skip > 0:
+		out.Fetched, out.Used = inh.Fetched, inh.Used
+		out.Skip, out.Backoff = inh.Skip-1, inh.Backoff
+	default:
+		out.Fetched, out.Used, out.Backoff = inh.Fetched, inh.Used, inh.Backoff
 	}
 	return out
 }
@@ -199,11 +309,13 @@ type bootTrace struct {
 	start time.Time
 	seen  map[int64]struct{}
 	order []int64
-	// inherited: the trace the mount opened with.
-	inherited []traceEntry
+	// inherited: the trace the mount opened with; prefetched: the blocks
+	// its prefetch took (nil: none ran).
+	inherited  *bootTraceDoc
+	prefetched []int64
 	// cur is what the mount's commits carry: the inherited trace until the
 	// window ends, the merged one after.
-	cur atomic.Pointer[[]traceEntry]
+	cur atomic.Pointer[bootTraceDoc]
 	// timer ends the window traceWindow after start.
 	timer *time.Timer
 	// stop ends the mount's prefetch (on close).
@@ -238,41 +350,56 @@ func (m *Mount) startBootTrace() {
 }
 
 // prefetchTrace loads the trace of the mounted commit (this host's copy of
-// the image's trace first, else the commit's in S3) and prefetches it.
+// the image's trace first, else the commit's in S3) and prefetches its plan.
 func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 	ref := st.MountedCommit
-	es, from := m.d.localTrace(ref.ImageSha), "local"
-	if es == nil && m.d.cfg.Objects != nil {
+	doc, from := m.d.localTrace(ref.ImageSha), "local"
+	if doc == nil && m.d.cfg.Objects != nil {
 		from = "s3"
 		raw, err := m.d.cfg.Objects.GetRefFile(m.d.lane(ctx, "pf/"+st.VolumeID), st.OrgID, st.VolumeID, ref, traceFile)
 		if err == nil {
-			es, err = decodeTrace(raw)
+			doc, err = decodeTrace(raw)
 		}
 		if err != nil && !errors.Is(err, fs.ErrNotExist) && ctx.Err() == nil {
 			log.Printf("[vold] %s boot trace of %s: %v", m.key(), ref.CommitID, err)
 		}
 	}
-	if len(es) == 0 {
+	if doc == nil {
 		return
+	}
+	blks := doc.plan()
+	if nb := int64(len(m.ls.Load().base.Blocks)); len(blks) > 0 {
+		kept := blks[:0:0]
+		for _, b := range blks {
+			if b < nb {
+				kept = append(kept, b)
+			}
+		}
+		blks = kept
 	}
 	t := &m.trace
 	t.mu.Lock()
 	if t.on.Load() {
-		t.inherited = es
-		t.cur.CompareAndSwap(nil, &es)
+		t.inherited = doc
+		if len(blks) > 0 {
+			t.prefetched = blks
+		}
+		t.cur.CompareAndSwap(nil, doc)
 	}
 	t.mu.Unlock()
-	blks := make([]int64, len(es))
-	for i, e := range es {
-		blks[i] = e.Blk
+	if len(blks) == 0 {
+		log.Printf("[vold] %s boot trace (%s, %d blocks): nothing stable to prefetch (skip %d)", m.key(), from, len(doc.Entries), doc.Skip)
+		return
 	}
+	ev0 := m.d.l1.Evictions.Load()
 	res, err := m.d.Prewarm(ctx, PrewarmReq{OrgID: st.OrgID, VolumeID: st.VolumeID, Commit: ref, L2: st.Policy.L2,
 		Format: st.Policy.Format, MaxBytes: traceBudget, Blocks: blks})
 	if res.Joined {
 		return
 	}
-	log.Printf("[vold] %s boot trace (%s, %d blocks): %d distinct, %d local, %d fetched (%d MiB) in %d ms, %d failed, %d skipped, err=%v",
-		m.key(), from, len(es), res.Blocks, res.Local, res.Fetched, res.FetchedBytes>>20, res.ElapsedMs, res.Failed, res.Skipped, err)
+	log.Printf("[vold] %s boot trace (%s, %d blocks, %d planned, last %d/%d used): %d local, %d fetched (%d MiB) in %d ms, %d failed, %d skipped, l1 evictions %d, err=%v",
+		m.key(), from, len(doc.Entries), len(blks), doc.Used, doc.Fetched, res.Local, res.Fetched, res.FetchedBytes>>20, res.ElapsedMs, res.Failed, res.Skipped,
+		m.d.l1.Evictions.Load()-ev0, err)
 }
 
 // noteTrace records a base read of image block blk. It runs in the guest's
@@ -316,17 +443,9 @@ func (m *Mount) endTrace() {
 	}
 	read := t.order
 	t.order, t.seen = nil, nil
-	var merged []traceEntry
+	var merged bootTraceDoc
 	if len(read) > 0 {
-		// An inherited block past this image's end is dropped, not aged.
-		nb := int64(len(m.ls.Load().base.Blocks))
-		inh := make([]traceEntry, 0, len(t.inherited))
-		for _, e := range t.inherited {
-			if e.Blk < nb {
-				inh = append(inh, e)
-			}
-		}
-		merged = mergeTrace(read, inh)
+		merged = mergeTrace(read, t.inherited, t.prefetched, int64(len(m.ls.Load().base.Blocks)))
 		t.cur.Store(&merged)
 		t.wg.Add(1)
 	}
@@ -337,7 +456,14 @@ func (m *Mount) endTrace() {
 	go func() {
 		defer t.wg.Done()
 		st := m.snapshotState()
-		log.Printf("[vold] %s boot trace recorded: %d blocks read, %d kept", m.key(), len(read), len(merged))
+		stable := 0
+		for _, e := range merged.Entries {
+			if e.stable() {
+				stable++
+			}
+		}
+		log.Printf("[vold] %s boot trace recorded: %d blocks read, %d kept (%d stable); prefetch used %d/%d, skip %d",
+			m.key(), len(read), len(merged.Entries), stable, merged.Used, merged.Fetched, merged.Skip)
 		m.storeTrace(st, st.MountedCommit, merged)
 	}()
 }
@@ -357,7 +483,7 @@ func (m *Mount) closeTrace() {
 // background.
 func (m *Mount) carryTrace(ref CommitRef) {
 	p := m.trace.cur.Load()
-	if p == nil || len(*p) == 0 || ref.CommitID == "" {
+	if p == nil || len(p.Entries) == 0 || ref.CommitID == "" {
 		return
 	}
 	m.trace.wg.Add(1)
@@ -370,8 +496,8 @@ func (m *Mount) carryTrace(ref CommitRef) {
 // storeTrace writes es as ref's trace: beside the image on this host and in
 // the commit's directory. Either failing costs a later mount its prefetch,
 // nothing else.
-func (m *Mount) storeTrace(st mountState, ref CommitRef, es []traceEntry) {
-	body := encodeTrace(es)
+func (m *Mount) storeTrace(st mountState, ref CommitRef, doc bootTraceDoc) {
+	body := encodeTrace(doc)
 	m.d.putLocalTrace(ref.ImageSha, body)
 	if m.d.cfg.Objects == nil {
 		return
@@ -386,7 +512,7 @@ func (m *Mount) storeTrace(st mountState, ref CommitRef, es []traceEntry) {
 func (d *Daemon) traceDir() string { return filepath.Join(d.cfg.DataDir, "traces") }
 
 // localTrace is this host's trace of image sha (nil: none, or unreadable).
-func (d *Daemon) localTrace(sha string) []traceEntry {
+func (d *Daemon) localTrace(sha string) *bootTraceDoc {
 	if validSha(sha) != nil {
 		return nil
 	}
@@ -394,11 +520,11 @@ func (d *Daemon) localTrace(sha string) []traceEntry {
 	if err != nil {
 		return nil
 	}
-	es, err := decodeTrace(b)
+	doc, err := decodeTrace(b)
 	if err != nil {
 		return nil
 	}
-	return es
+	return doc
 }
 
 // putLocalTrace keeps body as image sha's trace on this host, and the

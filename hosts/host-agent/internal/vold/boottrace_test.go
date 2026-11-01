@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,26 +29,33 @@ import (
 )
 
 func TestTraceEncodingRoundTrips(t *testing.T) {
-	es := []traceEntry{{Blk: 7}, {Blk: 3, Age: 1}, {Blk: 90000, Age: 2}, {Blk: 0}, {Blk: 1}}
-	got, err := decodeTrace(encodeTrace(es))
-	if err != nil || !slices.Equal(got, es) {
-		t.Fatalf("round trip: %v %v", got, err)
+	doc := bootTraceDoc{Entries: []traceEntry{{Blk: 7, Seen: 3}, {Blk: 3, Seen: 1}, {Blk: 90000, Seen: 0x82}, {Blk: 0, Seen: 5}, {Blk: 1, Seen: 2}},
+		Fetched: 9, Used: 4, Skip: 2, Backoff: 4}
+	got, err := decodeTrace(encodeTrace(doc))
+	if err != nil || !slices.Equal(got.Entries, doc.Entries) || got.Fetched != 9 || got.Used != 4 || got.Skip != 2 || got.Backoff != 4 {
+		t.Fatalf("round trip: %+v %v", got, err)
 	}
-	if got, err := decodeTrace(encodeTrace(nil)); err != nil || len(got) != 0 {
+	if got, err := decodeTrace(encodeTrace(bootTraceDoc{})); err != nil || len(got.Entries) != 0 {
 		t.Fatalf("empty: %v %v", got, err)
 	}
-	good := encodeTrace(es)
+	good := encodeTrace(doc)
 	flip := slices.Clone(good)
-	flip[6] ^= 1
-	tooMany := binary.AppendUvarint([]byte(traceMagic+"\x01"), traceMaxBlocks+1)
-	tooMany = binary.LittleEndian.AppendUint32(tooMany, 0)
+	flip[9] ^= 1
+	tooMany := binary.AppendUvarint([]byte(traceMagic+"\x02\x00\x00\x00\x00"), traceMaxBlocks+1)
+	tooMany = binary.LittleEndian.AppendUint32(tooMany, crc32.ChecksumIEEE(tooMany))
+	usedOver := []byte(traceMagic + "\x02\x01\x05\x00\x00\x00")
+	usedOver = binary.LittleEndian.AppendUint32(usedOver, crc32.ChecksumIEEE(usedOver))
+	v1 := []byte(traceMagic + "\x01\x00")
+	v1 = binary.LittleEndian.AppendUint32(v1, crc32.ChecksumIEEE(v1))
 	for name, b := range map[string][]byte{
-		"torn":     good[:len(good)-3],
-		"flipped":  flip,
-		"magic":    append([]byte("XXXX"), good[4:]...),
-		"too many": tooMany,
-		"empty":    nil,
-		"garbage":  []byte("{\"not\":\"a trace\"}"),
+		"torn":      good[:len(good)-3],
+		"flipped":   flip,
+		"magic":     append([]byte("XXXX"), good[4:]...),
+		"too many":  tooMany,
+		"used>took": usedOver,
+		"version 1": v1,
+		"empty":     nil,
+		"garbage":   []byte("{\"not\":\"a trace\"}"),
 	} {
 		if _, err := decodeTrace(b); err == nil {
 			t.Errorf("%s: decoded", name)
@@ -55,19 +63,100 @@ func TestTraceEncodingRoundTrips(t *testing.T) {
 	}
 }
 
-func TestMergeTraceAgesWhatWasNotReadAgain(t *testing.T) {
-	inh := []traceEntry{{Blk: 1}, {Blk: 2, Age: 1}, {Blk: 3, Age: traceMaxAge - 1}, {Blk: 9}}
-	got := mergeTrace([]int64{9, 4, 4}, inh)
-	want := []traceEntry{{Blk: 9}, {Blk: 4}, {Blk: 1, Age: 1}, {Blk: 2, Age: 2}}
-	if !slices.Equal(got, want) {
-		t.Fatalf("merge: %v, want %v", got, want)
+// Seen shifts by a mount at each merge: a block read gets the new mount's
+// bit, one not read loses ground, and one none of the last traceStableOf
+// mounts read is dropped, as is one past the image.
+func TestMergeTraceShiftsSeenAndAgesOut(t *testing.T) {
+	inh := &bootTraceDoc{Entries: []traceEntry{{Blk: 1, Seen: 1}, {Blk: 2, Seen: 0b0100}, {Blk: 3, Seen: 0b1000}, {Blk: 9, Seen: 0b0011}, {Blk: 50, Seen: 0b1111}}}
+	got := mergeTrace([]int64{9, 4, 4, 1}, inh, nil, 40)
+	// Stable first (9: 0b111, 1: 0b11), then 4 (0b1), 2 (0b1000). 3 aged
+	// out; 50 is past the image.
+	want := []traceEntry{{Blk: 9, Seen: 0b0111}, {Blk: 1, Seen: 0b0011}, {Blk: 4, Seen: 1}, {Blk: 2, Seen: 0b1000}}
+	if !slices.Equal(got.Entries, want) {
+		t.Fatalf("merge: %v, want %v", got.Entries, want)
 	}
 	long := make([]int64, traceMaxBlocks+10)
 	for i := range long {
 		long[i] = int64(i)
 	}
-	if n := len(mergeTrace(long, inh)); n != traceMaxBlocks {
+	if n := len(mergeTrace(long, inh, nil, 1<<20).Entries); n != traceMaxBlocks {
 		t.Fatalf("merge kept %d, want %d", n, traceMaxBlocks)
+	}
+}
+
+// The stability filter: a startup set read on every mount is prefetched
+// from the third mount on; reads that differ every mount never are.
+func TestBootTracePrefetchesOnlyWhatRepeats(t *testing.T) {
+	startup := []int64{10, 11, 12, 13}
+	var doc *bootTraceDoc
+	for mount := 1; mount <= 6; mount++ {
+		plan := doc.plan()
+		want := 0
+		if mount >= 3 {
+			want = len(startup)
+		}
+		if !slices.Equal(plan, startup[:want]) {
+			t.Fatalf("mount %d plans %v, want %v", mount, plan, startup[:want])
+		}
+		read := append(slices.Clone(startup), 1000+int64(mount)*7, 2000+int64(mount)*13) // one-off reads
+		var pf []int64
+		if len(plan) > 0 {
+			pf = plan
+		}
+		next := mergeTrace(read, doc, pf, 1<<20)
+		doc = &next
+		if doc.Skip != 0 {
+			t.Fatalf("mount %d: a fully used prefetch skips", mount)
+		}
+	}
+	for _, e := range doc.Entries {
+		if e.Blk >= 1000 && e.stable() {
+			t.Fatalf("one-off block %d is stable", e.Blk)
+		}
+	}
+}
+
+// A prefetch whose blocks were read less than half the time costs one
+// mount: the next skips (1, then 2, 4 ... mounts on repeat), a good one
+// resets the backoff, and a prefetch takes at most twice what the last one
+// saw read, plus traceGrowBlocks.
+func TestBootTracePoorPrefetchBacksOff(t *testing.T) {
+	var entries []traceEntry
+	for i := range 400 {
+		entries = append(entries, traceEntry{Blk: int64(i), Seen: 0b11})
+	}
+	doc := &bootTraceDoc{Entries: entries}
+	plan := doc.plan()
+	if len(plan) != 400 {
+		t.Fatalf("plan %d blocks, want 400", len(plan))
+	}
+	// The guest reads 20 of the 400: poor.
+	next := mergeTrace(plan[:20], doc, plan, 1<<20)
+	if next.Skip != 1 || next.Backoff != 1 || next.Fetched != 400 || next.Used != 20 {
+		t.Fatalf("after a poor prefetch: %+v", next)
+	}
+	if p := next.plan(); p != nil {
+		t.Fatalf("the next mount prefetches %d blocks, want none", len(p))
+	}
+	skipped := mergeTrace(plan[:20], &next, nil, 1<<20)
+	if skipped.Skip != 0 || skipped.Backoff != 1 {
+		t.Fatalf("after the skipped mount: skip %d backoff %d", skipped.Skip, skipped.Backoff)
+	}
+	// Capped at 2 x 20 + traceGrowBlocks, the 20 read every time first.
+	if p := skipped.plan(); len(p) != 2*20+traceGrowBlocks || !slices.Equal(p[:20], plan[:20]) {
+		t.Fatalf("the mount after plans %d blocks, want %d", len(p), 2*20+traceGrowBlocks)
+	}
+	poor := mergeTrace(nil, &bootTraceDoc{Entries: entries, Backoff: 1}, plan[:100], 1<<20)
+	if poor.Skip != 2 || poor.Backoff != 2 {
+		t.Fatalf("a second poor prefetch: skip %d backoff %d, want 2 2", poor.Skip, poor.Backoff)
+	}
+	capped := &bootTraceDoc{Entries: entries, Fetched: 100, Used: 60}
+	if p := capped.plan(); len(p) != 2*60+traceGrowBlocks {
+		t.Fatalf("capped plan %d, want %d", len(p), 2*60+traceGrowBlocks)
+	}
+	good := mergeTrace(plan[:300], capped, plan[:300], 1<<20)
+	if good.Skip != 0 || good.Backoff != 0 {
+		t.Fatalf("a good prefetch: skip %d backoff %d", good.Skip, good.Backoff)
 	}
 }
 
@@ -178,19 +267,19 @@ func TestBootTraceRecordedAndStored(t *testing.T) {
 		readBlockOf(t, m, b)
 	}
 	m.trace.mu.Lock()
-	m.trace.inherited = []traceEntry{{Blk: 12}, {Blk: 9}, {Blk: 999}} // 999: past the image
+	m.trace.inherited = &bootTraceDoc{Entries: []traceEntry{{Blk: 12, Seen: 1}, {Blk: 9, Seen: 1}, {Blk: 999, Seen: 1}}} // 999: past the image
 	m.trace.mu.Unlock()
 	m.endTrace()
 	m.trace.wg.Wait()
-	want := []traceEntry{{Blk: 5}, {Blk: 3}, {Blk: 9}, {Blk: 30}, {Blk: 12, Age: 1}}
+	want := []traceEntry{{Blk: 9, Seen: 0b11}, {Blk: 5, Seen: 1}, {Blk: 3, Seen: 1}, {Blk: 30, Seen: 1}, {Blk: 12, Seen: 0b10}}
 	raw, err := objs.get("vc_base/" + traceFile)
 	if err != nil {
 		t.Fatalf("no trace in the commit's directory: %v", err)
 	}
-	if got, err := decodeTrace(raw); err != nil || !slices.Equal(got, want) {
+	if got, err := decodeTrace(raw); err != nil || !slices.Equal(got.Entries, want) {
 		t.Fatalf("stored trace %v (%v), want %v", got, err, want)
 	}
-	if got := m.d.localTrace(m.st.MountedCommit.ImageSha); !slices.Equal(got, want) {
+	if got := m.d.localTrace(m.st.MountedCommit.ImageSha); got == nil || !slices.Equal(got.Entries, want) {
 		t.Fatalf("host's trace %v, want %v", got, want)
 	}
 	readBlockOf(t, m, 11) // after the window: not recorded
@@ -198,7 +287,7 @@ func TestBootTraceRecordedAndStored(t *testing.T) {
 	m.trace.wg.Wait()
 	if raw, err := objs.get("vc_next/" + traceFile); err != nil {
 		t.Fatalf("the next commit has no trace: %v", err)
-	} else if got, _ := decodeTrace(raw); !slices.Equal(got, want) {
+	} else if got, _ := decodeTrace(raw); got == nil || !slices.Equal(got.Entries, want) {
 		t.Fatalf("carried trace %v, want %v", got, want)
 	}
 }
@@ -216,7 +305,7 @@ func TestBootTraceWindowEnds(t *testing.T) {
 	readBlockOf(t, m, 4)
 	m.trace.wg.Wait()
 	raw, _ := objs.get("vc_base/" + traceFile)
-	if got, err := decodeTrace(raw); err != nil || !slices.Equal(got, []traceEntry{{Blk: 2}}) {
+	if got, err := decodeTrace(raw); err != nil || !slices.Equal(got.Entries, []traceEntry{{Blk: 2, Seen: 1}}) {
 		t.Fatalf("trace %v (%v)", got, err)
 	}
 }
@@ -229,9 +318,9 @@ func TestBootTracePrefetchTurnsColdReadsIntoHits(t *testing.T) {
 	m, objs, data := traceMount(t, 300, st, st.putter())
 	trace := make([]traceEntry, 0, 200)
 	for i := range 200 {
-		trace = append(trace, traceEntry{Blk: int64((i * 37) % 300)})
+		trace = append(trace, traceEntry{Blk: int64((i * 37) % 300), Seen: 0b11})
 	}
-	objs.put("vc_base/"+traceFile, encodeTrace(trace))
+	objs.put("vc_base/"+traceFile, encodeTrace(bootTraceDoc{Entries: trace}))
 	t0 := time.Now()
 	m.startBootTrace()
 	base := m.ls.Load().base
@@ -269,9 +358,9 @@ func TestStaleBootTraceIsHarmless(t *testing.T) {
 		fetch int64
 	}{
 		{"stale", func(n int) []byte {
-			return encodeTrace([]traceEntry{{Blk: int64(n) + 5}, {Blk: 1 << 40}, {Blk: 2}, {Blk: 6}, {Blk: 7}})
+			return encodeTrace(bootTraceDoc{Entries: []traceEntry{{Blk: int64(n) + 5, Seen: 3}, {Blk: 1 << 40, Seen: 3}, {Blk: 2, Seen: 3}, {Blk: 6, Seen: 3}, {Blk: 7, Seen: 3}, {Blk: 1, Seen: 1}}})
 		}, 3},
-		{"garbage", func(int) []byte { return []byte("PTBT\x01 this is not a trace at all") }, 0},
+		{"garbage", func(int) []byte { return []byte("PTBT\x02 this is not a trace at all") }, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newLatStore(time.Millisecond, 64)
@@ -310,9 +399,9 @@ func TestBootTracePrefetchBudget(t *testing.T) {
 	m, objs, _ := traceMount(t, 40, st, st.putter())
 	var trace []traceEntry
 	for i := range 40 {
-		trace = append(trace, traceEntry{Blk: int64(i)})
+		trace = append(trace, traceEntry{Blk: int64(i), Seen: 0b11})
 	}
-	objs.put("vc_base/"+traceFile, encodeTrace(trace))
+	objs.put("vc_base/"+traceFile, encodeTrace(bootTraceDoc{Entries: trace}))
 	m.startBootTrace()
 	time.Sleep(300 * time.Millisecond)
 	m.closeTrace()
@@ -428,9 +517,9 @@ func TestDemandReadsWinOverBootTracePrefetch(t *testing.T) {
 	fake.latency = lat
 	trace := make([]traceEntry, 200)
 	for i := range trace {
-		trace[i] = traceEntry{Blk: int64(i)}
+		trace[i] = traceEntry{Blk: int64(i), Seen: 0b11}
 	}
-	objs.put("vc_base/"+traceFile, encodeTrace(trace))
+	objs.put("vc_base/"+traceFile, encodeTrace(bootTraceDoc{Entries: trace}))
 	m.startBootTrace()
 	time.Sleep(3 * lat) // the prefetch fills the store's 4 slots and queues
 	// 200 blocks through 4 slots is 2 s of prefetch; each demand read waits
