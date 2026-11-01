@@ -29,6 +29,7 @@ import { pickGatewayHost } from './gateway';
 import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
 import { BUSY_MOUNT_STATES, copyCommitFiles, deleteVolume, forkVolume, resolveVolume, type Author } from './service';
 import { newCommitId, newVolumeId } from './paths';
+import { startQuery } from '../db/startQuery';
 import type { CommitRef } from './format';
 import type { PreparedMount } from './mounts';
 
@@ -217,18 +218,22 @@ export type PreparedRootMount = PreparedMount & { ownedRoot: boolean };
 export async function prepareRootMount(orgId: string, opt: RootVolumeOpt, tpl: TemplateLike, diskGb: number, author: Author): Promise<PreparedRootMount> {
   let vol: VolumeRecord | null;
   let owned = false;
+  let headRead: Promise<CommitRecord | null> | null = null;
   if (opt === true) {
     vol = await createRootVolume(orgId, tpl, Math.max(1, diskGb), author);
     owned = true;
   } else {
     vol = await resolveVolume(orgId, opt.volume);
     if (!vol) throw new VolConflict(404, 'volume_not_found', `volume ${opt.volume} not found`, { volume: opt.volume });
+    // The head's row goes out with the mount count (a read, judged after it).
+    headRead = vol.headCommitId ? commitById(vol.headCommitId) : null;
+    headRead?.catch(() => {});
     if (await volumeMountCount(vol.id)) {
       throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is mounted by another sandbox; a root volume has one writer`);
     }
     owned = !!opt.deleteWithSandbox;
   }
-  const head = vol.headCommitId ? await commitById(vol.headCommitId) : null;
+  const head = headRead ? await headRead : vol.headCommitId ? await commitById(vol.headCommitId) : null;
   if (!head) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
   return { vol, mountPath: ROOT_MOUNT_PATH, readOnly: false, subPath: '', commit: refOf(head), baseCommitId: head.id, ownedRoot: owned };
 }
@@ -248,12 +253,16 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   // so the same refusal wins; a refusal throws, and the caller's rollback undoes
   // the ownership writes queued behind the checks. Prod 2026-10-30: this was
   // 6-7 round trips in a row inside every create with a mount (w_single_writer
-  // p50 67 ms on VULCAN's creates, 84 ms on Kortix's).
+  // p50 67 ms on VULCAN's creates, 84 ms on Kortix's). Each statement is
+  // started once (startQuery): a drizzle query awaited after its .catch() ran
+  // again, alone, so every check and lock went out two or three times and the
+  // batch still cost 8 round trips for a root volume and two mounts.
   const sent: Promise<unknown>[] = [];
-  const send = <T>(q: Promise<T>): Promise<T> => {
-    sent.push(q);
-    q.catch(() => {}); // judged below, or superseded by the first failure
-    return q;
+  const send = <T>(q: PromiseLike<T>): Promise<T> => {
+    const p = startQuery(q);
+    sent.push(p);
+    p.catch(() => {}); // judged below, or superseded by the first failure
+    return p;
   };
   // One lock order for every create: by volume id, each volume once.
   const ids = [...new Set(prepared.map((p) => p.vol.id))].sort();
@@ -703,12 +712,23 @@ export async function forkExclusiveMounts(sandboxId: string, author: Author): Pr
  * is gone, and ones a create or fork made but never handed to a sandbox (the
  * create failed after the volume was made). Deleted like a user delete: never
  * while a mount still holds them.
+ *
+ * `volumeIds`: only these (the volumes of mounts that just ended), run the
+ * moment a sandbox's delete lands or its last mount ends (mounts.ts
+ * onSandboxState, reportMount): a primary-key probe, not a scan. Left
+ * to the minute reaper alone, a fork booted with delete_with_sandbox outlived
+ * its sandbox by a reaper pass or more (prod 2026-11-01: 140 s p50, 287 s
+ * max), still listed and still counted. The minute pass stays, for whatever
+ * this one missed.
  */
-export async function reapRootVolumes(): Promise<number> {
+export async function reapRootVolumes(opts: { volumeIds?: string[] } = {}): Promise<number> {
+  if (opts.volumeIds && !opts.volumeIds.length) return 0;
+  // One text parameter: drizzle spreads a JS array into a row constructor.
+  const only = opts.volumeIds ? sql`AND v.id = ANY(string_to_array(${opts.volumeIds.join(',')}::text, ','))` : sql``;
   const rows = await db.execute(sql`
     SELECT v.* FROM volumes v
       LEFT JOIN sandboxes s ON s.id = v.attached_to
-     WHERE v.driver = 'vold' AND v.deleted_at IS NULL AND (v.mount_path = '/' OR v.delete_with_sandbox)
+     WHERE v.driver = 'vold' AND v.deleted_at IS NULL AND (v.mount_path = '/' OR v.delete_with_sandbox) ${only}
        AND (s.deleted_at IS NOT NULL
             OR (v.attached_to IS NULL AND v.created_at < now() - interval '15 minutes'))
        AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL)
