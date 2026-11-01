@@ -463,24 +463,19 @@ func TestCommitMemoryStudy(t *testing.T) {
 		idx.Pages, idx.Files = nil, nil
 	}
 	t1 := time.Now()
+	// The epoch's chunk journal takes what was stored, for a retry; it
+	// keeps it on disk, so only a count here.
+	var stored atomic.Int64
 	res, err := ch.WriteChunked(ctx, vold.ChunkedReq{Org: org, VolumeID: vol, CommitID: c2, Image: cmView{fi},
 		Dirty:  func(u int64) bool { return u < int64(len(dirtyU)) && dirtyU[u] },
-		Blocks: blocks, Base: bases, Files: files})
+		Blocks: blocks, Base: bases, Files: files,
+		OnStored: func(refs []vold.ChunkRef) error { stored.Add(int64(len(refs))); return nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The epoch remembers what it stored, for a retry (vold epochChunksMax).
-	known := make(map[vold.Sha]vold.ChunkRef, min(len(res.Stored), 1<<20))
-	for _, r := range res.Stored {
-		if len(known) >= 1<<20 {
-			break
-		}
-		known[r.Sha] = r
-	}
 	t.Logf("chunks: %s recipes=%d packs=%d new=%d dedup=%d newBytes=%dMiB stored=%d packBytes=%dMiB",
-		time.Since(t1).Round(time.Millisecond), res.Recipes, res.Packs, res.NewChunks, res.DedupChunks, res.NewBytes>>20, len(res.Stored), st.packBytes.Load()>>20)
+		time.Since(t1).Round(time.Millisecond), res.Recipes, res.Packs, res.NewChunks, res.DedupChunks, res.NewBytes>>20, stored.Load(), st.packBytes.Load()>>20)
 	s.mark(t, "chunks", "end")
 	runtime.KeepAlive(idx)
 	runtime.KeepAlive(newMap)
-	runtime.KeepAlive(known)
 }

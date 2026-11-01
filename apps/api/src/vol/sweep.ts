@@ -190,7 +190,11 @@ export const DEFAULT_RESUME_MS = 72 * 3_600_000;
 export const MAX_RUN_AGE_MS = 7 * 24 * 3_600_000;
 const DEFAULT_MAP_CACHE_SHAS = 524_288;
 const KINDS: ObjKind[] = ['blocks', 'maps', 'idx'];
-const CHUNK_KINDS: ObjKind[] = ['recipes', 'packs'];
+/**
+ * Format 2 and 3 kinds. A locator (format 3) is named by the sha of the map
+ * segment it describes, so it is live exactly while its segment is reached.
+ */
+const CHUNK_KINDS: ObjKind[] = ['recipes', 'packs', 'locs'];
 
 /** Runs fn over items, at most `limit` at a time; the first failure rejects. */
 export async function eachLimit<T>(items: T[], limit: number, fn: (x: T) => Promise<void>): Promise<void> {
@@ -1021,7 +1025,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
             // A listing with few candidates drains rarely: progress, a page at a time.
             if (++counters.listed % 1000 === 0) alive();
-            sizes.set(sha, o.size);
+            // A locator shares its segment's sha: billed beside it, not over it.
+            sizes.set(sha, kind === 'locs' ? (sizes.get(sha) ?? 0) + o.size : o.size);
             if (!candidate(o, sha) || opts.dryRun) continue;
             page.push({ key: o.key, kind, sha, mtimeMs: o.mtimeMs });
             if (page.length >= 1000) { await drain(page, quarantine); page = []; }

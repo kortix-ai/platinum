@@ -9,7 +9,7 @@
 import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
-import { cfgBool, cfgNumber, K, volChunkedEnabled, volLimits } from '../config';
+import { cfgBool, cfgNumber, K, volChunkedEnabled, volChunkedFormat, volLimits } from '../config';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, volumeNameProblem, validTagName } from './paths';
@@ -122,7 +122,8 @@ export async function liveMountCounts(volumeIds: string[]): Promise<Map<string, 
   const out = new Map<string, number>();
   if (!volumeIds.length) return out;
   const rows = await db.select({ volumeId: volumeMounts.volumeId, n: sql<number>`count(*)::int` }).from(volumeMounts)
-    .where(and(inArray(volumeMounts.volumeId, volumeIds), isNull(volumeMounts.unmountedAt), inArray(volumeMounts.state, [...LIVE_MOUNT_STATES])))
+    // A held optional mount (retry_at set) is a request with no device.
+    .where(and(inArray(volumeMounts.volumeId, volumeIds), isNull(volumeMounts.unmountedAt), isNull(volumeMounts.retryAt), inArray(volumeMounts.state, [...LIVE_MOUNT_STATES])))
     .groupBy(volumeMounts.volumeId);
   for (const r of rows) out.set(r.volumeId, Number(r.n));
   return out;
@@ -211,15 +212,29 @@ export type SyncMode = 'drive' | 'git';
 
 /** Volume format 1 stores each block whole; format 2 as a recipe of chunks (vol/chunks.ts). */
 export const VOL_FORMAT_CHUNKED = 2;
+/**
+ * Format 3 (packed blocks, volimg/locator.go): each block whole, in packs,
+ * with a locator per map segment so a cold reader fetches a pack range at a
+ * time. Its blocks have recipes like format 2's, so every format 2 reader and
+ * the GC handle it as format 2.
+ */
+export const VOL_FORMAT_PACKED = 3;
 
 /** A volume's storage format (a NULL vol_format predates the column: 1). */
 export function volumeFormat(v: { volFormat?: number | null }): number {
-  return Number(v.volFormat ?? 1) >= VOL_FORMAT_CHUNKED ? VOL_FORMAT_CHUNKED : 1;
+  const f = Number(v.volFormat ?? 1);
+  if (f >= VOL_FORMAT_PACKED) return VOL_FORMAT_PACKED;
+  return f >= VOL_FORMAT_CHUNKED ? VOL_FORMAT_CHUNKED : 1;
 }
 
-/** The format of an org's new volume: 2 behind flags.vol_chunked_format (or the org's volChunked), else 1. */
+/**
+ * The format of an org's new volume: 3 when the org's volChunked override is
+ * 3, 2 behind flags.vol_chunked_format (or the org's volChunked = true),
+ * else 1.
+ */
 export function newVolumeFormat(orgId: string): number {
-  return volChunkedEnabled(orgId) ? VOL_FORMAT_CHUNKED : 1;
+  if (!volChunkedEnabled(orgId)) return 1;
+  return volChunkedFormat(orgId) === VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
 }
 
 /** A sync_mode from a request: absent is drive, the default for new volumes. */
@@ -481,8 +496,10 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
     // (markHostMountsLost) may come back with the VM still writing into it.
     // Deleted under it, that VM's commits were refused for good. Detaching
     // it, or deleting its sandbox, ends the row.
+    // A held optional mount (retry_at set) holds no data: it never keeps a
+    // volume from being deleted; its retry then ends it volume_not_found.
     const busy = await tx.select().from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, vol.id), or(
+      .where(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.retryAt), or(
         inArray(volumeMounts.state, [...BUSY_MOUNT_STATES]),
         and(eq(volumeMounts.state, 'lost'), isNull(volumeMounts.unmountedAt)),
       )));

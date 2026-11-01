@@ -238,7 +238,7 @@ print(r["commit_id"], r["overwritten"])
 | `history(limit=None, before=None)` / `get_commit(ref)` | `{"commits", "next_cursor"}`, newest first; one commit by id, tag, or `head` |
 | `tag(name, commit=None)` / `untag(name)` / `tags()` | pin a commit by name |
 | `restore(ref)` / `fork(name, at=None)` | make a version current again; start a new volume from one |
-| `subdir(path)` / `read_only()` | mount specs for `volumes=` and `attach` |
+| `subdir(path)` / `read_only()` / `optional()` | mount specs for `volumes=` and `attach`; `optional()` sends `required: false` ([Optional mounts](../volumes.md#optional-mounts)) |
 | `mounts()` / `refresh()` / `rename(name)` / `delete()` | live mounts, re-read, rename, delete |
 | `health(probe=True)` | why the volume is stuck: `status`, `reason`, `reasons` |
 

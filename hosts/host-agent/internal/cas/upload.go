@@ -231,6 +231,10 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	// reuploaded = dedup hits whose refresh failed AND whose read-back did not
 	// return these bytes, so the chunk was PUT again (see the refresh branch).
 	var reuploaded atomic.Int64
+	// heads = dedup HEADs actually sent; knownSkips = chunks this host had
+	// already proven young in S3 within knownChunkMaxAge, so no HEAD was needed
+	// (see knownChunks for why that is the same decision the HEAD would make).
+	var heads, knownSkips atomic.Int64
 	var firstErr atomic.Value // first error encountered, returned to caller
 	var producerFills, producerFillErrors atomic.Int64
 	var producerFillAttempted sync.Map
@@ -397,13 +401,31 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 				return data
 			}
 
+			kid, kidOK := knownChunkID(mc, bucket, key, sha)
+
 			// HEAD first to avoid re-uploading existing chunks. ~80%
 			// hit rate in practice on derived templates.
 			if !opts.SkipExistenceCheck {
+				if kidOK && knownChunks.fresh(kid) {
+					// This host PUT, refreshed or HEAD-read this exact object
+					// within knownChunkMaxAge, so its LastModified is younger than
+					// dedupRefreshMaxAge: the HEAD below would hit and skip the
+					// refresh. Same outcome, no round trip. See knownChunks.
+					knownSkips.Add(1)
+					primeSourceCache(sha, data)
+					return
+				}
+				heads.Add(1)
 				sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
 				oi, serr := mc.StatObject(sctx, bucket, key, minio.StatObjectOptions{})
 				scancel()
 				dedup := serr == nil
+				// claimedAt is the lower bound on LastModified this upload can
+				// prove for the live copy, or zero when it proves none young.
+				var claimedAt time.Time
+				if dedup {
+					claimedAt = oi.LastModified
+				}
 				// A dedup hit is a REFERENCE, and until now it left no trace S3
 				// could see. The control-plane sweep classifies a chunk as orphaned
 				// from a LIST plus a 48 h LastModified cutoff, and a HEAD does not
@@ -412,10 +434,17 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 				// reclaimed, with the reference recorded nowhere the sweep looks.
 				// See TrashChunkKeyPrefix for what that cost in prod. Touching the
 				// object is how the reference becomes visible.
-				if dedup && time.Since(oi.LastModified) > dedupRefreshMaxAge {
+				if dedup && casNow().Sub(oi.LastModified) > dedupRefreshMaxAge {
+					claimedAt = time.Time{}
 					switch rerr := refreshChunkMTime(ctx, mc, bucket, key); {
 					case rerr == nil:
 						refreshed.Add(1)
+						// Deliberately NOT a knownChunks entry. A refresh is the one
+						// claim made on a chunk the sweep may already have classified,
+						// so it is the one that can land inside the sweep's
+						// stat-to-batched-DELETE window and be deleted anyway. The next
+						// upload HEADs it instead: a hit reads the young LastModified
+						// this refresh left and records THAT; a miss re-PUTs.
 					case isNoSuchKey(rerr):
 						// The object went away between the HEAD and the copy: the
 						// sweep moved it in exactly the window this whole branch
@@ -450,6 +479,9 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 					}
 				}
 				if dedup {
+					if kidOK && !claimedAt.IsZero() && casNow().Sub(claimedAt) < knownChunkMaxAge {
+						knownChunks.record(kid, claimedAt)
+					}
 					// NOT offered to L2. A successful HEAD proves the immutable SHA
 					// is already authoritative in S3, which means some earlier upload
 					// created it and pushed it to L2 on the branch below. Re-offering
@@ -495,12 +527,16 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			// the envelope. See cas/codec.go for the wire format and
 			// rollout invariants.
 			body := encodedBody()
+			putStart := casNow()
 			// Retry transient scw stalls — one slow chunk PUT must not fail the
 			// whole snapshot upload (which would force cross-host migrate onto
 			// the rsync fallback). 60s per try, 3 tries.
 			if perr := putWithRetry(ctx, s3, bucket, key, body, "application/octet-stream", 60*time.Second, 3); perr != nil {
 				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d (%s) PUT: %w", idx, sha, perr))
 				return
+			}
+			if kidOK {
+				knownChunks.record(kid, putStart)
 			}
 			uploaded.Add(1)
 			bytesUploaded.Add(int64(len(body)))
@@ -542,8 +578,8 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] uploaded id=%s chunks=%d new=%d dup_skipped=%d holes=%d refreshed=%d refresh_errs=%d refresh_reuploads=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
-		templateID, chunkCount, uploaded.Load(), dupSkipped, holeChunks, refreshed.Load(), refreshErrs.Load(), reuploaded.Load(), bytesUploaded.Load(),
+	log.Printf("[cas] uploaded id=%s chunks=%d new=%d dup_skipped=%d holes=%d heads=%d known_skipped=%d refreshed=%d refresh_errs=%d refresh_reuploads=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
+		templateID, chunkCount, uploaded.Load(), dupSkipped, holeChunks, heads.Load(), knownSkips.Load(), refreshed.Load(), refreshErrs.Load(), reuploaded.Load(), bytesUploaded.Load(),
 		producerFills.Load(), producerFillErrors.Load(), dur, mkey)
 	return manifest, nil
 }

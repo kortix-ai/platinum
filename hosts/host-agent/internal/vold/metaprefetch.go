@@ -129,7 +129,7 @@ func (m *Mount) prefetchMeta(base *ImageMap, blocks []int64, i int) {
 		if sha.IsZero() {
 			return true
 		}
-		return m.d.prefetchMetaBlock(m, org, sha)
+		return m.d.prefetchMetaBlock(m, org, sha, base, b)
 	}
 	ahead, behind := metaPrefetchWindow, max(1, metaPrefetchWindow/4)
 	for k := 1; k <= ahead; k++ {
@@ -149,7 +149,7 @@ func (m *Mount) prefetchMeta(base *ImageMap, blocks []int64, i int) {
 
 // prefetchMetaBlock fetches one block into L1 in the background. It reports
 // false when the host's metadata prefetch slots are all taken.
-func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha) bool {
+func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha, base *ImageMap, blk int64) bool {
 	h := sha.String()
 	if d.l1.Has(org, h) {
 		return true
@@ -170,7 +170,7 @@ func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha) bool {
 			return
 		}
 		_ = safely(func() error {
-			_, err := d.l1.Ensure(ctx, org, h, func(c context.Context) ([]byte, error) {
+			_, err := d.ensureAt(ctx, org, base, blk, sha, useL2, m.st.Policy.Format, func(c context.Context) ([]byte, error) {
 				b, err := d.fetch(c, org, h, useL2)
 				if err != nil && !useL2 && errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
 					// A fast-acked block is on the L2 before it is in S3.
@@ -194,7 +194,7 @@ func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha) bool {
 func (m *Mount) metaReader(ctx context.Context, base *ImageMap) func(off int64, p []byte) error {
 	ctx = m.d.format(m.d.lane(ctx, "ra/meta/"+m.key()), m.st.Policy.Format)
 	org, useL2 := m.org(), m.st.Policy.L2
-	read := func(s Sha, p []byte, in int64) error {
+	read := func(s Sha, blk int64, p []byte, in int64) error {
 		if m.d.metaSem != nil && !m.d.l1.Has(org, s.String()) {
 			select {
 			case m.d.metaSem <- struct{}{}:
@@ -203,7 +203,7 @@ func (m *Mount) metaReader(ctx context.Context, base *ImageMap) func(off int64, 
 				return ctx.Err()
 			}
 		}
-		_, err := m.d.readBlock(ctx, org, s, p, in, useL2)
+		_, err := m.d.readBlockAt(ctx, org, base, blk, s, p, in, useL2, m.st.Policy.Format)
 		return err
 	}
 	return func(off int64, p []byte) error {
@@ -222,7 +222,7 @@ func (m *Mount) metaReader(ctx context.Context, base *ImageMap) func(off int64, 
 			n := min(int64(len(p)), BlockSize-in)
 			if s := base.Blocks[blk]; s.IsZero() {
 				clear(p[:n])
-			} else if err := read(s, p[:n], in); err != nil {
+			} else if err := read(s, blk, p[:n], in); err != nil {
 				return err
 			}
 			p, off = p[n:], off+n

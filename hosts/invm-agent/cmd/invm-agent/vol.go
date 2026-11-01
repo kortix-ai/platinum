@@ -375,7 +375,8 @@ func doVolMount(r req) resp {
 	if st, err := os.Lstat(r.MountPath); err == nil && !st.IsDir() {
 		return volFail(volErrMountFailed, r.MountPath+" exists and is not a directory")
 	}
-	if err := os.MkdirAll(r.MountPath, 0o755); err != nil {
+	undo, err := volMkdirMountPoint(r.MountPath)
+	if err != nil {
 		return volFail(volErrMountFailed, "mkdir: "+err.Error())
 	}
 	if view != "" {
@@ -403,12 +404,41 @@ func doVolMount(r req) resp {
 		data = "noload"
 	}
 	if err := unix.Mount(d.node(), r.MountPath, "ext4", flags, data); err != nil {
+		undo()
 		return volFail(volErrMountFailed, fmt.Sprintf("mount %s on %s: %v", d.node(), r.MountPath, err))
 	}
 	if !r.ReadOnly {
 		growMountedVolume(r.Serial, r.MountPath)
 	}
 	return resp{OK: true, Device: d.node()}
+}
+
+// volMkdirMountPoint makes a mount point and the parents it lacks. Its undo
+// removes exactly the directories it made, deepest first, and only while they
+// are still empty. A mount that fails after it (the mount itself, a node
+// share relay) calls undo, so nothing is left at the path. An empty directory
+// where a volume should be reads as an empty volume, and the guest's writes
+// into it land on its root disk and never reach the volume. A host that boots
+// on without an optional mount (host-agent volOptional) relies on this. A
+// directory that was there before (the template's own) is never removed.
+func volMkdirMountPoint(path string) (undo func(), err error) {
+	var made []string
+	for p := filepath.Clean(path); p != "/" && p != "."; p = filepath.Dir(p) {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			break
+		}
+		made = append(made, p)
+	}
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		return func() {}, err
+	}
+	return func() {
+		for _, p := range made {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				return // not empty: a parent of it is not either
+			}
+		}
+	}, nil
 }
 
 // growMountedVolume grows a writable volume's ext4 to fill its disk. A fork

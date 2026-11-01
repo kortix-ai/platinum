@@ -179,8 +179,10 @@ func TestChunkUploadDeduplicatesRepeatedSHAWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second upload: %v", err)
 	}
-	if got := store.headCount() - headsBefore; got != 1 {
-		t.Fatalf("second upload HEADs = %d, want exactly 1", got)
+	// The first upload PUT the chunk moments ago, so this host knows it is
+	// live and young: no HEAD at all (see knownChunks).
+	if got := store.headCount() - headsBefore; got != 0 {
+		t.Fatalf("second upload HEADs = %d, want 0", got)
 	}
 	if got := store.putCount() - putsBefore; got != 1 {
 		t.Fatalf("second upload PUTs = %d, want exactly 1 (manifest only)", got)
@@ -318,6 +320,7 @@ func TestStaleDedupHitStillRefreshesLastModifiedWithoutOfferingToL2(t *testing.T
 	sha := seedChunk(t, uploader, source)
 	key := ChunkKey(uploader.prefix, sha)
 	store.setMTime(key, time.Now().Add(-72*time.Hour)) // past the sweep's 48 h cutoff
+	elapseKnownChunks(t, 72*time.Hour)
 	putsAfterSeed := store.putCount()
 
 	recorder := &producerFillRecorder{store: store, prefix: uploader.prefix}
@@ -353,6 +356,7 @@ func TestTheRefreshSelfHealRePutsTheChunkAndOffersItToL2(t *testing.T) {
 	sha := seedChunk(t, uploader, source)
 	key := ChunkKey(uploader.prefix, sha)
 	store.setMTime(key, time.Now().Add(-72*time.Hour))
+	elapseKnownChunks(t, 72*time.Hour)
 	putsAfterSeed := store.putCount()
 	store.beforeCopy = func(srcKey string) {
 		if srcKey == key {
