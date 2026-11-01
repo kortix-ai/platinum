@@ -37,9 +37,13 @@ type DeltaStats struct {
 	// then read the base index for their owners, DataOwners is how many
 	// paths it found written that way and DataTime how long it took.
 	DataBlocks int
-	DataWalk   bool
-	DataOwners int
-	DataTime   time.Duration
+	// DataUnmapped: the image's layout is one the block map cannot read
+	// (bigalloc among them), so the check for data written in place was not
+	// made.
+	DataUnmapped bool
+	DataWalk     bool
+	DataOwners   int
+	DataTime     time.Duration
 }
 
 // maxDirentScan, plus one per candidate inode, bounds how many dirty blocks
@@ -78,18 +82,32 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	}
 	cands := inodesInBlocks(geo, dirtyFSBlocks)
 	st.CandidateInodes = len(cands)
-	dirty := make(blockRanges, 0, len(dirtyFSBlocks))
+	// As ranges, merged as they are read: a rewrite of a whole large volume
+	// is a few runs, not a pair per block.
+	var dirty blockRanges
+	sorted := true
 	for _, b := range dirtyFSBlocks {
-		dirty = append(dirty, [2]uint64{b, b + 1})
+		n := len(dirty)
+		switch {
+		case n > 0 && b >= dirty[n-1][0] && b <= dirty[n-1][1]:
+			dirty[n-1][1] = max(dirty[n-1][1], b+1)
+		default:
+			if n > 0 && b < dirty[n-1][0] {
+				sorted = false
+			}
+			dirty = append(dirty, [2]uint64{b, b + 1})
+		}
 	}
-	dirty.sort()
+	if !sorted {
+		dirty.sort()
+	}
 	hidden, err := hiddenInodes(fs.img)
 	if err != nil {
 		return nil, st, err
 	}
 	d := &deltaRun{ctx: ctx, fs: fs, base: base, vid: vid, now: map[uint32]*Entry{}, emitted: map[string]bool{},
 		paths: newPathBudget(ctx), walked: map[uint32]string{}, rescannedAt: map[string]bool{}, hidden: hidden,
-		dirty: dirty, bs: uint64(geo.BlockSize)}
+		dirty: dirty, bs: uint64(geo.BlockSize), orphanFileIno: orphanFileIno(fs.img)}
 	if len(cands) > 0 {
 		// The candidates' entries stay loaded for the whole delta: charged
 		// before they are read, a commit of millions of new files waits
@@ -140,6 +158,7 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	}
 	st.DirentBlocks = scanned
 	st.DataBlocks = len(d.resid)
+	st.DataUnmapped = d.unmapped
 	if !complete {
 		st.Why = "dirent_cap"
 		return d.finishFull(st)
@@ -276,23 +295,25 @@ func (d *deltaRun) finish(st DeltaStats) ([]EntryOp, DeltaStats, error) {
 }
 
 type deltaRun struct {
-	ctx         context.Context
-	fs          *Volfs
-	base        *Index
-	vid         [16]byte
-	now         map[uint32]*Entry
-	emitted     map[string]bool
-	rescannedAt map[string]bool   // dir paths compared with their base children
-	walked      map[uint32]string // dir inode -> the path it was listed at
-	ops         []EntryOp
-	paths       *PathBudget
-	hidden      map[uint32]bool // inodes the superblock names (journal, orphan file)
-	candBytes   int64           // what the loaded candidates (now) are charged
-	warming     chan struct{}   // the full diff's page reads ahead, at most readAheadPages in flight
-	imageReads  time.Duration   // the full diff's time in ReadDir and IGetN
-	dirty       blockRanges     // the commit's dirty fs blocks
-	resid       blockRanges     // dirty blocks of file data no changed inode accounts for
-	bs          uint64          // fs block size
+	ctx           context.Context
+	fs            *Volfs
+	base          *Index
+	vid           [16]byte
+	now           map[uint32]*Entry
+	emitted       map[string]bool
+	rescannedAt   map[string]bool   // dir paths compared with their base children
+	walked        map[uint32]string // dir inode -> the path it was listed at
+	ops           []EntryOp
+	paths         *PathBudget
+	hidden        map[uint32]bool // inodes the superblock names (journal, orphan file)
+	candBytes     int64           // what the loaded candidates (now) are charged
+	warming       chan struct{}   // the full diff's page reads ahead, at most readAheadPages in flight
+	imageReads    time.Duration   // the full diff's time in ReadDir and IGetN
+	dirty         blockRanges     // the commit's dirty fs blocks
+	resid         blockRanges     // dirty blocks of file data no changed inode accounts for
+	unmapped      bool            // the block map cannot read the layout: no data check
+	orphanFileIno uint32          // the superblock's orphan file inode, 0: none
+	bs            uint64          // fs block size
 }
 
 // differs reports whether e (the image's) is another version of the file
@@ -972,6 +993,7 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 	// The journal's blocks hold copies of other blocks, directories' among
 	// them: they name no owner of their own. Nor do the orphan file's and
 	// the quota files'.
+	var orphanFile *Entry
 	if len(d.hidden) > 0 {
 		inos := make([]uint32, 0, len(d.hidden))
 		for ino := range d.hidden {
@@ -981,8 +1003,11 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		if err != nil {
 			return 0, false, err
 		}
-		for _, e := range es {
+		for i, e := range es {
 			data(e)
+			if e != nil && inos[i] == d.orphanFileIno {
+				orphanFile = e
+			}
 		}
 	}
 	skip.sort()
@@ -1030,6 +1055,8 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		live, old []DirEnt
 		dot       uint32
 	}
+	var maybe []uint64
+	owners := map[uint32]bool{}
 	buf := make([]byte, bs)
 	for i := 0; i < len(todo); i += direntBatch {
 		var blocks []dirBlock
@@ -1039,10 +1066,15 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 				return 0, false, err
 			}
 			live, dot, old, ok := parseDirBlock(buf)
+			// Every block here may be file data written in place under an
+			// inode that did not change, a directory block or an extent
+			// node or xattr block included: what one looks like proves
+			// nothing (a file of int32s parses as a directory block, a
+			// file can hold an ext4 image). Each must be held by an inode
+			// the commit changed, a directory its entries name, or an
+			// inode in use with no link; see unownedData.
+			maybe = append(maybe, b)
 			if !ok {
-				if !fsMetaBlock(buf) {
-					d.resid = append(d.resid, [2]uint64{b, b + 1})
-				}
 				continue
 			}
 			blocks = append(blocks, dirBlock{live, old, dot})
@@ -1059,41 +1091,70 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		at(math.MaxInt)
 		stop()
 		for _, blk := range blocks {
-			if err := d.direntOwner(blk.live, blk.dot, blk.old, dirs); err != nil {
+			owner, err := d.direntOwner(blk.live, blk.dot, blk.old, dirs)
+			if err != nil {
 				return 0, false, err
+			}
+			if owner != 0 {
+				owners[owner] = true
 			}
 		}
 		if end := i + direntBatch; end%direntProgress == 0 || end >= len(todo) {
 			Progressed(d.ctx)
 		}
 	}
-	if len(d.resid) > 0 {
-		// What is left is file data, or a group's descriptor or bitmaps
-		// (which an allocation anywhere in the group dirties), or the
-		// superblock: only file data needs an owner.
+	if len(maybe) > 0 {
 		if !metaRead {
 			meta = bm.metadata()
 		}
-		kept := d.resid[:0]
-		for _, r := range d.resid {
-			if r[0] != 0 && !meta.has(r[0]) {
-				kept = append(kept, r)
-			}
+		for _, b := range d.unownedData(g, bm, meta, maybe, cands, owners, orphanFile) {
+			d.resid = append(d.resid, [2]uint64{b, b + 1})
 		}
-		d.resid = kept
 	}
 	return len(todo), true, nil
 }
 
-// fsMetaBlock reports whether a block that is no directory block is one of
-// the other blocks ext4 writes for an inode beside its data: an extent tree
-// node (a file whose extents grew past the inode) or an external xattr block.
-func fsMetaBlock(b []byte) bool {
-	if len(b) < 4 {
-		return false
+// unownedData returns the blocks of maybe (dirty, in use, sorted) that no
+// inode accounts for, so file data an unchanged inode holds: not the
+// superblock, a group's descriptor or bitmaps (an allocation anywhere in the
+// group dirties them), nor a block held by a changed inode (whatever its
+// type: a slow symlink's target, a directory's entries, an extent node, an
+// xattr block), by a directory a block's entries name, or by an inode in use
+// with no link (an unlinked file still open, an O_TMPFILE). Those inodes'
+// blocks are read off the image's own inodes, which pt-volfs reports only for
+// regular files at a path. With a layout the block map cannot read (bigalloc
+// among them) a group's metadata and its free blocks cannot be told from
+// data: nothing is returned, and the delta stays as it was without the data
+// check (DeltaStats.DataUnmapped).
+func (d *deltaRun) unownedData(g Geometry, bm *blockMap, meta blockRanges, maybe []uint64, cands []uint32, owners map[uint32]bool, orphanFile *Entry) []uint64 {
+	if !bm.ok {
+		d.unmapped = true
+		return nil
 	}
-	le := binary.LittleEndian
-	return le.Uint16(b) == 0xF30A || le.Uint32(b) == 0xEA020000
+	kept := maybe[:0:0]
+	for _, b := range maybe {
+		if b != 0 && !meta.has(b) && bm.vouched(b) {
+			kept = append(kept, b)
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	raw := newRawInodes(d.fs.img, g)
+	// The directories first: most of what is here is their blocks, and the
+	// changed inodes (every one of a commit of many files) are read only
+	// for what the directories leave.
+	dirInos := make([]uint32, 0, len(owners))
+	for ino := range owners {
+		dirInos = append(dirInos, ino)
+	}
+	sort.Slice(dirInos, func(i, j int) bool { return dirInos[i] < dirInos[j] })
+	if kept = raw.unowned(kept, dirInos); len(kept) == 0 {
+		return nil
+	}
+	inos := append(append([]uint32(nil), cands...), orphanInodes(d.fs.img, raw, orphanFile)...)
+	sort.Slice(inos, func(i, j int) bool { return inos[i] < inos[j] })
+	return raw.unowned(kept, inos)
 }
 
 const (
@@ -1108,14 +1169,15 @@ const (
 
 // direntOwner adds to dirs the base path of the directory a block with these
 // entries belongs to (see direntOwners).
-func (d *deltaRun) direntOwner(live []DirEnt, dot uint32, old []DirEnt, dirs map[string]bool) error {
+// It returns the directory's inode, 0 when it found none.
+func (d *deltaRun) direntOwner(live []DirEnt, dot uint32, old []DirEnt, dirs map[string]bool) (uint32, error) {
 	if dot != 0 {
 		if e, err := d.entryOf(dot); err != nil {
-			return err
+			return 0, err
 		} else if e != nil && e.Type == TypeDir {
 			rows, err := d.base.ByIno(d.ctx, uint64(dot))
 			if err != nil {
-				return err
+				return 0, err
 			}
 			found := false
 			for _, r := range rows {
@@ -1125,16 +1187,25 @@ func (d *deltaRun) direntOwner(live []DirEnt, dot uint32, old []DirEnt, dirs map
 				}
 			}
 			if found {
-				return nil
+				return dot, nil
 			}
 		}
 	}
-	found, err := d.ownerFrom(live, dirs)
+	owner, found, err := d.ownerFrom(live, dirs)
 	if err != nil || found {
-		return err
+		return owner, err
 	}
-	_, err = d.ownerFrom(old, dirs)
-	return err
+	owner, _, err = d.ownerFrom(old, dirs)
+	return owner, err
+}
+
+// orphanFileIno is the superblock's s_orphan_file_inum, 0 when none.
+func orphanFileIno(img ImageIO) uint32 {
+	sb := make([]byte, 1024)
+	if _, err := img.ReadAt(sb, 1024); err != nil || binary.LittleEndian.Uint16(sb[56:]) != 0xEF53 {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(sb[640:])
 }
 
 // hiddenInodes lists the inodes the superblock names for the fs's own use
@@ -1161,21 +1232,27 @@ func hiddenInodes(img ImageIO) (map[uint32]bool, error) {
 }
 
 // ownerFrom adds the base parent of the first of des the base holds under
-// that name.
-func (d *deltaRun) ownerFrom(des []DirEnt, dirs map[string]bool) (bool, error) {
+// that name, and returns that directory's base inode (0 when the base holds
+// no row for it).
+func (d *deltaRun) ownerFrom(des []DirEnt, dirs map[string]bool) (uint32, bool, error) {
 	for _, de := range des {
 		rows, err := d.base.ByIno(d.ctx, uint64(de.Ino))
 		if err != nil {
-			return false, err
+			return 0, false, err
 		}
 		for _, r := range rows {
 			if r.Path != "" && BaseOf(r.Path) == de.Name {
-				dirs[ParentOf(r.Path)] = true
-				return true, nil
+				p := ParentOf(r.Path)
+				dirs[p] = true
+				e, ok, err := d.base.Lookup(d.ctx, p)
+				if err != nil || !ok || e.Ino > uint64(^uint32(0)) {
+					return 0, true, err
+				}
+				return uint32(e.Ino), true, nil
 			}
 		}
 	}
-	return false, nil
+	return 0, false, nil
 }
 
 // parseDirBlock reads b as an ext4 linear directory block: its live entries

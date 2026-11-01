@@ -131,6 +131,9 @@ func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Dur
 		// mostly base index pages.
 		full = fmt.Sprintf(" full_diff=%s image_reads=%s", st.FullDiff.Round(time.Millisecond), st.FullImageReads.Round(time.Millisecond))
 	}
+	if st.DataUnmapped {
+		full += " data_unmapped=true"
+	}
 	if st.DataBlocks > 0 {
 		// Data written in place under an inode that did not change: the
 		// base was read for the files that own it.
