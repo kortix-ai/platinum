@@ -51,6 +51,13 @@ describe('benign command failures', () => {
     expect(isBenignCommandFailure('volume.mount', 'mount_path_invalid: path must be absolute')).toBe(true);
   });
 
+  test('a sub_path folder over the cap is benign (prod 2026-11-01)', () => {
+    expect(isBenignCommandFailure('volume.gateway.subimage',
+      'sub_path_too_large: the subdirectory is larger than a sub_path mount allows')).toBe(true);
+    expect(isBenignCommandFailure('volume.gateway.subimage',
+      'volgw: subimage a/b: read block: s3 503')).toBe(false);
+  });
+
   // ── everything below MUST still page ──────────────────────────────────────
 
   test('a volume commit or pull that actually failed still pages', () => {
