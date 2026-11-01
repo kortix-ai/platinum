@@ -309,6 +309,15 @@ func TestPackAheadJoinedByEnsure(t *testing.T) {
 	if !f.d.l1.Has("org", target.String()) {
 		t.Fatal("block not in L1")
 	}
+	// Let the rest of both groups land before the temp dir is removed.
+	waitUntil(t, "readahead", func() bool {
+		for i := 2; i < 8; i++ {
+			if !f.d.l1.Has("org", f.base.Blocks[i].String()) {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 func TestWriteLocators(t *testing.T) {
