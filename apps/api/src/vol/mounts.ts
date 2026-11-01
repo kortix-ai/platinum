@@ -11,7 +11,7 @@ import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volu
 import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
-import { resolveRef, resolveVolume, LIVE_MOUNT_STATES, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
+import { resolveRef, resolveVolume, LIVE_MOUNT_STATES, volumeFormat, VOL_FORMAT_CHUNKED, VOL_FORMAT_PACKED } from './service';
 import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import type { CommitRef } from './format';
@@ -1077,7 +1077,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
   if (format >= VOL_FORMAT_CHUNKED && !root) {
-    policy.format = VOL_FORMAT_CHUNKED;
+    policy.format = format >= VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
     policy.writeBehind = false;
     policy.fastAck = false;
   }
@@ -1094,7 +1094,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   // mount) never merges, so nothing about its save needs the index, and its
   // RPO is enforced. Never a chunked mount (its blocks are cut along the
   // files the index names).
-  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && policy.format !== VOL_FORMAT_CHUNKED) {
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && policy.format === undefined) {
     if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
     if (volRpoEnabled(orgId)) {
       const lim = volRpoLimits();

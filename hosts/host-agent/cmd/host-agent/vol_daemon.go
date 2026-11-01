@@ -362,6 +362,8 @@ func runVoldChild() {
 			// Format 2 commits (Policy.Format): recipes of chunks, deduplicated
 			// through the control plane's chunk catalog.
 			cfg.Chunks = volChunker{st: st, cat: func(volumeID string) volimg.ChunkCatalog { return volCatalog{volumeID: volumeID} }}
+			// Format 3: locators and pack reads (packed blocks).
+			cfg.Packs = volPacks{st}
 		}
 	}
 	cfg.Journal = volJournal{}

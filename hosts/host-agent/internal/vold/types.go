@@ -167,8 +167,11 @@ const VolCapability = 12
 // blocks (mounts, the gateway, prewarm). The control plane places format 2
 // volumes only on such hosts. 2: a format 2 mount (Policy.Format) commits its
 // changed blocks as recipes (Config.Chunks), deduplicated through the chunk
-// catalog.
-const VolChunkV = 2
+// catalog. 3: format 3 (packed blocks, volimg/locator.go): a format 3 mount
+// reads its blocks through the segment locators, a pack range at a time, and
+// commits its changed blocks whole into packs, with a locator per changed
+// segment.
+const VolChunkV = 3
 
 // VolCapabilityNoReplica is what a host whose daemon could not set node
 // replicas up advertises: everything VolCapability holds but them.
@@ -756,6 +759,9 @@ type ChunkedReq struct {
 	Files []FileExtents
 	// Known looks up a chunk an earlier try of this commit stored.
 	Known func(Sha) (ChunkRef, bool)
+	// Whole (format 3): each block is stored whole, one chunk, packed in
+	// block order; Files is not needed.
+	Whole bool
 	// OnStored is handed each pack's chunks once the pack is stored, from
 	// the upload that stored it (concurrently): what the next try passes as
 	// Known. A memory refusal fails this attempt before publication; records
@@ -773,6 +779,8 @@ type ChunkedResult struct {
 	NewChunks, DedupChunks, WaitedChunks, CatalogErrors int
 	NewBytes, UploadedBytes                             int64
 	PlanMs, WaitMs                                      int64
+	// Placed (Whole): each block stored as one whole-block chunk, by block.
+	Placed map[int64]ChunkRef
 }
 
 // ChunkRef is where a format 2 write stored one chunk (volimg.ChunkRef).

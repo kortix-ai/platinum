@@ -690,6 +690,17 @@ func journalPoolMemory(observe func(int64)) func(context.Context, int64) error {
 func journalPoolHold(ctx context.Context, r HoldReq) (context.Context, func() int64, error) {
 	return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks)
 }
+
+// epochJournalMem reads the journal under jmu: a background retire can nil it.
+func epochJournalMem(e *epoch) int64 {
+	e.jmu.Lock()
+	j := e.journal
+	e.jmu.Unlock()
+	if j == nil {
+		return 0
+	}
+	return j.memBytes()
+}
 func journalPeak(current, peak *atomic.Int64, n int64) {
 	u := current.Add(n)
 	for old := peak.Load(); u > old && !peak.CompareAndSwap(old, u); old = peak.Load() {
@@ -710,7 +721,7 @@ func TestJournalHoldAccounting(t *testing.T) {
 	m.d.cfg.Hold = func(ctx context.Context, r HoldReq) (context.Context, func() int64, error) {
 		hctx, release, err := journalPoolHold(ctx, r)
 		return hctx, func() int64 {
-			if current.Load() != 0 || e.journal != nil && e.journal.memBytes() != 0 {
+			if current.Load() != 0 || epochJournalMem(e) != 0 {
 				t.Error("journal still owns memory when hold releases")
 			}
 			return release()

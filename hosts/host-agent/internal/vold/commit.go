@@ -1376,6 +1376,9 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// index has named the changed files (below). No fast ack and no
 	// write-behind reuse: both deal in whole blocks.
 	chunked := st.Policy.Format >= FormatChunked && m.d.cfg.Chunks != nil
+	// Format 3: the chunk writer stores each changed block whole, in packs,
+	// and the changed segments get locators (packed.go).
+	packed := chunked && st.Policy.Format == FormatPacked
 	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && !chunked
 	org := st.OrgID
 	// One hold of the host's commit memory for the try: what the index
@@ -1389,7 +1392,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		e.holdSince = t0
 	}
 	hreq := HoldReq{Since: e.holdSince, Need: e.holdNeed}
-	if chunked {
+	if chunked && !packed {
 		hreq.Blocks = len(dirty)
 	}
 	hctx, release, herr := m.d.hold(ctx, hreq)
@@ -1563,7 +1566,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 				var berr error
 				idx, berr = m.d.cfg.Index.Build(hctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
 					Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
-					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked})
+					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked && !packed})
 				return berr
 			})
 			if err != nil {
@@ -1590,9 +1593,16 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			defer wg.Done()
 			defer func() { tChunks = time.Since(t0) }()
 			var err error
-			chunkRes, err = m.writeChunked(hctx, e, base, newMap, dirty, files)
+			chunkRes, err = m.writeChunked(hctx, e, base, newMap, dirty, files, packed)
 			if err != nil {
 				err = fmt.Errorf("chunked blocks: %w", err)
+			} else if packed {
+				// After the recipes: every entry names a pack that is there.
+				tl := time.Now()
+				nl, ne := m.writeLocators(hctx, base, newMap, desc, chunkRes.Placed)
+				if nl > 0 {
+					log.Printf("[vold] %s commit %s: %d locators (%d blocks) in %s", m.key(), e.commitID, nl, ne, time.Since(tl).Round(time.Millisecond))
+				}
 			}
 			errs <- err
 		}(idx.Files)
