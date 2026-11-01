@@ -121,10 +121,11 @@ import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
+import { withHoldCode as withCode } from '../vol/mountHolds';
 import { rootDiskFor, withRootDisks, workDiskFor } from '../vol/rootDisk';
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
-import { hostMeetsVol, insertMountRows, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHosts, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, insertMountRows, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -398,6 +399,22 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
  * `root_disk` of one sandbox (vol/rootDisk.ts), null when it does not boot from
  * a volume. A failed lookup answers null rather than failing the read.
  */
+/**
+ * The create response's volume_mounts, every mount as GET /v1/sandboxes/:id
+ * shows it (held optional ones included), and volume_mount_failures, the
+ * optional mounts whose volume did not resolve (no row), only when there are
+ * any. Announces the holds (vol/optionalMounts.ts).
+ */
+async function createdMounts(orgId: string, sandboxId: string, held: HeldMount[]) {
+  const mounts = await sandboxMounts(sandboxId);
+  const failures = held.filter((h) => !h.vol).map(serializeUnresolvedHold);
+  if (held.length) {
+    (await import('../vol/optionalMounts')).announceHolds(orgId, sandboxId,
+      [...mounts, ...failures.map((f) => ({ id: null, mount_path: f.mount_path, required: false, code: f.code, state: f.state }))]);
+  }
+  return { volume_mounts: mounts, ...(failures.length ? { volume_mount_failures: failures } : {}) };
+}
+
 async function safeRootDisk(sandboxId: string) {
   try { return await rootDiskFor(sandboxId); } catch (e) {
     console.warn('[root_disk] lookup failed', (e as Error)?.message);
@@ -1739,6 +1756,9 @@ async function carriedMounts(sandboxId: string): Promise<Record<string, Record<s
     out[m.mount_path] = {
       volume: m.volume_id, read_only: m.read_only, subdir: m.subdir, share: m.share,
       ...(m.pinned_commit_id ? { ref: m.pinned_commit_id } : {}),
+      // An optional mount stays optional on the copy: one the source holds
+      // (pending or failed) must not fail the fork.
+      ...(m.required === false ? { required: false } : {}),
     };
   }
   return out;
@@ -3767,7 +3787,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // forward below); asked for a different region, it is refused with where
     // the volume is rather than a not-found the caller cannot fix by retrying.
     timing.mark('p_template');
-    const volHome = mountSpecs.length ? await mountsHomeElsewhere(auth.orgId, mountSpecs) : null;
+    // An optional mount (required: false) decides the region only for a create
+    // whose every mount is optional: beside a required one it would move the
+    // box away from that one's volume. Where it cannot go, it is held failed
+    // with volume_in_other_region instead of refusing the create.
+    const requiredSpecs = mountSpecs.filter((s) => !isOptionalSpec(s));
+    let volHome = !mountSpecs.length ? null
+      : requiredSpecs.length ? await mountsHomeElsewhere(auth.orgId, requiredSpecs)
+        : await mountsHomeElsewhere(auth.orgId, mountSpecs);
+    const volHomeOptional = !requiredSpecs.length;
+    if (volHome && volHomeOptional) {
+      const asked = normalizeToPublicRegion(body.region);
+      if ((asked && asked !== volHome.entry.region) || c.req.header(PROXY_HEADER) === '1') {
+        // Not forwarded: every optional mount whose volume is elsewhere is
+        // held by its own prepare (throwIfElsewhere: volume_in_other_region).
+        volHome = null;
+      }
+    }
     if (volHome) {
       const asked = normalizeToPublicRegion(body.region);
       if ((asked && asked !== volHome.entry.region) || c.req.header(PROXY_HEADER) === '1') {
@@ -3949,21 +3985,43 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Each mount resolved to the image it will serve. Before the transaction:
     // it may take a gateway round trip (a missing subdir, a sub_path image).
     let preparedMounts: PreparedMount[] = [];
+    // Optional mounts that could not be prepared (vol/optionalMounts.ts): held,
+    // never a refusal. Those without a volume get no row and are answered
+    // from here (serializeUnresolvedHold).
+    let heldMounts: HeldMount[] = [];
     let mountNeeds: { minVolV: number; volFingerprint: string | null; preferHostIds?: string[] | null; preferYieldsAtRamLine?: boolean } = { minVolV: 0, volFingerprint: null };
     if (mountSpecs.length) {
       try {
         // A template whose in-VM agent predates volumes would boot with the
         // volume never mounted and the guest writing to its rootfs. Refuse it
         // up front when a host has already reported its caps.
-        if ((await templateVolumeSupport(tpl.id)) === false) {
+        const tplSupport = await templateVolumeSupport(tpl.id);
+        if (tplSupport === false && mountSpecs.every(isOptionalSpec)) {
+          // Only optional mounts: the box boots without them, each held failed.
+          const why = withCode(new VolConflict(409, 'template_lacks_volume_support', `template ${tpl.name ?? tpl.id} was built before volumes were available; build a new template from any image and create the sandbox from it`), 'template_lacks_volume_support');
+          heldMounts = await Promise.all(mountSpecs.map((s) => holdFor(auth.orgId, s, why, mayWriteVolumes(auth))));
+        } else if (tplSupport === false) {
           return err(c, 409, 'template_lacks_volume_support',
             `template ${tpl.name ?? tpl.id} was built before volumes were available; build a new template from any image (for example \`pt template build my-template --image ubuntu:24.04 --wait\`) and create the sandbox from it; see the Templates docs`,
             { template_id: tpl.id });
         }
         timing.mark('pm_tplcaps');
-        preparedMounts = await prepareMounts(auth.orgId, mountSpecs, {
-          subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth), openBehindHead: true, charge: (phase, ms) => timing.charge(phase, ms),
-        });
+        if (!heldMounts.length) {
+          const set = await prepareMountSet(auth.orgId, mountSpecs, {
+            subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth), openBehindHead: true, charge: (phase, ms) => timing.charge(phase, ms),
+          });
+          preparedMounts = set.prepared;
+          heldMounts = set.held;
+          // An optional mount on another object store than the required ones
+          // cannot share their host: held failed, the create goes on.
+          const fp = (p: PreparedMount) => p.vol.storageConfigFingerprint ?? '';
+          const anchor = preparedMounts.find((p) => !p.optional) ?? preparedMounts[0];
+          for (const p of preparedMounts.filter((q) => q.optional && anchor && fp(q) !== fp(anchor))) {
+            const why = withCode(new VolConflict(409, 'conflict', `volume ${p.vol.name} lives on a different object store than the sandbox's other volumes`), 'volume_store_mismatch');
+            heldMounts.push(await holdFor(auth.orgId, { mountPath: p.mountPath, volume: p.vol.id, readOnly: p.readOnly, subdir: p.subPath, required: false, ...(p.share ? { share: p.share } : {}) }, why, mayWriteVolumes(auth)));
+          }
+          preparedMounts = preparedMounts.filter((p) => !p.optional || !anchor || fp(p) === fp(anchor));
+        }
         // With a root volume the placement is worked out once, below, over
         // all of them: two passes were four round trips in a row.
         if (!raw.root_volume) mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
@@ -4479,7 +4537,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // command reads effectivePolicy; mounts insert rows the command reads back;
       // an idem key keeps its minimal-window adjacency to the sandbox INSERT).
       const collapseSpawnWrites = cfgBool(K.COLLAPSE_SPAWN_TX)
-        && attachSet.length === 0 && preparedMounts.length === 0 && !idemKey;
+        && attachSet.length === 0 && preparedMounts.length === 0 && heldMounts.length === 0 && !idemKey;
       let pendingSpawnWrites: Promise<unknown> | null = null;
       if (collapseSpawnWrites) {
         pendingSpawnWrites = Promise.all([sandboxInsert, watermarkWrite, admissionConsume]);
@@ -4622,7 +4680,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const restoreFlag = cfg?.stateful ? cfgBool(K.STATEFUL_TEMPLATES) : cfgBool(K.ONDEMAND_RESTORE);
       // A warm fork resumes a snapshot built without the caller's volumes, so
       // any mount forces the cold path, which boots with them attached.
-      const useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool && preparedMounts.length === 0;
+      const useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0;
       // Divergence canary: a poolable gen (kortix-default-*) that spawns COLD
       // because it has no resolved warm config is the exact silent failure that
       // gave 25s spawns (comp's gen ≠ the baker's warm gen, 2026-06-13). The
@@ -4682,8 +4740,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('w_idem_snap');
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
-      if (preparedMounts.length) {
-        await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id);
+      if (preparedMounts.length || heldMounts.some((h) => h.vol)) {
+        await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts);
         timing.mark('w_mount_rows');
         await (await import('../vol/rootVolume')).assertSingleWriter(tx, preparedMounts, sbxId);
         timing.mark('w_single_writer');
@@ -5086,7 +5144,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Host pool: what was asked for and where it landed (pool 'fast' +
       // placed_pool 'general' = spilled to the general fleet).
       pool: reqPool, pool_fallback: reqPoolFallback, placed_pool: placedPool,
-      ...(preparedMounts.length ? { volume_mounts: await sandboxMounts(sbxId) } : {}),
+      ...(preparedMounts.length || heldMounts.length ? await createdMounts(auth.orgId, sbxId, heldMounts) : {}),
     };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
     // preview tokens are not persisted a second time, so a replay never returns

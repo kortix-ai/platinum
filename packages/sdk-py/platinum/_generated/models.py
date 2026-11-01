@@ -591,7 +591,27 @@ class VolumeMount(BaseModel):
     stale: bool | None = Field(None, description="The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.")
     durability: Durability | None = Field(None, description='When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.')
     exclusive: bool | None = Field(None, description="The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward.")
+    required: bool | None = Field(None, description='false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code.')
+    code: str | None = Field(None, description='Machine code of the mount\'s last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume\'s head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response\'s volume_mount_failures.')
+    retry_at: str | None = Field(None, description='When the platform next tries a held "pending" optional mount; null otherwise.')
+    attempts: int | None = Field(None, description='How many times the platform has tried a held optional mount again.')
+    bytes: int | None = Field(None, description='sub_path_too_large: the size of the folder.')
+    max_bytes: int | None = Field(None, description='sub_path_too_large: the largest folder a sub_path mount may take.')
     created_at: str | None = None
+
+
+class VolumeMountFailure(BaseModel):
+    """
+    An optional mount (required: false) of a create that has no mount at all, because its volume did not resolve. Only in the create response; the sandbox boots without it.
+    """
+    mount_path: str
+    volume: str = Field(..., description='The volume as the request named it.')
+    subdir: str | None = None
+    read_only: bool | None = None
+    required: bool | None = Field(None, description='Always false.')
+    state: str = Field(..., description='Always "failed".')
+    code: str = Field(..., description='volume_not_found or volume_in_other_region.')
+    error: str
 
 
 class VolumeTag(BaseModel):
@@ -623,6 +643,7 @@ class SandboxVolumeSpec(BaseModel):
     ref: str | None = Field(None, description='Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume.')
     exclusive: bool | None = Field(False, description='Preview, off unless enabled for the organization, and only with root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session\'s writes; a fork of the sandbox mounts a copy of it. Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.')
     delete_with_sandbox: bool | None = Field(False, description='With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is.')
+    required: bool | None = Field(True, description='false: the mount never fails the create (or attach). When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume\'s head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.')
     share: Share1 | None = Field('private', description='Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.')
     share_fallback: ShareFallback | None = Field(None, description='What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.')
 
@@ -880,6 +901,7 @@ class SandboxCreated(BaseModel):
     placed_pool: str | None = Field(None, description="Host pool it landed in ('general' or the requested pool).")
     exposed: list[ExposedPort] | None = None
     volume_mounts: list[VolumeMount] | None = None
+    volume_mount_failures: list[VolumeMountFailure] | None = Field(None, description='Present only when an optional mount (required: false) has no mount because its volume did not resolve.')
 
 
 class SandboxState(BaseModel):

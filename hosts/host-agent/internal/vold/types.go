@@ -248,6 +248,14 @@ type VolMount struct {
 	// catches it up with head file by file (volume.sync), without unmounting
 	// it, so nothing else swaps its disk to catch it up.
 	Drive bool `json:"drive,omitempty"`
+	// Optional: the caller marked the mount required: false. A boot whose
+	// device for it cannot be opened, or whose guest cannot mount it, goes on
+	// without it: the device is closed, nothing is left at the mount path, and
+	// the mount is reported failed, which the control plane holds and retries
+	// (apps/api/src/vol/optionalMounts.ts). Never set on a root disk, an
+	// exclusive mount or an unflushed reopen, and ignored there
+	// (host-agent volOptional): those keep the boot strict.
+	Optional bool `json:"optional,omitempty"`
 }
 
 // MountSpec is what Daemon.Open needs: the mount plus where its sandbox lives.

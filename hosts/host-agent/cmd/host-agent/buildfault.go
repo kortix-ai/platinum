@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 )
@@ -227,6 +228,32 @@ func isVolumeCallerRefusal(op string, result any) bool {
 	}
 	code, _ := r["code"].(string)
 	return volCallerRefusalCodes[code]
+}
+
+// isOptionalVolumeAttach: an attach of a mount its caller marked required:
+// false (volume.mount, volume.share.attach). Its failure is a state the
+// caller sees, not an incident: the control plane holds the mount pending
+// with the failure's code and attaches it again with backoff
+// (apps/api/src/vol/optionalMounts.ts), and files the failure warn
+// (buildRetry.ts isOptionalMountAttach). Paged, one broken folder would page
+// once per retry for as long as its sandboxes run. A host that is itself
+// broken still pages through its health and every required op.
+func isOptionalVolumeAttach(op string, payload json.RawMessage) bool {
+	switch op {
+	case "volume.mount":
+		var p struct {
+			Mount struct {
+				Optional bool `json:"optional"`
+			} `json:"mount"`
+		}
+		return json.Unmarshal(payload, &p) == nil && p.Mount.Optional
+	case "volume.share.attach":
+		var p struct {
+			Optional bool `json:"optional"`
+		}
+		return json.Unmarshal(payload, &p) == nil && p.Optional
+	}
+	return false
 }
 
 // isVolumeSubjectGone: a volume op whose mount or sandbox ended while it

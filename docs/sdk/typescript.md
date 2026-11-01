@@ -234,7 +234,7 @@ console.log(r.commit_id, r.overwritten);
 | `history({ limit?, before? })` / `getCommit(ref)` | Commits, newest first; one commit by id, tag, or `head` |
 | `tag(name, commit?)` / `untag(name)` / `tags()` | Pin a commit by name |
 | `restore(ref)` / `fork(name, { at? })` | Make a version current again; start a new volume from one |
-| `subdir(path)` / `readOnly()` | Mount specs for `volumes` and `attach` |
+| `subdir(path)` / `readOnly()` / `optional()` | Mount specs for `volumes` and `attach`; `optional()` sends `required: false` ([Optional mounts](../volumes.md#optional-mounts)) |
 | `mounts()` / `refresh()` / `rename(name)` / `delete()` | Live mounts, re-read, rename, delete |
 | `health({ probe? })` | Why the volume is stuck: `status`, `reason`, `reasons` |
 
