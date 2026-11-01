@@ -10,7 +10,7 @@
 //
 // Run:
 //   DATABASE_URL=... bun test src/volumeBillingEvents.int.test.ts
-import { expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll, setSystemTime } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeCreditAccount, cleanupOrg } from './test/factories';
@@ -282,7 +282,17 @@ dbTest('GET /v1/billing/events and /v1/billing/volume-usage serve the volume cha
   expect(body.events.length).toBe(1);
   expect(body.events[0]).toMatchObject({ event_type: 'volume.storage', size_class: 'volume', sandbox_id: null,
     resource: { kind: 'volume', id: vol, name: `http-${RUN}`, bytes: Number(GIB) } });
-  const usage = await (await app.request(`/v1/billing/volume-usage?since_ms=${T0 - DAY}`)).json() as any;
+  // The receipts sit on the UTC day of T0, which is tomorrow's when this runs
+  // in the hour before midnight UTC (T0 is an hour after the config epoch),
+  // and the route's window ends at the real now. Read it as of a moment after
+  // the settled day, as a customer does once that day has come.
+  setSystemTime(new Date((Math.floor(T0 / DAY) + 1) * DAY + HOUR));
+  let usage: any;
+  try {
+    usage = await (await app.request(`/v1/billing/volume-usage?since_ms=${T0 - DAY}`)).json();
+  } finally {
+    setSystemTime();
+  }
   const row = usage.resources.find((r: any) => r.resource_id === vol);
   expect(row.metered_micros).toBeGreaterThanOrEqual(body.events[0].amount_micros);
   expect(row.mount_image_pins).toBeNull();
