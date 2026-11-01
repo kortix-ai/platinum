@@ -17,6 +17,9 @@ enum Mode {
     Ready,
     /// Echo and `plain<n>`, no marker.
     Silent,
+    /// Echo, then the marker (offset) only after this many ms: a busy box
+    /// whose login shell is slow to run the bootstrap.
+    Slow(u64, u64),
     /// Close 1000 right after the init line.
     Exit,
     /// Like Ready, the marker naming this stream offset (the holder's).
@@ -78,6 +81,12 @@ async fn serve(listener: TcpListener, st: Arc<Server>, log: mpsc::UnboundedSende
                     let mut m = READY.to_vec();
                     m.extend_from_slice(format!("/dev/pts/{};{off};{total};{modes}\x1b\\", 9 + n).as_bytes());
                     m.extend_from_slice(replay);
+                    ws.send(Message::Binary(m.into())).await.unwrap();
+                }
+                Mode::Slow(ms, off) => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    let mut m = READY.to_vec();
+                    m.extend_from_slice(format!("/dev/pts/{};{off}\x1b\\drawn{n}", 9 + n).as_bytes());
                     ws.send(Message::Binary(m.into())).await.unwrap();
                 }
                 Mode::Silent => ws.send(Message::Binary(format!("plain{n}").into_bytes().into())).await.unwrap(),
@@ -234,6 +243,7 @@ fn tune() -> Tuning {
         ping: Duration::from_millis(50),
         dead: Duration::from_millis(300),
         dead_unproven: Duration::from_millis(300),
+        reveal_give_up: Duration::from_millis(1500),
         idle: Duration::from_millis(100),
         kill: Duration::from_secs(1),
         reconnect_for: Duration::from_millis(400),
@@ -333,7 +343,9 @@ async fn hides_the_echo_and_types_after_the_init_line() {
     r.key(b"early").await;
     let h = r.start(AttachOpts::default());
     let Ev::Init(0, init) = r.next().await else { panic!() };
-    assert_eq!(init, init_line("tab-t", 80, 24));
+    // The connection number aside (`PTXP_HOLD_CLIENT=<window>.<n>`).
+    let strip = |l: &str| l.split(' ').map(|w| w.split_once('.').filter(|_| w.starts_with("PTXP_HOLD_CLIENT=")).map_or(w, |(a, _)| a).to_string()).collect::<Vec<_>>().join(" ");
+    assert_eq!(strip(&init), strip(&init_line("tab-t", 80, 24)));
     assert_eq!(r.next().await, Ev::Key(0, b"early".to_vec()));
     r.until_out("drawn0").await;
     assert_eq!(r.out.text(), "drawn0", "the echo and prompt never show");
@@ -648,39 +660,58 @@ async fn resizes_are_debounced_and_reach_tmux_s_tty() {
     done(h).await.unwrap();
 }
 
+/// A connection whose shell never brings the holder (no marker) is never
+/// shown: its bytes are a raw shell's, the echo of the bootstrap line among
+/// them. Keys never go to it; the window dials again and gets the session.
 #[tokio::test]
-async fn a_resize_while_tmux_starts_is_sent_when_it_is_up() {
+async fn a_shell_that_never_brings_the_holder_is_never_shown_and_is_dialled_again() {
     let mut r = rig(true).await;
-    r.st.modes.lock().unwrap().push_back(Mode::Silent);
+    r.st.modes.lock().unwrap().extend([Mode::Silent, Mode::Ready]);
     let h = r.start(AttachOpts::default());
-    r.next().await;
-    // The init line said 80×24; the window changed before the reveal.
-    *r.size.lock().unwrap() = (132, 50);
-    r.events.send(Event::Winch).unwrap();
-    r.until_out("plain0").await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    // No marker: tmux's tty is unknown, so every client of the session.
-    assert_eq!(r.execs(), vec![resize_script("tab-t", 132, 50, None)]);
-    r.ctl(0, Ctl::Send(b"[exited]")).await;
-    r.ctl(0, Ctl::Close(1000)).await;
+    let Ev::Init(0, _) = r.next().await else { panic!() };
+    r.key(b"k").await;
+    let Ev::Init(1, _) = r.next().await else { panic!("dialled again") };
+    r.until_out("drawn1").await;
+    let out = r.out.text();
+    assert!(!out.contains("plain0") && !out.contains("root@box") && !out.contains("ptxp hold"), "a raw shell was shown: {out:?}");
+    r.ctl(1, Ctl::Send(b"[exited]")).await;
+    r.ctl(1, Ctl::Close(1000)).await;
     done(h).await.unwrap();
 }
 
+/// Prod 2026-11-01 (main2, a reconnect storm on a busy box): the login shell
+/// of a reconnect ran the bootstrap after the 2 s reveal timeout. The window
+/// then showed that shell, so the echo of `export TERM=…; stty …; exec su -
+/// dev -c "… ptxp hold tab-… "` was drawn into Claude Code's input box, keys
+/// typed meanwhile went to that shell's line, and the stream's offset was
+/// lost: the next reconnect asked for no `--from` and replayed the whole
+/// ring onto the screen, from the middle of a color sequence (`53;153;153m`).
 #[tokio::test]
-async fn without_the_marker_output_shows_after_the_timeout() {
+async fn a_reconnect_whose_holder_is_slow_shows_nothing_of_its_shell_and_keeps_the_offset() {
     let mut r = rig(true).await;
-    r.st.modes.lock().unwrap().push_back(Mode::Silent);
+    r.st.modes.lock().unwrap().extend([Mode::Held(100), Mode::Slow(260, 100), Mode::Held(100)]);
     let h = r.start(AttachOpts::default());
     r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Cut).await;
+    let Ev::Init(1, init) = r.next().await else { panic!() };
+    assert!(init.contains("--from 106"), "{init}");
+    let shown = r.out.text().len();
+    // Past the reveal timeout (150 ms here), before the holder answers.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     r.key(b"k").await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(r.out.text(), "", "held");
-    r.until_out("plain0").await;
-    assert!(r.out.text().contains("root@box"), "the timeout shows everything held");
-    assert_eq!(r.next().await, Ev::Key(0, b"k".to_vec()));
-    r.ctl(0, Ctl::Send(b"[exited]")).await;
-    r.ctl(0, Ctl::Close(1000)).await;
-    done(h).await.unwrap();
+    // Not to the shell that is still starting: held for the holder.
+    r.no_key_within(Duration::from_millis(30)).await;
+    r.until_out("drawn1").await;
+    let after = r.out.text()[shown..].to_string();
+    assert!(!after.contains("root@box") && !after.contains("export TERM") && !after.contains("ptxp hold"), "the bootstrap's echo was drawn: {after:?}");
+    assert_eq!(r.next().await, Ev::Key(1, b"k".to_vec()), "the blip's key goes to the holder");
+    // The offset kept: the next reconnect resumes where this one did.
+    r.ctl(1, Ctl::Cut).await;
+    let Ev::Init(2, init) = r.next().await else { panic!() };
+    assert!(init.contains("--from 106"), "the stream's offset was lost: {init}");
+    r.ctl(2, Ctl::Close(1000)).await;
+    let _ = done(h).await;
 }
 
 #[tokio::test]

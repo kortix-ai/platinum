@@ -828,7 +828,8 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     return null;
   }
   let gw: { id: string };
-  try { gw = await ensureGateway(volPeek); }
+  // A merge is a host command the gateway polls for: a failed dial probe does not hold it.
+  try { gw = await ensureGateway(volPeek, false); }
   catch (e) {
     if (e instanceof GatewayError) return null; // no gateway right now; the reaper loop retries
     throw e;

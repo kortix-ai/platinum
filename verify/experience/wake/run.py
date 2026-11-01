@@ -114,7 +114,7 @@ def computer_sandbox(a, name, key):
     for f in ("driver.py", "tui.py"):
         put(pc, f"/root/wake/{f}", open(os.path.join(HERE, f), "rb").read(), "755")
     code, out, err = sh_box(pc, "set -e; install -m 755 /root/ptxp.new /usr/local/bin/ptxp; rm -rf /root/.config /root/.local/state/ptxp /root/wake/attach.trace; "
-                                "iptables -F INPUT; iptables -F OUTPUT; /usr/bin/python3 -c 'import pyte'; ptxp --version")
+                                "iptables -F INPUT; iptables -F OUTPUT; ip6tables -F INPUT; ip6tables -F OUTPUT; /usr/bin/python3 -c 'import pyte'; ptxp --version")
     assert code == 0, f"computer setup: {err[-300:]}"
     log(f"computer runs {out.strip()}")
     # A managed process: an exec's children end when it answers.
@@ -147,6 +147,7 @@ def main():
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--label", default="")
     ap.add_argument("--computer", default="docker")
+    ap.add_argument("--slow-shell", type=float, default=0, help="once the windows are up, a busy box: every login shell (the platform's terminal) and every holder client (both paths) takes this long to start")
     a = ap.parse_args()
     rid = secrets.token_hex(3)
     name = f"e2e-wake-{rid}"
@@ -202,6 +203,13 @@ def main():
                 log("driver:", line[:300])
                 continue
             v = json.loads(line)
+            if v.get("ready") and a.slow_shell:
+                code, _, err = sh_box(sid, f"set -e; printf 'sleep {a.slow_shell}\\n' > /etc/profile.d/zz-slow.sh; "
+                                           f"[ -f /usr/local/bin/ptxp.real ] || cp /usr/local/bin/ptxp /usr/local/bin/ptxp.real; "
+                                           f"printf '#!/bin/sh\\ncase \"$1 $2\" in \"hold --\"*) ;; hold\\ *) sleep {a.slow_shell};; esac\\nexec /usr/local/bin/ptxp.real \"$@\"\\n' > /usr/local/bin/ptxp.slow; "
+                                           f"chmod 755 /usr/local/bin/ptxp.slow; mv -f /usr/local/bin/ptxp.slow /usr/local/bin/ptxp; cat /usr/local/bin/ptxp")
+                log(f"busy box: {err.strip()[-200:]}")
+                log(f"login shells on the box now take {a.slow_shell} s more ({code})")
             if "error" in v or v.get("ready"):
                 log("driver:", line[:300])
                 if "error" in v:
@@ -211,7 +219,14 @@ def main():
             back = [x for x in v["back_s"].values() if x is not None]
             log(f"{v['kind']}:{int(v['secs'])}s  back max {max(back) if back else None} s  all {v['back_s']}  "
                 f"stray {[k for k, s in v['stray'].items() if s]}  modes {all(v['modes_ok'].values())}  "
-                f"screens {all(v['screen_ok'].values())}  shell clean {v.get('shell_clean')}")
+                f"screens {all(v['screen_ok'].values())}  shell clean {v.get('shell_clean')}  "
+                f"bootstrap shown {[k for k, s in v.get('boot_shown', {}).items() if s]}  fragment {[k for k, s in v.get('fragment', {}).items() if s]}")
+            for k, s in list(v.get("boot_shown", {}).items())[:2]:
+                if s:
+                    log(f"  window {k} showed: {s!r}")
+            for k, s in list(v.get("fragment", {}).items())[:2]:
+                if s:
+                    log(f"  window {k} printed: {s!r}")
         # On the box: what each program read. Allowed: the keys and moves sent
         # while connected (a, p…, the move, Q); nothing of an outage.
         code, out, _ = sh_box(sid, "for f in /tmp/tui-in-*.log; do echo \"== $f\"; cat \"$f\"; done")
@@ -241,6 +256,9 @@ def main():
         for v in results:
             log(f"box-side stray input in {v['kind']}:{int(v['secs'])}: {len(v['box_stray'])} {v['box_stray'][:4]}")
         log(f"box-side stray input outside any outage: {[d.decode('latin1') for k, t, d in stray if k == 'outside'][:4]}")
+        # The bootstrap line typed into a program (it must only ever reach a fresh shell).
+        typed = [l for l in out.splitlines() if not l.startswith("==") and " " in l and any(x in bytes.fromhex(l.split(" ", 1)[1].strip()) for x in (b"ptxp hold", b"stty cols", b"PTXP_HOLD"))]
+        log(f"bootstrap typed into a program: {len(typed)}")
         print("SUMMARY " + json.dumps(summary), flush=True)
         for v in results:
             if not all(v["screen_ok"].values()):
@@ -256,7 +274,7 @@ def main():
             if a.computer == "docker":
                 subprocess.run(["docker", "rm", "-f", container], capture_output=True)
             else:
-                sh_box(a.computer, "pkill -f driver.py; pkill -x ptxp; iptables -F INPUT; iptables -F OUTPUT; rm -f /root/.wake-key; rm -rf /root/.config/platinum")
+                sh_box(a.computer, "pkill -f driver.py; pkill -x ptxp; iptables -F INPUT; iptables -F OUTPUT; ip6tables -F INPUT; ip6tables -F OUTPUT; rm -f /root/.wake-key; rm -rf /root/.config/platinum")
             if sid:
                 st, _ = api("DELETE", f"/v1/sandboxes/{sid}")
                 log(f"deleted {name}: {st}")

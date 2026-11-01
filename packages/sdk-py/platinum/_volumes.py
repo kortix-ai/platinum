@@ -70,6 +70,10 @@ _BLOCK_TIMEOUT_MIN_S = 60.0
 _BLOCK_TIMEOUT_MAX_S = 300.0
 _TEMP_HEARTBEAT_S = 30.0
 _LONG_CALL_S = 180.0
+#: How long ``SandboxVolume.commit()`` waits, in all, for a commit still running.
+_COMMIT_WAIT_BUDGET_S = 15 * 60.0
+#: Seconds one commit request asks the server to wait before it answers 202 (the server caps it).
+_COMMIT_POLL_WAIT_S = 20
 
 _VOLUME_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _VOLUME_ID = re.compile(r"^vol_[0-9A-HJKMNP-TV-Z]{26}$")
@@ -1091,6 +1095,24 @@ def _body_of(r: Any) -> Any:
         return r.text
 
 
+def _commit_poll(deadline: float, command_id: Optional[str], path: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """The next commit request: its body and its ``Prefer`` header. A 202 is
+    the commit still running, asked about again by its id; a retry after a
+    ``commit_failed`` starts over without one (the server joins any commit
+    still in flight on the mount, so a resend never doubles the work)."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise PlatinumTimeoutError(
+            {"command_id": command_id},
+            f"POST {path}: the commit is still running after the caller's timeout "
+            f"(command {command_id}); it continues on the host")
+    wait_s = max(1, min(_COMMIT_POLL_WAIT_S, int(left)))
+    body: Dict[str, Any] = {"wait": True}
+    if command_id:
+        body["command_id"] = command_id
+    return body, {"prefer": f"respond-async, wait={wait_s}"}
+
+
 def _sync_commit_retry(fn: Callable[[], Any]) -> Any:
     attempt = 0
     while True:
@@ -1202,12 +1224,30 @@ class SandboxVolume:
         """The mount's state, generation, dirty bytes and last commit."""
         return dict(self._c.request("GET", self._base))
 
-    def commit(self, *, wait: bool = True) -> Dict[str, Any]:
+    def commit(self, *, wait: bool = True, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Commit now and wait until durable in S3 (and merged, when another
-        writer got there first). ``commit_failed`` is retried a few times first.
-        A read-only mount raises :class:`ReadOnlyMountError`."""
-        return dict(_sync_commit_retry(lambda: self._c.request(
-            "POST", f"{self._base}/commit", json={"wait": wait}, timeout=_LONG_CALL_S)))
+        writer got there first). A commit still running is polled until it
+        lands, for up to ``timeout`` seconds (default 15 min) in all; past that
+        a :class:`PlatinumTimeoutError` names its ``command_id``, and the commit
+        carries on. ``commit_failed`` is retried a few times first. A read-only
+        mount raises :class:`ReadOnlyMountError`."""
+        path = f"{self._base}/commit"
+        if not wait:
+            return dict(_sync_commit_retry(lambda: self._c.request(
+                "POST", path, json={"wait": False}, timeout=_LONG_CALL_S)))
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        def attempt() -> Any:
+            command_id: Optional[str] = None
+            while True:
+                body, headers = _commit_poll(deadline, command_id, path)
+                r = self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_id = out.get("command_id") or command_id
+
+        return dict(_sync_commit_retry(attempt))
 
     def pull(self) -> Dict[str, Any]:
         """Commit pending changes, then switch the mount to the latest head.
@@ -1753,9 +1793,24 @@ class AsyncSandboxVolume(SandboxVolume):
     async def info(self) -> Dict[str, Any]:  # type: ignore[override]
         return dict(await self._c.request("GET", self._base))
 
-    async def commit(self, *, wait: bool = True) -> Dict[str, Any]:  # type: ignore[override]
-        return dict(await _async_commit_retry(lambda: self._c.request(
-            "POST", f"{self._base}/commit", json={"wait": wait}, timeout=_LONG_CALL_S)))
+    async def commit(self, *, wait: bool = True, timeout: Optional[float] = None) -> Dict[str, Any]:  # type: ignore[override]
+        path = f"{self._base}/commit"
+        if not wait:
+            return dict(await _async_commit_retry(lambda: self._c.request(
+                "POST", path, json={"wait": False}, timeout=_LONG_CALL_S)))
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        async def attempt() -> Any:
+            command_id: Optional[str] = None
+            while True:
+                body, headers = _commit_poll(deadline, command_id, path)
+                r = await self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_id = out.get("command_id") or command_id
+
+        return dict(await _async_commit_retry(attempt))
 
     async def pull(self) -> Dict[str, Any]:  # type: ignore[override]
         return dict(await _async_commit_retry(lambda: self._c.request(

@@ -5092,6 +5092,8 @@ export interface operations {
                 "application/json": {
                     /** @default true */
                     wait?: boolean;
+                    /** @description Poll a commit this mount already started (the command_id of its 202) instead of starting one. */
+                    command_id?: string;
                 };
             };
         };
@@ -5113,6 +5115,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         command_id: string;
+                        /** @enum {string} */
+                        state?: "running";
                     };
                 };
             };

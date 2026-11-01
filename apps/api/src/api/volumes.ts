@@ -10,7 +10,7 @@ import { and, desc, eq, gte, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
-import { sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
+import { hostCommands, sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
@@ -68,6 +68,14 @@ const COMMIT_WAIT_MS = 60_000;
  * most, normally none) stays under it.
  */
 const DETACH_WAIT_MS = 20_000;
+/**
+ * A mount commit's wait for a client that asked for `Prefer: respond-async`:
+ * a commit still running after it answers 202 with its command id, and the
+ * client polls (POST again with `command_id`). Under the server's idle
+ * timeout for the same reason as DETACH_WAIT_MS. A client that did not ask
+ * keeps the COMMIT_WAIT_MS wait and the retryable 503.
+ */
+const COMMIT_ASYNC_WAIT_MS = 20_000;
 /** Sandbox states whose mounts the host has already closed and parked (or never opened). */
 const SETTLED_STOPPED_STATES = new Set(['stopped', 'paused', 'archived', 'failed-start']);
 
@@ -741,10 +749,43 @@ async function handoffWait(c: any, volumeId: string, mountId: string | null) {
   return c.json(r);
 }
 
+/**
+ * The API commit command for this mount: one the host has not yet picked up,
+ * or a new one. A commit promises the writes made before it was asked for,
+ * so a request may only join a commit that cannot have frozen the guest yet:
+ * one still pending (picked_at unset; the host sets it as it takes the
+ * command, before anything freezes). A commit already running gets one
+ * follow-up, and every request until the host takes that follow-up joins it.
+ * The advisory lock makes two requests racing here agree on one row.
+ */
+async function apiCommitCommand(sbx: { id: string; hostId: string }, commitMountId: string): Promise<{ cmdId: string; joined: boolean }> {
+  const out = await db.transaction(async (tx: any) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`volume.commit:${commitMountId}`}, 0))`);
+    const [row] = await tx.execute(sql`
+      SELECT id FROM host_commands
+       WHERE sandbox_id = ${sbx.id} AND host_id = ${sbx.hostId} AND op = 'volume.commit'
+         AND status = 'pending' AND picked_at IS NULL
+         AND payload->>'mountId' = ${commitMountId} AND payload->>'reason' = 'api'
+       ORDER BY created_at DESC LIMIT 1`) as Array<{ id: string }>;
+    if (row) return { cmdId: row.id, joined: true };
+    const id = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: commitMountId, reason: 'api' } }, tx);
+    return { cmdId: id, joined: false };
+  });
+  if (!out.joined) wakeHost(sbx.hostId);
+  return out;
+}
+
+/** `Prefer: respond-async[, wait=N]` (RFC 7240): answer 202 once N seconds (capped) pass. */
+function preferAsync(c: any): { async: boolean; waitMs: number } {
+  const prefs = String(c.req.header('prefer') ?? '').toLowerCase().split(',').map((p) => p.trim());
+  if (!prefs.includes('respond-async')) return { async: false, waitMs: COMMIT_WAIT_MS };
+  const n = Number(prefs.find((p) => p.startsWith('wait='))?.slice(5));
+  return { async: true, waitMs: Number.isFinite(n) && n >= 0 ? Math.min(n * 1000, COMMIT_ASYNC_WAIT_MS) : COMMIT_ASYNC_WAIT_MS };
+}
+
 /** Commit a mount on its host now, waiting for the merge (CommitResult). */
 async function commitMountOnHost(sbx: { id: string; hostId: string | null }, m: { id: string; volumeId: string; baseCommitId: string | null }, waitMs: number): Promise<CommitResultApi> {
-  const cmdId = await enqueueHostCommand({ hostId: sbx.hostId!, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: m.id, reason: 'api' } });
-  wakeHost(sbx.hostId!);
+  const { cmdId } = await apiCommitCommand({ id: sbx.id, hostId: sbx.hostId! }, m.id);
   const cmd = await waitForCommand(cmdId, waitMs);
   if (!cmd) throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });
   if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
@@ -1150,17 +1191,38 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.readOnly) return err(c, 409, 'read_only_mount', 'a read-only mount has nothing to commit');
-    if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
     const body = await jsonObjectBody(c.req);
     const wait = boolField(body.wait, 'wait', true);
     // A node attachment commits through its replica: the one writer every
     // node attachment on the host shares (vold's mount id is the replica id).
     const commitMountId = m.shareEffective === 'node' && m.replicaId ? m.replicaId : m.id;
-    const cmdId = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: commitMountId, reason: 'api' } });
-    await audit(c, 'sandbox.volume.commit', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, command_id: cmdId } });
-    if (!wait) return c.json({ command_id: cmdId }, 202);
-    const cmd = await waitForCommand(cmdId, COMMIT_WAIT_MS);
-    if (!cmd) throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });
+    const pref = preferAsync(c);
+    const running = (id: string) => {
+      c.header('Location', c.req.path);
+      if (pref.async) c.header('Preference-Applied', 'respond-async');
+      return c.json({ command_id: id, state: 'running' }, 202);
+    };
+    let cmdId: string;
+    if (body.command_id !== undefined) {
+      // A poll of a commit this mount already started: answer for that
+      // command, whatever the sandbox has done since.
+      if (typeof body.command_id !== 'string') return err(c, 400, 'bad_request', 'command_id must be a string');
+      const [own] = await db.select({ id: hostCommands.id }).from(hostCommands).where(and(eq(hostCommands.id, body.command_id),
+        eq(hostCommands.sandboxId, sbx.id), eq(hostCommands.op, 'volume.commit'), sql`${hostCommands.payload}->>'mountId' = ${commitMountId}`)).limit(1);
+      if (!own) return err(c, 404, 'not_found', `no commit ${JSON.stringify(body.command_id)} on this mount`);
+      cmdId = own.id;
+    } else {
+      if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
+      const started = await apiCommitCommand({ id: sbx.id, hostId: sbx.hostId }, commitMountId);
+      cmdId = started.cmdId;
+      await audit(c, 'sandbox.volume.commit', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, command_id: cmdId, joined: started.joined } });
+    }
+    if (!wait) return running(cmdId);
+    const cmd = await waitForCommand(cmdId, pref.waitMs);
+    if (!cmd) {
+      if (pref.async) return running(cmdId);
+      throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });
+    }
     if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
     const r = (cmd.result ?? {}) as any;
     const res = await hostCommitToApi(m.volumeId, r);

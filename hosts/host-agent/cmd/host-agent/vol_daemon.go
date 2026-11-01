@@ -330,6 +330,17 @@ func runVoldChild() {
 		Hold: func(ctx context.Context, r vold.HoldReq) (context.Context, func() int64, error) {
 			return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks)
 		},
+		JournalMemory: func(ctx context.Context, n int64) error {
+			if n < 0 {
+				volimg.ReleaseHeld(ctx, -n)
+				return nil
+			}
+			if err := volimg.ChargeHeld(ctx, n); err != nil {
+				volimg.ReleaseHeld(ctx, n)
+				return err
+			}
+			return nil
+		},
 		// The block cache yields to running guests and core lifecycle before
 		// any core cache does (disk_reserve.go).
 		CacheAdmit: volumeCacheWriteAllowed,

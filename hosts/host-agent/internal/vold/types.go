@@ -762,6 +762,15 @@ type ChunkedReq struct {
 	// Whole (format 3): each block is stored whole, one chunk, packed in
 	// block order; Files is not needed.
 	Whole bool
+	// OnStored is handed each pack's chunks once the pack is stored, from
+	// the upload that stored it (concurrently): what the next try passes as
+	// Known. A memory refusal fails this attempt before publication; records
+	// already buffered remain on disk for the next attempt.
+	OnStored func([]ChunkRef) error
+	// Prefetch are packs Known names that the write claims ahead, in
+	// parallel, before it reuses their chunks: an earlier process stored
+	// them, so this one's store has claimed none.
+	Prefetch []Sha
 }
 
 // ChunkedResult describes a format 2 write.
@@ -770,8 +779,6 @@ type ChunkedResult struct {
 	NewChunks, DedupChunks, WaitedChunks, CatalogErrors int
 	NewBytes, UploadedBytes                             int64
 	PlanMs, WaitMs                                      int64
-	// Stored are the chunks the write stored, set even when it fails.
-	Stored []ChunkRef
 	// Placed (Whole): each block stored as one whole-block chunk, by block.
 	Placed map[int64]ChunkRef
 }

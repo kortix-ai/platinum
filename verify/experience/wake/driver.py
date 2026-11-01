@@ -42,6 +42,9 @@ class Win:
         if pid == 0:
             os.environ["TERM"] = "xterm-256color"
             os.environ["PTXP_TRACE_ATTACH"] = "/root/wake/attach.trace"
+            # Every other window on the platform's terminal only: both paths covered.
+            if i % 2 == 1:
+                os.environ["PT_LINK_TERM"] = "0"
             os.execvp("ptxp", ["ptxp", "attach", "--box", box])
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         fl = fcntl.fcntl(fd, fcntl.F_GETFL)
@@ -119,14 +122,15 @@ def cut(dns_only=False):
     if dns_only:
         sh("cp /etc/resolv.conf /tmp/resolv.ok; echo 'nameserver 192.0.2.1' > /etc/resolv.conf")
         return
-    sh("iptables -I OUTPUT ! -o lo -j DROP; iptables -I INPUT ! -i lo -j DROP")
+    # Both families: a computer with IPv6 kept its connections through a v4-only cut.
+    sh("for t in iptables ip6tables; do $t -I OUTPUT ! -o lo -j DROP; $t -I INPUT ! -i lo -j DROP; done")
 
 
 def mend(dns=False):
     if dns:
         sh("cp /tmp/resolv.ok /etc/resolv.conf")
         return
-    sh("iptables -D OUTPUT ! -o lo -j DROP; iptables -D INPUT ! -i lo -j DROP")
+    sh("for t in iptables ip6tables; do $t -D OUTPUT ! -o lo -j DROP; $t -D INPUT ! -i lo -j DROP; done")
 
 
 def ptxp_pids():
@@ -213,6 +217,13 @@ def scenario(wins, tuis, shell, kind, secs):
             res.setdefault("screens", {})[w.i] = lines[:6]
         # The mouse works again.
         w.send(MOVE)
+    # After it was back: no bootstrap line drawn into any window, no tail of
+    # a sequence printed as text (prod 2026-11-01).
+    res["boot_shown"], res["fragment"] = {}, {}
+    for w in wins:
+        seen = ANSI.sub(b"", w.out_since(t_back)).decode("latin1")
+        res["boot_shown"][w.i] = next((m.group(0)[:160] for m in re.finditer(r"[^\n]*(?:ptxp hold tab-|stty cols \d+ rows)[^\n]*", seen)), "")
+        res["fragment"][w.i] = next((seen[max(0, m.start() - 20):m.end() + 10] for m in re.finditer(r"\d+;\d+;\d+m", seen)), "")
     st = shell.text()
     res["shell_clean"] = "blind" not in st and ";6M" not in st and ";5M" not in st
     if not res["shell_clean"]:
