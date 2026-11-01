@@ -257,6 +257,17 @@ export function validateTiers(v: unknown): string | null {
  * /v1/auth/orgs/quota response, so writing {"tier":12345} served a raw number
  * where the documented shape is string|null.
  */
+export function validateVolFileOrgRate(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT keyed by org id or "*", got ${j(v)}`;
+  for (const [orgId, rate] of Object.entries(v as Record<string, unknown>)) {
+    if (orgId !== '*' && !/^[A-Za-z0-9_-]+$/.test(orgId)) return `vol_file_org_rate[${JSON.stringify(orgId)}]: key must be an org id or "*"`;
+    if (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0 || rate > 10_000) {
+      return `vol_file_org_rate[${JSON.stringify(orgId)}] must be a number of requests per second in [0, 10000], got ${j(rate)}`;
+    }
+  }
+  return null;
+}
+
 export function validateOrgOverrides(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) {
     return `must be an OBJECT keyed by org id, got ${j(v)}`;
@@ -797,6 +808,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // stops.
   'limits.usage_export_max_backlog': { type: 'number', default: 1_000_000, min: 0, max: 100_000_000, category: 'limits', description: 'Undelivered shadow usage rows tolerated before capture sheds. At the ceiling new capture is skipped and recorded as a coverage gap; native settlement is never blocked by shadow metering. 0 disables the ceiling.' },
   'limits.usage_export_batch_size': { type: 'number', default: 100, min: 1, max: 1000, category: 'limits', description: 'Shadow usage rows claimed and delivered per export batch.' },
+  'limits.db_warm_on_open': { type: 'number', default: 32, min: 0, max: 512, category: 'limits', description: 'Warm on open (db/warmOnOpen.ts): how many of the request pool\'s prepared statements a NEW database connection prepares before its first query: those used between 1/min and 30/min (busier ones prepare themselves within seconds), statements run inside a transaction first, then the most used, so a create or start does not pay a describe round trip per statement on a fresh connection. Applies to this control plane\'s request pool only; the control and global pools and out-of-process scripts never warm. 0 stops it within one config refresh, no deploy. Capped by PT_DB_WARM_ON_OPEN (default 128; 0 removes it). Each prepared statement holds ~13-66 KB of server memory for the connection\'s life (24 request connections x 32 x ~30 KB ~ 23 MB); raise it from the [db.warm] eligible= counts.' },
   // How often each writer process re-reads the backlog. The ceiling is what
   // protects the settlement transaction, so EVERY process that settles samples
   // for itself -- a leader-only sample leaves followers blind to a ceiling that
@@ -952,6 +964,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Per-ORG spawn rate bucket, checked alongside the per-IP one (PT_SPAWN_RATE_PER_S).
   // The IP bucket is trivially defeated by rotating source IPs with one valid
   // token; an org identity cannot be rotated. Both are live-reloadable here.
+  'limits.vol_write_global_slots': { type: 'number', default: 8, min: 1, max: 64, category: 'limits', description: 'Process-wide cap on volume writers that may hold a database connection at once, counted separately for /v1 file writes and for host commit submits (vol/writeSlots.ts). Each writer queues on its volume row lock, so without a cap enough hot volumes can hold the whole 24-connection pool (prod 2026-10-30). Writers past the cap wait in memory. Read live.' },
+  'limits.vol_file_org_rate': { type: 'json', default: {}, validate: validateVolFileOrgRate, category: 'limits', description: 'Live throttle on the /v1 volume file API per org, in requests per second: {"<orgId>": 2, "*": 0}. "*" applies to orgs not listed; absent or 0 means no limit. Over the rate a request gets 429 with Retry-After. Burst is 2 s of rate. In-memory per CP process. The lever for one tenant flooding volume files (prod 2026-10-30).' },
   'limits.spawn_org_rate_per_s': { type: 'number', default: 20, min: 0, max: 1000, category: 'limits', description: 'Per-ORG sandbox-spawn request rate (req/s sustained), across every IP and user in the org. Deliberately looser than the per-IP bucket: it is an anti-flood ceiling, not a fair-share quota. 0 disables the org bucket. Independent of PT_SPAWN_RATE_PER_S (the per-IP bucket). Note: in-memory per CP process, so on a multi-CP or blue-green-overlap deploy the effective rate is N x this value.' },
   'limits.spawn_org_burst':      { type: 'number', default: 100, min: 1, max: 10000, category: 'limits', description: 'Burst size for the per-org spawn bucket. Must comfortably exceed a legitimate fan-out (an org may hold 25-500 sandboxes by tier and creates them in bursts), so only abuse trips it.' },
   // PERF lever for create pickup. The create tx takes pg_advisory_xact_lock
@@ -1073,6 +1087,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.retention_days':       { type: 'number', default: 7, min: 1, max: 3650, category: 'volumes', description: 'Head-chain commits younger than this are retained (thinned to one per 10 minutes once older than an hour); side commits younger than this are retained.' },
   'vol.temp_ttl_s':           { type: 'number', default: 600, min: 60, max: 604800, category: 'volumes', description: 'A temporary volume is deleted this long after its last heartbeat or live mount.' },
   'vol.intent_lease_s':       { type: 'number', default: 7200, min: 300, max: 86400, category: 'volumes', description: 'Lease of a commit intent. The block sweep never reclaims an object younger than the oldest active intent of its org.' },
+  'vol.gc.block_sweep_paused': { type: 'boolean', default: false, category: 'volumes', description: 'Pause the volume block sweep (vol/gc.ts), read live. A running sweep stops at its next progress check with its finished shards saved and its lease released; no new run starts until this is false. The sweep only deletes unreferenced objects, so a pause only delays reclamation and the unique bytes on volume bills. Prod 2026-10-30: the sweep held ~1.9 GB of S3 listing buffers in the control plane while it degraded.' },
   'vol.gc_trash_hours':       { type: 'number', default: 48, min: 48, max: 720, category: 'volumes', description: 'Hours an unreferenced volume object must be old before it is quarantined, and how long it stays in trash/ before deletion. Floor 48: a dedup refresh only moves LastModified after 24 h.' },
   'flags.vol_node_share_rebalance': { type: 'boolean', default: false, category: 'flags', description: 'Node share rebalancer (docs/internal/volume-node-share-plan.md, P7; vol/nodeShareMove.ts). On: the region leader consolidates a volume\'s node attachments onto fewer replica hosts. A replica host serving at most vol.node_share_rebalance_small attachments of a volume whose busiest replica host has room moves its sandboxes there (pause, then resume next to that replica), so its own replica closes. Never a sandbox with a private volume mount, a running managed process, API activity within vol.node_share_rebalance_idle_s, a command in flight, or a move within vol.node_share_rebalance_cooldown_s; at most vol.node_share_rebalance_moves_per_cycle moves a minute. Needs node share across nodes for the org and every host involved at vol_v >= 11. Off: nothing moves on its own; POST /v1/sandboxes/:id/move still works.' },
   'vol.node_share_rebalance_small': { type: 'number', default: 4, min: 1, max: 1000, category: 'volumes', description: 'Node share rebalancer (P7): a replica host serving at most this many live node attachments of a volume is a consolidation source, when the volume has a busier replica host with room.' },
@@ -1084,6 +1099,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Largest subtree a sub_path mount may derive (bytes). Over it the mount fails with sub_path_too_large.' },
   'vol.subimage_settle_ms':   { type: 'number', default: 500, min: 0, max: 20000, category: 'volumes', description: 'How long a new sub_path mount of a drive volume waits for the head\'s sub_path image before it opens on the newest image of the folder derived at an earlier head; volume.sync then catches it up once the sandbox runs (vol/mounts.ts driveSubimage). 20000 = always wait for the head, as before.' },
   'vol.subimage_fallback_max_age_s': { type: 'number', default: 3600, min: 0, max: 604800, category: 'volumes', description: 'The oldest earlier-head sub_path image (by its commit\'s age, seconds) a new drive mount may open on while the head\'s is derived. 0 = never: every sub_path mount waits for the head\'s image.' },
+  'vol.subimage_failed_fallback': { type: 'boolean', default: true, category: 'volumes', description: 'When a new drive mount\'s wait for the head\'s sub_path image ends without it (the derivation failed, or outlasted the wait), the mount opens on the newest retained image of the folder from an earlier head, whatever its age, instead of the create answering 503; volume.sync catches it up once the sandbox runs (vol/mounts.ts driveSubimage). Prod 2026-10-31: one stalled S3 block failed every derivation of one folder for 37 min and 75 creates answered 503. false = 503 as before.' },
   'vol.stored_bytes_factor':  { type: 'number', default: 4, min: 1, max: 100, category: 'volumes', description: 'A volume may store at most this many times its size cap in object storage, counting retained history, tags and pending uploads. Past it, file-API writes and upload plans answer quota_exceeded (limit "stored_bytes") until retention or the sweep brings it back under. Mount commits are never refused.' },
   'flags.vol_fork_grow':      { type: 'boolean', default: true, category: 'flags', description: 'A volume fork is made at the org\'s current per-volume size (volMaxGiB) when its source commit is smaller (vol/grow.ts): the new space is holes, blocks stay shared, and the guest grows its ext4 on the next writable mount. Off: a fork keeps its source commit\'s size, as before. Never shrinks; root-volume forks are never grown.' },
   'vol.max_tags':             { type: 'number', default: 100, min: 1, max: 100000, category: 'volumes', description: 'Tags per volume. Each tag pins its commit (and its blocks) forever.' },
@@ -1102,7 +1118,10 @@ export const REGISTRY: Record<string, CfgDef> = {
   'placement.start_admission_slots_saturated': { type: 'number', default: 2, min: 1, max: 256, category: 'placement', description: 'Concurrent resident starts per host while its measured CPU is at or over overcommit.host_cpu_refuse_pct: the queue keeps making progress instead of refusing.' },
   'placement.start_admission_wait_ms': { type: 'number', default: 30000, min: 0, max: 120000, category: 'placement', description: 'Longest a resident /start waits for a start slot before it is relocated (when eligible) or answered 503 + Retry-After. Capped by the call\'s wait_timeout_ms.' },
   'placement.start_admission_max_queue': { type: 'number', default: 64, min: 1, max: 4096, category: 'placement', description: 'Waiters per host beyond which a resident /start is answered 503 + Retry-After at once (bounded queue).' },
+  'placement.volume_affinity_ram_line_pct': { type: 'number', default: 100, min: 0, max: 150, category: 'placement', description: 'A create\'s volume locality (scheduler.ts: prefer the hosts that hold its volumes\' blocks) holds only while the preferred host\'s allocated RAM after this placement stays at or under this % of its RAW RAM. Above it the create goes to the free-RAM lottery like any other, which leaves the band between raw RAM and the overcommit ratio to the host\'s own resident restarts: a box with a private volume mount can only restart where it lives. Prod 2026-10-31: one org\'s creates all mounted one drive, packed one host to 473 of 490 GiB allocatable, and its stopped boxes\' restarts answered 118 503s in 2 min. 150 = the old behaviour (locality up to the ratio); 0 = no volume locality.' },
   'placement.prefer_polling_hosts': { type: 'boolean', default: false, category: 'placement', description: 'In new-placement, break ties toward a host that is RIGHT NOW holding an open command long-poll (commandWake waiter registry), ranked below the locality keys and above the queue-depth/RAM lottery. A create\'s post-commit wakeHost() only lands if its chosen host has an armed waiter; a host mid-execution of a heavy byte-mover (backup) is between polls, misses the wake, and the create waits a whole poll window (prod 2026-10-14: create pickup p50 0.7s but p90 10.6s / max 74s — the tail is creates whose host was not polling, NOT advisory-lock serialization, which a dev burst measures at ~10ms/tx). Steers creates to hosts that will claim them immediately. A reorder only, never a filter: no host is excluded, so it cannot empty the fleet; a no-op when all or no hosts are polling. Read per-call so it retunes live like ram_alloc_ratio; default OFF.' },
+  'db.zombie_reaper_enabled': { type: 'boolean', default: true, category: 'flags', description: 'The control plane terminates its own database backends stranded mid-statement: active / ClientRead for over 60 s (db/zombieBackends.ts). postgres.js sends an unprepared parameterized statement as Parse + Describe + Flush, so a lost second half leaves the backend waiting forever while it holds the locks parsing took, and Postgres never ends it (statement_timeout is ignored while it waits for client input). Prod 2026-10-31: one such backend held ACCESS SHARE on hosts for 15 min, a deploy ALTER queued behind it, and every hosts query queued behind the ALTER (612 user 503s). Read per pass, so OFF stops it without a restart.' },
+  'db.zombie_reap_idle_in_tx': { type: 'boolean', default: false, category: 'flags', description: 'Also TERMINATE the control plane\'s backends idle inside a transaction for over 120 s. OFF (default) reports them ([db.zombie] would terminate, Sentry) without terminating: a path that opens a transaction and awaits S3, HTTP or a host command before COMMIT would be cut mid-operation, so read a day of reports before turning this on.' },
   'placement.reserve_before_spawn_tx': { type: 'boolean', default: false, category: 'placement', description: 'PERF: reserve the create\'s host capacity in its own short statement BEFORE the spawn transaction, instead of inside it. Inside, schedule()\'s UPDATE hosts holds the chosen host\'s row lock until COMMIT, so every create placed on that host waits for the one ahead of it to finish its writes and commit; prod 2026-10-28 [create-timing]: schedule p50 519 ms / p90 3.7 s on the one-host fast pool (74-114 ms elsewhere). Reserved first, the lock lasts one statement; the reservation is released if the create does not commit, and the reconciler\'s every-cycle recompute reclaims one a crash leaks. Only the unpinned path (no worker, template not host-pinned); pinned creates are unchanged. OFF (default) = current behaviour.' },
 };
 
@@ -1195,9 +1214,11 @@ export const K = {
   VOL_TEMP_TTL_S:   'vol.temp_ttl_s',
   VOL_INTENT_LEASE_S: 'vol.intent_lease_s',
   VOL_GC_TRASH_HOURS: 'vol.gc_trash_hours',
+  VOL_BLOCK_SWEEP_PAUSED: 'vol.gc.block_sweep_paused',
   VOL_SUBDIR_MAX_BYTES: 'vol.subdir_max_bytes',
   VOL_SUBIMAGE_SETTLE_MS: 'vol.subimage_settle_ms',
   VOL_SUBIMAGE_FALLBACK_MAX_AGE_S: 'vol.subimage_fallback_max_age_s',
+  VOL_SUBIMAGE_FAILED_FALLBACK: 'vol.subimage_failed_fallback',
   VOL_STORED_BYTES_FACTOR: 'vol.stored_bytes_factor',
   VOL_MAX_TAGS:     'vol.max_tags',
   VOL_FORK_GROW:    'flags.vol_fork_grow',
@@ -1208,6 +1229,7 @@ export const K = {
   USAGE_EXPORT_DELIVERY_ENABLED: 'flags.usage_export_delivery_enabled',
   USAGE_EXPORT_MAX_BACKLOG:      'limits.usage_export_max_backlog',
   USAGE_EXPORT_BATCH_SIZE:       'limits.usage_export_batch_size',
+  DB_WARM_ON_OPEN:               'limits.db_warm_on_open',
   USAGE_EXPORT_RECONCILE_ENABLED: 'flags.usage_export_reconcile_enabled',
   USAGE_EXPORT_BACKLOG_SAMPLE_SECONDS: 'limits.usage_export_backlog_sample_seconds',
   USAGE_EXPORT_CONCURRENCY:      'limits.usage_export_concurrency',
@@ -1249,6 +1271,8 @@ export const K = {
   MIN_DISK_GB:           'limits.min_disk_gb',
   ORG_MAX_APPS:     'limits.org_max_apps',
   SPAWN_ORG_RATE_PER_S: 'limits.spawn_org_rate_per_s',
+  VOL_WRITE_GLOBAL_SLOTS: 'limits.vol_write_global_slots',
+  VOL_FILE_ORG_RATE: 'limits.vol_file_org_rate',
   SPAWN_ORG_BURST:      'limits.spawn_org_burst',
   SPAWN_SKIP_LOCK_UNLIMITED_ORGS: 'limits.spawn_skip_lock_unlimited_orgs',
   ORG_OVERRIDES:    'limits.org_overrides',
@@ -1290,7 +1314,10 @@ export const K = {
   WARM_SPARE_HOSTS: 'placement.warm_spare_hosts',
   UNARCHIVE_HOME_SPILL_MAX: 'placement.unarchive_home_spill_max',
   PREFER_POLLING_HOSTS: 'placement.prefer_polling_hosts',
+  VOLUME_AFFINITY_RAM_LINE_PCT: 'placement.volume_affinity_ram_line_pct',
   SPAWN_RESERVE_BEFORE_TX: 'placement.reserve_before_spawn_tx',
+  DB_ZOMBIE_REAPER_ENABLED: 'db.zombie_reaper_enabled',
+  DB_ZOMBIE_REAP_IDLE_IN_TX: 'db.zombie_reap_idle_in_tx',
   START_RELOCATE_ON_CAPACITY: 'placement.start_relocate_on_capacity',
   START_ADMISSION_QUEUE: 'placement.start_admission_queue',
   START_ADMISSION_SLOTS: 'placement.start_admission_slots',

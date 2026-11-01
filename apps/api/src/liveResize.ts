@@ -310,15 +310,22 @@ export type ResizeLimits = { minCpu?: number; minRamMb?: number; maxCpu?: number
  * reported, reported before this boot started, or stale. The /resize itself
  * stays the authority: it re-reads the VM.
  */
-export function liveResizeView(row: { state?: string; cpu?: number; ramMb?: number; metadata?: unknown }, now = Date.now(), limits: ResizeLimits = {}): LiveResizeView | null {
+export function liveResizeView(row: { state?: string; cpu?: number; ramMb?: number; hostId?: string | null; billableSince?: Date | string | null; metadata?: unknown }, now = Date.now(), limits: ResizeLimits = {}): LiveResizeView | null {
   if (row?.state !== 'running') return null;
   const m = (row.metadata ?? {}) as any;
   const r = m.liveResizeRange;
   if (!r || typeof r !== 'object') return null;
   const at = Date.parse(String(r.at ?? ''));
   if (!Number.isFinite(at) || now - at > LIVE_RANGE_FRESH_MS) return null;
-  const started = Date.parse(String(m?.last_start?.at ?? ''));
-  if (Number.isFinite(started) && at < started) return null;
+  // A report from an earlier boot is not this one's: another host, or older
+  // than this boot's start (a root-volume box's start writes no last_start;
+  // billable_since is stamped on every transition to running). Seen on prod:
+  // right after a box moved hosts, the old host's range showed for up to 30 s.
+  if (r.hostId && row.hostId && r.hostId !== row.hostId) return null;
+  for (const t of [m?.last_start?.at, row.billableSince]) {
+    const started = t ? Date.parse(String(t instanceof Date ? t.toISOString() : t)) : NaN;
+    if (Number.isFinite(started) && at < started) return null;
+  }
   const maxCpu = Number(r.maxCpu), minRam = Number(r.minRamMb), maxRam = Number(r.maxRamMb);
   if (![maxCpu, minRam, maxRam].every((n) => Number.isFinite(n) && n > 0)) return null;
   const cpu = Number(row.cpu ?? 0), ram = Number(row.ramMb ?? 0);

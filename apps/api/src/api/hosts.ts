@@ -2275,7 +2275,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              -- The VM's live-resize range (liveResize.ts liveResizeView), stamped
              -- so a range from an earlier boot is never shown for this one.
              || (CASE WHEN v.lr IS NOT NULL THEN jsonb_build_object('liveResizeRange',
-                   v.lr || jsonb_build_object('at', ${statsAt}::text)) ELSE '{}'::jsonb END)
+                   v.lr || jsonb_build_object('at', ${statsAt}::text, 'hostId', ${id}::text)) ELSE '{}'::jsonb END)
           FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem, mem_limit, agent, runtime_ready, runtime_reason, lr)
          WHERE s.id = v.id AND s.host_id = ${id} AND s.deleted_at IS NULL
       `).catch((e: any) => console.warn(`[heartbeat] sandbox-stats write failed: ${e?.message ?? e}`));

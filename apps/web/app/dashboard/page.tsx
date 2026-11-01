@@ -1497,6 +1497,29 @@ function apiErrorSummary(body) {
   return body?.error || body?.message || '';
 }
 
+// A 401 alone does not prove the session is gone. A request that left just
+// before a password change carries the cookie that change revoked: on prod
+// (2026-10-30) a Billing poll landed inside a 2 s change-password and the
+// dashboard dropped a signed-in user to the login gate. Sign out only after any
+// credential change in flight has landed AND /v1/auth/me, sent with the cookie
+// the browser holds now, refuses too. A probe that fails (network, 5xx) is not
+// a sign-out. Concurrent 401s share one probe.
+let credentialChange = null;
+let signedOutProbe = null;
+function trackCredentialChange(p) {
+  credentialChange = p;
+  p.finally(() => { if (credentialChange === p) credentialChange = null; }).catch(() => {});
+  return p;
+}
+function sessionGone(fetchFn = fetch) {
+  signedOutProbe ??= (async () => {
+    try { await credentialChange; } catch {}
+    try { return (await fetchFn(API + '/v1/auth/me', { credentials: 'include' })).status === 401; }
+    catch { return false; }
+  })().finally(() => { signedOutProbe = null; });
+  return signedOutProbe;
+}
+
 // ── API wrapper — cookie-only credentials, no client-stored token. ─
 function useApi(onAuthFail) {
   return useMemo(() => {
@@ -1504,7 +1527,7 @@ function useApi(onAuthFail) {
       const { quiet, ...fetchOpts } = opts;
       const headers = { ...(fetchOpts.headers || {}) };
       const r = await fetch(API + path, { ...fetchOpts, headers, credentials: 'include' });
-      // 401 = not authenticated → session is gone, drop to the login gate.
+      // 401 = not authenticated → the login gate, once sessionGone() confirms it.
       // 403 = authenticated but NOT authorized (e.g. owner/admin-only action on a
       // stale role) → must surface as a normal error/toast, NOT a surprise logout.
       // Falls through to the !r.ok handler below so the server message reaches the caller.
@@ -9258,11 +9281,13 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
       // Better Auth: POST /api/auth/change-password expects camelCase
       // {newPassword, currentPassword, revokeOtherSessions?}. Direct fetch
       // (not via useApi) so we can attach Origin for the CSRF check.
-      const r = await fetch(API + '/api/auth/change-password', {
+      // Revokes this session too and sets a new cookie: 401s from requests
+      // already in flight wait for it (sessionGone) instead of signing out.
+      const r = await trackCredentialChange(fetch(API + '/api/auth/change-password', {
         method: 'POST', credentials: 'include',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ newPassword: pwNew, currentPassword: pwCur, revokeOtherSessions: true }),
-      });
+      }));
       if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.message || ('HTTP ' + r.status)); }
       setPwCur(''); setPwNew(''); setPwMsg('Password updated. Other sessions signed out.');
     } catch (e) { setPwMsg('Failed: ' + String(e?.message || e)); }
@@ -9817,7 +9842,7 @@ function App() {
     return () => { cancelled = true; };
   }, [authedAt]);
 
-  const onAuthFail = useCallback(() => { setSessionAuthed(false); }, []);
+  const onAuthFail = useCallback(() => { sessionGone().then((gone) => { if (gone) setSessionAuthed(false); }); }, []);
   const api = useApi(onAuthFail);
 
   useEffect(() => {

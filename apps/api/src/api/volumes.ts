@@ -22,6 +22,8 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { orgScope, waitForCommand } from './_helpers';
 import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
+import { withVolumeWriteSlot } from '../vol/writeSlots';
+import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
 import {
@@ -199,12 +201,25 @@ async function currentHead(volumeId: string): Promise<string | null> {
 
 // ── /v1/volumes ────────────────────────────────────────────────────────────
 
+// The live per-org lever on the file API (vol/fileRate.ts), before any database work.
+const fileRateGate = async (c: any, next: () => Promise<void>) => {
+  const t = takeVolumeFileToken(c.get('auth').orgId);
+  if (!t.ok) {
+    c.header('Retry-After', String(t.retryAfterS));
+    return err(c, 429, 'rate_limited', `volume file requests for this organization are limited to ${t.rate} per second; retry after ${t.retryAfterS} s`, { retry_after: t.retryAfterS });
+  }
+  return next();
+};
+
 export const volumesRoute = new Hono<Env>()
   .use('*', async (c, next) => {
     const auth = c.get('auth');
     if (!auth || !volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'no such route');
     return next();
   })
+  // One pattern: Hono's `/:v/files/*` also matches `/:v/files`, and a second
+  // `.use('/:v/files')` charged every list call twice.
+  .use('/:v/files/*', fileRateGate)
 
   .post('/', wrap(async (c) => {
     const auth = c.get('auth');
@@ -629,7 +644,7 @@ export const volumesRoute = new Hono<Env>()
     // If-Match: the write lands only while the file is at that version (its
     // read ETag); otherwise 412 and nothing is written.
     const ifMatch = c.req.header('if-match');
-    const r = await writeFile(vol, authorOf(auth), path, body, { overwrite: boolQ(c.req.query('overwrite'), true), mode, contentLength: len, ...(ifMatch !== undefined ? { ifMatch } : {}) });
+    const r = await withVolumeWriteSlot(vol.id, () => writeFile(vol, authorOf(auth), path, body, { overwrite: boolQ(c.req.query('overwrite'), true), mode, contentLength: len, ...(ifMatch !== undefined ? { ifMatch } : {}) }));
     await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id, outcome: r.outcome } });
     const version = r.extra.version ?? r.commit_id;
     if (r.extra.version) c.header('ETag', `"${r.extra.version}"`);
@@ -676,7 +691,7 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
-    const r = await commitUpload(vol, authorOf(auth), c.req.param('uploadId'));
+    const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth), c.req.param('uploadId')));
     await audit(c, 'volume.upload.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: c.req.param('uploadId'), commit_id: r.commit_id, files: r.files } });
     return c.json({ ...withoutExtra(r), files: r.files });
   }))
@@ -687,7 +702,7 @@ export const volumesRoute = new Hono<Env>()
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const b = await jsonObjectBody(c.req, { allowEmpty: false });
-    const r = await mutateFiles(vol, authorOf(auth), [{ op: 'copy', ...copyTarget(b), recursive: boolField(b.recursive, 'recursive'), overwrite: boolField(b.overwrite, 'overwrite') }]);
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'copy', ...copyTarget(b), recursive: boolField(b.recursive, 'recursive'), overwrite: boolField(b.overwrite, 'overwrite') }]));
     await audit(c, 'volume.file.copy', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }))
@@ -696,7 +711,7 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const vol = await loadVolume(c);
     const b = await jsonObjectBody(c.req, { allowEmpty: false });
-    const r = await mutateFiles(vol, authorOf(auth), [{ op: 'move', ...copyTarget(b), overwrite: boolField(b.overwrite, 'overwrite') }]);
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'move', ...copyTarget(b), overwrite: boolField(b.overwrite, 'overwrite') }]));
     await audit(c, 'volume.file.move', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }))
@@ -707,7 +722,7 @@ export const volumesRoute = new Hono<Env>()
     const path = normalizeVolPath(c.req.query('path'));
     if (!path) return err(c, 400, 'bad_request', 'the volume root cannot be removed');
     assertNotLostFound(path);
-    const r = await mutateFiles(vol, authorOf(auth), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]);
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]));
     await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }));

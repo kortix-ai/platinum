@@ -28,6 +28,7 @@ import { sql as sqlExpr } from 'drizzle-orm';
 import { dbControl as db } from './db/client';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { purgeSoftDeletedSandboxes } from './reconciler';
+import { RESTORABLE } from './destruction';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '', tplId = '', hostId = '';
@@ -171,6 +172,55 @@ describe('the 30-day purge and the system-destroyed exemption', () => {
     expect(held, 'the row we just protected must appear in the count').toBeGreaterThan(0);
     await pg!`DELETE FROM sandbox_deletions WHERE sandbox_id = ${id}`;
     await pg!`DELETE FROM sandboxes WHERE id = ${id}`;
+  });
+
+  dbTest('an UNKNOWN exemption purges at 30 days, exactly as the old CASE did', async () => {
+    // A snap-ref generation with every key but no sidecar size makes RESTORABLE
+    // NULL, not false (`snap_refs_sidecar_size > 0` on NULL). The original CASE
+    // sent NULL to its ELSE (30 days). The batched predicate spells the
+    // exemption `IS NOT TRUE`; a plain NOT turns NULL into "keep", which would
+    // hold every half-written generation for 90 days.
+    const id = await tombstoned({ ageDays: 31, cause: 'host-agent: CH process exited', backup: null });
+    await pg!`UPDATE sandboxes
+                 SET snap_refs_descriptor_key = ${`null-exemption/${id}/resume-v2.json`},
+                     snap_refs_generation = 'null-exemption-generation',
+                     snap_refs_bucket = 'null-exemption-fixture',
+                     snap_refs_rootfs_key = ${`null-exemption/${id}/rootfs`},
+                     snap_refs_mem_key = ${`null-exemption/${id}/memory`},
+                     snap_refs_sidecar_key = ${`null-exemption/${id}/sidecar`},
+                     snap_refs_sidecar_size = NULL
+               WHERE id = ${id}`;
+    const [probe] = await db.execute(sqlExpr`
+      SELECT (${RESTORABLE}) IS NULL AS unknown FROM sandboxes WHERE id = ${id}`) as any[];
+    expect(probe.unknown, 'the fixture really is the NULL case').toBe(true);
+    await purgeSoftDeletedSandboxes();
+    expect(await alive(id), 'NULL is not a reason to keep').toBe(false);
+  });
+
+  dbTest('a backlog larger than one batch drains across statements in one pass', async () => {
+    // 2026-10-31: one unbounded DELETE over every soft-deleted row hit the 30 s
+    // statement cap on each pass and purged nothing for ten days. The purge now
+    // takes PURGE_BATCH rows per statement and keeps going while rows remain.
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) ids.push(await tombstoned({ ageDays: 31 + i, cause: null }));
+    const r = await purgeSoftDeletedSandboxes({ batch: 2, budgetMs: 60_000 });
+    for (const id of ids) expect(await alive(id), `${id} is past 30 days`).toBe(false);
+    expect(r.purged).toBeGreaterThanOrEqual(5);
+    expect(r.more, 'drained, nothing left for the next pass').toBe(false);
+  });
+
+  dbTest('the budget bounds a pass — it stops after a full batch and says the backlog continues', async () => {
+    // A pass that cannot finish must stop on its own clock, not the database's:
+    // the database's way of stopping it (statement_timeout) rolls back the work.
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) ids.push(await tombstoned({ ageDays: 31 + i, cause: null }));
+    const first = await purgeSoftDeletedSandboxes({ batch: 2, budgetMs: 0 });
+    expect(first.purged, 'exactly one batch').toBe(2);
+    expect(first.more, 'and it reports what it left behind').toBe(true);
+    const left = (await Promise.all(ids.map(alive))).filter(Boolean).length;
+    expect(left, 'at least the rest of ours is still waiting').toBeGreaterThanOrEqual(3);
+    await purgeSoftDeletedSandboxes();
+    for (const id of ids) expect(await alive(id), 'the next pass picks the backlog up').toBe(false);
   });
 
   dbTest('a row still inside the ordinary 30 days is untouched either way', async () => {
@@ -343,5 +393,66 @@ describe('the ledger the exemption is keyed on', () => {
     const rows = await pg!`SELECT prev_state, had_backup, error_message FROM sandbox_deletions WHERE sandbox_id = ${id}`;
     expect(rows.length, 'the trigger must have recorded this tombstone').toBe(1);
     expect((rows[0] as any).had_backup, 'and frozen that a completed backup existed').toBe(true);
+  });
+});
+
+describe('rows a RESTRICT reference holds', () => {
+  dbTest('a sandbox a JuiceFS lifecycle record still references is skipped, and the rest of its batch purges', async () => {
+    // Prod 2026-10-31, the first pass after #2384: 27 overdue sandboxes had
+    // volume_attachments that a juicefs_volume_operations row references ON
+    // DELETE RESTRICT. Oldest first put them in every first batch, so every
+    // batch failed and nothing purged. The record is durable on purpose; the
+    // purge leaves it, and its sandbox, alone.
+    const held = await tombstoned({ ageDays: 400, cause: null });
+    const others = [await tombstoned({ ageDays: 399, cause: null }), await tombstoned({ ageDays: 398, cause: null })];
+    const tag = `${process.pid}_${Date.now().toString(36)}`;
+    const vol = `vol_purge_${tag}`, att = `va_purge_${tag}`, op = `jvo_purge_${tag}`;
+    await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+                gateway_host_id, vol_format, commit_seq, mount_path)
+              VALUES (${vol}, ${orgId}, ${vol}, 'shared', 'juicefs', 'volume', 'available', 1, 1073741824, ${'f'.repeat(64)},
+                ${hostId}, NULL, 1, '/')`;
+    await pg!`INSERT INTO volume_attachments (id, volume_id, sandbox_id, mount_path, driver)
+              VALUES (${att}, ${vol}, ${held}, '/mnt/purge', 'juicefs')`;
+    await pg!`INSERT INTO juicefs_volume_operations (id, org_id, volume_id, attachment_id, kind, idempotency_key, request_hash)
+              VALUES (${op}, ${orgId}, ${vol}, ${att}, 'attach', ${op}, ${'a'.repeat(64)})`;
+    try {
+      const warns: string[] = [];
+      const warn = console.warn;
+      console.warn = (...a: any[]) => { warns.push(a.join(' ')); };
+      let r: Awaited<ReturnType<typeof purgeSoftDeletedSandboxes>>;
+      try { r = await purgeSoftDeletedSandboxes({ batch: 2, budgetMs: 60_000 }); } finally { console.warn = warn; }
+      // Excluded up front by PURGE_RESTRICTED, not found by failing a batch:
+      // the fallback is for holders nobody has named yet, and it costs a
+      // failed statement plus a row-by-row retry on every pass.
+      expect(warns.filter((w) => w.includes(held)), 'a known holder never reaches the fallback').toEqual([]);
+      expect(await alive(held), 'a RESTRICT record holds it').toBe(true);
+      for (const id of others) expect(await alive(id), `${id} is not held by anything`).toBe(false);
+      expect(r.restricted, 'and the held row is counted, not silent').toBeGreaterThanOrEqual(1);
+    } finally {
+      await pg!`DELETE FROM juicefs_volume_operations WHERE id = ${op}`;
+      await pg!`DELETE FROM volume_attachments WHERE id = ${att}`;
+      await pg!`DELETE FROM volumes WHERE id = ${vol}`;
+    }
+  });
+
+  dbTest('a RESTRICT holder the purge does not know about costs only its own row', async () => {
+    // The next RESTRICT reference someone adds must not stall the purge the way
+    // the JuiceFS one did. A failed batch is retried row by row; the held row is
+    // skipped for the rest of the pass and named in the log.
+    const table = `purge_holder_${process.pid}_${Date.now().toString(36)}`;
+    await pg!.unsafe(`CREATE TABLE ${table} (sandbox_id text REFERENCES sandboxes(id) ON DELETE RESTRICT)`);
+    try {
+      const held = await tombstoned({ ageDays: 401, cause: null });
+      const others: string[] = [];
+      for (let i = 0; i < 3; i++) others.push(await tombstoned({ ageDays: 400 - i, cause: null }));
+      await pg!.unsafe(`INSERT INTO ${table} VALUES ($1)`, [held]);
+      const r = await purgeSoftDeletedSandboxes({ batch: 2, budgetMs: 60_000 });
+      expect(await alive(held)).toBe(true);
+      for (const id of others) expect(await alive(id), `${id} was in a batch with the held row, or after it`).toBe(false);
+      expect(r.restricted).toBeGreaterThanOrEqual(1);
+      await pg!.unsafe(`DELETE FROM ${table}`);
+    } finally {
+      await pg!.unsafe(`DROP TABLE IF EXISTS ${table}`);
+    }
   });
 });

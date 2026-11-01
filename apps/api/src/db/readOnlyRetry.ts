@@ -64,7 +64,18 @@ export const readOnlyRetryStats = { retries: 0, recovered: 0, exhausted: 0 };
 // hour, almost all under GET /v1/sandboxes and GET /v1/sandboxes/:id. Each was a
 // 503 to a customer for a read the next connection answers at once. A write
 // stays unretried: the server may have committed it before the socket died, and
-// the caller cannot tell. So does a transaction, which can die inside COMMIT.
+// the caller cannot tell. So does a transaction, which can die inside COMMIT —
+// unless it cannot have written anything:
+//
+//   - its BEGIN died, so its body never ran;
+//   - it is READ ONLY: declared in begin()'s options, or (drizzle's
+//     db.transaction(fn, { accessMode: 'read only' })) as the body's first
+//     statement. PostgreSQL then refuses every write inside it, so a re-run
+//     can only re-read.
+//
+// Prod, 2026-10-31: GET /v1/sandboxes?paginated=true (the CLI's and the Python
+// SDK's list) reads its page and count in one read-only snapshot, and each of
+// its drops answered the customer 503 in 7-30 ms.
 export const DROP_ATTEMPTS = 3;
 const DROP_BACKOFF_MS = [25, 100];
 export const droppedReadRetryStats = { retries: 0, recovered: 0 };
@@ -316,6 +327,34 @@ function retryingQuery(make: () => any, what: StatementLabel, text?: () => strin
   return q;
 }
 
+const READ_ONLY_TX = /\bread\s+only\b/i;
+
+/**
+ * The transaction's client, watched for its FIRST statement only: when that is
+ * `set transaction ... read only` (how drizzle applies accessMode), every
+ * statement after it runs read-only. Anything else first, and the transaction
+ * stays write-capable. The watch never touches the statements themselves.
+ */
+function watchFirstStatement(tx: any, onReadOnly: () => void): any {
+  let seen = false;
+  const look = (text: string) => {
+    if (seen) return;
+    seen = true;
+    if (/^\s*set\s+transaction\b/i.test(text) && READ_ONLY_TX.test(text)) onReadOnly();
+  };
+  return new Proxy(tx, {
+    apply(target, thisArg, args) {
+      const [strings] = args;
+      if (strings && Array.isArray((strings as any).raw)) look((strings as any).raw.join(' '));
+      return Reflect.apply(target, thisArg, args);
+    },
+    get(target, prop, recv) {
+      if (prop === 'unsafe') return (...a: any[]) => { look(String(a[0] ?? '')); return target.unsafe(...a); };
+      return Reflect.get(target, prop, recv);
+    },
+  });
+}
+
 /**
  * Wrap a postgres.js client so every statement it issues survives a read-only
  * backend. Returns a proxy; the original is untouched, so postgres.js internals
@@ -371,11 +410,22 @@ export function withReadOnlyRetry<T extends Sql<any>>(client: T): T {
           // postgres.js reserves a connection and sends BEGIN before it calls
           // the callback, so "not entered" is exactly "BEGIN failed": the
           // only point at which a connect timeout, or a drop before the
-          // statement ran, is safe to retry here.
+          // statement ran, is safe to retry here. A drop is retried when the
+          // body never ran or the transaction is READ ONLY (DROP_ATTEMPTS).
           let entered = false;
-          const body = (...a: any[]) => { entered = true; return fn(...a); };
-          const call = () => { entered = false; return (target as any).begin(...args.slice(0, -1), body); };
-          return retrying(call, 'transaction', undefined, () => !entered);
+          const declared = args.length > 1 && READ_ONLY_TX.test(String(args[0]));
+          let readOnly = declared;
+          const body = (tx: any, ...a: any[]) => {
+            entered = true;
+            return fn(declared ? tx : watchFirstStatement(tx, () => { readOnly = true; }), ...a);
+          };
+          const call = () => {
+            entered = false;
+            readOnly = declared;
+            return (target as any).begin(...args.slice(0, -1), body);
+          };
+          return retrying(call, () => (readOnly ? 'read-only transaction' : 'transaction'),
+            () => readOnly || !entered, () => !entered);
         };
       }
       return Reflect.get(target, prop, recv);

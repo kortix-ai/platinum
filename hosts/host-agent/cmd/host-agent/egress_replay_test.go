@@ -146,6 +146,13 @@ func TestTapCreatingPathsApplyThePolicyBeforeTheGuestCanReachTheNetwork(t *testi
 		}
 		take := strings.Index(fn, "if egress != nil {")
 		apply := strings.Index(fn, "applyEgressPolicyToTap(sandboxID,")
+		// prepareTapNetwork takes the policy and applies it before it returns
+		// (TestPrepareTapNetwork*); the call itself is then the guard and the apply.
+		if prep := strings.Index(fn, "prepareTapNetwork(sandboxID,"); prep >= 0 {
+			if call := fn[prep:]; strings.Contains(call[:strings.Index(call, ")")], ", egress,") {
+				take, apply = prep, prep
+			}
+		}
 		if take < 0 || apply < 0 {
 			t.Errorf("%s %s creates a TAP but never applies the policy it was handed (guard=%d apply=%d)",
 				tc.file, tc.decl, take, apply)
@@ -175,9 +182,22 @@ func TestPolicyApplyFailureFailsTheBoot(t *testing.T) {
 	// The function itself lives in egress.go, so every hit in these three files
 	// is a call site.
 	for _, file := range []string{"main.go", "pause.go", "snapshot.go"} {
-		calls := strings.Split(srcOf(t, file), "applyEgressPolicyToTap(")[1:]
-		if len(calls) == 0 {
-			t.Errorf("%s: no applyEgressPolicyToTap call site found — did a boot path lose its policy apply?", file)
+		src := srcOf(t, file)
+		calls := strings.Split(src, "applyEgressPolicyToTap(")[1:]
+		// prepareTapNetwork applies the policy and tears the TAP down itself when
+		// it fails (checked below); its call sites must still abort the boot.
+		preps := strings.Split(src, "prepareTapNetwork(")[1:]
+		if len(calls) == 0 && len(preps) == 0 {
+			t.Errorf("%s: no applyEgressPolicyToTap or prepareTapNetwork call site found — did a boot path lose its policy apply?", file)
+		}
+		for _, c := range preps {
+			block := c
+			if len(block) > 400 {
+				block = block[:400]
+			}
+			if !strings.Contains(block, "policyErr") || !strings.Contains(block, "return") {
+				t.Errorf("%s: a failed egress apply must abort the boot, not continue with an unfiltered guest:\n%s", file, block)
+			}
 		}
 		for _, c := range calls {
 			block := c
@@ -191,6 +211,10 @@ func TestPolicyApplyFailureFailsTheBoot(t *testing.T) {
 				t.Errorf("%s: a failed egress apply must tear the half-configured VM/TAP down:\n%s", file, block)
 			}
 		}
+	}
+	prep := funcBody(t, srcOf(t, "network.go"), "func prepareTapNetwork(")
+	if !strings.Contains(prep, "if linkErr != nil || policyErr != nil {\n\t\ttapNet.teardown(tap)") {
+		t.Error("prepareTapNetwork must tear the half-configured TAP down when the policy (or the link) fails")
 	}
 }
 

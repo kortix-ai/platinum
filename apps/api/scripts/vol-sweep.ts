@@ -13,7 +13,7 @@
 // exits at once. SIGTERM (a stop, a reboot) stops the run at its next
 // progress check, saves it and lets the lease go, as a control plane's
 // shutdown does.
-import { loadConfig } from '../src/config';
+import { loadConfig, startConfigRefresh } from '../src/config';
 import { runBlockSweepIfDue, stopBlockSweep } from '../src/vol/gc';
 // Imported lazily on the sweep's path: loaded now, before a deploy can
 // replace the tree under a run that lasts days.
@@ -35,6 +35,9 @@ process.on('SIGINT', () => onSignal('SIGINT'));
 
 try {
   await loadConfig();
+  // Kept fresh for the run's days: vol.gc.block_sweep_paused is read live and
+  // must stop this run as it stops an in-process one.
+  startConfigRefresh();
   const t0 = Date.now();
   const out = await runBlockSweepIfDue();
   if (out === null) process.exit(0);

@@ -21,6 +21,14 @@ import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack'
 import { clearSubCurrent, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
 import { ChunkClaimBody, ChunkStoredBody, chunksStored, claimChunks } from './chunks';
+import { withVolumeWriteSlot } from './writeSlots';
+
+// A host's head long-poll (up to 30 s) is woken in-process by notifyVol the
+// moment this CP moves the head; the backstop only covers a write another CP
+// made (a blue-green overlap, the other region). At waitUntil's 500 ms default
+// every open poll re-ran its DB reads twice a second: prod 2026-10-30, hundreds
+// open at once while one volume's row-lock convoy starved the pool.
+const HOST_HEAD_BACKSTOP_MS = 2_000;
 
 export type HostReply = { status: number; body: Record<string, unknown> };
 const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
@@ -332,7 +340,13 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       return { status: 409, body: { error: 'this commit must carry its file index', code: 'index_required' } };
     }
     const meta = verifyInlineMeta(b.meta, b);
-    const r = await withRetry(() => submitCommit({
+    // Per-volume slots like the /v1 file writers' (writeSlots.ts): a submit
+    // ends on the volume row lock, and past the cap it waits here, in memory,
+    // instead of holding a pooled connection in the lock queue. Prod
+    // 2026-10-30: host submits sat 30 s in that queue and came back 503.
+    // A pool of their own (`host:` key): a /v1 writer holds its slot across a
+    // gateway call, so a host submit must never queue behind one.
+    const r = await withVolumeWriteSlot(`host:${b.volumeId}`, () => withRetry(() => submitCommit({
       volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
       mountId: b.mountId ?? null, sandboxId: auth.kind === 'mount' ? auth.mount.sandboxId : null, subPath,
       imageSha: b.imageSha, indexSha: noIndex ? null : b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
@@ -341,7 +355,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
       pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
       generation: b.generation ?? null, foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
-    }), SUBMIT_RETRY);
+    }), SUBMIT_RETRY));
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
     if (r.mergeJobId) body.mergeJobId = r.mergeJobId;
@@ -739,7 +753,7 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       const st = await waitUntil(headKey(row.v.id), waitMs, async () => {
         const s = await mergeJobState(q.afterJob!);
         return s && s.state !== 'pending' ? s : null;
-      });
+      }, HOST_HEAD_BACKSTOP_MS);
       if (!st) out.jobState = 'pending';
       else {
         out.jobState = st.state;
@@ -760,7 +774,7 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       // as deleted by head. Wait for the mount's own merges to land.
       // null keeps waiting: waitUntil returns any other value at once, so a
       // bare `false` for "still pending" ended the wait on its first read.
-      const settled = await waitUntil(headKey(row.v.id), waitMs, async () => ((await mountMergePending(mountId)) ? null : true));
+      const settled = await waitUntil(headKey(row.v.id), waitMs, async () => ((await mountMergePending(mountId)) ? null : true), HOST_HEAD_BACKSTOP_MS);
       if (!settled) out.unsettled = true;
     }
     if (row.m.pinnedCommitId) {
@@ -777,7 +791,21 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
     if (!vol || !head) return { status: 404, body: { error: 'volume has no head', code: 'volume_not_found' } };
     if (row.m.subPath) {
       const derived = await ensureSubimage(vol, head, row.m.subPath, Math.max(1_000, deadline - Date.now()));
-      if (!derived) return { status: 503, body: { error: 'the sub_path image of the head is still being derived', code: 'unavailable', retryable: true, retry_after: 2 } };
+      if (!derived) {
+        // A merge-job wait asks for the job's outcome, not the head's files:
+        // vold takes a finished job's head commit id from this answer and its
+        // image only when one is given (internal/vold/commit.go waitJobs). So
+        // answer it now, with no image, instead of holding the caller until the
+        // sub_path image is derived. That caller is a mount's last commit, and a
+        // restore's reopen of the mount waits behind it (vold quiesce): prod
+        // 2026-10-30, Kortix sub_path mounts resumed in 6-70 s while their head
+        // derived. Every other read still waits for the derived image.
+        if (q.afterJob && out.jobState && out.jobState !== 'pending') {
+          out.head = { commitId: head.id, imageSha: '', indexSha: '', sizeBytes: 0, subPath: row.m.subPath };
+          return ok(out);
+        }
+        return { status: 503, body: { error: 'the sub_path image of the head is still being derived', code: 'unavailable', retryable: true, retry_after: 2 } };
+      }
       out.head = derived;
     } else {
       out.head = refOf(head);

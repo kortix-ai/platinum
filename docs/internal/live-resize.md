@@ -260,6 +260,13 @@ Resize (16 GiB box, a PTY shell and a 1 GiB process running):
   2.8 s, down to the 4 GiB floor 5.6 s, back up 2.6 s). The admin
   `hosts.json` allocation figures did not move on prod during the run (they
   did on dev); not explained yet.
+- [x] A PTXP box on the prod canary after the fix (template `pt-experience-4`,
+  guest agent from 2026-10-24, Kortix org, 4c/16g, 2026-10-30): booted with
+  16 GiB at ready and `virtio_mem` bound through the exec fallback; live 8c/32g
+  in 5.5 s, down to 2c/4g (the floor) in 8.6 s, back to 16g in 5.6 s, `nproc`
+  and `MemTotal` following each time; 48g refused with the reason (above this
+  boot's 32 GiB ceiling, 8x a 4 GiB floor). Exec-driven resizes are slower
+  than a current agent's (2.6-5.6 s vs 0.9-4 s on dev).
 
 Not covered (root mode has none of these paths): memory-snapshot stop/restore,
 cross-host migration and S3 snapshot push, fork/clone and user snapshots of a

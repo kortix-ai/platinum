@@ -61,9 +61,19 @@ const isDoomed = (s: string) => s === 'deleted' || /fail|error/i.test(String(s |
 
 // Poll a sandbox until it reaches `state` (or a terminal-failure state), or the
 // deadline elapses. The killer feature for a sandbox CLI.
-async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number): Promise<any> {
+//
+// The first look is immediate and the next ones come quickly, backing off to
+// 1.5 s: a create or resume lands in ~0.2-0.6 s, and a fixed 1.5 s step answered
+// every wait ~0.75 s late on average (prod 2026-10-31: running 0.49 s after the
+// create, seen by the CLI at 1.83 s).
+export const WAIT_POLL_START_MS = 150;
+export const WAIT_POLL_MAX_MS = 1500;
+export const nextWaitPoll = (ms: number) => Math.min(WAIT_POLL_MAX_MS, Math.round(ms * 1.6));
+export async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number,
+  sleep: (ms: number) => Promise<unknown> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<any> {
   const deadline = Date.now() + timeoutMs;
   const sp = spinner(`waiting for ${id} → ${state}`);
+  let step = WAIT_POLL_START_MS;
   try {
     for (;;) {
       const sb = await ctx.client.get(`/v1/sandboxes/${id}`);
@@ -71,9 +81,18 @@ async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number): 
       if (isDoomed(sb.state)) throw new CliError(`sandbox ${id} → ${sb.state}${sb.errorMessage ? `: ${sb.errorMessage}` : ''} (waiting for ${state})`, 'check `pt sandbox get` — the host may be unhealthy');
       if (Date.now() > deadline) throw new CliError(`timed out waiting for ${id} → ${state} (last: ${sb.state})`, 'raise --timeout, or check `pt sandbox get`');
       sp.update(`waiting for ${id} → ${state}  (now ${sb.state})`);
-      await new Promise((r) => setTimeout(r, 1500));
+      await sleep(step);
+      step = nextWaitPoll(step);
     }
   } finally { sp.stop(); }
+}
+
+// `create` waits on the server (the same event-driven wait the SDK uses), not by
+// polling: the reply comes the moment the sandbox is running. A wait that runs
+// out answers with the sandbox still starting, and waitFor takes over.
+export function createWaitQuery(args: { 'no-wait'?: unknown; timeout?: unknown }): Record<string, string | number> | undefined {
+  if (noWait(args as any)) return undefined;
+  return { wait_for_state: 'running', wait_timeout_ms: Math.min(Number(args.timeout || 120) * 1000, 180_000) };
 }
 
 const list = defineCommand({
@@ -235,7 +254,7 @@ const create = defineCommand({
     const sp = spinner('creating sandbox');
     let sb;
     try {
-      sb = await ctx.client.post('/v1/sandboxes', body);
+      sb = await ctx.client.post('/v1/sandboxes', body, createWaitQuery(args));
     } catch (e: any) {
       sp.stop();
       // If the template was the problem, show what actually exists in this org.
