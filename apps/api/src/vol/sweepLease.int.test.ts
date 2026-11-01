@@ -12,6 +12,7 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeOrg } from '../test/factories';
+import { Hono } from 'hono';
 
 const store = new Map<string, Uint8Array>();
 const OLD = Math.floor(Date.now() / 1000) * 1000 - 100 * 3_600_000;
@@ -219,3 +220,55 @@ dbTest('a renewal that lands after its run released the lease cannot bring it ba
     await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
   }
 });
+
+// An operator's one-org run (POST /internal/admin/vol/gc/run with org_id)
+// ran beside the real run without its lease, and at a future clock (now_ms)
+// it saved a progress row over the real run's finished shards (prod: 96 of
+// 256) that every later real run refused to resume, and recorded swept_at in
+// the future. It now takes the lease, and a future-clock run is detached.
+dbTest('an admin one-org run waits for the sweep lease, and a future-clock one leaves the real run\'s progress and bill alone', async () => {
+  const { adminRoute } = await import('../api/admin');
+  const { resetBlockSweepStopForTests, setSweepLeaseForTests } = await import('./gc');
+  resetBlockSweepStopForTests();
+  setSweepLeaseForTests({ leaseS: 900, tickMs: 60_000 });
+  const app = new Hono<{ Variables: { auth: any } }>();
+  app.use('*', async (c, next) => { c.set('auth', { role: 'admin', orgId: org, userId: 'usr_sweeplease', apiKeyId: 'key_sweeplease' }); await next(); });
+  app.route('/a', adminRoute);
+  const gcRun = (body: object) => app.request('/a/vol/gc/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const key = `vol.gc.block_sweep.org.${org}`;
+  const row = async () => (await pg`SELECT value::text AS v, updated_at::text AS at FROM region_state WHERE key = ${key}`)[0] ?? null;
+  const swept = async () => (await pg`SELECT swept_at::text AS s, unique_bytes::text AS b FROM volumes WHERE id = ${vol}`)[0];
+
+  // The real run's progress for this org: 96 of 256 shards at its own clock.
+  const real = { now: Date.now() - 3_600_000, savedAt: Date.now() - 60_000, shards: 256, done: Array.from({ length: 96 }, (_, i) => i), bill: {}, counters: { live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } };
+  await pg`INSERT INTO region_state (key, value, updated_by) VALUES (${key}, ${pg.json(real)}, 'test')
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+  try {
+    // While a run holds the lease: refused.
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+    await pg`INSERT INTO leader_lease (scope, holder, acquired_at, renewed_at, expires_at) VALUES ('vol-block-sweep', 'the-real-run', now(), now(), now() + interval '1 hour')`;
+    const busy = await gcRun({ org_id: org, retention: false });
+    expect(busy.status).toBe(409);
+    expect((await pg`SELECT holder FROM leader_lease WHERE scope = 'vol-block-sweep'`)[0]?.holder).toBe('the-real-run');
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+
+    // Free, five days ahead: it sweeps, but the real run's row and the bill are untouched.
+    const before = await row();
+    const bill = await swept();
+    store.set(ok('blocks', sha('garbage')), new Uint8Array(100));
+    const res = await gcRun({ org_id: org, retention: false, now_ms: Date.now() + 5 * 86_400_000 });
+    expect(res.status).toBe(200);
+    const out = await res.json() as { sweeps: Array<{ ran: boolean; reason?: string }> };
+    expect(out.sweeps[0]!.reason).toBeUndefined();
+    expect(out.sweeps[0]!.ran).toBe(true);
+    expect(await row()).toEqual(before);
+    expect(await swept()).toEqual(bill);
+    // A real sweep for all that (the rig's trash cycle still works).
+    expect(store.has(ok('blocks', sha('garbage')))).toBe(false);
+    expect(store.has(ok('blocks', sha('b0')))).toBe(true);
+    expect(await pg`SELECT holder FROM leader_lease WHERE scope = 'vol-block-sweep'`).toHaveLength(0);
+  } finally {
+    await pg`DELETE FROM region_state WHERE key = ${key}`;
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+  }
+}, 60_000);

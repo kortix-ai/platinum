@@ -2468,7 +2468,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs } = body.data;
     const gc = await import('../vol/gc');
     const retained = retention && !dryRun ? await gc.runRetention(nowMs ?? Date.now()) : null;
-    const sweeps = orgId ? [await gc.sweepOrg(orgId, { dryRun, now: nowMs })] : await gc.runBlockSweep({ dryRun });
+    // One org: under the sweep lease, never beside the real run (gc.ts sweepOrgHoldingLease).
+    const one = orgId ? await gc.sweepOrgHoldingLease(orgId, { dryRun, now: nowMs }) : null;
+    if (orgId && !one) return c.json({ error: 'block sweep running: try again when it ends', code: 'conflict', retention: retained }, 409);
+    const sweeps = one ? [one] : await gc.runBlockSweep({ dryRun });
     const auth = c.get('auth');
     await auditRaw({
       orgId: orgId ?? null, apiKeyId: auth?.apiKeyId ?? null,
@@ -2496,7 +2499,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const orgId = body.data.org_id ?? auth?.orgId;
     if (!orgId) return c.json({ error: 'org_id required', code: 'bad_request' }, 400);
     const { resolveVolume, volumeFormat } = await import('../vol/service');
-    const sweep = body.data.sweep ? await (await import('../vol/gc')).sweepOrg(orgId) : null;
+    const sweep = body.data.sweep ? await (await import('../vol/gc')).sweepOrgHoldingLease(orgId) : null;
+    if (body.data.sweep && !sweep) return c.json({ error: 'block sweep running: try again when it ends', code: 'conflict' }, 409);
     const out: Array<Record<string, unknown>> = [];
     for (const name of body.data.volumes) {
       const v = await resolveVolume(orgId, name);

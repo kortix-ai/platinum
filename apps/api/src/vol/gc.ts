@@ -804,13 +804,21 @@ const reachKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.c
  * the next run to resume from, and leaves swept_bytes and the bill untouched.
  * `sliceMs` after its walk it stops between passes (paused) and the next call resumes.
  */
-export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: number; shards?: number; shardsPerPass?: number; alive?: () => void; sliceMs?: number } = {}): Promise<OrgSweepResult> {
+export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: number; shards?: number; shardsPerPass?: number; alive?: () => void; sliceMs?: number; detached?: boolean } = {}): Promise<OrgSweepResult> {
   const now = opts.now ?? Date.now();
   const res: OrgSweepResult = { org, ran: false, live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0 };
   const s3 = volS3();
   if (!s3) return { ...res, reason: 'object storage not configured' };
   const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
   const io = orgSweepIO(s3, org, trashMs, now);
+  if (opts.detached) {
+    // Apart from the org's real runs: neither resumes their progress nor
+    // leaves its own, and records no reach (see sweepOrgHoldingLease).
+    io.loadProgress = async () => null;
+    io.saveProgress = async () => {};
+    io.saveReach = undefined;
+    io.dropReach = undefined;
+  }
   try {
     // Inline metadata that should have reached S3 long ago: something is
     // wrong with the flush, and what those commits reach is not certain.
@@ -830,7 +838,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       res.ran = true;
       return res;
     }
-    if (!opts.dryRun && out.bill) {
+    if (!opts.dryRun && !opts.detached && out.bill) {
       // Measured bytes, a page at a time, as of the run's clock (a resumed
       // run's first start): live volumes bill them from now, and growth since
       // the last sweep, deleted volumes' included, is billed back to its
@@ -1000,7 +1008,7 @@ export function resetBlockSweepStopForTests(): void {
  * is lost or about to lapse, which stops the sweep before its next batch of
  * deletes.
  */
-function leaseKeeper(holder: string, onStall?: () => void) {
+function leaseKeeper(holder: string, onStall?: () => void, honorHalt = true) {
   let lastBeat = Date.now();
   let renewedAt = Date.now();
   let lost: string | null = null;
@@ -1045,7 +1053,7 @@ function leaseKeeper(holder: string, onStall?: () => void) {
   t.unref?.();
   return {
     alive: () => {
-      if (halted()) throw new SweepAbort(haltReason());
+      if (honorHalt && halted()) throw new SweepAbort(haltReason());
       if (lost) throw new SweepAbort(lost);
       if (Date.now() - renewedAt > leaseMs() * 0.8) throw new SweepAbort(`sweep lease could not be renewed for ${Math.round((Date.now() - renewedAt) / 1000)} s`);
       lastBeat = Date.now();
@@ -1540,6 +1548,30 @@ export function startVolumeLoops(isLeader: () => boolean): void {
 export const VOL_SWEEP_UNIT = '/etc/systemd/system/platinum-vol-sweep.timer';
 export function blockSweepOutOfProcess(unit = VOL_SWEEP_UNIT): boolean {
   try { return existsSync(unit); } catch { return false; }
+}
+
+/**
+ * One org's sweep on demand (POST /internal/admin/vol/gc/run with org_id, or
+ * /vol/storage with sweep), under the sweep lease: null while another run
+ * holds it. Unleased, it ran beside the real run and wrote over that run's
+ * progress for the org. At a clock ahead of now (now_ms: a rig proving the
+ * trash cycle) it runs detached: it neither loads nor saves progress and
+ * records no bill or reach. A future-clock run saved a progress row over the
+ * real run's finished shards (prod: 96 of 256), which every later real run
+ * then refused to resume (its clock was ahead), and recorded swept_at in the
+ * future. Lease loss stops it like any run; a pause does not (an operator's
+ * one-org run is how a paused sweep is looked at).
+ */
+export async function sweepOrgHoldingLease(org: string, opts: { dryRun?: boolean; now?: number } = {}): Promise<OrgSweepResult | null> {
+  const holder = `vol-sweep-admin-${hostname()}-${process.pid}-${randomBytes(4).toString('hex')}`;
+  if (!(await leaseRequest(holder).catch(() => false))) return null;
+  const lease = leaseKeeper(holder, undefined, false);
+  try {
+    return await sweepOrg(org, { dryRun: opts.dryRun, now: opts.now, alive: lease.alive, detached: opts.now !== undefined && opts.now > Date.now() });
+  } finally {
+    lease.stop();
+    await rawSql`DELETE FROM leader_lease WHERE scope = ${SWEEP_SCOPE} AND holder = ${holder}`.catch(() => {});
+  }
 }
 
 /** One run of the block sweep if one is due (region_state), else nothing. */
