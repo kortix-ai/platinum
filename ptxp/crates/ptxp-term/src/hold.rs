@@ -722,6 +722,12 @@ impl Server {
         }
     }
 
+    /// The ring's first byte is where a terminal can start reading.
+    #[cfg(test)]
+    fn ring_starts_clean(&self) -> bool {
+        !self.ring_modes.mid_sequence() && self.ring.front().is_none_or(|b| !(0x80..0xc0).contains(b))
+    }
+
     /// The terminal modes at stream offset `at` (within the ring).
     fn modes_at(&self, at: u64) -> crate::modes::State {
         let mut m = self.ring_modes.clone();
@@ -976,6 +982,16 @@ impl Server {
         if over > 0 {
             let gone: Vec<u8> = self.ring.drain(..over).collect();
             self.ring_modes.observe(&gone);
+            // The ring starts where a replay can: never inside an escape
+            // sequence or a UTF-8 character. A replay from the middle of one
+            // printed its tail as text (`53;153;153m`, prod 2026-11-01).
+            while let Some(&b) = self.ring.front() {
+                if !self.ring_modes.mid_sequence() && !(0x80..0xc0).contains(&b) {
+                    break;
+                }
+                self.ring.pop_front();
+                self.ring_modes.observe(&[b]);
+            }
         }
         let f = encode(DATA, data);
         for c in self.clients.iter_mut().filter(|c| c.hello) {
@@ -1544,6 +1560,27 @@ mod tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    /// A ring trimmed past its limit starts at the next sequence (or
+    /// character) boundary: a replay from its start never begins with the
+    /// tail of a color sequence printed as text.
+    #[test]
+    fn the_ring_never_starts_inside_a_sequence_or_a_character() {
+        let d = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(d.path().join("s")).unwrap();
+        let mut sv = Server::new(listener, -1, 0, d.path().join("c"), activity::Recorder::new(d.path().join("a"), activity::now()));
+        sv.front = Some(false);
+        sv.ring_max = 16;
+        // Claude Code's dim grey: `ESC[38;2;153;153;153m`, then text, again and again.
+        for _ in 0..50 {
+            sv.broadcast("\x1b[38;2;153;153;153m·é·".as_bytes());
+            assert!(sv.ring_starts_clean(), "{:?}", String::from_utf8_lossy(&sv.ring.iter().copied().collect::<Vec<_>>()));
+            assert_eq!(sv.oldest() + sv.ring.len() as u64, sv.total);
+        }
+        let ring: Vec<u8> = sv.ring.iter().copied().collect();
+        assert!(ring.first().is_none_or(|b| !(0x80..0xc0).contains(b)), "{ring:?}");
+        assert!(!String::from_utf8_lossy(&ring).contains("53;153"), "{:?}", String::from_utf8_lossy(&ring));
     }
 
     /// A window that connects again supersedes its older connection: what
