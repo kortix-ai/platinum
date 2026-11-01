@@ -245,10 +245,11 @@ export async function createVolume(orgId: string, opts: {
   // A format 2 volume's gateway must read chunked blocks; with none, the
   // volume is made format 1 rather than not at all.
   let format = newVolumeFormat(orgId);
-  let gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, format >= VOL_FORMAT_CHUNKED ? 1 : 0);
+  // Only commands go to this host here (the empty image); a file call later moves the gateway if it cannot be dialled.
+  let gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, format >= VOL_FORMAT_CHUNKED ? 1 : 0, false);
   if (!gw && format >= VOL_FORMAT_CHUNKED) {
     format = 1;
-    gw = await pickGatewayHost(volStorageFingerprint(s3.cfg));
+    gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, 0, false);
   }
   if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
   const sizeGiB = volLimits(orgId).volMaxGiB;

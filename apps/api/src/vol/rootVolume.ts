@@ -107,7 +107,7 @@ async function ensureRootSeed(fp: string, key: string, tpl: TemplateLike, sizeGi
     `) as any[];
     if (ok.length) hostId = tpl.hostId;
   }
-  if (!hostId) hostId = (await pickGatewayHost(fp))?.id ?? null;
+  if (!hostId) hostId = (await pickGatewayHost(fp, null, undefined, 0, false))?.id ?? null;
   if (!hostId) throw new VolConflict(503, 'unavailable', 'no volume-capable host can build the root volume image; retry shortly', { retry_after: 5 });
   await enqueueHostCommand({
     hostId, sandboxId: null, op: 'volume.gateway.mkrootfs',
@@ -175,7 +175,7 @@ export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB
   if (!seed) {
     throw new VolConflict(503, 'unavailable', 'the root volume image for this template is being prepared; retry shortly', { retry_after: 5 });
   }
-  const gw = await pickGatewayHost(fp);
+  const gw = await pickGatewayHost(fp, null, undefined, 0, false);
   const id = newVolumeId();
   const commitId = newCommitId();
   await copyCommitFiles(s3, `${volRoot(s3.cfg)}_platform/rootfs/${key}/`, commitDir(s3.cfg, orgId, id, commitId));

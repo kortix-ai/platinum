@@ -231,7 +231,7 @@ export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, su
   const { ensureGateway } = await import('./gateway');
   const { enqueueHostCommand } = await import('../hostCommandPolicy');
   const { wakeHost } = await import('../commandWake');
-  const gw = await ensureGateway(vol);
+  const gw = await ensureGateway(vol, false); // the derivation is a host command
   // One derivation per (commit, subPath). Every mount of that folder asks at
   // once after a new head (and each host retries while it is derived), and a
   // look-then-enqueue without the lock let two callers both enqueue. The two
