@@ -7,8 +7,10 @@
 --    accumulate the event between settlements (every 60 s), so the feed gets
 --    one row per resource-day, not one per pass.
 -- 2. worker_storage_usage: the bytes each Worker's object-storage folder
---    holds, measured by listing it. A trigger bills it through the volume
---    meter (resource_kind 'worker_storage') at billing.volume_gib_hour_micros.
+--    holds, measured by listing it. A trigger records it through the volume
+--    meter (resource_kind 'worker_storage'). It is charged at
+--    billing.volume_gib_hour_micros only once billing.worker_storage_charge_enabled
+--    is on (a new charge, shipped off; captured in the epochs below).
 -- 3. org_internal_costs: per-org daily counters of work Platinum absorbs
 --    (host commands, the block sweep). Internal, never billed.
 --
@@ -158,6 +160,29 @@ BEGIN
   INSERT INTO volume_billing_intervals(org_id,resource_id,resource_kind,source_kind,billable_bytes,started_at,settled_through)
   VALUES(org,rid,kind,source,billable,at_time,at_time);
  END IF;
+END $$;
+--> statement-breakpoint
+-- volume_billing_capture_config() from 0159 with one more key: whether Worker
+-- storage is charged (billing.worker_storage_charge_enabled, shipped off), so
+-- every epoch records it and turning it on never reprices settled hours.
+CREATE OR REPLACE FUNCTION volume_billing_capture_config() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE k text; settings jsonb;
+BEGIN
+ k := CASE WHEN TG_OP = 'DELETE' THEN OLD.key ELSE NEW.key END;
+ IF k NOT IN ('flags.bill_volumes','billing.write_mode','flags.billing_enforced',
+  'billing.enforce_org_allowlist','billing.volume_gib_hour_micros',
+  'billing.volume_snapshot_gib_hour_micros','pricing.scratch_gb_hour_micros',
+  'billing.worker_storage_charge_enabled') THEN RETURN NULL; END IF;
+ IF TG_OP = 'UPDATE' AND OLD.value IS NOT DISTINCT FROM NEW.value THEN RETURN NULL; END IF;
+ PERFORM pg_advisory_xact_lock(hashtext('volume-billing-config'));
+ SELECT coalesce(jsonb_object_agg(key,value),'{}'::jsonb) INTO settings FROM app_config
+ WHERE key IN ('flags.bill_volumes','billing.write_mode','flags.billing_enforced',
+  'billing.enforce_org_allowlist','billing.volume_gib_hour_micros',
+  'billing.volume_snapshot_gib_hour_micros','pricing.scratch_gb_hour_micros',
+  'billing.worker_storage_charge_enabled');
+ INSERT INTO volume_billing_config_epochs(effective_at,settings)
+ VALUES(date_trunc('milliseconds',clock_timestamp()),settings);
+ RETURN NULL;
 END $$;
 --> statement-breakpoint
 -- Only the columns billing reads: a re-measure that finds the same bytes

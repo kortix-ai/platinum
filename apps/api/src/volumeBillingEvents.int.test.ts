@@ -222,6 +222,8 @@ dbTest('the feed pages sandbox and volume charges as one stream, oldest first, o
 
 dbTest('scratch disks and worker storage are billed and in the feed, each at its own configured rate', async () => {
   const org = await newOrg();
+  await setConfig('billing.worker_storage_charge_enabled', true, ACTOR);
+  await loadConfig();
   const T0 = Math.ceil((await epochAt() + HOUR) / 1000) * 1000;
   const D1 = (Math.floor(T0 / DAY) + 1) * DAY;
   const sbx = `sbx_bs_${RUN}`.slice(0, 40);
@@ -256,6 +258,8 @@ dbTest('scratch disks and worker storage are billed and in the feed, each at its
   await settle(org, D1 + 5 * HOUR);
   const [open] = await pg!`SELECT count(*)::int AS n FROM volume_billing_intervals WHERE org_id = ${org} AND resource_kind = 'worker_storage'` as any[];
   expect(open.n).toBe(0);
+  await pg!`DELETE FROM app_config WHERE key = 'billing.worker_storage_charge_enabled'`;
+  await loadConfig();
 }, 60_000);
 
 dbTest('GET /v1/billing/events and /v1/billing/volume-usage serve the volume charges over HTTP', async () => {
@@ -282,4 +286,40 @@ dbTest('GET /v1/billing/events and /v1/billing/volume-usage serve the volume cha
   const row = usage.resources.find((r: any) => r.resource_id === vol);
   expect(row.metered_micros).toBeGreaterThanOrEqual(body.events[0].amount_micros);
   expect(row.mount_image_pins).toBeNull();
+}, 60_000);
+
+dbTest('worker storage is recorded at $0 until billing.worker_storage_charge_enabled is on, then charged at the volume rate', async () => {
+  const { setConfig: set } = await import('./config');
+  const org = await newOrg();
+  const worker = `wc-${RUN}`.replace(/_/g, '-').toLowerCase().slice(0, 40);
+  // Off (the shipped default): an epoch that names the key false, as an operator would leave it.
+  await set('billing.worker_storage_charge_enabled', false, ACTOR);
+  await loadConfig();
+  const T0 = Math.ceil((await epochAt() + HOUR) / 1000) * 1000;
+  const D1 = (Math.floor(T0 / DAY) + 1) * DAY;
+  await atClock(T0, (t) => t`INSERT INTO worker_storage_usage (id, org_id, worker, stored_bytes, objects, measured_at)
+          VALUES (${`${org}/${worker}`}, ${org}, ${worker}, ${(2n * GIB).toString()}, 3, now())`);
+  await settle(org, D1 + HOUR);
+  await age(org);
+  const off = (await readFeed(org)).filter((e) => e.size_class === 'worker_storage');
+  expect(off.length).toBe(1);
+  expect(off[0].quantity).toBeGreaterThan(0);                 // measured and recorded
+  expect(off[0]).toMatchObject({ unit_price_micros: 0, amount_micros: 0, resource: { debited_micros: 0 } });
+  const [r0] = await pg!`SELECT COALESCE(sum(amount_micros), 0)::bigint AS m, COALESCE(sum(debited_micros), 0)::bigint AS d, sum(gib_hours)::float8 AS h
+                           FROM volume_billing_usage WHERE org_id = ${org} AND resource_kind = 'worker_storage'` as any[];
+  expect(Number(r0.m)).toBe(0);
+  expect(Number(r0.d)).toBe(0);
+  expect(Number(r0.h)).toBeGreaterThan(0);
+
+  // On: charged from that moment, at the volume rate.
+  await set('billing.worker_storage_charge_enabled', true, ACTOR);
+  await loadConfig();
+  const ON = await epochAt();
+  await settle(org, Math.max(ON, D1 + HOUR) + DAY + HOUR);
+  await age(org);
+  const on = (await readFeed(org)).filter((e) => e.size_class === 'worker_storage' && e.unit_price_micros > 0);
+  expect(on.length).toBeGreaterThan(0);
+  expect(on.every((e) => e.unit_price_micros === Number(RATE) && e.amount_micros > 0)).toBe(true);
+  await pg!`DELETE FROM app_config WHERE key = 'billing.worker_storage_charge_enabled'`;
+  await loadConfig();
 }, 60_000);

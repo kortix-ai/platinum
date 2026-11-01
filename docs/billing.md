@@ -19,7 +19,7 @@ Platinum bills each meter below from the org balance. A month is 730 hours.
 | Snapshots | $0.000072 per GiB-hour ($0.0526 per GiB-month) | The data that each snapshot you take holds on disk |
 | Volumes | $0.000082 per GiB-hour ($0.0599 per GiB-month) | The compressed unique data that each volume stores |
 | Scratch disks | $0.000036 per GiB-hour ($0.0263 per GiB-month) | The bytes a sandbox's scratch disk holds on its host. **Proposed rate, pending sign-off.** |
-| Worker storage | $0.000082 per GiB-hour ($0.0599 per GiB-month) | The bytes in each Worker's object-storage folder. **New charge** (see below). |
+| Worker storage | $0.000082 per GiB-hour ($0.0599 per GiB-month) | The bytes in each Worker's object-storage folder. **New charge, not charged yet:** recorded at $0 until it is announced (see below). |
 | Legacy volume snapshots | $0.000055 per GiB-hour ($0.0402 per GiB-month) | Snapshots of the retired volume engines. None bill today. |
 | Egress | $0.04 per GiB | The data that a sandbox sends to the internet |
 | Residential proxy | $8 per GiB | The traffic through the residential proxy, in both directions |
@@ -55,7 +55,7 @@ A scratch disk bills the bytes its sparse file holds on the host (`st_blocks`), 
 
 ### Worker storage
 
-**Worker storage is a new charge.** Before it, Platinum recorded Worker storage at $0. Billing starts with the first measurement after the release that adds it reaches production, on 2026-11-02 at the earliest. Platinum bills no Worker storage from before that measurement.
+**Worker storage is a new charge, and it is not charged yet.** Platinum measures and records it, but at $0: until the charge is announced, each Worker storage receipt and `volume.storage` event shows the GiB-hours with `unit_price_micros` 0, `amount_micros` 0 and nothing debited. Platinum announces the start date before it turns the charge on. Billing then starts at that moment; hours recorded before it stay at $0.
 
 Worker storage bills the bytes in each Worker's folder, at the volume rate. That folder holds the deployed bundles and everything the Worker's cells keep in object storage. Platinum lists the folder every 6 hours, and each measurement bills from its own time on. A folder with nothing in it stops billing. A `PUT` through `/v1/worker-storage` is also recorded as a `worker.storage` event at $0 per GiB written; the stored bytes are the charge.
 
@@ -259,6 +259,8 @@ curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/sandboxes/$SBX/usage"
 | `since_ms` | window start (epoch ms) |
 | `until_ms` | window end (epoch ms) |
 | `limit` | resources listed, 1 to 1000 (default 200); the totals always cover the whole window |
+
+The volume stored-bytes limits (`GET /v1/volumes/limits`) count the same bytes the bill does: each volume's last measured unique bytes, plus every byte its commits uploaded since that measurement, a mount's commits included, plus open writes and uploads.
 
 `total_metered_micros` is what the meter computed. `total_debited_micros` is what left the balance, and `total_pending_micros` is charged but not yet taken. Each `resources` row is one resource; a volume's row carries `mount_image_pins`.
 

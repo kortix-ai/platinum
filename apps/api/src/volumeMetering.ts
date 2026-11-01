@@ -118,7 +118,10 @@ export function planVolumeBillingSlices(interval: Interval, epochs: Epoch[], end
     const to = Math.min(endMs, epochs[i + 1] ? ms(epochs[i + 1]!.effective_at) : endMs);
     const bytes = interval.billable_bytes;
     if (BigInt(bytes) <= 0n) continue;
-    const rate = numeric(e.settings, RATE_KEY[interval.resource_kind], rateFallback(interval.resource_kind));
+    // Worker storage is recorded in every epoch and charged only in one that
+    // turned billing.worker_storage_charge_enabled on (a new charge, shipped off).
+    const rate = interval.resource_kind === 'worker_storage' && value(e.settings, 'billing.worker_storage_charge_enabled', false) !== true
+      ? 0 : numeric(e.settings, RATE_KEY[interval.resource_kind], rateFallback(interval.resource_kind));
     if (!Number.isSafeInteger(rate)) throw new Error('Volume price must be integer microdollars');
     while (from < to) {
       const stop = Math.min(to, (Math.floor(from / DAY) + 1) * DAY);
