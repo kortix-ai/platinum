@@ -2750,8 +2750,9 @@ func handle(ctx context.Context, c hostCommand) {
 		markSandboxBusy(sbxLabel)
 		defer clearSandboxBusy(sbxLabel)
 		// And against the heartbeat's stale reap while this command builds
-		// the VM (applyStaleList), up to the control plane's deadline for it.
-		if vmLifecycleOps[c.Op] {
+		// the VM or tears it down (applyStaleList), up to the control plane's
+		// deadline for it.
+		if vmLifecycleOps[c.Op] || vmTeardownOps[c.Op] {
 			defer holdBootAgainstStaleReap(sbxLabel, bootHoldUntil(c))()
 		}
 	}
@@ -3127,6 +3128,7 @@ func handle(ctx context.Context, c hostCommand) {
 		_, volGuestAlive := vms[p.SandboxID]
 		vmsMu.Unlock()
 		volFinalCommit(p.SandboxID, volGuestAlive)
+		volHoldForTeardown(p.SandboxID)
 		stopVM(p.SandboxID)
 		if unflushed := volCloseAll(p.SandboxID, true); len(unflushed) > 0 {
 			result = map[string]any{"volUnflushed": unflushed}

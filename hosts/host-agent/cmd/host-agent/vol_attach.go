@@ -2069,6 +2069,33 @@ func volFinalCommit(sandboxID string, guestAlive bool) map[string]bool {
 	return failed
 }
 
+// volHoldForTeardown holds the commits of a sandbox's read/write mounts from
+// their final commit until their devices close, for a teardown that stops the
+// VM next. Between the two a mount is still open, and a commit it started
+// (the cadence, a flush, a stale reap's) found the guest gone: its sync and
+// freeze waited on a vsock that no longer answers, then thawed, seconds per
+// try, and the close behind it stalled with the mount still read as saving
+// (volume_flushing). Held, it starts none; once closed it commits whatever
+// the guest wrote after the final commit, without a freeze (a closed mount is
+// never held), so nothing is lost. A hold outlives a teardown that stops
+// short by at most vold.MaxHold.
+func volHoldForTeardown(sandboxID string) {
+	c := volClient()
+	if c == nil {
+		return
+	}
+	for _, m := range volSandboxMounts(sandboxID) {
+		if m.ReadOnly {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := c.HoldAs(ctx, m.MountID, m.Generation, "teardown:"+sandboxID, vold.MaxHold); err != nil {
+			log.Printf("[host-agent] %s: hold commits of %s for the teardown: %v", sandboxID, m.MountID, err)
+		}
+		cancel()
+	}
+}
+
 // volCloseAll closes every device of a sandbox whose VM is down. A mount that
 // is still dirty keeps retrying its commit; orphan marks one whose sandbox is
 // gone, so the retry goes through the merge path. It returns the mounts it
@@ -2187,6 +2214,7 @@ func volReapStaleVM(sandboxID string) {
 		vmsMu.Unlock()
 		log.Printf("[host-agent] %s: committing its volumes before the stale reap", sandboxID)
 		volFinalCommit(sandboxID, alive)
+		volHoldForTeardown(sandboxID)
 		reapStaleVM(sandboxID)
 		// Orphan: the head has moved on without this generation, so what is
 		// left merges like any side commit.

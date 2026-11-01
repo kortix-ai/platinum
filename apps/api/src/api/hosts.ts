@@ -1296,10 +1296,21 @@ export function _resetPhantomTrackingForTests(): void { ownedLastListedAt.clear(
 // command in flight ON THIS HOST is held back and named again on the first beat
 // after that command ends. Bounded by the command's own visibility timeout; a
 // boot on another host (a restore_from_backup that moved it) shields nothing.
-// Kept in step with the agent's own guard (vmLifecycleOps, host-agent).
+//
+// A teardown in flight on this host (sandbox.delete, stop, archive) defers it
+// too: that command already makes the final commit of every volume, stops the
+// VM and closes the devices, which is all the reap would do. Named alongside
+// it, the reap ran a second teardown in parallel: its final commits, taken
+// with the guest still up when it began, then tried to freeze a guest the
+// delete had already stopped (a vsock that no longer answers, ~9 s per mount)
+// and held that mount's close, so the volume read as still being saved and
+// refused new mounts with volume_flushing (rig 2026-11-01: 26 s, and 107 s
+// with a close timed out at 30 s).
+// Kept in step with the agent's own guard (vmLifecycleOps, vmTeardownOps, host-agent).
 export const STALE_DEFER_OPS = [
   'sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore',
   'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone',
+  'sandbox.delete', 'sandbox.stop', 'sandbox.archive',
 ] as const;
 const STALE_DEFER_OPS_SQL = sql.raw(`(${STALE_DEFER_OPS.map(o => `'${o}'`).join(',')})`);
 
