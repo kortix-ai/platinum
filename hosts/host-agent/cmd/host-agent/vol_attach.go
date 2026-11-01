@@ -424,6 +424,19 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 				disks: disks, mountFailed: true}
 		}
 	}
+	// Every report is its own mount's state, so they go to the control plane at
+	// once rather than one round trip after another: a Kortix create with two
+	// mounts spent ~50 ms per report in sequence before it could finish (prod
+	// .121 2026-10-31: report=65ms report=49ms). The boot still returns only
+	// once every report has landed.
+	var reports sync.WaitGroup
+	report := func(id string, r vold.MountReport) {
+		reports.Add(1)
+		go func() {
+			defer reports.Done()
+			volReport(sandboxID, id, r)
+		}()
+	}
 	for i, d := range disks {
 		r := vold.MountReport{State: "mounted", Generation: d.Mount.Generation, MountedCommitID: d.Mount.Commit.CommitID,
 			BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
@@ -443,8 +456,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 			// guest is up (sandbox.resize_boot).
 			r.GuestCaps = caps
 		}
-		volReport(sandboxID, d.Mount.MountID, r)
-		steps.mark("report")
+		report(d.Mount.MountID, r)
 	}
 	for i, a := range shares {
 		r := vold.MountReport{State: "mounted"}
@@ -461,8 +473,10 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 		if cerr == nil {
 			r.GuestCaps = caps
 		}
-		volReport(sandboxID, a.AttachmentID, r)
+		report(a.AttachmentID, r)
 	}
+	reports.Wait()
+	steps.mark("report")
 	return refused
 }
 
@@ -1972,6 +1986,11 @@ func volAfterRestore(sandboxID, snapDir string) {
 	if json.Unmarshal(b, &metas) != nil {
 		return
 	}
+	// Each mount is thawed, then reported, in that order; the reports go to the
+	// control plane at once instead of one ~40 ms round trip after another (the
+	// CP's reportMount touches only its own row), and the resume returns only
+	// once every one has landed. Same shape as volAfterBoot (#2377).
+	var reports sync.WaitGroup
 	for _, m := range metas {
 		if !m.ReadOnly || m.View {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1981,9 +2000,15 @@ func volAfterRestore(sandboxID, snapDir string) {
 			cancel()
 		}
 		// Read-only mounts too: the start left every row pending.
-		volReport(sandboxID, m.Mount.MountID, vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
-			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial})
+		r := vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
+			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial}
+		reports.Add(1)
+		go func(id string) {
+			defer reports.Done()
+			volReport(sandboxID, id, r)
+		}(m.Mount.MountID)
 	}
+	reports.Wait()
 	// The memory image had to come back on the commit it was frozen at. Other
 	// mounts may have committed while the sandbox was stopped, and a merged
 	// final commit leaves the head past it, so each mount now pulls to head.

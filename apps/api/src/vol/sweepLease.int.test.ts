@@ -148,3 +148,29 @@ dbTest('a run whose lease another control plane takes stops before deleting, and
   expect((await readLoop(SWEEP_STATE)).lastSuccessAt).toBe(before);
   expect(errors.some((l) => /\[vol-gc\] ALERT sweep/.test(l) && /lease/.test(l))).toBe(true);
 }, 60_000);
+
+// The renewal in flight when a run ends lands after the run's own DELETE. As
+// an upsert it re-created the lease for the finished run, so the next run found
+// it held and returned at once, doing nothing (CI 2026-10-31: the steal test
+// above ended in ~10 ms, 2 of 4 runs; on prod it would idle the sweep for up
+// to its 15 min lease). A renewal now only extends a lease its holder has.
+dbTest('a renewal that lands after its run released the lease cannot bring it back', async () => {
+  const { sweepLeaseForTests } = await import('./gc');
+  const held = async () => (await pg`SELECT holder FROM leader_lease WHERE scope = 'vol-block-sweep'`).map((r) => r.holder);
+  await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+  try {
+    expect(await sweepLeaseForTests.request('run-a')).toBe(true);
+    expect(await sweepLeaseForTests.renew('run-a')).toBe(true);
+    // Run A ends: its finally deletes the row it holds.
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep' AND holder = 'run-a'`;
+    // Its last renewal, already in flight, lands now.
+    expect(await sweepLeaseForTests.renew('run-a')).toBe(false);
+    expect(await held()).toEqual([]);
+    // So the next run starts, and a stray renewal of A's cannot take it over.
+    expect(await sweepLeaseForTests.request('run-b')).toBe(true);
+    expect(await sweepLeaseForTests.renew('run-a')).toBe(false);
+    expect(await held()).toEqual(['run-b']);
+  } finally {
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+  }
+});

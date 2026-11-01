@@ -917,12 +917,18 @@ const RECOVERABLE = sql`(${RESTORABLE} OR archive_s3_key IS NOT NULL)`;
  *  retention expiring is not the platform destroying data. Folding it in would
  *  retain 12 rows / 87 GB instead of 2 rows / 1 923 MB — 45× the storage for
  *  zero recovery value — and would have paged 6 times in 24 hours for a policy
- *  working correctly. */
+ *  working correctly.
+ *
+ *  OFFSET 0 keeps this a per-row probe of sbx_del_sandbox_idx. Without it the
+ *  planner may rewrite the EXISTS as a hashed ANY and seq-scan the WHOLE ledger
+ *  to answer for a 200-row purge batch. Prod, 2026-10-31, cold: hashed = 135k
+ *  ledger rows, 150 MB, 470 ms per batch; probed = 30 index lookups, 81 ms. */
 const SYSTEM_DESTROYED = sql`EXISTS (
   SELECT 1 FROM sandbox_deletions d
    WHERE d.sandbox_id = sandboxes.id
      AND COALESCE(d.error_message, '') <> ''
-     AND d.prev_state IS DISTINCT FROM 'archived')`;
+     AND d.prev_state IS DISTINCT FROM 'archived'
+  OFFSET 0)`;
 
 /** Rows whose objects the exemption is holding past the ordinary 30 days, so
  *  the retained set is countable in one query from anywhere. */
@@ -936,6 +942,64 @@ export const HELD_FROM_PURGE = sql`(
 export const PURGE_DAYS = 30;
 export const PURGE_DAYS_SYSTEM_DESTROYED = 90;
 
+// ── The purge must also FINISH ───────────────────────────────────────────────
+//
+// Until 2026-10-31 this was one DELETE whose cutoff was
+// `NOW() - CASE WHEN <recoverable> AND <system> THEN 90d ELSE 30d END`. The
+// cutoff depended on each row's own columns, so sandboxes_deleted_at_idx could
+// not bound it: every pass walked ALL soft-deleted rows, not the expired ones.
+// Measured read-only on prod that morning: 124 115 soft-deleted rows in a
+// 2.7 GB table, and the SELECT half alone ran past 28 s. The ctl pool's 30 s
+// statement_timeout cancelled it on every 5-minute pass, so it purged NOTHING
+// from about 10-21 on (12 038 rows overdue). It also cost a 30 s heap read
+// every 5 minutes on a small DB instance, and its exception escaped into the
+// cycle, which silently skipped every TTL sweep after it.
+//
+// Now the 30-day cutoff is a constant that the index range-scans. The 90-day
+// exemption is applied only inside that range. Rows go oldest first,
+// PURGE_BATCH per statement, for as many statements as PURGE_BUDGET_MS allows.
+// A backlog drains over a few passes instead of never.
+
+/** Rows per DELETE. Each one also runs the hard-delete ledger trigger and the
+ *  FK actions (volumes.attached_to has no index, so SET NULL scans volumes
+ *  once per row), so a batch stays small enough to finish in about a second. */
+export const PURGE_BATCH = 200;
+/** Wall-clock one pass may spend deleting. A backlog continues next pass. */
+export const PURGE_BUDGET_MS = 10_000;
+
+/** Tombstoned more than 30 days ago: a constant cutoff, so the index bounds it. */
+const PAST_PURGE_DAYS = sql`(
+  deleted_at IS NOT NULL
+  AND deleted_at < NOW() - make_interval(days => ${PURGE_DAYS}))`;
+
+/** Past retention: past 30 days, and past 90 when the exemption covers the row.
+ *  The exemption is tested with IS NOT TRUE, not NOT: RESTORABLE is NULL for a
+ *  half-written backup or snap ref, and the old CASE sent a NULL to its ELSE
+ *  (30 days). Plain NOT would hold those rows to 90 days. */
+const PURGE_ELIGIBLE = sql`(
+  ${PAST_PURGE_DAYS}
+  AND (deleted_at < NOW() - make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
+       OR (${RECOVERABLE} AND ${SYSTEM_DESTROYED}) IS NOT TRUE))`;
+
+/** Rows a hard delete cannot remove, because a record that is ON DELETE
+ *  RESTRICT references them, either directly or through the volume_attachments
+ *  rows the delete cascades to. The JuiceFS lifecycle records are durable on
+ *  purpose (every one of their FKs is RESTRICT), so dropping them is not the
+ *  purge's call. These rows are skipped and counted.
+ *
+ *  Before this, ONE such row failed every batch it was in, and oldest-first put
+ *  it in the first batch of every pass. Prod, 2026-10-31, the first pass after
+ *  #2384: 27 rows held up a 12k backlog. */
+const PURGE_RESTRICTED = sql`(
+  EXISTS (SELECT 1 FROM juicefs_git_workspaces g WHERE g.sandbox_id = sandboxes.id)
+  OR EXISTS (SELECT 1 FROM volume_attachments va
+              WHERE va.sandbox_id = sandboxes.id
+                AND (EXISTS (SELECT 1 FROM juicefs_volume_operations j WHERE j.attachment_id = va.id)
+                     OR EXISTS (SELECT 1 FROM juicefs_git_workspaces g WHERE g.attachment_id = va.id))))`;
+
+const pgErrorCode = (e: any): string | undefined => e?.code ?? e?.cause?.code;
+const pgConstraint = (e: any): string | undefined => e?.constraint_name ?? e?.cause?.constraint_name;
+
 /**
  * Hard-delete sandbox rows past their retention and reap the S3 objects they
  * were the last pointer to. billing_events keeps the per-sandbox usage row
@@ -946,21 +1010,69 @@ export const PURGE_DAYS_SYSTEM_DESTROYED = 90;
  * still holds recoverable data (RECOVERABLE / SYSTEM_DESTROYED above) — those
  * get 90, so an incident a customer reports thirty hours later (2026-08-12) is
  * still recoverable when someone gets to it.
+ *
+ * Bounded: at most `budgetMs` of PURGE_BATCH-row statements per call (see "The
+ * purge must also FINISH" above). The knobs are parameters only so a test can
+ * prove the loop with a handful of rows.
  */
-export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; held: number }> {
-  const reapedSbxs = await db.execute(sql`
+export async function purgeSoftDeletedSandboxes(
+  { batch = PURGE_BATCH, budgetMs = PURGE_BUDGET_MS }: { batch?: number; budgetMs?: number } = {},
+): Promise<{ purged: number; held: number; more: boolean; restricted: number }> {
+  const reapedSbxs: any[] = [];
+  const started = Date.now();
+  let more = false;
+  // Rows this pass found held by a RESTRICT reference PURGE_RESTRICTED does not
+  // know about. They are excluded for the rest of the pass so they cannot fail
+  // every batch after them; the next pass tries them once more.
+  const skipped: string[] = [];
+  const pick = () => sql`
+    SELECT id FROM ${sandboxes}
+     WHERE ${PURGE_ELIGIBLE} AND NOT ${PURGE_RESTRICTED}
+       AND id <> ALL(${textArray(skipped)}::text[])
+     ORDER BY deleted_at
+     LIMIT ${batch}`;
+  // The outer re-check runs on the row being deleted, so a sandbox restored
+  // mid-statement (deleted_at back to NULL) is skipped rather than deleted from
+  // a stale subquery result. Only the tombstone can change under us; the
+  // exemption's inputs on a 30-day-old tombstone cannot.
+  const purge = (ids: SQL) => sql`
     DELETE FROM ${sandboxes}
-     WHERE deleted_at IS NOT NULL
-       AND deleted_at < NOW() - (CASE WHEN ${RECOVERABLE} AND ${SYSTEM_DESTROYED}
-                                      THEN make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
-                                      ELSE make_interval(days => ${PURGE_DAYS}) END)
+     WHERE id IN (${ids})
+       AND ${PAST_PURGE_DAYS}
      RETURNING id,
                archive_s3_key, archive_s3_bucket,
                backup_s3_key, backup_s3_bucket,
-               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket
-  `);
-  if ((reapedSbxs as any[]).length > 100) {
-    console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>${PURGE_DAYS}d)`);
+               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket`;
+  for (;;) {
+    let picked: number;
+    try {
+      const rows = await db.execute(purge(pick())) as any[];
+      reapedSbxs.push(...rows);
+      picked = rows.length;
+    } catch (e: any) {
+      if (pgErrorCode(e) !== '23503') throw e;
+      // A row in this batch is held by a RESTRICT reference that
+      // PURGE_RESTRICTED does not cover. Delete this batch one row at a time,
+      // so the rest of it is not lost with that row, and name the holder.
+      const ids = ((await db.execute(pick())) as any[]).map((r) => r.id as string);
+      picked = ids.length;
+      for (const id of ids) {
+        try {
+          reapedSbxs.push(...(await db.execute(purge(sql`${id}`)) as any[]));
+        } catch (e1: any) {
+          if (pgErrorCode(e1) !== '23503') throw e1;
+          skipped.push(id);
+          console.warn(`[reconciler] purge: ${id} is held by ${pgConstraint(e1) ?? 'a RESTRICT reference'}, skipped. `
+            + `Add that reference to PURGE_RESTRICTED, or resolve the record holding it.`);
+        }
+      }
+    }
+    if (picked < batch) break;
+    if (Date.now() - started >= budgetMs) { more = true; break; }
+  }
+  if (reapedSbxs.length > 100 || more) {
+    console.log(`[reconciler] purged ${reapedSbxs.length} soft-deleted sandboxes (>${PURGE_DAYS}d)`
+      + (more ? ` — ${budgetMs} ms budget spent, the backlog continues next pass` : ''));
   }
   // The retained set, COUNTED. An exemption nobody can see the size of is how a
   // storage leak starts; this makes it one grep. Bytes are the sandbox's own
@@ -975,12 +1087,21 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
     console.log(`[reconciler] purge: holding back ${heldN} system-destroyed sandbox(es) past ${PURGE_DAYS}d (${gb} GB) — `
       + `restorable via POST /v1/sandboxes/:id/restore-from-backup until ${PURGE_DAYS_SYSTEM_DESTROYED}d, then purged for good`);
   }
+  // The RESTRICT-held set, counted for the same reason: rows that never purge
+  // must stay visible, or they become a silent leak.
+  const [restrictedRow] = await db.execute(sql`
+    SELECT count(*)::int AS n FROM ${sandboxes} WHERE ${PAST_PURGE_DAYS} AND ${PURGE_RESTRICTED}`) as any[];
+  const restricted = Number(restrictedRow?.n ?? 0) + skipped.length;
+  if (restricted > 0) {
+    console.log(`[reconciler] purge: ${restricted} sandbox(es) past ${PURGE_DAYS}d are held by a RESTRICT reference `
+      + `(JuiceFS lifecycle records${skipped.length ? `, ${skipped.length} unrecognised` : ''}) and are not purged`);
+  }
   // Each key travels with the bucket its row says it was written to. The
   // columns were write-only until now: with one bucket that was harmless, with
   // a second region it is the difference between reaping a US archive and
   // trying to delete its key out of the EU bucket (a silent 404, and a leak).
   const s3Objects: S3Ref[] = [];
-  for (const r of (reapedSbxs as any[])) {
+  for (const r of reapedSbxs) {
     if (r.archive_s3_key) s3Objects.push({ key: r.archive_s3_key as string, bucket: (r.archive_s3_bucket as string | null) ?? null });
     if (r.backup_s3_key)  s3Objects.push({ key: r.backup_s3_key  as string, bucket: (r.backup_s3_bucket  as string | null) ?? null });
     // Cross-host fast-resume snap pointers. The MANIFESTS are per-sandbox and
@@ -996,7 +1117,7 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
     if (r.snap_refs_descriptor_key) s3Objects.push({ key: r.snap_refs_descriptor_key as string, bucket: snapBucket });
   }
   if (s3Objects.length) void reapS3Objects(s3Objects);
-  return { purged: (reapedSbxs as any[]).length, held: heldN };
+  return { purged: reapedSbxs.length, held: heldN, more, restricted };
 }
 
 export function startReconciler(): void {
@@ -2058,7 +2179,14 @@ async function cycle(): Promise<void> {
       console.warn(`[reconciler] audit retention err: ${e?.message ?? e}`);
     }
 
-    await purgeSoftDeletedSandboxes();
+    // Its own try, like the audit retention above. Until 2026-10-31 a purge
+    // timeout escaped into the cycle and skipped every sweep below it, every
+    // pass, without a single line saying they had stopped.
+    try {
+      await purgeSoftDeletedSandboxes();
+    } catch (e: any) {
+      console.warn(`[reconciler] soft-delete purge err: ${e?.message ?? e}`);
+    }
 
     // failed-start: a tighter TTL on terminal-failure rows. The general 30 d
     // sweep above still applies, but failed-start rows have no UX value past
@@ -3105,14 +3233,33 @@ export const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
  * and every hard delete writes a ledger row (trg_record_sandbox_deletion,
  * trg_record_sandbox_hard_delete). Callers re-check their own predicates
  * against the sandbox row, so this only narrows, never decides.
+ *
+ * Run ON ITS OWN, and the ids handed to the sweeps as an array. As a
+ * MATERIALIZED CTE inside the sweeps, the planner could not see that it returns
+ * almost nothing. Prod, 2026-10-31: it estimated 40 176 rows, the real answer
+ * was 1. So it planned hash joins over every deleted sandbox: the close-out
+ * SELECT read 14k heap rows in 5.4 s, and the stale UPDATE read ~72k and died
+ * at the 30 s statement_timeout. Both ran every 5 minutes, against a 2.7 GB
+ * table, on a small DB instance. Alone, this query takes 1.5 s cold. An array
+ * of known length plans as primary-key lookups.
  */
 const DELETED_OPEN_WATERMARKS = sql`
   SELECT ow.sandbox_id FROM sandbox_billing_watermark ow
    WHERE ow.finalized_at IS NULL
      AND EXISTS (SELECT 1 FROM sandbox_deletions sd WHERE sd.sandbox_id = ow.sandbox_id)`;
 
+/** One text[] bind parameter. drizzle expands a JS array into a row of
+ *  parameters, which does not cast to text[]. Every element is quoted, and
+ *  `"` and `\` are escaped, so any string survives the array literal. */
+const textArray = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/["\\]/g, '\\$&')}"`).join(',')}}`;
+
 export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
+  let cand: string[] = [];
   try {
+    cand = ((await db.execute(DELETED_OPEN_WATERMARKS)) as any[]).map((r) => r.sandbox_id as string);
+  } catch (e: any) { console.warn(`[reconciler] watermark close candidates err: ${e.message}`); }
+
+  if (cand.length > 0) try {
     // CANDIDATES FIRST, FROM TWO SMALL INDEXES. Nearly every watermark of a
     // deleted sandbox is already finalized by the delete's own flush, so the
     // answer is almost always empty -- and proving that by walking a day of
@@ -3121,11 +3268,9 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
     // DELETED_OPEN_WATERMARKS; the sandbox rows are fetched for the survivors
     // only, under the unchanged predicates below.
     const open = await db.execute(sql`
-      WITH cand AS MATERIALIZED (${DELETED_OPEN_WATERMARKS})
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
              s.stopped_at, s.deleted_at, s.billable_since, d.prev_state
-        FROM cand
-        JOIN sandbox_billing_watermark w ON w.sandbox_id = cand.sandbox_id
+        FROM sandbox_billing_watermark w
         JOIN ${sandboxes} s ON s.id = w.sandbox_id
         -- The state the tombstone was written FROM. The row's own state is
         -- whatever the delete moved it to ('stopping', 'deleted'), which says
@@ -3136,7 +3281,8 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
           SELECT sd.prev_state FROM sandbox_deletions sd
            WHERE sd.sandbox_id = s.id AND sd.deleted_at = s.deleted_at
            ORDER BY sd.id DESC LIMIT 1) d ON true
-       WHERE s.deleted_at IS NOT NULL
+       WHERE w.sandbox_id = ANY(${textArray(cand)}::text[])
+         AND s.deleted_at IS NOT NULL
          AND s.deleted_at > now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
          AND w.finalized_at IS NULL
          -- Pool VMs are platform inventory, not customer compute. The sampler
@@ -3198,21 +3344,21 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
   // window, and pool VMs — is stamped closed so no later cycle can resurrect an
   // interval for a sandbox that is gone. Set-based and cheap: the WHERE only
   // matches rows that are deleted AND still open.
-  try {
+  if (cand.length > 0) try {
     // ONE snapshot for this whole stale close-out, not re-read per row: the
     // set-based UPDATE below and the segment close it drives must agree on
     // whether segments exist to close.
     const accWrite = billingSinks().accumulators;
     await db.transaction(async (tx) => {
       // Same candidates as the close-out above, so the join no longer reads
-      // every deleted sandbox (97k on prod) to find none.
+      // every deleted sandbox (97k on prod) to find none. The close-out may
+      // have finalized some of them since; finalized_at IS NULL drops those.
       const closed = await tx.execute(sql`
-        WITH cand AS MATERIALIZED (${DELETED_OPEN_WATERMARKS})
         UPDATE sandbox_billing_watermark w
            SET finalized_at = now(), updated_at = now()
           FROM ${sandboxes} s
          WHERE s.id = w.sandbox_id
-           AND w.sandbox_id IN (SELECT sandbox_id FROM cand)
+           AND w.sandbox_id = ANY(${textArray(cand)}::text[])
            AND s.deleted_at IS NOT NULL
            AND w.finalized_at IS NULL
            AND ((s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval

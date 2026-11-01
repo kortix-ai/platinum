@@ -22,7 +22,7 @@ import { db, sql as rawSql } from '../db/client';
 import * as dbClient from '../db/client';
 import { SWEEP_DB_MAX } from '../db/poolSize';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
-import { cfgNumber, K, VOL_SIZE_CLASSES_GIB } from '../config';
+import { cfgBool, cfgNumber, K, VOL_SIZE_CLASSES_GIB } from '../config';
 import { volS3, commitDir, objKey, platformObjKey, trashKey, orgPrefix, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
@@ -476,6 +476,27 @@ async function leaseRequest(holder: string): Promise<boolean> {
   return rows.length > 0 && rows[0]!.holder === holder;
 }
 
+/**
+ * Renew a lease this holder still has. Never creates one: a renewal already
+ * in flight when a run ends lands after the run's own DELETE, and as the upsert
+ * above it re-created the lease for a run that was over. The next run then
+ * found it held by someone else and returned at once, doing nothing, for up
+ * to SWEEP_LEASE_S (15 min on prod). Seen as sweepLease.int.test.ts
+ * flaking in CI (2026-10-31): the steal test's run ended in ~10 ms.
+ */
+async function leaseRenew(holder: string): Promise<boolean> {
+  const ttl = `${SWEEP_LEASE_S} seconds`;
+  const rows = await rawSql<{ holder: string }[]>`
+    UPDATE leader_lease SET renewed_at = now(), expires_at = now() + ${ttl}::interval
+     WHERE scope = ${SWEEP_SCOPE} AND holder = ${holder}
+    RETURNING holder
+  `;
+  return rows.length > 0;
+}
+
+/** The two lease statements, for sweepLease.int.test.ts. */
+export const sweepLeaseForTests = { request: leaseRequest, renew: leaseRenew };
+
 const GC_PARALLEL = 32;
 
 /**
@@ -900,6 +921,19 @@ let SWEEP_STALL_MS = 60 * 60_000;
  */
 const SHUTDOWN_REASON = 'the control plane is shutting down';
 let stopRequested = false;
+
+// vol.gc.block_sweep_paused, read live. Prod 2026-10-30: the sweep had not
+// completed in 3 days, every new control plane picked it up within minutes,
+// and its S3 listing streams held ~1.9 GB of buffers (heap snapshot) while the
+// process degraded toward a pegged main thread. A pause stops a running sweep
+// at its next progress check exactly as a shutdown does (finished shards
+// saved, lease released, run recorded interrupted) and starts no new one. The
+// sweep only deletes unreferenced objects, so pausing it only delays
+// reclamation and the volume bill's unique bytes.
+const PAUSED_REASON = 'paused by vol.gc.block_sweep_paused';
+const sweepPaused = (): boolean => { try { return cfgBool(K.VOL_BLOCK_SWEEP_PAUSED); } catch { return false; } };
+const halted = (): boolean => stopRequested || sweepPaused();
+const haltReason = (): string => (stopRequested ? SHUTDOWN_REASON : PAUSED_REASON);
 let wakeStop: () => void = () => {};
 let stopped = new Promise<void>((r) => { wakeStop = r; });
 let activeRun: Promise<unknown> | null = null;
@@ -956,7 +990,7 @@ function leaseKeeper(holder: string) {
     renewing = true;
     try {
       // Bounded: a renewal that never settles must not stop every later one.
-      const ok = await Promise.race([leaseRequest(holder), Bun.sleep(leaseMs() / 4).then(() => { throw new Error('timed out'); })]);
+      const ok = await Promise.race([leaseRenew(holder), Bun.sleep(leaseMs() / 4).then(() => { throw new Error('timed out'); })]);
       if (ok) renewedAt = Date.now();
       else {
         lost = 'sweep lease lost to another control plane';
@@ -970,7 +1004,7 @@ function leaseKeeper(holder: string) {
   t.unref?.();
   return {
     alive: () => {
-      if (stopRequested) throw new SweepAbort(SHUTDOWN_REASON);
+      if (halted()) throw new SweepAbort(haltReason());
       if (lost) throw new SweepAbort(lost);
       if (Date.now() - renewedAt > leaseMs() * 0.8) throw new SweepAbort(`sweep lease could not be renewed for ${Math.round((Date.now() - renewedAt) / 1000)} s`);
       lastBeat = Date.now();
@@ -986,7 +1020,7 @@ function leaseKeeper(holder: string) {
  * Records its run in region_state.
  */
 export async function runBlockSweep(opts: { dryRun?: boolean; infraRetryWaitMs?: number[] } = {}): Promise<OrgSweepResult[]> {
-  if (stopRequested) return [];
+  if (halted()) return [];
   const run = blockSweepRun(opts);
   activeRun = run;
   try { return await run; } finally { if (activeRun === run) activeRun = null; }
@@ -1015,8 +1049,8 @@ async function blockSweepRun(opts: { dryRun?: boolean; infraRetryWaitMs?: number
       for (const org of pending) {
         try { lease?.alive(); } catch (e: any) { lost = true; lostWhy = e?.message ?? String(e); break; }
         const r = await sweepOrg(org, { dryRun: opts.dryRun, alive: lease?.alive, sliceMs: ORG_SLICE_MS });
-        // Stopped for a deploy: not the org's fault, and its finished shards are saved.
-        if (stopRequested && !r.ran) { lost = true; lostWhy = SHUTDOWN_REASON; break; }
+        // Stopped for a deploy or a pause: not the org's fault, and its finished shards are saved.
+        if (halted() && !r.ran) { lost = true; lostWhy = haltReason(); break; }
         if (r.paused) { next.push(org); continue; }
         if (r.infra && infraRetries < waits.length) {
           console.warn(`[vol-gc] sweep ${org}: database unavailable, retrying in this run: ${r.reason}`);
@@ -1042,9 +1076,9 @@ async function blockSweepRun(opts: { dryRun?: boolean; infraRetryWaitMs?: number
       pending = [...next, ...retry];
     }
     complete = !lost;
-    interrupted = lost && stopRequested;
+    interrupted = lost && halted();
     if (interrupted) {
-      console.log(`[vol-gc] sweep stopped for shutdown after ${out.length} of ${orgs.length} org(s); progress saved, lease released, resumed by the next control plane`);
+      console.log(`[vol-gc] sweep stopped (${haltReason()}) after ${out.length} of ${orgs.length} org(s); progress saved, lease released, resumed when it may run again`);
     } else if (lost) {
       // Not recorded as a run, so it is due again in an hour and resumes the
       // shards it finished. Loud: a run that keeps stopping here is the
@@ -1361,7 +1395,7 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   // Checked every two minutes: a run a deploy stopped is resumed on the next
   // control plane's first ticks, not ten minutes or an hour later.
   every(2 * 60_000, 'block-sweep', async () => {
-    if (stopRequested) return;
+    if (halted()) return;
     const st = await readLoop(SWEEP_STATE);
     if (!loopDue(st, Date.now(), DAY, sweepRetryMs(st))) return;
     await runBlockSweep();
@@ -1489,5 +1523,6 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...counter('aec_vol_mount_departing_stuck_total', 'Mounts that went ahead past a departing writer whose save failed for good (tree_too_large, scratch image over budget)', departingWaits.stuck),
     ...counter('aec_vol_mount_subimage_behind_total', 'New drive sub_path mounts that opened on an earlier head\'s image while the head\'s was derived; volume.sync catches them up (this process)', driveSubimageFallbacks.behind),
     ...counter('aec_vol_mount_subimage_waited_total', 'New drive sub_path mounts that waited for the head\'s image because no earlier one was there', driveSubimageFallbacks.waited),
+    ...counter('aec_vol_mount_subimage_stale_total', 'Of those, mounts whose wait ended without the head\'s image (derivation failed or too slow) and that opened on an earlier image of any age instead of answering 503', driveSubimageFallbacks.stale),
   ];
 }

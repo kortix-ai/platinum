@@ -1592,7 +1592,7 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
       -- (usageMicros carries every class's divisor).
       SUM(${usageMicros()}) AS micros_total,
       COUNT(*)::int AS rows
-    FROM ${usageWindow(since)} usage_events
+    FROM ${usageWindow(since, null, orgId)} usage_events
     WHERE org_id = ${orgId}
     GROUP BY event_type, size_class
     ORDER BY event_type, size_class
@@ -1634,7 +1634,7 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
       -- (usageMicros carries every class's divisor).
       SUM(${usageMicros()}) AS micros_total,
       COUNT(*)::int AS rows
-    FROM ${usagePeriod(since)} usage_events
+    FROM ${usagePeriod(since, orgId)} usage_events
     WHERE org_id = ${orgId}
     GROUP BY event_type, size_class
     ORDER BY event_type, size_class
@@ -1658,7 +1658,7 @@ export async function getUserSpendMicros(orgId: string, userId: string, sinceMs:
   const since = new Date(sinceMs);
   const rows = await ex.execute(sql`
     SELECT COALESCE(SUM(${usageMicros()}), 0) AS micros
-    FROM ${usagePeriod(since)} usage_events
+    FROM ${usagePeriod(since, orgId)} usage_events
     WHERE org_id = ${orgId}
       AND user_id = ${userId}
   `);

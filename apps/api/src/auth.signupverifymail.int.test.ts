@@ -85,4 +85,30 @@ describe('sign-up mails the verification link', () => {
     const [u] = await pg`SELECT email_verified FROM bauth_user WHERE id = ${userId}`;
     expect(u.email_verified).toBe(true);
   });
+  dbTest('a sign-up that names no return (API, SDK, CLI) still lands on the dashboard', async () => {
+    const other = `verify-on-signup-api-${crypto.randomUUID()}@example.com`;
+    const r = await fetch(`${base}/api/auth/sign-up/email`, {
+      method: 'POST', redirect: 'manual',
+      headers: { origin: APP, 'content-type': 'application/json' },
+      body: JSON.stringify({ email: other, password: 'correct horse battery staple', name: 'Api' }),
+    });
+    expect(r.status).toBe(200);
+    const [u] = await pg`SELECT id FROM bauth_user WHERE email = ${other}`;
+    const [m] = await pg`SELECT organization_id FROM bauth_member WHERE user_id = ${u.id} LIMIT 1`;
+    try {
+      const mail = mails.filter((x) => x.to === other)[0];
+      const link = mail.text.match(/https?:\/\/\S+verify-email\?\S+/)?.[0];
+      expect(new URL(link!).searchParams.get('callbackURL')).toBe(`${APP}/dashboard?verified=1&tab=billing`);
+      const verify = await fetch(link!, { redirect: 'manual' });
+      expect(verify.status).toBe(302);
+      expect(verify.headers.get('location')).toBe(`${APP}/dashboard?verified=1&tab=billing`);
+    } finally {
+      await pg`DELETE FROM audit_events WHERE org_id = ${m.organization_id}`;
+      await pg`DELETE FROM bauth_session WHERE user_id = ${u.id}`;
+      await pg`DELETE FROM bauth_account WHERE user_id = ${u.id}`;
+      await pg`DELETE FROM bauth_member WHERE user_id = ${u.id}`;
+      await pg`DELETE FROM bauth_user WHERE id = ${u.id}`;
+      await cleanupOrg(pg, m.organization_id);
+    }
+  });
 });
