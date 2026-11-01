@@ -404,6 +404,10 @@ export interface Metrics {
   volMergeBacklogAgeSec: number;
   /** Seconds since the block sweep (billing + reclaim) last completed, 0 while no volume is old enough to need it. */
   volSweepStaleSec: number;
+  /** Seconds since the block sweep last made progress (a root walked, a shard listed or finished, a run completed). */
+  volSweepStallSec: number;
+  /** Live v1 volumes: what one block sweep run has to cover. */
+  volSweepVolumes: number;
   /** Commits whose commit.json has not reached S3 after 10 minutes. */
   volCommitJsonLag: number;
   /** Orgs whose last block sweep aborted: nothing reclaimed or billed for them. */
@@ -910,13 +914,21 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           -- OUR host is missing unqualified-search-registries (#499) and must
           -- keep paging. The line is who can fix it.
           AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|Requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'`],
+    // A create that named a dedicated pool AND declined a fallback
+    // (pool_fallback "none") is the caller's own choice, not a refusal of a
+    // customer: Kortix CI (VULCAN) probes its one-host `fast` pool that way and
+    // retries on general. On 2026-10-30 those probes were 100 of 129 "refused
+    // requests" while the fast host was drained, and the page read as an outage.
     ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events
         WHERE created_at > now() - make_interval(mins => ${cfg.denialWindowMin})
           AND status IN ('error', 'denied')
           AND action <> 'auth.sign_in_failed'
           AND (action LIKE '%no_capacity%' OR action LIKE '%denied%'
                OR action LIKE '%rejected%' OR action LIKE '%exhausted%'
-               OR action LIKE '%_limit%')`],
+               OR action LIKE '%_limit%')
+          AND NOT (action LIKE '%no_capacity%'
+                   AND metadata->>'pool_fallback' = 'none'
+                   AND COALESCE(metadata->>'pool', 'general') <> 'general')`],
     // Appended LAST on purpose: alert-cron.test.ts mocks `sql` positionally by
     // call index, so inserting a check mid-array silently reshuffles every
     // assertion after it. Order is functionally irrelevant — checks are keyed
@@ -1562,6 +1574,16 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
                           (SELECT (value->>'lastSuccessAt')::bigint / 1000.0 FROM region_state WHERE key = 'vol.gc.block_sweep')))::bigint,
                         ${cfg.volSweepStaleHours} * 3600 * 10)
               END)::int AS n`],
+    // The run's last progress: the heartbeat the running sweep writes
+    // (progressAt, from its lease renewals), each org's saved shards, and the
+    // last completed run. Nothing at all: as stale as the run itself.
+    ['volSweepStallSec', sql`
+      SELECT COALESCE(EXTRACT(EPOCH FROM now() - GREATEST(
+               (SELECT to_timestamp((value->>'progressAt')::bigint / 1000.0) FROM region_state WHERE key = 'vol.gc.block_sweep'),
+               (SELECT to_timestamp((value->>'lastSuccessAt')::bigint / 1000.0) FROM region_state WHERE key = 'vol.gc.block_sweep'),
+               (SELECT max(updated_at) FROM region_state WHERE key LIKE 'vol.gc.block_sweep.org.%'))),
+             ${cfg.volSweepStaleHours} * 3600 * 10)::bigint::int AS n`],
+    ['volSweepVolumes', sql`SELECT count(*)::int AS n FROM volumes WHERE driver = 'vold' AND deleted_at IS NULL`],
     ['volCommitJsonLag', sql`SELECT count(*)::int AS n FROM volume_commits
         WHERE s3_written = false AND created_at < now() - interval '10 minutes'`],
     ['volSweepAborted', sql`SELECT COALESCE((SELECT (value->>'abortedCount')::int FROM region_state
@@ -1640,7 +1662,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1760,6 +1782,24 @@ export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg:
 export const WAL_SLOT_WARN_MB = 2048, WAL_SLOT_CRIT_MB = 5120;
 export const WAL_SLOT_INACTIVE_WARN_MIN = 10, WAL_SLOT_INACTIVE_CRIT_MIN = 60;
 
+/** The gate-comparable `count` for a metric that GROWS BY ITSELF every tick
+ *  while the problem merely persists: an age, or WAL piling up behind a dead
+ *  consumer.
+ *
+ *  decideDeliveries re-pages whenever `count` rises. Fed raw seconds, an age
+ *  rises on every 2-minute run, so "still broken" reads as "worse" every time
+ *  and the hourly-reminder rule never gets a say. Because the message embeds the
+ *  same number, Better Stack also opens a DISTINCT issue per page. 2026-11-01:
+ *  US replication stalled at 04:05, the US copy of the spend heartbeat froze,
+ *  and spend_gate_stale@us-east paged 326 times in 11 h — every page identical
+ *  except the seconds. vol_sweep_stale already counts in hours and was held
+ *  correctly through the same window.
+ *
+ *  Ages count in whole hours (a re-page per hour of growth, the same cadence as
+ *  the reminder); sizes count in doublings. The message keeps the exact number. */
+export const ageHours = (sec: number) => Math.floor(Math.max(0, sec) / 3600);
+export const sizeDoublings = (mb: number) => Math.floor(Math.log2(Math.max(1, mb)));
+
 /** The fleet-capacity box, as a person reads it: '16 vCPU/64 GB/100 GB'. */
 export function boxShape(cfg: Pick<Config, 'boxCpu' | 'boxRamMb' | 'boxDiskGb'>): string {
   return `${cfg.boxCpu} vCPU/${Math.round(cfg.boxRamMb / 1024)} GB/${cfg.boxDiskGb} GB`;
@@ -1811,6 +1851,36 @@ export async function trackGuestDiskFull(sql: postgres.Sql, cfg: Config, nowMs: 
     console.error('[alert-cron] guest disk check failed:', (e as any)?.message ?? e);
     return { count: 0, detail: '', ids: [] };
   }
+}
+
+/** Live volumes one PT_ALERT_VOL_SWEEP_STALE_HOURS window covers: each further block of them adds a window to the ceiling. */
+export const VOL_SWEEP_VOLUMES_PER_WINDOW = 5000;
+
+/**
+ * Why vol_sweep_stale pages, or null. Two conditions, both past
+ * PT_ALERT_VOL_SWEEP_STALE_HOURS (H, 36) without a completed run:
+ *
+ *  - stuck: no progress for H/6 (6 h). The sweep beats region_state while it
+ *    works (every root walked, every 1000 objects listed, every shard
+ *    finished), so this is a sweep that is not running at all, or one wedged
+ *    in a single step.
+ *  - too slow: no completed run for H x ceil(live v1 volumes / 5000). One run
+ *    covers every org in turn, so it is longer the more volumes there are; a
+ *    run that keeps advancing but restarts (a restart redoes the walk) or
+ *    crawls is caught here. 13.8k volumes (prod 2026-10-31): 108 h.
+ *
+ * A big fleet's run that is advancing takes longer than H and stays quiet
+ * until the ceiling (2026-10-31: paged at 71 h on a run still finishing shards).
+ */
+export function volSweepVerdict(m: Pick<Metrics, 'volSweepStaleSec' | 'volSweepStallSec' | 'volSweepVolumes'>, cfg: Pick<Config, 'volSweepStaleHours'>): string | null {
+  const base = cfg.volSweepStaleHours * 3600;
+  if (!(m.volSweepStaleSec > base)) return null;
+  const stall = base / 6;
+  if (Number(m.volSweepStallSec) > stall) return `has made no progress for ${Math.round(m.volSweepStallSec / 3600)}h (stuck past ${Math.round(stall / 3600)}h)`;
+  const windows = Math.max(1, Math.ceil((Number(m.volSweepVolumes) || 0) / VOL_SWEEP_VOLUMES_PER_WINDOW));
+  const ceiling = base * windows;
+  if (m.volSweepStaleSec > ceiling) return `is past its ${Math.round(ceiling / 3600)}h ceiling for ${m.volSweepVolumes} live volumes though still advancing (restarting or too slow)`;
+  return null;
 }
 
 export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = ''): Alert[] {
@@ -1878,17 +1948,17 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
     + `to_jsonb(s)->>'inactive_since' AS inactive_since FROM pg_replication_slots s WHERE slot_type = 'logical'. Fix the subscriber; `
     + `if it cannot catch up, SELECT pg_drop_replication_slot('<slot>') (then re-seed that subscription).`;
   if (m.walSlotRetainedMb >= WAL_SLOT_CRIT_MB)
-    alerts.push({ key: 'wal_slot_retention', severity: 'critical', count: m.walSlotRetainedMb,
+    alerts.push({ key: 'wal_slot_retention', severity: 'critical', count: sizeDoublings(m.walSlotRetainedMb),
       message: `a logical replication slot holds back ${m.walSlotRetainedMb} MB of WAL on this database (max_slot_wal_keep_size is unlimited): `
         + `the disk fills until every write fails. ${walFix}` });
   else if (m.walSlotRetainedMb >= WAL_SLOT_WARN_MB)
-    alerts.push({ key: 'wal_slot_retention', severity: 'warning', count: m.walSlotRetainedMb,
+    alerts.push({ key: 'wal_slot_retention', severity: 'warning', count: sizeDoublings(m.walSlotRetainedMb),
       message: `a logical replication slot holds back ${m.walSlotRetainedMb} MB of WAL and growing means its subscriber is not consuming. ${walFix}` });
   if (m.walSlotInactiveMin >= WAL_SLOT_INACTIVE_CRIT_MIN)
-    alerts.push({ key: 'wal_slot_inactive', severity: 'critical', count: m.walSlotInactiveMin,
+    alerts.push({ key: 'wal_slot_inactive', severity: 'critical', count: ageHours(m.walSlotInactiveMin * 60),
       message: `a logical replication slot has had no consumer for ${m.walSlotInactiveMin} min: its subscriber is down and the slot is retaining WAL. ${walFix}` });
   else if (m.walSlotInactiveMin >= WAL_SLOT_INACTIVE_WARN_MIN)
-    alerts.push({ key: 'wal_slot_inactive', severity: 'warning', count: m.walSlotInactiveMin,
+    alerts.push({ key: 'wal_slot_inactive', severity: 'warning', count: ageHours(m.walSlotInactiveMin * 60),
       message: `a logical replication slot has had no consumer for ${m.walSlotInactiveMin} min. ${walFix}` });
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
@@ -2120,10 +2190,12 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
     alerts.push({ key: 'vol_merge_backlog', severity: 'warning', count: Math.round(m.volMergeBacklogAgeSec / 60),
       message: `a volume's merges have made no progress for ${Math.round(m.volMergeBacklogAgeSec / 60)}m: writers on that volume do not see each other's commits. `
         + `A lost gateway host is reassigned within a minute, so this is a batch failing and backing off (volume_merge_jobs.error) or no healthy vol-capable host` });
-  if (m.volSweepStaleSec > cfg.volSweepStaleHours * 3600)
+  const sweep = volSweepVerdict(m, cfg);
+  if (sweep)
     alerts.push({ key: 'vol_sweep_stale', severity: 'warning', count: Math.round(m.volSweepStaleSec / 3600),
-      message: `the volume block sweep has not completed for ${Math.round(m.volSweepStaleSec / 3600)}h: volume unique_bytes (the bill) is stale and `
-        + `deleted data is not reclaimed. Check the CP leader's '[vol-gc]' log lines and region_state 'vol.gc.block_sweep'` });
+      message: `the volume block sweep has not completed for ${Math.round(m.volSweepStaleSec / 3600)}h and ${sweep}: volume unique_bytes `
+        + `(the bill) is stale and deleted data is not reclaimed. Check 'journalctl -u platinum-vol-sweep' on the CP box (or the CP's `
+        + `'[vol-gc]' lines where the unit is not installed) and region_state 'vol.gc.block_sweep%'` });
   if (m.volCommitJsonLag > 0)
     alerts.push({ key: 'vol_commit_json_lag', severity: 'warning', count: m.volCommitJsonLag,
       message: `${m.volCommitJsonLag} volume commit(s) have no commit.json in S3 after 10 minutes: the bucket alone cannot rebuild those heads. `
@@ -2185,13 +2257,13 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `billable sandboxes are at ${m.billingSampleCeilingPct}% of the uptime sampler's per-cycle scan budget (${SAMPLE_CEILING} candidates)`
         + ` — at 100% the cycle starts stopping early and settlement latency stops being 60s. This is the lead time; there is none after the cliff.` });
   if (m.billingUnsettledSec >= cfg.billingUnsettledCritSec)
-    alerts.push({ key: 'billing_unsettled_age', severity: 'critical', count: m.billingUnsettledSec,
+    alerts.push({ key: 'billing_unsettled_age', severity: 'critical', count: ageHours(m.billingUnsettledSec),
       message: `the oldest unsettled billing watermark is ${m.billingUnsettledSec}s old`
         + ` — usage is metered but not settled, and past billing.max_arrears_secs the excess is WRITTEN OFF rather than billed.`
         + ` Either the sampler is not running (check the leader and platinum_billing_sample_cycles_total), or it is running and cannot keep up (check platinum_billing_sample_batch_stops_total).`
         + ` Name the laggards: SELECT w.sandbox_id, s.state, w.billed_through FROM sandbox_billing_watermark w JOIN sandboxes s ON s.id = w.sandbox_id WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL ORDER BY w.billed_through LIMIT 20;` });
   else if (m.billingUnsettledSec >= cfg.billingUnsettledWarnSec)
-    alerts.push({ key: 'billing_unsettled_age', severity: 'warning', count: m.billingUnsettledSec,
+    alerts.push({ key: 'billing_unsettled_age', severity: 'warning', count: ageHours(m.billingUnsettledSec),
       message: `the oldest unsettled billing watermark is ${m.billingUnsettledSec}s old, past MAX_SAMPLE_SECS`
         + ` — one cycle can no longer settle it in full, so the backlog has started to compound rather than clear.` });
   // NOT a warning. Once the verdicts have expired the platform is not enforcing
@@ -2199,7 +2271,7 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   // construction the ones spending the most. Nothing else here can see it: the
   // gate, its cache and its fail-open all live inside a process.
   if (m.spendGateStaleSec >= cfg.spendGateStaleSec)
-    alerts.push({ key: 'spend_gate_stale', severity: 'critical', count: m.spendGateStaleSec,
+    alerts.push({ key: 'spend_gate_stale', severity: 'critical', count: ageHours(m.spendGateStaleSec),
       message: `the spend-limit evaluator last completed a sweep ${m.spendGateStaleSec}s ago (limit ${cfg.spendGateStaleSec}s)`
         + ` — cached verdicts expire after 10 minutes and the gate then answers NOT-OVER-LIMIT for every org, so hard usage limits are no longer being enforced.`
         + ` The per-org month-to-date read grows with the period, so this is reached by ordinary growth late in the month.`

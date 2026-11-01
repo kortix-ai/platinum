@@ -903,7 +903,11 @@ elif [ -n "$NETCONF" ]; then
 fi
 
 # Load virtio + vsock chain directly (skip modprobe to avoid modules.dep parse).
-KVER=$(uname -r)
+# A driver the kernel already has (built in, as in the Platinum guest kernel)
+# is on the virtio bus before init runs. Its .ko would only be refused, after
+# insmod has read and decompressed it: ~20 ms of every boot for the vsock trio
+# and virtiofs, which most templates carry as both .ko and .ko.zst.
+read -r KVER < /proc/sys/kernel/osrelease || KVER=$(uname -r)
 for mod in \
   /lib/modules/$KVER/kernel/drivers/virtio/virtio.ko* \
   /lib/modules/$KVER/kernel/drivers/virtio/virtio_ring.ko* \
@@ -915,10 +919,14 @@ for mod in \
   /lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko* \
   /lib/modules/$KVER/kernel/fs/fuse/fuse.ko* \
   /lib/modules/$KVER/kernel/fs/fuse/virtiofs.ko*; do
+  case "$mod" in
+    */vsock.ko*|*/vmw_vsock_virtio_transport*.ko*) [ -e /sys/bus/virtio/drivers/vmw_vsock_virtio_transport ] && continue ;;
+    */virtiofs.ko*) [ -e /sys/bus/virtio/drivers/virtiofs ] && continue ;;
+  esac
   [ -e "$mod" ] && insmod "$mod" 2>/dev/null
 done
 
-CMDLINE=$(cat /proc/cmdline)
+read -r CMDLINE < /proc/cmdline || CMDLINE=$(cat /proc/cmdline)
 PT_IP=""; PT_GW=""; PT_MASK="24"
 for tok in $CMDLINE; do
   case "$tok" in
@@ -1097,7 +1105,7 @@ ulimit -Hn 1048576 2>/dev/null || true
 ulimit -Sn 65536   2>/dev/null || true
 # Resolvable hostname — the kernel boots as "(none)", so sudo/JVMs/some tooling
 # warn or stall. Set it and make it resolve in /etc/hosts.
-_hn=$(cat /etc/hostname 2>/dev/null); [ -n "$_hn" ] || _hn=aec-sandbox
+_hn=; [ -r /etc/hostname ] && { read -r _hn < /etc/hostname || :; }; [ -n "$_hn" ] || _hn=aec-sandbox
 hostname "$_hn" 2>/dev/null || true
 grep -qi "[[:space:]]$_hn\(\$\|[[:space:]]\)" /etc/hosts 2>/dev/null || echo "127.0.1.1 $_hn" >> /etc/hosts 2>/dev/null || true
 # machine-id: dbus/Electron/Chromium derive identity from it; empty → warnings.

@@ -582,19 +582,27 @@ func TestAntispoofArmedOnlyAfterRecovery(t *testing.T) {
 // EBUSY note in network.go's header).
 func TestSetupTAPBindsBeforeBridgeJoin(t *testing.T) {
 	src := srcOf(t, "network.go")
-	fn := src[strings.Index(src, "func setupTAP("):]
-	fn = fn[:strings.Index(fn, "\n}\n")]
-	bind := strings.Index(fn, "stageTapBindings(")
-	master := strings.Index(fn, `"link set dev %s master %s"`)
-	up := strings.Index(fn, `"link set dev %s up"`)
-	if bind < 0 || master < 0 || up < 0 {
-		t.Fatalf("setupTAP shape changed (bind=%d master=%d up=%d)", bind, master, up)
+	body := func(decl string) string {
+		fn := src[strings.Index(src, decl):]
+		return fn[:strings.Index(fn, "\n}\n")]
 	}
-	if bind > master {
+	setup, join, prep := body("func setupTAP("), body("func joinTapBridge("), body("func prepareTapNetwork(")
+	bind, joined := strings.Index(setup, "stageTapBindings("), strings.Index(setup, "joinTapBridge(")
+	master := strings.Index(join, `"link set dev %s master %s"`)
+	up := strings.Index(join, `"link set dev %s up"`)
+	if bind < 0 || joined < 0 || master < 0 || up < 0 {
+		t.Fatalf("setupTAP shape changed (bind=%d join=%d master=%d up=%d)", bind, joined, master, up)
+	}
+	if bind > joined {
 		t.Fatal("setupTAP must register the TAP's addresses BEFORE it joins the bridge")
 	}
 	if master > up {
-		t.Fatal("setupTAP must keep the master-before-up order (EBUSY history on the burst spawn path)")
+		t.Fatal("joinTapBridge must keep the master-before-up order (EBUSY history on the burst spawn path)")
+	}
+	// The concurrent path keeps the same order (proven by timing in
+	// TestPrepareTapNetworkResumeKeepsEveryOrderingAndOverlapsTheRest).
+	if s, j := strings.Index(prep, "tapNet.stageBindings("), strings.Index(prep, "tapNet.joinBridge("); s < 0 || j < 0 || s > j {
+		t.Fatal("prepareTapNetwork must stage the TAP's bindings before it joins the bridge")
 	}
 	if !strings.Contains(src, "releaseTapBindings(tapName)") {
 		t.Fatal("teardownTAP must release the TAP registry entry and nft bindings")

@@ -69,6 +69,26 @@ async function volume(syncMode: 'drive' | 'git', images: Array<[number, string]>
   return { volId, c1, c2 };
 }
 
+// The gateway's derivations failing for `ms` (an S3 block whose GET never
+// answers, as on prod 2026-10-31): every derivation command for `subPath` that
+// appears in that window is marked failed. Resolves to how many there were.
+async function failDerivations(volId: string, subPath: string, ms = 3_000): Promise<number> {
+  const ids = new Set<string>();
+  for (const end = Date.now() + ms; Date.now() < end;) {
+    const done = await pg`UPDATE host_commands SET status = 'failed', error_message = 'volimg: read source: timeout awaiting response headers'
+                          WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${volId} AND payload->>'subPath' = ${subPath}
+                            AND status <> 'failed' RETURNING id`;
+    for (const r of done) ids.add(r.id);
+    await Bun.sleep(25);
+  }
+  return ids.size;
+}
+
+const quiet = async <T>(f: () => Promise<T>): Promise<T> => {
+  const warn = console.warn; console.warn = () => {};
+  try { return await f(); } finally { console.warn = warn; }
+};
+
 const specs = (volId: string) => [
   { mountPath: '/drives/me', volume: volId, readOnly: false, subdir: 'Users/a' },
   { mountPath: '/drives/company', volume: volId, readOnly: false, subdir: 'Company' },
@@ -141,14 +161,73 @@ dbTest('a git-mode volume still waits for the head\'s image', async () => {
   expect(String(err?.message)).toContain('still being derived');
 });
 
-dbTest('an earlier image past the age bound is not used', async () => {
-  const { prepareMounts, newestEarlierSubimage } = await import('./mounts');
+dbTest('an earlier image past the age bound is not used up front: the mount waits for the head first', async () => {
+  const { newestEarlierSubimage } = await import('./mounts');
   const { volId } = await volume('drive', [[2, 'Users/a'], [1, 'Company']], 7_200);
   expect(await newestEarlierSubimage(volId, 'Company', 2, 3_600)).toBeNull();
   expect(await newestEarlierSubimage(volId, 'Company', 2, 10_800)).not.toBeNull();
+  expect(await newestEarlierSubimage(volId, 'Company', 2, Number.POSITIVE_INFINITY)).not.toBeNull();
   expect(await newestEarlierSubimage(volId, 'Company', 2, 0)).toBeNull();
+});
+
+// Prod 2026-10-31: one stalled S3 block failed every derivation of one folder
+// for 37 minutes, and 75 creates answered 503 after their 20 s wait while the
+// folder's images from earlier heads (over an hour old) sat unused.
+dbTest('a wait that ends without the head\'s image opens on an earlier image of any age, not 503', async () => {
+  const { prepareMounts, driveSubimageFallbacks } = await import('./mounts');
+  const { volId, c1, c2 } = await volume('drive', [[2, 'Users/a'], [1, 'Company']], 7_200);
+  const stale = driveSubimageFallbacks.stale;
+  const t0 = performance.now();
+  const [me, company] = await quiet(() => prepareMounts(orgId, specs(volId), { subimageWaitMs: 800, mayCreateSubdirs: false, openBehindHead: true }));
+  const elapsed = performance.now() - t0;
+  expect(me!.commit.commitId).toBe(c2);
+  expect(company!.commit.commitId).toBe(c1);
+  expect(company!.baseCommitId).toBe(c1);
+  expect(company!.behindHead).toBe(true);
+  // The head's image was waited for in full first.
+  expect(elapsed).toBeGreaterThanOrEqual(750);
+  expect(driveSubimageFallbacks.stale).toBe(stale + 1);
+});
+
+dbTest('a derivation that FAILS opens on the earlier image at once, without waiting out the rest', async () => {
+  const { prepareMounts } = await import('./mounts');
+  const { volId, c1 } = await volume('drive', [[2, 'Users/a'], [1, 'Company']], 7_200);
+  const failing = failDerivations(volId, 'Company');
+  const t0 = performance.now();
+  const [, company] = await quiet(() => prepareMounts(orgId, specs(volId), { subimageWaitMs: 15_000, mayCreateSubdirs: false, openBehindHead: true }));
+  const elapsed = performance.now() - t0;
+  expect(await failing).toBeGreaterThan(0);
+  expect(company!.commit.commitId).toBe(c1);
+  expect(company!.behindHead).toBe(true);
+  expect(elapsed).toBeLessThan(5_000);
+});
+
+dbTest('with vol.subimage_failed_fallback off, a failed or slow derivation answers 503 as before', async () => {
+  const { prepareMounts } = await import('./mounts');
+  const { setConfig, K } = await import('../config');
+  await setConfig(K.VOL_SUBIMAGE_FAILED_FALLBACK, false, 'driveSubimageFallback.int.test');
+  try {
+    const slow = await volume('drive', [[2, 'Users/a'], [1, 'Company']], 7_200);
+    const err = await prepareMounts(orgId, specs(slow.volId), { subimageWaitMs: 800, mayCreateSubdirs: false, openBehindHead: true }).then(() => null, (e) => e);
+    expect(err?.status).toBe(503);
+    expect(String(err?.message)).toContain('still being derived');
+    const broken = await volume('drive', [[2, 'Users/a'], [1, 'Company']], 7_200);
+    const failing = failDerivations(broken.volId, 'Company');
+    const err2 = await prepareMounts(orgId, specs(broken.volId), { subimageWaitMs: 15_000, mayCreateSubdirs: false, openBehindHead: true }).then(() => null, (e) => e);
+    expect(await failing).toBeGreaterThan(0);
+    expect(err2?.status).toBe(503);
+    expect(String(err2?.message)).toContain('deriving the sub_path image failed');
+  } finally {
+    await setConfig(K.VOL_SUBIMAGE_FAILED_FALLBACK, true, 'driveSubimageFallback.int.test');
+  }
+});
+
+dbTest('a folder with no earlier image at all still answers 503 when its wait ends', async () => {
+  const { prepareMounts } = await import('./mounts');
+  const { volId } = await volume('drive', [[2, 'Users/a']]);
   const err = await prepareMounts(orgId, specs(volId), { subimageWaitMs: 800, mayCreateSubdirs: false, openBehindHead: true }).then(() => null, (e) => e);
   expect(err?.status).toBe(503);
+  expect(String(err?.message)).toContain('still being derived');
 });
 
 dbTest('a mount attached to a running sandbox (no openBehindHead) still waits for the head\'s image', async () => {

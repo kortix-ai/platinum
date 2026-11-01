@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -264,4 +265,103 @@ func TestGetFileResendsAStalledGet(t *testing.T) {
 	if d := time.Since(start); d > getStallAfter(0)+2*time.Second {
 		t.Fatalf("stalled GET took %s", d)
 	}
+}
+
+type ownershipTransport func(*http.Request) (*http.Response, error)
+
+func (f ownershipTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A losing request can still be inside RoundTrip when the winning hedge
+// lets PutFresh return. The caller may then reuse its buffer. This transport
+// holds that losing RoundTrip until reuse; it never reads a request after
+// that RoundTrip has returned, and closes each request body before returning.
+func TestHedgedPutOwnsBodyUntilEveryRequestFinishes(t *testing.T) {
+	raw := make([]byte, BlockSize)
+	rand.New(rand.NewSource(5301)).Read(raw)
+	want := Sum(raw)
+	if encoded := Encode(raw); len(encoded) != len(raw) || &encoded[0] != &raw[0] {
+		t.Fatal("fixture must exercise incompressible pass-through encoding")
+	}
+	var requests atomic.Int64
+	var roundTrips sync.WaitGroup
+	primaryEntered := make(chan struct{})
+	releasePrimary := make(chan struct{})
+	type bodyResult struct {
+		request int64
+		sha     SHA
+		size    int
+		err     error
+	}
+	results := make(chan bodyResult, 2)
+	transport := ownershipTransport(func(r *http.Request) (*http.Response, error) {
+		roundTrips.Add(1)
+		defer roundTrips.Done()
+		if r.Method != http.MethodPut {
+			return nil, fmt.Errorf("unexpected %s", r.Method)
+		}
+		n := requests.Add(1)
+		if n == 1 {
+			close(primaryEntered)
+			<-releasePrimary
+		}
+		body, err := io.ReadAll(r.Body)
+		r.Body.Close()
+		if err == nil && strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
+			body = unchunk(body)
+		}
+		if err == nil {
+			body, err = Decode(body)
+		}
+		results <- bodyResult{request: n, sha: Sum(body), size: len(body), err: err}
+		return &http.Response{StatusCode: 200, Status: "200 OK", Header: http.Header{"Etag": []string{`"fixture"`}}, Body: io.NopCloser(bytes.NewReader(nil)), ContentLength: 0, Request: r}, nil
+	})
+	mc, err := minio.New("owned-fixture.invalid", &minio.Options{Creds: credentials.NewStaticV4("fixture", "fixture-only", ""), Region: "us-east-1", BucketLookup: minio.BucketLookupPath, Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := NewS3Store(S3Config{Client: mc, Bucket: "fixture", Root: "vol", Parallelism: 32, BlockCache: -1})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		sha, up, err := st.PutFresh(ctx, "org", raw)
+		if err == nil && (sha != want.String() || !up) {
+			err = fmt.Errorf("PutFresh result %s %v", sha, up)
+		}
+		done <- err
+	}()
+	select {
+	case <-primaryEntered:
+	case <-ctx.Done():
+		close(releasePrimary)
+		t.Fatal("primary did not enter")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			close(releasePrimary)
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		close(releasePrimary)
+		t.Fatal("hedge did not finish")
+	}
+	// The public synchronous call has returned, so its caller owns raw again.
+	for i := range raw {
+		raw[i] ^= 0x5a
+	}
+	mutated := Sum(raw)
+	close(releasePrimary)
+	for i := 0; i < 2; i++ {
+		select {
+		case result := <-results:
+			t.Logf("request=%d size=%d expected_sha=%s actual_sha=%s reused_sha=%s error=%v", result.request, result.size, want.String(), result.sha.String(), mutated.String(), result.err)
+			if result.err != nil || result.size != BlockSize || result.sha != want {
+				t.Errorf("request %d consumed caller bytes after PutFresh returned: got %s want %s", result.request, result.sha.String(), want.String())
+			}
+		case <-time.After(time.Second):
+			t.Fatal("held request did not complete")
+		}
+	}
+	roundTrips.Wait()
 }

@@ -42,11 +42,6 @@ pub(crate) trait Remote: Sync {
         let b = b.clone();
         async move { Ok(b) }
     }
-    /// What `b` cost today, now and every few minutes after, for the window
-    /// title. None: no title.
-    fn cost_feed(&self, _b: &DevBox) -> Option<mpsc::UnboundedReceiver<f64>> {
-        None
-    }
     /// The last [`Remote::connect`] went over the link (its shell is dev's already).
     fn via_link(&self) -> bool {
         false
@@ -436,9 +431,6 @@ pub(crate) async fn run_timed_gated<R: Remote>(
         titled: false,
         down_since: None,
         ctrl_c_at: None,
-        cost: None,
-        cost_shown: None,
-        cost_usd: None,
         went_down: false,
         wakes: None,
         title_at: None,
@@ -447,7 +439,6 @@ pub(crate) async fn run_timed_gated<R: Remote>(
     s.wakes = Some(s.term.wakes.get_or_insert_with(ptxp_api::wake::Wakes::spawn).subscribe());
     let r = s.run().await;
     s.untitle();
-    s.uncost();
     // Raw mode off before the caller prints anything (the error, the shell).
     drop(s.term.guard.take());
     (r, s.times)
@@ -550,15 +541,9 @@ struct Session<'a, R: Remote> {
     down_since: Option<Instant>,
     /// A Ctrl-C held during a reconnect: a second one leaves.
     ctrl_c_at: Option<Instant>,
-    /// What the box cost today ([`Remote::cost_feed`]), once a session is ready.
-    cost: Option<mpsc::UnboundedReceiver<f64>>,
     /// The machine stopped under a live shell (a stop, a restart, a resize):
     /// its shell was stopped, it did not exit.
     went_down: bool,
-    /// The cost title shown (pushed once on the title stack, popped at the end).
-    cost_shown: Option<String>,
-    /// What the box cost today, last heard (the title again after a rename).
-    cost_usd: Option<f64>,
 }
 
 impl<R: Remote> Session<'_, R> {
@@ -607,41 +592,12 @@ impl<R: Remote> Session<'_, R> {
         }
     }
 
-    /// `⬡ main · $3.20 today` in the window title (pushed on the title stack
-    /// the first time, so the window gets its own title back at the end).
-    /// Only when it changed, and never over the reconnect title.
-    fn cost_title(&mut self, usd: f64) {
-        self.cost_usd = Some(usd);
-        if !self.term.tty || self.titled {
-            return;
-        }
-        let t = format!("⬡ {} · ${usd:.2} today", label(&self.b.name));
-        if self.cost_shown.as_deref() == Some(t.as_str()) {
-            return;
-        }
-        if self.cost_shown.is_none() {
-            self.term.out.write(b"\x1b[22;0t");
-        }
-        self.term.out.write(format!("\x1b]2;{t}\x07").as_bytes());
-        self.cost_shown = Some(t);
-    }
-
     /// The machine was renamed under this window: it goes by the new name
     /// from now on (the title, the link's endpoint, every message).
     fn follow_rename(&mut self) {
         if let Some(to) = self.remote.renamed(&self.b) {
             self.b.sandbox_name = ptxp_api::spec::sandbox_name(&to);
             self.b.name = to;
-            if let Some(usd) = self.cost_usd {
-                self.cost_title(usd);
-            }
-        }
-    }
-
-    fn uncost(&mut self) {
-        self.cost = None;
-        if self.cost_shown.take().is_some() {
-            self.term.out.write(b"\x1b[23;0t");
         }
     }
 
@@ -1214,9 +1170,6 @@ impl<R: Remote> Session<'_, R> {
                 $self.title_at = None;
                 $self.ctrl_c_at = None;
                 $self.untitle();
-                if $self.cost.is_none() {
-                    $self.cost = remote.cost_feed(&b);
-                }
                 let seen = $self.size_seen.replace((b.cpu, b.ram_mb));
                 // Asked to resume, got a new session: the box restarted under us.
                 if let (Some(a), Some(got)) = (asked, $self.stream) {
@@ -1414,7 +1367,6 @@ impl<R: Remote> Session<'_, R> {
                     self.trace("woke: dropping the connection from before");
                     return End::Dropped;
                 }
-                Some(usd) = next_cost(&mut self.cost) => self.cost_title(usd),
                 _ = names.tick() => self.follow_rename(),
                 _ = &mut reveal_at, if !reveal.is_open() => {
                     let o = reveal.flush();
@@ -1536,14 +1488,6 @@ async fn send(ws: &mut Ws, m: Message, dead: Duration) -> bool {
 /// A close frame, never waiting long on a dead connection.
 async fn close(ws: &mut Ws) {
     let _ = tokio::time::timeout(Duration::from_millis(300), ws.close(None)).await;
-}
-
-/// The next cost reading, or never.
-async fn next_cost(c: &mut Option<mpsc::UnboundedReceiver<f64>>) -> Option<f64> {
-    match c {
-        Some(r) => r.recv().await,
-        None => std::future::pending().await,
-    }
 }
 
 /// The next wake of this computer, or never.
