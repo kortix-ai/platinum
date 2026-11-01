@@ -11,7 +11,7 @@
 // without passing the control plane at all. Only a LIST sees every byte.
 //
 // So this lists the bucket, sums each folder, and writes worker_storage_usage.
-// A trigger on that table (migration 0164) opens and closes the folder's
+// A trigger on that table (migration 0165) opens and closes the folder's
 // volume_billing_intervals interval (resource_kind 'worker_storage'), and the
 // volume meter settles it at billing.volume_gib_hour_micros, like a volume:
 // receipts, the settlement outbox, spend limits and GET /v1/billing/events.

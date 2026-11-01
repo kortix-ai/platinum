@@ -75,6 +75,8 @@ export type MountFact = {
   id: string; sandboxId: string; hostId: string | null; mountPath: string; state: string; readOnly: boolean;
   mountedCommitId: string | null; pinnedCommitId: string | null; lastCommitAt: Date | null; updatedAt: Date; error: string | null;
   shareEffective: string | null;
+  /** A held optional mount (vol/optionalMounts.ts): its last failure's code; null when not held. */
+  heldCode?: string | null;
   /** Commits on the head after the mounted one that this mount did not write; null when not known (pinned, or no mounted seq). */
   behind: number | null; behindSince: Date | null;
   /** The live host command deciding a transitional mount (mount, pull, detach). */
@@ -232,7 +234,11 @@ export function judgeHealth(f: HealthFacts, now: number): { status: HealthStatus
   for (const mt of f.mounts.rows) {
     const ref = { mount_id: mt.id, sandbox_id: mt.sandboxId, state: mt.state, command_id: mt.command?.id ?? null };
     const limit = transitions[mt.state];
-    if (limit !== undefined && (now - mt.updatedAt.getTime()) / 1000 >= limit) {
+    if (mt.heldCode) {
+      // Optional, held by the control plane, which retries it: a state its
+      // caller sees (code, retry_at), not a stuck transition.
+      add('mount_held', 'notice', `optional mount ${mt.id} (${mt.mountPath} on ${mt.sandboxId}) is ${mt.state}, held by the control plane: ${mt.heldCode}${mt.error ? `: ${mt.error}` : ''}`, mt.updatedAt, { ...ref, code: mt.heldCode });
+    } else if (limit !== undefined && (now - mt.updatedAt.getTime()) / 1000 >= limit) {
       const by = mt.command ? `its ${mt.command.op} command is ${mt.command.status}` : 'no host command is working on it';
       add(`mount_stuck_${mt.state}`, 'stuck', `mount ${mt.id} (${mt.mountPath} on ${mt.sandboxId}) has been ${mt.state} for ${ageS(mt.updatedAt, now)} s; ${by}`, mt.updatedAt, ref);
     } else if (mt.state === 'unflushed' || mt.state === 'lost' || mt.state === 'failed') {
@@ -328,6 +334,7 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
   const rows = await db.execute(sql`
     SELECT m.id, m.sandbox_id, m.host_id, m.mount_path, m.state, m.read_only, m.mounted_commit_id, m.pinned_commit_id,
            m.last_commit_at, m.updated_at, m.error, m.share_effective, count(*) OVER () AS total,
+           CASE WHEN m.retry_at IS NOT NULL THEN COALESCE(m.error_code, 'held') END AS held_code,
            mc.seq AS mounted_seq, b.behind, b.behind_since,
            cmd.id AS cmd_id, cmd.op AS cmd_op, cmd.status AS cmd_status, cmd.created_at AS cmd_created, cmd.picked_at AS cmd_picked
       FROM volume_mounts m
@@ -355,7 +362,7 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
     rows: rows.map((r) => ({
       id: r.id, sandboxId: r.sandbox_id, hostId: r.host_id ?? null, mountPath: r.mount_path, state: r.state, readOnly: r.read_only === true,
       mountedCommitId: r.mounted_commit_id ?? null, pinnedCommitId: r.pinned_commit_id ?? null, lastCommitAt: toDate(r.last_commit_at),
-      updatedAt: toDate(r.updated_at)!, error: r.error ?? null, shareEffective: r.share_effective ?? null,
+      updatedAt: toDate(r.updated_at)!, error: r.error ?? null, shareEffective: r.share_effective ?? null, heldCode: r.held_code ?? null,
       behind: r.pinned_commit_id || r.mounted_seq === null || r.mounted_seq === undefined ? null : num(r.behind),
       behindSince: toDate(r.behind_since),
       command: r.cmd_id ? { id: r.cmd_id, op: r.cmd_op, status: r.cmd_status, createdAt: toDate(r.cmd_created)!, pickedAt: toDate(r.cmd_picked) } : null,

@@ -309,6 +309,17 @@ func TestPackAheadJoinedByEnsure(t *testing.T) {
 	if !f.d.l1.Has("org", target.String()) {
 		t.Fatal("block not in L1")
 	}
+	// The other group of the readahead may still be writing into L1. The test
+	// returns only once it has landed: its writes into the TempDir raced the
+	// cleanup (CI 2026-11-01: "unlinkat …/l1/org: directory not empty").
+	waitUntil(t, "the rest of the readahead", func() bool {
+		for i := 2; i < 8; i++ {
+			if !f.d.l1.Has("org", f.base.Blocks[i].String()) {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 func TestWriteLocators(t *testing.T) {

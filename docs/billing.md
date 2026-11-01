@@ -19,7 +19,7 @@ Platinum bills each meter below from the org balance. A month is 730 hours.
 | Snapshots | $0.000072 per GiB-hour ($0.0526 per GiB-month) | The data that each snapshot you take holds on disk |
 | Volumes | $0.000082 per GiB-hour ($0.0599 per GiB-month) | The compressed unique data that each volume stores |
 | Scratch disks | $0.000036 per GiB-hour ($0.0263 per GiB-month) | The bytes a sandbox's scratch disk holds on its host. **Proposed rate, pending sign-off.** |
-| Worker storage | $0.000082 per GiB-hour ($0.0599 per GiB-month) | The bytes in each Worker's object-storage folder |
+| Worker storage | $0.000082 per GiB-hour ($0.0599 per GiB-month) | The bytes in each Worker's object-storage folder. **New charge** (see below). |
 | Legacy volume snapshots | $0.000055 per GiB-hour ($0.0402 per GiB-month) | Snapshots of the retired volume engines. None bill today. |
 | Egress | $0.04 per GiB | The data that a sandbox sends to the internet |
 | Residential proxy | $8 per GiB | The traffic through the residential proxy, in both directions |
@@ -54,6 +54,8 @@ A volume's history includes what its mount images hold. A sandbox that mounts a 
 A scratch disk bills the bytes its sparse file holds on the host (`st_blocks`), not its `scratch_gb`. It bills while its host holds it, running or stopped, until it is evicted or its sandbox is deleted. The rate is a proposal pending sign-off and can change before scratch disks are generally available.
 
 ### Worker storage
+
+**Worker storage is a new charge.** Before it, Platinum recorded Worker storage at $0. Billing starts with the first measurement after the release that adds it reaches production, on 2026-11-02 at the earliest. Platinum bills no Worker storage from before that measurement.
 
 Worker storage bills the bytes in each Worker's folder, at the volume rate. That folder holds the deployed bundles and everything the Worker's cells keep in object storage. Platinum lists the folder every 6 hours, and each measurement bills from its own time on. A folder with nothing in it stops billing. A `PUT` through `/v1/worker-storage` is also recorded as a `worker.storage` event at $0 per GiB written; the stored bytes are the charge.
 

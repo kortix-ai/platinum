@@ -40,7 +40,7 @@ type Interval = {
   created_by?: string | null;
   /** The resource's name for the billing event (volumes.name, the worker's name). */
   resource_name?: string | null;
-  /** The billing event being accumulated (migration 0164); event_from NULL = none. */
+  /** The billing event being accumulated (migration 0165); event_from NULL = none. */
   event_from?: Date | string | null;
   event_to?: Date | string | null;
   event_byte_ms?: string;
@@ -83,7 +83,7 @@ const RATE_KEY: Record<VolumeBillingKind, string> = {
   volume_snapshot: 'billing.volume_snapshot_gib_hour_micros',
   // A scratch disk's allocated bytes (sandbox_scratch_disks, migration 0159).
   scratch: 'pricing.scratch_gb_hour_micros',
-  // A Worker folder's listed bytes (worker_storage_usage, migration 0164): the
+  // A Worker folder's listed bytes (worker_storage_usage, migration 0165): the
   // object store bills Platinum for them like a volume's, so they bill at the
   // volume rate.
   worker_storage: 'billing.volume_gib_hour_micros',
@@ -145,7 +145,7 @@ async function enrollExisting(limit: number): Promise<void> {
       ['volumes', "r.driver = 'vold' AND r.state NOT IN ('pending','deleted','failed') AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL"],
       // A scratch disk bills while its host holds it (migration 0159).
       ['sandbox_scratch_disks', "r.state = 'present'"],
-      // A Worker folder bills while it holds anything (migration 0164).
+      // A Worker folder bills while it holds anything (migration 0165).
       ['worker_storage_usage', 'r.gone_at IS NULL'],
     ];
     for (const [source, filter] of sources) {
@@ -417,7 +417,7 @@ async function settleBatch(
 //
 // The meter settles every interval each pass (every 60 s), so one event per
 // slice would put 1,440 rows a day per volume into the feed. An interval
-// instead accumulates its settled slices (the event_* columns, migration 0164)
+// instead accumulates its settled slices (the event_* columns, migration 0165)
 // and writes ONE immutable volume_billing_events row when the event is
 // complete: at a UTC day boundary, at a rate change or a gap, and at the
 // interval's end (a resize, a delete). The row commits in the transaction that

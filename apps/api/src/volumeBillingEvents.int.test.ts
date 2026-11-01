@@ -1,6 +1,6 @@
 // Volumes, scratch disks and worker storage reach GET /v1/billing/events.
 //
-// Before migration 0164 the volume meter wrote only daily receipts
+// Before migration 0165 the volume meter wrote only daily receipts
 // (volume_billing_usage) and the settlement outbox. The feed customers are
 // told to re-bill from read billing_events alone, so every volume, scratch
 // and worker-storage charge was missing from it. Now the meter writes one

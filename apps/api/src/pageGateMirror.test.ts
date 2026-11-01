@@ -137,6 +137,11 @@ const MIRRORS: Array<{
     host: 'isVolumeCallerRefusal',
     incident: '2026-10-09 21:36 — a mount at a path the guest already used paged from both sides (the mount_path_in_use arm)',
   },
+  {
+    cp: 'isOptionalMountAttach',
+    host: 'isOptionalVolumeAttach',
+    incident: '2026-11-01 — a required: false mount the platform holds and retries; its attach failure is the caller\'s state, not a page',
+  },
 ];
 
 /** Every predicate the CP actually uses to downgrade a failure below 'error'. */

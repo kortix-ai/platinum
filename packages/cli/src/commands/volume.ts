@@ -60,8 +60,9 @@ function volumeArg(s: unknown): string {
 }
 
 /** A volume flag on `pt sandbox create -v` / `pt shell -v`:
- *  `NAME[:/mount][:ro][:subdir=/x]`. Without a mount path it lands at `defaultRoot/NAME`. */
-export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: string; mount: { volume: string; read_only: boolean; subdir: string; share?: 'node' | 'private'; share_fallback?: 'refuse' | 'private' } } {
+ *  `NAME[:/mount][:ro][:subdir=/x][:optional]`. Without a mount path it lands at `defaultRoot/NAME`.
+ *  `:optional` sends `required: false`: the create never fails for that mount. */
+export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: string; mount: { volume: string; read_only: boolean; subdir: string; share?: 'node' | 'private'; share_fallback?: 'refuse' | 'private'; required?: false } } {
   const parts = String(spec).split(':');
   const volume = volumeArg(parts.shift());
   let path = '';
@@ -72,6 +73,7 @@ export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: str
   // sent when given.
   let share: 'node' | 'private' | undefined;
   let fallback: 'refuse' | 'private' | undefined;
+  let optional = false;
   for (const p of parts) {
     if (p.startsWith('/') && !path) path = p;
     else if (p === 'ro') readOnly = true;
@@ -79,14 +81,15 @@ export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: str
     else if (p.startsWith('subdir=')) subdir = p.slice('subdir='.length);
     else if (p === 'share=node' || p === 'share=private') share = p.slice('share='.length) as 'node' | 'private';
     else if (p === 'fallback=refuse' || p === 'fallback=private') fallback = p.slice('fallback='.length) as 'refuse' | 'private';
-    else throw new CliError(`invalid volume flag ${JSON.stringify(spec)}`, 'use NAME:/mount[:ro][:subdir=/path]');
+    else if (p === 'optional') optional = true;
+    else throw new CliError(`invalid volume flag ${JSON.stringify(spec)}`, 'use NAME:/mount[:ro][:subdir=/path][:optional]');
   }
   if (!path) {
     if (!defaultRoot) throw new CliError(`volume flag ${JSON.stringify(spec)} needs a mount path`, 'use NAME:/mount[:ro][:subdir=/path]');
     path = `${defaultRoot}/${volume}`;
   }
   if (subdir && !subdir.startsWith('/')) throw new CliError(`subdir must be absolute, got ${JSON.stringify(subdir)}`);
-  return { path, mount: { volume, read_only: readOnly, subdir, ...(share ? { share } : {}), ...(fallback ? { share_fallback: fallback } : {}) } };
+  return { path, mount: { volume, read_only: readOnly, subdir, ...(share ? { share } : {}), ...(fallback ? { share_fallback: fallback } : {}), ...(optional ? { required: false as const } : {}) } };
 }
 
 /** citty gives a string for one repeated flag and an array for several. */

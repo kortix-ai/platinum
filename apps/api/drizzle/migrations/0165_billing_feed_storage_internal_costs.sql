@@ -64,7 +64,8 @@ ALTER TABLE "volume_billing_intervals" ADD COLUMN "event_micros" bigint DEFAULT 
 ALTER TABLE "volume_billing_intervals" ADD COLUMN "event_debited_micros" bigint DEFAULT 0 NOT NULL;--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "org_internal_costs_day_idx" ON "org_internal_costs" USING btree ("usage_day");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "volume_billing_events_org_ts_idx" ON "volume_billing_events" USING btree ("org_id","ts","id");--> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "worker_storage_usage_org_idx" ON "worker_storage_usage" USING btree ("org_id");--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "worker_storage_usage_org_idx" ON "worker_storage_usage" USING btree ("org_id");
+--> statement-breakpoint
 -- Hand-written, as in 0159. The two interval CHECKs gain the worker storage
 -- source, re-added NOT VALID: each is a superset of the one it replaces, so
 -- every existing row satisfies it, and validating would scan the table under
@@ -75,7 +76,7 @@ ALTER TABLE volume_billing_intervals ADD CONSTRAINT volume_billing_intervals_kin
 ALTER TABLE volume_billing_intervals DROP CONSTRAINT IF EXISTS volume_billing_intervals_source_ck;--> statement-breakpoint
 ALTER TABLE volume_billing_intervals ADD CONSTRAINT volume_billing_intervals_source_ck
  CHECK (source_kind IN ('volumes','volume_snapshots','sandbox_scratch_disks','worker_storage_usage')) NOT VALID;--> statement-breakpoint
--- volume_billing_record() from 0163 with ONE change: the worker_storage_usage
+-- volume_billing_record() from 0163 (0164 does not touch it) with ONE change: the worker_storage_usage
 -- source. A Worker's folder bills its measured bytes while it exists
 -- (gone_at NULL). Everything else is verbatim from 0163.
 CREATE OR REPLACE FUNCTION volume_billing_record(source text, row_data jsonb, removed boolean DEFAULT false)

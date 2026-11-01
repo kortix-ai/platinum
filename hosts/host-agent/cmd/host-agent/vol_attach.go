@@ -68,17 +68,83 @@ func volSpec(sandboxID string, m vold.VolMount) vold.MountSpec {
 	return vold.MountSpec{VolMount: m, SandboxID: sandboxID, JailDir: jailDirFor(sandboxID)}
 }
 
+// volOptional: a mount its boot may go on without (vold.VolMount.Optional).
+// A root disk boots the guest, an exclusive mount is the box's one writer, and
+// an unflushed reopen holds writes that exist only on this host: each keeps
+// the boot strict whatever the payload says.
+func volOptional(m vold.VolMount) bool {
+	return m.Optional && !m.Root && !m.Exclusive && !m.Reopen
+}
+
+// volFailCode is the code a failed mount is reported with: the error's own,
+// else dflt.
+func volFailCode(err error, dflt string) string {
+	var ce *vold.CodedError
+	if errors.As(err, &ce) && ce.Code != "" {
+		return ce.Code
+	}
+	return dflt
+}
+
+// Codes an optional mount the boot went on without is reported failed with,
+// when its error carries none.
+const (
+	volOptionalOpenFailed  = "device_open_failed"
+	volOptionalNoDaemon    = "volume_daemon_unavailable"
+	volOptionalGuestFailed = "guest_mount_failed"
+)
+
+// volBootDropped names, per sandbox, the optional mounts its last boot went
+// on without: the pull after that boot leaves them out (they have no device).
+var volBootDropped = map[string]map[string]bool{}
+
+func volNoteDropped(sandboxID, mountID string) {
+	volBootMu.Lock()
+	defer volBootMu.Unlock()
+	if volBootDropped[sandboxID] == nil {
+		volBootDropped[sandboxID] = map[string]bool{}
+	}
+	volBootDropped[sandboxID][mountID] = true
+}
+
+func volWasDropped(sandboxID, mountID string) bool {
+	volBootMu.Lock()
+	defer volBootMu.Unlock()
+	return volBootDropped[sandboxID][mountID]
+}
+
+// volDropOptionalBeforeBoot reports an optional mount whose device could not
+// be opened: the boot goes on without it, and the control plane holds it and
+// attaches it later (apps/api/src/vol/optionalMounts.ts).
+func volDropOptionalBeforeBoot(sandboxID string, m vold.VolMount, code string, err error) {
+	log.Printf("[host-agent] %s: optional volume mount %s at %s: %v; the sandbox boots without it", sandboxID, m.MountID, m.MountPath, err)
+	volNoteDropped(sandboxID, m.MountID)
+	volReport(sandboxID, m.MountID, vold.MountReport{State: "failed", Code: code, Generation: m.Generation, Error: "device open failed: " + err.Error()})
+}
+
 // volPrepareBoot opens every mount's device ahead of a cold boot, so startVM
-// can put them on the CH command line.
+// can put them on the CH command line. A required mount that cannot be
+// opened fails the boot; an optional one is left out and reported failed.
 func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMount) error {
 	// A new VM: no node share session of the old one can be resumed.
 	volShareColdBoot(sandboxID)
+	volBootMu.Lock()
+	delete(volBootDropped, sandboxID)
+	volBootMu.Unlock()
 	if len(mounts) == 0 {
 		return nil
 	}
 	c := volClient()
 	if c == nil {
-		return errVolUnavailable
+		for _, m := range mounts {
+			if !volOptional(m) {
+				return errVolUnavailable
+			}
+		}
+		for _, m := range mounts {
+			volDropOptionalBeforeBoot(sandboxID, m, volOptionalNoDaemon, errVolUnavailable)
+		}
+		return nil
 	}
 	volNoteSandbox(sandboxID)
 	steps := newVolSteps()
@@ -88,7 +154,7 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 	// daemon gates opens per generation, so nothing orders one mount's open
 	// before another's. One after another, a root disk and two volumes paid
 	// three opens before the VM could start.
-	disks := make([]volBootDisk, len(mounts))
+	opened := make([]volBootDisk, len(mounts))
 	errs := make([]error, len(mounts))
 	var wg sync.WaitGroup
 	for i, m := range mounts {
@@ -105,22 +171,32 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 				// one at head, and that is what the mount report must name.
 				m = *m.Fallback
 			}
-			disks[i] = volBootDisk{Mount: m, Device: mi.Device}
+			opened[i] = volBootDisk{Mount: m, Device: mi.Device}
 		}()
 	}
 	wg.Wait()
 	steps.mark("open")
+	// A required mount that did not open fails the boot: every device that
+	// did open goes again, the boot never uses them. An optional one is left
+	// out and reported failed; the boot goes on with the rest.
 	for i, err := range errs {
-		if err == nil {
+		if err == nil || volOptional(mounts[i]) {
 			continue
 		}
-		// Every device that did open goes again: the boot never uses them.
-		for j, d := range disks {
+		for j, d := range opened {
 			if errs[j] == nil {
 				_, _ = c.Close(context.Background(), d.Mount.MountID, d.Mount.Generation, true, false)
 			}
 		}
 		return fmt.Errorf("open volume mount %s: %w", mounts[i].MountID, err)
+	}
+	disks := make([]volBootDisk, 0, len(mounts))
+	for i, err := range errs {
+		if err != nil {
+			volDropOptionalBeforeBoot(sandboxID, mounts[i], volFailCode(err, volOptionalOpenFailed), err)
+			continue
+		}
+		disks = append(disks, opened[i])
 	}
 	volBootMu.Lock()
 	volBootDisks[sandboxID] = disks
@@ -348,7 +424,40 @@ var (
 		return volCP{}.ReportMount(ctx, mountID, r)
 	}
 	volGuestSupportFn = volEnsureGuestSupport
+	// volDropBootDiskFn takes an optional mount's disk out of the running VM
+	// and closes its device; volDropShareFn ends an optional node share.
+	volDropBootDiskFn = volDropBootDisk
+	volDropShareFn    = volDropShare
 )
+
+// volDropBootDisk takes a disk the guest could not mount out of the running
+// VM and closes its device, discarding nothing the guest wrote (it never
+// mounted it). The pull after the boot leaves it out (volBootDropped).
+func volDropBootDisk(sandboxID string, d volBootDisk) {
+	volNoteDropped(sandboxID, d.Mount.MountID)
+	if apiSock, err := volChAPISock(sandboxID); err == nil {
+		if err := volRemoveDisk(apiSock, d.Device.CHID); err != nil {
+			log.Printf("[host-agent] %s: remove optional volume disk %s: %v", sandboxID, d.Device.CHID, err)
+		}
+	}
+	c := volClient()
+	if c == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := c.Close(ctx, d.Mount.MountID, d.Mount.Generation, true, false); err != nil {
+		log.Printf("[host-agent] %s: close optional volume mount %s: %v", sandboxID, d.Mount.MountID, err)
+	}
+}
+
+// volDropShare ends a node share the guest could not mount: out of the
+// registry (a resume would mount it again and report it mounted) and its
+// daemon session closed.
+func volDropShare(sandboxID string, a volShareAtt) {
+	volShareDeregister(sandboxID, a.AttachmentID)
+	volShareEnd(vold.ShareCloseReq{Attachment: a.AttachmentID})
+}
 
 // volBootFailState is what a boot's mounts are reported as when the boot
 // fails on one of them: a create never runs, so its mounts end (failed); a
@@ -364,9 +473,12 @@ const (
 // volAfterBoot mounts every prepared disk in the guest and reports it. A
 // sandbox must never run with an empty directory where a volume should be:
 // its writes would land on its root disk and never reach the volume. So a
-// mount that fails (after retries) refuses the boot, and every mount of the
-// boot is reported failState; the caller stops the VM and fails the create or
-// start. A guest whose agent has no volume verbs (a template built before
+// required mount that fails (after retries) refuses the boot, and every mount
+// of the boot is reported failState; the caller stops the VM and fails the
+// create or start. An optional mount (volOptional) that fails does not: its
+// disk comes out of the VM and closes, the guest leaves nothing at its path
+// (invm-agent volMkdirMountPoint), and it is reported failed for the control
+// plane to hold and attach later. A guest whose agent has no volume verbs (a template built before
 // volumes) is reported failed with template_lacks_volume_support and refused
 // too: sandbox.create fails on it, while a later boot of an existing sandbox
 // keeps running (the CP refuses new attaches for that template up front).
@@ -391,6 +503,29 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 	rootReported := sync.OnceValue(func() bool { return volAwaitRootReport(sandboxID) })
 	supported, caps, cerr := volGuestSupportFn(ctx, sandboxID, false)
 	steps.mark("caps")
+	allOptional := true
+	for _, d := range disks {
+		allOptional = allOptional && volOptional(d.Mount)
+	}
+	for _, a := range shares {
+		allOptional = allOptional && a.Optional
+	}
+	if cerr == nil && !supported && allOptional {
+		// Only optional mounts, and a guest with no volume verbs: the box
+		// runs without them, each reported failed with why.
+		rootReported()
+		for _, d := range disks {
+			log.Printf("[host-agent] %s: guest agent has no %s capability; optional volume %s at %s is left out", sandboxID, vold.GuestCap, d.Mount.MountID, d.Mount.MountPath)
+			volDropBootDiskFn(sandboxID, d)
+			volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "failed", Code: volTemplateLacksSupport, Generation: d.Mount.Generation,
+				GuestCaps: caps, Error: volUnsupportedErr().Msg})
+		}
+		for _, a := range shares {
+			volDropShareFn(sandboxID, a)
+			volReport(sandboxID, a.AttachmentID, vold.MountReport{State: "failed", Code: volTemplateLacksSupport, GuestCaps: caps, Error: volUnsupportedErr().Msg})
+		}
+		return nil
+	}
 	if cerr == nil && !supported {
 		rootReported()
 		ce := volUnsupportedErr()
@@ -455,6 +590,9 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 			continue
 		}
 		log.Printf("[host-agent] %s: guest mount of %s at %s: %v", sandboxID, d.Mount.MountID, d.Mount.MountPath, err)
+		if volOptional(d.Mount) {
+			continue // left out below, unless a required mount fails the boot
+		}
 		if refused == nil && failState != volBootGoesOn {
 			code := volMountFailed
 			var ce *vold.CodedError
@@ -471,6 +609,10 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 	for i, a := range shares {
 		shareErrs[i] = volShareGuestMount(ctx, sandboxID, a)
 		steps.mark("shareMount")
+		if shareErrs[i] != nil && a.Optional {
+			log.Printf("[host-agent] %s: optional node share %s at %s: %v", sandboxID, a.AttachmentID, a.MountPath, shareErrs[i])
+			continue
+		}
 		if shareErrs[i] != nil && refused == nil && failState != volBootGoesOn {
 			code := volMountFailed
 			var ce *vold.CodedError
@@ -480,6 +622,21 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 			refused = &volBootRefused{CodedError: &vold.CodedError{Code: code, GuestCaps: caps,
 				Msg: fmt.Sprintf("the node share for %s could not be mounted in the sandbox: %v", a.MountPath, shareErrs[i])},
 				disks: disks, mountFailed: true}
+		}
+	}
+	// The optional mounts that failed, when the boot goes on: out of the VM
+	// and closed, before any report, so a retry from the control plane finds
+	// neither a device nor a share left behind.
+	if refused == nil {
+		for i, d := range disks {
+			if errs[i] != nil && volOptional(d.Mount) {
+				volDropBootDiskFn(sandboxID, d)
+			}
+		}
+		for i, a := range shares {
+			if shareErrs[i] != nil && a.Optional {
+				volDropShareFn(sandboxID, a)
+			}
 		}
 	}
 	// Every report is its own mount's state, so they go to the control plane at
@@ -508,6 +665,9 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 				r.Code = refused.Code
 				r.Error = "guest mount failed: " + errs[i].Error()
 			}
+		case errs[i] != nil && volOptional(d.Mount):
+			r = vold.MountReport{State: "failed", Code: volFailCode(errs[i], volOptionalGuestFailed), Generation: d.Mount.Generation,
+				Error: "guest mount failed: " + errs[i].Error()}
 		case errs[i] != nil:
 			r = vold.MountReport{State: "unmounted", Generation: d.Mount.Generation, Error: "guest mount failed: " + errs[i].Error()}
 		}
@@ -528,6 +688,8 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 				r.Code = refused.Code
 				r.Error = "guest share mount failed: " + shareErrs[i].Error()
 			}
+		case shareErrs[i] != nil && a.Optional:
+			r = vold.MountReport{State: "failed", Code: volFailCode(shareErrs[i], volOptionalGuestFailed), Error: "guest share mount failed: " + shareErrs[i].Error()}
 		case shareErrs[i] != nil:
 			r = vold.MountReport{State: "unmounted", Error: "guest share mount failed: " + shareErrs[i].Error()}
 		}
@@ -2307,6 +2469,9 @@ func volPullToHead(sandboxID string, mounts []vold.VolMount) {
 	for _, m := range mounts {
 		if m.Root || m.Exclusive {
 			continue // one writer, opened at head: never pulled
+		}
+		if volWasDropped(sandboxID, m.MountID) {
+			continue // an optional mount the boot went on without: no device
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		out, err := volPull(ctx, sandboxID, m.MountID, nil)

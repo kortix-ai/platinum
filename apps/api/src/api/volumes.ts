@@ -43,9 +43,10 @@ import {
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
 import {
-  MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts,
-  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload,
+  MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts, prepareMountSet,
+  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
 } from '../vol/mounts';
+import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
 import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
@@ -843,20 +844,30 @@ export function sameMountSpec(row: Pick<MountRow, 'volumeId' | 'mountPath' | 'su
  * the way prepareMounts would, without its waits. A ref that has moved since
  * the first attach (a retagged tag) is a different mount, so it still clashes.
  */
-async function isSameAttach(orgId: string, row: MountRow, req: { volume: string; subdir: string; readOnly: boolean; ref?: string; share?: ShareMode }): Promise<boolean> {
-  if (!REPLAYABLE_STATES.has(row.state)) return false;
+async function isSameAttach(orgId: string, row: MountRow, req: { volume: string; subdir: string; readOnly: boolean; ref?: string; share?: ShareMode; required?: boolean }): Promise<boolean> {
+  // A held optional mount (retry_at set) answers a retry of the same optional
+  // attach; a required one takes its path over instead (the attach below).
+  if (isHeld(row) && req.required !== false) return false;
+  if (!REPLAYABLE_STATES.has(row.state) && !isHeld(row)) return false;
   const vol = await resolveVolume(orgId, req.volume);
   if (!vol || vol.id !== row.volumeId) return false;
   const pinned = req.ref ? (await resolveRef(vol, req.ref))?.id ?? null : null;
   if (req.ref && !pinned) return false;
+  if (isHeld(row)) {
+    return row.volumeId === vol.id && (row.subPath ?? '') === req.subdir && row.readOnly === req.readOnly
+      && requestedShare(row.shareRequested) === requestedShare(req.share);
+  }
   return sameMountSpec(row, { volumeId: vol.id, mountPath: row.mountPath, subPath: req.subdir, readOnly: req.readOnly, pinnedCommitId: pinned, share: req.share });
 }
 
 /** Waits on the mount's command and answers: 201 a new mount, 200 a replayed one, 202 either still pending. */
 async function answerAttach(c: any, mountId: string, cmdId: string | null, replayed: boolean) {
   const cmd = cmdId ? await waitForCommand(cmdId, MOUNT_WAIT_MS) : null;
-  if (cmd?.status === 'failed') throw hostFailure(cmd, 'unavailable');
   const [row] = await mountsWithNames(eq(volumeMounts.id, mountId));
+  // An optional mount the host could not attach is held (optionalMounts.ts
+  // holdAfterHostFailure, run as the completion lands), not failed: 202 with it.
+  if (cmd?.status === 'failed' && row && row.required === false) return c.json(row, 202);
+  if (cmd?.status === 'failed') throw hostFailure(cmd, 'unavailable');
   const settled = cmd?.status === 'done' || (!cmdId && row?.state === 'mounted');
   return c.json(row, settled ? (replayed ? 200 : 201) : 202);
 }
@@ -972,17 +983,32 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const subdir = normalizeSubdir(body.subdir);
     const share = parseShare(body.share);
     const shareFallback = parseShareFallback(body.share_fallback);
+    // required: false (vol/optionalMounts.ts): an attach that cannot be
+    // prepared answers 202 with the mount held pending or failed, and the
+    // control plane attaches it once it can.
+    const required = boolField(body.required, 'required', true);
+    const spec: MountSpec = {
+      mountPath, volume: body.volume, readOnly, subdir, ...(ref ? { ref } : {}), ...(share ? { share } : {}), ...(shareFallback ? { shareFallback } : {}),
+      ...(required ? {} : { required: false }),
+    };
     // A retry of an attach that already landed (its response lost to a dropped
     // connection, a timeout or a 503) answers with that mount, before
     // prepareMounts pays the departing-writer and sub_path waits again.
     const live = await findSandboxMount(sbx.id, mountPath);
-    if (live && await isSameAttach(auth.orgId, live, { volume: body.volume, subdir, readOnly, ref, share })) {
+    if (live && await isSameAttach(auth.orgId, live, { volume: body.volume, subdir, readOnly, ref, share, required })) {
       return answerAttach(c, live.id, live.commandId, true);
     }
-    const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: readOnly, subdir, ref }], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
-    if (!(await hostCanMount(sbx.hostId, prepared!.vol.storageConfigFingerprint))) {
-      return err(c, 409, 'conflict', "this sandbox's host cannot mount this volume; stop and start the sandbox to move it to a host that can");
+    const set = await prepareMountSet(auth.orgId, [spec], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
+    let prepared: PreparedMount | undefined = set.prepared[0];
+    let held: HeldMount | undefined = set.held[0];
+    if (prepared && !(await hostCanMount(sbx.hostId, prepared.vol.storageConfigFingerprint))) {
+      const why = "this sandbox's host cannot mount this volume; stop and start the sandbox to move it to a host that can";
+      if (required) return err(c, 409, 'conflict', why);
+      held = await holdFor(auth.orgId, spec, withHoldCode(new VolConflict(409, 'conflict', why), 'host_cannot_mount'), mayWriteVolumes(auth));
+      prepared = undefined;
     }
+    // An optional attach whose volume does not resolve has no row to hold.
+    if (held && !held.vol) return err(c, (held.cause as any)?.status ?? 404, held.code as any, held.error, (held.cause as any)?.extra);
     const maxPrivate = volLimits(auth.orgId).volMaxMountsPerSandbox;
     let hostId = '';
     // Retrying the whole transaction on a dropped connection is safe because
@@ -991,13 +1017,33 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const out = await withRetry(() => db.transaction(async (tx: any) => {
       const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1).for('update');
       if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) throw new VolConflict(409, 'sandbox_not_running', 'sandbox is not running');
-      const liveRows = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt)));
+      let liveRows = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt)));
+      // A held optional mount at this path is a request, not a device: this
+      // attach takes the path over (a required attach, or a different one).
+      const heldHere = liveRows.find((m: any) => isHeld(m) && volumeMountPathsOverlap(m.mountPath, mountPath));
+      // The same optional attach racing itself (both missed isSameAttach)
+      // answers with the first one's held row; any other attach replaces it.
+      const sameHeld = !!heldHere && !!held && !required && heldHere.mountPath === mountPath && heldHere.volumeId === held.vol!.id
+        && (heldHere.subPath ?? '') === subdir && heldHere.readOnly === readOnly && requestedShare(heldHere.shareRequested) === requestedShare(share);
+      if (heldHere && !sameHeld) {
+        await tx.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), retryAt: null, updatedAt: new Date() })
+          .where(and(eq(volumeMounts.id, heldHere.id), isNull(volumeMounts.unmountedAt)));
+        liveRows = liveRows.filter((m: any) => m.id !== heldHere.id);
+      }
       if (liveRows.length >= MAX_MOUNTS_PER_SANDBOX) throw new VolConflict(403, 'quota_exceeded', `a sandbox may have at most ${MAX_MOUNTS_PER_SANDBOX} volume mounts`, { limit: 'total_mounts', max: MAX_MOUNTS_PER_SANDBOX });
+      if (held) {
+        // Held: a row and no host command; the retry loop attaches it.
+        if (sameHeld) return { row: heldHere, cmd: null as string | null, replayed: true };
+        const clashHeld = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, mountPath));
+        if (clashHeld) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clashHeld.mountPath}`, { path: clashHeld.mountPath });
+        const [row] = await tx.insert(volumeMounts).values(heldRowValues(held, sbx.id, auth.orgId, locked.hostId)).returning();
+        return { row, cmd: null as string | null, replayed: false };
+      }
       const clash = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, mountPath));
       // The same attach racing itself (a client retry while the first is in
       // flight): the sandbox row lock serialized them, so this one sees the
       // first one's row and answers with it rather than a 409.
-      if (clash && sameMountSpec(clash, { volumeId: prepared!.vol.id, mountPath, subPath: prepared!.subPath, readOnly: prepared!.readOnly, pinnedCommitId: prepared!.pinnedCommitId ?? null, share })) {
+      if (clash && !isHeld(clash) && sameMountSpec(clash, { volumeId: prepared!.vol.id, mountPath, subPath: prepared!.subPath, readOnly: prepared!.readOnly, pinnedCommitId: prepared!.pinnedCommitId ?? null, share })) {
         return { row: clash, cmd: clash.commandId as string | null, replayed: true };
       }
       if (clash) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clash.mountPath}`, { path: clash.mountPath });
@@ -1015,6 +1061,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.baseCommitId,
         mountedCommitId: prepared!.commit.commitId, pinnedCommitId: prepared!.pinnedCommitId ?? null, state: 'pending',
+        ...(required ? {} : { required: false }),
         ...shareCols,
       }).returning();
       // A node attachment has no device: the host serves it from the volume's
@@ -1027,8 +1074,14 @@ export const sandboxVolumesRoute = new Hono<Env>()
       return { row, cmd: cmd as string | null, replayed: false };
     }), { alsoRetry: isTransientDbConnectionError, max: 3, baseDelayMs: 100 });
     if (out.replayed) return answerAttach(c, out.row.id, out.cmd, true);
+    if (held) {
+      const [row] = await mountsWithNames(eq(volumeMounts.id, out.row.id));
+      (await import('../vol/optionalMounts')).announceHolds(auth.orgId, sbx.id, row ? [row] : []);
+      await audit(c, 'sandbox.volume.attach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: out.row.id, volume_id: held.vol!.id, mount_path: mountPath, required: false, held: held.state, code: held.code } });
+      return c.json(row, 202);
+    }
     wakeHost(hostId);
-    await audit(c, 'sandbox.volume.attach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: out.row.id, volume_id: prepared!.vol.id, mount_path: mountPath, read_only: prepared!.readOnly, ...(share ? { share, share_effective: out.row.shareEffective ?? 'private' } : {}) } });
+    await audit(c, 'sandbox.volume.attach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: out.row.id, volume_id: prepared!.vol.id, mount_path: mountPath, read_only: prepared!.readOnly, ...(share ? { share, share_effective: out.row.shareEffective ?? 'private' } : {}), ...(required ? {} : { required: false }) } });
     return answerAttach(c, out.row.id, out.cmd, false);
   }))
 
@@ -1130,7 +1183,8 @@ export const sandboxVolumesRoute = new Hono<Env>()
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, status: 'error', metadata: { mount_id: m.id, unflushed: true } });
       throw new VolConflict(503, 'commit_failed', 'the mount has changes that are not yet committed; retry once they flush', { retryable: true });
     }
-    const attached = ['mounted', 'pulling', 'pending'].includes(m.state);
+    // A held optional mount has no device anywhere: detaching it ends the row.
+    const attached = ['mounted', 'pulling', 'pending'].includes(m.state) && !isHeld(m);
     // A sandbox between states (stopping, starting, restoring) has a host
     // command deciding this mount right now: a stop's final commit, a boot's
     // device. Ended here, the row answered commit:null while the stop's

@@ -180,6 +180,31 @@ test('share is sent only when asked for, survives subdir/readOnly, and attach ta
   expect(bodies.at(-1)).not.toHaveProperty('share');
 });
 
+test('optional() sends required: false, survives subdir/share/readOnly, and attach takes required as an option', async () => {
+  const bodies: any[] = [];
+  const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (u: any, init?: any) => {
+    if (init?.method === 'POST') bodies.push(JSON.parse(init.body));
+    if (String(u).includes('/sandboxes/sbx_1/volumes/')) {
+      return json(202, { id: 'vm_1', mount_path: '/drives/company', state: 'pending', required: false, code: 'sub_path_derive_failed',
+        error: 'deriving the sub_path image failed: volimg: scratch image over budget', retry_at: '2026-11-01T10:30:02.000Z', attempts: 0, bytes: null, max_bytes: null });
+    }
+    return json(200, init?.method === 'POST' ? { id: 'sbx_1', state: 'pending', host_id: null } : VOL);
+  }) as typeof fetch });
+  const vol = await dn.volumes.get('data');
+  expect(vol.optional().subdir('/Company').share('node').readOnly().toJSON())
+    .toEqual({ volume: VOL.id, read_only: true, subdir: '/Company', share: 'node', required: false });
+  expect(vol.subdir('/u').toJSON()).not.toHaveProperty('required');
+  await dn.sandboxes.create({ template: 't', volumes: { '/drives/company': vol.subdir('/Company').share('node').optional(), '/data': vol } });
+  expect(bodies[0].volumes).toEqual({
+    '/drives/company': { volume: VOL.id, read_only: false, subdir: '/Company', share: 'node', required: false },
+    '/data': { volume: VOL.id, read_only: false, subdir: '' },
+  });
+  const { SandboxVolumes } = await import('../src/volumes');
+  const m = await new SandboxVolumes(dn, 'sbx_1').attach('/drives/company', vol.subdir('/Company'), { required: false });
+  expect(bodies.at(-1)).toEqual({ volume: VOL.id, read_only: false, subdir: '/Company', required: false, mount_path: '/drives/company' });
+  expect([m.state, m.required, m.code]).toEqual(['pending', false, 'sub_path_derive_failed']);
+});
+
 test('share_fallback is sent only when asked for, survives subdir/readOnly, and a refusal surfaces as a 409', async () => {
   const bodies: any[] = [];
   let refuse = false;

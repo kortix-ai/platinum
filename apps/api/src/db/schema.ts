@@ -1731,6 +1731,20 @@ export const volumeMounts = pgTable('volume_mounts', {
   serial: text('serial'),
   commandId: text('command_id'),
   error: text('error'),
+  // Optional mounts (vol/optionalMounts.ts). `required` false: the caller
+  // asked that this mount never fail its create or attach. A mount that
+  // could not be prepared or attached is HELD by the control plane instead:
+  // retry_at set, no host has a device for it, state 'pending' (it retries
+  // with backoff) or 'failed' (deterministic; a new head or cap retries it).
+  // error_code is the machine code of the last failure, error_detail its
+  // extra fields (bytes and max_bytes for sub_path_too_large, the head it
+  // failed at), attempts how many retries it took. All NULL / 0 / true on a
+  // mount that never failed: a required mount behaves as before.
+  required: boolean('required').notNull().default(true),
+  errorCode: text('error_code'),
+  errorDetail: jsonb('error_detail').$type<Record<string, unknown>>(),
+  retryAt: timestamp('retry_at', { withTimezone: true }),
+  attempts: integer('attempts').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   unmountedAt: timestamp('unmounted_at', { withTimezone: true }),
@@ -4784,7 +4798,7 @@ export const volumeBillingIntervals = pgTable('volume_billing_intervals', {
   endedAt:         timestamp('ended_at', { withTimezone: true }),
   settledThrough:  timestamp('settled_through', { withTimezone: true }).notNull(),
   lastAttemptAt:   timestamp('last_attempt_at', { withTimezone: true }).notNull(),
-  // The billing event this interval is accumulating (migration 0164): the
+  // The billing event this interval is accumulating (migration 0165): the
   // settled slices since the last event, at one rate, inside one UTC day. The
   // meter writes a volume_billing_events row and clears these at a UTC day
   // boundary, a rate change, a gap, or the interval's end.
@@ -4885,7 +4899,7 @@ export const volumeBillingUsage = pgTable('volume_billing_usage', {
 /** REGIONAL. One immutable billing event per stored resource per UTC day (or
  *  shorter, at a price change or the resource's end), written by the volume
  *  meter in the transaction that settles it (volumeMetering.ts, migration
- *  0164). GET /v1/billing/events serves these beside billing_events, so a
+ *  0165). GET /v1/billing/events serves these beside billing_events, so a
  *  customer re-billing from the feed sees volumes, scratch disks and worker
  *  storage. Never read by the spend readers: volume_billing_usage stays their
  *  source, so nothing is counted twice. */
@@ -4911,7 +4925,7 @@ export const volumeBillingEvents = pgTable('volume_billing_events', {
 /** REGIONAL. The bytes a Worker's object-storage folder holds
  *  (orgs/<org>/workers/<worker>/ at the bucket root), measured by listing it
  *  (workerStorageMeter.ts). Billed by the volume meter at the volume rate
- *  (volume_billing_record, resource_kind 'worker_storage', migration 0164)
+ *  (volume_billing_record, resource_kind 'worker_storage', migration 0165)
  *  while gone_at is NULL. `id` is `<org>/<worker>`. */
 export const workerStorageUsage = pgTable('worker_storage_usage', {
   id:          text('id').primaryKey(),
