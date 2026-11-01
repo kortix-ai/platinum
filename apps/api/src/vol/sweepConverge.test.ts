@@ -8,9 +8,9 @@
 // or in a pass (the finished shards saved), six hours apart, so the run
 // lasts far past 72 h and must still complete on its first clock, deleting
 // exactly the garbage and billing every live volume.
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { DEFAULT_RESUME_MS, MAX_RUN_AGE_MS, sweepSharded, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
+import { MAX_RUN_AGE_MS, sweepSharded, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
 import type { ObjKind } from './s3';
 
 const H = 3_600_000;
@@ -113,7 +113,7 @@ test('a 10k-volume org completes across a deploy every 6 h, stopped mid-walk and
   }
   expect(out?.complete).toBe(true);
   // Far past the old window from its start, and every deploy resumed the same run.
-  expect(clock - T0).toBeGreaterThan(DEFAULT_RESUME_MS);
+  expect(clock - T0).toBeGreaterThan(72 * H);
   expect(clock - T0).toBeLessThan(MAX_RUN_AGE_MS);
   expect(out!.now).toBe(T0);
   expect(out!.resumed).toBe(true);
@@ -130,31 +130,72 @@ test('a 10k-volume org completes across a deploy every 6 h, stopped mid-walk and
   for (const [id, bytes] of w.expectBill) expect(out!.bill!.get(id)).toBe(bytes);
 }, 600_000);
 
-test('a run that finishes no shard for the resume window starts over; one older than MAX_RUN_AGE_MS does however it advances', async () => {
+test('saved progress resumes on its own clock for its whole MAX_RUN_AGE_MS, savedAt or not, then starts over and says so', async () => {
+  // Uninterrupted, for the bill a resumed run must equal.
+  const ref = org();
+  const whole = await sweepSharded(io(ref, { p: null }, {}), { now: T0, trashMs: TRASH_MS, parallel: 16 });
+  expect(whole.complete).toBe(true);
+
   const w = org();
-  const base: SweepProgress = { now: T0, savedAt: T0, shards: 256, done: [0, 1, 2], bill: {}, counters: { live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } };
-  const run = async (p: SweepProgress, now: number) => {
-    const progress = { p: structuredClone(p) };
-    let n = 0;
-    // Stop at the first listing: only the resume decision matters here.
-    const sweepIO = io(w, progress, { onList: () => { n++; } });
-    const out = await sweepSharded(sweepIO, { now, trashMs: TRASH_MS, alive: () => { if (n) throw new SweepAbort('stop'); } }).catch((e) => e);
-    expect(out).toBeInstanceOf(SweepAbort);
-    return progress.p!;
-  };
-  // Advancing: last shard 2 h ago, run 80 h old. Resumed on its clock.
-  const kept = await run({ ...base, savedAt: T0 + 78 * H }, T0 + 80 * H);
-  expect(kept.now).toBe(T0);
-  expect(kept.done).toEqual([0, 1, 2]);
-  // Nothing finished for 73 h: a fresh run at the new clock.
-  const stale = await run({ ...base, savedAt: T0 + H }, T0 + 74 * H);
-  expect(stale.now).toBe(T0 + 74 * H);
-  expect(stale.done).toEqual([]);
-  // Saved before savedAt existed: counted from the run's start, as before.
-  const legacy = { ...base } as SweepProgress;
-  delete legacy.savedAt;
-  expect((await run(legacy, T0 + 73 * H)).now).toBe(T0 + 73 * H);
-  // A week old, advancing or not: starts over.
-  const ancient = await run({ ...base, savedAt: T0 + MAX_RUN_AGE_MS - H }, T0 + MAX_RUN_AGE_MS + H);
-  expect(ancient.now).toBe(T0 + MAX_RUN_AGE_MS + H);
-}, 120_000);
+  // Garbage that is past the trash window by the real clock 100 h on, but
+  // not by the run's own clock: a resumed run must keep it.
+  const young = Array.from({ length: 50 }, (_, i) => okey('blocks', sha(`young-${i}`)));
+  for (const k of young) w.store.set(k, { size: 50, mtimeMs: T0 - 47 * H });
+  const progress: { p: SweepProgress | null } = { p: null };
+  let lists = 0;
+  let stopAfter = Infinity;
+  const listed: string[] = [];
+  const sweepIO = io(w, progress, { onList: () => { lists++; } });
+  const orig = sweepIO.listObjects;
+  sweepIO.listObjects = (kind, shard) => { listed.push(shard); return orig(kind, shard); };
+  const alive = () => { if (lists >= stopAfter) throw new SweepAbort('paused'); };
+  // Stopped in its third pass (16 shards a pass, six listings a shard).
+  stopAfter = 2 * 16 * 6 + 20;
+  expect(await sweepSharded(sweepIO, { now: T0, trashMs: TRASH_MS, parallel: 16, alive }).catch((e) => e)).toBeInstanceOf(SweepAbort);
+  const saved = structuredClone(progress.p!);
+  expect(saved.done.length).toBeGreaterThanOrEqual(32);
+  // Saved before savedAt was kept (prod's row): no window counts from it.
+  delete progress.p!.savedAt;
+
+  // 100 h later (past the old 72 h window from the run's start): resumed.
+  stopAfter = Infinity;
+  listed.length = 0;
+  const warn = spyOn(console, 'warn');
+  const log = spyOn(console, 'log').mockImplementation(() => {});
+  const out = await sweepSharded(sweepIO, { now: T0 + 100 * H, trashMs: TRASH_MS, parallel: 16, alive, label: 'org_x' });
+  const warned = warn.mock.calls.map((c) => String(c[0]));
+  const logged = log.mock.calls.map((c) => String(c[0]));
+  warn.mockRestore();
+  log.mockRestore();
+  // Where it is, how fast, and when it would start over.
+  expect(logged.some((l) => l.startsWith('[vol-gc] sweep org_x: walk done, ') && l.includes(`(resumed, run clock ${new Date(T0).toISOString()})`))).toBe(true);
+  const passes = logged.filter((l) => / shards, \d+\/h, ETA ~/.test(l));
+  expect(passes.length).toBeGreaterThan(0);
+  expect(passes.at(-1)).toContain('256/256 shards');
+  expect(passes.at(-1)).toContain(`starts over at ${new Date(T0 + MAX_RUN_AGE_MS).toISOString()} if unfinished`);
+  expect(passes.at(-1)).toMatch(/live set \d+, rss \d+ MB$/);
+  expect(out.complete).toBe(true);
+  expect(out.resumed).toBe(true);
+  expect(out.now).toBe(T0);
+  expect(warned.some((l) => l.includes('discarding progress'))).toBe(false);
+  const doneShards = new Set(saved.done.map((i) => i.toString(16).padStart(2, '0')));
+  for (const s of listed) expect(doneShards.has(s)).toBe(false);
+  // Nothing younger than the trash window before the run's clock was touched.
+  for (const k of young) expect(w.store.has(k)).toBe(true);
+  for (const k of w.garbage) expect(w.store.has(k)).toBe(false);
+  expect(out.bill!.size).toBe(whole.bill!.size);
+  for (const [id, bytes] of whole.bill!) expect(out.bill!.get(id)).toBe(bytes);
+
+  // Older than MAX_RUN_AGE_MS: a fresh run at the new clock, and a line that says why.
+  progress.p = { ...saved };
+  const late = T0 + MAX_RUN_AGE_MS + 1;
+  stopAfter = 1;
+  lists = 0;
+  const warn2 = spyOn(console, 'warn');
+  expect(await sweepSharded(sweepIO, { now: late, trashMs: TRASH_MS, alive, label: 'org_x' }).catch((e) => e)).toBeInstanceOf(SweepAbort);
+  const warned2 = warn2.mock.calls.map((c) => String(c[0]));
+  warn2.mockRestore();
+  expect(progress.p!.now).toBe(late);
+  expect(progress.p!.done).toEqual([]);
+  expect(warned2.some((l) => l.includes(`sweep org_x: discarding progress of ${saved.done.length}/256 shards`) && l.includes('older than MAX_RUN_AGE_MS'))).toBe(true);
+}, 600_000);

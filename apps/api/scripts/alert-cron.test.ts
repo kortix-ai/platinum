@@ -475,6 +475,10 @@ const CHECK_KEYS = [
   'walSlotInactiveMin',
   // A live root or work disk that is not saving (2026-10-27).
   'volLiveSaveStalled',
+  // The block sweep's pause switch, and who set it (2026-11-01).
+  'volSweepPausedSec', 'volSweepPausedDetail',
+  // Why the last sweep run's aborted orgs aborted.
+  'volSweepAbortedDetail',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -1220,6 +1224,11 @@ describe('volumes v1 alerts', () => {
     // No progress for 6 h past the window: stuck, at any size.
     [{ volSweepStaleSec: 71 * 3600, volSweepStallSec: 7 * 3600, volSweepVolumes: 13_864 }, 'vol_sweep_stale'],
     [{ volSweepStaleSec: 25 * 3600, volSweepStallSec: 25 * 3600, volSweepVolumes: 13_864 }, null],
+    // Paused (prod 2026-10-31 to 11-01): the stale page names the pause, not a stall.
+    [{ volSweepPausedSec: 30 * 3600, volSweepStaleSec: 115 * 3600, volSweepStallSec: 41 * 3600, volSweepVolumes: 13_864 }, 'vol_sweep_stale'],
+    // Paused past H/6 with the sweep not stale yet: its own page.
+    [{ volSweepPausedSec: 7 * 3600 }, 'vol_sweep_paused'],
+    [{ volSweepPausedSec: 5 * 3600 }, null],
     [{ volCommitJsonLag: 3 }, 'vol_commit_json_lag'],
     [{ volSweepAborted: 2 }, 'vol_sweep_aborted'],
     [{ volMetaFlushLag: 1 }, 'vol_meta_flush_lag'],
@@ -1231,6 +1240,27 @@ describe('volumes v1 alerts', () => {
       expect(evaluate({ ...zero, ...delta } as Metrics, cfg).map((a) => a.key)).toEqual(key ? [key] : []);
     });
   }
+  test('a paused sweep\'s pages say it is paused, by whom, and how to undo it', () => {
+    const detail = 'set by admin at 2026-10-31 01:44 UTC';
+    const [stale] = evaluate({ ...zero, volSweepPausedSec: 30 * 3600, volSweepStaleSec: 115 * 3600, volSweepStallSec: 41 * 3600, volSweepVolumes: 13_864 } as Metrics,
+      cfg, Number.MAX_SAFE_INTEGER, '', '', '', '', '', detail);
+    expect(stale!.message).toContain('PAUSED');
+    expect(stale!.message).toContain(detail);
+    expect(stale!.message).toContain('DELETE /internal/admin/config/vol.gc.block_sweep_paused');
+    expect(stale!.message).not.toContain('stuck');
+    expect(stale!.count).toBe(115);
+    const [paused] = evaluate({ ...zero, volSweepPausedSec: 7 * 3600 + 120 } as Metrics, cfg, Number.MAX_SAFE_INTEGER, '', '', '', '', '', detail);
+    expect(paused!.message).toContain(detail);
+    expect(paused!.message).toContain('global');
+    // Counted in hours: still paused is not worse every tick.
+    expect(paused!.count).toBe(7);
+  });
+  test('the aborted page carries the reasons', () => {
+    const why = 'org_a: aborted, nothing deleted in this pass: maps/ab is referenced but missing';
+    const [a] = evaluate({ ...zero, volSweepAborted: 1 } as Metrics, cfg, Number.MAX_SAFE_INTEGER, '', '', '', '', '', '', why);
+    expect(a!.message).toContain(why);
+    expect(a!.message).toContain('journalctl -u platinum-vol-sweep');
+  });
 });
 
 // The literal `cfg` above must carry every key readConfig produces. When
