@@ -877,10 +877,29 @@ export type ReconcileSummary = {
   segmentInvariantBreaches: number;
 };
 
-export async function reconcileSummary(ex: Executor): Promise<ReconcileSummary> {
+/**
+ * `parity`: run the rows-vs-segments parity (reconcileSegments). The caller
+ * passes billing.write_mode === 'dual'. That is the only mode with two records
+ * to compare; in any other mode the raw side is frozen at the cutover, and the
+ * check re-reads the two largest tables for an answer fixed long ago. Prod
+ * 2026-10-31, in 'accumulators' since 09-10: a min(started_at) GROUP BY over
+ * 8.0M segments (7.7 GB), the uptime rows, and an unbounded invariant scan of
+ * all segments. That hit the 30 s statement_timeout on most 30-minute passes.
+ * Skipped, it reports 0 periods checked: "not covered", per the metric's HELP,
+ * which is the truth.
+ *
+ * `invariantHours`: the window for the invariant count when parity is skipped.
+ * It is the same bounded scan the sentinel's summary pass runs (525 ms on that
+ * table).
+ */
+export async function reconcileSummary(
+  ex: Executor, opts: { parity?: boolean; invariantHours?: number } = {},
+): Promise<ReconcileSummary> {
   const wallets = await reconcileWallets(ex, { limit: 1000 });
   const accruals = await reconcileAccruals(ex, { limit: 1000 });
-  const segments = await reconcileSegments(ex, { limit: 1000 });
+  const segments = opts.parity === false ? null : await reconcileSegments(ex, { limit: 1000 });
+  const invariants = segments?.invariants
+    ?? (await segmentInvariants(ex, SEGMENT_PARITY_PERIODS, { recentHours: opts.invariantHours ?? 24 })).invariants;
   return {
     walletsChecked: wallets.checked,
     walletsUnbacked: wallets.findings.filter((f) => f.kind === 'unbacked').length,
@@ -889,9 +908,9 @@ export async function reconcileSummary(ex: Executor): Promise<ReconcileSummary> 
     accrualPeriodsChecked: accruals.checked,
     accrualLedgerMismatches: accruals.findings.filter((f) => f.kind === 'ledger_mismatch').length,
     accrualOverDebited: accruals.findings.filter((f) => f.kind === 'over_debited').length,
-    segmentPeriodsChecked: segments.checked,
-    segmentDrift: segments.findings.length,
-    segmentInvariantBreaches: segments.invariants.reduce((a, i) => a + i.count, 0),
+    segmentPeriodsChecked: segments?.checked ?? 0,
+    segmentDrift: segments?.findings.length ?? 0,
+    segmentInvariantBreaches: invariants.reduce((a, i) => a + i.count, 0),
   };
 }
 

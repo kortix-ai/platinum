@@ -19,8 +19,15 @@ test('only the unpinned path reserves early, and only behind the flag', () => {
 test('the early reservation and the in-transaction schedule() ask for the same placement', () => {
   expect(handler).toContain('early = await reserveHost(unpinnedPlacement(undefined, null));');
   expect(handler).toContain(': await schedule(unpinnedPlacement(deferral, roomiest), tx);');
-  // The cid is still drawn inside the collision-retried transaction.
-  expect(handler).toContain('? (early ? await placeReserved(early, tx) : null)');
+  // The cid is still drawn inside the collision-retried transaction, on the
+  // same round trip as the placed host's reads; no reservation = no capacity.
+  expect(handler).toContain('[placement, placed] = await Promise.all([placeReserved(early, tx), placedReads(early.id)]);');
+  expect(handler).toContain('placement = early === null ? null');
+});
+
+test('the placed host is read once, after placement is known, on every path', () => {
+  expect((handler.match(/placedReads\(/g) ?? []).length).toBe(2); // one call per path
+  expect(handler).toMatch(/if \(!placement\) \{ outcome = \{ kind: 'no_capacity', pinnedHostId, workerHost \}; return; \}\s+placed = await placedReads\(placement\.hostId\);/);
 });
 
 test('a create that does not commit returns the reservation, and only once', () => {

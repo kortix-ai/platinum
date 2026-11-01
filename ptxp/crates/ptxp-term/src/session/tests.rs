@@ -126,8 +126,6 @@ struct Fake {
     /// The box is stopped (its idle timer): `peek` says so.
     asleep: AtomicBool,
     peeks: AtomicU32,
-    /// What `cost_feed` sends once.
-    cost: Mutex<Option<f64>>,
 }
 
 impl Remote for Fake {
@@ -163,14 +161,6 @@ impl Remote for Fake {
         let mut b = b.clone();
         b.state = if self.asleep.load(Ordering::SeqCst) { BoxState::Stopped } else { BoxState::Running };
         Ok(b)
-    }
-    fn cost_feed(&self, _b: &DevBox) -> Option<mpsc::UnboundedReceiver<f64>> {
-        let usd = (*self.cost.lock().unwrap())?;
-        let (tx, rx) = mpsc::unbounded_channel();
-        let _ = tx.send(usd);
-        // Kept open, like the live feed between readings.
-        std::mem::forget(tx);
-        Some(rx)
     }
     fn remember(&self, _b: &DevBox) {
         self.remembered.fetch_add(1, Ordering::SeqCst);
@@ -269,7 +259,6 @@ async fn rig(tty: bool) -> Rig {
         link_ready: AtomicBool::new(false),
         asleep: AtomicBool::new(false),
         peeks: AtomicU32::new(0),
-        cost: Mutex::new(None),
     });
     let (keys, input) = mpsc::channel(64);
     let (events, erx) = mpsc::unbounded_channel();
@@ -451,19 +440,23 @@ async fn ctrl_c_over_a_sleeping_box_leaves_and_keeps_it_asleep() {
     assert_eq!(r.fake.lookups.load(Ordering::SeqCst), woken_before);
 }
 
+
+/// The window title is the program's (Claude Code names its session there):
+/// a connected window never writes one of its own. What the computer costs
+/// is `ptxp usage` and `ptxp status`.
 #[tokio::test]
-async fn the_window_title_says_what_the_box_cost_today() {
+async fn a_connected_window_never_sets_the_title() {
     let mut r = rig(true).await;
-    *r.fake.cost.lock().unwrap() = Some(3.2);
     let h = r.start(AttachOpts::default());
     r.next().await;
-    r.until_out("$3.20 today").await;
-    let t = r.out.text();
-    assert!(t.contains("\x1b[22;0t\x1b]2;⬡ ") && t.contains(" · $3.20 today\x07"), "{t:?}");
+    r.ctl(0, Ctl::Send(b"\x1b]0;my session\x07drawn")).await;
+    r.until_out("drawn").await;
     r.ctl(0, Ctl::Send(b"[exited]")).await;
     r.ctl(0, Ctl::Close(1000)).await;
     assert_eq!(done(h).await.unwrap(), 0);
-    assert!(r.out.text().ends_with("\x1b[23;0t"), "the window's own title back: {:?}", r.out.text());
+    let t = r.out.text();
+    assert!(t.contains("\x1b]0;my session\x07"), "the program's title passes through: {t:?}");
+    assert!(!t.contains("\x1b]2;") && !t.contains("\x1b[22;0t"), "no title of ptxp's own: {t:?}");
 }
 
 /// A link that flapped and came back (prepared again) ends a reconnect's

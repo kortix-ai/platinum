@@ -775,7 +775,10 @@ export async function boundarySentinelScan(
     // Never allowed to fail the scan. The three checks above are the ones that
     // page; the summary is context, and losing context must not cost the alarm.
     try {
-      report.summary = await reconcileSummary(ex);
+      report.summary = await reconcileSummary(ex, {
+        parity: billingSinks().mode === 'dual',
+        invariantHours: SENTINEL_SUMMARY_INVARIANT_HOURS,
+      });
       report.summaryAt = report.at;
     } catch (e: any) {
       console.warn(`[billing-sentinel] reconcile summary err: ${e?.message ?? e}`);

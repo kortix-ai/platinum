@@ -214,6 +214,11 @@ func isCHArgv0(argv0 string) bool {
 // chPidForSock reports the hypervisor PID serving apiSock. lookupOK is false
 // when /proc could not be read at all, i.e. pid==0 does NOT mean "dead".
 func chPidForSock(apiSock string) (pid int, lookupOK bool) {
+	if chScopeExact.Load() {
+		if pid, ok := chPidForSockInScope(chProcRoot, chScopeDir, apiSock, procReadFileBounded); ok {
+			return pid, true
+		}
+	}
 	idx, ok := scanCHProcs()
 	if !ok {
 		return 0, false

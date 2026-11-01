@@ -470,10 +470,11 @@ function catchesUp(vol: VolumeRecord, s: MountSpec): boolean {
 
 /**
  * Drive mounts that opened at an earlier head's sub_path image because the
- * head's own was still being derived, and those that waited for it because
- * no earlier image was there (the /metrics scrape).
+ * head's own was still being derived, those that waited for it because no
+ * earlier image was there, and those that waited in vain and opened on an
+ * earlier image of any age (the /metrics scrape).
  */
-export const driveSubimageFallbacks = { behind: 0, waited: 0 };
+export const driveSubimageFallbacks = { behind: 0, waited: 0, stale: 0 };
 
 /**
  * The sub_path image a drive mount opens on. The head's, when it is there or
@@ -489,34 +490,76 @@ export const driveSubimageFallbacks = { behind: 0, waited: 0 };
  * one volume). The create waited for it up to subimageWaitMs (20 s) per mount,
  * one mount after another, and past that failed with "still being derived".
  * Only when no earlier image exists does the mount wait as before.
+ *
+ * And when that wait ends without the head's image, because its derivation
+ * failed or outlasted it, the mount opens on the newest retained image of the
+ * folder from any earlier head (vol.subimage_failed_fallback), however old:
+ * a box that boots behind and is caught up beats a create that answers 503.
+ * Prod 2026-10-31: one S3 block stalled every derivation of one folder for
+ * 37 minutes, and 75 creates answered 503 after their 20 s wait, while the
+ * folder's images from earlier heads sat unused because they were over an hour
+ * old.
  */
 async function driveSubimage(vol: VolumeRecord, head: CommitRecord, subPath: string, waitMs: number): Promise<CommitRef | null> {
+  // A derivation that FAILED answers 503 from inside the wait. It is handled
+  // like one that did not finish in time; the 503 surfaces only when there is
+  // nothing earlier to open on.
+  let failed: unknown = null;
+  const attempt = async (ms: number): Promise<CommitRef | null> => {
+    try {
+      return await ensureSubimage(vol, head, subPath, ms);
+    } catch (e) {
+      if (!(e instanceof VolConflict && e.status === 503)) throw e;
+      failed = e;
+      return null;
+    }
+  };
   const settleMs = Math.min(waitMs, cfgNumber(K.VOL_SUBIMAGE_SETTLE_MS));
-  const quick = await ensureSubimage(vol, head, subPath, settleMs);
-  if (quick || waitMs <= settleMs) return quick;
+  const quick = await attempt(settleMs);
+  if (quick) return quick;
+  if (waitMs <= settleMs) {
+    if (failed) throw failed;
+    return null;
+  }
   const older = await newestEarlierSubimage(vol.id, subPath, head.seq, cfgNumber(K.VOL_SUBIMAGE_FALLBACK_MAX_AGE_S));
   if (older) {
     driveSubimageFallbacks.behind++;
     return older;
   }
   driveSubimageFallbacks.waited++;
-  // Enqueued by the first call: this one only waits for it.
-  return ensureSubimage(vol, head, subPath, waitMs - settleMs);
+  // Enqueued by the first call (or enqueued again, if that one failed): this
+  // one waits for it.
+  failed = null;
+  const late = await attempt(waitMs - settleMs);
+  if (late) return late;
+  if (cfgBool(K.VOL_SUBIMAGE_FAILED_FALLBACK)) {
+    const stale = await newestEarlierSubimage(vol.id, subPath, head.seq, Number.POSITIVE_INFINITY);
+    if (stale) {
+      driveSubimageFallbacks.stale++;
+      console.warn(`[vol] ${vol.id} ${subPath}: the head's sub_path image ${failed ? 'failed to derive' : `was not derived in ${waitMs} ms`}; `
+        + `the mount opens on commit ${stale.commitId}'s and volume.sync catches it up`);
+      return stale;
+    }
+  }
+  if (failed) throw failed;
+  return null;
 }
 
 /**
  * The newest derived image of `subPath` at a head commit before `beforeSeq`
- * that is still retained and at most `maxAgeS` old, or null. 0 = none.
+ * that is still retained and at most `maxAgeS` old, or null. 0 = none,
+ * Infinity = any age.
  */
 export async function newestEarlierSubimage(volumeId: string, subPath: string, beforeSeq: number | null, maxAgeS: number): Promise<CommitRef | null> {
   if (!(maxAgeS > 0) || beforeSeq == null) return null;
+  const young = Number.isFinite(maxAgeS) ? sql`AND c.created_at > now() - make_interval(secs => ${maxAgeS})` : sql.empty();
   const [row] = await db.execute(sql`
     SELECT si.commit_id, si.image_sha, si.index_sha, si.size_bytes
       FROM volume_subimages si JOIN volume_commits c ON c.id = si.commit_id
      WHERE si.volume_id = ${volumeId} AND si.sub_path = ${subPath}
        AND c.volume_id = ${volumeId} AND c.on_head AND c.seq < ${beforeSeq}
        AND c.expired_at IS NULL AND c.purged_at IS NULL
-       AND c.created_at > now() - make_interval(secs => ${maxAgeS})
+       ${young}
      ORDER BY c.seq DESC LIMIT 1
   `) as Array<{ commit_id: string; image_sha: string; index_sha: string; size_bytes: number | string }>;
   if (!row) return null;

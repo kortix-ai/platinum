@@ -87,3 +87,46 @@ func TestEvictThresholdSitsAboveTheEnospcAlarm(t *testing.T) {
 			buildCacheEvictPct, buildDiskLowWaterPct)
 	}
 }
+
+// The rootful store yields at the stop-snapshot line, under the rootless
+// store's own (deeper) eviction threshold, so a disk on its way to the line
+// gives up build layers before stopped sandboxes' memory images.
+func TestRootfulCacheYieldsAtTheStopSnapshotLine(t *testing.T) {
+	if want := int64(100 - (stopSnapLongTTLMaxDiskPct - stopSnapLineHysteresisPct)); rootfulCacheYieldPct != want {
+		t.Fatalf("rootfulCacheYieldPct = %d, want %d (the stop-snapshot line's hysteresis target)", rootfulCacheYieldPct, want)
+	}
+	if rootfulCacheYieldPct <= buildCacheEvictPct {
+		t.Fatalf("rootfulCacheYieldPct (%d) must exceed buildCacheEvictPct (%d): the rootful store yields first", rootfulCacheYieldPct, buildCacheEvictPct)
+	}
+	cases := []struct {
+		freePct int64
+		want    bool
+	}{
+		{50, false}, {rootfulCacheYieldPct, false}, {rootfulCacheYieldPct - 1, true}, {buildCacheEvictPct - 1, true}, {-1, false},
+	}
+	for _, c := range cases {
+		if got := shouldYieldRootfulCache(c.freePct); got != c.want {
+			t.Fatalf("shouldYieldRootfulCache(%d) = %v, want %v", c.freePct, got, c.want)
+		}
+	}
+}
+
+// Stale working containers are listed with --external (podman ps hides them
+// otherwise), only past twice the build ceiling, and removed with --force,
+// since a killed build leaves its container mounted.
+func TestStaleBuildContainerArgs(t *testing.T) {
+	if staleBuildContainerAge < buildWallCeiling {
+		t.Fatalf("staleBuildContainerAge %s is under buildWallCeiling %s: a live build's container could be reaped", staleBuildContainerAge, buildWallCeiling)
+	}
+	list := strings.Join(staleBuildContainerArgs(true), " ")
+	if want := "podman ps -a --external -q --filter until=" + staleBuildContainerAge.String(); list != want {
+		t.Fatalf("list = %q, want %q", list, want)
+	}
+	rm := strings.Join(staleBuildContainerRmArgs(true, []string{"a1", "b2"}), " ")
+	if rm != "podman rm --storage --force a1 b2" {
+		t.Fatalf("rm = %q", rm)
+	}
+	if got := staleBuildContainerArgs(false)[0]; got != "sudo" {
+		t.Fatalf("non-root list must sudo, got %q", got)
+	}
+}

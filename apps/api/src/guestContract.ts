@@ -51,8 +51,14 @@ export const GUEST_CONTRACT = 3;
  *  call is unchanged; on, the built rootfs is identical in owner, group, mode
  *  and type for every entry (measured on Dev against alpine:3.20, debian:12,
  *  ubuntu:24.04, node:22 and a multi-stage build), so GUEST_CONTRACT does not
- *  move. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '293ddaf37efba351af19d79c0a3d615123c259a0572a96def529cd4a3ba5d90a';
+ *  move.
+ *  Digest-only bump 2026-10-31 (#2367): pt-init skips the .ko of a driver the
+ *  kernel already has and reads three files without forking, 16 ms per boot.
+ *  It does reach a guest, but it is a speed-up, not a fix, and with
+ *  templates.inline_guest_contract on a bump rebuilds every org's default
+ *  template. Named templates get it on their next build; default templates get
+ *  it with the next real GUEST_CONTRACT bump. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '4253d0bb2d62b772c90ccf0e9bd7cb8d21d674fe1dc2857d41bba437ace3bd1d';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

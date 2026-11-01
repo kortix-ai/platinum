@@ -256,6 +256,14 @@ describe('liveResizeView', () => {
     expect(liveResizeView(row({ liveResizeRange: { ...range, maxCpu: 'x' } }), now)).toBeNull();
   });
 
+  test('never another boot\'s range: another host, or reported before this boot was billable', () => {
+    const r = { ...range, hostId: 'host_a' };
+    expect(liveResizeView({ ...row({ liveResizeRange: r }), hostId: 'host_b' }, now)).toBeNull();
+    expect(liveResizeView({ ...row({ liveResizeRange: r }), hostId: 'host_a' }, now)?.max_cpu).toBe(32);
+    expect(liveResizeView({ ...row({ liveResizeRange: r }), hostId: 'host_a', billableSince: '2026-10-30T11:59:50Z' }, now)).toBeNull();
+    expect(liveResizeView({ ...row({ liveResizeRange: r }), hostId: 'host_a', billableSince: new Date('2026-10-30T11:59:00Z') }, now)).not.toBeNull();
+  });
+
   test('a box booted without headroom says so', () => {
     const v = liveResizeView({ state: 'running', cpu: 16, ramMb: 65536, metadata: { liveResizeRange: { maxCpu: 16, minRamMb: 65536, maxRamMb: 65536, at: range.at } } }, now);
     expect(v?.supported).toBe(false);

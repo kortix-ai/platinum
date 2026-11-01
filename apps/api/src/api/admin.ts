@@ -310,6 +310,36 @@ const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:_.\-]{1,200}$/;
 // One heap walk at a time per colour: two concurrent walks double an
 // event-loop pause that is already the expensive part of this endpoint.
 let heapSnapshotInFlight = false;
+let cpuProfileInFlight = false;
+
+type ProfileFrame = { name?: string; sourceURL?: string; line?: number };
+type ProfileTraces = { traces?: Array<{ frames?: ProfileFrame[] }> };
+
+/** JSC's raw traces (one per sample, leaf frame first) ranked three ways:
+ *  `self` by leaf frame, `ours` by the innermost frame in this repository's
+ *  source (what our code was doing, whatever it had called into), `stacks` by
+ *  the innermost six frames. The raw form is megabytes for a 30 s window. */
+export function summarizeCpuProfile(raw: unknown, top = 40) {
+  const traces = (raw as ProfileTraces)?.traces ?? [];
+  const where = (f: ProfileFrame) => {
+    const url = f.sourceURL ?? '';
+    const i = url.lastIndexOf('/src/');
+    const file = url ? (i >= 0 ? url.slice(i + 1) : url.split('/').slice(-2).join('/')) : 'native';
+    return `${f.name || '(anonymous)'} ${file}${url && f.line != null && f.line < 4294967295 ? `:${f.line}` : ''}`;
+  };
+  const self = new Map<string, number>(), ours = new Map<string, number>(), stacks = new Map<string, number>();
+  const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
+  for (const t of traces) {
+    const frames = t.frames ?? [];
+    if (!frames.length) { bump(self, '(idle)'); continue; }
+    bump(self, where(frames[0]));
+    const own = frames.find((f) => (f.sourceURL ?? '').includes('/src/') && !(f.sourceURL ?? '').includes('node_modules'));
+    bump(ours, own ? where(own) : '(no frame of ours)');
+    bump(stacks, frames.slice(0, 6).map(where).join(' < '));
+  }
+  const rank = (m: Map<string, number>) => [...m].sort((a, b) => b[1] - a[1]).slice(0, top).map(([frame, samples]) => ({ samples, frame }));
+  return { samples: traces.length, self: rank(self), ours: rank(ours), stacks: rank(stacks) };
+}
 
 export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -451,6 +481,31 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       offset + rows.length + (hasMore ? 1 : 0),
     );
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
+  })
+
+  // GET /internal/admin/cpu-profile?ms=&interval_us= — what is burning THIS
+  // colour's JS thread right now. JavaScriptCore's sampling profiler runs over
+  // the whole thread while the request sleeps for `ms` (1-30 s), so every
+  // request, sweep and timer in that window is sampled. perf cannot answer
+  // this: on prod 2026-10-30 the main thread sat at 99.9% CPU with 84% of its
+  // samples in anonymous JIT code, and the create transaction's round trips
+  // queued behind it (in-transaction phase p90s 80-180 ms against a 14 ms
+  // database round trip). Unlike /heap-snapshot it does not stop the loop;
+  // the sampler costs a few percent while it runs. One at a time.
+  .get('/cpu-profile', async (c) => {
+    if (cpuProfileInFlight) {
+      return c.json({ error: 'a CPU profile is already running on this colour', code: 'conflict' }, 409);
+    }
+    const ms = Math.min(Math.max(parseInt(c.req.query('ms') ?? '5000') || 5000, 1000), 30_000);
+    const intervalUs = Math.min(Math.max(parseInt(c.req.query('interval_us') ?? '1000') || 1000, 100), 10_000);
+    cpuProfileInFlight = true;
+    try {
+      const { profile } = await import('bun:jsc');
+      const p = await profile(() => Bun.sleep(ms), intervalUs);
+      return c.json({ pid: process.pid, ms, interval_us: intervalUs, ...summarizeCpuProfile(p.stackTraces as unknown) });
+    } finally {
+      cpuProfileInFlight = false;
+    }
   })
 
   // GET /internal/admin/create-timing?org=&since=&limit= — the [create-timing]

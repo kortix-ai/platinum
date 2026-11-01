@@ -542,6 +542,11 @@ func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte
 }
 
 func (s *S3Store) put(ctx context.Context, key string, body []byte) error {
+	// A winning hedge can return while a canceled request still reads its
+	// body. Encode may have returned the caller's buffer unchanged, and the
+	// caller may reuse it as soon as put returns. Own one immutable copy for
+	// every retry and hedge; those readers keep it alive until they finish.
+	body = bytes.Clone(body)
 	var err error
 	const attempts = 4
 	for attempt := 0; attempt < attempts; attempt++ {
