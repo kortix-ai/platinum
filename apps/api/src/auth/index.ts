@@ -246,6 +246,22 @@ async function softDeleteOrganization(
 // Absolute callbackURLs are left alone: Better Auth already checked them
 // against trustedOrigins on the way in, and re-homing them would break any
 // second app host we ever add.
+// Where a verification link returns when its caller named nowhere. Sign-up
+// mails the link (sendOnSignUp), and better-auth fills a missing callbackURL
+// with "/", which is the marketing page: an API, SDK or CLI sign-up verified
+// and landed there with no word that it worked. The dashboard sends its own.
+export const VERIFY_DEFAULT_RETURN = '/dashboard?verified=1&tab=billing';
+export function verifyLinkWithDefaultReturn(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const cb = u.searchParams.get('callbackURL');
+    if (cb === null || cb === '' || cb === '/') u.searchParams.set('callbackURL', VERIFY_DEFAULT_RETURN);
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function pinCallbackToAppOrigin(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
@@ -396,6 +412,13 @@ export const auth = betterAuth({
     // a tier-ladder signal, never a sign-in gate.
     autoSignInAfterVerification: false,
 
+    // The link goes out with the sign-up, not only when the user finds the
+    // Billing strip's button. With it off, the first outside signup on prod
+    // (2026-10-30) never got a link and stayed on Tier 0. One mail per new
+    // address (a second sign-up with it fails), behind the sign-up limits in
+    // verifyEmailGate.ts. The link returns to callbackURL from the sign-up body.
+    sendOnSignUp: true,
+
     // Sender for POST /api/auth/send-verification-email. Without this key the
     // endpoint 400s with VERIFICATION_EMAIL_NOT_ENABLED and nobody can ever
     // verify. Registered unconditionally rather than behind emailEnabled():
@@ -407,7 +430,7 @@ export const auth = betterAuth({
     sendVerificationEmail: async ({ user, url }) => {
       try {
         const { subject, html, text } = renderVerifyEmail({
-          verifyUrl: pinCallbackToAppOrigin(url),
+          verifyUrl: pinCallbackToAppOrigin(verifyLinkWithDefaultReturn(url)),
           recipientEmail: user.email,
           expiresInHours: EMAIL_VERIFY_TTL_SECONDS / 3600,
         });

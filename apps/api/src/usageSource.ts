@@ -144,11 +144,30 @@ const UNIFORM = sql`(${SPAN} > 0
 const tsLit = (v: Date | number | string): SQL =>
   sql`${typeof v === 'string' ? v : new Date(v).toISOString()}::timestamptz`;
 
-/** Raw rows, bounded above by the coverage boundary (uptime only). */
-function rawSide(from: SQL, to: SQL | null): SQL {
+/** Raw rows, bounded above by the coverage boundary (uptime only).
+ *
+ * ONE ORG'S WINDOW IS A RANGE OF (org_id, ts), when the reader is org-scoped.
+ * With the org only in the caller's outer WHERE, the planner chose between
+ * bill_org_ts_idx and billing_ts_idx on its row estimate. That estimate comes
+ * from the whole table, where one org can be 16% of the rows (prod 2026-10-31,
+ * pg_stats n_distinct 13), so it expected ~156k rows for a month in which that
+ * org had 9,747. It picked billing_ts_idx and walked EVERY org's month, 1.31M
+ * rows cold: the spend-local month-to-date read and GET /v1/billing/usage hit
+ * the 30 s statement_timeout every hour (25 s for one user request). A row
+ * comparison is a range only bill_org_ts_idx can serve, so the read touches the
+ * org's own rows whatever the estimate says: 359 ms cold for that month. */
+function rawSide(from: SQL, to: SQL | null, org?: string): SQL {
   const C = compactReadFrom();
   // A create row is never superseded by a segment, so it is never cut off at C.
   const cut = C ? sql` AND (event_type <> 'sandbox.uptime' OR ts < ${tsLit(C)})` : sql``;
+  if (org !== undefined) {
+    return sql`
+    SELECT org_id, sandbox_id, user_id, event_type, size_class,
+           quantity::numeric AS quantity, unit_price_micros, ts, storage_tier
+      FROM billing_events
+     WHERE (org_id, ts) >= (${org}::text, ${from})
+       AND (org_id, ts) < (${org}::text, ${to ?? sql`'infinity'::timestamptz`})${cut}`;
+  }
   const upper = to ? sql` AND ts < ${to}` : sql``;
   return sql`
     SELECT org_id, sandbox_id, user_id, event_type, size_class,
@@ -200,7 +219,7 @@ function segmentSide(where: SQL, share: SQL, tsExpr: SQL): SQL {
  * one period and the read is a SUM over an equality — the same predicate
  * billing_usage_period_org is keyed by, so the two agree by construction.
  */
-export function usagePeriod(periodStart: Date | number | string): SQL {
+export function usagePeriod(periodStart: Date | number | string, org?: string): SQL {
   const C = compactReadFrom();
   // NORMALISED TO THE CONTAINING UTC MONTH, rather than trusted.
   //
@@ -229,7 +248,7 @@ export function usagePeriod(periodStart: Date | number | string): SQL {
   // The raw side is bounded to the SAME month, so the two halves answer the same
   // question. Without the upper bound a closed month would have counted every
   // later month's rows as well.
-  return sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)}${segs})`;
+  return sql`(${rawSide(from, to, org)} UNION ALL ${requestSide(from, to)}${segs})`;
 }
 
 /**
@@ -246,7 +265,7 @@ export function usagePeriod(periodStart: Date | number | string): SQL {
  * close was misaligned and the segment billed more than it spans — which a
  * one-sided test would pass while apportioning at several times the true rate.
  */
-export function usageWindow(fromMs: Date | number, toMs?: Date | number | null): SQL {
+export function usageWindow(fromMs: Date | number, toMs?: Date | number | null, org?: string): SQL {
   const C = compactReadFrom();
   const from = tsLit(fromMs);
   // OMIT `to` FOR AN "UP TO NOW" READ. These readers had no upper bound at all
@@ -257,7 +276,7 @@ export function usageWindow(fromMs: Date | number, toMs?: Date | number | null):
   // exactly the "two readers disagreeing about one customer's spend" this module
   // exists to prevent. A window with a real end still passes one.
   const to = toMs == null ? null : tsLit(toMs);
-  if (!C) return sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)})`;
+  if (!C) return sql`(${rawSide(from, to, org)} UNION ALL ${requestSide(from, to)})`;
   const hi = to ? sql`LEAST(COALESCE(g.ended_at, g.settled_through), ${to})`
                 : sql`COALESCE(g.ended_at, g.settled_through)`;
   const upperOk = to ? sql` AND COALESCE(g.ended_at, g.settled_through) < ${to}` : sql``;
@@ -268,7 +287,7 @@ export function usageWindow(fromMs: Date | number, toMs?: Date | number | null):
          ELSE 0 END`;
   const where = sql`g.settled_through >= ${tsLit(C)}${to ? sql` AND g.started_at < ${to}` : sql``}
       AND (g.ended_at >= ${from} OR (g.ended_at IS NULL AND g.settled_through >= ${from}))`;
-  return sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)}
+  return sql`(${rawSide(from, to, org)} UNION ALL ${requestSide(from, to)}
     UNION ALL ${segmentSide(where, share, sql`COALESCE(g.ended_at, g.settled_through)`)})`;
 }
 

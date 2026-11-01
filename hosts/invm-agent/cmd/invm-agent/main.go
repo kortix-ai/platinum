@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -277,6 +278,17 @@ func main() {
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
+	// The host asks agent_info right after a boot's first ping, and its answer
+	// carries a sha256 of this binary (~15 MB, ~8 ms in a 2-vCPU guest) that is
+	// computed once, on first use. With a spare CPU, start it now, beside the
+	// boot work below, so the create's completion does not wait for it; a
+	// 1-vCPU guest starts it once the listener is up instead, so it never
+	// competes with the path to that listener.
+	hashEarly := runtime.NumCPU() > 1
+	if hashEarly {
+		go currentAgentImageSHA256()
+	}
+
 	// An agent_upgrade re-execs THIS pid with PT_AGENT_HANDOFF pointing at a
 	// state file. On that path the guest is already configured — modules
 	// loaded, eth0 up — and the vsock listener is an
@@ -293,6 +305,9 @@ func main() {
 		l = coldListen()
 	}
 	defer l.Close()
+	if !hashEarly {
+		go currentAgentImageSHA256()
+	}
 
 	// Retention sweep for exited managed processes. Deliberately not tied to
 	// any connection: records must expire whether or not anyone is still
@@ -430,10 +445,34 @@ func loadKernelModules() {
 // var for tests.
 var sysModuleDir = "/sys/module"
 
+// sysVirtioDriversDir lists the virtio drivers the kernel has registered. A var
+// for tests.
+var sysVirtioDriversDir = "/sys/bus/virtio/drivers"
+
+// builtinVirtioDriver names, for a module the boot path loads, the virtio
+// driver that is registered when that code is built into the kernel. A built-in
+// without parameters has no /sys/module entry, so the Platinum guest kernel's
+// built-in vsock and virtiofs read as absent there, and their .ko files (which
+// templates still carry) were read and refused on every boot, in front of the
+// vsock listen. The vsock core and its common half come with the transport.
+var builtinVirtioDriver = map[string]string{
+	"vsock":                             "vmw_vsock_virtio_transport",
+	"vmw_vsock_virtio_transport_common": "vmw_vsock_virtio_transport",
+	"vmw_vsock_virtio_transport":        "vmw_vsock_virtio_transport",
+	"virtiofs":                          "virtiofs",
+}
+
 // moduleLoaded reports whether the kernel already has the named module.
 func moduleLoaded(name string) bool {
-	_, err := os.Stat(filepath.Join(sysModuleDir, name))
-	return err == nil
+	if _, err := os.Stat(filepath.Join(sysModuleDir, name)); err == nil {
+		return true
+	}
+	if drv, ok := builtinVirtioDriver[name]; ok {
+		if _, err := os.Stat(filepath.Join(sysVirtioDriversDir, drv)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // openFuseDevice gives /dev/fuse the 0666 udev gives it on every distribution;

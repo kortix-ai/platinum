@@ -29,6 +29,19 @@
 #    invalid — before the swap, so the old code keeps serving a schema it was
 #    built for. PT_MIGRATE_ALLOW_INVALID_INDEX=1 overrides (say why in the run).
 #
+# 4. A file that takes an exclusive table lock waits for it at most
+#    PT_MIGRATE_LOCK_TIMEOUT (1s) per try, PT_MIGRATE_LOCK_TRIES (8) tries,
+#    PT_MIGRATE_LOCK_WAIT_S (10) apart, then FAILS the deploy before the swap.
+#    Every file re-runs on every deploy, and ALTER TABLE takes ACCESS EXCLUSIVE
+#    even when ADD COLUMN IF NOT EXISTS has nothing to add. Without a timeout
+#    the ALTER queues behind any long transaction, and every query on that table
+#    queues behind the ALTER: prod 2026-10-31 03:22, a control-plane connection
+#    stuck 15 min in a transaction on `hosts`, 2026-05-28-host-family.sql's
+#    ALTER waiting behind it, and 612 user 503s in two minutes. A file that
+#    builds CONCURRENTLY is left as it was: those builds wait for older
+#    transactions without blocking reads or writes, and a lock timeout would
+#    cancel them every time.
+#
 # bauth_cutover.sql is a one-shot legacy data cutover that intentionally drops
 # its source tables; it is skipped, as it always was. Every other file is held
 # to idempotency by db-migrations.yml.
@@ -85,10 +98,33 @@ SQL
 fi
 
 # ── apply ────────────────────────────────────────────────────────────────────
+LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-1s}"
+LOCK_TRIES="${PT_MIGRATE_LOCK_TRIES:-8}"
+LOCK_WAIT_S="${PT_MIGRATE_LOCK_WAIT_S:-10}"
+# True when the file builds or drops an index CONCURRENTLY (comments stripped).
+concurrent() { perl -0777 -ne 's{--[^\n]*}{}g; s{/\*.*?\*/}{}gs; exit(/\bconcurrently\b/i ? 0 : 1)' "$1"; }
 for migration in "${files[@]}"; do
   case "$migration" in */bauth_cutover.sql) echo "  skip $(basename "$migration") (one-shot legacy cutover)"; continue;; esac
-  echo "  apply $(basename "$migration")"
-  "${PSQL[@]}" -X -v ON_ERROR_STOP=1 -c 'SET statement_timeout = 0' -f "$migration"
+  if concurrent "$migration"; then
+    echo "  apply $(basename "$migration")"
+    "${PSQL[@]}" -X -v ON_ERROR_STOP=1 -c 'SET statement_timeout = 0' -f "$migration"
+    continue
+  fi
+  echo "  apply $(basename "$migration") (lock_timeout=$LOCK_TIMEOUT)"
+  for try in $(seq 1 "$LOCK_TRIES"); do
+    if out=$("${PSQL[@]}" -X -v ON_ERROR_STOP=1 -c 'SET statement_timeout = 0' -c "SET lock_timeout = '$LOCK_TIMEOUT'" -f "$migration" 2>&1); then
+      [ -n "$out" ] && printf '%s\n' "$out"
+      break
+    fi
+    printf '%s\n' "$out" >&2
+    if ! printf '%s' "$out" | grep -q 'lock timeout'; then exit 1; fi
+    if [ "$try" -eq "$LOCK_TRIES" ]; then
+      echo "FATAL: $(basename "$migration") could not take its lock in $LOCK_TRIES tries ($LOCK_TIMEOUT each): a long transaction holds the table. Refusing to swap; the old code keeps serving." >&2
+      exit 1
+    fi
+    echo "  lock busy (try $try of $LOCK_TRIES), retrying in ${LOCK_WAIT_S}s"
+    sleep "$LOCK_WAIT_S"
+  done
 done
 
 # ── 3. no invalid index survives a deploy ───────────────────────────────────

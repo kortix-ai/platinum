@@ -258,3 +258,87 @@ dbTest('a cancel and a patch are never held behind full build slots', async () =
   const patch = await enqueueBuild('template.patch', 5);
   expect((await poll(8)).map((r) => r.id).sort()).toEqual([cancel, patch].sort());
 });
+
+// The delete barrier looks only at this host's unfinished commands. It used to
+// be a subquery the planner answered from host_commands_sbx_idx: every command
+// the sandbox ever had, fetched from the heap, once per candidate. Prod
+// 2026-10-31: a long-lived volume sandbox (~1,600 commands) waited 0.3-2 s for
+// its claim, a fresh one 10 ms.
+dbTest('a sandbox with a long command history is claimed without reading that history', async () => {
+  const sbx = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'stopped' });
+  sbxIds.push(sbx);
+  await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, finished_at)
+            SELECT 'cmd_claimhist_' || ${sbx} || '_' || g, ${HOST}, ${sbx}, 'volume.sync', ${pg!.json({ sandboxId: sbx })}, 'done',
+                   now() - (g || ' seconds')::interval, now() - (g || ' seconds')::interval
+              FROM generate_series(10, 3009) g`;
+  // The rest of the table as prod has it: many sandboxes with a couple of
+  // commands each, so a sandbox_id looks selective to the planner.
+  await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, finished_at)
+            SELECT 'cmd_claimfleet_' || ${sbx} || '_' || g, ${HOST}, 'sbx_claimfleet_' || (g % 15000), 'volume.sync', '{}'::jsonb, 'done',
+                   now() - interval '1 hour', now() - interval '1 hour'
+              FROM generate_series(1, 30000) g`;
+  const start = `cmd_claimhist_start_${Date.now().toString(36)}`;
+  await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+            VALUES (${start}, ${HOST}, ${sbx}, 'sandbox.start', ${pg!.json({ sandboxId: sbx })}, 'pending', now())`;
+  await pg!.unsafe('ANALYZE host_commands');
+  const { db } = await import('./db/client');
+  const { sql } = await import('drizzle-orm');
+  const { claimHostCommandsSql } = await import('./hostCommandClaim');
+  const [row] = await db.execute(sql`EXPLAIN (FORMAT JSON) ${claimHostCommandsSql(HOST, 8)}`) as any[];
+  const used: string[] = [];
+  (function walk(n: any) { if (n['Index Name']) used.push(n['Index Name']); (n.Plans ?? []).forEach(walk); })(row['QUERY PLAN'][0].Plan);
+  expect(used).not.toContain('host_commands_sbx_idx');
+  const got = await poll(100);
+  expect(got.map((r) => r.id)).toContain(start);
+});
+
+// The barrier still fences: work behind an unfinished delete waits for it,
+// and a delete waits for earlier unfinished work, as before.
+dbTest('the delete barrier still holds both ways', async () => {
+  const sbx = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'stopped' });
+  sbxIds.push(sbx);
+  const t = Date.now().toString(36);
+  const backup = `cmd_barrier_backup_${t}`, del = `cmd_barrier_del_${t}`, after = `cmd_barrier_after_${t}`;
+  await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+            VALUES (${backup}, ${HOST}, ${sbx}, 'sandbox.backup', ${pg!.json({ sandboxId: sbx })}, 'pending', now() - interval '30 seconds'),
+                   (${del}, ${HOST}, ${sbx}, 'sandbox.delete', ${pg!.json({ sandboxId: sbx })}, 'pending', now() - interval '20 seconds'),
+                   (${after}, ${HOST}, ${sbx}, 'sandbox.start', ${pg!.json({ sandboxId: sbx })}, 'pending', now() - interval '10 seconds')`;
+  const first = (await poll(100)).map((r) => r.id);
+  expect(first).toContain(backup);
+  expect(first).not.toContain(del);   // waits for the backup
+  expect(first).not.toContain(after); // waits for the delete
+  await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${backup}`;
+  const second = (await poll(100)).map((r) => r.id);
+  expect(second).toContain(del);
+  expect(second).not.toContain(after);
+});
+
+// A lost host's backlog stays linear: the barrier is a hash anti-join on
+// sandbox_id, not a scan of the unfinished set per candidate.
+dbTest('a 10k-command backlog is claimed in one linear pass', async () => {
+  const host = await makeHost(pg!, { state: 'ready' });
+  try {
+    await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+              SELECT 'cmd_backlog_' || ${host} || '_' || g, ${host}, CASE WHEN g % 10 = 0 THEN NULL ELSE 'sbx_backlog_' || (g % 4000) END,
+                     CASE WHEN g % 97 = 0 THEN 'sandbox.delete' ELSE 'volume.sync' END, '{}'::jsonb, 'pending',
+                     now() - (g || ' milliseconds')::interval
+                FROM generate_series(1, 10000) g`;
+    await pg!.unsafe('ANALYZE host_commands');
+    const { db } = await import('./db/client');
+    const { sql } = await import('drizzle-orm');
+    const { claimHostCommandsSql } = await import('./hostCommandClaim');
+    const [row] = await db.execute(sql`EXPLAIN (FORMAT JSON) ${claimHostCommandsSql(host, 8)}`) as any[];
+    const types: string[] = [];
+    (function walk(n: any) { types.push(n['Node Type'] + (n['Join Type'] ? ':' + n['Join Type'] : '')); (n.Plans ?? []).forEach(walk); })(row['QUERY PLAN'][0].Plan);
+    expect(types.some((t) => t.endsWith(':Anti'))).toBe(true);
+    const t0 = performance.now();
+    const got = await claimHostCommands(host, 8);
+    const ms = performance.now() - t0;
+    expect(got.length).toBe(8);
+    expect(ms).toBeLessThan(2000);
+  } finally {
+    await pg!`DELETE FROM host_commands WHERE host_id = ${host}`;
+    await pg!`DELETE FROM hosts WHERE id = ${host}`;
+  }
+});
+

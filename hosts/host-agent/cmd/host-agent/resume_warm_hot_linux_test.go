@@ -8,6 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // writeHotSnap lays out a stop-snap the way CH 0001-0008 does: RAM ranges at
@@ -92,5 +95,70 @@ func TestHotWarmRunsRefuseWhatTheyCannotTrust(t *testing.T) {
 	}
 	if _, _, err := hotWarmRuns(dir, 4*gib); err == nil {
 		t.Fatal("no memory-hot, yet runs were returned")
+	}
+}
+
+// The hot-only warm reads the wake-up pages themselves, not the spans between
+// them: pages 32 KiB apart are separate page-sized reads, and with readahead
+// off for the warm's reads the pages between them stay cold (prod 2026-10-31:
+// a 12 GiB image's 256 MiB of hot pages had become 664-738 MiB of reads).
+func TestHotWarmReadsOnlyTheHotPages(t *testing.T) {
+	const size = 64 << 20
+	var pages []uint64
+	for i := uint64(0); i < 100; i++ {
+		pages = append(pages, i*(32<<10))
+	}
+	dir := writeHotSnap(t, [][2]uint64{{0, size}}, pages, size)
+	meminfo := filepath.Join(dir, "meminfo")
+	if err := os.WriteFile(meminfo, []byte("MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	orig := meminfoPath
+	meminfoPath = meminfo
+	t.Cleanup(func() { meminfoPath = orig })
+	t.Setenv("PT_RESUME_SYNC_WARM_HOT", "1")
+	f, err := os.OpenFile(filepath.Join(dir, "memory-ranges"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	chunk := make([]byte, 8<<20)
+	for i := range chunk {
+		chunk[i] = byte(i*13 + 1)
+	}
+	for off := int64(0); off < 32<<20; off += int64(len(chunk)) {
+		if _, err := f.WriteAt(chunk, off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
+	cached := func(off, n int64) int64 {
+		r, ok := residentByCachestat(f, []fileExtent{{off: off, length: n}})
+		if !ok {
+			t.Skip("kernel has no cachestat(2) (Linux < 6.5)")
+		}
+		return r
+	}
+	if c := cached(0, 32<<20); c > 1<<20 {
+		t.Skipf("page cache cannot be dropped here (%d bytes still cached)", c)
+	}
+	read, _, why := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
+	if why != "" {
+		t.Fatalf("hot warm skipped: %q", why)
+	}
+	if read != 100*4096 {
+		t.Fatalf("read %d bytes, want exactly the 100 hot pages (%d)", read, 100*4096)
+	}
+	for _, p := range pages {
+		if c := cached(int64(p), 4096); c != 4096 {
+			t.Fatalf("hot page at %d not cached after the warm", p)
+		}
+	}
+	// Between two hot pages: neither merged into a run nor read ahead.
+	if c := cached(16<<10, 8<<10); c != 0 {
+		t.Fatalf("%d bytes between hot pages were read; want none", c)
 	}
 }
