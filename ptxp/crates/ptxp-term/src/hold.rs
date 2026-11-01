@@ -468,6 +468,8 @@ struct Client {
     /// what still arrives on it (keys typed into it before it died,
     /// delivered once the network came back) is not typed.
     superseded: bool,
+    /// Which of its window's connections this is (later ones win).
+    seq: u64,
 }
 
 struct Server {
@@ -660,15 +662,32 @@ impl Server {
                 if p.get(4) != Some(&1) {
                     self.act.input(activity::now());
                 }
-                let window = p.get(13).map(|n| *n as usize).and_then(|n| p.get(14..14 + n)).filter(|w| !w.is_empty()).map(<[u8]>::to_vec);
+                // `<window>.<connection>`: the window's later connection wins,
+                // whichever says hello first (a slow, abandoned one can start
+                // after its replacement and must not take the window over).
+                let id = p.get(13).map(|n| *n as usize).and_then(|n| p.get(14..14 + n)).filter(|w| !w.is_empty()).map(<[u8]>::to_vec);
+                let (window, seq) = match &id {
+                    Some(w) => match w.iter().rposition(|b| *b == b'.') {
+                        Some(k) => (Some(w[..k].to_vec()), std::str::from_utf8(&w[k + 1..]).ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)),
+                        None => (Some(w.clone()), 0),
+                    },
+                    None => (None, 0),
+                };
                 if window.is_some() {
+                    let mut newer_exists = false;
                     for (j, c) in self.clients.iter_mut().enumerate() {
                         if j != i && c.window == window {
-                            c.superseded = true;
+                            if c.seq <= seq {
+                                c.superseded = true;
+                            } else {
+                                newer_exists = true;
+                            }
                         }
                     }
+                    self.clients[i].superseded = newer_exists;
                 }
                 self.clients[i].window = window;
+                self.clients[i].seq = seq;
                 self.welcome(i, &p)
             }
             DATA if self.clients[i].superseded => {}
@@ -1034,7 +1053,7 @@ impl Server {
             if fds[0].revents & libc::POLLIN != 0 {
                 while let Ok((s, _)) = self.listener.accept() {
                     let _ = s.set_nonblocking(true);
-                    self.clients.push(Client { s, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+                    self.clients.push(Client { s, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
                 }
             }
             if !shell_done && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
@@ -1444,7 +1463,7 @@ mod tests {
         let (c, _) = UnixStream::pair().unwrap();
         let mut sv = Server::new(listener, -1, 0, d.path().join("c"), activity::Recorder::new(d.path().join("a"), activity::now()));
         sv.broadcast(total_out);
-        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
         let mut hello = vec![0, 80, 0, 24];
         match from {
             Some(f) => {
@@ -1473,7 +1492,7 @@ mod tests {
         sv.broadcast(b"|note|");
         sv.restored = Some(Restored { base, old_total, tail: tail.len() as u64 });
         sv.broadcast(new);
-        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
         let mut hello = vec![0, 80, 0, 24];
         match from {
             Some(f) => {
@@ -1604,13 +1623,21 @@ mod tests {
         };
         for _ in 0..3 {
             let (c, _) = UnixStream::pair().unwrap();
-            sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+            sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
         }
         sv.on_frame(0, HELLO, hello(None, "w1"));
         sv.on_frame(2, HELLO, hello(None, "w2"));
         sv.on_frame(0, DATA, b"a".to_vec());
         sv.on_frame(1, HELLO, hello(Some(0), "w1"));
         assert!(sv.clients[0].superseded && !sv.clients[2].superseded, "only the same window's");
+        // An abandoned earlier connection that only now says hello (its shell
+        // was slow) never takes the window over from its replacement.
+        let (c, _) = UnixStream::pair().unwrap();
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
+        sv.on_frame(1, HELLO, hello(Some(0), "w1.7"));
+        sv.on_frame(3, HELLO, hello(Some(0), "w1.6"));
+        assert!(sv.clients[3].superseded && !sv.clients[1].superseded, "the later connection keeps the window");
+        sv.on_frame(3, DATA, b"stale".to_vec());
         sv.on_frame(0, DATA, b"late".to_vec());
         sv.on_frame(1, DATA, b"b".to_vec());
         sv.on_frame(2, DATA, b"c".to_vec());
@@ -1637,7 +1664,7 @@ mod tests {
         sv.broadcast(b"\x1b[?1003l\x1b[?1049l$ ");
         let start = |sv: &mut Server, from: u64| {
             sv.clients.clear();
-            sv.clients.push(Client { s: c.try_clone().unwrap(), inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+            sv.clients.push(Client { s: c.try_clone().unwrap(), inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
             let mut hello = vec![0, 80, 0, 24, 1];
             hello.extend_from_slice(&from.to_be_bytes());
             sv.welcome(0, &hello);

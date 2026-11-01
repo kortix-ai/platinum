@@ -343,7 +343,9 @@ async fn hides_the_echo_and_types_after_the_init_line() {
     r.key(b"early").await;
     let h = r.start(AttachOpts::default());
     let Ev::Init(0, init) = r.next().await else { panic!() };
-    assert_eq!(init, init_line("tab-t", 80, 24));
+    // The connection number aside (`PTXP_HOLD_CLIENT=<window>.<n>`).
+    let strip = |l: &str| l.split(' ').map(|w| w.split_once('.').filter(|_| w.starts_with("PTXP_HOLD_CLIENT=")).map_or(w, |(a, _)| a).to_string()).collect::<Vec<_>>().join(" ");
+    assert_eq!(strip(&init), strip(&init_line("tab-t", 80, 24)));
     assert_eq!(r.next().await, Ev::Key(0, b"early".to_vec()));
     r.until_out("drawn0").await;
     assert_eq!(r.out.text(), "drawn0", "the echo and prompt never show");
