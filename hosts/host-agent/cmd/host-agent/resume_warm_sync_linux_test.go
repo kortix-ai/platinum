@@ -209,6 +209,13 @@ func TestResidencyByCachestatMatchesMincore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
+	// Cold again, and no readahead: the two reads below are then the only pages
+	// in the cache, so both measures read half. The fixture lets up to half the
+	// file stay cached after its DONTNEED, and readahead past the 4 MiB read adds
+	// more; on a shared CI runner that read cachestat 0.594 against mincore 0.542
+	// (2026-11-01), the two taken a moment apart while the cache moved.
+	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
+	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_RANDOM)
 	// Bring back the first data extent and half of the second; leave the third cold.
 	buf := make([]byte, 8*mib)
 	if _, err := f.ReadAt(buf, 0); err != nil && err != io.EOF {
@@ -219,12 +226,20 @@ func TestResidencyByCachestatMatchesMincore(t *testing.T) {
 	}
 	fi, _ := f.Stat()
 	exts, data := dataExtents(int(f.Fd()), fi.Size())
-	byCachestat, ok := residentByCachestat(f, exts)
-	if !ok {
-		t.Skip("kernel has no cachestat(2) (Linux < 6.5)")
+	// Two syscalls a moment apart on a host whose page cache other jobs move:
+	// measure the pair again (at most three times) before calling them unequal.
+	var got, byMincore float64
+	for attempt := 0; attempt < 3; attempt++ {
+		byCachestat, ok := residentByCachestat(f, exts)
+		if !ok {
+			t.Skip("kernel has no cachestat(2) (Linux < 6.5)")
+		}
+		byMincore = residentByMincore(f, exts, data)
+		got = float64(byCachestat) / float64(data)
+		if got-byMincore <= 0.02 && byMincore-got <= 0.02 {
+			break
+		}
 	}
-	byMincore := residentByMincore(f, exts, data)
-	got := float64(byCachestat) / float64(data)
 	if got < 0.4 || got > 0.6 || got-byMincore > 0.02 || byMincore-got > 0.02 {
 		t.Fatalf("resident: cachestat %.3f, mincore %.3f; want both ~0.5 and equal", got, byMincore)
 	}
