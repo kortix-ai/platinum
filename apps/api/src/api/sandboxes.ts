@@ -7252,12 +7252,37 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // one database round trip instead of four. Prod 2026-10-30: POST /start was
     // p50 341 ms at the CP while the host resumed in ~180 ms, nearly all of it
     // sequential ~17 ms round trips to the database before the enqueue.
-    const [[taken], minSecretPolicyV, volNeeds, rootSandbox] = await Promise.all([
+    // The source host's row goes out with them. Every resident start reads it
+    // below (liveness, a wedged VMM), and it was the next round trip in line:
+    // prod 2026-11-01, src_host p50 ~30 ms of a ~250 ms start. It is the host
+    // the loaded row named, and is used only while the claimed row still names
+    // it (sourceHostRow); a box moved in between reads its new host. The
+    // guest-IP neighbour check that rode beside the host read rides with it.
+    // A refusal that returns before its answer is read leaves nothing unhandled.
+    const earlyHostId = sbx.hostId;
+    const earlyIp = sbx.internalIp;
+    const ipNeighbourActive = (hostId: string, ip: string) => db.select({ n: sandboxes.id })
+      .from(sandboxes)
+      .where(and(
+        eq(sandboxes.hostId, hostId),
+        eq(sandboxes.internalIp, ip),
+        ne(sandboxes.id, id),
+        // A deleted row is not a neighbour: a teardown cut short can leave it in
+        // 'stopping' with no VM behind it. The host still refuses a real duplicate.
+        isNull(sandboxes.deletedAt),
+        inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
+      )).limit(1).then((rows) => rows.length > 0);
+    const earlyNeighbour = earlyHostId && earlyIp ? ipNeighbourActive(earlyHostId, earlyIp) : null;
+    earlyNeighbour?.catch(() => {});
+    const [[taken], minSecretPolicyV, volNeeds, rootSandbox, earlyHost] = await Promise.all([
       db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1),
       requiredSecretPolicyVForSandbox(id),
       sandboxMountPlacement(id),
       import('../vol/rootVolume').then((m) => m.isRootSandbox(id)),
+      earlyHostId ? db.select().from(hosts).where(eq(hosts.id, earlyHostId)).limit(1) : null,
     ]);
+    const sourceHostRow = async (hostId: string) => (earlyHost && hostId === earlyHostId
+      ? earlyHost : await db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1))[0];
     timing.mark('reads');
     if (taken) sbx = { ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
@@ -7443,7 +7468,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // queueing a start behind the wedged stop until the 5-min timeout (prod
     // 2026-10-16: 38 such starts in 24 h). One that has refs is decided below.
     if (!needsUnarchive && sbx.hostId && !(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey)) {
-      const [srcHost] = await db.select({ metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+      const srcHost = await sourceHostRow(sbx.hostId);
       timing.mark('src_host');
       const d = wedgedStartDecision({
         wedged: hostReportsWedged(srcHost, id), hasRefs: false, refsFresh: false, immutableRefs: false,
@@ -7456,22 +7481,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }
     if (!needsUnarchive && sbx.hostId && sbx.snapRefsRootfsKey && sbx.snapRefsMemKey) {
-      // The guest-IP neighbour check below does not depend on the host row, so
-      // it goes out with it: one round trip instead of two. A refusal that
-      // returns before the answer is read must not leave a rejection unhandled.
-      const activeIpNeighbour = !sbx.internalIp ? Promise.resolve(false) : db.select({ n: sandboxes.id })
-        .from(sandboxes)
-        .where(and(
-          eq(sandboxes.hostId, sbx.hostId),
-          eq(sandboxes.internalIp, sbx.internalIp),
-          ne(sandboxes.id, id),
-          // A deleted row is not a neighbour: a teardown cut short can leave it in
-          // 'stopping' with no VM behind it. The host still refuses a real duplicate.
-          isNull(sandboxes.deletedAt),
-          inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
-        )).limit(1).then((rows) => rows.length > 0);
+      // The guest-IP neighbour check went out with the reads above, as the host
+      // row did: neither depends on anything read since. A box whose host or
+      // address changed in between asks again.
+      const activeIpNeighbour = !sbx.internalIp ? Promise.resolve(false)
+        : earlyNeighbour && sbx.hostId === earlyHostId && sbx.internalIp === earlyIp ? earlyNeighbour
+        : ipNeighbourActive(sbx.hostId, sbx.internalIp);
       activeIpNeighbour.catch(() => {});
-      const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+      const origHost = await sourceHostRow(sbx.hostId);
       timing.mark('src_host');
       const origAlive = origHost && origHost.state === 'ready'
         && origHost.lastHeartbeat
