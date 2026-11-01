@@ -264,7 +264,13 @@ dbTest('scratch disks and worker storage are billed and in the feed, each at its
 
 dbTest('GET /v1/billing/events and /v1/billing/volume-usage serve the volume charges over HTTP', async () => {
   const org = await newOrg();
-  const T0 = Math.ceil((await epochAt() + HOUR) / 1000) * 1000;
+  // After the config epoch (one rate), and on the epoch's UTC day: /volume-usage
+  // reads up to today (until_ms is capped at now), and the epoch is set to about
+  // now in beforeAll. An hour after it falls on tomorrow from ~23:00 UTC, so the
+  // test failed in that hour every day (CI 2026-11-01 23:05 and 23:20: no row
+  // for the volume). Near midnight the gap is half the time that is left.
+  const epoch = await epochAt();
+  const T0 = Math.ceil((epoch + Math.min(HOUR, ((Math.floor(epoch / DAY) + 1) * DAY - epoch) / 2)) / 1000) * 1000;
   const vol = `vol_bh_${RUN}`.slice(0, 40);
   await atClock(T0, (t) => t`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes)
     VALUES (${vol}, ${org}, ${'http-' + RUN}, 10, 'available', 'vol', 'vold', ${GIB.toString()})`);
