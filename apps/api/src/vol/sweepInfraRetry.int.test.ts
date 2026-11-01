@@ -161,3 +161,39 @@ dbTest('each org gets its own database retries in a run', async () => {
   expect(calls[orgB]).toBe(4);
   expect(store.has(ok('blocks', sha('garbage')))).toBe(false);
 }, 60_000);
+
+// The first round slices each org so every org gets an early turn, but the
+// last one has no one to make room for: sliced, the biggest org (orgs run
+// smallest first) paused after 20 min and walked all its roots again in the
+// next round, every run. It is still sliced while an org it passed waits.
+dbTest('the first round\'s last org runs to its end in one call unless an org it passed is waiting', async () => {
+  const { runBlockSweep, sweepOrg, resetBlockSweepStopForTests } = await import('./gc');
+  resetBlockSweepStopForTests();
+  const run = async (slice: (ms: number | undefined) => number | undefined) => {
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+    const calls: Array<{ org: string; sliced: boolean; resumed: boolean; paused: boolean }> = [];
+    await runBlockSweep({
+      sweepOrg: async (o, opts) => {
+        const r = await sweepOrg(o, { ...opts, sliceMs: slice(opts?.sliceMs) });
+        calls.push({ org: o, sliced: opts?.sliceMs !== undefined, resumed: !!r.resumed, paused: !!r.paused });
+        return r;
+      },
+    });
+    const orgs = [...new Set(calls.map((c) => c.org))];
+    expect(orgs.length).toBeGreaterThanOrEqual(2);
+    return { calls, round0: calls.slice(0, orgs.length) };
+  };
+
+  // Every org before the last finishes inside its slice: the last is not sliced.
+  const a = await run((ms) => ms);
+  for (const c of a.round0.slice(0, -1)) expect(c).toMatchObject({ sliced: true, paused: false });
+  expect(a.round0.at(-1)).toMatchObject({ sliced: false, paused: false, resumed: false });
+  expect(a.calls.length).toBe(a.round0.length);
+
+  // A slice that ends right after the walk: the first org pauses, so the
+  // last is sliced too and both resume, unsliced, in the next round.
+  const b = await run((ms) => (ms === undefined ? undefined : 0));
+  for (const c of b.round0) expect(c).toMatchObject({ sliced: true, paused: true });
+  for (const c of b.calls.slice(b.round0.length)) expect(c).toMatchObject({ sliced: false, paused: false, resumed: true });
+  expect(b.calls.length).toBe(2 * b.round0.length);
+}, 60_000);

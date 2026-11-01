@@ -1128,9 +1128,12 @@ async function blockSweepRun(opts: BlockSweepOpts): Promise<OrgSweepResult[]> {
       // Sliced in the first round only, so every org gets its turn early.
       // After that a paused org runs to its end: each call walks the org's
       // roots again, and a 9,841-volume org sliced every round spent its
-      // turns re-walking (prod 2026-10-30).
-      const sliceMs = round++ === 0 ? ORG_SLICE_MS : undefined;
-      for (const org of pending) {
+      // turns re-walking (prod 2026-10-30). Not the round's last org when no
+      // other is waiting: nothing gains from its pause, and the biggest org
+      // (orgs run smallest first) paid a second full walk for it every run.
+      const first = round++ === 0;
+      for (const [i, org] of pending.entries()) {
+        const sliceMs = first && (i < pending.length - 1 || next.length > 0 || retry.length > 0) ? ORG_SLICE_MS : undefined;
         try { lease?.alive(); } catch (e: any) { lost = true; lostWhy = e?.message ?? String(e); break; }
         const r = await sweep(org, { dryRun: opts.dryRun, alive: lease?.alive, sliceMs });
         // Stopped for a deploy or a pause: not the org's fault, and its finished shards are saved.
