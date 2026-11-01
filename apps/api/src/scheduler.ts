@@ -638,6 +638,9 @@ async function tryAllocateOnAnyHost(
   // so a dedicated host is only ever a candidate for a request that named it.
   pool: string = GENERAL_POOL,
   guestKernel: string | null = null,
+  // The preferred hosts rank first only while their allocated RAM after this
+  // placement stays at or under this fraction of their raw RAM. null = always.
+  preferRamLine: number | null = null,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
@@ -774,7 +777,17 @@ async function tryAllocateOnAnyHost(
         -- the lottery, which would otherwise scatter a volume's sessions
         -- across the fleet. A soft key like the others: the WHERE above
         -- already decided eligibility.
-        ${prefer ? sql`(id = ANY(ARRAY[${sql.join(prefer.map((h) => sql`${h}`), sql`, `)}]::text[])) DESC,` : sql``}
+        --
+        -- Locality YIELDS at the host's raw RAM (preferRamLine). Every create
+        -- of an org whose sandboxes share one drive volume prefers the same
+        -- host, and this key outranks the free-RAM lottery, so it used to pack
+        -- that host up to the overcommit ratio. A stopped box there with a
+        -- private mount can restart only on that host, and its start then failed
+        -- at the ceiling. Prod 2026-10-31: one org packed .122 to 473 of 490 GiB
+        -- allocatable while peers sat at 30-57%, and its restarts answered 118
+        -- 503s in two minutes. Past the line the lottery places the create, and
+        -- the band up to the ratio stays with the host's own residents.
+        ${prefer ? sql`(id = ANY(ARRAY[${sql.join(prefer.map((h) => sql`${h}`), sql`, `)}]::text[])${preferRamLine == null ? sql`` : sql` AND ram_allocated_mb + ${req.ramMb} <= ram_total_mb * ${preferRamLine}::float8`}) DESC,` : sql``}
         -- Placement lottery, weighted by the resource that actually RUNS OUT.
         --
         -- This used to square the CPU-idle term and multiply it by free-RAM%:
@@ -999,6 +1012,10 @@ export type ScheduleRequest = {
     // Hosts preferred equally (mounts.ts volumeAffinityHosts: every live
     // replica host of the volumes below its cap). Merged with preferHostId.
     preferHostIds?: string[] | null;
+    // The preference above is VOLUME LOCALITY (a cache warmth bonus), so it
+    // yields once the preferred host would pass placement.volume_affinity_ram_line_pct
+    // of its raw RAM. Unset for a preference that is the box's own home.
+    preferYieldsAtRamLine?: boolean;
     // The guest kernel the template was built with (templates.guest_kernel).
     // Only hosts reporting the same guest kernel — or none — are eligible. See
     // guestKernel.ts. Omitted/null = no constraint.
@@ -1073,6 +1090,7 @@ export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ 
     for (const pool of tiers) {
       const r = await tryAllocateOnAnyHost(
         dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHosts, pollingHostIds, pool, guestKernel,
+        req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null,
       );
       if (r) return { id: r.id, pool };
     }

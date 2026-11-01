@@ -271,6 +271,11 @@ func TestAnEarlierStepsNetworkChatterDoesNotMakeATenantFailurePage(t *testing.T)
 // prod 2026-10-09 21:36: a caller mounted a volume at a path another volume
 // already occupied; the guest's mount_path_in_use refusal paged.
 func TestVolumeMountPathRefusalIsTheCallersFault(t *testing.T) {
+	// prod 2026-11-01: a folder too large for its sub_path mount paged as a
+	// host-command failure on every derivation the control plane asked for.
+	if !isVolumeCallerRefusal("volume.gateway.subimage", map[string]any{"code": "sub_path_too_large"}) {
+		t.Error("sub_path_too_large on volume.gateway.subimage should not page")
+	}
 	for _, code := range []string{"mount_path_in_use", "mount_path_not_directory", "mount_path_invalid"} {
 		if !isVolumeCallerRefusal("volume.mount", map[string]any{"code": code}) {
 			t.Errorf("%s on volume.mount should not page", code)

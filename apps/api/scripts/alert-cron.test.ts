@@ -416,7 +416,7 @@ describe('alert region', () => {
     // and host.env alone, so a dead alert-cron or cas-gc run alerted nobody on any
     // control plane, and the bundle's seeded `PT_ONFAILURE_URL=` would have blanked
     // the profile's value even once it was loaded (a later empty line wins).
-    for (const name of ['platinum-alert-cron-alert.service', 'platinum-cas-gc-alert.service']) {
+    for (const name of ['platinum-alert-cron-alert.service', 'platinum-cas-gc-alert.service', 'platinum-vol-sweep-alert.service']) {
       const unit = readFileSync(join(import.meta.dir, '../../../infra/systemd', name), 'utf8');
       const files = [...unit.matchAll(/^EnvironmentFile=(.+)$/gm)].map((m) => m[1]);
       expect(files).toEqual(['-/etc/platinum.env', '-/etc/platinum/alert.env', '-/etc/platinum/host.env']);
@@ -466,7 +466,7 @@ const CHECK_KEYS = [
   'usageExportUnprunedAgeSec',
   'stuckStopping',
   // Volumes v1: committed data not where it should be.
-  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volCommitJsonLag', 'volSweepAborted',
+  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volSweepStallSec', 'volSweepVolumes', 'volCommitJsonLag', 'volSweepAborted',
   'volMetaFlushLag', 'volFastAckPendingStale', 'volFastAckLost',
   'heavyStalledHosts',
   'casGcStuckHosts',
@@ -1211,6 +1211,15 @@ describe('volumes v1 alerts', () => {
     [{ volMergeBacklogAgeSec: 29 * 60 }, null],
     [{ volSweepStaleSec: 37 * 3600 }, 'vol_sweep_stale'],
     [{ volSweepStaleSec: 25 * 3600 }, null],
+    // Past the window but advancing: quiet up to the ceiling for the fleet's
+    // size (36 h per 5000 live volumes), then it pages however it advances.
+    [{ volSweepStaleSec: 71 * 3600, volSweepStallSec: 600, volSweepVolumes: 13_864 }, null],
+    [{ volSweepStaleSec: 107 * 3600, volSweepStallSec: 600, volSweepVolumes: 13_864 }, null],
+    [{ volSweepStaleSec: 109 * 3600, volSweepStallSec: 600, volSweepVolumes: 13_864 }, 'vol_sweep_stale'],
+    [{ volSweepStaleSec: 37 * 3600, volSweepStallSec: 600, volSweepVolumes: 4000 }, 'vol_sweep_stale'],
+    // No progress for 6 h past the window: stuck, at any size.
+    [{ volSweepStaleSec: 71 * 3600, volSweepStallSec: 7 * 3600, volSweepVolumes: 13_864 }, 'vol_sweep_stale'],
+    [{ volSweepStaleSec: 25 * 3600, volSweepStallSec: 25 * 3600, volSweepVolumes: 13_864 }, null],
     [{ volCommitJsonLag: 3 }, 'vol_commit_json_lag'],
     [{ volSweepAborted: 2 }, 'vol_sweep_aborted'],
     [{ volMetaFlushLag: 1 }, 'vol_meta_flush_lag'],

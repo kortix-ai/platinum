@@ -3931,7 +3931,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Each mount resolved to the image it will serve. Before the transaction:
     // it may take a gateway round trip (a missing subdir, a sub_path image).
     let preparedMounts: PreparedMount[] = [];
-    let mountNeeds: { minVolV: number; volFingerprint: string | null; preferHostIds?: string[] | null } = { minVolV: 0, volFingerprint: null };
+    let mountNeeds: { minVolV: number; volFingerprint: string | null; preferHostIds?: string[] | null; preferYieldsAtRamLine?: boolean } = { minVolV: 0, volFingerprint: null };
     if (mountSpecs.length) {
       try {
         // A template whose in-VM agent predates volumes would boot with the
@@ -3946,7 +3946,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         preparedMounts = await prepareMounts(auth.orgId, mountSpecs, {
           subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth), openBehindHead: true, charge: (phase, ms) => timing.charge(phase, ms),
         });
-        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds };
+        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         if (e instanceof VolPathError) return err(c, 400, 'bad_request', e.message);
@@ -3978,7 +3978,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
         preparedMounts = [await prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, author), ...preparedMounts];
         // Placement goes where the volume's blocks are warm, like any mount.
-        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds };
+        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         throw e;
@@ -4000,7 +4000,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const placeDiskGb = body.disk_gb + (scratchReq?.sizeGb ?? 0);
     if (scratchReq?.fromHostId) {
       const fromHost = scratchReq.fromHostId;
-      mountNeeds = { ...mountNeeds, preferHostIds: [fromHost, ...(mountNeeds.preferHostIds ?? []).filter((h) => h !== fromHost)] };
+      // The scratch disk's source host is where its bytes are, not a cache:
+      // that preference does not yield (preferYieldsAtRamLine off).
+      mountNeeds = { ...mountNeeds, preferHostIds: [fromHost, ...(mountNeeds.preferHostIds ?? []).filter((h) => h !== fromHost)], preferYieldsAtRamLine: false };
     }
 
     type SpawnOutcome =
@@ -7065,9 +7067,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .post('/:id/start', async (c) => {
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
+    // One [start-timing] line per start that reaches its enqueue; see createPhaseClock.ts.
+    // POST /start answered p50 ~500 ms at the CP on prod 2026-10-31 for resumes the host
+    // finished in ~130-230 ms: ~240-310 ms passed before the host command was inserted
+    // and ~110 ms after it finished. This says where.
+    const timing = createPhaseClock();
+    const middlewareMs = Math.round(performance.now() - ((c as any).get('reqStart') ?? performance.now()));
     const id = c.req.param('id');
+    // The credit gate depends only on the payer org, and a caller scoped to its own
+    // org can only load its own rows (sandboxRowById), so the payer is the caller.
+    // Its one round trip goes out beside the row read instead of after it, as
+    // create's does; the answer is still read at the gate, in its place in the
+    // order. A cross-org caller, or a stale answer, asks again there.
+    const creditGateAsked = Date.now();
+    const creditGateEarly = auth.orgId && !isCrossOrgActor(auth) ? creditGateBlockReason(auth.orgId) : null;
+    creditGateEarly?.catch(() => {}); // a refusal above the gate never reads it
     const loaded = await loadSbxWithEnv(c);
     let sbx = loaded.sbx;
+    timing.mark('load');
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // pause() then start() back to back: the pause is still `stopping`. Let the
     // stop settle (bounded), exactly as /resume does, then start what it left.
@@ -7076,6 +7093,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       invalidateSbx(id);
       sbx = (await loadSbxWithEnv(c)).sbx;
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      timing.mark('stopping_settle');
     }
     // failed-start is retryable IF the sandbox has previously run (startedAt
     // set): that's a stopped sandbox whose RESUME failed transiently — its
@@ -7100,7 +7118,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // orgs / allowlist scoping still exempt inside creditGateBlockReason.
     // A deleted organization must not be told it is short of credits: that
     // implies paying would fix it. One query, two distinct answers.
-    const gateReason = await creditGateBlockReason(sbx.orgId);
+    const gateReason = await (creditGateEarly && sbx.orgId === auth.orgId && Date.now() - creditGateAsked < CREDIT_GATE_REUSE_MS
+      ? creditGateEarly : creditGateBlockReason(sbx.orgId));
+    timing.mark('credit');
     if (gateReason === 'org_deleted') {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     }
@@ -7125,6 +7145,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               OR (state = 'failed-start' AND started_at IS NOT NULL))
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
                  (SELECT billable_since FROM prev) AS prev_billable_since`);
+    timing.mark('claim');
     if (!(claimed as any[]).length) {
       // Lost the race to another /start (or the box moved): join the winner.
       return (await joinOrRefuseStart(c, id, waitSince))
@@ -7132,7 +7153,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     let claim: StartClaim = { state: (claimed as any[])[0].state, token: (claimed as any[])[0].claim_token };
+    // The org pool check below reads the org's running sum, which counts this box
+    // from the claim above on. Nothing between here and the check changes it
+    // unless the start waits inline (an unarchive or an S3 fetch), so its round
+    // trip goes out now, beside the reads; a start that waited asks again.
+    const poolAsked = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb };
+    const poolEarly = auth.role !== 'admin' ? poolViolation(db, auth.orgId, poolAsked.cpu, poolAsked.ramMb, poolAsked.diskGb, id) : null;
+    poolEarly?.catch(() => {}); // a refusal before the check never reads it
+    // Set by the two branches below that rewrite this row (an unarchive, a
+    // relocation): only then is the row re-read before the enqueue. ANY new
+    // branch that writes this sandbox's row before the enqueue must set it too,
+    // or the enqueue is built from the row read beside the claim.
+    let rowMoved = false;
     await settleArchivedTail(sbx, (claimed as any[])[0]);
+    timing.mark('settle');
     // The row read at the top can be one transition behind the claim (a sweep
     // finishing an archive between that read and this UPDATE): branch on the row
     // the claim actually took. The claim wrote 'unarchiving' only for an archived box.
@@ -7147,6 +7181,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       sandboxMountPlacement(id),
       import('../vol/rootVolume').then((m) => m.isRootSandbox(id)),
     ]);
+    timing.mark('reads');
     if (taken) sbx = { ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
     // A sandbox whose root disk is a volume keeps nothing on its last host:
@@ -7182,6 +7217,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const needsUnarchive = !!sbx.archiveS3Key
       && (sbx.state === 'archived' || sbx.state === 'failed-start');
     if (needsUnarchive) {
+      rowMoved = true;
       let targetHostId = sbx.hostId!;
       if (sbx.archiveS3Key && sbx.hostId) {
         const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
@@ -7331,6 +7367,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // 2026-10-16: 38 such starts in 24 h). One that has refs is decided below.
     if (!needsUnarchive && sbx.hostId && !(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey)) {
       const [srcHost] = await db.select({ metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+      timing.mark('src_host');
       const d = wedgedStartDecision({
         wedged: hostReportsWedged(srcHost, id), hasRefs: false, refsFresh: false, immutableRefs: false,
         volumeMounts: volNeeds.minVolV, gpus: sbx.gpus ?? 0,
@@ -7358,6 +7395,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         )).limit(1).then((rows) => rows.length > 0);
       activeIpNeighbour.catch(() => {});
       const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+      timing.mark('src_host');
       const origAlive = origHost && origHost.state === 'ready'
         && origHost.lastHeartbeat
         && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
@@ -7406,6 +7444,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // converting failed-start back to stopped, so a late-unarchive ownership
       // gap recovers on the next start even when the CP's rows missed the holder.
       const neighbourActive = await activeIpNeighbour;
+      timing.mark('ip_neighbour');
       const refusedHereBefore = isGuestIpConflict(sbx.errorMessage);
       const ipConflict = neighbourActive || refusedHereBefore;
       // ANTI-FLAP (see /resume): a stale guest-IP refusal (refused-before, no live
@@ -7437,13 +7476,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let capacityRefused = false;
       // P7: node attachments do not pin (vol/nodeShareMove.ts); private mounts do.
       const nsm = volNeeds.minVolV ? await import('../vol/nodeShareMove') : null;
-      const nodeAttachments = nsm ? (await nsm.nodeAttachmentsOf(id)).length : 0;
-      const privateMounts = nsm ? await nsm.privateMountCount(id) : 0;
+      // Independent reads: one round trip, not two.
+      const [nodeAttachments, privateMounts] = nsm
+        ? await Promise.all([nsm.nodeAttachmentsOf(id).then((rows) => rows.length), nsm.privateMountCount(id)])
+        : [0, 0];
+      if (nsm) timing.mark('vol_mounts');
       // Never book a wedged source: the box is leaving it regardless.
       // A cell starts where its Worker's live cells run, or waits: on any other
       // host it could reach none of them (workerFleetHost.ts). A disk rebalance
       // or a drain may have moved it away while it was stopped.
       const fleetHost = sbx.worker ? await workerFleetHost(db, sbx.orgId, sbx.worker, id) : null;
+      if (sbx.worker) timing.mark('worker_fleet');
       const awayFromFleet = fleetHost !== null && fleetHost !== sbx.hostId;
       if (!wedged && !awayFromFleet && capacityRelocationEligible({
         enabled: startRelocateOnCapacity(), origAlive: !!origAlive, ipConflict, refsFresh, immutableRefs,
@@ -7454,6 +7497,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
           gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
         }, admitCtx);
+        timing.mark('reserve');
         // The same anti-flap rule a stale IP refusal follows: a box that already
         // started on resume_flap_host_cap distinct hosts in 10 min stays put.
         if (!sourceReservation.ok && (await resumeHostHops(db, id)) < resumeFlapHostCap()) {
@@ -7475,6 +7519,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           code: 'capacity', state: 'stopped', retry_after: 10 }, 503, { 'Retry-After': '10' });
       }
       if (mustRelocate) {
+        rowMoved = true;
         let reservedTarget: string | null = null;
         try {
           // The stop-snap carries the guest IP; a host that already claims it
@@ -7619,14 +7664,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }
 
-    // Re-load to pick up any host_id rebind from the unarchive branch above.
-    const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    // Re-load to pick up a host_id rebind from the unarchive or relocation branch
+    // above. Otherwise nothing has written this row since the read beside the
+    // claim, and the tombstone re-check below still guards the claim itself.
+    const [fresh] = rowMoved || !taken ? await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1) : [taken];
+    timing.mark('fresh');
     // Resuming re-enters the org resource pool (a stopped box had freed it). Check
     // before re-reserving host capacity. This box is already claimed 'starting' here, so
     // it IS in the running-sum — exclude it and add its size (others' total + this box).
     // On reject, roll the claim back to 'stopped' (mirrors the capacity-503 path below).
     if (auth.role !== 'admin') {
-      const pv = await poolViolation(db, auth.orgId, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, id);
+      const pv = poolEarly && !rowMoved && fresh!.cpu === poolAsked.cpu && fresh!.ramMb === poolAsked.ramMb && fresh!.diskGb === poolAsked.diskGb
+        ? await poolEarly
+        : await poolViolation(db, auth.orgId, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, id);
+      timing.mark('pool');
       if (pv) {
         // A cross-host relocation has already been booked by schedule(). Same-
         // host starts have not called reserveCapacity yet. Give only the former
@@ -7651,6 +7702,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         cpu: fresh!.cpu, ramMb: fresh!.ramMb, diskGb: fresh!.diskGb,
         gpus: fresh!.gpus ?? 0, minSecretPolicyV, ...volNeeds,
       }, admitCtx);
+      timing.mark('reserve');
       if (!res.ok) {
         // Roll the state claim back before 503ing. Returning with the row
         // left in 'starting' stranded the sandbox: no host command was ever
@@ -7663,6 +7715,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // (prod 2026-10-15: 4,156 storms in 30 h, up to 881 503s on one box).
         // A refusal from the start queue (full, or its bounded wait ran out) says so.
         const ra = res.refusal?.retryAfterS ?? 10;
+        // Logged: prod 2026-10-31's 118 of these in two minutes left no line
+        // saying which host was full or why.
+        console.warn(`[start] ${id}: host ${fresh!.hostId} has no room for ${fresh!.cpu}c/${fresh!.ramMb}MB`
+          + `${res.refusal ? ` (${res.refusal.reason}, queued ${res.refusal.waitedMs} ms)` : ''} → 503 capacity, retry in ${ra} s`);
         return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: ra,
           ...(res.refusal ? { reason: res.refusal.reason, queued_ms: res.refusal.waitedMs } : {}) },
           503, { 'Retry-After': String(ra) });
@@ -7708,6 +7764,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
        WHERE id = ${id} AND state = ${claim.state} AND deleted_at IS NULL
          AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
        RETURNING id, extract(epoch from lifecycle_claimed_at)::text AS claim_token`);
+    timing.mark('owned');
     if (!(stillOurs as any[]).length) {
       // Give back whatever this request booked — schedule() for a cross-host
       // move, reserveCapacity() for an in-place start — exactly as the enqueue
@@ -7771,6 +7828,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                    ...(fresh!.internalIp ? { ip: fresh!.internalIp } : {}),
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
       });
+      timing.mark('enqueue');
     } catch (e: any) {
       // Both branches own exactly one reservation here: schedule() for a move,
       // reserveCapacity() for an in-place start. No command means no VM can
@@ -7780,9 +7838,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       console.warn(`[start] ${id}: failed to enqueue start on ${fresh!.hostId}: ${e?.message ?? e}`);
       return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
     }
-    await audit(auth, 'sandbox.start', id, c);
+    // The audit row and the wait need nothing from each other: the row goes in
+    // while the host resumes, and the answer still waits for it.
+    const audited = audit(auth, 'sandbox.start', id, c);
+    audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
     const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
-    return waitedLifecycleResponse(c, { id, state: finalState, host_id: fresh!.hostId, ...(await startRestoreFields(id, finalState, waitSince)) }, START_JOINABLE_STATES);
+    timing.mark('wait');
+    await audited;
+    timing.mark('audit');
+    const restore = await startRestoreFields(id, finalState, waitSince);
+    timing.mark('restore_fields');
+    console.log(`[start-timing] ${id} org=${sbx.orgId} host=${fresh!.hostId} state=${finalState} mw=${middlewareMs} ${timing.line()}`);
+    return waitedLifecycleResponse(c, { id, state: finalState, host_id: fresh!.hostId, ...restore }, START_JOINABLE_STATES);
   })
 
   // In-place resize: change cpu / ram_mb / disk_gb of a STOPPED sandbox and
