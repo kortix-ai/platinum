@@ -249,6 +249,9 @@ func TestNoChunkSkippedViaTheSetIsSweptWhileReferenced(t *testing.T) {
 				if err != nil {
 					t.Fatalf("seed %d %s: %v", seed, id, err)
 				}
+				// The source is dead weight once uploaded; 40 seeds of them
+				// filled the CI reflink loop mount (ENOSPC).
+				os.Remove(src)
 				for _, sha := range m.Chunks {
 					key := ChunkKey(uploader.prefix, sha)
 					for _, s := range pending {
