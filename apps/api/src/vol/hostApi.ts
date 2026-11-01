@@ -103,6 +103,9 @@ const CommitBody = IntentBody.extend({
   // Every change is a copy another mount made (vold IndexResult.ForeignOnly):
   // a side commit needs no merge.
   foreignOnly: z.boolean().optional(),
+  // The commit's file index is its base's (vold IndexResult.Unchanged): only
+  // filesystem metadata moved, and a merge of it would change nothing.
+  unchanged: z.boolean().optional(),
 });
 const ReportBody = z.object({
   // lost: the host restarted and dropped the mount's uncommitted data.
@@ -357,6 +360,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
       pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
       generation: b.generation ?? null, foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
+      unchanged: b.unchanged === true && auth.kind === 'mount',
     }), SUBMIT_RETRY));
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
@@ -1009,12 +1013,35 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mount?.mountId;
         if (!mountId) return;
         if (body.status === 'done') {
-          await db.update(volumeMounts).set({
-            state: 'mounted', deviceId: r.deviceId ?? null, serial: r.serial ?? null,
-            ...(r.generation ? { generation: Number(r.generation) } : {}),
-            ...(r.mountedCommitId ? { mountedCommitId: r.mountedCommitId, subCurrentCommitId: clearSubCurrent(r.mountedCommitId) } : {}), error: null, updatedAt: now,
-          }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending')));
-        } else {
+          // The completion is the mount's mounted report: the host no longer
+          // sends one first (a round trip on every attach). It applies what
+          // that report applied, to the generation this command opened, and
+          // only while the row still waits for it (an older host's report
+          // already moved it).
+          const gen = Number(r.generation ?? p.mount?.generation ?? 0);
+          const commitId = r.mountedCommitId ?? p.mount?.commit?.commitId;
+          const [got] = await db.update(volumeMounts).set({
+            state: 'mounted', deviceId: r.deviceId ?? null, serial: r.serial ?? null, dirtyBytes: 0,
+            ...(gen ? { generation: gen } : {}),
+            ...(commitId ? { mountedCommitId: commitId, subCurrentCommitId: clearSubCurrent(commitId) } : {}),
+            ...(p.mount?.baseCommitId ? { baseCommitId: p.mount.baseCommitId } : {}), error: null, errorCode: null, updatedAt: now,
+          }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'), isNull(volumeMounts.unmountedAt),
+            ...(gen ? [eq(volumeMounts.generation, gen)] : []))).returning();
+          if (got) {
+            notifyVol(appliedKey(got.volumeId));
+            // As the report did: a temporary volume stays alive, and a drive
+            // mount that opened behind a head that moved meanwhile catches up.
+            void db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, got.volumeId), eq(volumes.temporary, true)))
+              .catch((e: any) => console.warn(`[vol] heartbeat of ${got.volumeId} on mount ${mountId}: ${e?.message ?? e}`));
+            void scheduleMountSync(mountId).catch((e: any) => console.warn(`[vol] sync of mount ${mountId}: ${e?.message ?? e}`));
+            // An optional mount the retry loop attached is announced
+            // (optionalMounts.ts retryHeld).
+            if (got.required === false) {
+              const { emitMountState } = await import('./optionalMounts');
+              emitMountState(got.orgId, got.sandboxId, got.id);
+            }
+          }
+        } else if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code: r.code, error: body.errorMessage }))) {
           // A detach in flight owns the row: its own completion ends it.
           await db.update(volumeMounts).set({ state: 'failed', error: body.errorMessage ?? r.code ?? 'mount failed', unmountedAt: now, updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.state, 'unmounting')));

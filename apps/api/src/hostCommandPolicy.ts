@@ -1130,15 +1130,24 @@ export async function enqueueHostCommand<O extends string>(
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
-  const replay = await withEgressReplay(dbOrTx, args);
+  const sizeNeeded = args.visibilityTimeoutS === undefined && !!args.sandboxId
+    && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op) || S3_OFFLOAD_OPS.has(args.op));
+  // The egress replay and the size read are independent reads of one sandbox.
+  // Outside a caller's transaction they go out together: one round trip, not
+  // two. Prod 2026-11-01: a resume's enqueue was p50 61 ms, three to four
+  // sequential ~17 ms trips to the database. The replay is called first, so
+  // the order the two queries are issued in is unchanged. The size read never
+  // rejects (it degrades), so a replay refusal leaves nothing unhandled.
+  // Inside a transaction both stay in order on its one connection.
+  const replayP = withEgressReplay(dbOrTx, args);
+  const sizedEarly = sizeNeeded && !tx ? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op) : null;
+  const replay = await replayP;
   let payload = replay.payload;
   // An explicit caller value always wins; only the table default is superseded.
   let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
   let volRw: boolean | undefined;
-  if (args.visibilityTimeoutS === undefined && args.sandboxId
-      && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op)
-          || S3_OFFLOAD_OPS.has(args.op))) {
-    const sized = await sizeAwareVisibilityS(dbOrTx, args.sandboxId, args.op);
+  if (sizeNeeded) {
+    const sized = await (sizedEarly ?? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op));
     visibilityTimeoutS = sized.s;
     volRw = sized.row ? sized.row.volRw === true : undefined;
     if (args.op === 'sandbox.start') payload = withStartShape(payload, sized.row);

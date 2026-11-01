@@ -14,7 +14,7 @@
 // progress check, saves it and lets the lease go, as a control plane's
 // shutdown does.
 import { loadConfig, startConfigRefresh } from '../src/config';
-import { runBlockSweepIfDue, stopBlockSweep } from '../src/vol/gc';
+import { blockSweepPaused, blockSweepPauseDetail, runBlockSweepIfDue, stopBlockSweep } from '../src/vol/gc';
 // Imported lazily on the sweep's path: loaded now, before a deploy can
 // replace the tree under a run that lasts days.
 import '../src/vol/nodeReplicas';
@@ -39,8 +39,25 @@ try {
   // must stop this run as it stops an in-process one.
   startConfigRefresh();
   const t0 = Date.now();
-  const out = await runBlockSweepIfDue();
-  if (out === null) process.exit(0);
+  // Stalled (no progress for an hour): the run's lease is released and it is
+  // recorded interrupted before this runs, so the next tick resumes it at
+  // once from its saved shards. Exit 1: OnFailure pages.
+  const out = await runBlockSweepIfDue({
+    onStall: async () => {
+      console.error('[vol-gc] out-of-process run stalled; exiting so the next tick resumes it');
+      await flushSentry(5000);
+      process.exit(1);
+    },
+  });
+  if (out === null) {
+    // Not due: silent (every few minutes). Paused: said on every tick, so
+    // the unit's journal names the switch that holds the sweep.
+    if (blockSweepPaused()) {
+      const by = await blockSweepPauseDetail();
+      console.log(`[vol-gc] block sweep paused by vol.gc.block_sweep_paused${by ? ` (${by})` : ''}; not running. Undo: DELETE /internal/admin/config/vol.gc.block_sweep_paused`);
+    }
+    process.exit(0);
+  }
   console.log(`[vol-gc] out-of-process run ended after ${Math.round((Date.now() - t0) / 60_000)} min: ${out.length} org(s) finished`);
   await flushSentry(5000);
   process.exit(0);

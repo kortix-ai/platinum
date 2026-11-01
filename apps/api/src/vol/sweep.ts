@@ -35,8 +35,11 @@ import { appendFile, mkdtemp, open, readdir, rm, stat, writeFile, type FileHandl
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ObjKind } from './s3';
+import { captureMessage } from '../observability';
 
 export class SweepAbort extends Error {}
+
+const iso = (ms: number): string => (Number.isFinite(ms) ? new Date(ms).toISOString() : String(ms));
 
 /** Prefixed to a deleted volume's age key: sorts after every live one, so a live volume always owns what it shares. */
 const DELETED_RANK = '~';
@@ -109,7 +112,7 @@ export interface SweepIO {
 /** What survives a restart: the run's clock, which shards are done, and the bill so far. */
 export type SweepProgress = {
   now: number;
-  /** When a shard last finished (epoch ms): the resume window counts from here. Absent on progress saved before it was kept. */
+  /** When a shard last finished (epoch ms), for whoever reads the row. Absent on progress saved before it was kept. */
   savedAt?: number;
   shards: number;
   done: number[];
@@ -133,8 +136,8 @@ export type SweepOpts = {
   parallel?: number;
   /** Volumes reached at once. */
   volumeParallel?: number;
-  /** Resume a run that finished a shard this recently (and started within MAX_RUN_AGE_MS). */
-  resumeMs?: number;
+  /** Names the sweep in its log lines (the org). */
+  label?: string;
   /** Called as the sweep makes progress, and before each batch of deletes: throws (a lost lease) to stop it. */
   alive?: () => void;
   /** Start no further pass after this (epoch ms); what finished is kept and the next call resumes. */
@@ -172,25 +175,28 @@ export type SweepOutcome = SweepCounters & {
 export const DEFAULT_SHARDS = 256;
 export const DEFAULT_SHARDS_PER_PASS = 16;
 /**
- * A run's progress is resumed while it is advancing: this long after its last
- * finished shard. A big org's run is many calls of ORG_SLICE_MS (gc.ts) across
- * runs a deploy may cut short, and it must not start over before it can
- * finish. Counted from the run's start, a 9,841-volume org's run passed the
- * window while still finishing shards and was discarded at 80 of 256 (prod
- * 2026-10-30). The resumed clock only makes it more careful: a candidate must
- * be older than the trash window before that clock, and a trash object a full
- * window older than it.
- */
-export const DEFAULT_RESUME_MS = 72 * 3_600_000;
-/**
- * However it advances, a run older than this starts over: its finished
- * shards' bill and its clock are that old, and the bill it records is the
- * org's measurement as of that clock.
+ * A run's saved progress is resumed until its clock is this old, and a run
+ * older than this starts over: its finished shards' bill and its clock are
+ * that old, and the bill it records is the org's measurement as of that
+ * clock. There is no shorter window. One counted from the run's start threw
+ * a 9,841-volume org's run away at 80 of 256 shards while it was still
+ * finishing them (prod 2026-10-30), and one counted from its last finished
+ * shard (72 h) would have thrown away 96 of 256 for a sweep that was only
+ * paused (prod 2026-11-01). Resuming never makes a delete less safe: the
+ * resumed clock is used only for the two cutoffs (a candidate must be older
+ * than the trash window before it, a trash object a full window older than
+ * it), and an older clock makes both stricter. Everything else a delete rests
+ * on (the walk, held state, the oldest intent, the re-stat) is read fresh by
+ * every call.
  */
 export const MAX_RUN_AGE_MS = 7 * 24 * 3_600_000;
 const DEFAULT_MAP_CACHE_SHAS = 524_288;
 const KINDS: ObjKind[] = ['blocks', 'maps', 'idx'];
-const CHUNK_KINDS: ObjKind[] = ['recipes', 'packs'];
+/**
+ * Format 2 and 3 kinds. A locator (format 3) is named by the sha of the map
+ * segment it describes, so it is live exactly while its segment is reached.
+ */
+const CHUNK_KINDS: ObjKind[] = ['recipes', 'packs', 'locs'];
 
 /** Runs fn over items, at most `limit` at a time; the first failure rejects. */
 export async function eachLimit<T>(items: T[], limit: number, fn: (x: T) => Promise<void>): Promise<void> {
@@ -728,6 +734,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let recipeReads = 0;
   const kinds = (await io.chunked?.()) ? [...KINDS, ...CHUNK_KINDS] : KINDS;
   const alive = opts.alive ?? (() => {});
+  const label = opts.label ?? 'org';
 
   // On the caller's clock: `now` plus the time this call has taken.
   const callStart = Date.now();
@@ -740,13 +747,22 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let resumed = false;
   if (!opts.dryRun) {
     const p = await io.loadProgress();
-    if (p && p.shards === nShards && opts.now - (p.savedAt ?? p.now) < (opts.resumeMs ?? DEFAULT_RESUME_MS)
-        && opts.now - p.now < MAX_RUN_AGE_MS && p.now <= opts.now) {
+    const why = !p ? null
+      : p.shards !== nShards ? 'shard count changed'
+      : p.now > opts.now ? 'clock ahead'
+      : opts.now - p.now >= MAX_RUN_AGE_MS ? 'older than MAX_RUN_AGE_MS'
+      : null;
+    if (p && !why) {
       now = p.now;
       counters = { ...zero(), ...p.counters };
       for (const i of p.done) done.add(i);
       for (const [k, v] of Object.entries(p.bill)) bill.set(k, v);
       resumed = true;
+    } else if (p && why) {
+      // Work thrown away is days of a big org's run: say so.
+      const msg = `[vol-gc] sweep ${label}: discarding progress of ${p.done.length}/${p.shards} shards from run clock ${iso(p.now)} (${why})`;
+      console.warn(msg);
+      captureMessage('volume block sweep discarded its progress', 'warning', { alertKey: 'vol_sweep_progress_discarded', org: label, done: p.done.length, shards: p.shards, reason: why });
     }
   }
   // Saved after each shard, in order. Each snapshot holds every shard done so
@@ -785,6 +801,11 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const spare: Workspace[] = [];
   const ioPool = new Pool(MAP_READS_BYTES, meter);
   const spill = await Spill.open(passes.length, new Pool(SPILL_PENDING_BYTES, meter), meter, opts.tmpDir);
+  // Progress lines, for a run that takes days: where it is, how fast, and
+  // when it would start over. Only for a named sweep (gc.ts): a handful per
+  // org per call, never inside the delete loop.
+  const say = (line: string) => { if (opts.label) console.log(`[vol-gc] sweep ${opts.label}: ${line}`); };
+  const walkStart = Date.now();
   try {
     // 1. Every sha every retained root reaches, once, into the spill of its
     //    pass. Owner: the index of the volume, a deleted one (still in the
@@ -966,6 +987,10 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     if (!reached && rootsSeen) throw new SweepAbort('empty live set while retained commits exist');
     if (!resumed) counters.deletedMissing = missing.n;
     await spill.seal();
+    say(`walk done, ${rootsSeen} roots, ${reachHits} record hits, in ${Math.round((Date.now() - walkStart) / 60_000)} min; `
+      + `${done.size}/${nShards} shards done${resumed ? ` (resumed, run clock ${iso(now)})` : ''}`);
+    const passStart = Date.now();
+    const doneAtWalk = done.size;
     peakReachBytes = meter.peak;
     const stopAt = opts.sliceMs !== undefined ? Date.now() + opts.sliceMs : opts.deadline;
 
@@ -1021,7 +1046,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
             // A listing with few candidates drains rarely: progress, a page at a time.
             if (++counters.listed % 1000 === 0) alive();
-            sizes.set(sha, o.size);
+            // A locator shares its segment's sha: billed beside it, not over it.
+            sizes.set(sha, kind === 'locs' ? (sizes.get(sha) ?? 0) + o.size : o.size);
             if (!candidate(o, sha) || opts.dryRun) continue;
             page.push({ key: o.key, kind, sha, mtimeMs: o.mtimeMs });
             if (page.length >= 1000) { await drain(page, quarantine); page = []; }
@@ -1070,6 +1096,10 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         done.add(i);
         await save();
       });
+      const hours = Math.max(1e-9, (Date.now() - passStart) / 3_600_000);
+      const rate = (done.size - doneAtWalk) / hours;
+      say(`${done.size}/${nShards} shards, ${Math.round(rate)}/h, ETA ~${rate > 0 ? Math.ceil((nShards - done.size) / rate) : '?'}h; `
+        + `starts over at ${iso(now + MAX_RUN_AGE_MS)} if unfinished; live set ${live.size}, rss ${Math.round(process.memoryUsage().rss / 1048576)} MB`);
     }
   } finally {
     await spill.close().catch(() => {});

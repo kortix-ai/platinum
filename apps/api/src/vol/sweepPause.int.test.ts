@@ -10,6 +10,7 @@
 // chosen shard is listed.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { K, loadConfig, setConfig, resetConfig } from '../config';
 import { cleanupOrg, makeOrg } from '../test/factories';
@@ -123,6 +124,25 @@ dbTest('paused before a run: no sweep starts and nothing is listed', async () =>
   expect(await lease()).toBeNull();
   await setConfig(K.VOL_BLOCK_SWEEP_PAUSED, false, 'sweepPause.int.test');
 });
+
+dbTest('the out-of-process unit says it is paused, by whom, and how to undo it, on every tick', async () => {
+  await loadConfig();
+  await setConfig(K.VOL_BLOCK_SWEEP_PAUSED, true, 'sweepPause.int.test');
+  try {
+    const p = Bun.spawn([process.execPath, 'scripts/vol-sweep.ts'], {
+      cwd: join(import.meta.dir, '../..'),
+      env: { ...process.env, PT_SENTRY_DSN: '' },
+      stdout: 'pipe', stderr: 'pipe',
+    });
+    const [code, out] = await Promise.all([p.exited, new Response(p.stdout).text()]);
+    expect(code).toBe(0);
+    expect(out).toContain('[vol-gc] block sweep paused by vol.gc.block_sweep_paused (set by sweepPause.int.test at ');
+    expect(out).toContain('Undo: DELETE /internal/admin/config/vol.gc.block_sweep_paused');
+    expect(await lease()).toBeNull();
+  } finally {
+    await setConfig(K.VOL_BLOCK_SWEEP_PAUSED, false, 'sweepPause.int.test');
+  }
+}, 60_000);
 
 dbTest('a pause mid-org stops like a shutdown; clearing it resumes the saved shards', async () => {
   const gc = await import('./gc');

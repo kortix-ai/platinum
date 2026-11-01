@@ -116,6 +116,9 @@ type ChunkedResult struct {
 	// Stored are the chunks this write stored, set even when it fails: the
 	// next try of the commit passes them back as Known. Empty with OnStored.
 	Stored []ChunkRef
+	// Placed (a whole-block plan): where each block whose recipe is one
+	// whole-block chunk is, by block (the locators' entries).
+	Placed map[int64]ChunkRef
 }
 
 const (
@@ -403,7 +406,8 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	cw := &chunkWriter{w: &w, ctx: ctx, gone: map[SHA]bool{}, claimed: map[SHA]*packClaim{},
-		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, packsAhead: make(chan struct{}, packsAheadMax)}
+		pbIdx: map[SHA][]int{}, packsAhead: make(chan struct{}, packsAheadMax)}
+	cw.pb = cw.newPack()
 	cw.repCond = sync.NewCond(&cw.repMu)
 	if w.Catalog != nil {
 		n := reportWidth
@@ -462,6 +466,9 @@ var chunksPerBlock = int64(BlockSize / FileCDC.Avg)
 // commit mixes both, so the two are added: a block a small file sits in is
 // counted twice, which errs on the side of holding more.
 func plannedChunks(in ChunkPlanIn) int64 {
+	if in.Whole {
+		return int64(len(in.Blocks))
+	}
 	return int64(len(in.Files)) + int64(len(in.Blocks))*chunksPerBlock
 }
 
@@ -918,12 +925,28 @@ func (cw *chunkWriter) setRef(idx int, r ChunkRef) {
 	cw.mu.Unlock()
 }
 
+// newPack starts the write's next pack: a format 3 one for a whole-block plan.
+func (cw *chunkWriter) newPack() *PackBuilder {
+	if cw.w.Plan.Whole {
+		return NewWholePackBuilder()
+	}
+	return NewPackBuilder()
+}
+
+// packTarget is the raw bytes a pack of this write holds before the next.
+func (cw *chunkWriter) packTarget() int {
+	if cw.w.Plan.Whole {
+		return PackTargetWhole
+	}
+	return PackTarget
+}
+
 func (cw *chunkWriter) addToPack(idx int, sha SHA, raw []byte) {
 	cw.pb.Add(sha, raw)
 	cw.pbIdx[sha] = append(cw.pbIdx[sha], idx)
 	cw.res.NewChunks++
 	cw.res.NewBytes += int64(len(raw))
-	if cw.pb.Len() >= PackTarget {
+	if cw.pb.Len() >= cw.packTarget() {
 		cw.finishPack()
 	}
 }
@@ -936,7 +959,7 @@ func (cw *chunkWriter) finishPack() {
 		return
 	}
 	pb, idx := cw.pb, cw.pbIdx
-	cw.pb, cw.pbIdx = NewPackBuilder(), map[SHA][]int{}
+	cw.pb, cw.pbIdx = cw.newPack(), map[SHA][]int{}
 	select {
 	case cw.packsAhead <- struct{}{}:
 	case <-cw.ctx.Done():
@@ -1143,6 +1166,7 @@ func (cw *chunkWriter) writeRecipes() error {
 	var mu sync.Mutex
 	var bytesUp int64
 	var raws, recs int
+	placed := map[int64]ChunkRef{}
 	g, gctx := newGroup(cw.ctx, int(cw.putWidth()))
 	for _, b := range blocks {
 		g.Go(func() error {
@@ -1156,6 +1180,10 @@ func (cw *chunkWriter) writeRecipes() error {
 			}
 			defer writeMem.release(BlockSize)
 			rec, err := cw.recipe(b)
+			if err == nil && cw.w.Plan.Whole && (len(rec.Chunks) != 1 || rec.Chunks[0].Sha != sha) {
+				// The block read for the plan is not the block the map names.
+				err = fmt.Errorf("whole chunk is not block %s", sha)
+			}
 			if err == nil {
 				err = cw.check(b, rec)
 			}
@@ -1182,6 +1210,9 @@ func (cw *chunkWriter) writeRecipes() error {
 				return fmt.Errorf("put recipe of block %d: %w", b.Blk, err)
 			}
 			mu.Lock()
+			if cw.w.Plan.Whole && len(rec.Chunks) == 1 && len(rec.Spans) == 1 && rec.Spans[0].Len == BlockSize && rec.Chunks[0].Sha == sha {
+				placed[b.Blk] = rec.Chunks[0]
+			}
 			recs++
 			bytesUp += int64(len(EncodeRecipe(rec)))
 			mu.Unlock()
@@ -1189,6 +1220,9 @@ func (cw *chunkWriter) writeRecipes() error {
 		})
 	}
 	err := g.Wait()
+	if cw.w.Plan.Whole {
+		cw.res.Placed = placed
+	}
 	cw.res.Recipes, cw.res.RawBlocks = recs, raws
 	cw.res.UploadedBytes += bytesUp
 	return err

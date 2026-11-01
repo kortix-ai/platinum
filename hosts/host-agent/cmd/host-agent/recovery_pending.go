@@ -567,6 +567,20 @@ var vmLifecycleOps = map[string]bool{
 	"sandbox.clone":               true,
 }
 
+// vmTeardownOps take a sandbox's VM down and save its volumes on the way: the
+// final commit of every mount, the VM stopped, the devices closed. A stale
+// reap of the same sandbox does that work again in parallel, and its commits,
+// begun with the guest still up, then freeze a guest the teardown has already
+// stopped (vsock gone: seconds per mount) while that mount's close waits, so
+// the control plane keeps the volume closed to new mounts (volume_flushing).
+// The teardown holds the reap off like a boot does. Kept in step with
+// STALE_DEFER_OPS (apps/api, api/hosts.ts).
+var vmTeardownOps = map[string]bool{
+	"sandbox.delete":  true,
+	"sandbox.stop":    true,
+	"sandbox.archive": true,
+}
+
 // bootHoldFallback bounds a boot hold whose command carries no deadline (an
 // older control plane, or a command that did not arrive through the poll loop).
 const bootHoldFallback = 10 * time.Minute
@@ -664,7 +678,7 @@ func applyStaleList(ids []string) {
 	for _, sid := range ids {
 		switch held, expired := bootHold(sid, now); {
 		case held && !expired:
-			log.Printf("[host-agent] heartbeat: control plane says %s is stale — NOT reaping, a boot is in flight on it (re-checked next beat)", sid)
+			log.Printf("[host-agent] heartbeat: control plane says %s is stale — NOT reaping, a boot or teardown is in flight on it (re-checked next beat)", sid)
 			continue
 		case held:
 			log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping UNDER a boot still running past the control plane's deadline for it (wedged handler?)", sid)

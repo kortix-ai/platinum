@@ -147,10 +147,67 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
 
 - **`subdir`** mounts one directory of the volume as the mount's root. It is created if missing.
 - **`read_only`** mounts the volume read-only. Writes inside the sandbox fail, and a pull still brings in new commits.
+- **`required`** (default `true`): `false` makes the mount optional. An optional mount never fails the create. See [Optional mounts](#optional-mounts).
 - A mount path is absolute, is not `/`, and does not sit under a system directory (`/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib64`, `/proc`, `/root`, `/run`, `/sbin`, `/sys`, `/usr`, `/var`). Mount paths on one sandbox must not overlap.
 - The same volume can be mounted by many sandboxes at once, and more than once in one sandbox.
 
 The created sandbox lists its mounts in `volume_mounts`.
+
+### Optional mounts
+
+By default every mount is required: if one cannot be mounted, the create fails and nothing is created. Mark a mount `required: false` when the sandbox is useful without it, for example a shared drive folder next to the sandbox's own work. An optional mount never fails the create. When it cannot be mounted, the sandbox starts without it and the platform holds the mount:
+
+- `state: "pending"`: the cause can clear on its own. The platform retries the mount after 2 s, then doubles the wait up to 5 minutes, for as long as the sandbox runs. `retry_at` says when, `attempts` how many times so far.
+- `state: "failed"`: the cause is in the data or the request, such as a folder too large for a `subdir` mount. The platform tries again when the volume gets a new commit.
+
+`code` names the cause and `error` explains it. A `sub_path_too_large` mount also carries `bytes` (the folder's size) and `max_bytes` (the limit). When a retry works, the platform attaches the mount to the running sandbox: its `state` becomes `mounted` and `code` becomes `null`. Until then nothing is at the mount path: a program that opens it gets "no such file or directory", never an empty folder. An optional mount does not make the create wait for a `subdir` image that is still being built. A required mount waits up to 20 s.
+
+```ts
+const sbx = await client.sandboxes.create({
+  template: "my-template",
+  volumes: { "/drives/company": drive.subdir("/Company").optional(), "/work": work },
+}, { waitForRunning: true });
+const company = (await sbx.volumes.list()).find((m) => m.mount_path === "/drives/company");
+// { state: "pending", required: false, code: "sub_path_deriving", retry_at: "...", ... }
+```
+```python
+sbx = client.sandboxes.create(
+    template="my-template",
+    volumes={"/drives/company": drive.subdir("/Company").optional(), "/work": work},
+    wait_for_running=True,
+)
+company = next(m for m in sbx.volumes.list() if m["mount_path"] == "/drives/company")
+```
+```bash
+pt sandbox create -t my-template -v drive:/drives/company:subdir=/Company:optional -v work:/work
+```
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"template": "my-template", "volumes": {
+        "/drives/company": {"volume": "drive", "subdir": "/Company", "required": false},
+        "/work": {"volume": "work"}}}'
+```
+
+The create answers `201`. Each optional mount is in `volume_mounts` with its state, and `GET /v1/sandboxes/{id}` and `GET /v1/sandboxes/{id}/volumes` show it change. A webhook subscribed to `sandbox.volume_mount_updated` receives `{"sandbox_id", "mount"}` on every change of an optional mount. An optional mount whose volume does not exist, or lives in another region, has no mount: the create lists it in `volume_mount_failures` (`mount_path`, `volume`, `state: "failed"`, `code`, `error`), and the sandbox starts without it.
+
+| `code` | `state` | Why |
+|---|---|---|
+| `sub_path_deriving` | pending | The `subdir` image of the current version is still being built. |
+| `sub_path_derive_failed` | pending | Building the `subdir` image failed. |
+| `volume_head_missing` | pending | The volume has no version yet. |
+| `gateway_unavailable`, `unavailable` | pending | The volume service did not answer. |
+| `volume_flushing`, `volume_busy`, `volume_in_use`, `root_volume_in_use` | pending | Another sandbox is still saving to the volume, or holds it. |
+| `quota_exceeded` | pending | The sandbox has its most private mounts. |
+| `host_cannot_mount`, `device_open_failed`, `guest_mount_failed`, `volume_daemon_unavailable`, `attach_failed` | pending | The sandbox's host or guest could not attach the mount. |
+| `sub_path_too_large` | failed | The folder is over the `subdir` limit (`bytes`, `max_bytes`). |
+| `sub_path_not_found`, `not_a_directory` | failed | The folder does not exist, or is a file. |
+| `ref_not_found`, `ref_expired`, `conflict` | failed | The `ref` does not resolve, or cannot be mounted. |
+| `template_lacks_volume_support` | failed | The template predates volumes. |
+| `mount_path_in_use`, `mount_path_not_directory`, `mount_path_invalid` | failed | The guest refused the mount path. |
+| `volume_not_found`, `volume_in_other_region` | failed | No mount: listed in `volume_mount_failures`. |
+
+A request that is wrong on its face still fails with `400` or `403` whatever `required` says: a bad path, overlapping mounts, too many mounts. An exclusive mount is always required. `attach` takes `required: false` too: a mount it cannot prepare answers `202` with the mount held, and a detach of a held mount ends it.
 
 ## Attach and detach on a running sandbox
 

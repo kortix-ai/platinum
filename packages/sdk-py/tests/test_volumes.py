@@ -365,6 +365,20 @@ def test_share_fallback_is_sent_only_when_asked_for():
         VolumeMountSpec("data").share("node", "maybe")
 
 
+def test_optional_sends_required_false_and_survives_the_other_builders():
+    from platinum._volumes import VolumeMountSpec, _attach_body, serialize_volume_mounts
+    spec = VolumeMountSpec("data").optional().subdir("/Company").share("node").read_only()
+    assert spec.to_json() == {"volume": "data", "read_only": True, "subdir": "/Company", "share": "node", "required": False}
+    assert "required" not in VolumeMountSpec("data").subdir("/u").to_json()
+    assert serialize_volume_mounts({"/drives/company": VolumeMountSpec("data").subdir("/Company").optional(), "/b": "data"}) == {
+        "/drives/company": {"volume": "data", "read_only": False, "subdir": "/Company", "required": False},
+        "/b": {"volume": "data", "read_only": False, "subdir": ""},
+    }
+    assert _attach_body("/drives/company", "data", required=False) == {
+        "volume": "data", "read_only": False, "subdir": "", "required": False, "mount_path": "/drives/company"}
+    assert "required" not in _attach_body("/d", "data")
+
+
 def test_attach_takes_share_fallback_and_reads_stale():
     bodies = []
 
