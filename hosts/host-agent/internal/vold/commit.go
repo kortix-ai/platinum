@@ -1144,8 +1144,10 @@ func minTime(a, b time.Time) time.Time {
 // taken as live for up to volimg.PackTrustedFor after S3 last touched it,
 // and the head CAS lands up to commitCap later. The sweep keeps a dropped
 // pack in its trash for at least gcTrashFloor, so the sum must stay below
-// it (TestCommitCapKeepsTheGCMargin): a longer cap, or a Known set that
-// outlives one process, needs the claim refreshed first.
+// it (TestCommitCapKeepsTheGCMargin): a longer cap needs the claim
+// refreshed first. The chunk journal outlives a process, and is safe only
+// because a new process's store has claimed nothing: its first claim of
+// each pack asks S3 again (chunkjournal.go).
 var (
 	commitStall = 10 * time.Minute
 	commitCap   = 90 * time.Minute
@@ -1374,6 +1376,9 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// index has named the changed files (below). No fast ack and no
 	// write-behind reuse: both deal in whole blocks.
 	chunked := st.Policy.Format >= FormatChunked && m.d.cfg.Chunks != nil
+	// Format 3: the chunk writer stores each changed block whole, in packs,
+	// and the changed segments get locators (packed.go).
+	packed := chunked && st.Policy.Format == FormatPacked
 	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && !chunked
 	org := st.OrgID
 	// One hold of the host's commit memory for the try: what the index
@@ -1387,15 +1392,36 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		e.holdSince = t0
 	}
 	hreq := HoldReq{Since: e.holdSince, Need: e.holdNeed}
-	if chunked {
+	if chunked && !packed {
 		hreq.Blocks = len(dirty)
 	}
 	hctx, release, herr := m.d.hold(ctx, hreq)
 	if herr != nil {
 		return failIntent(herr)
 	}
-	releaseHold := func() { e.holdNeed = max(e.holdNeed, release()) }
+	var journal *chunkJournal
+	releaseHold := func() {
+		if journal != nil {
+			journal.unload()
+		}
+		e.holdNeed = max(e.holdNeed, release())
+	}
 	defer releaseHold()
+	if chunked {
+		// Nothing from a journal is materialized before this try has a hold.
+		// A pending epoch keeps its records on disk, not an unpooled index.
+		journal = m.journal(e)
+		j := journal
+		j.memory = func(n int64) error {
+			if m.d.cfg.JournalMemory != nil {
+				return m.d.cfg.JournalMemory(hctx, n)
+			}
+			return nil
+		}
+		if err := j.load(); err != nil {
+			return failIntent(err)
+		}
+	}
 
 	// 1. Compose and hash every dirty block locally (into L1). A block the
 	// write-behind already stored, and not written since, is taken as is.
@@ -1499,6 +1525,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	defer func() {
 		if landed {
 			e.dropIndex()
+			e.dropJournal(m.dir)
 		} else if idxBuilt {
 			e.keepIndex(m.dir, idxKey, idx, idxStored)
 		}
@@ -1539,7 +1566,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 				var berr error
 				idx, berr = m.d.cfg.Index.Build(hctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
 					Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
-					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked})
+					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked && !packed})
 				return berr
 			})
 			if err != nil {
@@ -1566,9 +1593,16 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			defer wg.Done()
 			defer func() { tChunks = time.Since(t0) }()
 			var err error
-			chunkRes, err = m.writeChunked(hctx, e, base, newMap, dirty, files)
+			chunkRes, err = m.writeChunked(hctx, e, base, newMap, dirty, files, packed)
 			if err != nil {
 				err = fmt.Errorf("chunked blocks: %w", err)
+			} else if packed {
+				// After the recipes: every entry names a pack that is there.
+				tl := time.Now()
+				nl, ne := m.writeLocators(hctx, base, newMap, desc, chunkRes.Placed)
+				if nl > 0 {
+					log.Printf("[vold] %s commit %s: %d locators (%d blocks) in %s", m.key(), e.commitID, nl, ne, time.Since(tl).Round(time.Millisecond))
+				}
 			}
 			errs <- err
 		}(idx.Files)
@@ -1678,8 +1712,13 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, Generation: st.Generation,
 		BaseCommitID: st.BaseCommitID, SubPath: st.SubPath, ImageSha: imageSha, IndexSha: indexSha,
 		SizeBytes: newMap.SizeBytes, LogicalBytes: logical, FileCount: files, Meta: meta,
-		// A removal the commit carries is this mount's own change.
-		ForeignOnly:  idx.ForeignOnly && st.SubPath == "" && len(idx.Removed) == 0,
+		// A removal the commit carries is this mount's own change. A sub_path
+		// mount's copies are judged the same way: its index and its copy
+		// records both name paths under the mount, and a merge of a copy
+		// (head's vid) or of head's own removal changes nothing but can
+		// undo what head did since.
+		ForeignOnly:  idx.ForeignOnly && len(idx.Removed) == 0,
+		Unchanged:    unchangedIndex(idxErr, indexPending, e.carrier, indexSha, st.BaseRef.IndexSha, idx),
 		IndexPending: indexPending,
 	}
 	// Fast ack: the blocks acknowledged on L1 and the L2 are recorded in one
@@ -1860,6 +1899,17 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		}
 	}
 	return res, nil
+}
+
+// unchangedIndex reports whether a commit's file index is its base's: built
+// (or the base's own, for an image identical to it), with no placed copy
+// missing, and either the same bytes or an empty delta (IndexResult.Unchanged).
+// A commit without its index, or a carrier, never is.
+func unchangedIndex(idxErr error, indexPending, carrier bool, indexSha, baseIndexSha string, idx IndexResult) bool {
+	if idxErr != nil || indexPending || carrier || indexSha == "" || baseIndexSha == "" || len(idx.Removed) > 0 {
+		return false
+	}
+	return indexSha == baseIndexSha || idx.Unchanged
 }
 
 // superseded lists the blocks of old that a commit's dirty blocks replaced

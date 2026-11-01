@@ -887,6 +887,7 @@ export type {
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
   VolumeUploadOptions, VolumeUploadInfo, VolumeFilePage, VolumeWriteData,
   VolumeDiffSide, VolumeDiffChange, VolumeDiffPage, VolumeDiffOptions,
+  VolumeOwnLimits, VolumeMountedFolder, VolumeTransfer, VolumeFolderUsage,
 } from './volumes.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export type {

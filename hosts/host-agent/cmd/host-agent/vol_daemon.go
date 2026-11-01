@@ -330,6 +330,17 @@ func runVoldChild() {
 		Hold: func(ctx context.Context, r vold.HoldReq) (context.Context, func() int64, error) {
 			return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks)
 		},
+		JournalMemory: func(ctx context.Context, n int64) error {
+			if n < 0 {
+				volimg.ReleaseHeld(ctx, -n)
+				return nil
+			}
+			if err := volimg.ChargeHeld(ctx, n); err != nil {
+				volimg.ReleaseHeld(ctx, n)
+				return err
+			}
+			return nil
+		},
 		// The block cache yields to running guests and core lifecycle before
 		// any core cache does (disk_reserve.go).
 		CacheAdmit: volumeCacheWriteAllowed,
@@ -351,6 +362,8 @@ func runVoldChild() {
 			// Format 2 commits (Policy.Format): recipes of chunks, deduplicated
 			// through the control plane's chunk catalog.
 			cfg.Chunks = volChunker{st: st, cat: func(volumeID string) volimg.ChunkCatalog { return volCatalog{volumeID: volumeID} }}
+			// Format 3: locators and pack reads (packed blocks).
+			cfg.Packs = volPacks{st}
 		}
 	}
 	cfg.Journal = volJournal{}
@@ -707,9 +720,9 @@ func volEnsureDaemon(ctx context.Context) error {
 			cancel()
 			if err != nil {
 				// Never kill a daemon that is still working: it may be
-				// mid-commit on a loaded disk (volUnansweredMax bounds it).
+				// mid-commit on a loaded disk (keepUnanswered bounds it).
 				after, afterOK := volDaemonWork(pids)
-				if keep, why := volLive.keepUnanswered(time.Now(), before, beforeOK, after, afterOK); keep {
+				if keep, why := volLive.keepUnanswered(time.Now(), before, beforeOK, after, afterOK, volDaemonInKernel(pids)); keep {
 					return fmt.Errorf("daemon pids %v not answering (%v), but %s; not restarting it yet", pids, err, why)
 				}
 			}

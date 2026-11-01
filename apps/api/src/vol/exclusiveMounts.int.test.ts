@@ -396,16 +396,17 @@ async function mergeJob(vid: string, state: string, o: { superseded?: boolean; c
 
 dbTest('a mount without delete_with_sandbox takes the volume out of a deleted owner\'s hands; the reaper keeps it', async () => {
   const { assertSingleWriter, assertAttachBeside, reapRootVolumes } = await import('./rootVolume');
-  const { onSandboxState } = await import('./mounts');
   const { db } = await import('../db/client');
   const own = async (v: { id: string; name: string; head: string }) => {
     const a = await workSandbox(v.id, v.head, hostA, { sbxState: 'stopped', state: 'parked' });
     await db.transaction(async (tx: any) => assertSingleWriter(tx, [
       { vol: { id: v.id, name: v.name } as any, mountPath: '/work', readOnly: false, subPath: '', commit: {} as any, baseCommitId: v.head, exclusive: true, deleteWithSandbox: true },
     ], a.sbx));
-    // A is deleted; its mount ends. The reaper has not run yet.
+    // A is deleted; its mount ends. The reaper has not run yet: the mount is
+    // ended here, not through onSandboxState, which reaps the volume at once
+    // in the background and would delete it before this test hands it on.
     await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${a.sbx}`;
-    await onSandboxState(a.sbx, 'deleted');
+    await pg`UPDATE volume_mounts SET unmounted_at = now(), state = 'unmounted' WHERE sandbox_id = ${a.sbx} AND unmounted_at IS NULL`;
     return a;
   };
   const deleted = async (id: string) => (await pg`SELECT deleted_at FROM volumes WHERE id = ${id}`)[0]!.deleted_at !== null;

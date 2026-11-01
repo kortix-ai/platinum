@@ -20,24 +20,25 @@ func TestVolSyncGitOrder(t *testing.T) {
 		{Path: ".git/objects/pack/pack-old.pack", Del: true},
 		{Path: "a.git/x", Del: true},
 	}
-	rest, git := volSyncGitDels(dels)
-	if got, want := volChangePaths(rest), []string{"w/rw0/f1.txt", "a.git/x"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("removed first = %v, want %v", got, want)
+	first, later := volSyncLateDels(dels, nil)
+	if len(first) != 0 {
+		t.Fatalf("removed first = %v, want none", volChangePaths(first))
 	}
-	if got, want := volChangePaths(git), []string{"repo/.git/objects/ac/d73a7bb471", "repo/.git/refs/heads/main", "repo/.git/objects/ac", ".git/objects/pack/pack-old.pack"}; !reflect.DeepEqual(got, want) {
+	if got, want := volChangePaths(later), volChangePaths(dels); !reflect.DeepEqual(got, want) {
 		t.Fatalf("removed after the writes = %v, want %v (in their order)", got, want)
 	}
 
+	e := &volimg.Entry{}
 	staged := []volStageItem{
-		{path: "big/d1/f1"},
-		{path: "repo/.git/packed-refs"},
-		{path: "repo/src/a.txt"},
-		{path: "repo/.git/refs/heads/main"},
-		{path: "repo/.git/objects/pack/pack-new.pack"},
-		{path: "big/d1/f2"},
-		{path: "repo/.git/objects/pack/pack-new.idx"},
+		{path: "big/d1/f1", e: e},
+		{path: "repo/.git/packed-refs", e: e},
+		{path: "repo/src/a.txt", e: e},
+		{path: "repo/.git/refs/heads/main", e: e},
+		{path: "repo/.git/objects/pack/pack-new.pack", e: e},
+		{path: "big/d1/f2", e: e},
+		{path: "repo/.git/objects/pack/pack-new.idx", e: e},
 	}
-	volSyncGitFirst(staged)
+	volSyncStageOrder(staged)
 	var got []string
 	for _, it := range staged {
 		got = append(got, it.path)

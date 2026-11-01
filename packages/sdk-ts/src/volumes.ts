@@ -48,6 +48,71 @@ export interface VolumeData {
   updated_at: string;
   last_commit_at: string | null;
   live_mounts: number;
+  /** GET /v1/volumes/{v} only (`get()`, `refresh()`): what this volume may hold. */
+  limits?: VolumeOwnLimits;
+  /** GET /v1/volumes/{v} only: what it holds now, against `limits`. */
+  usage?: { logical_bytes: number; free_bytes: number; stored_bytes: number; file_count: number };
+  /** GET /v1/volumes/{v} only: folders sandboxes mount by sub_path, with their last measured size. */
+  folders?: VolumeMountedFolder[];
+  /** GET /v1/volumes/{v} only: request bytes on the file API in the answering process. */
+  transfer?: VolumeTransfer;
+}
+
+/** The limits of one volume. */
+export interface VolumeOwnLimits {
+  /** The filesystem size. A write past it: 403 `quota_exceeded`, limit `bytes`. */
+  size_bytes: number;
+  /** Object-storage budget, history and pending uploads included. Past it: 403 `quota_exceeded`, limit `stored_bytes`. */
+  stored_bytes: number;
+  /** The folder-mount cap: the most a folder mounted by sub_path may hold (422 `sub_path_too_large`). */
+  sub_path_max_bytes: number;
+  /** One file, at most (413 `file_too_large`). */
+  max_file_bytes: number;
+  /** One `files.write` body, at most (413 `payload_too_large`); larger files go through `upload`. */
+  single_put_max_bytes: number;
+}
+
+export interface VolumeMountedFolder {
+  path: string;
+  /** null: no image of it was derived yet. */
+  bytes: number | null;
+  commit_id: string | null;
+  measured_at: string | null;
+  max_bytes: number;
+  mountable: boolean | null;
+}
+
+/** Request bytes on the /v1 file API, counted by the control-plane process that answered. */
+export interface VolumeTransfer {
+  scope: 'process';
+  since: string;
+  /** null = no cap. Past it: 429 `transfer_limit_exceeded`, Retry-After 1. */
+  max_inflight_bytes: number | null;
+  inflight_bytes: number;
+  inflight_requests: number;
+  bytes_in: number;
+  bytes_out: number;
+  requests: number;
+  refused: number;
+  /** Organization view only: the per-volume cap. */
+  max_inflight_bytes_per_volume?: number | null;
+}
+
+/** `files.usage()`: a folder's size as a sub_path mount counts it, against the folder-mount cap. */
+export interface VolumeFolderUsage {
+  path: string;
+  commit_id: string;
+  /** null: nothing at the path. */
+  type: 'dir' | 'file' | null;
+  /** A lower bound when `complete` is false. */
+  bytes: number;
+  files: number;
+  dirs: number;
+  complete: boolean;
+  stopped: 'cap' | 'entries' | null;
+  sub_path_max_bytes: number;
+  /** null: the walk stopped at its entry budget while still under the cap. */
+  mountable: boolean | null;
 }
 
 export interface VolumeFileEntry {
@@ -153,6 +218,23 @@ export interface VolumeMount {
   stale?: boolean;
   /** When a write through the mount survives the loss of its host; `'commit'` for every mount today. Absent from an older API. */
   durability?: VolumeDurability;
+  /**
+   * `false`: asked for with `required: false` (`VolumeMountSpec.optional()`):
+   * the mount never fails its create or attach. While it cannot be mounted
+   * the platform holds it: `state` `'pending'` (retried with backoff, see
+   * `retry_at`) or `'failed'` (retried when the volume's head changes), with
+   * `code` and `error`. Absent from an older API (read it as `true`).
+   */
+  required?: boolean;
+  /** Machine code of the mount's last failure (e.g. `'sub_path_deriving'`, `'sub_path_too_large'`); null when it never failed or is mounted since. */
+  code?: string | null;
+  /** When the platform next tries a held `'pending'` optional mount; null otherwise. */
+  retry_at?: string | null;
+  /** How many times the platform has tried a held optional mount again. */
+  attempts?: number;
+  /** `sub_path_too_large`: the folder's size and the largest a sub_path mount may take. */
+  bytes?: number | null;
+  max_bytes?: number | null;
   created_at: string;
 }
 
@@ -229,8 +311,22 @@ export interface VolumeLimits {
   max_total_mounts_per_sandbox?: number;
   /** True when share "node" mounts can run node-shared for this organization now. Absent from an older API. */
   node_share?: boolean;
+  /** The older name of `sub_path_max_bytes`. */
   subdir_max_bytes: number;
   used_volumes: number;
+  /** Against `max_stored_bytes`. Absent from an older API. */
+  used_stored_bytes?: number;
+  /** The folder-mount cap (sub_path), at most `max_bytes_per_volume`. Absent from an older API. */
+  sub_path_max_bytes?: number;
+  /** One file, at most. Absent from an older API. */
+  max_file_bytes?: number;
+  /** One `files.write` body, at most. Absent from an older API. */
+  single_put_max_bytes?: number;
+  max_request_body_bytes?: number;
+  upload?: { max_files: number; max_blocks: number; block_bytes: number; max_in_progress: number; lease_seconds: number };
+  /** null = no file-API rate limit for this organization. */
+  file_requests_per_second?: number | null;
+  transfer?: VolumeTransfer;
 }
 
 export interface VolumePage { volumes: Volume[]; nextCursor: string | null; }
@@ -308,6 +404,10 @@ const BLOCK_TIMEOUT_MIN_MS = 60_000;
 const BLOCK_TIMEOUT_MAX_MS = 300_000;
 const TEMP_HEARTBEAT_MS = 30_000;
 const LONG_CALL_MS = 180_000;
+/** How long `SandboxVolume.commit()` waits, in all, for a commit still running. */
+const COMMIT_WAIT_BUDGET_MS = 15 * 60_000;
+/** Seconds one commit request asks the server to wait before it answers 202 (the server caps it). */
+const COMMIT_POLL_WAIT_S = 20;
 
 const VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const VOLUME_ID = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -542,29 +642,42 @@ export class VolumeMountSpec {
     readonly shareMode?: VolumeShareMode,
     /** Unset = the server default (see `VolumeShareFallback`). */
     readonly shareFallback?: VolumeShareFallback,
+    /** `false`: the mount never fails its create or attach (see `optional()`). */
+    readonly isRequired: boolean = true,
   ) {}
 
   /** Mount only this subdirectory (created on mount if missing). `/` is the whole volume. */
   subdir(path: string): VolumeMountSpec {
-    return new VolumeMountSpec(this.volume, absPath(path, 'subdir'), this.isReadOnly, this.shareMode, this.shareFallback);
+    return new VolumeMountSpec(this.volume, absPath(path, 'subdir'), this.isReadOnly, this.shareMode, this.shareFallback, this.isRequired);
   }
 
   /** Mount read-only. Writes fail with EROFS; `pull()` still works. */
   readOnly(): VolumeMountSpec {
-    return new VolumeMountSpec(this.volume, this.subdirPath, true, this.shareMode, this.shareFallback);
+    return new VolumeMountSpec(this.volume, this.subdirPath, true, this.shareMode, this.shareFallback, this.isRequired);
   }
 
   /** Ask for a share mode (preview; see `VolumeShareMode`), and optionally what a node request does when it cannot be served. */
   share(mode: VolumeShareMode, fallback?: VolumeShareFallback): VolumeMountSpec {
     return new VolumeMountSpec(this.volume, this.subdirPath, this.isReadOnly, shareMode(mode),
-      fallback === undefined ? this.shareFallback : shareFallback(fallback));
+      fallback === undefined ? this.shareFallback : shareFallback(fallback), this.isRequired);
   }
 
-  /** The `POST /v1/sandboxes` map value. `share` and `share_fallback` only when asked for. */
-  toJSON(): { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode; share_fallback?: VolumeShareFallback } {
-    const out: { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode; share_fallback?: VolumeShareFallback } = { volume: this.volume, read_only: this.isReadOnly, subdir: this.subdirPath };
+  /**
+   * Never fail the create (or attach) for this mount. When it cannot be
+   * mounted, the sandbox boots without it and the mount is held, `state`
+   * `'pending'` or `'failed'` with a `code`; the platform attaches it once it
+   * can. Nothing is at the mount path until then.
+   */
+  optional(): VolumeMountSpec {
+    return new VolumeMountSpec(this.volume, this.subdirPath, this.isReadOnly, this.shareMode, this.shareFallback, false);
+  }
+
+  /** The `POST /v1/sandboxes` map value. `share`, `share_fallback` and `required` only when asked for. */
+  toJSON(): { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode; share_fallback?: VolumeShareFallback; required?: false } {
+    const out: { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode; share_fallback?: VolumeShareFallback; required?: false } = { volume: this.volume, read_only: this.isReadOnly, subdir: this.subdirPath };
     if (this.shareMode) out.share = this.shareMode;
     if (this.shareFallback) out.share_fallback = this.shareFallback;
+    if (!this.isRequired) out.required = false;
     return out;
   }
 }
@@ -849,6 +962,8 @@ export class Volume {
   readOnly(): VolumeMountSpec { return new VolumeMountSpec(this.id).readOnly(); }
   /** Ask for a share mode (preview; see `VolumeShareMode` and `VolumeShareFallback`). */
   share(mode: VolumeShareMode, fallback?: VolumeShareFallback): VolumeMountSpec { return new VolumeMountSpec(this.id).share(mode, fallback); }
+  /** A mount of this volume that never fails its create or attach (`VolumeMountSpec.optional`). */
+  optional(): VolumeMountSpec { return new VolumeMountSpec(this.id).optional(); }
 
   // ── versions ──
   /** Commits on this volume, newest first. */
@@ -983,6 +1098,11 @@ export class Volume {
 
     stat: async (path: string, opts?: { at?: string }): Promise<VolumeStat> =>
       this.client.request('GET', `${this.base}/files/stat`, undefined, { query: { path: absPath(path), at: opts?.at } }),
+
+    /** A folder's size (its files' sizes summed, as a sub_path mount counts
+     *  it) and whether a sub_path mount of it fits the folder-mount cap. */
+    usage: async (path = '/', opts?: { at?: string }): Promise<VolumeFolderUsage> =>
+      this.client.request('GET', `${this.base}/files/usage`, undefined, { query: { path: absPath(path), at: opts?.at } }),
 
     /** Stream a file's bytes. Symlinks are never followed (`not_a_file`). */
     read: async (path: string, opts?: VolumeReadOptions): Promise<ReadableStream<Uint8Array>> => {
@@ -1362,16 +1482,37 @@ export class SandboxVolume {
 
   /**
    * Commit this mount's changes now and wait until they are durable in S3
-   * (and merged, when another writer got there first). `commit_failed` is
-   * retried a few times before it is thrown. A read-only mount throws
-   * `ReadOnlyMountError`.
+   * (and merged, when another writer got there first). A commit still
+   * running is polled until it lands, for up to `timeoutMs` (default 15 min)
+   * in all; past that a `PlatinumTimeoutError` names its `command_id`, and the
+   * commit carries on. `commit_failed` is retried a few times before it is
+   * thrown. A read-only mount throws `ReadOnlyMountError`.
    */
-  commit(): Promise<CommitResult>;
+  commit(opts?: { timeoutMs?: number }): Promise<CommitResult>;
   commit(opts: { wait: false }): Promise<{ command_id: string }>;
-  commit(opts?: { wait?: boolean }): Promise<CommitResult | { command_id: string }>;
-  async commit(opts?: { wait?: boolean }): Promise<CommitResult | { command_id: string }> {
-    const wait = opts?.wait ?? true;
-    return withCommitRetry(() => this.client.request('POST', `${this.base}/commit`, { wait }, { timeoutMs: LONG_CALL_MS }));
+  commit(opts?: { wait?: boolean; timeoutMs?: number }): Promise<CommitResult | { command_id: string }>;
+  async commit(opts?: { wait?: boolean; timeoutMs?: number }): Promise<CommitResult | { command_id: string }> {
+    const path = `${this.base}/commit`;
+    if (opts?.wait === false) return withCommitRetry(() => this.client.request('POST', path, { wait: false }, { timeoutMs: LONG_CALL_MS }));
+    const deadline = Date.now() + (opts?.timeoutMs ?? COMMIT_WAIT_BUDGET_MS);
+    // A 202 is the commit still running: ask again by its id. A retry after a
+    // commit_failed starts over without one (the server joins any commit
+    // still in flight on this mount, so a resend never doubles the work).
+    return withCommitRetry(async () => {
+      let commandId: string | undefined;
+      for (;;) {
+        const left = deadline - Date.now();
+        if (left <= 0) {
+          throw new PlatinumTimeoutError({ command_id: commandId }, `POST ${path}: the commit is still running after the caller's timeout (command ${commandId}); it continues on the host`);
+        }
+        const waitS = Math.max(1, Math.min(COMMIT_POLL_WAIT_S, Math.floor(left / 1000)));
+        const res = await this.client.request<Response>('POST', path, commandId ? { wait: true, command_id: commandId } : { wait: true },
+          { timeoutMs: LONG_CALL_MS, rawResponse: true, headers: { prefer: `respond-async, wait=${waitS}` } });
+        const body = await res.json() as CommitResult & { command_id?: string };
+        if (res.status !== 202) return body;
+        commandId = body.command_id ?? commandId;
+      }
+    });
   }
 
   /** Commit pending changes, then switch the mount to the latest head.
@@ -1397,10 +1538,12 @@ export class SandboxVolumes {
   /** Mount a volume at `path`. Waits up to 30 s for the mount; a slower one
    *  comes back with `state: 'pending'`. The path travels in the body (the URL
    *  segment is a placeholder), since scoped keys are refused `%` in a path. */
-  async attach(path: string, volume: VolumeMountInput, opts?: { share?: VolumeShareMode; shareFallback?: VolumeShareFallback }): Promise<VolumeMount> {
+  async attach(path: string, volume: VolumeMountInput, opts?: { share?: VolumeShareMode; shareFallback?: VolumeShareFallback; required?: boolean }): Promise<VolumeMount> {
     let m = toMountSpec(volume);
     if (opts?.share !== undefined) m = m.share(opts.share, opts.shareFallback);
-    else if (opts?.shareFallback !== undefined) m = new VolumeMountSpec(m.volume, m.subdirPath, m.isReadOnly, m.shareMode, shareFallback(opts.shareFallback));
+    else if (opts?.shareFallback !== undefined) m = new VolumeMountSpec(m.volume, m.subdirPath, m.isReadOnly, m.shareMode, shareFallback(opts.shareFallback), m.isRequired);
+    // required: false answers 202 with the mount held instead of an error.
+    if (opts?.required === false) m = m.optional();
     const spec = m.toJSON();
     // Safe to send again: the API answers an identical attach with the mount
     // it already made (200), so a 503 or a dropped connection after the

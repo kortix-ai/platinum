@@ -468,6 +468,8 @@ struct Client {
     /// what still arrives on it (keys typed into it before it died,
     /// delivered once the network came back) is not typed.
     superseded: bool,
+    /// Which of its window's connections this is (later ones win).
+    seq: u64,
 }
 
 struct Server {
@@ -660,15 +662,32 @@ impl Server {
                 if p.get(4) != Some(&1) {
                     self.act.input(activity::now());
                 }
-                let window = p.get(13).map(|n| *n as usize).and_then(|n| p.get(14..14 + n)).filter(|w| !w.is_empty()).map(<[u8]>::to_vec);
+                // `<window>.<connection>`: the window's later connection wins,
+                // whichever says hello first (a slow, abandoned one can start
+                // after its replacement and must not take the window over).
+                let id = p.get(13).map(|n| *n as usize).and_then(|n| p.get(14..14 + n)).filter(|w| !w.is_empty()).map(<[u8]>::to_vec);
+                let (window, seq) = match &id {
+                    Some(w) => match w.iter().rposition(|b| *b == b'.') {
+                        Some(k) => (Some(w[..k].to_vec()), std::str::from_utf8(&w[k + 1..]).ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)),
+                        None => (Some(w.clone()), 0),
+                    },
+                    None => (None, 0),
+                };
                 if window.is_some() {
+                    let mut newer_exists = false;
                     for (j, c) in self.clients.iter_mut().enumerate() {
                         if j != i && c.window == window {
-                            c.superseded = true;
+                            if c.seq <= seq {
+                                c.superseded = true;
+                            } else {
+                                newer_exists = true;
+                            }
                         }
                     }
+                    self.clients[i].superseded = newer_exists;
                 }
                 self.clients[i].window = window;
+                self.clients[i].seq = seq;
                 self.welcome(i, &p)
             }
             DATA if self.clients[i].superseded => {}
@@ -720,6 +739,12 @@ impl Server {
                 write_all_fd(self.master, &v);
             }
         }
+    }
+
+    /// The ring's first byte is where a terminal can start reading.
+    #[cfg(test)]
+    fn ring_starts_clean(&self) -> bool {
+        !self.ring_modes.mid_sequence() && self.ring.front().is_none_or(|b| !(0x80..0xc0).contains(b))
     }
 
     /// The terminal modes at stream offset `at` (within the ring).
@@ -976,6 +1001,16 @@ impl Server {
         if over > 0 {
             let gone: Vec<u8> = self.ring.drain(..over).collect();
             self.ring_modes.observe(&gone);
+            // The ring starts where a replay can: never inside an escape
+            // sequence or a UTF-8 character. A replay from the middle of one
+            // printed its tail as text (`53;153;153m`, prod 2026-11-01).
+            while let Some(&b) = self.ring.front() {
+                if !self.ring_modes.mid_sequence() && !(0x80..0xc0).contains(&b) {
+                    break;
+                }
+                self.ring.pop_front();
+                self.ring_modes.observe(&[b]);
+            }
         }
         let f = encode(DATA, data);
         for c in self.clients.iter_mut().filter(|c| c.hello) {
@@ -1018,7 +1053,7 @@ impl Server {
             if fds[0].revents & libc::POLLIN != 0 {
                 while let Ok((s, _)) = self.listener.accept() {
                     let _ = s.set_nonblocking(true);
-                    self.clients.push(Client { s, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+                    self.clients.push(Client { s, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
                 }
             }
             if !shell_done && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
@@ -1428,7 +1463,7 @@ mod tests {
         let (c, _) = UnixStream::pair().unwrap();
         let mut sv = Server::new(listener, -1, 0, d.path().join("c"), activity::Recorder::new(d.path().join("a"), activity::now()));
         sv.broadcast(total_out);
-        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
         let mut hello = vec![0, 80, 0, 24];
         match from {
             Some(f) => {
@@ -1457,7 +1492,7 @@ mod tests {
         sv.broadcast(b"|note|");
         sv.restored = Some(Restored { base, old_total, tail: tail.len() as u64 });
         sv.broadcast(new);
-        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
         let mut hello = vec![0, 80, 0, 24];
         match from {
             Some(f) => {
@@ -1546,6 +1581,27 @@ mod tests {
         }
     }
 
+    /// A ring trimmed past its limit starts at the next sequence (or
+    /// character) boundary: a replay from its start never begins with the
+    /// tail of a color sequence printed as text.
+    #[test]
+    fn the_ring_never_starts_inside_a_sequence_or_a_character() {
+        let d = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(d.path().join("s")).unwrap();
+        let mut sv = Server::new(listener, -1, 0, d.path().join("c"), activity::Recorder::new(d.path().join("a"), activity::now()));
+        sv.front = Some(false);
+        sv.ring_max = 16;
+        // Claude Code's dim grey: `ESC[38;2;153;153;153m`, then text, again and again.
+        for _ in 0..50 {
+            sv.broadcast("\x1b[38;2;153;153;153m·é·".as_bytes());
+            assert!(sv.ring_starts_clean(), "{:?}", String::from_utf8_lossy(&sv.ring.iter().copied().collect::<Vec<_>>()));
+            assert_eq!(sv.oldest() + sv.ring.len() as u64, sv.total);
+        }
+        let ring: Vec<u8> = sv.ring.iter().copied().collect();
+        assert!(ring.first().is_none_or(|b| !(0x80..0xc0).contains(b)), "{ring:?}");
+        assert!(!String::from_utf8_lossy(&ring).contains("53;153"), "{:?}", String::from_utf8_lossy(&ring));
+    }
+
     /// A window that connects again supersedes its older connection: what
     /// still arrives on that one (keys typed before it died, delivered once
     /// the network came back) is never typed, and the connection is dropped.
@@ -1567,13 +1623,21 @@ mod tests {
         };
         for _ in 0..3 {
             let (c, _) = UnixStream::pair().unwrap();
-            sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+            sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
         }
         sv.on_frame(0, HELLO, hello(None, "w1"));
         sv.on_frame(2, HELLO, hello(None, "w2"));
         sv.on_frame(0, DATA, b"a".to_vec());
         sv.on_frame(1, HELLO, hello(Some(0), "w1"));
         assert!(sv.clients[0].superseded && !sv.clients[2].superseded, "only the same window's");
+        // An abandoned earlier connection that only now says hello (its shell
+        // was slow) never takes the window over from its replacement.
+        let (c, _) = UnixStream::pair().unwrap();
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
+        sv.on_frame(1, HELLO, hello(Some(0), "w1.7"));
+        sv.on_frame(3, HELLO, hello(Some(0), "w1.6"));
+        assert!(sv.clients[3].superseded && !sv.clients[1].superseded, "the later connection keeps the window");
+        sv.on_frame(3, DATA, b"stale".to_vec());
         sv.on_frame(0, DATA, b"late".to_vec());
         sv.on_frame(1, DATA, b"b".to_vec());
         sv.on_frame(2, DATA, b"c".to_vec());
@@ -1600,7 +1664,7 @@ mod tests {
         sv.broadcast(b"\x1b[?1003l\x1b[?1049l$ ");
         let start = |sv: &mut Server, from: u64| {
             sv.clients.clear();
-            sv.clients.push(Client { s: c.try_clone().unwrap(), inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+            sv.clients.push(Client { s: c.try_clone().unwrap(), inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
             let mut hello = vec![0, 80, 0, 24, 1];
             hello.extend_from_slice(&from.to_be_bytes());
             sv.welcome(0, &hello);

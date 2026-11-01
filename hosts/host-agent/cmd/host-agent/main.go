@@ -2750,8 +2750,9 @@ func handle(ctx context.Context, c hostCommand) {
 		markSandboxBusy(sbxLabel)
 		defer clearSandboxBusy(sbxLabel)
 		// And against the heartbeat's stale reap while this command builds
-		// the VM (applyStaleList), up to the control plane's deadline for it.
-		if vmLifecycleOps[c.Op] {
+		// the VM or tears it down (applyStaleList), up to the control plane's
+		// deadline for it.
+		if vmLifecycleOps[c.Op] || vmTeardownOps[c.Op] {
 			defer holdBootAgainstStaleReap(sbxLabel, bootHoldUntil(c))()
 		}
 	}
@@ -2944,6 +2945,9 @@ func handle(ctx context.Context, c hostCommand) {
 				// These aren't helped by a relaunch on the same inputs; fail now.
 				break
 			}
+			// The root disk is the guest's from the launch: its report goes
+			// out now, beside the boot, not after it.
+			volReportRootWhileBooting(p.SandboxID)
 			// Templates already present across an agent upgrade never pass through
 			// post-materialize compaction. The first create is the demand signal:
 			// enqueue after its clone so the measured ~4.9 s rewrite never delays
@@ -3124,6 +3128,7 @@ func handle(ctx context.Context, c hostCommand) {
 		_, volGuestAlive := vms[p.SandboxID]
 		vmsMu.Unlock()
 		volFinalCommit(p.SandboxID, volGuestAlive)
+		volHoldForTeardown(p.SandboxID)
 		stopVM(p.SandboxID)
 		if unflushed := volCloseAll(p.SandboxID, true); len(unflushed) > 0 {
 			result = map[string]any{"volUnflushed": unflushed}
@@ -5349,7 +5354,7 @@ func handle(ctx context.Context, c hostCommand) {
 			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) &&
 			!isGuestIPConflictRefusal(errMsg) && !isDataDiskHeadroomDeferral(c.Op, errMsg) &&
 			!isTransientCasGcAbort(c.Op, errMsg) && !isTemplateVolumeRefusal(result) && !isVolumeBusyRefusal(result) &&
-			!isVolumeSubjectGone(c.Op, result) && !isVolumeCallerRefusal(c.Op, result) {
+			!isVolumeSubjectGone(c.Op, result) && !isVolumeCallerRefusal(c.Op, result) && !isOptionalVolumeAttach(c.Op, c.Payload) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
 				kv := map[string]string{"op": c.Op, "commandId": c.ID}
 				if suppressed > 0 {

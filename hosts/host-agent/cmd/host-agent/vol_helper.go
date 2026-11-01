@@ -392,7 +392,12 @@ func volHelperRetryable(err error) bool {
 	if errors.Is(err, vold.ErrClosed) || errors.Is(err, vold.ErrNotFound) {
 		return true
 	}
-	// The daemon died or restarted under the request.
+	return volDaemonDiedUnder(err)
+}
+
+// volDaemonDiedUnder: the daemon died or restarted under the request (its
+// connection was cut, or its socket was gone or not yet served).
+func volDaemonDiedUnder(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
 		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ENOENT)

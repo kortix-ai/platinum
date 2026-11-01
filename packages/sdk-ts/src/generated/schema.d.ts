@@ -212,6 +212,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/billing/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BillingEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/billing/volume-usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BillingVolumeusage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inference/models": {
         parameters: {
             query?: never;
@@ -606,6 +638,22 @@ export interface paths {
         get: operations["getV1VolumesVFilesUpload"];
         put?: never;
         post: operations["postV1VolumesVFilesUpload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{v}/files/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVFilesUsage"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1331,6 +1379,115 @@ export interface components {
                 code?: number | string;
             };
         };
+        /**
+         * @description What the volume meter bills.
+         * @enum {string}
+         */
+        StoredResourceKind: "volume" | "volume_snapshot" | "scratch" | "worker_storage";
+        MountImagePinCommit: {
+            commit_id: string;
+            sub_paths: string[];
+            /** Format: date-time */
+            last_used_at: string;
+            /** Format: date-time */
+            pinned_until: string;
+            logical_bytes: number;
+            /** @description True when retention alone would have expired this commit. */
+            beyond_retention: boolean;
+        };
+        /** @description The stored resource a `volume.storage` event bills: one volume, scratch disk or Worker storage folder over one span inside one UTC day. */
+        BillingEventResource: {
+            kind: components["schemas"]["StoredResourceKind"];
+            /** @description The volume id; the sandbox id for a scratch disk; `<org>/<worker>` for Worker storage. */
+            id: string;
+            /** @description The volume or Worker name when the event was written. */
+            name: string | null;
+            /** @description The region whose meter settled the event. */
+            region: string | null;
+            /** @description The billed bytes over the span: compressed unique bytes for a volume, allocated bytes for a scratch disk, listed bytes for Worker storage. */
+            bytes: number;
+            /** Format: date-time */
+            started_at: string;
+            /** Format: date-time */
+            ended_at: string;
+            /** @description The part of amount_micros taken from the balance. 0 while the org is not enforced. */
+            debited_micros: number;
+        };
+        /** @description One settled charge. Immutable: use `id` as the idempotency key. */
+        BillingEvent: {
+            id: string;
+            /** @description Pass back as `?cursor=` to read the events after this one. */
+            cursor: string;
+            sandbox_id: string | null;
+            /** @description The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`. */
+            event_type: string;
+            /** @description The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind. */
+            size_class: string | null;
+            /** @description Units of size_class. GiB-hours for `volume.storage`. */
+            quantity: number;
+            /** @description µ$ per unit (per GiB-hour for `volume.storage`). */
+            unit_price_micros: number;
+            /** @description The metered charge in µ$. */
+            amount_micros: number;
+            /**
+             * Format: date-time
+             * @description When the charge settled.
+             */
+            ts: string;
+            /** @description Set on `volume.storage` events; null on the others. */
+            resource: components["schemas"]["BillingEventResource"] | null;
+        };
+        BillingEventPage: {
+            events: components["schemas"]["BillingEvent"][];
+            /** @description null when every available event has been read. Events appear 2 minutes after they settle. */
+            next_cursor: string | null;
+        };
+        /** @description What a volume's derived sub_path images keep retained and billed. Each image pins its source commit for 7 days after its last use. */
+        MountImagePins: {
+            mount_images: number;
+            /** @description The stored size of the images themselves. */
+            mount_image_bytes: number;
+            /** @description Commits retention would have expired, kept only by an image. */
+            retained_commits: number;
+            /** @description Logical size of those commits: an upper bound on the bytes they keep billed. */
+            retained_logical_bytes: number;
+            /** Format: date-time */
+            pinned_until: string | null;
+            commits: components["schemas"]["MountImagePinCommit"][];
+        };
+        VolumeUsageKindTotal: {
+            resource_kind: string;
+            gib_hours: number;
+            metered_micros: number;
+            debited_micros: number;
+        };
+        VolumeUsageResource: {
+            resource_kind: components["schemas"]["StoredResourceKind"];
+            resource_id: string;
+            gib_hours: number;
+            /** @description What the meter computed, whether or not anyone was charged. */
+            metered_micros: number;
+            /** @description What was charged. 0 while the org is not enforced. */
+            debited_micros: number;
+            /** @description False when a day was not one run at one size and one price. */
+            uniform: boolean;
+            days: number;
+            /** @description Volumes only. null when no mount image was used in 7 days. */
+            mount_image_pins?: components["schemas"]["MountImagePins"] | null;
+        };
+        /** @description Stored-resource metering (volumes, scratch disks, Worker storage) per UTC day receipts. Metered and debited are separate numbers. */
+        VolumeUsage: {
+            from_day: string | null;
+            to_day: string | null;
+            total_gib_hours: number;
+            total_metered_micros: number;
+            /** @description Taken from the balance. */
+            total_debited_micros: number;
+            /** @description Charged on the receipts, not yet taken from the balance. */
+            total_pending_micros: number;
+            by_kind: components["schemas"]["VolumeUsageKindTotal"][];
+            resources: components["schemas"]["VolumeUsageResource"][];
+        };
         /** @description A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from. */
         Worker: {
             name: string;
@@ -1588,6 +1745,8 @@ export interface components {
             placed_pool?: string | null;
             exposed?: components["schemas"]["ExposedPort"][];
             volume_mounts?: components["schemas"]["VolumeMount"][];
+            /** @description Present only when an optional mount (required: false) has no mount because its volume did not resolve. */
+            volume_mount_failures?: components["schemas"]["VolumeMountFailure"][];
         };
         ExecResponse: {
             result: components["schemas"]["ExecResult"];
@@ -1775,7 +1934,34 @@ export interface components {
             durability?: "commit" | "node" | "peer";
             /** @description The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward. */
             exclusive?: boolean;
+            /** @description false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code. */
+            required?: boolean;
+            /** @description Machine code of the mount's last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume's head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response's volume_mount_failures. */
+            code?: string | null;
+            /** @description When the platform next tries a held "pending" optional mount; null otherwise. */
+            retry_at?: string | null;
+            /** @description How many times the platform has tried a held optional mount again. */
+            attempts?: number;
+            /** @description sub_path_too_large: the size of the folder. */
+            bytes?: number | null;
+            /** @description sub_path_too_large: the largest folder a sub_path mount may take. */
+            max_bytes?: number | null;
             created_at?: string;
+        };
+        /** @description An optional mount (required: false) of a create that has no mount at all, because its volume did not resolve. Only in the create response; the sandbox boots without it. */
+        VolumeMountFailure: {
+            mount_path: string;
+            /** @description The volume as the request named it. */
+            volume: string;
+            subdir?: string;
+            read_only?: boolean;
+            /** @description Always false. */
+            required?: boolean;
+            /** @description Always "failed". */
+            state: string;
+            /** @description volume_not_found or volume_in_other_region. */
+            code: string;
+            error: string;
         };
         VolumeTag: {
             name: string;
@@ -1802,6 +1988,11 @@ export interface components {
              */
             delete_with_sandbox: boolean;
             /**
+             * @description false: the mount never fails the create (or attach). When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume's head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.
+             * @default true
+             */
+            required: boolean;
+            /**
              * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
              * @default private
              * @enum {string}
@@ -1816,6 +2007,89 @@ export interface components {
         ApiError: {
             error: string;
             code: string;
+            /** @description On a refusal of a limit: which one. Stable names: volumes, bytes, stored_bytes, mounts, total_mounts, tags, sub_path_bytes, file_bytes, transfer_bytes. */
+            limit?: string;
+            /** @description On a refusal of a limit: the limit. */
+            max?: number;
+            /** @description On a refusal of a limit: what is held now, when known. */
+            used?: number;
+            /** @description On a refusal of a limit: what the call would add, when known. */
+            requested?: number;
+        };
+        /** @description The limits of one volume. A folder a sandbox mounts by sub_path holds at most sub_path_max_bytes; a write that would take a mounted folder past it is refused 422 sub_path_too_large. */
+        VolumeLimitsOfVolume: {
+            /** @description The filesystem size. A write past it: 403 quota_exceeded, limit "bytes". */
+            size_bytes: number;
+            /** @description Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes". */
+            stored_bytes: number;
+            /** @description The folder-mount cap: the sum of file sizes a sub_path mount may hold. */
+            sub_path_max_bytes: number;
+            /** @description One file, at most. Past it an upload plan answers 413 file_too_large. */
+            max_file_bytes: number;
+            /** @description One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol. */
+            single_put_max_bytes: number;
+        };
+        /** @description Request bytes on the /v1 file API in the control-plane process that answered (scope "process"; counters start at "since"). Writes are admitted against max_inflight_bytes before their body is read; past it 429 transfer_limit_exceeded with Retry-After: 1. */
+        VolumeTransfer: {
+            /** @enum {string} */
+            scope: "process";
+            since: string;
+            /** @description null = no cap. */
+            max_inflight_bytes: number | null;
+            inflight_bytes: number;
+            inflight_requests: number;
+            /** @description Body bytes of writes and upload blocks received. */
+            bytes_in: number;
+            /** @description Declared bytes of file reads sent. */
+            bytes_out: number;
+            requests: number;
+            refused: number;
+            /** @description Organization view only: the per-volume cap. */
+            max_inflight_bytes_per_volume?: number | null;
+        };
+        VolumeDetail: components["schemas"]["Volume"] & {
+            limits: components["schemas"]["VolumeLimitsOfVolume"];
+            usage: {
+                logical_bytes: number;
+                /** @description size_bytes - logical_bytes; the filesystem keeps some of it for metadata. */
+                free_bytes: number;
+                /** @description Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. */
+                stored_bytes: number;
+                file_count: number;
+            };
+            /** @description Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet. */
+            folders: {
+                path: string;
+                bytes: number | null;
+                commit_id?: string | null;
+                measured_at?: string | null;
+                max_bytes: number;
+                mountable: boolean | null;
+            }[];
+            transfer: components["schemas"]["VolumeTransfer"];
+        };
+        /** @description A folder's size at one commit, summed as a sub_path mount counts it (the sizes of its regular files), against the folder-mount cap. */
+        VolumeFolderUsage: {
+            path: string;
+            commit_id: string;
+            /**
+             * @description null: nothing at the path (a sub_path mount of it starts empty).
+             * @enum {string|null}
+             */
+            type: "dir" | "file" | null;
+            /** @description A lower bound when complete is false. */
+            bytes: number;
+            files: number;
+            dirs: number;
+            complete: boolean;
+            /**
+             * @description Why the walk ended early: past the cap, or past 200,000 entries.
+             * @enum {string|null}
+             */
+            stopped: "cap" | "entries" | null;
+            sub_path_max_bytes: number;
+            /** @description Whether a sub_path mount of this folder fits; null when the walk ended at the entry budget under the cap. */
+            mountable: boolean | null;
         };
         /** @description The exact CAS template is resident in the requested public region. No VM is started. */
         TemplatePreparationReady: {
@@ -2309,6 +2583,11 @@ export interface operations {
                     volume: string;
                     read_only?: boolean;
                     subdir?: string;
+                    /**
+                     * @description false: the mount never fails the attach: one that cannot be prepared answers 202 with the mount held. When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume's head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.
+                     * @default true
+                     */
+                    required?: boolean;
                     /** @description Read-only mounts only: a tag or commit id to serve instead of the head. */
                     ref?: string;
                     /** @description The mount path, when {mount} is not one. */
@@ -2562,7 +2841,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Volume"];
+                    "application/json": components["schemas"]["VolumeDetail"];
                 };
             };
             /** @description Unauthorized */
@@ -2995,6 +3274,68 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Health"];
                 };
+            };
+        };
+    };
+    getV1BillingEvents: {
+        parameters: {
+            query?: {
+                cursor?: string;
+                event_type?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BillingEventPage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BillingVolumeusage: {
+        parameters: {
+            query?: {
+                since_ms?: number;
+                until_ms?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -3906,8 +4247,31 @@ export interface operations {
                         max_total_mounts_per_sandbox?: number;
                         /** @description True when a share "node" mount can run node-shared for this organization (node share on and not draining). False: such a mount runs private and counts toward max_mounts_per_sandbox. */
                         node_share?: boolean;
+                        /** @description The older name of sub_path_max_bytes; the same number. */
                         subdir_max_bytes?: number;
                         used_volumes: number;
+                        /** @description Against max_stored_bytes: the live volumes' unique bytes (last sweep) plus open write and upload reservations. */
+                        used_stored_bytes?: number;
+                        /** @description The folder-mount cap: the sum of file sizes one sub_path mount may hold, at most max_bytes_per_volume. A mount of a larger folder: 422 sub_path_too_large. A file-API write that would take a mounted folder past it: the same 422, limit "sub_path_bytes". */
+                        sub_path_max_bytes: number;
+                        /** @description One file, at most (the volume size). An upload plan naming a larger one: 413 file_too_large. */
+                        max_file_bytes: number;
+                        /** @description One PUT files/content body, at most (413 payload_too_large). Larger files use the upload protocol. */
+                        single_put_max_bytes: number;
+                        /** @description The API server's cap on any request body. */
+                        max_request_body_bytes?: number;
+                        upload: {
+                            max_files: number;
+                            max_blocks: number;
+                            block_bytes: number;
+                            /** @description Plans in progress per organization on one gateway; past it 429 rate_limited. */
+                            max_in_progress: number;
+                            /** @description A plan lapses this long after its last block. */
+                            lease_seconds: number;
+                        };
+                        /** @description The file API request rate this organization is held to (429 rate_limited past it). null = none. */
+                        file_requests_per_second?: number | null;
+                        transfer: components["schemas"]["VolumeTransfer"];
                     };
                 };
             };
@@ -4298,6 +4662,47 @@ export interface operations {
             };
         };
     };
+    getV1VolumesVFilesUsage: {
+        parameters: {
+            query?: {
+                path?: string;
+                at?: string;
+            };
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeFolderUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     getV1VolumesVHealth: {
         parameters: {
             query?: {
@@ -4324,7 +4729,7 @@ export interface operations {
                         /** @description The code of the worst reason; null when ok. */
                         reason: string | null;
                         reasons: {
-                            /** @description gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed */
+                            /** @description gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed */
                             code: string;
                             /** @enum {string} */
                             severity: "stuck" | "degraded" | "notice";
@@ -5092,6 +5497,8 @@ export interface operations {
                 "application/json": {
                     /** @default true */
                     wait?: boolean;
+                    /** @description Poll a commit this mount already started (the command_id of its 202) instead of starting one. */
+                    command_id?: string;
                 };
             };
         };
@@ -5113,6 +5520,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         command_id: string;
+                        /** @enum {string} */
+                        state?: "running";
                     };
                 };
             };

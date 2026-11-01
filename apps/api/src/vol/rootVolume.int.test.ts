@@ -302,3 +302,89 @@ dbTest('a stopped sandbox whose root mount reads busy long after the stop is set
   [m] = await pg`SELECT state, generation, host_id FROM volume_mounts WHERE id = ${r.mount}`;
   expect([m.state, m.generation, m.host_id]).toEqual(['pending', 3, hostB]);
 });
+
+/** Poll until the volume is soft-deleted, or give up after `ms`. */
+async function deletedWithin(id: string, ms: number): Promise<boolean> {
+  const until = Date.now() + ms;
+  for (;;) {
+    const [v] = await pg`SELECT deleted_at FROM volumes WHERE id = ${id}`;
+    if (v?.deleted_at) return true;
+    if (Date.now() > until) return false;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+// A fork booted with delete_with_sandbox stayed listed for a reaper pass or
+// more after its sandbox was deleted (minutes). It goes when its last mount
+// ends, whichever way that end arrives.
+dbTest('a deleted sandbox\'s own root volume goes when its mount ends, not at the next reaper pass', async () => {
+  const { onSandboxState, reportMount } = await import('./mounts');
+  // The host's sandbox.delete completion ends the mount.
+  const a = await volume({ root: true });
+  const ra = await rootSandbox(a.id, a.head, hostA, 'mounted', 1, 'stopping');
+  await pg`UPDATE volumes SET attached_to = ${ra.sbx} WHERE id = ${a.id}`;
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${ra.sbx}`;
+  await onSandboxState(ra.sbx, 'deleted');
+  expect(await deletedWithin(a.id, 3000)).toBe(true);
+
+  // The host's close report ends it first (the sandbox is already marked
+  // deleted by the DELETE), before the completion lands.
+  const b = await volume({ root: true });
+  const rb = await rootSandbox(b.id, b.head, hostA, 'unmounting', 1, 'stopping');
+  await pg`UPDATE volumes SET attached_to = ${rb.sbx} WHERE id = ${b.id}`;
+  await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${rb.sbx}`;
+  expect(await reportMount(hostA, rb.mount, { state: 'unmounted', generation: 1 })).toBe(true);
+  expect(await deletedWithin(b.id, 3000)).toBe(true);
+
+  // A volume the deleted sandbox only mounted (not its own) stays.
+  const shared = await volume();
+  const sm = newMountId();
+  const rc = await rootSandbox((await volume({ root: true })).id, a.head, hostA, 'mounted', 1, 'stopping');
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${sm}, ${shared.id}, ${orgId}, ${rc.sbx}, ${hostA}, '/data', '', false, 1, ${shared.head}, ${shared.head}, 'unmounting')`;
+  await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${rc.sbx}`;
+  expect(await reportMount(hostA, sm, { state: 'unmounted', generation: 1 })).toBe(true);
+  expect(await deletedWithin(shared.id, 500)).toBe(false);
+});
+
+// The create's single-writer checks are pipelined as one batch. A drizzle
+// query runs again on every .then(), so a check that was sent with .catch()
+// and then awaited went out a second (and third) time, alone, inside the
+// create's transaction while it held the org's spawn lock.
+dbTest('the single-writer checks send each statement once', async () => {
+  const { assertSingleWriter } = await import('./rootVolume');
+  const { db } = await import('../db/client');
+  const root = await volume({ root: true });
+  const ro = await volume();
+  const rw = await volume();
+  const sbx = await makeSandbox(pg, { orgId, templateId, hostId: hostA }, { state: 'provisioning' });
+  sandboxesMade.push(sbx);
+  const rows: Array<[string, string, boolean]> = [[root.id, '/', false], [ro.id, '/data', true], [rw.id, '/work', false]];
+  for (const [vid, path, readOnly] of rows) {
+    const head = vid === root.id ? root.head : vid === ro.id ? ro.head : rw.head;
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, base_commit_id, mounted_commit_id, state)
+             VALUES (${newMountId()}, ${vid}, ${orgId}, ${sbx}, ${hostA}, ${path}, '', ${readOnly}, 1, ${head}, ${head}, 'pending')`;
+  }
+  const prepared = rows.map(([id, mountPath, readOnly]) => ({
+    vol: { id, name: id.toLowerCase(), deleteWithSandbox: false }, mountPath, readOnly, subPath: '',
+    commit: { commitId: '' }, baseCommitId: '', ...(mountPath === '/' ? { ownedRoot: false } : {}),
+  })) as any[];
+  let runs = 0;
+  await db.transaction(async (tx: any) => {
+    const counted = new Proxy(tx, {
+      get(t, p, r) {
+        if (p !== 'execute') return Reflect.get(t, p, r);
+        return (q: unknown) => {
+          const raw = t.execute(q);
+          const run = raw.execute;
+          raw.execute = (...args: unknown[]) => { runs++; return run.apply(raw, args); };
+          return raw;
+        };
+      },
+    });
+    await assertSingleWriter(counted, prepared, sbx);
+  });
+  // Three advisory locks, the root volume's row lock, and per volume its
+  // deleted_at and its live mounts: ten statements, each run once.
+  expect(runs).toBe(10);
+});

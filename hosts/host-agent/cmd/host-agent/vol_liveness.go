@@ -3,6 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,7 +20,8 @@ import (
 //   - a daemon that answers /v1/version (which takes no lock) is alive, and
 //     is kept while its stats calls fail, for at most volStatsFailMax;
 //   - one that answers nothing is kept while its process moves disk bytes,
-//     for at most volUnansweredMax;
+//     for at most volUnansweredMax, and while one of its threads waits in the
+//     kernel (state D), for at most volStatsFailMax;
 //   - a mount whose state stays locked past volMountLockedMax is wedged
 //     (stats reports it stale that long): the daemon is restarted, and
 //     recovery reloads the mount.
@@ -45,6 +51,51 @@ var volDaemonWork = func(pids []int) (work uint64, ok bool) {
 		}
 	}
 	return work, ok
+}
+
+// volDaemonInKernel names the daemon's threads in uninterruptible sleep
+// (state D) and where they wait (wchan), "" when none is. Such a thread waits
+// on the kernel (the disk, writeback, reclaim), and a Go thread that faults
+// on a page there holds up the whole process at its next stop-the-world, so
+// even /v1/version goes unanswered while it moves no byte. A restart would
+// not help that daemon: the new one waits on the same disk, and every mount
+// on the host loses its device for the restart (2026-11-01, a rig host at 98%
+// IO pressure: a daemon that answered nothing and moved no byte for 20 s was
+// killed, and a sandbox create's open went with it). stat and wchan are
+// served without the target's mmap_lock (procread.go). A var so tests can
+// describe a process.
+var volDaemonInKernel = func(pids []int) string {
+	n := 0
+	waits := map[string]int{}
+	for _, pid := range pids {
+		dir := filepath.Join("/proc", strconv.Itoa(pid), "task")
+		tasks, _ := os.ReadDir(dir)
+		for _, t := range tasks {
+			b, err := os.ReadFile(filepath.Join(dir, t.Name(), "stat"))
+			if err != nil {
+				continue
+			}
+			if st, _, ok := parseProcStat(string(b)); !ok || st != 'D' {
+				continue
+			}
+			n++
+			w, _ := os.ReadFile(filepath.Join(dir, t.Name(), "wchan"))
+			if s := strings.TrimSpace(string(w)); s != "" && s != "0" {
+				waits[s]++
+			} else {
+				waits["?"]++
+			}
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(waits))
+	for w, c := range waits {
+		names = append(names, fmt.Sprintf("%s x%d", w, c))
+	}
+	sort.Strings(names)
+	return fmt.Sprintf("%d of its threads wait in the kernel (%s)", n, strings.Join(names, ", "))
 }
 
 // volVersionProbe asks the daemon /v1/version. A var for tests.
@@ -108,15 +159,23 @@ func (l *volLiveness) keepSlow(now time.Time) (bool, string) {
 
 // keepUnanswered decides about a daemon that answered nothing: keep it while
 // its process moves disk bytes (before to after), for at most
-// volUnansweredMax. A measurement gap keeps it too (bounded the same way):
-// no restart is decided on a number that was not read.
-func (l *volLiveness) keepUnanswered(now time.Time, before uint64, beforeOK bool, after uint64, afterOK bool) (bool, string) {
+// volUnansweredMax, or while inKernel names threads of it waiting in the
+// kernel (volDaemonInKernel), for at most volStatsFailMax. A measurement gap
+// keeps it too (bounded by volUnansweredMax): no restart is decided on a
+// number that was not read.
+func (l *volLiveness) keepUnanswered(now time.Time, before uint64, beforeOK bool, after uint64, afterOK bool, inKernel string) (bool, string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.unansweredSince.IsZero() {
 		l.unansweredSince = now
 	}
 	silent := now.Sub(l.unansweredSince)
+	if inKernel != "" {
+		if silent >= volStatsFailMax {
+			return false, fmt.Sprintf("no answer for %s, %s", silent.Round(time.Second), inKernel)
+		}
+		return true, fmt.Sprintf("%s (silent %s)", inKernel, silent.Round(time.Second))
+	}
 	if silent >= volUnansweredMax {
 		return false, fmt.Sprintf("no answer for %s", silent.Round(time.Second))
 	}
@@ -126,7 +185,11 @@ func (l *volLiveness) keepUnanswered(now time.Time, before uint64, beforeOK bool
 	if after != before {
 		return true, fmt.Sprintf("its process moves disk bytes (silent %s)", silent.Round(time.Second))
 	}
-	return false, fmt.Sprintf("no answer and no disk work for %s", silent.Round(time.Second))
+	since := silent
+	if !l.statsFailSince.IsZero() {
+		since = max(since, now.Sub(l.statsFailSince))
+	}
+	return false, fmt.Sprintf("no answer, no disk work and no thread waiting in the kernel for %s", since.Round(time.Second))
 }
 
 // volJudgeSlowStats decides, after the daemon failed its stats calls, whether
@@ -149,7 +212,7 @@ func volJudgeSlowStats(ctx context.Context, c *vold.Client, pid int) (restart bo
 	}
 	work, ok := volDaemonWork(pids)
 	now := time.Now()
-	keep, why := volLive.keepUnanswered(now, base, baseOK, work, ok)
+	keep, why := volLive.keepUnanswered(now, base, baseOK, work, ok, volDaemonInKernel(pids))
 	volLive.failing(now, work, ok) // the next judgement compares with now
 	if keep {
 		return false, fmt.Sprintf("/v1/version: %v, but %s", err, why)

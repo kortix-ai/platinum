@@ -36,6 +36,8 @@ import { noteSampleCycle } from './billingSamplerCounters';
 import { sampleVolumeBilling } from './volumeMetering';
 import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
 import { sampleSnapshotBilling } from './snapshotMetering';
+import { measureWorkerStorage, WORKER_STORAGE_MEASURE_MS } from './workerStorageMeter';
+import { rollupHostCommandCosts } from './internalCosts';
 import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
 export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
@@ -112,6 +114,9 @@ export function startSpendLimitRefresher(
 
 const METER_SWEEP_MS = 10 * 60_000;
 let lastMeterSweepAt = 0;
+let lastInternalCostsAt = 0;
+let lastWorkerStorageAt = 0;
+let workerStorageRunning = false;
 
 export function startBillingSampler(): void {
   if (started) return;
@@ -172,6 +177,23 @@ export function startBillingSampler(): void {
           try { await pruneEgressMetering(); } catch (e: any) { console.warn(`[billing] egress-prune err: ${e.message}`); }
           try { await sampleSnapshotBilling(); } catch (e: any) { console.warn(`[billing] snapshot-metering err: ${e.message}`); }
         }
+        // Worker object storage: listing the bucket can take minutes, so it
+        // runs beside the loop, one at a time. Each measurement bills from its
+        // own time on (workerStorageMeter.ts).
+        if (!workerStorageRunning && Date.now() - lastWorkerStorageAt >= WORKER_STORAGE_MEASURE_MS) {
+          lastWorkerStorageAt = Date.now();
+          workerStorageRunning = true;
+          void measureWorkerStorage()
+            .then((r) => console.log(`[billing] worker storage measured: orgs=${r.orgs} folders=${r.folders} bytes=${r.bytes} gone=${r.gone} failed=${r.failedOrgs.length}${r.skipped ? ` skipped=${r.skipped}` : ''}`))
+            .catch((e: any) => console.warn(`[billing] worker-storage-metering err: ${e?.message ?? e}`))
+            .finally(() => { workerStorageRunning = false; });
+        }
+      }
+      // Absorbed work per org (internalCosts.ts): not metering, so it runs in
+      // every billing mode.
+      if (Date.now() - lastInternalCostsAt >= METER_SWEEP_MS) {
+        lastInternalCostsAt = Date.now();
+        try { await rollupHostCommandCosts(); } catch (e: any) { console.warn(`[billing] internal-costs err: ${e.message}`); }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       // Everything below is ACCOUNT work on global tables — top-ups, spend

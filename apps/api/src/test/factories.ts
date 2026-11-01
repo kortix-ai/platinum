@@ -165,6 +165,10 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   await pg`DELETE FROM billing_settlement_claims WHERE org_id = ${orgId}`;
   await pg`DELETE FROM credit_ledger            WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_events           WHERE org_id = ${orgId}`;
+  // No foreign key (migration 0165), so these never block the org DELETE; cleared
+  // so a suite's fixture leaves nothing behind in the shared database.
+  await pg`DELETE FROM volume_billing_events    WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM org_internal_costs       WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_notifications    WHERE org_id = ${orgId}`;
   await pg`DELETE FROM topup_attempts           WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_payment_methods  WHERE org_id = ${orgId}`;
