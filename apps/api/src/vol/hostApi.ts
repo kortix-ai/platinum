@@ -103,6 +103,9 @@ const CommitBody = IntentBody.extend({
   // Every change is a copy another mount made (vold IndexResult.ForeignOnly):
   // a side commit needs no merge.
   foreignOnly: z.boolean().optional(),
+  // The commit's file index is its base's (vold IndexResult.Unchanged): only
+  // filesystem metadata moved, and a merge of it would change nothing.
+  unchanged: z.boolean().optional(),
 });
 const ReportBody = z.object({
   // lost: the host restarted and dropped the mount's uncommitted data.
@@ -357,6 +360,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
       pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
       generation: b.generation ?? null, foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
+      unchanged: b.unchanged === true && auth.kind === 'mount',
     }), SUBMIT_RETRY));
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;

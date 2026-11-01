@@ -1712,8 +1712,13 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, Generation: st.Generation,
 		BaseCommitID: st.BaseCommitID, SubPath: st.SubPath, ImageSha: imageSha, IndexSha: indexSha,
 		SizeBytes: newMap.SizeBytes, LogicalBytes: logical, FileCount: files, Meta: meta,
-		// A removal the commit carries is this mount's own change.
-		ForeignOnly:  idx.ForeignOnly && st.SubPath == "" && len(idx.Removed) == 0,
+		// A removal the commit carries is this mount's own change. A sub_path
+		// mount's copies are judged the same way: its index and its copy
+		// records both name paths under the mount, and a merge of a copy
+		// (head's vid) or of head's own removal changes nothing but can
+		// undo what head did since.
+		ForeignOnly:  idx.ForeignOnly && len(idx.Removed) == 0,
+		Unchanged:    unchangedIndex(idxErr, indexPending, e.carrier, indexSha, st.BaseRef.IndexSha, idx),
 		IndexPending: indexPending,
 	}
 	// Fast ack: the blocks acknowledged on L1 and the L2 are recorded in one
@@ -1894,6 +1899,17 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		}
 	}
 	return res, nil
+}
+
+// unchangedIndex reports whether a commit's file index is its base's: built
+// (or the base's own, for an image identical to it), with no placed copy
+// missing, and either the same bytes or an empty delta (IndexResult.Unchanged).
+// A commit without its index, or a carrier, never is.
+func unchangedIndex(idxErr error, indexPending, carrier bool, indexSha, baseIndexSha string, idx IndexResult) bool {
+	if idxErr != nil || indexPending || carrier || indexSha == "" || baseIndexSha == "" || len(idx.Removed) > 0 {
+		return false
+	}
+	return indexSha == baseIndexSha || idx.Unchanged
 }
 
 // superseded lists the blocks of old that a commit's dirty blocks replaced

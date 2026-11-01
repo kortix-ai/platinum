@@ -147,6 +147,14 @@ export type SubmitArgs = {
    * it, and nothing is dispatched.
    */
   foreignOnly?: boolean;
+  /**
+   * The commit's file index is its base's: every path is as the base has it,
+   * and what moved is filesystem metadata alone (a mount or an unmount
+   * rewrites ext4's superblock and journal). A merge of it would change
+   * nothing, so a side commit is recorded with its job already done, like a
+   * foreign-only one; on the head's fast path it goes on the head as before.
+   */
+  unchanged?: boolean;
   hostId?: string | null;
   /** The mount generation the writing host holds (root volumes are fenced on it). */
   generation?: number | null;
@@ -528,6 +536,8 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   let clamped: { declared: string; used: string } | null = null;
   let droppedCopies = 0;
   let foreignOnly = args.foreignOnly === true && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
+  // A commit that carries removed copies has a change its image cannot show.
+  const unchanged = args.unchanged === true && removedCopiesOf(args.stats).length === 0;
   const result: SubmitResult = await db.transaction(async (tx: Tx) => {
     clamped = null; droppedCopies = 0; // a retried transaction decides again
     // NO KEY UPDATE, not UPDATE: it still serializes every head mover, but
@@ -650,7 +660,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
         ...common, seq: null, onHead: false, kind: args.sideKind ?? 'side', parentId: null,
       }).returning();
       const jobId = newMergeJobId();
-      const settled = foreignOnly && subPath === '';
+      const settled = foreignOnly || unchanged;
       writes.push(tx.insert(volumeMergeJobs).values({
         id: jobId, volumeId: vol.id, sideCommitId: args.commitId, subPath,
         ...(settled ? { state: 'done', resultCommitId: vol.headCommitId, finishedAt: now } : {}),
@@ -693,7 +703,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   // merge lands (completeMerge schedules the syncs then).
   if (result.outcome === 'fast') void scheduleDriveSync(args.volumeId);
   if (args.mountId) notifyVol(mountKey(args.mountId));
-  if (result.outcome === 'queued' && !(foreignOnly && subPath === '')) void dispatchMerge(args.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${args.volumeId}: ${e?.message ?? e}`));
+  if (result.outcome === 'queued' && !foreignOnly && !unchanged) void dispatchMerge(args.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${args.volumeId}: ${e?.message ?? e}`));
   return result;
 }
 

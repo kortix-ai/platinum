@@ -246,6 +246,7 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	if base != nil && len(r.Adopt) > 0 {
 		res.ForeignOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt)
 	}
+	res.Unchanged = base != nil && len(ops) == 0 && len(removed) == 0
 	if r.Files {
 		res.Files = volChangedFiles(ops)
 	}
