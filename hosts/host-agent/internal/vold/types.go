@@ -591,6 +591,12 @@ type AdoptEntry struct {
 	// so size and mtime alone could also describe a file the guest wrote
 	// over it and dated back (a restore, rsync -t).
 	Ino uint64 `json:"ino,omitempty"`
+	// CtimeNs, when set, must match too: the copy's ctime once it is in
+	// place (the rename moves it, so it is learned after: see Mount.Placed).
+	// A guest that writes over the copy in place and dates it back (cp -p,
+	// rsync --inplace -t) keeps its size, mtime and inode; not its ctime.
+	// 0: unknown, matched without.
+	CtimeNs int64 `json:"ctimeNs,omitempty"`
 	// Dir: a directory the sync made, matched by Ino alone.
 	Dir bool `json:"dir,omitempty"`
 	// Pending: recorded before the sync made the directory or link, so a
