@@ -1346,7 +1346,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		// Only ever a VM that is down (freezeSwitch): the replay becomes part
 		// of the base once this commit lands.
 		pin := &layerSet{frozen: []*epoch{e}, base: base}
-		sc, serr := NewScratch(view{ls: pin, br: m}, replayPath(m.dir, e.id), MaxReplayBytes)
+		sc, serr := NewScratch(view{ls: pin, br: commitReader{m}}, replayPath(m.dir, e.id), MaxReplayBytes)
 		if serr != nil {
 			return failIntent(fmt.Errorf("journal replay: %w", serr))
 		}
@@ -1562,7 +1562,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			err := safely(func() error {
 				var berr error
 				idx, berr = m.d.cfg.Index.Build(hctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
-					Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
+					Base: st.BaseRef, Image: view{ls: pin, br: commitReader{m}}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
 					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked})
 				return berr
 			})
