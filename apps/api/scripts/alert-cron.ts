@@ -404,6 +404,10 @@ export interface Metrics {
   volMergeBacklogAgeSec: number;
   /** Seconds since the block sweep (billing + reclaim) last completed, 0 while no volume is old enough to need it. */
   volSweepStaleSec: number;
+  /** Seconds since the block sweep last made progress (a root walked, a shard listed or finished, a run completed). */
+  volSweepStallSec: number;
+  /** Live v1 volumes: what one block sweep run has to cover. */
+  volSweepVolumes: number;
   /** Commits whose commit.json has not reached S3 after 10 minutes. */
   volCommitJsonLag: number;
   /** Orgs whose last block sweep aborted: nothing reclaimed or billed for them. */
@@ -1570,6 +1574,16 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
                           (SELECT (value->>'lastSuccessAt')::bigint / 1000.0 FROM region_state WHERE key = 'vol.gc.block_sweep')))::bigint,
                         ${cfg.volSweepStaleHours} * 3600 * 10)
               END)::int AS n`],
+    // The run's last progress: the heartbeat the running sweep writes
+    // (progressAt, from its lease renewals), each org's saved shards, and the
+    // last completed run. Nothing at all: as stale as the run itself.
+    ['volSweepStallSec', sql`
+      SELECT COALESCE(EXTRACT(EPOCH FROM now() - GREATEST(
+               (SELECT to_timestamp((value->>'progressAt')::bigint / 1000.0) FROM region_state WHERE key = 'vol.gc.block_sweep'),
+               (SELECT to_timestamp((value->>'lastSuccessAt')::bigint / 1000.0) FROM region_state WHERE key = 'vol.gc.block_sweep'),
+               (SELECT max(updated_at) FROM region_state WHERE key LIKE 'vol.gc.block_sweep.org.%'))),
+             ${cfg.volSweepStaleHours} * 3600 * 10)::bigint::int AS n`],
+    ['volSweepVolumes', sql`SELECT count(*)::int AS n FROM volumes WHERE driver = 'vold' AND deleted_at IS NULL`],
     ['volCommitJsonLag', sql`SELECT count(*)::int AS n FROM volume_commits
         WHERE s3_written = false AND created_at < now() - interval '10 minutes'`],
     ['volSweepAborted', sql`SELECT COALESCE((SELECT (value->>'abortedCount')::int FROM region_state
@@ -1648,7 +1662,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1819,6 +1833,36 @@ export async function trackGuestDiskFull(sql: postgres.Sql, cfg: Config, nowMs: 
     console.error('[alert-cron] guest disk check failed:', (e as any)?.message ?? e);
     return { count: 0, detail: '', ids: [] };
   }
+}
+
+/** Live volumes one PT_ALERT_VOL_SWEEP_STALE_HOURS window covers: each further block of them adds a window to the ceiling. */
+export const VOL_SWEEP_VOLUMES_PER_WINDOW = 5000;
+
+/**
+ * Why vol_sweep_stale pages, or null. Two conditions, both past
+ * PT_ALERT_VOL_SWEEP_STALE_HOURS (H, 36) without a completed run:
+ *
+ *  - stuck: no progress for H/6 (6 h). The sweep beats region_state while it
+ *    works (every root walked, every 1000 objects listed, every shard
+ *    finished), so this is a sweep that is not running at all, or one wedged
+ *    in a single step.
+ *  - too slow: no completed run for H x ceil(live v1 volumes / 5000). One run
+ *    covers every org in turn, so it is longer the more volumes there are; a
+ *    run that keeps advancing but restarts (a restart redoes the walk) or
+ *    crawls is caught here. 13.8k volumes (prod 2026-10-31): 108 h.
+ *
+ * A big fleet's run that is advancing takes longer than H and stays quiet
+ * until the ceiling (2026-10-31: paged at 71 h on a run still finishing shards).
+ */
+export function volSweepVerdict(m: Pick<Metrics, 'volSweepStaleSec' | 'volSweepStallSec' | 'volSweepVolumes'>, cfg: Pick<Config, 'volSweepStaleHours'>): string | null {
+  const base = cfg.volSweepStaleHours * 3600;
+  if (!(m.volSweepStaleSec > base)) return null;
+  const stall = base / 6;
+  if (Number(m.volSweepStallSec) > stall) return `has made no progress for ${Math.round(m.volSweepStallSec / 3600)}h (stuck past ${Math.round(stall / 3600)}h)`;
+  const windows = Math.max(1, Math.ceil((Number(m.volSweepVolumes) || 0) / VOL_SWEEP_VOLUMES_PER_WINDOW));
+  const ceiling = base * windows;
+  if (m.volSweepStaleSec > ceiling) return `is past its ${Math.round(ceiling / 3600)}h ceiling for ${m.volSweepVolumes} live volumes though still advancing (restarting or too slow)`;
+  return null;
 }
 
 export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = ''): Alert[] {
@@ -2128,10 +2172,12 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
     alerts.push({ key: 'vol_merge_backlog', severity: 'warning', count: Math.round(m.volMergeBacklogAgeSec / 60),
       message: `a volume's merges have made no progress for ${Math.round(m.volMergeBacklogAgeSec / 60)}m: writers on that volume do not see each other's commits. `
         + `A lost gateway host is reassigned within a minute, so this is a batch failing and backing off (volume_merge_jobs.error) or no healthy vol-capable host` });
-  if (m.volSweepStaleSec > cfg.volSweepStaleHours * 3600)
+  const sweep = volSweepVerdict(m, cfg);
+  if (sweep)
     alerts.push({ key: 'vol_sweep_stale', severity: 'warning', count: Math.round(m.volSweepStaleSec / 3600),
-      message: `the volume block sweep has not completed for ${Math.round(m.volSweepStaleSec / 3600)}h: volume unique_bytes (the bill) is stale and `
-        + `deleted data is not reclaimed. Check the CP leader's '[vol-gc]' log lines and region_state 'vol.gc.block_sweep'` });
+      message: `the volume block sweep has not completed for ${Math.round(m.volSweepStaleSec / 3600)}h and ${sweep}: volume unique_bytes `
+        + `(the bill) is stale and deleted data is not reclaimed. Check 'journalctl -u platinum-vol-sweep' on the CP box (or the CP's `
+        + `'[vol-gc]' lines where the unit is not installed) and region_state 'vol.gc.block_sweep%'` });
   if (m.volCommitJsonLag > 0)
     alerts.push({ key: 'vol_commit_json_lag', severity: 'warning', count: m.volCommitJsonLag,
       message: `${m.volCommitJsonLag} volume commit(s) have no commit.json in S3 after 10 minutes: the bucket alone cannot rebuild those heads. `

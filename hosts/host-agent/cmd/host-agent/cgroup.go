@@ -235,16 +235,8 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 // PT_CH_UID_PER_VM; nil otherwise). chPerVMPrepareLaunch has already handed
 // that uid its jail and inputs.
 func launchCHAs(sandboxID string, cpu, ramMb int, chArgs []string, id *chVMIdentity) *exec.Cmd {
-	// With PT_CH_UID, CH opens its jail as the dedicated user: give it the jail
-	// first (rootfs, stop-snap, sockets, volume nodes, clone symlinks). Re-asserted
-	// every launch, so a jail that came from another host or from S3 with foreign
-	// uid numbers is corrected before CH touches it. A no-op when the flag is unset.
 	if id == nil {
-		chownJailForCH(jailDirFor(sandboxID))
-		// The scratch disk is outside the jail and kept across stops.
-		if err := chScratchForLaunch(sandboxID, chArgs); err != nil {
-			log.Printf("[scratch] %s: hand to the CH user: %v", sandboxID, err)
-		}
+		prepJailForCH(sandboxID, chArgs)
 	}
 	// chBinary, or chBinary behind the PT_CH_PRIVDROP setpriv drop (ch_privdrop.go).
 	exe := chExecArgvAs(chArgs, id)
@@ -258,6 +250,24 @@ func launchCHAs(sandboxID string, cpu, ramMb int, chArgs []string, id *chVMIdent
 		cmd.Env = sandboxChildProcessEnv()
 		return cmd
 	}
+	return scopedCmd(sandboxID, cpu, ramMb, append(exe, chArgs...))
+}
+
+// prepJailForCH hands a VM's jail and scratch disk to the CH user. With
+// PT_CH_UID, CH opens its jail as the dedicated user: give it the jail first
+// (rootfs, stop-snap, sockets, volume nodes, clone symlinks). Re-asserted every
+// launch, so a jail that came from another host or from S3 with foreign uid
+// numbers is corrected before CH touches it. A no-op when the flag is unset.
+func prepJailForCH(sandboxID string, chArgs []string) {
+	chownJailForCH(jailDirFor(sandboxID))
+	// The scratch disk is outside the jail and kept across stops.
+	if err := chScratchForLaunch(sandboxID, chArgs); err != nil {
+		log.Printf("[scratch] %s: hand to the CH user: %v", sandboxID, err)
+	}
+}
+
+// scopedCmd is the systemd-run launcher that runs argv in the VM's own scope.
+func scopedCmd(sandboxID string, cpu, ramMb int, argv []string) *exec.Cmd {
 	weight := cpu * 100
 	if weight < 100 {
 		weight = 100
@@ -286,9 +296,7 @@ func launchCHAs(sandboxID string, cpu, ramMb int, chArgs []string, id *chVMIdent
 	// systemd-run banner for forensics. Names are unique per process so
 	// systemd never tries to reuse one in its deactivation window.
 	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
-	wrap := append(append(vmScopeArgs(unitName, cpu, ramMb), "--"), exe...)
-	args := append(wrap, chArgs...)
-	cmd := exec.Command("systemd-run", args...)
+	cmd := exec.Command("systemd-run", append(append(vmScopeArgs(unitName, cpu, ramMb), "--"), argv...)...)
 	cmd.Env = sandboxChildProcessEnv()
 	return cmd
 }

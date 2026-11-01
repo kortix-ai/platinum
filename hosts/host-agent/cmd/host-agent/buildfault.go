@@ -208,13 +208,15 @@ func isVolumeBusyRefusal(result any) bool {
 	return ok && r["code"] == "volume_busy"
 }
 
-// volCallerRefusalCodes: guest refusals of the mount path the caller chose.
-// The CP answers the caller 409/400 naming the path and files the failure
-// benign; nothing on the host is broken, so it does not page.
+// volCallerRefusalCodes: guest refusals of the mount path the caller chose,
+// and a sub_path folder too large to mount. The CP answers the caller
+// 409/400/422 and files the failure benign; nothing on the host is broken,
+// so it does not page.
 var volCallerRefusalCodes = map[string]bool{
 	"mount_path_in_use":        true,
 	"mount_path_not_directory": true,
 	"mount_path_invalid":       true,
+	"sub_path_too_large":       true,
 }
 
 // isVolumeCallerRefusal: a volume op refused with a caller-validation code.

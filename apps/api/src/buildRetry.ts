@@ -412,10 +412,13 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // sits there, it is a file, or it is not a usable path). The caller gets a
   // 409/400 naming the path; prod 2026-10-09 21:36 paged on one of these.
   //
+  // sub_path_too_large: the folder a sub_path mount asked for is over the
+  // cap; the mount gets a 422 with the size and the cap in it.
+  //
   // Narrow on purpose: only these codes, only on volume ops. commit_failed and
   // anything else a volume op reports is still a real failure.
   if (op.startsWith('volume.')
-    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid)\b/.test(msg)) return true;
+    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid|sub_path_too_large)\b/.test(msg)) return true;
 
   // The same refusal at create time: a sandbox created WITH a volume on such a
   // template fails its create, and that one refusal was filed twice as paging

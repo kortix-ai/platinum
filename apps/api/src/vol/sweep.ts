@@ -109,6 +109,8 @@ export interface SweepIO {
 /** What survives a restart: the run's clock, which shards are done, and the bill so far. */
 export type SweepProgress = {
   now: number;
+  /** When a shard last finished (epoch ms): the resume window counts from here. Absent on progress saved before it was kept. */
+  savedAt?: number;
   shards: number;
   done: number[];
   bill: Record<string, number>;
@@ -131,7 +133,7 @@ export type SweepOpts = {
   parallel?: number;
   /** Volumes reached at once. */
   volumeParallel?: number;
-  /** Resume a run whose progress is younger than this. */
+  /** Resume a run that finished a shard this recently (and started within MAX_RUN_AGE_MS). */
   resumeMs?: number;
   /** Called as the sweep makes progress, and before each batch of deletes: throws (a lost lease) to stop it. */
   alive?: () => void;
@@ -170,13 +172,22 @@ export type SweepOutcome = SweepCounters & {
 export const DEFAULT_SHARDS = 256;
 export const DEFAULT_SHARDS_PER_PASS = 16;
 /**
- * A run's progress is resumed this long after it started. A big org's run is
- * many calls of ORG_SLICE_MS (gc.ts) across runs a deploy may cut short, and
- * it must not start over before it can finish. The resumed clock only makes
- * it more careful: a candidate must be older than the trash window before
- * that clock, and a trash object a full window older than it.
+ * A run's progress is resumed while it is advancing: this long after its last
+ * finished shard. A big org's run is many calls of ORG_SLICE_MS (gc.ts) across
+ * runs a deploy may cut short, and it must not start over before it can
+ * finish. Counted from the run's start, a 9,841-volume org's run passed the
+ * window while still finishing shards and was discarded at 80 of 256 (prod
+ * 2026-10-30). The resumed clock only makes it more careful: a candidate must
+ * be older than the trash window before that clock, and a trash object a full
+ * window older than it.
  */
 export const DEFAULT_RESUME_MS = 72 * 3_600_000;
+/**
+ * However it advances, a run older than this starts over: its finished
+ * shards' bill and its clock are that old, and the bill it records is the
+ * org's measurement as of that clock.
+ */
+export const MAX_RUN_AGE_MS = 7 * 24 * 3_600_000;
 const DEFAULT_MAP_CACHE_SHAS = 524_288;
 const KINDS: ObjKind[] = ['blocks', 'maps', 'idx'];
 const CHUNK_KINDS: ObjKind[] = ['recipes', 'packs'];
@@ -718,6 +729,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const kinds = (await io.chunked?.()) ? [...KINDS, ...CHUNK_KINDS] : KINDS;
   const alive = opts.alive ?? (() => {});
 
+  // On the caller's clock: `now` plus the time this call has taken.
+  const callStart = Date.now();
   // Resume an unfinished run at its own clock: judged by a later `now`, the
   // shards it already did and the ones it has left would disagree.
   let now = opts.now;
@@ -727,7 +740,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let resumed = false;
   if (!opts.dryRun) {
     const p = await io.loadProgress();
-    if (p && p.shards === nShards && opts.now - p.now < (opts.resumeMs ?? DEFAULT_RESUME_MS) && p.now <= opts.now) {
+    if (p && p.shards === nShards && opts.now - (p.savedAt ?? p.now) < (opts.resumeMs ?? DEFAULT_RESUME_MS)
+        && opts.now - p.now < MAX_RUN_AGE_MS && p.now <= opts.now) {
       now = p.now;
       counters = { ...zero(), ...p.counters };
       for (const i of p.done) done.add(i);
@@ -743,7 +757,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let unsaved: unknown = null;
   const save = () => {
     if (opts.dryRun) return saving;
-    const snap: SweepProgress = { now, shards: nShards, done: [...done].sort((a, b) => a - b), bill: Object.fromEntries(bill), counters: { ...counters } };
+    const snap: SweepProgress = { now, savedAt: opts.now + (Date.now() - callStart), shards: nShards, done: [...done].sort((a, b) => a - b), bill: Object.fromEntries(bill), counters: { ...counters } };
     saving = saving.then(() => io.saveProgress(snap)).then(() => { unsaved = null; }, (e) => { unsaved = e; });
     return saving;
   };
