@@ -112,8 +112,22 @@ mapfile -t rotated < <(find /var/log -xdev -type f \( -name '*.gz' -o -regex '.*
 if act && [ "${#rotated[@]}" -gt 0 ]; then rm -f -- "${rotated[@]}"; fi
 
 say "-- orphaned install-bundle / sweep-spill temp dirs"
+# A sweep spill named for its owner's pid (/tmp/pt-vol-sweep-<pid>-*) is
+# removed only when that pid is dead: the block sweep runs in its own unit
+# (platinum-vol-sweep.service, scripts/vol-sweep.ts), not in server.ts, and a
+# big org's call holds its spill for days, longer than any control plane
+# between deploys. The same rule as reapDeadSpills (src/vol/sweep.ts).
+for d in /tmp/pt-vol-sweep-*; do
+  [ -d "$d" ] || continue
+  pid=$(basename "$d" | sed -nE 's/^pt-vol-sweep-([0-9]+)-.*/\1/p')
+  [ -n "$pid" ] || continue
+  [ -d "/proc/$pid" ] && continue
+  removed "$d ($(du -sh "$d" 2>/dev/null | cut -f1); owner pid $pid is dead)"
+  if act; then rm -rf -- "$d"; fi
+done
 # The oldest live control-plane process. Every live process built its bundle
 # dir after it started, so a dir older than the oldest start belongs to none.
+# Sweep spills here are only the legacy ones with no pid in the name.
 oldest=""
 for pid in $(pgrep -f 'src/server.ts' 2>/dev/null); do
   el=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ') || continue
@@ -126,6 +140,7 @@ if [ -z "$oldest" ]; then
 else
   for d in /tmp/pt-install-bundle-* /tmp/pt-version-* /tmp/pt-vol-sweep-*; do
     [ -d "$d" ] || continue
+    [ -n "$(basename "$d" | sed -nE 's/^pt-vol-sweep-([0-9]+)-.*/\1/p')" ] && continue
     if [ "$(stat -c %Y "$d")" -lt "$((oldest - 60))" ]; then
       removed "$d ($(du -sh "$d" 2>/dev/null | cut -f1))"
       if act; then rm -rf -- "$d"; fi
