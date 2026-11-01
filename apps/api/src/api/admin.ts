@@ -2458,7 +2458,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // then the block sweep (daily) for one org, or every org under the sweep
   // lease. now_ms runs this pass at another clock (a rig proving the 48 h
   // trash cycle); the sweep still keeps anything an active intent or the live
-  // set holds, so it can only reclaim what is unreachable.
+  // set holds, so it can only reclaim what is unreachable. One org at now_ms
+  // records no progress, bill or reach (gc.ts sweepOrgHoldingLease).
   .post('/vol/gc/run', async (c) => {
     const body = z.object({
       org_id: z.string().min(1).max(128).optional(), retention: z.boolean().default(true),

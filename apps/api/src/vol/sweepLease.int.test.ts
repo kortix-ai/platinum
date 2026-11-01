@@ -225,8 +225,8 @@ dbTest('a renewal that lands after its run released the lease cannot bring it ba
 // ran beside the real run without its lease, and at a future clock (now_ms)
 // it saved a progress row over the real run's finished shards (prod: 96 of
 // 256) that every later real run refused to resume, and recorded swept_at in
-// the future. It now takes the lease, and a future-clock run is detached.
-dbTest('an admin one-org run waits for the sweep lease, and a future-clock one leaves the real run\'s progress and bill alone', async () => {
+// the future. It now takes the lease, and a run at any clock of its own is detached.
+dbTest('an admin one-org run waits for the sweep lease, and one at its own clock leaves the real run\'s progress and bill alone', async () => {
   const { adminRoute } = await import('../api/admin');
   const { resetBlockSweepStopForTests, setSweepLeaseForTests } = await import('./gc');
   resetBlockSweepStopForTests();
@@ -267,6 +267,14 @@ dbTest('an admin one-org run waits for the sweep lease, and a future-clock one l
     expect(store.has(ok('blocks', sha('garbage')))).toBe(false);
     expect(store.has(ok('blocks', sha('b0')))).toBe(true);
     expect(await pg`SELECT holder FROM leader_lease WHERE scope = 'vol-block-sweep'`).toHaveLength(0);
+
+    // Before the real run's clock: the row would read as ahead of it and be
+    // discarded. Detached too, so the row and the bill stay.
+    const past = await gcRun({ org_id: org, retention: false, now_ms: real.now - 86_400_000 });
+    expect(past.status).toBe(200);
+    expect(((await past.json()) as { sweeps: Array<{ reason?: string }> }).sweeps[0]!.reason).toBeUndefined();
+    expect(await row()).toEqual(before);
+    expect(await swept()).toEqual(bill);
   } finally {
     await pg`DELETE FROM region_state WHERE key = ${key}`;
     await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;

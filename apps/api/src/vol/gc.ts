@@ -1554,12 +1554,14 @@ export function blockSweepOutOfProcess(unit = VOL_SWEEP_UNIT): boolean {
  * One org's sweep on demand (POST /internal/admin/vol/gc/run with org_id, or
  * /vol/storage with sweep), under the sweep lease: null while another run
  * holds it. Unleased, it ran beside the real run and wrote over that run's
- * progress for the org. At a clock ahead of now (now_ms: a rig proving the
+ * progress for the org. At a clock of its own (now_ms: a rig proving the
  * trash cycle) it runs detached: it neither loads nor saves progress and
- * records no bill or reach. A future-clock run saved a progress row over the
- * real run's finished shards (prod: 96 of 256), which every later real run
- * then refused to resume (its clock was ahead), and recorded swept_at in the
- * future. Lease loss stops it like any run; a pause does not (an operator's
+ * records no bill or reach. Only the real clock carries a run's progress and
+ * bill. A future-clock run saved a progress row over the real run's finished
+ * shards (prod: 96 of 256), which every later real run then refused to resume
+ * (its clock was ahead), and recorded swept_at in the future; one at a clock
+ * before the real run's discarded that row as ahead of it, saved its own, and
+ * billed at the past clock. Lease loss stops it like any run; a pause does not (an operator's
  * one-org run is how a paused sweep is looked at).
  */
 export async function sweepOrgHoldingLease(org: string, opts: { dryRun?: boolean; now?: number } = {}): Promise<OrgSweepResult | null> {
@@ -1567,7 +1569,7 @@ export async function sweepOrgHoldingLease(org: string, opts: { dryRun?: boolean
   if (!(await leaseRequest(holder).catch(() => false))) return null;
   const lease = leaseKeeper(holder, undefined, false);
   try {
-    return await sweepOrg(org, { dryRun: opts.dryRun, now: opts.now, alive: lease.alive, detached: opts.now !== undefined && opts.now > Date.now() });
+    return await sweepOrg(org, { dryRun: opts.dryRun, now: opts.now, alive: lease.alive, detached: opts.now !== undefined });
   } finally {
     lease.stop();
     await rawSql`DELETE FROM leader_lease WHERE scope = ${SWEEP_SCOPE} AND holder = ${holder}`.catch(() => {});
