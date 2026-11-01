@@ -1000,7 +1000,7 @@ export function resetBlockSweepStopForTests(): void {
  * is lost or about to lapse, which stops the sweep before its next batch of
  * deletes.
  */
-function leaseKeeper(holder: string) {
+function leaseKeeper(holder: string, onStall?: () => void) {
   let lastBeat = Date.now();
   let renewedAt = Date.now();
   let lost: string | null = null;
@@ -1011,7 +1011,10 @@ function leaseKeeper(holder: string) {
   const t = setInterval(async () => {
     if (renewing || lost) return;
     if (Date.now() - lastBeat > SWEEP_STALL_MS) {
-      if (!stalled) console.error(`[vol-gc] ALERT sweep: no progress for ${Math.round((Date.now() - lastBeat) / 60_000)} min; letting its lease lapse`);
+      if (!stalled) {
+        console.error(`[vol-gc] ALERT sweep: no progress for ${Math.round((Date.now() - lastBeat) / 60_000)} min; ${onStall ? 'releasing its lease and ending the run' : 'letting its lease lapse'}`);
+        onStall?.();
+      }
       stalled = true;
       return;
     }
@@ -1059,25 +1062,45 @@ function leaseKeeper(holder: string) {
  * resumes in the next round, so it never holds up every org behind it.
  * Records its run in region_state.
  */
-export async function runBlockSweep(opts: { dryRun?: boolean; infraRetryWaitMs?: number[] } = {}): Promise<OrgSweepResult[]> {
+export type BlockSweepOpts = {
+  dryRun?: boolean;
+  infraRetryWaitMs?: number[];
+  /**
+   * Called once a run has made no progress for SWEEP_STALL_MS, after its lease
+   * is released and the run recorded interrupted (so the next run resumes at
+   * once). The out-of-process unit exits here: nothing else ends a run hung
+   * in one await, and it held the unit for its whole TimeoutStartSec. Unset
+   * (in process), the lease lapses and the run ends at its next check.
+   */
+  onStall?: () => void | Promise<void>;
+};
+
+export async function runBlockSweep(opts: BlockSweepOpts = {}): Promise<OrgSweepResult[]> {
   if (halted()) return [];
   const run = blockSweepRun(opts);
   activeRun = run;
   try { return await run; } finally { if (activeRun === run) activeRun = null; }
 }
 
-async function blockSweepRun(opts: { dryRun?: boolean; infraRetryWaitMs?: number[] }): Promise<OrgSweepResult[]> {
+async function blockSweepRun(opts: BlockSweepOpts): Promise<OrgSweepResult[]> {
   const waits = opts.infraRetryWaitMs ?? INFRA_RETRY_WAIT_MS;
   const holder = `vol-sweep-${hostname()}-${process.pid}-${randomBytes(4).toString('hex')}`;
   if (!opts.dryRun && !(await leaseRequest(holder).catch(() => false))) return [];
-  const lease = opts.dryRun ? null : leaseKeeper(holder);
+  let releaseRun: (() => Promise<void>) | null = null;
+  const onStall = opts.onStall;
+  const lease = opts.dryRun ? null : leaseKeeper(holder, onStall ? () => {
+    void (async () => {
+      await releaseRun?.().catch((e: any) => console.warn(`[vol-gc] sweep stalled; releasing its lease failed: ${e?.message ?? e}`));
+      await onStall();
+    })();
+  } : undefined);
   const out: OrgSweepResult[] = [];
   const startedAt = Date.now();
   let complete = false;
   let interrupted = false;
   let released = false;
   if (lease) {
-    releaseActive = async () => {
+    releaseActive = releaseRun = async () => {
       if (released) return;
       released = true;
       lease.release();
@@ -1503,11 +1526,11 @@ export function blockSweepOutOfProcess(unit = VOL_SWEEP_UNIT): boolean {
 }
 
 /** One run of the block sweep if one is due (region_state), else nothing. */
-export async function runBlockSweepIfDue(): Promise<OrgSweepResult[] | null> {
+export async function runBlockSweepIfDue(opts: Pick<BlockSweepOpts, 'onStall'> = {}): Promise<OrgSweepResult[] | null> {
   if (halted()) return null;
   const st = await readLoop(SWEEP_STATE);
   if (!loopDue(st, Date.now(), DAY, sweepRetryMs(st))) return null;
-  return runBlockSweep();
+  return runBlockSweep(opts);
 }
 
 // ── claiming an expired commit (restore, fork, tag) ───────────────────────

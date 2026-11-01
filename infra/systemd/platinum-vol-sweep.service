@@ -22,9 +22,14 @@ CPUQuota=100%
 # The engine holds a fixed working set (spill files on local disk, bounded map
 # cache and pools; src/vol/sweep.ts), well under this.
 MemoryMax=4G
-# A run is resumable per shard; this only catches a hang. A stop (reboot,
-# operator) saves the run and lets its lease go within the script's 60 s.
-TimeoutStartSec=3d
+# A run is resumable per shard, and a big org's healthy run can take days:
+# this is MAX_RUN_AGE_MS (7 d, src/vol/sweep.ts) plus slack, so a run that is
+# advancing is never killed and paged as failed. A hang is caught sooner: a
+# run with no progress for an hour releases its lease, is recorded
+# interrupted and exits 1 (scripts/vol-sweep.ts), and the next tick resumes
+# it. A stop (reboot, operator) saves the run and lets its lease go within
+# the script's 60 s.
+TimeoutStartSec=8d
 KillSignal=SIGTERM
 TimeoutStopSec=90
 SuccessExitStatus=0

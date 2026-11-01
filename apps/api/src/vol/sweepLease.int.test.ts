@@ -22,6 +22,8 @@ const SLOW_ROOT_MS = 3_000;
 let slowRoot = false;
 let stealOnList = false;
 let slowList = false;
+/** While set, a LIST of blocks waits on it: a request that never answers. */
+let hangList: Promise<void> | null = null;
 
 const server = Bun.serve({
   port: 0,
@@ -39,6 +41,7 @@ const server = Bun.serve({
       }
       if (slowList) await Bun.sleep(300);
       const prefix = u.searchParams.get('prefix') ?? '';
+      if (hangList && prefix.includes('/blocks/')) await hangList;
       const keys = [...store.keys()].filter((k) => k.startsWith(prefix)).sort();
       const items = keys.map((k) => `<Contents><Key>${k}</Key><LastModified>${new Date(OLD).toISOString()}</LastModified><ETag>"e"</ETag><Size>${store.get(k)!.length}</Size><StorageClass>STANDARD</StorageClass></Contents>`).join('');
       return new Response(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b</Name><Prefix>${prefix}</Prefix><KeyCount>${keys.length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>${items}</ListBucketResult>`);
@@ -147,6 +150,48 @@ dbTest('a run whose lease another control plane takes stops before deleting, and
   expect(store.has(ok('blocks', sha('garbage')))).toBe(true);
   expect((await readLoop(SWEEP_STATE)).lastSuccessAt).toBe(before);
   expect(errors.some((l) => /\[vol-gc\] ALERT sweep/.test(l) && /lease/.test(l))).toBe(true);
+}, 60_000);
+
+// A run hung in one await (an S3 request that never answers) reports no
+// progress. In process its lease lapsed; in the out-of-process unit nothing
+// ended the run, which held the unit for its whole TimeoutStartSec. Past
+// SWEEP_STALL_MS the run lets its lease go, is recorded interrupted, and the
+// unit's onStall exits so the next tick resumes it at once.
+dbTest('a run with no progress past the stall bound releases its lease, is recorded interrupted, and hands over to onStall', async () => {
+  const { runBlockSweep, readLoop, SWEEP_STATE, setSweepLeaseForTests, sweepRetryMs, resetBlockSweepStopForTests } = await import('./gc');
+  resetBlockSweepStopForTests();
+  setSweepLeaseForTests({ leaseS: 60, tickMs: 100, stallMs: 1_500 });
+  await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+  let unhang: () => void = () => {};
+  hangList = new Promise<void>((r) => { unhang = r; });
+  let stalls = 0;
+  let stalled: () => void = () => {};
+  const stalledP = new Promise<void>((r) => { stalled = r; });
+  const errors: string[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => { errors.push(a.map(String).join(' ')); };
+  store.set(ok('blocks', sha('garbage')), new Uint8Array(100));
+  const run = runBlockSweep({ onStall: () => { stalls++; stalled(); } });
+  try {
+    await Promise.race([stalledP, Bun.sleep(20_000).then(() => { throw new Error('onStall never fired'); })]);
+    expect(stalls).toBe(1);
+    expect((await pg`SELECT holder FROM leader_lease WHERE scope = 'vol-block-sweep'`).length).toBe(0);
+    const st = await readLoop(SWEEP_STATE);
+    expect(st.interruptedAt).toBeGreaterThanOrEqual(st.lastRunAt!);
+    expect(sweepRetryMs(st)).toBe(0);
+    expect(errors.some((l) => l.includes('ALERT sweep: no progress') && l.includes('releasing its lease'))).toBe(true);
+  } finally {
+    hangList = null;
+    unhang();
+    await run.catch(() => {});
+    console.error = orig;
+    setSweepLeaseForTests({ leaseS: LEASE_S, tickMs: 100, stallMs: 60 * 60_000 });
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+  }
+  // The hung run deleted nothing once it let go, not even garbage.
+  expect(store.has(ok('blocks', sha('garbage')))).toBe(true);
+  expect(store.has(ok('blocks', sha('b0')))).toBe(true);
+  expect(stalls).toBe(1);
 }, 60_000);
 
 // The renewal in flight when a run ends lands after the run's own DELETE. As

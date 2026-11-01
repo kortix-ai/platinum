@@ -39,7 +39,16 @@ try {
   // must stop this run as it stops an in-process one.
   startConfigRefresh();
   const t0 = Date.now();
-  const out = await runBlockSweepIfDue();
+  // Stalled (no progress for an hour): the run's lease is released and it is
+  // recorded interrupted before this runs, so the next tick resumes it at
+  // once from its saved shards. Exit 1: OnFailure pages.
+  const out = await runBlockSweepIfDue({
+    onStall: async () => {
+      console.error('[vol-gc] out-of-process run stalled; exiting so the next tick resumes it');
+      await flushSentry(5000);
+      process.exit(1);
+    },
+  });
   if (out === null) {
     // Not due: silent (every few minutes). Paused: said on every tick, so
     // the unit's journal names the switch that holds the sweep.
