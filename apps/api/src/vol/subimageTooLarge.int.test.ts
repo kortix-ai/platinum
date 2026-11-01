@@ -1,8 +1,6 @@
-// A sub_path derivation that failed because the folder does not fit is not
-// asked for again for the same commit, folder and cap: the mount gets the
-// 422 at once. prod 2026-11-01: a host's "scratch image over budget" failure
-// was a plain failure, and every pull of the mount enqueued the same doomed
-// build again, ~45 s apart, for hours.
+// A sub_path derivation the gateway refused as sub_path_too_large is not
+// asked for again for the same commit, folder and cap: the mount gets the 422
+// at once. Any other failure, an untyped one included, is built again.
 import { afterAll, beforeAll, expect } from 'bun:test';
 
 const { dbTest, intPg, DB_READY } = await import('../test/integration');
@@ -74,31 +72,26 @@ async function ask(commitId: string, subPath: string): Promise<string> {
   }
 }
 
-dbTest('a build that outgrew its scratch image is not asked for again', async () => {
-  const h = await head();
-  await failed(h, 'media', { error: 'volgw: subimage media/voice.wav: volimg: scratch image over budget' });
-  for (let i = 0; i < 3; i++) expect(await ask(h, 'media')).toBe('422 sub_path_too_large');
-  expect(await builds(h, 'media')).toBe(1);
-});
-
 dbTest('a folder over the cap is not asked for again', async () => {
   const h = await head();
   await failed(h, 'big', { error: 'sub_path_too_large: too large', result: { code: 'sub_path_too_large', bytes: CAP + 1 } });
-  expect(await ask(h, 'big')).toBe('422 sub_path_too_large');
+  for (let i = 0; i < 3; i++) expect(await ask(h, 'big')).toBe('422 sub_path_too_large');
   expect(await builds(h, 'big')).toBe(1);
 });
 
 dbTest('a new commit, another cap, or any other failure builds again', async () => {
+  const tooLarge = { error: 'sub_path_too_large: too large', result: { code: 'sub_path_too_large', bytes: CAP + 1 } };
   const h = await head();
-  await failed(h, 'm2', { error: 'volgw: subimage m2/x: volimg: scratch image over budget', maxBytes: CAP / 2 });
+  await failed(h, 'm2', { ...tooLarge, maxBytes: CAP / 2 });
   expect(await ask(h, 'm2')).toBe('pending');
   expect(await builds(h, 'm2')).toBe(2);
 
-  await failed(h, 'm3', { error: 'volgw: subimage m3/x: read block: s3 503' });
+  // Untyped, as a host before the spilling build reported a folder under the cap.
+  await failed(h, 'm3', { error: 'volgw: subimage m3/x: volimg: scratch image over budget' });
   expect(await ask(h, 'm3')).toBe('pending');
   expect(await builds(h, 'm3')).toBe(2);
 
-  await failed(h, 'm4', { error: 'volgw: subimage m4/x: volimg: scratch image over budget' });
+  await failed(h, 'm4', tooLarge);
   const next = await head();
   expect(await ask(next, 'm4')).toBe('pending');
   expect(await builds(next, 'm4')).toBe(1);

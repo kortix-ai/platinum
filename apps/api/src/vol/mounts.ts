@@ -275,16 +275,13 @@ export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, su
 const subPathTooLargeExtra = (r: any) => ({ max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), bytes: Number(r?.bytes ?? 0) });
 
 /**
- * A failed derivation that fails the same way for as long as its commit, folder
- * and cap are the same: the folder is over the cap (sub_path_too_large), or,
- * from a host whose build did not spill, its copy outgrew the build's scratch
- * image. Another build of it is not asked for (a new commit or cap may be);
- * every other failure is.
- * prod 2026-11-01: the second kind was asked for again every ~45 s for hours.
+ * A derivation refused as sub_path_too_large fails the same way for as long as
+ * its commit, folder and cap are the same, so it is not asked for again (a new
+ * commit or cap may be); every other failure is.
  */
 const subimageTooLarge = (cmd: any): boolean =>
-  cmd?.status === 'failed' && Number(cmd.max_bytes) === cfgNumber(K.VOL_SUBDIR_MAX_BYTES)
-  && (cmd.result?.code === 'sub_path_too_large' || /scratch image over budget/.test(String(cmd.error_message ?? '')));
+  cmd?.status === 'failed' && cmd.result?.code === 'sub_path_too_large'
+  && Number(cmd.max_bytes) === cfgNumber(K.VOL_SUBDIR_MAX_BYTES);
 
 /**
  * Resolve every spec to a volume and an image, before any capacity is booked.
