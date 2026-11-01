@@ -43,14 +43,14 @@ describe('stale on unavailability', () => {
   test('infrastructure error inside the grace serves the verified row', async () => {
     await cached(k, async () => ROW);
     t += TTL_HIT_MS + STALE_GRACE_MS - 1;
-    expect(await cached(k, async () => { throw closed(); })).toBe(ROW);
+    expect(await cached<typeof ROW>(k, async () => { throw closed(); })).toBe(ROW);
     expect(authCacheStats().staleServed).toBe(1);
   });
 
   test('auth overload inside the grace serves the verified row', async () => {
     await cached(k, async () => ROW);
     t += TTL_HIT_MS + 1;
-    expect(await cached(k, async () => { throw new AuthOverloadedError('internal'); })).toBe(ROW);
+    expect(await cached<typeof ROW>(k, async () => { throw new AuthOverloadedError('internal'); })).toBe(ROW);
   });
 
   test('past the grace the error surfaces', async () => {
@@ -88,11 +88,11 @@ describe('stale on unavailability', () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
     const first = cached(k, async () => { await gate; return { ...ROW, fresh: true }; });
-    const joiner = await cached(k, async () => { throw new Error('must not run'); });
+    const joiner = await cached<typeof ROW>(k, async () => { throw new Error('must not run'); });
     expect(joiner).toBe(ROW);
     release();
     expect(await first).toEqual({ ...ROW, fresh: true });
-    expect(await cached(k, async () => null)).toEqual({ ...ROW, fresh: true });   // refreshed row stored
+    expect(await cached<typeof ROW & { fresh?: boolean }>(k, async () => null)).toEqual({ ...ROW, fresh: true });   // refreshed row stored
   });
 
   test('a database answer of null replaces the row — revocation in the database wins', async () => {
