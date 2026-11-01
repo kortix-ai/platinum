@@ -122,14 +122,15 @@ def cut(dns_only=False):
     if dns_only:
         sh("cp /etc/resolv.conf /tmp/resolv.ok; echo 'nameserver 192.0.2.1' > /etc/resolv.conf")
         return
-    sh("iptables -I OUTPUT ! -o lo -j DROP; iptables -I INPUT ! -i lo -j DROP")
+    # Both families: a computer with IPv6 kept its connections through a v4-only cut.
+    sh("for t in iptables ip6tables; do $t -I OUTPUT ! -o lo -j DROP; $t -I INPUT ! -i lo -j DROP; done")
 
 
 def mend(dns=False):
     if dns:
         sh("cp /tmp/resolv.ok /etc/resolv.conf")
         return
-    sh("iptables -D OUTPUT ! -o lo -j DROP; iptables -D INPUT ! -i lo -j DROP")
+    sh("for t in iptables ip6tables; do $t -D OUTPUT ! -o lo -j DROP; $t -D INPUT ! -i lo -j DROP; done")
 
 
 def ptxp_pids():

@@ -114,7 +114,7 @@ def computer_sandbox(a, name, key):
     for f in ("driver.py", "tui.py"):
         put(pc, f"/root/wake/{f}", open(os.path.join(HERE, f), "rb").read(), "755")
     code, out, err = sh_box(pc, "set -e; install -m 755 /root/ptxp.new /usr/local/bin/ptxp; rm -rf /root/.config /root/.local/state/ptxp /root/wake/attach.trace; "
-                                "iptables -F INPUT; iptables -F OUTPUT; /usr/bin/python3 -c 'import pyte'; ptxp --version")
+                                "iptables -F INPUT; iptables -F OUTPUT; ip6tables -F INPUT; ip6tables -F OUTPUT; /usr/bin/python3 -c 'import pyte'; ptxp --version")
     assert code == 0, f"computer setup: {err[-300:]}"
     log(f"computer runs {out.strip()}")
     # A managed process: an exec's children end when it answers.
@@ -274,7 +274,7 @@ def main():
             if a.computer == "docker":
                 subprocess.run(["docker", "rm", "-f", container], capture_output=True)
             else:
-                sh_box(a.computer, "pkill -f driver.py; pkill -x ptxp; iptables -F INPUT; iptables -F OUTPUT; rm -f /root/.wake-key; rm -rf /root/.config/platinum")
+                sh_box(a.computer, "pkill -f driver.py; pkill -x ptxp; iptables -F INPUT; iptables -F OUTPUT; ip6tables -F INPUT; ip6tables -F OUTPUT; rm -f /root/.wake-key; rm -rf /root/.config/platinum")
             if sid:
                 st, _ = api("DELETE", f"/v1/sandboxes/{sid}")
                 log(f"deleted {name}: {st}")
