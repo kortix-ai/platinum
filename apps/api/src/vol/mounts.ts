@@ -23,7 +23,8 @@ import { hostVolV } from './fastack';
 import { boolField } from './validate';
 import { directoryMatters, throwIfElsewhere, volumeElsewhere } from './directory';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';
-import { parseShare, parseShareFallback, requestedShare, type ShareFallback, type ShareMode } from './nodeShare';
+import { parseShare, parseShareFallback, requestedShare, type ShareColumns, type ShareFallback, type ShareMode } from './nodeShare';
+import { classifyMountFailure, DERIVE_RETRY_S, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
 import { nodeBootEntry, nodeShareColumns, releaseReplicasOf, type VolShareMount } from './nodeReplicas';
 
 type Tx = any;
@@ -66,7 +67,27 @@ export type MountSpec = {
   exclusive?: boolean;
   /** An exclusive mount's volume belongs to the sandbox and is deleted with it. */
   deleteWithSandbox?: boolean;
+  /**
+   * false: the mount never fails its create or attach (vol/optionalMounts.ts).
+   * One that cannot be prepared is held by the control plane, which retries
+   * it. Absent = true: the mount is required, as it always was.
+   */
+  required?: boolean;
 };
+
+/**
+ * `required` of a map or array entry: true unless it says false. An exclusive
+ * mount is the box's one writer (its work volume): it is always required.
+ */
+function requiredOpt(e: { required?: unknown; exclusive?: unknown }, field: string): Pick<MountSpec, 'required'> {
+  const required = boolField(e.required, `${field}.required`, true);
+  if (required) return {};
+  if (e.exclusive === true) throw new VolPathError(`${field}: an exclusive mount is the volume's one writer; it cannot be required: false`);
+  return { required: false };
+}
+
+/** A spec the caller marked required: false. */
+export const isOptionalSpec = (s: Pick<MountSpec, 'required'>): boolean => s.required === false;
 
 /**
  * `{exclusive, deleteWithSandbox}` for a map entry (docs/internal/ptxp-v2.md,
@@ -147,14 +168,14 @@ export function parseSandboxVolumes(raw: unknown): MountSpec[] {
       if (e.exclusive !== undefined || e.delete_with_sandbox !== undefined) {
         throw new VolPathError('exclusive mounts use the map form: volumes: {"/work": {"volume": "<name>", "exclusive": true}}');
       }
-      specs.push({ mountPath: e.mount_path, volume, readOnly, subdir: e.subpath ?? e.subdir ?? '', ref: mountRef(e.ref, readOnly, 'volumes[].ref'), ...shareOpt(e, 'volumes[]') });
+      specs.push({ mountPath: e.mount_path, volume, readOnly, subdir: e.subpath ?? e.subdir ?? '', ref: mountRef(e.ref, readOnly, 'volumes[].ref'), ...shareOpt(e, 'volumes[]'), ...requiredOpt(e, 'volumes[]') });
     }
   } else if (typeof raw === 'object') {
     for (const [mountPath, e] of Object.entries(raw as Record<string, any>)) {
       const v = typeof e === 'string' ? { volume: e } : e;
       if (!v || typeof v !== 'object' || typeof v.volume !== 'string' || !v.volume) throw new VolPathError(`volumes["${mountPath}"].volume is required`);
       const readOnly = boolField(v.read_only, `volumes["${mountPath}"].read_only`);
-      specs.push({ mountPath, volume: v.volume, readOnly, subdir: v.subdir ?? '', ref: mountRef(v.ref, readOnly, `volumes["${mountPath}"].ref`), ...shareOpt(v, `volumes["${mountPath}"]`), ...exclusiveOpt(v, mountPath, readOnly) });
+      specs.push({ mountPath, volume: v.volume, readOnly, subdir: v.subdir ?? '', ref: mountRef(v.ref, readOnly, `volumes["${mountPath}"].ref`), ...shareOpt(v, `volumes["${mountPath}"]`), ...exclusiveOpt(v, mountPath, readOnly), ...requiredOpt(v, `volumes["${mountPath}"]`) });
     }
   } else {
     throw new VolPathError('volumes must be an object keyed by mount path');
@@ -196,7 +217,34 @@ export type PreparedMount = {
   deleteWithSandbox?: boolean;
   /** A drive mount opened at an earlier head's sub_path image; volume.sync catches it up (driveSubimage). */
   behindHead?: boolean;
+  /** The caller marked it required: false (MountSpec.required): its row and its boot entry say so. */
+  optional?: boolean;
 };
+
+/**
+ * An optional mount that could not be prepared: the row the control plane
+ * holds for it instead (insertMountRows), and the failure that put it there.
+ */
+export type HeldMount = HoldDecision & {
+  spec: MountSpec;
+  /** The volume when it resolved; null for volume_not_found and volume_in_other_region, which get no row. */
+  vol: VolumeRecord | null;
+  /** May the retry create a missing subdir (the caller's volumes:write, as at the create). */
+  mayCreateSubdirs: boolean;
+  /** The error itself, for a caller that cannot take a hold (prepareMounts). */
+  cause: unknown;
+};
+
+/** How long an optional mount waits for a departing writer before it is held pending (a required one waits DEPARTING_WAIT_MS). */
+export const OPTIONAL_DEPARTING_WAIT_MS = 2_000;
+
+/**
+ * How long an optional mount waits for its head's sub_path image: the drive
+ * settle wait (vol.subimage_settle_ms, 500 ms), at most 2 s. Past it the
+ * mount opens on an earlier image of the folder (drive volumes) or is held
+ * pending; a required mount waits subimageWaitMs (20 s at a create).
+ */
+export const optionalSubimageWaitMs = (): number => Math.max(0, Math.min(2_000, cfgNumber(K.VOL_SUBIMAGE_SETTLE_MS)));
 
 export async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
   const [row] = await ex.select().from(volumeSubimages).where(and(
@@ -220,7 +268,15 @@ export async function recordSubimage(volumeId: string, commitId: string, subPath
  * keeps running and the next call finds it. A build that fails with
  * sub_path_too_large raises that error.
  */
-export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, subPath: string, waitMs: number): Promise<CommitRef | null> {
+export async function ensureSubimage(
+  vol: VolumeRecord, commit: CommitRecord, subPath: string, waitMs: number,
+  /**
+   * `reuseFailureS`: a derivation of this (commit, folder) that failed within
+   * this many seconds answers with its failure instead of starting another
+   * (an optional mount's prepare and retries: mountHolds.ts DERIVE_RETRY_S).
+   */
+  opts: { reuseFailureS?: number } = {},
+): Promise<CommitRef | null> {
   const hit = await subimageOf(vol.id, commit.id, subPath);
   if (hit) {
     // Keeps it (and the commit it derives from) retained while it is in use.
@@ -242,7 +298,9 @@ export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, su
   const { cmdId, enqueued } = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
     const existing = await tx.execute(sql`
-      SELECT id, status, result, error_message, payload->>'maxBytes' AS max_bytes FROM host_commands
+      SELECT id, status, result, error_message, payload->>'maxBytes' AS max_bytes,
+             created_at > now() - make_interval(secs => ${Math.max(0, opts.reuseFailureS ?? 0)}) AS recent
+        FROM host_commands
        WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id}
          AND payload->'commit'->>'commitId' = ${commit.id} AND payload->>'subPath' = ${subPath}
          AND created_at > now() - interval '1 hour'
@@ -251,6 +309,9 @@ export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, su
     if (existing[0]?.id && existing[0].status !== 'failed') return { cmdId: existing[0].id as string, enqueued: false };
     if (subimageTooLarge(existing[0])) {
       throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(existing[0].result));
+    }
+    if (opts.reuseFailureS && existing[0]?.status === 'failed' && existing[0].recent === true) {
+      throw deriveFailed(existing[0].error_message);
     }
     const id = await enqueueHostCommand({
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.subimage',
@@ -267,11 +328,19 @@ export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, su
       if (subimageTooLarge(cmd)) {
         throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(cmd.result));
       }
-      throw new VolConflict(503, 'unavailable', `deriving the sub_path image failed: ${cmd.error_message ?? 'unknown error'}`);
+      throw deriveFailed(cmd.error_message);
     }
     return null;
   });
 }
+
+/** A derivation that failed. 503 'unavailable' for a required mount, as before; held sub_path_derive_failed for an optional one. */
+const deriveFailed = (msg: string | null | undefined) =>
+  withHoldCode(new VolConflict(503, 'unavailable', `deriving the sub_path image failed: ${msg ?? 'unknown error'}`), 'sub_path_derive_failed');
+
+/** The head's sub_path image is not derived yet. */
+const stillDeriving = () =>
+  withHoldCode(new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 }), 'sub_path_deriving');
 
 const subPathTooLargeExtra = (r: any) => ({ max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), bytes: Number(r?.bytes ?? 0) });
 
@@ -379,9 +448,10 @@ export async function assertNothingMovesHead(vol: { id: string; name: string }, 
   }
 }
 
-export async function prepareMounts(
-  orgId: string, specs: MountSpec[],
-  opts: {
+/** What prepareMountSet resolved: the mounts it can open, and the optional ones it holds. */
+export type PreparedSet = { prepared: PreparedMount[]; held: HeldMount[] };
+
+type PrepareOpts = {
     subimageWaitMs: number; mayCreateSubdirs: boolean;
     /**
      * A drive mount may open behind its head (driveSubimage). Only for a new
@@ -390,17 +460,31 @@ export async function prepareMounts(
      */
     openBehindHead?: boolean;
     charge?: (phase: string, ms: number) => void;
-  },
-): Promise<PreparedMount[]> {
-  const settleBy = Date.now() + DEPARTING_WAIT_MS;
+};
+
+/**
+ * Every spec resolved to an image, or, for a spec marked required: false
+ * that cannot be, a hold (vol/mountHolds.ts). A required spec's failure is
+ * thrown as before: the first in spec order. An optional spec never throws,
+ * and never makes the request wait out a required one's bounds: it waits at
+ * most OPTIONAL_DEPARTING_WAIT_MS for a departing writer and
+ * optionalSubimageWaitMs for its sub_path image.
+ */
+export async function prepareMountSet(orgId: string, specs: MountSpec[], opts: PrepareOpts): Promise<PreparedSet> {
+  const now = Date.now();
+  const settleBy = now + DEPARTING_WAIT_MS;
+  const optionalBy = now + OPTIONAL_DEPARTING_WAIT_MS;
+  const optionalOpts = { ...opts, subimageWaitMs: Math.min(opts.subimageWaitMs, optionalSubimageWaitMs()), optional: true };
   // Every spec at once. Each is a chain of database reads, a gateway stat and
   // perhaps a sub_path derivation, and none of it depends on another spec: in
   // turn, a Kortix create's two sub_path mounts of one drive paid both chains
   // end to end (prod 2026-10-29: p_mounts p90 1.8 s, p99 17 s). The first
-  // failure in spec order is the one reported, as before.
+  // required failure in spec order is the one reported, as before.
   const clocks = specs.map(() => createPhaseClock());
-  const settled = await Promise.allSettled(specs.map((s, i) => prepareOne(orgId, s, settleBy, opts, clocks[i]!)));
-  const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  const settled = await Promise.allSettled(specs.map((s, i) => (isOptionalSpec(s)
+    ? prepareOne(orgId, s, optionalBy, optionalOpts, clocks[i]!)
+    : prepareOne(orgId, s, settleBy, opts, clocks[i]!))));
+  const failed = settled.find((r, i): r is PromiseRejectedResult => r.status === 'rejected' && !isOptionalSpec(specs[i]!));
   if (failed) throw failed.reason;
   // The [create-timing] clock gets the slowest spec's steps: that chain is
   // the time the create waited.
@@ -409,12 +493,50 @@ export async function prepareMounts(
     const slowest = clocks.reduce((a, b) => (total(b) > total(a) ? b : a));
     for (const [name, ms] of slowest.phases()) opts.charge(name, ms);
   }
-  return settled.map((r) => (r as PromiseFulfilledResult<PreparedMount>).value);
+  const prepared: PreparedMount[] = [];
+  const held: HeldMount[] = [];
+  for (let i = 0; i < specs.length; i++) {
+    const r = settled[i]!;
+    if (r.status === 'fulfilled') {
+      prepared.push(isOptionalSpec(specs[i]!) ? { ...r.value, optional: true } : r.value);
+      continue;
+    }
+    held.push(await holdFor(orgId, specs[i]!, r.reason, opts.mayCreateSubdirs));
+  }
+  return { prepared, held };
 }
 
-async function prepareOne(
+/**
+ * Every spec resolved to an image; any failure is thrown. For a caller that
+ * cannot hold a mount: an optional spec's failure is thrown too.
+ */
+export async function prepareMounts(orgId: string, specs: MountSpec[], opts: PrepareOpts): Promise<PreparedMount[]> {
+  const { prepared, held } = await prepareMountSet(orgId, specs, opts);
+  if (held.length) throw held[0]!.cause;
+  return prepared;
+}
+
+/** The hold for an optional spec whose prepare failed with `e`. */
+export async function holdFor(orgId: string, spec: MountSpec, e: unknown, mayCreateSubdirs: boolean): Promise<HeldMount> {
+  const decision = classifyMountFailure(e);
+  // A failure before the volume resolved, or a volume that no longer does:
+  // no row can name it (volume_mounts.volume_id), so the hold is only in
+  // the response.
+  const vol = decision.code === 'volume_not_found' || decision.code === 'volume_in_other_region'
+    ? null : await resolveVolume(orgId, spec.volume).catch(() => null);
+  if (!(e instanceof VolConflict) && !(e instanceof VolPathError) && (e as any)?.name !== 'GatewayError') {
+    // Not a refusal the mount path makes: logged, so a bug is seen, and held.
+    console.warn(`[vol] optional mount ${spec.mountPath} (${spec.volume}) held after an unexpected error: ${(e as Error)?.stack ?? e}`);
+  }
+  // What decided a deterministic failure, so the retry loop asks again only
+  // when it changed (optionalMounts.ts retryHeldMounts).
+  const detail = { ...decision.detail, ...(vol?.headCommitId ? { head_commit_id: vol.headCommitId } : {}) };
+  return { ...decision, detail, spec, vol: vol ?? null, mayCreateSubdirs, cause: e };
+}
+
+export async function prepareOne(
   orgId: string, s: MountSpec, settleBy: number,
-  opts: { subimageWaitMs: number; mayCreateSubdirs: boolean; openBehindHead?: boolean }, clock: PhaseClock,
+  opts: { subimageWaitMs: number; mayCreateSubdirs: boolean; openBehindHead?: boolean; optional?: boolean }, clock: PhaseClock,
 ): Promise<PreparedMount> {
   const mark = (phase: string) => clock.mark(phase);
   let vol = await resolveVolume(orgId, s.volume);
@@ -425,7 +547,7 @@ async function prepareOne(
   }
   if (s.ref) {
     await assertMountableBeside(vol, false);
-    const pinned = await preparePinned(vol, s, opts.subimageWaitMs);
+    const pinned = await preparePinned(vol, s, opts.subimageWaitMs, opts.optional === true);
     mark('pm_pinned');
     return { ...pinned, ...shareFields(s) };
   }
@@ -436,7 +558,7 @@ async function prepareOne(
   await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir, { refuse: true });
   vol = (await resolveVolume(orgId, s.volume)) ?? vol;
   mark('pm_departing');
-  if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
+  if (!vol.headCommitId) throw withHoldCode(new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`), 'volume_head_missing');
   // Without a subdir the head is the one just read: its commit row goes out
   // with the checks (a read, judged after them), one round trip fewer. A
   // subdir may make a new head (ensureDir), so its read waits for that.
@@ -450,15 +572,18 @@ async function prepareOne(
     mark('pm_dir');
   }
   const head = headRead ? await headRead : await commitById(vol.headCommitId!);
-  if (!head) throw new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`);
+  if (!head) throw withHoldCode(new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`), 'volume_head_missing');
   mark('pm_head');
   let commit: CommitRef = refOf(head);
   let behind = false;
   if (s.subdir) {
+    // An optional mount takes no derivation's failure twice in a minute, and
+    // never waits past its short bound: it opens on what is there or is held.
+    const sub = opts.optional ? { reuseFailureS: DERIVE_RETRY_S, noLateWait: true } : {};
     const derived = opts.openBehindHead && catchesUp(vol, s)
-      ? await driveSubimage(vol, head, s.subdir, opts.subimageWaitMs)
-      : await ensureSubimage(vol, head, s.subdir, opts.subimageWaitMs);
-    if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
+      ? await driveSubimage(vol, head, s.subdir, opts.subimageWaitMs, sub)
+      : await ensureSubimage(vol, head, s.subdir, opts.subimageWaitMs, sub);
+    if (!derived) throw stillDeriving();
     commit = derived;
     behind = derived.commitId !== head.id;
     mark('pm_subimage');
@@ -473,14 +598,23 @@ async function prepareOne(
 }
 
 /**
- * A mount that volume.sync catches up with head once its sandbox runs
- * (driveSync.ts enqueueStale): a drive volume's mount, unless it is the
- * volume's one writer (an exclusive mount opens at head and is never synced
- * into) or asks for node share (a node attachment shows its replica, not a
- * device of its own).
+ * A mount that may open behind its head, at an earlier head's sub_path image:
+ * a drive volume's mount, unless it is the volume's one writer (an exclusive
+ * mount opens at head and is never synced into).
+ *
+ * A share "node" request was left out until 2026-11-01, because a node
+ * attachment shows its replica, not a device, and volume.sync does not sync
+ * it. That made it the one drive mount a failed derivation still failed:
+ * prod 2026-11-01, every create of one project with a node mount of one
+ * folder answered 503. It is safe to include. The image only matters if the
+ * request runs private (a fallback decided in insertMountRows or at a later
+ * boot); then the row is a private drive mount, and volume.sync selects
+ * mounts by share_effective, not share_requested (driveSync.ts enqueueStale),
+ * so it is caught up like any other. Served from its replica, the row's
+ * older base only keeps that commit retained a little longer (gc.ts pins).
  */
 function catchesUp(vol: VolumeRecord, s: MountSpec): boolean {
-  return vol.syncMode === 'drive' && s.exclusive !== true && s.share !== 'node';
+  return vol.syncMode === 'drive' && s.exclusive !== true;
 }
 
 /**
@@ -515,14 +649,22 @@ export const driveSubimageFallbacks = { behind: 0, waited: 0, stale: 0 };
  * folder's images from earlier heads sat unused because they were over an hour
  * old.
  */
-async function driveSubimage(vol: VolumeRecord, head: CommitRecord, subPath: string, waitMs: number): Promise<CommitRef | null> {
+async function driveSubimage(
+  vol: VolumeRecord, head: CommitRecord, subPath: string, waitMs: number,
+  /**
+   * `noLateWait` (an optional mount): no second wait for the head's image.
+   * After the settle wait it opens on an earlier image, of any age when
+   * vol.subimage_failed_fallback allows, or the caller holds it.
+   */
+  opts: { reuseFailureS?: number; noLateWait?: boolean } = {},
+): Promise<CommitRef | null> {
   // A derivation that FAILED answers 503 from inside the wait. It is handled
   // like one that did not finish in time; the 503 surfaces only when there is
   // nothing earlier to open on.
   let failed: unknown = null;
   const attempt = async (ms: number): Promise<CommitRef | null> => {
     try {
-      return await ensureSubimage(vol, head, subPath, ms);
+      return await ensureSubimage(vol, head, subPath, ms, { reuseFailureS: opts.reuseFailureS });
     } catch (e) {
       if (!(e instanceof VolConflict && e.status === 503)) throw e;
       failed = e;
@@ -532,7 +674,7 @@ async function driveSubimage(vol: VolumeRecord, head: CommitRecord, subPath: str
   const settleMs = Math.min(waitMs, cfgNumber(K.VOL_SUBIMAGE_SETTLE_MS));
   const quick = await attempt(settleMs);
   if (quick) return quick;
-  if (waitMs <= settleMs) {
+  if (waitMs <= settleMs && !opts.noLateWait) {
     if (failed) throw failed;
     return null;
   }
@@ -541,12 +683,14 @@ async function driveSubimage(vol: VolumeRecord, head: CommitRecord, subPath: str
     driveSubimageFallbacks.behind++;
     return older;
   }
-  driveSubimageFallbacks.waited++;
-  // Enqueued by the first call (or enqueued again, if that one failed): this
-  // one waits for it.
-  failed = null;
-  const late = await attempt(waitMs - settleMs);
-  if (late) return late;
+  if (!opts.noLateWait) {
+    driveSubimageFallbacks.waited++;
+    // Enqueued by the first call (or enqueued again, if that one failed): this
+    // one waits for it.
+    failed = null;
+    const late = await attempt(waitMs - settleMs);
+    if (late) return late;
+  }
   if (cfgBool(K.VOL_SUBIMAGE_FAILED_FALLBACK)) {
     const stale = await newestEarlierSubimage(vol.id, subPath, head.seq, Number.POSITIVE_INFINITY);
     if (stale) {
@@ -591,7 +735,7 @@ export async function newestEarlierSubimage(volumeId: string, subPath: string, b
  * no departing writer to wait for; a drive-mode volume is refused because its
  * read-only views are caught up with the head file by file.
  */
-async function preparePinned(vol: VolumeRecord, s: MountSpec, subimageWaitMs: number): Promise<PreparedMount> {
+async function preparePinned(vol: VolumeRecord, s: MountSpec, subimageWaitMs: number, optional = false): Promise<PreparedMount> {
   if (vol.syncMode === 'drive') throw new VolConflict(409, 'conflict', `volume ${vol.name} syncs as a drive; mount its head instead of a ref`);
   const c = await resolveRef(vol, s.ref);
   if (!c) throw new VolConflict(404, 'ref_not_found', `${s.ref} is not a tag or commit of volume ${vol.name}`, { volume: vol.name, ref: s.ref });
@@ -605,8 +749,8 @@ async function preparePinned(vol: VolumeRecord, s: MountSpec, subimageWaitMs: nu
   }
   let commit: CommitRef = refOf(c);
   if (s.subdir) {
-    const derived = await ensureSubimage(vol, c, s.subdir, subimageWaitMs);
-    if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
+    const derived = await ensureSubimage(vol, c, s.subdir, subimageWaitMs, optional ? { reuseFailureS: DERIVE_RETRY_S } : {});
+    if (!derived) throw stillDeriving();
     commit = derived;
   }
   return { vol, mountPath: s.mountPath, readOnly: true, subPath: s.subdir, commit, baseCommitId: c.id, pinnedCommitId: c.id };
@@ -693,8 +837,9 @@ async function departingWriterIds(volumeId: string, opts: { subdir?: string; amo
   // the reaper uses); past it, a wedged stop holds nothing up, and a deleted
   // sandbox's mount counts for DEPARTING_MAX_AGE_S as before. A mount whose
   // save failed for good (SAVE_STUCK) is listed apart: waiting cannot land it.
+  // A held optional mount (retry_at set) has no device: it writes nothing.
   const departing = sql`m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.read_only = false
-          AND m.share_effective IS DISTINCT FROM 'node'
+          AND m.share_effective IS DISTINCT FROM 'node' AND m.retry_at IS NULL
           AND ${overlaps(sql.raw('m.sub_path'))} ${amongMounts}
           AND h.state NOT IN ('lost', 'gone')
           AND h.last_heartbeat > now() - make_interval(secs => ${SAVING_HOST_SILENT_S})
@@ -918,16 +1063,40 @@ export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?
   return !!host && Number(host.volV ?? 0) >= needs.minVolV && (!needs.volFingerprint || host.volConfigFingerprint === needs.volFingerprint);
 }
 
-/** Insert the rows for a create; the sandbox.create enqueue that follows reads them back. */
-export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null): Promise<MountRow[]> {
-  if (!prepared.length) return [];
+/**
+ * Insert the rows for a create; the sandbox.create enqueue that follows reads
+ * them back. `held` are the optional mounts prepareMountSet could not
+ * prepare: each gets a held row (no device, the retry loop attaches it), and
+ * so does an optional mount whose share request refuses here. A hold whose
+ * volume did not resolve gets no row (volume_mounts.volume_id): the caller
+ * answers it from the hold itself (serializeUnresolvedHold).
+ */
+export async function insertMountRows(
+  tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null, held: HeldMount[] = [],
+): Promise<MountRow[]> {
+  if (!prepared.length && !held.length) return [];
+  const holds = [...held];
   const values = [];
   for (const p of prepared) {
+    const shareCtx = { hostId, templateId, vol: p.vol, mountPath: p.mountPath, fallback: p.shareFallback };
+    let share: Partial<ShareColumns> = {};
+    if (p.share && p.optional) {
+      // share_fallback "refuse" can refuse an optional node request here.
+      // Held, not thrown: in a savepoint, so nothing it wrote stays.
+      try { share = await tx.transaction((sp: Tx) => nodeShareColumns(orgId, p.share, shareCtx, sp)); }
+      catch (e) {
+        holds.push(await holdFor(orgId, specOfPrepared(p), e, false));
+        continue;
+      }
+    } else if (p.share) {
+      share = await nodeShareColumns(orgId, p.share, shareCtx, tx);
+    }
     values.push({
       id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
       readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
       pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
-      ...(p.share ? await nodeShareColumns(orgId, p.share, { hostId, templateId, vol: p.vol, mountPath: p.mountPath, fallback: p.shareFallback }, tx) : {}),
+      ...(p.optional ? { required: false } : {}),
+      ...share,
     });
   }
   // A node request this host cannot serve runs private: count it here, where
@@ -947,8 +1116,46 @@ export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, 
       error: `no room: the sandbox already has ${max} private mounts (share "node" runs private here: ${v.shareFallbackReason})`,
     });
   }
-  return tx.insert(volumeMounts).values(values).returning();
+  const rows: MountRow[] = values.length ? await tx.insert(volumeMounts).values(values).returning() : [];
+  const withRow = holds.filter((h) => h.vol);
+  if (withRow.length) rows.push(...await tx.insert(volumeMounts).values(withRow.map((h) => heldRowValues(h, sandboxId, orgId, hostId))).returning());
+  return rows;
 }
+
+/** The spec a prepared mount came from, for a hold made after its prepare. */
+function specOfPrepared(p: PreparedMount): MountSpec {
+  return {
+    mountPath: p.mountPath, volume: p.vol.id, readOnly: p.readOnly, subdir: p.subPath, required: false,
+    ...(p.pinnedCommitId ? { ref: p.pinnedCommitId } : {}),
+    ...(p.share ? { share: p.share } : {}), ...(p.shareFallback ? { shareFallback: p.shareFallback } : {}),
+  };
+}
+
+/**
+ * What a held row keeps of its request that no column holds, so the retry
+ * loop prepares exactly what the caller asked for (optionalMounts.ts).
+ */
+export type HeldRequest = { ref?: string; share_fallback?: ShareFallback; create_subdirs?: boolean };
+
+/** volume_mounts values for a held optional mount (HeldMount with a volume). */
+export function heldRowValues(h: HeldMount, sandboxId: string, orgId: string, hostId: string | null) {
+  const request: HeldRequest = {
+    ...(h.spec.ref ? { ref: h.spec.ref } : {}), ...(h.spec.shareFallback ? { share_fallback: h.spec.shareFallback } : {}),
+    ...(h.mayCreateSubdirs ? { create_subdirs: true } : {}),
+  };
+  return {
+    id: newMountId(), volumeId: h.vol!.id, orgId, sandboxId, hostId, mountPath: h.spec.mountPath, subPath: h.spec.subdir,
+    readOnly: h.spec.readOnly, generation: 1, baseCommitId: null, mountedCommitId: null, pinnedCommitId: null, exclusive: false,
+    state: h.state, shareRequested: h.spec.share ?? null, shareEffective: null, shareFallbackReason: null, replicaId: null,
+    required: false, errorCode: h.code, error: h.error, errorDetail: { ...h.detail, request },
+    // A failed hold is looked at again only when its head or cap changed;
+    // a pending one after the first backoff step.
+    retryAt: new Date(Date.now() + (h.state === 'pending' ? holdBackoffMs(0) : 0)), attempts: 0,
+  };
+}
+
+/** A mount the control plane holds: no host has a device for it, the retry loop owns it. */
+export const isHeld = (m: Pick<MountRow, 'retryAt'>): boolean => m.retryAt != null;
 
 // ── the VolMount payload ──────────────────────────────────────────────────
 
@@ -972,6 +1179,13 @@ export type VolMount = {
   view?: boolean;
   /** The sandbox boots from this volume (vol/rootVolume.ts). */
   root?: boolean;
+  /**
+   * The caller marked the mount required: false. A host that cannot open or
+   * guest-mount it boots the sandbox without it and reports it failed, which
+   * holds it for the retry loop (vol/mountHolds.ts). An older host ignores
+   * the field and fails the boot, as for a required mount.
+   */
+  optional?: boolean;
   /**
    * The volume's one writer (an exclusive mount, the PTXP v2 work volume):
    * it opens at head on every boot (the start re-points it), so the host
@@ -1143,6 +1357,7 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
     s3Prefix: s3PrefixFor(row.orgId), policy,
     ...(row.readOnly && syncMode === 'drive' ? { view: true } : {}),
     ...(row.mountPath === '/' ? { root: true } : {}),
+    ...(row.required === false && row.mountPath !== '/' && !exclusive ? { optional: true } : {}),
     ...(exclusive ? { exclusive: true } : {}),
     ...(!row.readOnly && syncMode === 'drive' && !exclusive ? { drive: true } : {}),
   };
@@ -1221,6 +1436,19 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     const vinfo = modes.get(row.volumeId);
     const mode = vinfo?.syncMode;
     const format = vinfo ? volumeFormat(vinfo) : 1;
+    // A held optional mount has no device and no decided share: the retry
+    // loop attaches it once the sandbox runs, through the attach path
+    // (optionalMounts.ts). A stop parked it; this boot makes it due now.
+    if (isHeld(row)) {
+      // Parked by a stop, or lost with a host: pending again, due now.
+      if (row.state !== 'pending' && row.state !== 'failed') {
+        await ex.update(volumeMounts).set({ state: 'pending', hostId, retryAt: new Date(), updatedAt: new Date() })
+          .where(and(eq(volumeMounts.id, row.id), eq(volumeMounts.state, row.state), isNull(volumeMounts.unmountedAt)));
+      } else if (row.hostId !== hostId) {
+        await ex.update(volumeMounts).set({ hostId, updatedAt: new Date() }).where(eq(volumeMounts.id, row.id));
+      }
+      continue;
+    }
     if (row.shareEffective === 'node') {
       // A node attachment has no device to re-point: on its replica's host
       // it is listed as a share (vol/nodeReplicas.ts); anywhere else it runs
@@ -1426,10 +1654,11 @@ export async function unflushedReopenRef(row: MountRow, ex: Tx = db): Promise<Co
 export async function mountsBlockingMemoryClone(sourceSandboxId: string): Promise<Array<ReturnType<typeof serializeMount>>> {
   // The common case is a source without mounts: one narrow probe, then out.
   const probe = await db.execute(sql`
-    SELECT id AS mount_id FROM volume_mounts WHERE sandbox_id = ${sourceSandboxId} AND unmounted_at IS NULL LIMIT 1
+    SELECT id AS mount_id FROM volume_mounts WHERE sandbox_id = ${sourceSandboxId} AND unmounted_at IS NULL AND retry_at IS NULL LIMIT 1
   `) as Array<{ mount_id?: string }>;
   if (!probe.some((r) => typeof r?.mount_id === 'string')) return [];
-  return sandboxMounts(sourceSandboxId);
+  // A held optional mount has no device the memory image could disagree with.
+  return (await sandboxMounts(sourceSandboxId)).filter((m) => !(m.required === false && m.retry_at !== null) && m.state !== 'failed');
 }
 
 // ── projections and lookups ───────────────────────────────────────────────
@@ -1564,7 +1793,37 @@ export function serializeMount(m: MountRow, volumeName: string | null, stale = f
     share: requestedShare(m.shareRequested), share_effective: m.shareEffective === 'node' ? 'node' : 'private',
     share_fallback_reason: m.shareFallbackReason ?? null,
     stale, durability: mountDurability(m), exclusive: m.exclusive === true,
+    ...holdFields(m),
     created_at: iso(m.createdAt),
+  };
+}
+
+/**
+ * The optional-mount fields of a mount (vol/mountHolds.ts). `required`;
+ * `code`, the machine code of its last failure (null on a mount that never
+ * failed); `retry_at`, when the control plane tries a held mount again (null:
+ * not held, or failed until its head or cap changes); `attempts`; `bytes` and
+ * `max_bytes` for sub_path_too_large.
+ */
+function holdFields(m: Pick<MountRow, 'required' | 'errorCode' | 'errorDetail' | 'retryAt' | 'attempts' | 'state'>) {
+  const d = (m.errorDetail ?? {}) as Record<string, unknown>;
+  const num = (v: unknown) => (v === undefined || v === null || !Number.isFinite(Number(v)) ? null : Number(v));
+  return {
+    required: m.required !== false, code: m.errorCode ?? null,
+    retry_at: m.retryAt && m.state === 'pending' ? iso(m.retryAt) : null, attempts: Number(m.attempts ?? 0),
+    bytes: num(d.bytes), max_bytes: num(d.max_bytes),
+  };
+}
+
+/**
+ * An optional mount whose volume did not resolve (volume_not_found,
+ * volume_in_other_region): no row can name it, so the create response lists
+ * it apart, in volume_mount_failures (OpenAPI VolumeMountFailure).
+ */
+export function serializeUnresolvedHold(h: HeldMount) {
+  return {
+    mount_path: h.spec.mountPath, volume: h.spec.volume, subdir: h.spec.subdir ? apiPath(h.spec.subdir) : '/', read_only: h.spec.readOnly,
+    required: false as const, state: 'failed' as const, code: h.code, error: h.error,
   };
 }
 
@@ -1873,6 +2132,12 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // older host's report end the row while a last epoch of at most that size
   // is still uploading; the current vold never reports it so (it sends 0).
   if (r.state === 'unmounted' && Number(r.dirtyBytes) > CLOSED_NOISE_BYTES) r = { ...r, state: 'unflushed' };
+  // An optional mount its host could not attach (a boot that went on without
+  // it): held for the retry loop, not ended (vol/optionalMounts.ts).
+  if (r.state === 'failed' && row.m.required === false && !row.sbxDeleted) {
+    const { holdAfterHostFailure } = await import('./optionalMounts');
+    if (await holdAfterHostFailure(mountId, { code: r.code, error: r.error })) return true;
+  }
   const now = new Date();
   let state: string = r.state;
   if (r.state === 'unmounted' && row.m.state !== 'unmounting' && !row.sbxDeleted && !(await detachRequested(row.m))) state = 'parked';

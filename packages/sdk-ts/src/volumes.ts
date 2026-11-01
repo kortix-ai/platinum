@@ -153,6 +153,23 @@ export interface VolumeMount {
   stale?: boolean;
   /** When a write through the mount survives the loss of its host; `'commit'` for every mount today. Absent from an older API. */
   durability?: VolumeDurability;
+  /**
+   * `false`: asked for with `required: false` (`VolumeMountSpec.optional()`):
+   * the mount never fails its create or attach. While it cannot be mounted
+   * the platform holds it: `state` `'pending'` (retried with backoff, see
+   * `retry_at`) or `'failed'` (retried when the volume's head changes), with
+   * `code` and `error`. Absent from an older API (read it as `true`).
+   */
+  required?: boolean;
+  /** Machine code of the mount's last failure (e.g. `'sub_path_deriving'`, `'sub_path_too_large'`); null when it never failed or is mounted since. */
+  code?: string | null;
+  /** When the platform next tries a held `'pending'` optional mount; null otherwise. */
+  retry_at?: string | null;
+  /** How many times the platform has tried a held optional mount again. */
+  attempts?: number;
+  /** `sub_path_too_large`: the folder's size and the largest a sub_path mount may take. */
+  bytes?: number | null;
+  max_bytes?: number | null;
   created_at: string;
 }
 
@@ -546,29 +563,42 @@ export class VolumeMountSpec {
     readonly shareMode?: VolumeShareMode,
     /** Unset = the server default (see `VolumeShareFallback`). */
     readonly shareFallback?: VolumeShareFallback,
+    /** `false`: the mount never fails its create or attach (see `optional()`). */
+    readonly isRequired: boolean = true,
   ) {}
 
   /** Mount only this subdirectory (created on mount if missing). `/` is the whole volume. */
   subdir(path: string): VolumeMountSpec {
-    return new VolumeMountSpec(this.volume, absPath(path, 'subdir'), this.isReadOnly, this.shareMode, this.shareFallback);
+    return new VolumeMountSpec(this.volume, absPath(path, 'subdir'), this.isReadOnly, this.shareMode, this.shareFallback, this.isRequired);
   }
 
   /** Mount read-only. Writes fail with EROFS; `pull()` still works. */
   readOnly(): VolumeMountSpec {
-    return new VolumeMountSpec(this.volume, this.subdirPath, true, this.shareMode, this.shareFallback);
+    return new VolumeMountSpec(this.volume, this.subdirPath, true, this.shareMode, this.shareFallback, this.isRequired);
   }
 
   /** Ask for a share mode (preview; see `VolumeShareMode`), and optionally what a node request does when it cannot be served. */
   share(mode: VolumeShareMode, fallback?: VolumeShareFallback): VolumeMountSpec {
     return new VolumeMountSpec(this.volume, this.subdirPath, this.isReadOnly, shareMode(mode),
-      fallback === undefined ? this.shareFallback : shareFallback(fallback));
+      fallback === undefined ? this.shareFallback : shareFallback(fallback), this.isRequired);
   }
 
-  /** The `POST /v1/sandboxes` map value. `share` and `share_fallback` only when asked for. */
-  toJSON(): { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode; share_fallback?: VolumeShareFallback } {
-    const out: { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode; share_fallback?: VolumeShareFallback } = { volume: this.volume, read_only: this.isReadOnly, subdir: this.subdirPath };
+  /**
+   * Never fail the create (or attach) for this mount. When it cannot be
+   * mounted, the sandbox boots without it and the mount is held, `state`
+   * `'pending'` or `'failed'` with a `code`; the platform attaches it once it
+   * can. Nothing is at the mount path until then.
+   */
+  optional(): VolumeMountSpec {
+    return new VolumeMountSpec(this.volume, this.subdirPath, this.isReadOnly, this.shareMode, this.shareFallback, false);
+  }
+
+  /** The `POST /v1/sandboxes` map value. `share`, `share_fallback` and `required` only when asked for. */
+  toJSON(): { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode; share_fallback?: VolumeShareFallback; required?: false } {
+    const out: { volume: string; read_only: boolean; subdir: string; share?: VolumeShareMode; share_fallback?: VolumeShareFallback; required?: false } = { volume: this.volume, read_only: this.isReadOnly, subdir: this.subdirPath };
     if (this.shareMode) out.share = this.shareMode;
     if (this.shareFallback) out.share_fallback = this.shareFallback;
+    if (!this.isRequired) out.required = false;
     return out;
   }
 }
@@ -853,6 +883,8 @@ export class Volume {
   readOnly(): VolumeMountSpec { return new VolumeMountSpec(this.id).readOnly(); }
   /** Ask for a share mode (preview; see `VolumeShareMode` and `VolumeShareFallback`). */
   share(mode: VolumeShareMode, fallback?: VolumeShareFallback): VolumeMountSpec { return new VolumeMountSpec(this.id).share(mode, fallback); }
+  /** A mount of this volume that never fails its create or attach (`VolumeMountSpec.optional`). */
+  optional(): VolumeMountSpec { return new VolumeMountSpec(this.id).optional(); }
 
   // ── versions ──
   /** Commits on this volume, newest first. */
@@ -1422,10 +1454,12 @@ export class SandboxVolumes {
   /** Mount a volume at `path`. Waits up to 30 s for the mount; a slower one
    *  comes back with `state: 'pending'`. The path travels in the body (the URL
    *  segment is a placeholder), since scoped keys are refused `%` in a path. */
-  async attach(path: string, volume: VolumeMountInput, opts?: { share?: VolumeShareMode; shareFallback?: VolumeShareFallback }): Promise<VolumeMount> {
+  async attach(path: string, volume: VolumeMountInput, opts?: { share?: VolumeShareMode; shareFallback?: VolumeShareFallback; required?: boolean }): Promise<VolumeMount> {
     let m = toMountSpec(volume);
     if (opts?.share !== undefined) m = m.share(opts.share, opts.shareFallback);
-    else if (opts?.shareFallback !== undefined) m = new VolumeMountSpec(m.volume, m.subdirPath, m.isReadOnly, m.shareMode, shareFallback(opts.shareFallback));
+    else if (opts?.shareFallback !== undefined) m = new VolumeMountSpec(m.volume, m.subdirPath, m.isReadOnly, m.shareMode, shareFallback(opts.shareFallback), m.isRequired);
+    // required: false answers 202 with the mount held instead of an error.
+    if (opts?.required === false) m = m.optional();
     const spec = m.toJSON();
     // Safe to send again: the API answers an identical attach with the mount
     // it already made (200), so a 503 or a dropped connection after the

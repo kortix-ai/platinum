@@ -41,6 +41,9 @@ function whSecret(sub: any): string {
 // "send test" endpoint emits; it isn't produced by any lifecycle path.
 export const WEBHOOK_EVENTS = [
   'sandbox.created', 'sandbox.state_updated', 'sandbox.deleted',
+  // A volume mount marked required: false changed state: held pending or
+  // failed (with its code), attached again, or mounted (vol/optionalMounts.ts).
+  'sandbox.volume_mount_updated',
   'snapshot.created', 'snapshot.removed',
   'template.state_updated',
   'org.usage_alert', 'org.usage_limit_reached',

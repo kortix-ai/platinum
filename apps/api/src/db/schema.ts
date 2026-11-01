@@ -1731,6 +1731,20 @@ export const volumeMounts = pgTable('volume_mounts', {
   serial: text('serial'),
   commandId: text('command_id'),
   error: text('error'),
+  // Optional mounts (vol/optionalMounts.ts). `required` false: the caller
+  // asked that this mount never fail its create or attach. A mount that
+  // could not be prepared or attached is HELD by the control plane instead:
+  // retry_at set, no host has a device for it, state 'pending' (it retries
+  // with backoff) or 'failed' (deterministic; a new head or cap retries it).
+  // error_code is the machine code of the last failure, error_detail its
+  // extra fields (bytes and max_bytes for sub_path_too_large, the head it
+  // failed at), attempts how many retries it took. All NULL / 0 / true on a
+  // mount that never failed: a required mount behaves as before.
+  required: boolean('required').notNull().default(true),
+  errorCode: text('error_code'),
+  errorDetail: jsonb('error_detail').$type<Record<string, unknown>>(),
+  retryAt: timestamp('retry_at', { withTimezone: true }),
+  attempts: integer('attempts').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   unmountedAt: timestamp('unmounted_at', { withTimezone: true }),

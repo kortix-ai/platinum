@@ -1009,12 +1009,19 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mount?.mountId;
         if (!mountId) return;
         if (body.status === 'done') {
-          await db.update(volumeMounts).set({
+          const [got] = await db.update(volumeMounts).set({
             state: 'mounted', deviceId: r.deviceId ?? null, serial: r.serial ?? null,
             ...(r.generation ? { generation: Number(r.generation) } : {}),
-            ...(r.mountedCommitId ? { mountedCommitId: r.mountedCommitId, subCurrentCommitId: clearSubCurrent(r.mountedCommitId) } : {}), error: null, updatedAt: now,
-          }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending')));
-        } else {
+            ...(r.mountedCommitId ? { mountedCommitId: r.mountedCommitId, subCurrentCommitId: clearSubCurrent(r.mountedCommitId) } : {}), error: null, errorCode: null, updatedAt: now,
+          }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'))).returning();
+          // An optional mount the retry loop attached: announced, and caught
+          // up when it opened behind its head (optionalMounts.ts retryHeld).
+          if (got && got.required === false) {
+            const { emitMountState } = await import('./optionalMounts');
+            emitMountState(got.orgId, got.sandboxId, got.id);
+            void import('./driveSync').then((d) => d.scheduleMountSync(got.id));
+          }
+        } else if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code: r.code, error: body.errorMessage }))) {
           // A detach in flight owns the row: its own completion ends it.
           await db.update(volumeMounts).set({ state: 'failed', error: body.errorMessage ?? r.code ?? 'mount failed', unmountedAt: now, updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.state, 'unmounting')));

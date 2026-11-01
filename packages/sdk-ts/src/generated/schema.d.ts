@@ -1588,6 +1588,8 @@ export interface components {
             placed_pool?: string | null;
             exposed?: components["schemas"]["ExposedPort"][];
             volume_mounts?: components["schemas"]["VolumeMount"][];
+            /** @description Present only when an optional mount (required: false) has no mount because its volume did not resolve. */
+            volume_mount_failures?: components["schemas"]["VolumeMountFailure"][];
         };
         ExecResponse: {
             result: components["schemas"]["ExecResult"];
@@ -1775,7 +1777,34 @@ export interface components {
             durability?: "commit" | "node" | "peer";
             /** @description The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward. */
             exclusive?: boolean;
+            /** @description false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code. */
+            required?: boolean;
+            /** @description Machine code of the mount's last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume's head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response's volume_mount_failures. */
+            code?: string | null;
+            /** @description When the platform next tries a held "pending" optional mount; null otherwise. */
+            retry_at?: string | null;
+            /** @description How many times the platform has tried a held optional mount again. */
+            attempts?: number;
+            /** @description sub_path_too_large: the size of the folder. */
+            bytes?: number | null;
+            /** @description sub_path_too_large: the largest folder a sub_path mount may take. */
+            max_bytes?: number | null;
             created_at?: string;
+        };
+        /** @description An optional mount (required: false) of a create that has no mount at all, because its volume did not resolve. Only in the create response; the sandbox boots without it. */
+        VolumeMountFailure: {
+            mount_path: string;
+            /** @description The volume as the request named it. */
+            volume: string;
+            subdir?: string;
+            read_only?: boolean;
+            /** @description Always false. */
+            required?: boolean;
+            /** @description Always "failed". */
+            state: string;
+            /** @description volume_not_found or volume_in_other_region. */
+            code: string;
+            error: string;
         };
         VolumeTag: {
             name: string;
@@ -1801,6 +1830,11 @@ export interface components {
              * @default false
              */
             delete_with_sandbox: boolean;
+            /**
+             * @description false: the mount never fails the create (or attach). When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume's head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.
+             * @default true
+             */
+            required: boolean;
             /**
              * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
              * @default private
@@ -2309,6 +2343,11 @@ export interface operations {
                     volume: string;
                     read_only?: boolean;
                     subdir?: string;
+                    /**
+                     * @description false: the mount never fails the attach: one that cannot be prepared answers 202 with the mount held. When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume's head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.
+                     * @default true
+                     */
+                    required?: boolean;
                     /** @description Read-only mounts only: a tag or commit id to serve instead of the head. */
                     ref?: string;
                     /** @description The mount path, when {mount} is not one. */
@@ -4324,7 +4363,7 @@ export interface operations {
                         /** @description The code of the worst reason; null when ok. */
                         reason: string | null;
                         reasons: {
-                            /** @description gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed */
+                            /** @description gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed */
                             code: string;
                             /** @enum {string} */
                             severity: "stuck" | "degraded" | "notice";
