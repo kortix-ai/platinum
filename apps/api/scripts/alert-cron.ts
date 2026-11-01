@@ -1782,6 +1782,24 @@ export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg:
 export const WAL_SLOT_WARN_MB = 2048, WAL_SLOT_CRIT_MB = 5120;
 export const WAL_SLOT_INACTIVE_WARN_MIN = 10, WAL_SLOT_INACTIVE_CRIT_MIN = 60;
 
+/** The gate-comparable `count` for a metric that GROWS BY ITSELF every tick
+ *  while the problem merely persists: an age, or WAL piling up behind a dead
+ *  consumer.
+ *
+ *  decideDeliveries re-pages whenever `count` rises. Fed raw seconds, an age
+ *  rises on every 2-minute run, so "still broken" reads as "worse" every time
+ *  and the hourly-reminder rule never gets a say. Because the message embeds the
+ *  same number, Better Stack also opens a DISTINCT issue per page. 2026-11-01:
+ *  US replication stalled at 04:05, the US copy of the spend heartbeat froze,
+ *  and spend_gate_stale@us-east paged 326 times in 11 h — every page identical
+ *  except the seconds. vol_sweep_stale already counts in hours and was held
+ *  correctly through the same window.
+ *
+ *  Ages count in whole hours (a re-page per hour of growth, the same cadence as
+ *  the reminder); sizes count in doublings. The message keeps the exact number. */
+export const ageHours = (sec: number) => Math.floor(Math.max(0, sec) / 3600);
+export const sizeDoublings = (mb: number) => Math.floor(Math.log2(Math.max(1, mb)));
+
 /** The fleet-capacity box, as a person reads it: '16 vCPU/64 GB/100 GB'. */
 export function boxShape(cfg: Pick<Config, 'boxCpu' | 'boxRamMb' | 'boxDiskGb'>): string {
   return `${cfg.boxCpu} vCPU/${Math.round(cfg.boxRamMb / 1024)} GB/${cfg.boxDiskGb} GB`;
@@ -1930,17 +1948,17 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
     + `to_jsonb(s)->>'inactive_since' AS inactive_since FROM pg_replication_slots s WHERE slot_type = 'logical'. Fix the subscriber; `
     + `if it cannot catch up, SELECT pg_drop_replication_slot('<slot>') (then re-seed that subscription).`;
   if (m.walSlotRetainedMb >= WAL_SLOT_CRIT_MB)
-    alerts.push({ key: 'wal_slot_retention', severity: 'critical', count: m.walSlotRetainedMb,
+    alerts.push({ key: 'wal_slot_retention', severity: 'critical', count: sizeDoublings(m.walSlotRetainedMb),
       message: `a logical replication slot holds back ${m.walSlotRetainedMb} MB of WAL on this database (max_slot_wal_keep_size is unlimited): `
         + `the disk fills until every write fails. ${walFix}` });
   else if (m.walSlotRetainedMb >= WAL_SLOT_WARN_MB)
-    alerts.push({ key: 'wal_slot_retention', severity: 'warning', count: m.walSlotRetainedMb,
+    alerts.push({ key: 'wal_slot_retention', severity: 'warning', count: sizeDoublings(m.walSlotRetainedMb),
       message: `a logical replication slot holds back ${m.walSlotRetainedMb} MB of WAL and growing means its subscriber is not consuming. ${walFix}` });
   if (m.walSlotInactiveMin >= WAL_SLOT_INACTIVE_CRIT_MIN)
-    alerts.push({ key: 'wal_slot_inactive', severity: 'critical', count: m.walSlotInactiveMin,
+    alerts.push({ key: 'wal_slot_inactive', severity: 'critical', count: ageHours(m.walSlotInactiveMin * 60),
       message: `a logical replication slot has had no consumer for ${m.walSlotInactiveMin} min: its subscriber is down and the slot is retaining WAL. ${walFix}` });
   else if (m.walSlotInactiveMin >= WAL_SLOT_INACTIVE_WARN_MIN)
-    alerts.push({ key: 'wal_slot_inactive', severity: 'warning', count: m.walSlotInactiveMin,
+    alerts.push({ key: 'wal_slot_inactive', severity: 'warning', count: ageHours(m.walSlotInactiveMin * 60),
       message: `a logical replication slot has had no consumer for ${m.walSlotInactiveMin} min. ${walFix}` });
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
@@ -2239,13 +2257,13 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `billable sandboxes are at ${m.billingSampleCeilingPct}% of the uptime sampler's per-cycle scan budget (${SAMPLE_CEILING} candidates)`
         + ` — at 100% the cycle starts stopping early and settlement latency stops being 60s. This is the lead time; there is none after the cliff.` });
   if (m.billingUnsettledSec >= cfg.billingUnsettledCritSec)
-    alerts.push({ key: 'billing_unsettled_age', severity: 'critical', count: m.billingUnsettledSec,
+    alerts.push({ key: 'billing_unsettled_age', severity: 'critical', count: ageHours(m.billingUnsettledSec),
       message: `the oldest unsettled billing watermark is ${m.billingUnsettledSec}s old`
         + ` — usage is metered but not settled, and past billing.max_arrears_secs the excess is WRITTEN OFF rather than billed.`
         + ` Either the sampler is not running (check the leader and platinum_billing_sample_cycles_total), or it is running and cannot keep up (check platinum_billing_sample_batch_stops_total).`
         + ` Name the laggards: SELECT w.sandbox_id, s.state, w.billed_through FROM sandbox_billing_watermark w JOIN sandboxes s ON s.id = w.sandbox_id WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL ORDER BY w.billed_through LIMIT 20;` });
   else if (m.billingUnsettledSec >= cfg.billingUnsettledWarnSec)
-    alerts.push({ key: 'billing_unsettled_age', severity: 'warning', count: m.billingUnsettledSec,
+    alerts.push({ key: 'billing_unsettled_age', severity: 'warning', count: ageHours(m.billingUnsettledSec),
       message: `the oldest unsettled billing watermark is ${m.billingUnsettledSec}s old, past MAX_SAMPLE_SECS`
         + ` — one cycle can no longer settle it in full, so the backlog has started to compound rather than clear.` });
   // NOT a warning. Once the verdicts have expired the platform is not enforcing
@@ -2253,7 +2271,7 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   // construction the ones spending the most. Nothing else here can see it: the
   // gate, its cache and its fail-open all live inside a process.
   if (m.spendGateStaleSec >= cfg.spendGateStaleSec)
-    alerts.push({ key: 'spend_gate_stale', severity: 'critical', count: m.spendGateStaleSec,
+    alerts.push({ key: 'spend_gate_stale', severity: 'critical', count: ageHours(m.spendGateStaleSec),
       message: `the spend-limit evaluator last completed a sweep ${m.spendGateStaleSec}s ago (limit ${cfg.spendGateStaleSec}s)`
         + ` — cached verdicts expire after 10 minutes and the gate then answers NOT-OVER-LIMIT for every org, so hard usage limits are no longer being enforced.`
         + ` The per-org month-to-date read grows with the period, so this is reached by ordinary growth late in the month.`
