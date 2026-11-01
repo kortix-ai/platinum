@@ -720,9 +720,9 @@ func volEnsureDaemon(ctx context.Context) error {
 			cancel()
 			if err != nil {
 				// Never kill a daemon that is still working: it may be
-				// mid-commit on a loaded disk (volUnansweredMax bounds it).
+				// mid-commit on a loaded disk (keepUnanswered bounds it).
 				after, afterOK := volDaemonWork(pids)
-				if keep, why := volLive.keepUnanswered(time.Now(), before, beforeOK, after, afterOK); keep {
+				if keep, why := volLive.keepUnanswered(time.Now(), before, beforeOK, after, afterOK, volDaemonInKernel(pids)); keep {
 					return fmt.Errorf("daemon pids %v not answering (%v), but %s; not restarting it yet", pids, err, why)
 				}
 			}

@@ -20,6 +20,7 @@ import { suspendedResponse } from '../orgSuspension';
 import { volLimits, volV1Enabled, cfgNumber, K, rootVolumeEnabled, volNodeShareEnabled, volNodeShareDraining } from '../config';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
+import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { orgScope, waitForCommand } from './_helpers';
 import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
@@ -43,7 +44,7 @@ import {
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
 import {
-  MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts, prepareMountSet,
+  MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostVolFacts, mountsWithNames, prepareMounts, prepareMountSet,
   mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
 } from '../vol/mounts';
 import { withHoldCode } from '../vol/mountHolds';
@@ -957,13 +958,24 @@ async function isSameAttach(orgId: string, row: MountRow, req: { volume: string;
 }
 
 /** Waits on the mount's command and answers: 201 a new mount, 200 a replayed one, 202 either still pending. */
-async function answerAttach(c: any, mountId: string, cmdId: string | null, replayed: boolean) {
+async function answerAttach(c: any, mountId: string, cmdId: string | null, replayed: boolean, clock?: PhaseClock) {
   const cmd = cmdId ? await waitForCommand(cmdId, MOUNT_WAIT_MS) : null;
-  const [row] = await mountsWithNames(eq(volumeMounts.id, mountId));
+  clock?.mark('host');
+  let [row] = await mountsWithNames(eq(volumeMounts.id, mountId));
   // An optional mount the host could not attach is held (optionalMounts.ts
   // holdAfterHostFailure, run as the completion lands), not failed: 202 with it.
   if (cmd?.status === 'failed' && row && row.required === false) return c.json(row, 202);
   if (cmd?.status === 'failed') throw hostFailure(cmd, 'unavailable');
+  // The completion is also the mounted report, written just after the
+  // command's own row: a wait that saw the command done on its backstop
+  // re-read can be a moment ahead of it.
+  if (cmd?.status === 'done' && row?.state === 'pending') {
+    row = (await waitUntil(mountKey(mountId), 2_000, async () => {
+      const [r] = await mountsWithNames(eq(volumeMounts.id, mountId));
+      return r && r.state !== 'pending' ? r : null;
+    })) ?? row;
+  }
+  if (clock) { clock.mark('answer'); console.log(`[attach-timing] ${mountId} ${clock.line()}`); }
   const settled = cmd?.status === 'done' || (!cmdId && row?.state === 'mounted');
   return c.json(row, settled ? (replayed ? 200 : 201) : 202);
 }
@@ -1054,6 +1066,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
   }))
 
   .post('/:id/volumes/:mount', wrap(async (c) => {
+    const clock = createPhaseClock();
     const auth = c.get('auth');
     const sbx = await loadSandbox(c);
     const body = await jsonObjectBody(c.req);
@@ -1072,6 +1085,12 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const required = `volumes:${readOnly ? 'read' : 'write'}`;
       return c.json({ error: `mounting a volume needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
     }
+    clock.mark('load');
+    // Independent reads, in flight together; each is still decided in the
+    // order the checks below make.
+    const liveP = findSandboxMount(sbx.id, mountPath);
+    const hostP = hostVolFacts(sbx.hostId);
+    liveP.catch(() => {}); hostP.catch(() => {});
     if ((await templateVolumeSupport(sbx.templateId)) === false) {
       return err(c, 409, 'template_lacks_volume_support', "this sandbox's template was built before volumes were available; build a new template from any image (for example `pt template build my-template --image ubuntu:24.04 --wait`) and create the sandbox from it; see the Templates docs", { template_id: sbx.templateId });
     }
@@ -1090,14 +1109,18 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // A retry of an attach that already landed (its response lost to a dropped
     // connection, a timeout or a 503) answers with that mount, before
     // prepareMounts pays the departing-writer and sub_path waits again.
-    const live = await findSandboxMount(sbx.id, mountPath);
+    clock.mark('caps');
+    const live = await liveP;
+    clock.mark('replay');
     if (live && await isSameAttach(auth.orgId, live, { volume: body.volume, subdir, readOnly, ref, share, required })) {
       return answerAttach(c, live.id, live.commandId, true);
     }
     const set = await prepareMountSet(auth.orgId, [spec], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
+    clock.mark('prepare');
     let prepared: PreparedMount | undefined = set.prepared[0];
     let held: HeldMount | undefined = set.held[0];
-    if (prepared && !(await hostCanMount(sbx.hostId, prepared.vol.storageConfigFingerprint))) {
+    const hostFacts = await hostP;
+    if (prepared && !hostMountsWith(hostFacts, prepared.vol.storageConfigFingerprint)) {
       const why = "this sandbox's host cannot mount this volume; stop and start the sandbox to move it to a host that can";
       if (required) return err(c, 409, 'conflict', why);
       held = await holdFor(auth.orgId, spec, withHoldCode(new VolConflict(409, 'conflict', why), 'host_cannot_mount'), mayWriteVolumes(auth));
@@ -1105,6 +1128,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     }
     // An optional attach whose volume does not resolve has no row to hold.
     if (held && !held.vol) return err(c, (held.cause as any)?.status ?? 404, held.code as any, held.error, (held.cause as any)?.extra);
+    clock.mark('hostcheck');
     const maxPrivate = volLimits(auth.orgId).volMaxMountsPerSandbox;
     let hostId = '';
     // Retrying the whole transaction on a dropped connection is safe because
@@ -1164,11 +1188,13 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // replica on that host (vol/nodeReplicas.ts), opened in this transaction.
       const cmd = row.shareEffective === 'node'
         ? await enqueueTx(locked.hostId, sbx.id, SHARE_ATTACH_OP, shareAttachPayload(row), tx)
-        : await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit, await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol)) }, tx);
+        : await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit,
+            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol)) }, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
       hostId = locked.hostId;
       return { row, cmd: cmd as string | null, replayed: false };
     }), { alsoRetry: isTransientDbConnectionError, max: 3, baseDelayMs: 100 });
+    clock.mark('tx');
     if (out.replayed) return answerAttach(c, out.row.id, out.cmd, true);
     if (held) {
       const [row] = await mountsWithNames(eq(volumeMounts.id, out.row.id));
@@ -1178,7 +1204,8 @@ export const sandboxVolumesRoute = new Hono<Env>()
     }
     wakeHost(hostId);
     await audit(c, 'sandbox.volume.attach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: out.row.id, volume_id: prepared!.vol.id, mount_path: mountPath, read_only: prepared!.readOnly, ...(share ? { share, share_effective: out.row.shareEffective ?? 'private' } : {}), ...(required ? {} : { required: false }) } });
-    return answerAttach(c, out.row.id, out.cmd, false);
+    clock.mark('audit');
+    return answerAttach(c, out.row.id, out.cmd, false, clock);
   }))
 
   // ptxp-v2 P1, §9 step 6: move a STOPPED root-volume box to the v2 layout

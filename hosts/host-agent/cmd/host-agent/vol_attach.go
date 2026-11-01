@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -122,6 +123,52 @@ func volDropOptionalBeforeBoot(sandboxID string, m vold.VolMount, code string, e
 	volReport(sandboxID, m.MountID, vold.MountReport{State: "failed", Code: code, Generation: m.Generation, Error: "device open failed: " + err.Error()})
 }
 
+// volOpenRestartWait bounds how long an open the daemon died under waits for
+// the supervisor's next daemon: the kill's wait (30 s) and a new daemon's
+// recovery of every mount on the host (volEnsureDaemon gives it 60 s).
+const volOpenRestartWait = 90 * time.Second
+
+// volOpen opens a mount's device, once more on the next daemon when the one
+// serving the call died under it (killed as wedged, or crashed): a sandbox
+// create then sees a restart's latency instead of failing. Sending it again
+// is safe: an open is keyed by mount and generation, and the next daemon
+// either recovered what the dead one began (Daemon.Open answers the live
+// Mount) or never saw it (it opens afresh).
+func volOpen(ctx context.Context, c *vold.Client, spec vold.MountSpec) (vold.MountInfo, error) {
+	was := volDaemonPid.Load()
+	mi, err := c.Open(ctx, spec)
+	if err == nil || !volDaemonDiedUnder(err) || ctx.Err() != nil {
+		return mi, err
+	}
+	next := volAwaitNextDaemon(ctx, was, volOpenRestartWait)
+	if next == nil {
+		return mi, err
+	}
+	log.Printf("[host-agent] %s: open %s/g%d: %v; the volume daemon was replaced under it, opening on the next one", spec.SandboxID, spec.MountID, spec.Generation, err)
+	return next.Open(ctx, spec)
+}
+
+// volAwaitNextDaemon waits, for at most wait, for the supervisor to serve a
+// daemon other than pid was; nil when none came.
+func volAwaitNextDaemon(ctx context.Context, was int64, wait time.Duration) *vold.Client {
+	deadline := time.Now().Add(wait)
+	for {
+		if pid := volDaemonPid.Load(); pid > 0 && pid != was {
+			if c := volClient(); c != nil {
+				return c
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
 // volPrepareBoot opens every mount's device ahead of a cold boot, so startVM
 // can put them on the CH command line. A required mount that cannot be
 // opened fails the boot; an optional one is left out and reported failed.
@@ -161,7 +208,7 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			mi, err := c.Open(ctx, volSpec(sandboxID, m))
+			mi, err := volOpen(ctx, c, volSpec(sandboxID, m))
 			if err != nil {
 				errs[i] = err
 				return
@@ -1011,15 +1058,32 @@ func volHotplugQueues(sandboxID string) int {
 	return min(max(cpu, 1), 8)
 }
 
+// volDiskConfig is volDiskSpec as CH's DiskConfig JSON (the shape vm.info
+// reports), with the disk rate limiter a cold boot gives the same disk.
+func volDiskConfig(d vold.Device, queues int, l vmRateLimits) map[string]any {
+	c := map[string]any{
+		"path": d.NodePath, "readonly": d.ReadOnly, "image_type": "Raw", "direct": true,
+		"num_queues": max(queues, 1), "queue_size": 256, "id": d.CHID, "serial": d.Serial,
+	}
+	if rl := l.diskRateLimiterJSON(); rl != nil {
+		c["rate_limiter_config"] = rl
+	}
+	return c
+}
+
+// volAddDisk hot-plugs a volume disk through CH's API socket, in process: a
+// ch-remote exec cost more than CH's own add-disk on every attach.
 func volAddDisk(sandboxID, apiSock string, d vold.Device) error {
 	if err := volEnsureNode(d); err != nil {
 		return err
 	}
 	// The same per-disk speed limit a cold boot gives this volume (vm_ratelimit.go).
-	spec := volDiskSpec(d, volHotplugQueues(sandboxID)) + vmRateLimitsFromEnv().diskOpts()
-	out, err := chRemoteCtx(apiSock, 30*time.Second, "add-disk", spec)
+	body, err := json.Marshal(volDiskConfig(d, volHotplugQueues(sandboxID), vmRateLimitsFromEnv()))
 	if err != nil {
-		return fmt.Errorf("ch add-disk: %w: %s", err, strings.TrimSpace(string(out)))
+		return err
+	}
+	if _, err := chAPIRequestBody(apiSock, 30*time.Second, http.MethodPut, "vm.add-disk", body); err != nil {
+		return fmt.Errorf("ch add-disk: %w", err)
 	}
 	return nil
 }
@@ -1056,7 +1120,7 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	steps := newVolSteps()
 	defer func() { log.Printf("[perf] %s volume.mount %s%s", p.SandboxID, p.Mount.MountID, steps) }()
 	volNoteSandbox(p.SandboxID)
-	mi, err := c.Open(ctx, volSpec(p.SandboxID, p.Mount))
+	mi, err := volOpen(ctx, c, volSpec(p.SandboxID, p.Mount))
 	steps.mark("open")
 	if err != nil {
 		return nil, err
@@ -1111,8 +1175,9 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	if p.Mount.ReadOnly && p.Mount.View {
 		go volViewEnsureWALAfterMount(p.SandboxID, p.Mount.MountID)
 	}
-	volReport(p.SandboxID, p.Mount.MountID, vold.MountReport{State: "mounted", Generation: p.Mount.Generation,
-		MountedCommitID: p.Mount.Commit.CommitID, BaseCommitID: p.Mount.BaseCommitID, DeviceID: d.CHID, Serial: d.Serial})
+	// The completion is the mounted report: the CP applies it before it
+	// answers the attach (vol/hostApi.ts), one round trip fewer than a
+	// report sent first.
 	res := map[string]any{
 		"mountId": p.Mount.MountID, "deviceId": d.CHID, "serial": d.Serial, "guestDevice": guestDev,
 		"generation": p.Mount.Generation, "mountedCommitId": p.Mount.Commit.CommitID,
@@ -2249,7 +2314,7 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 			// inode survived but whose data reads as zeros, seen on the rig).
 			spec.Reopen = true
 		}
-		mi, err := c.Open(ctx, spec)
+		mi, err := volOpen(ctx, c, spec)
 		if err != nil {
 			closeOpened()
 			var ce *vold.CodedError

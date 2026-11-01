@@ -1009,17 +1009,33 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mount?.mountId;
         if (!mountId) return;
         if (body.status === 'done') {
+          // The completion is the mount's mounted report: the host no longer
+          // sends one first (a round trip on every attach). It applies what
+          // that report applied, to the generation this command opened, and
+          // only while the row still waits for it (an older host's report
+          // already moved it).
+          const gen = Number(r.generation ?? p.mount?.generation ?? 0);
+          const commitId = r.mountedCommitId ?? p.mount?.commit?.commitId;
           const [got] = await db.update(volumeMounts).set({
-            state: 'mounted', deviceId: r.deviceId ?? null, serial: r.serial ?? null,
-            ...(r.generation ? { generation: Number(r.generation) } : {}),
-            ...(r.mountedCommitId ? { mountedCommitId: r.mountedCommitId, subCurrentCommitId: clearSubCurrent(r.mountedCommitId) } : {}), error: null, errorCode: null, updatedAt: now,
-          }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'))).returning();
-          // An optional mount the retry loop attached: announced, and caught
-          // up when it opened behind its head (optionalMounts.ts retryHeld).
-          if (got && got.required === false) {
-            const { emitMountState } = await import('./optionalMounts');
-            emitMountState(got.orgId, got.sandboxId, got.id);
-            void import('./driveSync').then((d) => d.scheduleMountSync(got.id));
+            state: 'mounted', deviceId: r.deviceId ?? null, serial: r.serial ?? null, dirtyBytes: 0,
+            ...(gen ? { generation: gen } : {}),
+            ...(commitId ? { mountedCommitId: commitId, subCurrentCommitId: clearSubCurrent(commitId) } : {}),
+            ...(p.mount?.baseCommitId ? { baseCommitId: p.mount.baseCommitId } : {}), error: null, errorCode: null, updatedAt: now,
+          }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'), isNull(volumeMounts.unmountedAt),
+            ...(gen ? [eq(volumeMounts.generation, gen)] : []))).returning();
+          if (got) {
+            notifyVol(appliedKey(got.volumeId));
+            // As the report did: a temporary volume stays alive, and a drive
+            // mount that opened behind a head that moved meanwhile catches up.
+            void db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, got.volumeId), eq(volumes.temporary, true)))
+              .catch((e: any) => console.warn(`[vol] heartbeat of ${got.volumeId} on mount ${mountId}: ${e?.message ?? e}`));
+            void scheduleMountSync(mountId).catch((e: any) => console.warn(`[vol] sync of mount ${mountId}: ${e?.message ?? e}`));
+            // An optional mount the retry loop attached is announced
+            // (optionalMounts.ts retryHeld).
+            if (got.required === false) {
+              const { emitMountState } = await import('./optionalMounts');
+              emitMountState(got.orgId, got.sandboxId, got.id);
+            }
           }
         } else if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code: r.code, error: body.errorMessage }))) {
           // A detach in flight owns the row: its own completion ends it.

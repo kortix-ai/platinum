@@ -1939,7 +1939,16 @@ export async function resetGuestCaps(templateId: string): Promise<boolean> {
 
 /** Can this host take a mount of this volume right now? */
 export async function hostCanMount(hostId: string, fingerprint: string | null): Promise<boolean> {
+  return hostMountsWith(await hostVolFacts(hostId), fingerprint);
+}
+
+/** What hostCanMount reads of a host, read once by a caller that also needs its volV. */
+export type HostVolFacts = { volV: number; fp: string | null } | null;
+export async function hostVolFacts(hostId: string): Promise<HostVolFacts> {
   const [h] = await db.select({ volV: hosts.volV, fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+  return h ? { volV: Number(h.volV ?? 0), fp: h.fp ?? null } : null;
+}
+export function hostMountsWith(h: HostVolFacts, fingerprint: string | null): boolean {
   return !!h && h.volV >= 1 && (!fingerprint || h.fp === fingerprint);
 }
 
