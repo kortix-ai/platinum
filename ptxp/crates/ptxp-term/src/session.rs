@@ -208,6 +208,9 @@ pub(crate) struct Tuning {
     /// The same before any pong (an edge that drops client pings must not
     /// cost a reconnect every few seconds; the server pings every 25 s).
     pub dead_unproven: Duration,
+    /// A connection whose holder has not answered for this long is dialled
+    /// again (its bytes are never shown, see `reveal_at`).
+    pub reveal_give_up: Duration,
     /// Piped stdin: after the last output, how long until the session is done.
     pub idle: Duration,
     /// SIGHUP: how long the kill-session exec may take.
@@ -230,6 +233,7 @@ impl Default for Tuning {
             ping: Duration::from_secs(2),
             dead: Duration::from_secs(6),
             dead_unproven: Duration::from_secs(40),
+            reveal_give_up: Duration::from_secs(20),
             idle: Duration::from_millis(2500),
             kill: Duration::from_secs(5),
             reconnect_for: RECONNECT_FOR,
@@ -1132,6 +1136,7 @@ impl<R: Remote> Session<'_, R> {
         let mut reveal = Reveal::new();
         let reveal_at = tokio::time::sleep(tune.reveal);
         tokio::pin!(reveal_at);
+        let reveal_since = Instant::now();
         let mut drawn = false;
         let mut first = true;
         // The size the box has, and the size this window wants.
@@ -1368,13 +1373,27 @@ impl<R: Remote> Session<'_, R> {
                     return End::Dropped;
                 }
                 _ = names.tick() => self.follow_rename(),
+                // The holder has not answered yet (a busy box: its login shell
+                // took longer, prod 2026-11-01). What came before its marker is
+                // that shell: the echo of the bootstrap line, typed before its
+                // `stty -echo` ran. It is never shown (it was drawn over an
+                // agent's screen), and the window is not ready on it: keys
+                // would go to that shell, and the stream's offset would be lost
+                // (the next reconnect replayed the whole ring, from the middle
+                // of a sequence). It waits on, and a connection that never
+                // brings the holder is dialled again.
                 _ = &mut reveal_at, if !reveal.is_open() => {
-                    let o = reveal.flush();
-                    ready!(self);
-                    if !o.is_empty() {
-                        self.modes.observe(&o);
-                        self.term.out.write(&o);
+                    if reveal_since.elapsed() >= tune.reveal_give_up {
+                        self.trace(&format!("no holder after {} ms: dialling again", reveal_since.elapsed().as_millis()));
+                        return End::Dropped;
                     }
+                    self.trace("the holder has not answered yet: waiting");
+                    if *ever_ready {
+                        self.show_reconnecting();
+                    } else if !self.slow_shown {
+                        self.slow();
+                    }
+                    reveal_at.as_mut().reset(tokio::time::Instant::now() + tune.reveal);
                 }
                 _ = sleep_until(resize_at), if resizing.is_none() => {
                     resize_at = None;
