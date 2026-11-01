@@ -1667,11 +1667,17 @@ const CLAIM_REFRESH_MS = 24 * HOUR;
 /**
  * Make every object an expired (not yet purged) commit reaches safe to build
  * a new head on. Such a commit left the live set, so the sweep may already
- * have quarantined its blocks, or be about to. For each object: in the org
+ * have quarantined its objects, or be about to. For each object: in the org
  * namespace and fresh, nothing to do; older than a day, refresh it
  * (self-copy), which an in-flight sweep's re-stat sees as a claim; only in
  * trash/, copy it back. Missing everywhere: the commit cannot be restored.
  * A retained commit is in every sweep's live set and needs none of this.
+ *
+ * A block is held by whichever object stores it: blocks/<sha> (whole), or
+ * (format 2 and 3) recipes/<sha> plus every pack that recipe names. A block
+ * stored only as a recipe has no blocks/<sha>, so the recipe and its packs
+ * are what is claimed. A format 3 segment's locator is claimed beside it
+ * when there is one; it is only a hint, so a missing one is no refusal.
  */
 export async function claimCommitObjects(vol: { id: string; orgId: string }, commit: Pick<CommitRecord, 'id' | 'expiredAt' | 'purgedAt'>): Promise<{ checked: number; refreshed: number; resurrected: number }> {
   const out = { checked: 0, refreshed: 0, resurrected: 0 };
@@ -1681,18 +1687,47 @@ export async function claimCommitObjects(vol: { id: string; orgId: string }, com
   if (!s3) throw new VolConflict(503, 'unavailable', 'object storage is not configured on this control plane');
   const dir = commitDir(s3.cfg, vol.orgId, vol.id, commit.id);
   const now = Date.now();
-  const claim = async (kind: ObjKind, sha: string): Promise<void> => {
-    out.checked++;
+  const reclaimed = () => new VolConflict(404, 'not_found', `commit ${commit.id} can no longer be restored: its data was reclaimed`);
+  // Claims the org's copy of an object if it has one, refreshing it when old.
+  const live = async (kind: ObjKind, sha: string): Promise<boolean> => {
     const key = objKey(s3.cfg, vol.orgId, kind, sha);
     const st = await statObject(s3, key);
-    if (st) {
-      if (!Number.isFinite(st.mtimeMs) || st.mtimeMs < now - CLAIM_REFRESH_MS) { await copyObject(s3, key, key, { refresh: true }); out.refreshed++; }
-      return;
-    }
+    if (!st) return false;
+    if (!Number.isFinite(st.mtimeMs) || st.mtimeMs < now - CLAIM_REFRESH_MS) { await copyObject(s3, key, key, { refresh: true }); out.refreshed++; }
+    return true;
+  };
+  // Copies an object the sweep quarantined back into the org namespace.
+  const resurrect = async (kind: ObjKind, sha: string): Promise<boolean> => {
     const tk = trashKey(s3.cfg, vol.orgId, kind, sha);
-    if (await statObject(s3, tk)) { await copyObject(s3, tk, key); out.resurrected++; return; }
+    if (!(await statObject(s3, tk))) return false;
+    await copyObject(s3, tk, objKey(s3.cfg, vol.orgId, kind, sha));
+    out.resurrected++;
+    return true;
+  };
+  const held = async (kind: ObjKind, sha: string): Promise<boolean> => (await live(kind, sha)) || resurrect(kind, sha);
+  const claim = async (kind: ObjKind, sha: string): Promise<void> => {
+    out.checked++;
+    if (await held(kind, sha)) return;
     if (await statObject(s3, platformObjKey(s3.cfg, kind, sha))) return;
-    throw new VolConflict(404, 'not_found', `commit ${commit.id} can no longer be restored: its data was reclaimed`);
+    throw reclaimed();
+  };
+  const packs = new Set<string>();
+  const claimRecipePacks = async (block: string): Promise<void> => {
+    const body = await getObject(s3, objKey(s3.cfg, vol.orgId, 'recipes', block));
+    if (!body) throw reclaimed();
+    const raw = recipePacksRaw(body);
+    for (let at = 0; at < raw.length; at += 32) packs.add(raw.toString('hex', at, at + 32));
+  };
+  // A live copy (whole, then recipe) before any trash one: a block a later
+  // commit stored again is claimed where it lives now.
+  const claimBlock = async (b: string): Promise<void> => {
+    out.checked++;
+    if (await live('blocks', b)) return;
+    if (await live('recipes', b)) return claimRecipePacks(b);
+    if (await resurrect('blocks', b)) return;
+    if (await resurrect('recipes', b)) return claimRecipePacks(b);
+    if (await statObject(s3, platformObjKey(s3.cfg, 'blocks', b))) return;
+    throw reclaimed();
   };
   try {
     const c = commit as Partial<CommitRecord>;
@@ -1703,16 +1738,18 @@ export async function claimCommitObjects(vol: { id: string; orgId: string }, com
     // A commit whose index never landed (ptxp-v2 P1) is its image alone.
     if (!img || (!idx && c.indexSha)) throw new VolConflict(404, 'not_found', `commit ${commit.id} was purged`);
     const root = idx ? parseIndexRoot(idx) : { pages: [] as string[], inoPages: [] as string[] };
-    const segs = parseImageJson(img).segments.filter((x): x is string => !!x);
+    const segs = [...new Set(parseImageJson(img).segments.filter((x): x is string => !!x))];
     await eachLimit([...new Set([...root.pages, ...root.inoPages])], GC_PARALLEL, (p) => claim('idx', p));
-    await eachLimit([...new Set(segs)], GC_PARALLEL, (seg) => claim('maps', seg));
+    await eachLimit(segs, GC_PARALLEL, (seg) => claim('maps', seg));
+    await eachLimit(segs, GC_PARALLEL, async (seg) => { await held('locs', seg); });
     const blocks = new Set<string>();
-    for (const seg of new Set(segs)) {
+    for (const seg of segs) {
       const body = await getObject(s3, objKey(s3.cfg, vol.orgId, 'maps', seg)) ?? await getObject(s3, platformObjKey(s3.cfg, 'maps', seg));
       if (!body) throw new VolConflict(404, 'not_found', `commit ${commit.id} can no longer be restored: a map segment is missing`);
       for (const b of parseMapSegment(body)) blocks.add(b);
     }
-    await eachLimit([...blocks], GC_PARALLEL, (b) => claim('blocks', b));
+    await eachLimit([...blocks], GC_PARALLEL, claimBlock);
+    await eachLimit([...packs], GC_PARALLEL, (p) => claim('packs', p));
   } catch (e) {
     if (e instanceof VolConflict) throw e;
     throw new VolConflict(503, 'unavailable', `could not claim commit ${commit.id}'s data: ${(e as any)?.message ?? e}`, { retry_after: 5 });
