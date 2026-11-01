@@ -37,7 +37,7 @@ PATHS=$(awk '
 ' "$WF")
 [ -n "$PATHS" ] || { echo "  could not parse a paths: block — the guard would be vacuous"; exit 1; }
 
-if printf '%s\n' "$PATHS" | grep -qE "apps/api/src/api/"; then
+if grep -qE "apps/api/src/api/" <<<"$PATHS"; then
   fail "deploy-hosts triggers on a CP route file: $(printf '%s\n' "$PATHS" | grep -E 'apps/api/src/api/' | tr -d " '-" | tr '\n' ' ')"
 else
   pass "no apps/api/src/api/* route file triggers a host roll"
@@ -46,7 +46,7 @@ fi
 # And the things that obviously must roll. grep -F: "hosts/**" is a glob, and
 # as a regex the ** is a repetition operator that makes grep error out.
 for keep in 'hosts/**' 'apps/edge/**' 'infra/build-host-binaries.sh'; do
-  printf '%s\n' "$PATHS" | grep -qF "$keep" \
+  grep -qF "$keep" <<<"$PATHS" \
     && pass "still rolls on ${keep}" \
     || fail "${keep} dropped from deploy-hosts paths"
 done
