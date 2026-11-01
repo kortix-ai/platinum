@@ -436,11 +436,11 @@ func TestSubImageReadAhead(t *testing.T) {
 		r.forget(p)
 		r.g.subNoReadAhead = !readAhead
 		r.st.forget()
-		r.st.lat = 20 * time.Millisecond
+		r.st.lat.Store(int64(20 * time.Millisecond))
 		t0 := time.Now()
 		res := r.derive(r.g, p, nil)
 		d := time.Since(t0)
-		r.st.lat = 0
+		r.st.lat.Store(int64(0))
 		peak := r.st.peak.Load()
 		return d, peak, describeSub(r.mergeRig, p, res)
 	}
@@ -462,7 +462,7 @@ func TestSubImageReadAhead(t *testing.T) {
 	r.forget(p)
 	ctx, cancel := context.WithCancel(r.ctx)
 	r.st.forget()
-	r.st.lat = 20 * time.Millisecond
+	r.st.lat.Store(int64(20 * time.Millisecond))
 	go func() {
 		for r.st.cold.Load() < 40 {
 			time.Sleep(time.Millisecond)
@@ -472,7 +472,7 @@ func TestSubImageReadAhead(t *testing.T) {
 	if _, err := r.g.SubImage(ctx, subReq(r.mergeRig, p, nil)); err == nil {
 		t.Fatal("a cancelled build succeeded")
 	}
-	r.st.lat = 0
+	r.st.lat.Store(int64(0))
 	deadline := time.Now().Add(5 * time.Second)
 	for runtime.NumGoroutine() > before+2 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
