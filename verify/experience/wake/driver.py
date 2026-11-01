@@ -213,6 +213,13 @@ def scenario(wins, tuis, shell, kind, secs):
             res.setdefault("screens", {})[w.i] = lines[:6]
         # The mouse works again.
         w.send(MOVE)
+    # After it was back: no bootstrap line drawn into any window, no tail of
+    # a sequence printed as text (prod 2026-11-01).
+    res["boot_shown"], res["fragment"] = {}, {}
+    for w in wins:
+        seen = ANSI.sub(b"", w.out_since(t_back)).decode("latin1")
+        res["boot_shown"][w.i] = next((m.group(0)[:160] for m in re.finditer(r"[^\n]*(?:ptxp hold tab-|stty cols \d+ rows)[^\n]*", seen)), "")
+        res["fragment"][w.i] = next((seen[max(0, m.start() - 20):m.end() + 10] for m in re.finditer(r"\d+;\d+;\d+m", seen)), "")
     st = shell.text()
     res["shell_clean"] = "blind" not in st and ";6M" not in st and ";5M" not in st
     if not res["shell_clean"]:

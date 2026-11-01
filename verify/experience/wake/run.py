@@ -147,6 +147,7 @@ def main():
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--label", default="")
     ap.add_argument("--computer", default="docker")
+    ap.add_argument("--slow-shell", type=float, default=0, help="once the windows are up, every login shell on the box takes this long (a busy box)")
     a = ap.parse_args()
     rid = secrets.token_hex(3)
     name = f"e2e-wake-{rid}"
@@ -202,6 +203,9 @@ def main():
                 log("driver:", line[:300])
                 continue
             v = json.loads(line)
+            if v.get("ready") and a.slow_shell:
+                code, _, err = sh_box(sid, f"printf 'sleep {a.slow_shell}\\n' > /etc/profile.d/zz-slow.sh")
+                log(f"login shells on the box now take {a.slow_shell} s more ({code})")
             if "error" in v or v.get("ready"):
                 log("driver:", line[:300])
                 if "error" in v:
@@ -211,7 +215,14 @@ def main():
             back = [x for x in v["back_s"].values() if x is not None]
             log(f"{v['kind']}:{int(v['secs'])}s  back max {max(back) if back else None} s  all {v['back_s']}  "
                 f"stray {[k for k, s in v['stray'].items() if s]}  modes {all(v['modes_ok'].values())}  "
-                f"screens {all(v['screen_ok'].values())}  shell clean {v.get('shell_clean')}")
+                f"screens {all(v['screen_ok'].values())}  shell clean {v.get('shell_clean')}  "
+                f"bootstrap shown {[k for k, s in v.get('boot_shown', {}).items() if s]}  fragment {[k for k, s in v.get('fragment', {}).items() if s]}")
+            for k, s in list(v.get("boot_shown", {}).items())[:2]:
+                if s:
+                    log(f"  window {k} showed: {s!r}")
+            for k, s in list(v.get("fragment", {}).items())[:2]:
+                if s:
+                    log(f"  window {k} printed: {s!r}")
         # On the box: what each program read. Allowed: the keys and moves sent
         # while connected (a, p…, the move, Q); nothing of an outage.
         code, out, _ = sh_box(sid, "for f in /tmp/tui-in-*.log; do echo \"== $f\"; cat \"$f\"; done")
@@ -241,6 +252,9 @@ def main():
         for v in results:
             log(f"box-side stray input in {v['kind']}:{int(v['secs'])}: {len(v['box_stray'])} {v['box_stray'][:4]}")
         log(f"box-side stray input outside any outage: {[d.decode('latin1') for k, t, d in stray if k == 'outside'][:4]}")
+        # The bootstrap line typed into a program (it must only ever reach a fresh shell).
+        typed = [l for l in out.splitlines() if not l.startswith("==") and " " in l and any(x in bytes.fromhex(l.split(" ", 1)[1].strip()) for x in (b"ptxp hold", b"stty cols", b"PTXP_HOLD"))]
+        log(f"bootstrap typed into a program: {len(typed)}")
         print("SUMMARY " + json.dumps(summary), flush=True)
         for v in results:
             if not all(v["screen_ok"].values()):

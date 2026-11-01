@@ -41,6 +41,10 @@ def draw(*_):
 
 
 w("\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[?2004h\x1b[?25l")
+# Claude Code's output: dim truecolor text, more than the holder's 1 MiB
+# ring, so the ring is trimmed somewhere inside a sequence or a character.
+for i in range(16000):
+    w(f"\x1b[38;2;153;153;153m{'·' * 31} {i}\x1b[0m\r\n")
 signal.signal(signal.SIGWINCH, draw)
 draw()
 try:
