@@ -76,9 +76,22 @@ export async function writeCreateMounts(
   await tx.execute(sql`SELECT set_config('lock_timeout', ${`${PROBE_LOCK_TIMEOUT_MS}ms`}, true)`);
   const requiredVols = new Set(prepared.filter((p) => !p.optional).map((p) => p.vol.id));
   const soleVols = new Set(prepared.filter((p) => p.exclusive || p.mountPath === '/').map((p) => p.vol.id));
+  const shareVols = new Set(prepared.filter((p) => p.share).map((p) => p.vol.id));
   const dropped = new Set<string>();
   for (const id of [...new Set(prepared.map((p) => p.vol.id))].sort()) {
-    const take = (t: Tx) => t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))${soleVols.has(id) ? sql`, (SELECT 1 FROM volumes WHERE id = ${id} FOR NO KEY UPDATE)` : sql``}`);
+    // The locks a mount of this volume waits on, one volume at a time in id order: the single-writer
+    // advisory lock, the volume row (a held FOR UPDATE blocks the mount row's foreign key and the
+    // ownership update), and the replica lock a node-share mount takes.
+    const take = async (t: Tx) => {
+      await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))`);
+      // The lock the mount row's foreign key and the ownership update wait on. A shared mount only
+      // needs FOR KEY SHARE (conflicts with a delete or FOR UPDATE, not with a commit's NO KEY
+      // UPDATE); a root or exclusive mount takes the row for the create, as assertSingleWriter does.
+      await t.execute(soleVols.has(id)
+        ? sql`SELECT 1 FROM volumes WHERE id = ${id} FOR NO KEY UPDATE`
+        : sql`SELECT 1 FROM volumes WHERE id = ${id} FOR KEY SHARE`);
+      if (shareVols.has(id)) await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol-replica:${id}`}))`);
+    };
     try {
       if (requiredVols.has(id)) await take(tx); else await tx.transaction(take);
     } catch (e) {
@@ -95,13 +108,19 @@ export async function writeCreateMounts(
     holds.push(await holdFor(orgId, specOfPrepared(p), volumeLocked(), mayCreateSubdirs));
   }
   try { await pass(keep, held, tx); } catch (e) { throw isLockTimeout(e) ? volumeLocked() : e; }
-  // A hold needs its row; one that cannot be written either is only reported.
+  // A hold needs its row. When the volume row itself is locked it cannot be written, so the create
+  // fails like a required mount's (503 volume_locked, the client retries); short wait, the volume is known to be stuck.
+  await tx.execute(sql`SELECT set_config('lock_timeout', ${`${PROBE_LOCK_TIMEOUT_MS}ms`}, true)`);
   const rowed: HeldMount[] = [];
   for (const h of holds) {
     if (!h.vol) { rowed.push(h); continue; }
     try { await tx.transaction((sp: Tx) => insertMountRows(sp, sandboxId, orgId, hostId, [], templateId, [h])); rowed.push(h); }
-    catch { rowed.push({ ...h, vol: null }); }
+    catch (e) {
+      if (isLockTimeout(e)) throw volumeLocked();
+      rowed.push({ ...h, vol: null });
+    }
   }
   restore();
   return { prepared: keep, held: [...held, ...rowed] };
 }
+

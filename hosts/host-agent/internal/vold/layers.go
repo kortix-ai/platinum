@@ -5,6 +5,7 @@ package vold
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -71,6 +72,13 @@ type epoch struct {
 	// against the format 2 budget (composeKeep) so a retry does not spend it
 	// again.
 	l1Kept atomic.Int64
+	// users counts the retired layer sets that reference the epoch and may
+	// still be pinned by a reader (Mount.publish, layerSet.drain). free is
+	// what the mount handed the epoch's files to when it let go of it
+	// (release); it runs once, when both are done.
+	users atomic.Int64
+	free  atomic.Pointer[func()]
+	freed atomic.Bool
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {
@@ -121,35 +129,120 @@ func replayPath(dir string, id int) string {
 // reused the directory and the number.
 func (e *epoch) remove(dir string) {
 	op, bp := epochPaths(dir, e.id)
-	for _, pf := range []struct {
+	files := []struct {
 		path string
 		f    *os.File
-	}{{op, e.ovl}, {bp, e.bm.f}} {
+	}{{op, e.ovl}, {bp, e.bm.f}}
+	if r := e.rp(); r != nil && r.f != nil {
+		files = append(files, struct {
+			path string
+			f    *os.File
+		}{r.path, r.f})
+	}
+	for _, pf := range files {
 		if a, err := pf.f.Stat(); err == nil {
 			if b, err := os.Stat(pf.path); err == nil && os.SameFile(a, b) {
 				_ = os.Remove(pf.path)
 			}
 		}
 	}
-	if e.rp() != nil {
-		e.rp().Remove()
-	}
 	e.dropJournal(dir)
 	e.close()
 }
 
+// release hands the epoch's files to fn, which runs in the background once no
+// layer set that references the epoch can still be pinned by a reader. The
+// caller has published a set without it, so no set gains it again.
+func (e *epoch) release(fn func()) {
+	e.free.Store(&fn)
+	if e.users.Load() == 0 {
+		e.runFree()
+		return
+	}
+	time.AfterFunc(epochHeldWarn, func() {
+		if !e.freed.Load() {
+			log.Printf("[vold] epoch %d released %s ago is still held by %d layer sets a reader pins: its files stay open", e.id, epochHeldWarn, e.users.Load())
+		}
+	})
+}
+
+// epochHeldWarn is how long a released epoch may wait for its readers before
+// the wait is logged (a read that never ends keeps its files open).
+const epochHeldWarn = 10 * time.Minute
+
+// unuse drops one retired set's hold on the epoch.
+func (e *epoch) unuse() {
+	if e.users.Add(-1) == 0 && e.free.Load() != nil {
+		e.runFree()
+	}
+}
+
+func (e *epoch) runFree() {
+	if e.freed.CompareAndSwap(false, true) {
+		go (*e.free.Load())()
+	}
+}
+
+// releaseEpochs releases every epoch in eps to each, then runs done once each
+// has run for all of them.
+func releaseEpochs(eps []*epoch, each func(*epoch), done func()) {
+	if len(eps) == 0 {
+		go done()
+		return
+	}
+	var left atomic.Int64
+	left.Store(int64(len(eps)))
+	for _, e := range eps {
+		e.release(func() {
+			each(e)
+			if left.Add(-1) == 0 {
+				done()
+			}
+		})
+	}
+}
+
 // layerSet is an immutable snapshot of a mount's read stack. Readers pin one
-// with acquire; publishing a new set never blocks them, and files only close
-// once every set that referenced them has drained.
+// with acquire; publishing a new set never blocks them. An epoch's files
+// close only once every set that references it, current or retired at any
+// point since, has drained (epoch.users), however many sets were published
+// in between.
 type layerSet struct {
 	active *epoch   // nil for a read-only mount
 	frozen []*epoch // newest first
 	base   *ImageMap
-	refs   atomic.Int64
+	// refs: the readers pinning the set, plus setRetired once it is no
+	// longer current. One word, so whichever unpin or retire leaves it at
+	// exactly setRetired is the one that drains it.
+	refs atomic.Int64
+	// drained: its epochs no longer count it among their users.
+	drained atomic.Bool
 	// commit: a commit's own view of its epoch, which a live crash epoch's
 	// journal replay is part of. Every other reader (the guest's device)
 	// never sees that replay: the units it changed are shielded instead.
 	commit bool
+}
+
+const setRetired = int64(1) << 62
+
+func (ls *layerSet) epochs() []*epoch {
+	if ls.active == nil {
+		return ls.frozen
+	}
+	return append([]*epoch{ls.active}, ls.frozen...)
+}
+
+// drain runs once a retired set has no pin left.
+func (ls *layerSet) drain() {
+	if !ls.drained.CompareAndSwap(false, true) {
+		return
+	}
+	if ls.active != nil {
+		ls.active.unuse()
+	}
+	for _, e := range ls.frozen {
+		e.unuse()
+	}
 }
 
 // rp is the epoch's journal replay, nil until done.
@@ -360,37 +453,35 @@ func (m *Mount) acquire() *layerSet {
 		if m.ls.Load() == ls {
 			return ls
 		}
-		ls.refs.Add(-1)
+		m.release(ls) // it may be the retired set's last pin
 	}
 }
 
-func (m *Mount) release(ls *layerSet) { ls.refs.Add(-1) }
+func (m *Mount) release(ls *layerSet) {
+	if ls.refs.Add(-1) == setRetired {
+		ls.drain()
+	}
+}
 
-// publish installs a new layer set and remembers the old one until drained.
-// Callers hold m.lsMu.
+// publish installs a new layer set. The one it replaces holds its epochs
+// (epoch.users) until its last reader unpins it. Callers hold m.lsMu.
 func (m *Mount) publish(ls *layerSet) {
 	old := m.ls.Swap(ls)
-	if old != nil {
-		m.retired = append(m.retired, old)
+	if old == nil {
+		return
 	}
-}
-
-// drainRetired waits for every retired set to be unpinned, then runs done.
-// Runs in the background so a slow cold read never holds up a commit.
-func (m *Mount) drainRetired(done func()) {
-	m.lsMu.Lock()
-	sets := m.retired
-	m.retired = nil
-	m.lsMu.Unlock()
-	go func() {
-		deadline := time.Now().Add(10 * time.Minute)
-		for _, s := range sets {
-			for s.refs.Load() > 0 && time.Now().Before(deadline) {
-				time.Sleep(time.Millisecond)
-			}
-		}
-		done()
-	}()
+	if old.active != nil {
+		old.active.users.Add(1)
+	}
+	for _, e := range old.frozen {
+		e.users.Add(1)
+	}
+	// A pin taken before the swap is counted in refs and drains the set on
+	// its release; one taken after fails acquire's check and unpins through
+	// release too, so whichever pin goes last drains it.
+	if old.refs.Or(setRetired) == 0 {
+		old.drain()
+	}
 }
 
 // view is an ImageView over a pinned layer set.

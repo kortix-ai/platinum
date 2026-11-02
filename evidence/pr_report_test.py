@@ -123,6 +123,47 @@ class RenderTests(unittest.TestCase):
         self.assertIn("  bar [115]\n  line [113]", md)
         self.assertIn('"plotColorPalette":"#f4a261, #af8de8"', md)          # the Benchmaxxer theme
 
+    def test_the_effect_panel_draws_before_and_after_in_the_most_common_unit(self):
+        d = copy.deepcopy(DOC)
+        d["metrics"] = [
+            {"name": "clients still waiting at the end of the silent phase", "unit": "clients", "before": 16, "after": 0, "n": 16, "where": "lane", "source": "s"},
+            {"name": "answers in the silent phase", "unit": "requests", "before": 1585, "after": 30000, "n": 1, "where": "lane", "source": "s"},
+            {"name": "answers over 10 s", "unit": "requests", "before": 16, "after": 0, "n": 1, "where": "lane", "source": "s"},
+            {"name": "start of a full-source box", "unit": "HTTP status", "before": 503, "after": 200, "n": 1, "where": "local", "source": "s"},
+            {"name": "prod 500s", "unit": "requests", "before": 2, "after": None, "n": 2, "where": "prod", "source": "s"},
+        ]
+        md = self.render([job("api-int")], evidence=[("evidence/2487-x.json", d, [])])
+        self.assertEqual(md.count("```mermaid"), 3)                        # jobs, effect, gate latency
+        self.assertIn('title "Effect: db-econnreset-transient in requests (bars after, line before)"', md)
+        self.assertIn('x-axis ["answers in the silent…", "answers over 10 s"]', md)   # 2 in requests beat 1 in clients; no after: left out
+        self.assertIn("  bar [30000, 0]\n  line [1585, 16]", md)
+        self.assertNotIn("HTTP status (bars", md)                          # a status is not an amount
+
+    def test_one_metric_per_unit_draws_after_as_a_percentage_of_before(self):
+        d = {"feature": "db-hedge-silent-connection", "metrics": [
+            {"name": "reads answered in the silent phase", "unit": "requests", "before": 9320, "after": 33842},
+            {"name": "clients hung", "unit": "clients", "before": 16, "after": 0},
+            {"name": "p50 with no fault", "unit": "ms", "before": 14, "after": 14},
+            {"name": "prod slow GETs", "unit": "requests", "before": 96, "after": None},   # no after: left out
+            {"name": "was zero", "unit": "errors", "before": 0, "after": 3},              # no ratio from 0: left out
+        ]}
+        c = pr_report.effect_chart(d)
+        self.assertIn('title "Effect: db-hedge-silent-connection, after as % of before (line 100 %)"', c)
+        self.assertIn('x-axis ["reads answered in the…", "clients hung", "p50 with no fault"]', c)
+        self.assertIn("  bar [363.1, 0.0, 100.0]\n  line [100, 100, 100]", c)
+
+    def test_a_huge_ratio_is_capped_and_says_so(self):
+        d = {"metrics": [{"name": "a", "unit": "x", "before": 1, "after": 50}, {"name": "b", "unit": "y", "before": 10, "after": 5}]}
+        c = pr_report.effect_chart(d)
+        self.assertIn("bars capped at 400 %", c)
+        self.assertIn("  bar [400, 50.0]", c)
+
+    def test_no_before_and_after_pair_no_effect_panel(self):
+        self.assertEqual(pr_report.effect_chart(DOC), "")                  # only a before
+        only_status = dict(DOC, metrics=[{"name": "s", "unit": "HTTP status", "before": 503, "after": 200}])
+        self.assertEqual(pr_report.effect_chart(only_status), "")
+        self.assertEqual(pr_report.effect_chart({"metrics": [{"name": "flag", "unit": "x", "before": True, "after": False}]}), "")
+
     def test_no_numbers_no_chart(self):
         self.assertEqual(pr_report.chart("t", [], []), "")
         self.assertEqual(pr_report.chart("t", ["a"], [None]), "")

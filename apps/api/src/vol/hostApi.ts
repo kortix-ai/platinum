@@ -14,14 +14,14 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
-import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
+import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, retryFolderDerivation, syncSubimage } from './mounts';
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
 import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, verifyInlineMeta, type MetaKind } from './meta';
 import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
-import { clearSubCurrent, scheduleMountSync } from './driveSync';
+import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
 import { ChunkClaimBody, ChunkStoredBody, chunksStored, claimChunks } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
@@ -873,7 +873,7 @@ export async function hostMountWait(hostId: string, mountId: string, q: { commit
   }
 }
 
-export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string; settled?: string }): Promise<HostReply> {
+export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string; settled?: string; from?: string }): Promise<HostReply> {
   try {
     if (isReplicaId(mountId)) return await replicaMountHead(hostId, mountId, q);
     const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
@@ -928,7 +928,24 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, row.v.id)).limit(1);
     const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
     if (!vol || !head) return { status: 404, body: { error: 'volume has no head', code: 'volume_not_found' } };
-    if (row.m.subPath) {
+    let servedSeq = head.seq;
+    if (row.m.subPath && q.from && COMMIT_ID_RE.test(q.from) && vol.syncMode === 'drive') {
+      // A drive sync of a mount that shows `from` (a host that sends it
+      // takes an earlier head's image and a "deriving" answer): never held
+      // on the head's derivation (mounts.ts syncSubimage).
+      const got = await syncSubimage(vol, head, row.m.subPath, q.from, deadline - Date.now());
+      if (!got) {
+        out.deriving = true;
+        out.headCommitId = head.id;
+        return ok(out);
+      }
+      out.head = got.ref;
+      servedSeq = got.seq;
+      if (got.behind) {
+        out.behind = true;
+        out.headCommitId = head.id;
+      }
+    } else if (row.m.subPath) {
       const derived = await ensureSubimage(vol, head, row.m.subPath, Math.max(1_000, deadline - Date.now()));
       if (!derived) {
         // A merge-job wait asks for the job's outcome, not the head's files:
@@ -953,9 +970,9 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
     // head's files, even when it stops part way and mounted_commit_id stays
     // put, so this is how far a removed copy of this mount may reach
     // (commits.ts givenRemovedCopies).
-    if (head.seq != null) {
-      await db.update(volumeMounts).set({ syncedHeadSeq: Number(head.seq) })
-        .where(and(eq(volumeMounts.id, mountId), sql`(${volumeMounts.syncedHeadSeq} IS NULL OR ${volumeMounts.syncedHeadSeq} < ${Number(head.seq)})`));
+    if (servedSeq != null) {
+      await db.update(volumeMounts).set({ syncedHeadSeq: Number(servedSeq) })
+        .where(and(eq(volumeMounts.id, mountId), sql`(${volumeMounts.syncedHeadSeq} IS NULL OR ${volumeMounts.syncedHeadSeq} < ${Number(servedSeq)})`));
     }
     return ok(out);
   } catch (e) { return fail(e); }
@@ -1268,8 +1285,16 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
       case 'volume.gateway.subimage':
         if (body.status === 'done' && r.imageSha && r.indexSha && p.volumeId && p.commit?.commitId) {
           await recordSubimage(p.volumeId, p.commit.commitId, p.subPath ?? '', r);
+          // A drive mount of the folder that synced to an earlier image, or
+          // was told its head is still being derived, catches up now.
+          if (p.subPath) await scheduleFolderSync(p.volumeId, p.subPath);
         } else if (p.volumeId) {
           notifyVol(`vol-sub:${p.volumeId}`);
+          // Failed: asked for again once, so a mount told it was being
+          // derived is not left to the minute reconcile.
+          if (body.status === 'failed' && p.subPath && r.code !== 'sub_path_too_large') {
+            await retryFolderDerivation(p.volumeId, p.subPath);
+          }
         }
         return;
       case 'volume.flush_l2':
