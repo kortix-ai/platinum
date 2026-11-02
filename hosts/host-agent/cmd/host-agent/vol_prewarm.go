@@ -49,3 +49,26 @@ func volCmdPrewarm(ctx context.Context, payload json.RawMessage) (any, error) {
 	}
 	return res, nil
 }
+
+// volCmdIndex: volume.index {orgId, volumeId, commit, l2?, format?} queues
+// the file index of a commit that was accepted without one (ptxp-v2 P1) and
+// whose writing host never reported it. The daemon builds it from the image
+// and reports it like its own late indexes; this answers once it is queued.
+func volCmdIndex(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p vold.IndexCommitReq
+	if err := json.Unmarshal(payload, &p); err != nil || p.OrgID == "" || p.VolumeID == "" || p.Commit.ImageSha == "" {
+		return nil, fmt.Errorf("volume.index: invalid payload")
+	}
+	c := volClient()
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	n, err := c.IndexCommit(ctx, p)
+	if errors.Is(err, vold.ErrNotFound) {
+		return nil, &vold.CodedError{Code: "index_unsupported", Msg: "the volume daemon on this host predates volume.index"}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]int{"queued": n}, nil
+}

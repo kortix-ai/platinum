@@ -1,0 +1,162 @@
+From: Platinum <platinum@kortix.ai>
+Subject: [PATCH] vmm: install the head of the wake-up list before the restored guest runs
+
+Patch 0008 replays the pages a restored guest touched when it last woke,
+but on the prefault thread while the guest already runs. Prod .125
+2026-10-30: p50 58,305 pages replayed in 355 ms (6 us a page), while the
+guest's own first ~14k faults land inside that window; guest_ready stayed
+at p50 337 ms for 12 GiB guests and 422 ms for 4 GiB ones, against ~50 ms
+for a 1-2 GiB guest with nothing to fault.
+
+So the first HOT_HEAD_PAGES (16,384) of the list, the last wake-up's own
+first touches, go in before the UFFD handler reports ready, i.e. before the
+restore returns and before any vCPU exists: on four threads (no fault
+handler to contend with yet), one contiguous part of the list each, for at
+most 100 ms. The prefault thread then replays the rest of the list and runs
+the sweep exactly as before. Pages are marked served like replayed ones.
+---
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index fe0e2d5..0da0aed 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -200,6 +200,25 @@ const HOT_MAGIC: &[u8; 8] = b"PTHOT001";
+ /// 256 MiB of 4 KiB pages; more than a wake-up touches.
+ const HOT_MAX_PAGES: usize = 65536;
+ 
++/// The front of the list, this guest's own first touches when it last woke,
++/// goes in before the restore returns: no vCPU exists yet, so nothing faults
++/// and the copies need not share the file with a fault handler. Replayed
++/// while the guest ran (patch 0008) the list could not get ahead of it: prod
++/// .125 2026-10-30 replayed p50 58,305 pages in 355 ms (6 us a page, one
++/// thread), the guest's first ~14k faults all landed inside that window, and
++/// guest_ready stayed at p50 337 ms (12 GiB) / 422 ms (4 GiB) while a 1-2 GiB
++/// guest with nothing to fault answers in ~50 ms.
++const HOT_HEAD_PAGES: usize = 16384;
++const HOT_HEAD_THREADS: usize = 4;
++/// The restore never waits longer than this for the head; whatever is left
++/// is replayed by the prefault thread as before.
++const HOT_HEAD_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
++
++/// The head installed before the guest runs, and the rest of the list.
++fn split_hot_head(hot: &[u64]) -> (&[u64], &[u64]) {
++    hot.split_at(hot.len().min(HOT_HEAD_PAGES))
++}
++
+ /// Guest-physical page addresses from a memory-hot file, in recorded order.
+ /// A missing file is an empty list; a malformed one is ignored with a warning.
+ fn read_hot_pages(path: &Path) -> Vec<u64> {
+@@ -1378,6 +1397,23 @@ impl MemoryManager {
+         )
+         .map_err(io::Error::other)?;
+ 
++        let (hot_head, hot_rest) = split_hot_head(prev_hot);
++        if !hot_head.is_empty() {
++            let started = std::time::Instant::now();
++            let installed = Self::uffd_install_hot_head(
++                uffd_fd.as_fd(),
++                &snapshot_file,
++                ranges,
++                &served_bitmap,
++                hot_head,
++            );
++            info!(
++                "UFFD restore: installed {installed} of {} wake-up pages before the guest runs in {:.3?}",
++                hot_head.len(),
++                started.elapsed()
++            );
++        }
++
+         let result = thread::scope(|scope| {
+             let _abort_on_exit = SetOnDrop(&abort);
+             let mut prefaulter = Some(
+@@ -1390,7 +1426,7 @@ impl MemoryManager {
+                             ranges,
+                             &served_bitmap,
+                             &abort,
+-                            prev_hot,
++                            hot_rest,
+                         );
+                         prefault_done.write(1).ok();
+                         result
+@@ -1755,6 +1791,49 @@ impl MemoryManager {
+     /// one installed yet, coalescing page-by-page runs. Returns how many it
+     /// installed. Stops early on `abort` or on an error other than finding a
+     /// page already installed; the sweep covers whatever it leaves.
++    /// Install `head` (see HOT_HEAD_PAGES) on HOT_HEAD_THREADS threads, one
++    /// contiguous part of the list each, for at most HOT_HEAD_BUDGET. Returns
++    /// how many pages went in. Called before the handler reports ready, so no
++    /// guest fault can race it; a part whose thread cannot be spawned runs
++    /// inline.
++    fn uffd_install_hot_head(
++        uffd_fd: BorrowedFd<'_>,
++        snapshot_file: &File,
++        ranges: &[UffdRange],
++        served_bitmap: &[AtomicBitmap],
++        head: &[u64],
++    ) -> u64 {
++        let stop = AtomicBool::new(false);
++        let part = head.len().div_ceil(HOT_HEAD_THREADS).max(1);
++        let deadline = std::time::Instant::now() + HOT_HEAD_BUDGET;
++        thread::scope(|scope| {
++            let mut installed: u64 = 0;
++            let mut workers = Vec::new();
++            for chunk in head.chunks(part) {
++                let stop = &stop;
++                match thread::Builder::new()
++                    .name("uffd-hot-head".to_string())
++                    .spawn_scoped(scope, move || {
++                        Self::uffd_replay_hot(uffd_fd, snapshot_file, ranges, served_bitmap, stop, chunk)
++                    }) {
++                    Ok(w) => workers.push(w),
++                    Err(_) => {
++                        installed +=
++                            Self::uffd_replay_hot(uffd_fd, snapshot_file, ranges, served_bitmap, stop, chunk)
++                    }
++                }
++            }
++            while workers.iter().any(|w| !w.is_finished()) {
++                if std::time::Instant::now() >= deadline {
++                    stop.store(true, Ordering::Relaxed);
++                    break;
++                }
++                thread::sleep(std::time::Duration::from_millis(1));
++            }
++            installed + workers.into_iter().map(|w| w.join().unwrap_or(0)).sum::<u64>()
++        })
++    }
++
+     fn uffd_replay_hot(
+         uffd_fd: BorrowedFd<'_>,
+         snapshot_file: &File,
+@@ -3879,8 +3958,8 @@ mod unit_tests {
+     use std::os::unix::fs::FileExt;
+ 
+     use super::{
+-        HOT_MAX_PAGES, UffdRange, merge_hot_pages, next_data_extent, next_data_page,
+-        read_hot_pages, write_hot_pages, write_region_sparse,
++        HOT_HEAD_PAGES, HOT_MAX_PAGES, UffdRange, merge_hot_pages, next_data_extent,
++        next_data_page, read_hot_pages, split_hot_head, write_hot_pages, write_region_sparse,
+     };
+ 
+     #[test]
+@@ -3912,6 +3991,20 @@ mod unit_tests {
+         assert_eq!(merged[0], 0xdead_0000, "this session's faults are never the ones capped away");
+     }
+ 
++    #[test]
++    fn hot_head_is_the_front_of_the_list() {
++        let hot: Vec<u64> = (0..(HOT_HEAD_PAGES as u64 + 5)).map(|i| i << 12).collect();
++        let (head, rest) = split_hot_head(&hot);
++        assert_eq!(head, &hot[..HOT_HEAD_PAGES], "the head keeps first-touch order");
++        assert_eq!(rest, &hot[HOT_HEAD_PAGES..]);
++        let short = [0x5000_u64, 0x1000];
++        let (head, rest) = split_hot_head(&short);
++        assert_eq!(head, &short[..], "a short list goes in whole before the guest runs");
++        assert!(rest.is_empty());
++        let (head, rest) = split_hot_head(&[]);
++        assert!(head.is_empty() && rest.is_empty());
++    }
++
+     fn uffd_range(file_offset: u64, length: u64, page_size: u64) -> UffdRange {
+         UffdRange {
+             host_addr: 0,

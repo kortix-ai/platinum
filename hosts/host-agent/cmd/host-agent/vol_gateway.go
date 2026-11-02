@@ -55,6 +55,9 @@ func volGatewayInit() {
 		}
 		return c.Block(ctx, org, sha)
 	})
+	// The gateway's walks (a moved or copied folder, a subimage, a merge
+	// without a base index) take the same budget as the daemon's.
+	log.Printf("[host-agent] volume gateway index walk budget %d MiB", volWalkBudget()>>20)
 	gw, err := volgw.New(volgw.Config{
 		HostID:      hostID,
 		Store:       st,
@@ -63,6 +66,12 @@ func volGatewayInit() {
 		Parallelism: par,
 		CP:          volGWCP{},
 		Logf:        log.Printf,
+		// One drive merge in this many checks its indexes against full
+		// walks (0: 32, below 0: never), on heads up to the entry cap. The
+		// check reports and never fails a merge unless ENFORCE is 1.
+		IndexCheckEvery:      parseEnvInt("PT_VOL_INDEX_CHECK_EVERY", 0),
+		IndexCheckMaxEntries: int64(parseEnvInt("PT_VOL_INDEX_CHECK_MAX_ENTRIES", 0)),
+		IndexCheckEnforce:    parseEnvInt("PT_VOL_INDEX_CHECK_ENFORCE", 0) == 1,
 	})
 	if err != nil {
 		log.Printf("[host-agent] volume gateway: %v", err)
@@ -107,9 +116,66 @@ func volLoadGrantKeys() {
 type volGWCP struct{}
 
 func (volGWCP) CompleteMerge(ctx context.Context, body volgw.MergeComplete) (volgw.MergeCompleteResp, error) {
-	var out volgw.MergeCompleteResp
-	err := volPost(ctx, volPath("merges/complete"), body, &out, 120*time.Second)
-	return out, err
+	return volCompleteMerge(ctx, body, func(ctx context.Context) (volgw.MergeCompleteResp, error) {
+		var out volgw.MergeCompleteResp
+		err := volPost(ctx, volPath("merges/complete"), body, &out, 120*time.Second)
+		return out, err
+	})
+}
+
+// volMergeCompleteBudget bounds how long a finished merge keeps resending
+// its completion through a control plane that cannot answer.
+var volMergeCompleteBudget = 3 * time.Minute
+
+// volCompleteMerge sends a finished merge's completion, and sends it again
+// while the control plane answers with a transient error (a database that is
+// briefly unavailable, a shed or a dropped connection). The merge itself is
+// done and its commit is stored; failing here throws all of that away and the
+// control plane runs the whole batch again. The CP answers a completion whose
+// commit it already recorded with that commit, so a resend is safe.
+func volCompleteMerge(ctx context.Context, body volgw.MergeComplete, send func(context.Context) (volgw.MergeCompleteResp, error)) (volgw.MergeCompleteResp, error) {
+	deadline := time.Now().Add(volMergeCompleteBudget)
+	wait := time.Second
+	for {
+		out, err := send(ctx)
+		if err == nil || !volTransientCPErr(err) || ctx.Err() != nil {
+			return out, err
+		}
+		d := wait
+		var se *httpStatusError
+		if errors.As(err, &se) && se.retryAfter > 0 {
+			d = se.retryAfter
+			if d > 15*time.Second {
+				d = 15 * time.Second
+			}
+		}
+		if time.Now().Add(d).After(deadline) {
+			return out, err
+		}
+		log.Printf("[host-agent] volume gateway: merge complete of %s: %v; sending again in %s", body.CommitID, err, d)
+		select {
+		case <-ctx.Done():
+			return out, err
+		case <-time.After(d):
+		}
+		if wait *= 2; wait > 15*time.Second {
+			wait = 15 * time.Second
+		}
+	}
+}
+
+// volTransientCPErr reports a control plane answer worth sending again: no
+// answer at all, or 429, 502, 503 or 504.
+func volTransientCPErr(err error) bool {
+	var se *httpStatusError
+	if errors.As(err, &se) {
+		switch se.status {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	}
+	return !errors.Is(err, context.Canceled)
 }
 
 // volGrantKeyring is the heartbeat's volGrantKeys field.
@@ -209,7 +275,18 @@ func volGatewayCommand(ctx context.Context, c hostCommand) (res any, msg string,
 			break
 		}
 		req.CommandID = c.ID
-		res, err = gw.Merge(ctx, req)
+		// The control plane sizes the merge's deadline to its side commits
+		// (mergeVisibilityTimeoutS) and fails it there; its hand-off is then
+		// refused. Running on would only hold the volume's lock against the
+		// retry, so the run ends at the same instant.
+		mctx := ctx
+		if dl, ok := cmdExecDeadline(c); ok {
+			var cancel context.CancelFunc
+			mctx, cancel = context.WithDeadlineCause(ctx, dl,
+				fmt.Errorf("merge ran past the control plane's %ds deadline: %w", *c.VisibilityTimeoutS, context.DeadlineExceeded))
+			defer cancel()
+		}
+		res, err = gw.Merge(mctx, req)
 	case "volume.gateway.subimage":
 		var req volgw.SubImageReq
 		if err = json.Unmarshal(c.Payload, &req); err != nil {

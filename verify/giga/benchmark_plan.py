@@ -33,6 +33,15 @@ def profile_header(feature_ids=()):
 
 def normalize_run(spec, *, target, config, workflows, has_load, planning=False):
     """Resolve one opt-in policy; planning never grants real fixture permissions."""
+    runtime_pin = spec.get("expected_runtime_identity")
+    if runtime_pin is not None and (not isinstance(runtime_pin, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", runtime_pin)):
+        raise ValueError("expected_runtime_identity must be an actual observed runtime SHA256 signature")
+    if "benchmark_profile" not in spec:
+        if any(key in spec for key in ("journey_reps", "dynamic_cases", "case_sandbox_budget", "benchmark_pin_id")):
+            raise ValueError("native fixture policy requires benchmark_profile")
+        if runtime_pin is None:
+            raise ValueError("expected_runtime_identity must be an actual observed runtime SHA256 signature")
+        return {"expected_runtime_identity": runtime_pin}
     raw = spec.get("benchmark_profile")
     allowed = {"baseline_id", "feature_ids", "catalog_sha256", "selection_signature"}
     if not isinstance(raw, dict) or set(raw) - allowed or raw.get("baseline_id", "baseline") != "baseline":
@@ -87,9 +96,6 @@ def normalize_run(spec, *, target, config, workflows, has_load, planning=False):
         raise ValueError("case_sandbox_budget must be an explicit integer in [1,10000]")
     if mode == "all" and budget < bank["cumulative_sandbox_budget"]:
         raise ValueError("whole case bank requires its full declared cumulative sandbox budget")
-    runtime_pin = spec.get("expected_runtime_identity")
-    if runtime_pin is not None and (not isinstance(runtime_pin, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", runtime_pin)):
-        raise ValueError("expected_runtime_identity must be an actual observed runtime SHA256 signature")
     if not planning and runtime_pin is None:
         raise ValueError("bind expected_runtime_identity from the live runtime endpoint before starting a cohort")
     pin_id = spec.get("benchmark_pin_id")

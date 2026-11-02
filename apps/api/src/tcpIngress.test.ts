@@ -4,8 +4,10 @@
 // and reach a TCP echo server standing in for the guest. Only the route lookup
 // is injected; every hop below it is the production code.
 import { test, expect, afterEach } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Server, TCPSocketListener } from 'bun';
-import { createTcpIngress, type TcpBinding } from './tcpIngress';
+import { createTcpIngress, TCP_EXPOSURE_JSONPATH, type TcpBinding } from './tcpIngress';
 import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange } from './tcpExpose';
 import { makeWsProxyHandlers } from '../../edge/src/wsProxy';
 import { makeTcpClaimVerifier, prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest, proxyV1Line, trustedProxyV1Line, type TcpClaim } from '../../edge/src/tcpTunnel';
@@ -441,4 +443,17 @@ test('an ingress on another key opens no tunnel on a claim-requiring edge', asyn
   await ing.refresh();
   const r = await roundTrip(publicPort, new TextEncoder().encode('x'), 1);
   expect(r).toEqual({ got: new Uint8Array(0), closed: true });
+});
+
+// Prod 2026-10-28: the listener refresh read every sandbox row (4,517 ms, 17,922
+// buffers from disk) every 10 s to find the one tcp exposure in the fleet. The
+// partial index sandboxes_tcp_exposure_idx makes it a near-empty index probe,
+// but only while the query states the index predicate verbatim AS A LITERAL.
+test('listBindingsFromDb states the partial index predicate verbatim, as a literal', () => {
+  const src = readFileSync(join(import.meta.dir, 'tcpIngress.ts'), 'utf8');
+  const fn = src.slice(src.indexOf('export async function listBindingsFromDb('));
+  expect(fn.slice(0, fn.indexOf('\n}\n'))).toContain(`AND (s.metadata -> 'exposures') @? ${TCP_EXPOSURE_JSONPATH}`);
+  const migration = readFileSync(join(import.meta.dir, '../migrations/2026-10-28-sandboxes-sweep-indexes.sql'), 'utf8');
+  expect(migration).toContain(`(metadata -> 'exposures') @? ${TCP_EXPOSURE_JSONPATH};`);
+  expect(migration).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS sandboxes_tcp_exposure_idx');
 });

@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -41,6 +42,27 @@ def job(pr=None, *, state="finished", metric=0.9):
                                                    "failed_case_loads": 0, "unproven_case_loads": 0}},
                        "performance": {"status": "PASS", "eligible": True, "metric": metric},
                        "markdown": "Exact stored report; no statistical win.\n", "blockers": []}}
+
+
+def timed_job(*, metric=0.9):
+    value = job(metric=metric)
+    policy = client.benchmark_catalog.describe()["decision"]
+    value["report"]["timings"] = {
+        "journey_id": "W1", "unit": "ms", "comparison_eligible": True,
+        "loads": [{"load_id": lid,
+                   "reference": {"n": policy["minimum_samples_per_load"], "p50_ms": None,
+                                 "p95_ms": 100, "qualified": True},
+                   "candidate": {"n": policy["minimum_samples_per_load"] + index, "p50_ms": None,
+                                 "p95_ms": 100 * metric, "qualified": True}}
+                  for index, lid in enumerate(policy["required_load_ids"])],
+        "operations": [],
+    }
+    return value
+
+
+def chart_values(markdown):
+    return [[float(value.strip()) for value in values.split(",")]
+            for values in re.findall(r"^  (?:line|bar) \[([^\]]+)\]$", markdown, re.MULTILINE)]
 
 
 class FakeGitHub(client.GitHub):
@@ -251,6 +273,23 @@ class StatusTests(unittest.TestCase):
             value["report"] = {}
             self.assertEqual(self.states(value), {"test-live": "pending", "benchmark": "pending"})
 
+    def test_running_known_failures_are_published_before_other_work_finishes(self):
+        changes = ({"status": "FAIL"}, {"failed": 1}, {"native_status": "FAIL"})
+        for change in changes:
+            value = job(state="running")
+            value["report"]["correctness"].update(change)
+            with self.subTest(change=change):
+                self.assertEqual(self.states(value), {"test-live": "failure", "benchmark": "failure"})
+        value = job(state="running")
+        value["report"]["correctness"]["status"] = "INVALID"
+        value["report"]["correctness"]["dynamic"]["failed_case_loads"] = 1
+        self.assertEqual(self.states(value), {"test-live": "failure", "benchmark": "failure"})
+
+    def test_running_performance_failure_does_not_certify_unfinished_live_work(self):
+        value = job(state="running")
+        value["report"]["performance"]["status"] = "FAIL"
+        self.assertEqual(self.states(value), {"test-live": "pending", "benchmark": "failure"})
+
     def test_live_attempt_cannot_be_upgraded_or_rescored(self):
         old = job(pull(labels=("test-live",)))
         control = controller(transport=FakeTransport(old))
@@ -398,6 +437,138 @@ class PublicationTests(unittest.TestCase):
         self.assertNotIn("secret", serialized)
         self.assertNotIn("password", serialized)
         self.assertIn(RUN_URL, serialized)
+
+
+class TimingChartContractTests(unittest.TestCase):
+    def test_chart_api_rejects_unsafe_titles_and_category_labels(self):
+        for unsafe in ('W1"\nbar [999]', "```mermaid", "<img src=x>", "API\nCandidate"):
+            with self.subTest(unsafe=unsafe):
+                with self.assertRaises(ValueError):
+                    client.mermaid_xy_chart(unsafe, ["API"], [("candidate", [1])])
+                with self.assertRaises(ValueError):
+                    client.mermaid_xy_chart("W1", [unsafe], [("candidate", [1])])
+
+    def test_chart_api_rejects_nonfinite_coordinates(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    client.mermaid_xy_chart("W1", ["API"], [("candidate", [value])])
+
+    def test_chart_api_rejects_mismatched_coordinate_counts(self):
+        for values in ([], [1, 2]):
+            with self.subTest(values=values):
+                with self.assertRaises(ValueError):
+                    client.mermaid_xy_chart("W1", ["API"], [("candidate", values)])
+
+    def test_observed_zero_is_visible_but_numeric_booleans_are_not_timings(self):
+        chart = client.mermaid_xy_chart("W1", ["API"], [("candidate", [0])])
+        self.assertEqual(chart_values(chart), [[0]])
+        for value in (True, False, -1, "0"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                client.mermaid_xy_chart("W1", ["API"], [("candidate", [value])])
+
+    def test_qualified_pair_uses_actual_tails_and_worst_load_ratio(self):
+        for metric in (0.9, 1.2):
+            with self.subTest(metric=metric):
+                value = timed_job(metric=metric)
+                primary, diagnostics, observed_metric = client.timing_charts(value)
+                self.assertEqual(observed_metric, metric)
+                self.assertEqual(chart_values(primary), [[100] * 8, [100 * metric] * 8])
+                self.assertEqual(chart_values(diagnostics), [])
+        value = timed_job()
+        value["report"]["timings"]["loads"][0]["candidate"]["p95_ms"] = 10
+        self.assertEqual(client.timing_charts(value)[2], 0.9)
+        value["report"]["performance"]["metric"] = 0.8
+        self.assertIsNone(client.timing_charts(value)[2])
+
+    def test_comparison_tolerance_cannot_cross_or_round_away_the_regression_boundary(self):
+        for slower_plot in (True, False):
+            value = timed_job(metric=1.0)
+            if slower_plot:
+                value["report"]["timings"]["loads"][0]["candidate"]["p95_ms"] = 100.00000001
+            else:
+                value["report"]["performance"]["metric"] = 1.0000000001
+            with self.subTest(slower_plot=slower_plot):
+                self.assertIsNone(client.timing_charts(value)[2])
+        value = timed_job(metric=1.0000000001)
+        self.assertGreater(client.timing_charts(value)[2], 1)
+        body = client.comment_body(value, client.admission(pull(), REPO), RUN_URL)
+        displayed = re.search(r"([0-9.e+-]+)×", body)
+        self.assertIsNotNone(displayed)
+        self.assertGreater(float(displayed[1]), 1)
+
+    def test_unqualified_or_inconsistent_pairs_never_claim_measured_nonregression(self):
+        def mutate(value, reason):
+            report, timing = value["report"], value["report"]["timings"]
+            if reason == "duplicate":
+                timing["loads"].append(copy.deepcopy(timing["loads"][0]))
+            elif reason == "missing":
+                timing["loads"][0]["reference"] = None
+            elif reason == "no-reference":
+                for row in timing["loads"]:
+                    row["reference"] = None
+            elif reason == "insufficient":
+                timing["loads"][0]["candidate"]["n"] = 1
+            elif reason == "unqualified":
+                timing["loads"][0]["candidate"]["qualified"] = False
+            elif reason == "zero-reference":
+                timing["loads"][0]["reference"]["p95_ms"] = 0
+            elif reason == "nonfinite":
+                timing["loads"][0]["candidate"]["p95_ms"] = float("nan")
+            elif reason == "boolean-samples":
+                timing["loads"][0]["candidate"]["n"] = True
+            elif reason == "reversed-percentiles":
+                timing["loads"][0]["candidate"]["p50_ms"] = 999
+            elif reason == "wrong-score":
+                report["performance"]["metric"] = 0.1
+            elif reason == "ineligible":
+                timing["comparison_eligible"] = False
+            elif reason == "source":
+                report["source"]["benchmark"]["exact"] = False
+            elif reason == "failed":
+                report["correctness"].update(status="FAIL", failed=1)
+            elif reason == "native-failed":
+                report["correctness"]["dynamic"]["failed_case_loads"] = 1
+            elif reason == "running":
+                value["state"] = "running"
+        for reason in ("duplicate", "missing", "no-reference", "insufficient", "unqualified", "zero-reference", "nonfinite",
+                       "boolean-samples", "reversed-percentiles", "wrong-score", "ineligible", "source",
+                       "failed", "native-failed", "running"):
+            with self.subTest(reason=reason):
+                value = timed_job()
+                mutate(value, reason)
+                primary, _, metric = client.timing_charts(value)
+                self.assertIsNone(metric)
+                self.assertEqual(len(chart_values(primary)), 1)
+        value = timed_job()
+        self.assertIsNone(client.timing_charts(value, same_source=False)[2])
+
+    def test_sparse_duplicate_loads_omit_ambiguous_points_without_inventing_zeroes_or_pairs(self):
+        value = timed_job()
+        loads = value["report"]["timings"]["loads"]
+        value["report"]["timings"]["loads"] = [
+            loads[0], copy.deepcopy(loads[0]),
+            {"load_id": loads[1]["load_id"], "candidate": {"n": 3, "p95_ms": 0}},
+            {"load_id": loads[2]["load_id"], "reference": {"n": 4, "p95_ms": 7}},
+            {"load_id": loads[3]["load_id"], "candidate": {"n": 5, "p95_ms": float("inf")}},
+        ]
+        primary, diagnostics, metric = client.timing_charts(value)
+        self.assertIsNone(metric)
+        self.assertEqual(chart_values(primary), [[0]])
+        self.assertEqual(chart_values(diagnostics), [[7]])
+        value["report"]["timings"]["loads"] = []
+        self.assertEqual(chart_values(client.timing_charts(value)[0]), [])
+
+
+    def test_comment_does_not_publish_private_source_or_remote_error_bodies(self):
+        value = timed_job()
+        value["report"]["source"]["live"]["after"] = "/private/worktree/error"
+        value["report"]["blockers"] = ["safe_code", "<script>remote-error</script>", "/private/token"]
+        value["report"]["markdown"] = "remote-error-body"
+        body = client.comment_body(value, client.admission(pull(), REPO), RUN_URL)
+        self.assertIn("safe_code", body)
+        for private in ("/private", "remote-error", "<script>"):
+            self.assertNotIn(private, body)
 
 
 class TransportTests(unittest.TestCase):

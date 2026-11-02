@@ -169,7 +169,7 @@ pt vol log data                               # history, newest first
 | `pt vol restore <name> <ref>` | Make a commit or tag current again, as a new commit. |
 | `pt vol fork <name> <new> [--at ref]` | Create a new volume from a commit (head by default). |
 | `pt vol commit\|pull\|status <sbx_id>:/mount` | Commit a mount now, pull the latest version into it, or show its state. |
-| `pt sandbox create -v NAME:/mount[:ro][:subdir=/path]` | Mount volumes at create. Repeatable. |
+| `pt sandbox create -v NAME:/mount[:ro][:subdir=/path][:optional]` | Mount volumes at create. Repeatable. `:optional` sends `required: false`: the create never fails for that mount (see [Optional mounts](volumes.md#optional-mounts)). |
 | `pt shell -v NAME[:/mount][:ro]` | Open a shell in a throwaway sandbox with volumes mounted (at `/mnt/NAME` by default). On exit it commits every read/write mount and deletes the sandbox, unless `--keep`. |
 
 Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount without naming the sandbox. `pt vol commit /data` works too when the CLI is installed in the sandbox.
@@ -223,9 +223,9 @@ Store the finished header value, scheme prefix and all: the proxy writes it verb
 |---|---|
 | `pt secret create <name> --allow h1,h2 --header a,b [--description d] [--on-echo block\|redact]` | Store a secret. `--allow` is exact hostnames (no wildcards); `--header` is the request headers the value is written into. |
 | `pt secret list [--limit n] [--cursor c]` | List secrets. Metadata only — no command returns a value. |
-| `pt secret get <id>` | One secret and its live bindings. |
-| `pt secret rotate <id>` | Store a new value. Bindings are unchanged, so no sandbox is recreated. |
-| `pt secret rm <id>` | Delete: revokes every binding and erases the stored value. |
+| `pt secret get <name\|id>` | One secret and its live bindings. |
+| `pt secret rotate <name\|id>` | Store a new value. Bindings are unchanged, so no sandbox is recreated. |
+| `pt secret rm <name\|id>` | Delete: revokes every binding and erases the stored value. |
 | `pt secret bind <secret> --sandbox <id> --alias <name>` | Let one sandbox spend a secret. (`--env-name` is the same flag, still accepted.) |
 | `pt secret unbind <bindingId>` | Revoke one binding. |
 | `pt sandbox create --secret <name>` | Attach a secret at create. Repeatable; the egress it needs is applied before the VM boots. |

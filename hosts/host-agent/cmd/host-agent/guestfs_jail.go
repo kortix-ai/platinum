@@ -124,6 +124,8 @@ func (e *guestFSJailError) Unwrap() error { return e.err }
 var (
 	guestFSAsRoot    = func() bool { return os.Geteuid() == 0 }
 	guestFSRunJailed = func(t guestFSTool, bin string) ([]byte, error) { return t.jailed(bin) }
+	// guestFSRunHook, when set, runs every e2fsprogs tool in its place.
+	guestFSRunHook func(t guestFSTool) ([]byte, error)
 )
 
 // combinedOutput runs t and returns what exec.Cmd.CombinedOutput would: the
@@ -132,6 +134,9 @@ var (
 func (t guestFSTool) combinedOutput() ([]byte, error) {
 	if len(t.Argv) == 0 {
 		return nil, errors.New("guestfs: empty command")
+	}
+	if guestFSRunHook != nil {
+		return guestFSRunHook(t)
 	}
 	if os.Getenv("PT_GUESTFS_JAIL") == "off" || !guestFSAsRoot() {
 		return t.direct()

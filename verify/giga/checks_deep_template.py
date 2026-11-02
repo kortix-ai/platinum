@@ -156,14 +156,16 @@ def wait_template(ctx, tid, timeout):
 
 def drop_template(ctx, tid):
     """DELETE a template this check built, after its sandboxes (a live one pins it: template_in_use)."""
-    for sid in list(ctx.sandboxes):
-        ctx.delete(sid)
-    end = time.time() + 90
-    while True:
-        code, b, _ = ctx.req("DELETE", f"/v1/templates/{tid}", timeout=60)
-        if code != 409 or time.time() > end:
-            return code, b
-        time.sleep(5)
+    with ctx.cleanup_phase():
+        for sid in list(ctx.sandboxes):
+            ctx.delete(sid)
+    with ctx.cleanup_phase(timeout=150):
+        end = time.time() + 90
+        while True:
+            code, b, _ = ctx.req("DELETE", f"/v1/templates/{tid}", timeout=60)
+            if code != 409 or time.time() > end:
+                return code, b
+            time.sleep(5)
 
 
 def create_bare(ctx, template, **extra):
@@ -410,7 +412,8 @@ def edit_defaults(ctx):
             code, b, _ = ctx.req("POST", f"/v1/templates/{tid}/prepare", body, retry_503=False)
             err_ok(bad, f"prepare {what}", code, b, {400})
     finally:
-        ctx.req("PATCH", f"/v1/templates/{tid}", {"version": v0 or "1.0.0", "default_ram_mb": ram0 or 1024})
+        with ctx.cleanup_phase():
+            ctx.req("PATCH", f"/v1/templates/{tid}", {"version": v0 or "1.0.0", "default_ram_mb": ram0 or 1024})
     raise_bad(bad)
 
 

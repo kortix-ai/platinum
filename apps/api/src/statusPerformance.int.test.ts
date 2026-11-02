@@ -1,6 +1,7 @@
 // The public performance graph must measure what it says: successful
 // create / resume / stop commands, queued → done, with the seed-baker org left
-// out. The rows are planted in a bucket 30 days ahead, which no other suite
+// out, and the same create / resume again for boxes that had a data volume
+// mounted while the command ran. The rows are planted in a bucket 30 days ahead, which no other suite
 // writes to, so the percentiles below come from these rows alone even on a
 // shared database.
 //
@@ -14,6 +15,7 @@ import { queryPerformance } from './status';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let host = '', org = '', tpl = '', sbx = '', warm = '', madeWarmOrg = false;
+const boxes: string[] = [], vols: string[] = [];
 const WARM_ORG = 'org_pool_warm_internal';
 const B = 3 * 3600 * 1000;
 const at = Math.floor((Date.now() + 30 * 86_400_000) / B) * B + 60_000;
@@ -22,6 +24,24 @@ async function cmd(op: string, secs: number, opts: { status?: string; sandboxId?
   await makeHostCommand(pg!, { hostId: host, sandboxId: opts.sandboxId ?? sbx }, {
     op, status: opts.status ?? 'done', createdAt: new Date(at), finishedAt: new Date(at + secs * 1000),
   });
+}
+
+// A volume mounted on `sandboxId` at `path` from 1 h before the commands,
+// until `endedMin` minutes before them (null: still mounted).
+async function mount(sandboxId: string, path: string, endedMin: number | null = null) {
+  const v = `vol_statusperf_${vols.length}_${process.pid}`;
+  vols.push(v);
+  await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, mount_path)
+            VALUES (${v}, ${org}, ${v}, 'vol', 'vold', 'volume', 'available', 10, ${path === '/' ? '/' : null})`;
+  await pg!`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, state, created_at, unmounted_at)
+            VALUES (${v + '_m'}, ${v}, ${org}, ${sandboxId}, ${host}, ${path}, ${endedMin == null ? 'mounted' : 'unmounted'},
+                    ${new Date(at - 3_600_000)}, ${endedMin == null ? null : new Date(at - endedMin * 60_000)})`;
+}
+
+async function box(): Promise<string> {
+  const id = await makeSandbox(pg!, { orgId: org, templateId: tpl, hostId: host });
+  boxes.push(id);
+  return id;
 }
 
 beforeAll(async () => {
@@ -42,13 +62,24 @@ beforeAll(async () => {
   await cmd('sandbox.start', 7);
   await cmd('sandbox.stop', 0.5);
   await cmd('sandbox.backup', 1000);                            // not one of the three verbs
+
+  const withVol = await box(), rootOnly = await box(), unmounted = await box();
+  await mount(withVol, '/workspace');
+  await mount(rootOnly, '/');                                    // a root disk is not a volume
+  await mount(unmounted, '/workspace', 30);                      // detached 30 min before
+  await cmd('sandbox.create', 2, { sandboxId: withVol });
+  await cmd('sandbox.start', 3, { sandboxId: withVol });
+  await cmd('sandbox.create', 50, { sandboxId: rootOnly });
+  await cmd('sandbox.start', 60, { sandboxId: unmounted });
 });
 
 afterAll(async () => {
   if (!pg) return;
   await pg`DELETE FROM host_commands WHERE host_id = ${host}`;
-  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (${sbx}, ${warm})`;
-  await pg`DELETE FROM sandboxes WHERE id IN (${sbx}, ${warm})`;
+  await pg`DELETE FROM volume_mounts WHERE volume_id IN ${pg(vols)}`;
+  await pg`DELETE FROM volumes WHERE id IN ${pg(vols)}`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg([sbx, warm, ...boxes])}`;
+  await pg`DELETE FROM sandboxes WHERE id IN ${pg([sbx, warm, ...boxes])}`;
   await pg`DELETE FROM templates WHERE id = ${tpl}`;
   await pg`DELETE FROM hosts WHERE id = ${host}`;
   await cleanupOrg(pg, org);
@@ -60,8 +91,12 @@ dbTest('create, resume and stop median per bucket, successful user commands only
   const perf = await queryPerformance();
   const point = (key: string) =>
     perf.metrics.find((m) => m.key === key)!.series.find((p) => Date.parse(p.t) === at - 60_000);
-  // create: {1, 2, 3, 4} → 2.5. With the failed 500 s and the warm 900 s it would be 3.5.
+  // create: {1, 2, 3, 4, 2, 50} → 2.5. With the failed 500 s and the warm 900 s it would be 3.
   expect(point('create')?.median_s).toBe(2.5);
-  expect(point('resume')?.median_s).toBe(7);
+  expect(point('resume')?.median_s).toBe(7);                     // {7, 3, 60}
   expect(point('stop')?.median_s).toBe(0.5);
+  // with volume: only the box that had a data volume mounted while it ran.
+  // The root-disk-only create (50 s) and the start after the detach (60 s) are not.
+  expect(point('create_volume')?.median_s).toBe(2);
+  expect(point('resume_volume')?.median_s).toBe(3);
 });

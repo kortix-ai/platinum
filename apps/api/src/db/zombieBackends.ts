@@ -1,0 +1,93 @@
+// A database backend the control plane stopped talking to, still holding what
+// its statement locked.
+//
+// Prod 2026-10-31 03:13-03:27: a control-pool backend sat `active` / ClientRead
+// for 15 minutes on the reconciler's hosts health query. postgres.js sends a
+// statement it has not prepared on that connection as Parse + Describe + Flush
+// and only sends Bind/Execute/Sync once the describe reply is in, so the backend
+// was mid-statement, waiting for a second half that never came, and holding the
+// ACCESS SHARE lock on hosts that parsing took. A deploy's ALTER TABLE hosts
+// queued for ACCESS EXCLUSIVE behind it, every query touching hosts queued
+// behind the ALTER, and users got 612 503s in two minutes.
+//
+// Postgres never ends such a backend by itself: a backend waiting for client
+// input ignores query cancels, statement_timeout included, and
+// idle_in_transaction_session_timeout does not apply to an active one. So the
+// control plane ends its own: a backend of ours waiting mid-statement for
+// longer than any client ever legitimately takes between Describe and Bind, or
+// idle inside a transaction past what statement_timeout allows a request.
+//
+// Only backends whose application_name starts with platinum-cp (every pool in
+// db/client.ts names itself so): never a migration, an operator's psql, or
+// another service.
+//
+// Two live switches, read on every pass so neither needs a restart:
+//   db.zombie_reaper_enabled (default on): the whole reaper.
+//   db.zombie_reap_idle_in_tx (default off): idle-in-transaction backends are
+//     only REPORTED until a day of reports shows what it would have ended. A
+//     backend waiting mid-statement for a minute is dead; one idle in an open
+//     transaction may be a request awaiting S3, HTTP or a host command before
+//     COMMIT, and terminating it would roll that operation back.
+//
+// Runs on the region leader. During a handover two processes can overlap for a
+// pass, which is harmless: terminating a backend is idempotent.
+
+import { sql } from 'drizzle-orm';
+import { cfgBool, K } from '../config';
+
+/** Mid-statement, waiting for the client: legitimately milliseconds. */
+export const ZOMBIE_CLIENT_READ_S = 60;
+/** Idle inside an open transaction: a request's statements are capped at 30 s. */
+export const ZOMBIE_IDLE_IN_TX_S = 120;
+export const ZOMBIE_REAP_EVERY_MS = 30_000;
+
+export type ZombieBackend = { pid: number; app: string; state: string; wait_event: string | null; age_s: number; query: string; terminated: boolean };
+
+type Executor = { execute: (q: ReturnType<typeof sql>) => Promise<unknown> };
+
+export async function reapZombieBackends(
+  ex: Executor,
+  opts: { clientReadS?: number; idleInTxS?: number; appPrefix?: string; reapIdleInTx?: boolean } = {},
+): Promise<ZombieBackend[]> {
+  const clientReadS = opts.clientReadS ?? ZOMBIE_CLIENT_READ_S;
+  const idleInTxS = opts.idleInTxS ?? ZOMBIE_IDLE_IN_TX_S;
+  const reapIdleInTx = opts.reapIdleInTx ?? cfgBool(K.DB_ZOMBIE_REAP_IDLE_IN_TX);
+  const appLike = `${(opts.appPrefix ?? 'platinum-cp').replace(/[%_\\]/g, (c) => `\\${c}`)}%`;
+  const rows = await ex.execute(sql`
+    SELECT pid, application_name AS app, state, wait_event,
+           extract(epoch from now() - CASE WHEN state = 'active' THEN query_start ELSE state_change END)::int AS age_s,
+           left(regexp_replace(query, '\\s+', ' ', 'g'), 160) AS query,
+           CASE WHEN state = 'active' OR ${reapIdleInTx} THEN pg_terminate_backend(pid) ELSE false END AS terminated
+      FROM pg_stat_activity
+     WHERE backend_type = 'client backend'
+       AND pid <> pg_backend_pid()
+       AND application_name LIKE ${appLike}
+       AND ((state = 'active' AND wait_event_type = 'Client' AND wait_event = 'ClientRead'
+             AND query_start < now() - make_interval(secs => ${clientReadS}))
+         OR (state IN ('idle in transaction', 'idle in transaction (aborted)')
+             AND state_change < now() - make_interval(secs => ${idleInTxS})))
+  `) as ZombieBackend[];
+  for (const r of rows) {
+    const verb = r.terminated ? 'terminated' : (r.state === 'active' ? 'could not terminate' : 'would terminate (report-only)');
+    console.error(`[db.zombie] ${verb} backend ${r.pid} (${r.app}, ${r.state}/${r.wait_event ?? '-'} for ${r.age_s}s): ${r.query}`);
+  }
+  if (rows.length) {
+    const { captureException } = await import('../observability');
+    const ended = rows.filter((r) => r.terminated).length;
+    captureException(new Error(`${ended} of ${rows.length} stuck database backend(s) of the control plane terminated`),
+      { kind: 'db_zombie_backend', pids: rows.map((r) => r.pid).join(','), reportOnly: String(rows.length - ended) } as any);
+  }
+  return rows;
+}
+
+let started = false;
+
+export function startZombieBackendReaper(ex: Executor): void {
+  if (started) return;
+  started = true;
+  const tick = () => {
+    if (!cfgBool(K.DB_ZOMBIE_REAPER_ENABLED)) return;
+    reapZombieBackends(ex).catch((e) => console.warn(`[db.zombie] reap pass failed: ${e?.message ?? e}`));
+  };
+  setInterval(tick, ZOMBIE_REAP_EVERY_MS).unref();
+}

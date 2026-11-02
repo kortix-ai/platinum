@@ -254,6 +254,11 @@ func TestGuestCmdlineDisablesKVMAsyncPF(t *testing.T) {
 	if strings.Contains(line, "  ") {
 		t.Fatalf("double space in cmdline: %q", line)
 	}
+	// The two skipped initcalls (guestInitcallBlacklist), once.
+	bl := strings.Index(line, " initcall_blacklist=jent_mod_init,hid_bpf_init ")
+	if bl < 0 || bl > strings.Index(line, " init=") || strings.Count(line, "initcall_blacklist=") != 1 {
+		t.Fatalf("cmdline must skip jent_mod_init and hid_bpf_init once, before init=: %q", line)
+	}
 	t.Setenv("PT_GUEST_KVMAPF", "1")
 	if line := guestKernelCmdline("pt_ip=10.42.0.9"); strings.Contains(line, "no-kvmapf") {
 		t.Fatalf("PT_GUEST_KVMAPF=1 must keep async PF on: %q", line)

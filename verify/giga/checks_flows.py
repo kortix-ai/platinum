@@ -63,7 +63,7 @@ def make(ctx, **kw):
     sid, _ = ctx.create(**kw)
     st = g.state_of(ctx, sid)
     if st != "running":
-        st = ctx.wait_state(sid, {"running", "failed-start", "failed", "error"}, timeout=120, step=0.5)
+        st = ctx.wait_state(sid, {"running", "failed-start", "failed", "error"}, timeout=120, step=g.JOURNEY_POLL_S)
     if st != "running":
         raise Fail(f"create answered 2xx but {sid} is {st!r} ({kw.get('template') or ctx.t.template})")
     ctx.exec(sid, "true")
@@ -107,7 +107,7 @@ def edge_get(ctx, url, path="", want=None, timeout=60, what="edge", sid=None):
             return body
         return None
     try:
-        return g.until(once, timeout, 1.0, f"{what} serving {want!r}")
+        return g.until(once, timeout, 0.2, f"{what} serving {want!r}")
     except Fail:
         net = ""
         if sid:
@@ -357,11 +357,17 @@ def docker_in_sandbox(ctx):
     """Docker inside a sandbox (kernel modules): on an Ubuntu template the user installs
     docker.io if the image lacks it, starts dockerd, and `docker run hello-world` works
     (image pull = egress, overlayfs + bridge = the guest kernel's modules)."""
-    names = [t.get("name") for t in _templates(ctx) if t.get("state") == "ready"]
+    templates = _templates(ctx)
+    names = [t.get("name") for t in templates if t.get("state") == "ready"]
     tpl = os.environ.get("GIGA_DOCKER_TEMPLATE") or next((n for n in ("kmod-ubuntu", "kortix-twin") if n in names), None)
     if not tpl:
         raise Skip("no docker-capable template on this target")
-    sid = make(ctx, template=tpl, shape=(2, 2048, 20))
+    selected = next((t for t in templates if t.get("name") == tpl or t.get("id") == tpl), {})
+    # Catalogue defaults are template minimums, not optional sizing suggestions.
+    shape = (max(2, selected.get("defaultCpu") or 0),
+             max(2048, selected.get("defaultRamMb") or 0),
+             max(20, selected.get("defaultDiskGb") or 0))
+    sid = make(ctx, template=tpl, shape=shape)
     if not g.has(ctx, sid, "docker"):
         with step(ctx, "apt_install_docker"):
             out, rc, _ = ctx.exec(sid, "command -v apt-get >/dev/null || exit 3; apt-get update -qq >/dev/null 2>&1; "
@@ -376,6 +382,6 @@ def docker_in_sandbox(ctx):
                       "for i in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 1; done); docker info >/dev/null",
                  timeout_ms=120000)
     with step(ctx, "docker_run_hello"):
-        out, rc, _ = ctx.exec(sid, "docker run --rm hello-world 2>&1 | tail -n 25", timeout_ms=300000, check_rc=False)
-    if "Hello from Docker" not in out:
+        out, rc, _ = ctx.exec(sid, "docker run --rm hello-world 2>&1", timeout_ms=300000, check_rc=False)
+    if rc != 0 or "Hello from Docker" not in out:
         raise Fail(f"docker run hello-world failed (rc {rc}): {out[-200:]!r}")

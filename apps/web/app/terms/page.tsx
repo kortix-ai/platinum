@@ -67,12 +67,18 @@ export default function TermsPage() {
 
       <h2>6. Fees, Billing & Usage</h2>
       <p>
-        Paid use of the Service is billed on a usage basis (for example, by vCPU-second, GiB-second
-        of memory, and GB-hour of storage) and/or by subscription or prepaid credits, as described
-        at sign-up or in your order. Charges are metered from your account and processed by our
+        Unless a separate order with us says otherwise, paid use of the Service is billed on a
+        usage basis (for example, by vCPU-second, GiB-second of memory, GB-hour of storage, and
+        GiB of network egress) against prepaid credits. You buy credits in advance, and metered
+        usage is deducted from your organization&apos;s balance. Our current rates are published
+        at <a href="/docs/billing">platinum.dev/docs/billing</a>. Payments are processed by our
         payment provider. Prices may change with notice; changes are not retroactive to usage
-        already billed. Prepaid credits are non-refundable except where required by law, and you
-        are responsible for applicable taxes. Subscriptions renew automatically until cancelled.
+        already billed. If you turn on automatic top-up, you authorize us to charge your saved
+        payment method when your balance falls below the threshold you set, within the limits
+        published in that documentation. You may turn automatic top-up off at any time. Refunds are
+        handled on request: contact us at <a href="mailto:info@kortix.com">info@kortix.com</a>.
+        Except where required by law, whether to grant a refund is at our discretion. You are
+        responsible for applicable taxes.
       </p>
 
       <h2>7. Availability & Changes</h2>

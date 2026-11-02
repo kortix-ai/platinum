@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -45,7 +46,35 @@ type MergeJob struct {
 	// removed before indexing them (vold RemovedCopy, from the commit's
 	// stats): see volimg.PlanOpts.Removed.
 	Removed []RemovedCopyJSON `json:"removed,omitempty"`
+	// OwnCommits are the side's mount's other commits whose versions the
+	// side holds as its own: a commit the mount resubmitted after its merge
+	// job failed is a copy of an earlier commit's image under a new id, and
+	// its entries keep the vids of the commits that wrote them.
+	OwnCommits []string `json:"ownCommits,omitempty"`
+	// ResubmitOf is the side commit a resubmitted side carries (its
+	// stats.resubmit_of), sent when it is unmerged: the job fails unless it
+	// is one of OwnCommits, so a resubmission is never judged without it.
+	ResubmitOf string `json:"resubmitOf,omitempty"`
 }
+
+// ownVids are the vids of a job's OwnCommits.
+func ownVids(job MergeJob) [][16]byte {
+	var out [][16]byte
+	for _, id := range job.OwnCommits {
+		if v := volimg.VidOf(id); v != ([16]byte{}) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// errNoOwnVersions: a side commit none of whose changes carries a version
+// of its own (its vid, or one of its OwnCommits'), while it writes versions
+// it would drop as copies. That is a mount's commit under another id (a
+// resubmission the control plane named no original for), not a commit of
+// copies: merged, every file of it was dropped and the job still reported
+// done, so it fails instead and its side commit stays whole in history.
+var errNoOwnVersions = errors.New("volgw: the side commit carries none of its own versions")
 
 // RemovedCopyJSON is a MergeJob.Removed entry on the wire.
 type RemovedCopyJSON struct {
@@ -82,7 +111,16 @@ type MergeReq struct {
 	// AllowUnchanged: the CP takes a batch that changes nothing as
 	// Unchanged (head stays), so the gateway writes no commit for it.
 	AllowUnchanged bool `json:"allowUnchanged,omitempty"`
+	// AllowPartial: the CP takes a hand-off naming only the batch's first
+	// jobs and puts the rest back in the FIFO. A batch that would run past
+	// its deadline then lands what it applied instead of losing all of it.
+	AllowPartial bool `json:"allowPartial,omitempty"`
 }
+
+// mergeApplyShare is the share of a merge's deadline its applies may use
+// when the CP takes a partial hand-off: past it no further job is started,
+// and the rest is left for publishing what was applied.
+var mergeApplyShare = 0.5
 
 // JobResult is one job's report.
 type JobResult struct {
@@ -91,6 +129,10 @@ type JobResult struct {
 	Skipped          []volimg.Report `json:"skipped"`
 	OverwrittenCount int             `json:"overwrittenCount"`
 	SkippedCount     int             `json:"skippedCount"`
+	// ForeignSkipped is how many of the side's writes were not applied as
+	// copies of another commit's version (a drive sync's, or what a base the
+	// control plane clamped holds from head).
+	ForeignSkipped int `json:"foreignSkipped,omitempty"`
 	// actions is how many steps the job's plan took on head.
 	actions int
 	// overKeys and skipKeys: volimg.Plan's OverwrittenKeys and SkippedKeys.
@@ -132,7 +174,12 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	if r.NewCommitID == "" {
 		return nil, badRequest("newCommitId is required")
 	}
-	unlock := g.lock(r.VolumeID)
+	// The deadline runs while the merge waits for the volume: one that ends
+	// there is retried, never started with no time left.
+	unlock, err := g.lockCtx(ctx, r.VolumeID, "merge", 0)
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 	start := time.Now()
 	s, err := g.open(ctx, r.OrgID, r.VolumeID, r.Head, r.NewCommitID)
@@ -143,6 +190,11 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 		return nil, batchFailed(err)
 	}
 	defer s.abort()
+	// A side commit's apply copies up as many blocks as it writes into, and
+	// its inputs never change: over the scratch budget, it failed the same
+	// way on every retry. Past the budget the copied-up blocks are stored
+	// early instead (they are uploaded at publish anyway).
+	s.img.SpillToStore()
 	// The apply reads head blocks one at a time, each a store round trip
 	// when cold: the directories and inode tables it walks, the blocks its
 	// small files land in. A volume's merges keep touching the same ones,
@@ -165,14 +217,35 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	// the job, so they load for the whole batch at once; only the apply,
 	// which reads the head as earlier jobs left it, runs in FIFO order.
 	ins := g.loadJobs(ctx, s, r.Jobs, subs)
+	if s.checkIndex = g.sampleIndexCheck(r, s.baseIdx); s.checkIndex {
+		if err := g.checkSides(ctx, s, r.Jobs, subs, ins); err != nil {
+			return nil, err
+		}
+	}
 	// A drive mount's consecutive jobs apply once, folded (fold.go).
 	units := g.foldJobs(ctx, r.Jobs, subs, ins)
 	s.steps.mark("load")
 	given := map[string]*givenCommit{}
 	results := make([]JobResult, len(r.Jobs))
-	folded := 0
+	applied := make([]bool, len(r.Jobs))
+	folded, deferred, applies := 0, 0, 0
+	var cutAt time.Time
+	if dl, ok := ctx.Deadline(); ok && r.AllowPartial {
+		cutAt = start.Add(time.Duration(float64(dl.Sub(start)) * mergeApplyShare))
+	}
 	for u := range units {
 		un := &units[u]
+		// Past its share of the deadline the batch stops at a job boundary
+		// and publishes what it has: the rest go back to the FIFO. Run to
+		// the deadline, every try redid the whole batch and failed again.
+		if u > 0 && !cutAt.IsZero() && time.Now().After(cutAt) {
+			for _, rest := range units[u:] {
+				deferred += len(rest.jobs)
+			}
+			g.cfg.Logf("[volgw] merge %s %s: past %.0f%% of its deadline after %d of %d applies; landing them, %d job(s) back to the queue",
+				r.VolumeID, r.NewCommitID, mergeApplyShare*100, u, len(units), deferred)
+			break
+		}
 		// A folded apply's failure is blamed on its first job: the CP's
 		// retries split the batch until that job merges alone, unfolded.
 		if un.in.err != nil {
@@ -189,6 +262,10 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 		if err != nil {
 			return nil, jobFailed(un.job.JobID, err)
 		}
+		applies++
+		for _, j := range un.jobs {
+			applied[j] = true
+		}
 		if un.in.fold == nil {
 			results[un.jobs[0]] = *res
 		} else {
@@ -199,14 +276,22 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 		}
 		un.in = jobInput{}
 	}
-	out.Jobs = results
+	out.Jobs = results[:0:0]
+	for i, ok := range applied {
+		if ok {
+			out.Jobs = append(out.Jobs, results[i])
+		}
+	}
 	g.mergeReads.Store(r.VolumeID, s.img.Reads())
 	if r.AllowUnchanged && noActions(out.Jobs) {
 		// Moving head for nothing would send every other drive mount a sync,
 		// each of which commits and merges again.
 		out.Unchanged = true
 		out.ImageSha, out.IndexSha, out.SizeBytes = r.Head.ImageSha, r.Head.IndexSha, r.Head.SizeBytes
-		out.Stats = map[string]any{"jobs": len(r.Jobs), "applies": len(units), "folded": folded, "duration_ms": time.Since(start).Milliseconds(), "unchanged": true}
+		out.Stats = map[string]any{"jobs": len(out.Jobs), "applies": applies, "folded": folded, "duration_ms": time.Since(start).Milliseconds(), "unchanged": true}
+		if deferred > 0 {
+			out.Stats["deferred_jobs"] = deferred
+		}
 		if g.cfg.CP != nil {
 			if _, err := g.cfg.CP.CompleteMerge(ctx, *out); err != nil {
 				return nil, batchFailed(fmt.Errorf("volgw: merge complete: %w", err))
@@ -221,8 +306,23 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	out.ImageSha, out.IndexSha, out.SizeBytes = co.Commit.ImageSha, co.Commit.IndexSha, co.Commit.SizeBytes
 	out.LogicalBytes, out.FileCount = co.LogicalBytes, co.FileCount
 	out.Stats = co.Stats
-	out.Stats["jobs"] = len(r.Jobs)
-	out.Stats["applies"], out.Stats["folded"] = len(units), folded
+	out.Stats["jobs"] = len(out.Jobs)
+	if deferred > 0 {
+		out.Stats["deferred_jobs"] = deferred
+	}
+	out.Stats["applies"], out.Stats["folded"] = applies, folded
+	if s.checkIndex {
+		out.Stats["index_checked"] = true
+		if s.diverged > 0 {
+			out.Stats["index_diverged"] = s.diverged
+		}
+	}
+	if n := s.img.Spilled.Load(); n > 0 {
+		out.Stats["spilled_blocks"] = n
+	}
+	if n := foreignSkipped(out.Jobs); n > 0 {
+		out.Stats["foreign_skipped"] = n
+	}
 	out.Stats["duration_ms"] = time.Since(start).Milliseconds()
 	if g.cfg.CP != nil {
 		if _, err := g.cfg.CP.CompleteMerge(ctx, *out); err != nil {
@@ -230,6 +330,14 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 		}
 	}
 	return out, nil
+}
+
+func foreignSkipped(jobs []JobResult) int {
+	n := 0
+	for _, j := range jobs {
+		n += j.ForeignSkipped
+	}
+	return n
 }
 
 // jobFailed blames one job of a batch, so the CP retries (and, if it keeps
@@ -244,6 +352,9 @@ func jobFailed(jobID string, err error) error {
 	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, volimg.ErrScratchFull) {
 		extra["reason"] = "no_space"
 	}
+	if errors.Is(err, errNoOwnVersions) {
+		extra["reason"] = "no_own_versions"
+	}
 	return apiErr(500, "merge_job_failed", fmt.Sprintf("merge job %s: %v", jobID, err), extra)
 }
 
@@ -254,7 +365,13 @@ func batchFailed(err error) error {
 		return err
 	}
 	if transientErr(err) {
-		return apiErr(503, "unavailable", err.Error(), map[string]any{"retryable": true})
+		extra := map[string]any{"retryable": true}
+		// The control plane grows the next try's deadline, and parks a lone
+		// job that runs past the largest one.
+		if errors.Is(err, context.DeadlineExceeded) {
+			extra["reason"] = "deadline"
+		}
+		return apiErr(503, "unavailable", err.Error(), extra)
 	}
 	return err
 }
@@ -405,32 +522,78 @@ func (g *Gateway) loadJob(ctx context.Context, s *session, job MergeJob, sub str
 // at a time. Read ahead (Layered.Warm), they cost one wave per job; a
 // failure there is left for the apply to report.
 func sideReads(in jobInput) []int64 {
-	seen := map[int64]bool{}
-	var out []int64
-	add := func(off uint64) {
-		i := int64(off / volimg.BlockSize)
-		if sha, _ := in.sideMap.BlockSHA(i); !sha.IsZero() && !seen[i] {
-			seen[i] = true
-			out = append(out, i)
-		}
-	}
+	r := newEdgeReads(in.sideMap)
 	for _, c := range in.changes {
-		if c.M == nil || c.M.Type != volimg.TypeFile {
+		r.add(c.M)
+	}
+	return r.out
+}
+
+// edgeReads collects, in order and once each, the stored blocks of an image
+// that writing files out of it reads: the partial blocks at the edges of
+// each file's extents. A whole aligned block is shared by sha, never read.
+type edgeReads struct {
+	m    *volimg.ImageMap
+	seen map[int64]bool
+	out  []int64
+}
+
+func newEdgeReads(m *volimg.ImageMap) *edgeReads {
+	return &edgeReads{m: m, seen: map[int64]bool{}}
+}
+
+func (r *edgeReads) block(off uint64) {
+	i := int64(off / volimg.BlockSize)
+	if sha, _ := r.m.BlockSHA(i); !sha.IsZero() && !r.seen[i] {
+		r.seen[i] = true
+		r.out = append(r.out, i)
+	}
+}
+
+// add lists the blocks writing e reads (none unless e is a file).
+func (r *edgeReads) add(e *volimg.Entry) {
+	if e == nil || e.Type != volimg.TypeFile {
+		return
+	}
+	for _, x := range e.Extents {
+		if x.Len == 0 {
 			continue
 		}
-		for _, x := range c.M.Extents {
-			if x.Len == 0 {
-				continue
-			}
-			if x.ImageOff%volimg.BlockSize != 0 || x.Len < volimg.BlockSize {
-				add(x.ImageOff)
-			}
-			if end := x.ImageOff + x.Len; end%volimg.BlockSize != 0 && end/volimg.BlockSize != x.ImageOff/volimg.BlockSize {
-				add(end - 1)
-			}
+		if x.ImageOff%volimg.BlockSize != 0 || x.Len < volimg.BlockSize {
+			r.block(x.ImageOff)
+		}
+		if end := x.ImageOff + x.Len; end%volimg.BlockSize != 0 && end/volimg.BlockSize != x.ImageOff/volimg.BlockSize {
+			r.block(end - 1)
 		}
 	}
-	return out
+}
+
+// entryReads is edgeReads over a list of entries written in that order.
+func entryReads(entries []volimg.Entry, m *volimg.ImageMap) []int64 {
+	r := newEdgeReads(m)
+	for i := range entries {
+		r.add(&entries[i])
+	}
+	return r.out
+}
+
+// applyReadPar and applyReadWindow bound an apply's side read-ahead: reads
+// in flight, and blocks read ahead and not read yet (1 MiB each).
+const (
+	applyReadPar    = 32
+	applyReadWindow = 256
+)
+
+// applyReads lists the side blocks a plan's puts read, in apply order: the
+// partial blocks at the edges of each written file's extents (sideReads).
+func applyReads(plan *volimg.Plan, sideMap *volimg.ImageMap) []int64 {
+	r := newEdgeReads(sideMap)
+	for _, a := range plan.Actions {
+		if a.Kind == volimg.ActPut {
+			r.add(a.Entry)
+		}
+	}
+	return r.out
 }
 
 // mergeJobSafe is mergeJob with a bug it trips (the side image is guest
@@ -628,7 +791,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		removed = removedCopies(job.Removed)
 	}
 	opts := volimg.PlanOpts{
-		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID),
+		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID), OwnVids: ownVids(job),
 		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, SameSQLiteHead: sameSQLiteHead, SameBytes: sameBytesOpt, Given: givenTree, Removed: removed}
 	if in.fold != nil {
 		opts.SideVids, opts.Removed = in.fold.vids, in.fold.removed
@@ -637,10 +800,18 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 	if err != nil {
 		return nil, err
 	}
+	if err := checkOwnVersions(job, sub, in, plan); err != nil {
+		return nil, err
+	}
 	blockSHA := func(i int64) (volimg.SHA, bool) {
 		sha, _ := sideMap.BlockSHA(i)
 		return sha, true // a hole shares as a hole
 	}
+	// Every side block the apply reads, in the order it reads them, read
+	// ahead in a bounded window: a side whose new files sit in more blocks
+	// than Warm takes was otherwise read one block per file, a store round
+	// trip each, and a busy drive's batch ran for many minutes.
+	defer side.WarmStream(applyReads(plan, sideMap), applyReadPar, applyReadWindow)()
 	for _, a := range plan.Actions {
 		switch a.Kind {
 		case volimg.ActRemove:
@@ -669,14 +840,49 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		}
 	}
 	return &JobResult{JobID: job.JobID, actions: len(plan.Actions), Overwritten: nonNil(plan.Overwritten), Skipped: nonNil(plan.Skipped),
-		OverwrittenCount: plan.OverwrittenCount, SkippedCount: plan.SkippedCount, overKeys: plan.OverwrittenKeys, skipKeys: plan.SkippedKeys}, nil
+		OverwrittenCount: plan.OverwrittenCount, SkippedCount: plan.SkippedCount, ForeignSkipped: plan.ForeignCount,
+		overKeys: plan.OverwrittenKeys, skipKeys: plan.SkippedKeys}, nil
 }
 
-// ownCommit reports whether id is the side commit of the job, or of any
-// job of the chain it folds.
+// checkOwnVersions is the merge's check that what it applies is the side
+// commit's change: a side with writes it drops as copies of other versions
+// and not one write of its own (no entry with its vid or an OwnCommits vid)
+// fails the job (errNoOwnVersions). A mount's commit stamps its own vid on
+// every entry it changed, the directory a deletion was made in included, so
+// only a copy of a commit made under another id looks so. Deletions do not
+// excuse it: a resubmission whose files all read as copies still applies
+// its deletions, and was merged done with nothing else.
+//
+// In drive mode a commit can legitimately hold nothing but copies and
+// removed copies (a sub_path mount's, one carrying removed copies, a fold),
+// so those are not judged on it. A resubmission is judged whatever its
+// shape: the control plane names its origin (ResubmitOf), and the job fails
+// unless that origin's versions are taken as its own.
+func checkOwnVersions(job MergeJob, sub string, in jobInput, plan *volimg.Plan) error {
+	if job.ResubmitOf != "" && !slices.Contains(job.OwnCommits, job.ResubmitOf) {
+		return fmt.Errorf("%w: side commit %s resubmits %s, which is not among its own commits; not merged, so none of it is dropped",
+			errNoOwnVersions, job.Side.CommitID, job.ResubmitOf)
+	}
+	if plan.ForeignCount == 0 || plan.OwnCount > 0 {
+		return nil
+	}
+	if job.KeepBoth && (sub != "" || len(job.Removed) > 0 || in.fold != nil) {
+		return nil
+	}
+	return fmt.Errorf("%w: side commit %s writes %d version(s) of other commits and none of its own; not merged, so none of them is dropped",
+		errNoOwnVersions, job.Side.CommitID, plan.ForeignCount)
+}
+
+// ownCommit reports whether id is the side commit of the job, one of its
+// OwnCommits, or the side commit of any job of the chain it folds.
 func ownCommit(job MergeJob, in jobInput, id string) bool {
 	if id == job.Side.CommitID {
 		return true
+	}
+	for _, x := range job.OwnCommits {
+		if x == id {
+			return true
+		}
 	}
 	if in.fold != nil {
 		v := volimg.VidOf(id)

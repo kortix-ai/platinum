@@ -23,6 +23,8 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import checks_wf_files as files
+import core
+import dynamic_cases as dynamic
 from core import Ctx, Fail, Skip, Target
 
 
@@ -351,7 +353,7 @@ class FileOracleTests(unittest.TestCase):
 class AtomicHTTPFixture:
     """Real loopback HTTP and local atomic replacement; no Platinum lifecycle claim."""
 
-    def __init__(self, fault=None, coordinate=False):
+    def __init__(self, fault=None, coordinate=False, write_hold_s=0):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.root.chmod(0o750)
@@ -361,11 +363,13 @@ class AtomicHTTPFixture:
         self.path.chmod(0o640)
         self.fault = fault
         self.coordinate = coordinate
+        self.write_hold_s = write_hold_s
         self.condition = threading.Condition()
         self.active_write = False
         self.write_reads = 0
         self.read_calls = 0
         self.write_calls = 0
+        self.native_calls = []
         self.closed = threading.Event()
         self.write_committed = threading.Event()
         fixture = self
@@ -383,6 +387,18 @@ class AtomicHTTPFixture:
                     self.wfile.write(data)
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # A fault-injected client timeout deliberately closes the socket.
+
+            def do_POST(self):
+                parts = urlsplit(self.path).path.strip("/").split("/")
+                if len(parts) != 4 or parts[:2] != ["v1", "sandboxes"] or not parts[2].startswith("native-") or parts[3] != "exec":
+                    self.reply(400, b"outside native contention fixture")
+                    return
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                result = subprocess.run(shlex.split(body["cmd"]), capture_output=True, text=True, timeout=5)
+                with fixture.condition:
+                    fixture.native_calls.append(parts[2])
+                self.reply(200, json.dumps({"result": {"exit_code": result.returncode,
+                           "stdout": result.stdout, "stderr": result.stderr}}).encode(), "application/json")
 
             def do_PUT(self):
                 data = self.rfile.read(int(self.headers["Content-Length"]))
@@ -411,6 +427,10 @@ class AtomicHTTPFixture:
                     return
                 if fixture.fault == "write_timeout":
                     fixture.closed.wait(0.2)
+                # Independent response latency, never a wait for reader progress:
+                # a contention detector must not manufacture reader/write scheduling.
+                if fixture.write_hold_s:
+                    fixture.closed.wait(fixture.write_hold_s)
                 with fixture.condition:
                     fixture.active_write = True
                     fixture.write_reads = 0
@@ -510,6 +530,228 @@ class AtomicVisibilityTests(unittest.TestCase):
             self.assertEqual(metrics["atomic_violations"], 0)
             self.assertEqual(metrics["atomic_workers_joined"], 3)
             self.assertEqual(fixture.path.read_bytes(), fixture.patterns[0])
+
+    def test_default_atomic_workers_offer_real_overlap_with_five_native_budget_consumers(self):
+        """Positive falsifier: fast readers must not burn their budget in admission gaps."""
+        with AtomicHTTPFixture(write_hold_s=0.02) as fixture:
+            admission = dynamic.MutationAdmission(8)
+            cancel, release = threading.Event(), threading.Barrier(6)
+            deadline = time.monotonic() + 30
+            fixture.ctx._case_guard = dynamic.Guard(deadline, cancel, request_timeout=8)
+            fixture.ctx._case_mutation_admission = admission
+            native, expected, failures = [], {}, []
+
+            def consume(index):
+                try:
+                    release.wait(timeout=5)
+                    owned = native[index]
+                    path = fixture.root / f"native-{index}.bin"
+                    for sequence in range(12):
+                        data = hashlib.sha256(f"native-{index}:{sequence}".encode()).digest()
+                        source = ("import hashlib,json,os\n"
+                                  f"data=bytes.fromhex({data.hex()!r})\n"
+                                  f"with open({str(path)!r},'wb') as output:\n"
+                                  " output.write(data); output.flush(); os.fsync(output.fileno())\n"
+                                  "print(json.dumps({'sha256':hashlib.sha256(data).hexdigest()}))")
+                        command = shlex.join([sys.executable, "-c", source])
+                        code, body, _ = owned.bound.req(
+                            "POST", f"/v1/sandboxes/native-{index}/exec", {"cmd": command})
+                        if code != 200 or body.get("result", {}).get("exit_code") != 0:
+                            raise AssertionError(f"native mutation unavailable: {code}, {body}")
+                        observed = json.loads(body["result"]["stdout"])
+                        if observed != {"sha256": hashlib.sha256(data).hexdigest()}:
+                            raise AssertionError("native subprocess did not acknowledge its exact bytes")
+                        expected[index] = data
+                except Exception as error:
+                    failures.append(f"native-{index}: {type(error).__name__}: {error}")
+
+            for index in range(5):
+                ctx = Ctx(fixture.ctx.t, f"native-overlap-{index}")
+                owned = dynamic.OwnedFixture(ctx, request_timeout=8, cleanup_s=2,
+                                             mutation_admission=admission)
+                owned.guard = dynamic.Guard(deadline, cancel, request_timeout=8)
+                native.append(owned)
+            threads = [threading.Thread(target=consume, args=(index,), name=f"native-overlap-{index}")
+                       for index in range(5)]
+            try:
+                for thread in threads:
+                    thread.start()
+                release.wait(timeout=5)
+                # Deliberately use every production default: 24 writes,
+                # 96 reads per reader, 30 seconds and 8-second request bounds.
+                writes, reads, errors = files._atomic_workers(
+                    fixture.ctx, "source", str(fixture.path), fixture.patterns)
+                for thread in threads:
+                    thread.join(timeout=max(0, deadline - time.monotonic()))
+                self.assertFalse(any(thread.is_alive() for thread in threads))
+                self.assertFalse(failures)
+                self.assertFalse(errors)
+                self.assertEqual(len(fixture.native_calls), 60)
+                self.assertEqual((len(writes), len(reads)), (24, 192))
+                self.assertEqual((fixture.write_calls, fixture.read_calls), (24, 192))
+                self.assertEqual([owned.metrics["operations"] for owned in native], [12] * 5)
+                for index, data in expected.items():
+                    self.assertEqual((fixture.root / f"native-{index}.bin").read_bytes(), data)
+                # No server-side reader coordination or admission-only interval
+                # can satisfy these unchanged wire-overlap/pattern requirements.
+                files._atomic_evaluate(fixture.ctx, "source", writes, reads, errors)
+                metrics = fixture.ctx.metrics
+                self.assertGreaterEqual(metrics["atomic_overlap_reads"], 8)
+                self.assertGreaterEqual(metrics["atomic_overlap_writes"], 4)
+                self.assertGreaterEqual(metrics["atomic_pattern_a_reads"], 2)
+                self.assertGreaterEqual(metrics["atomic_pattern_b_reads"], 2)
+                self.assertGreater(metrics["atomic_overlap_ms"], 0)
+                self.assertEqual(metrics["atomic_violations"], 0)
+                self.assertEqual(metrics["atomic_workers_joined"], 3)
+            finally:
+                cancel.set()
+                for thread in threads:
+                    if thread.ident is not None:
+                        thread.join(timeout=10)
+                for owned in native:
+                    self.assertEqual(owned.close()["status"], "pass")
+
+    def test_dispatch_notification_cannot_credit_serialized_reads_as_write_overlap(self):
+        with AtomicHTTPFixture() as fixture:
+            reads, writes = [], []
+
+            def notification():
+                code, body, _, _ = files._get(
+                    fixture.ctx, "source", str(fixture.path), attempts=1, _observe=reads.append)
+                self.assertEqual((code, body), (200, fixture.patterns[0]))
+
+            files._atomic_put(
+                fixture.ctx, "source", str(fixture.path), fixture.patterns[1],
+                _observe=writes.append, _on_dispatch=notification)
+            self.assertEqual((fixture.read_calls, fixture.write_calls), (1, 1))
+            self.assertEqual((len(reads), len(writes)), (1, 1))
+            self.assertLessEqual(reads[0]["end"], writes[0]["start"])
+            self.assertEqual(fixture.path.read_bytes(), fixture.patterns[1])
+
+    def test_admission_only_wait_cannot_supply_atomic_http_overlap_or_extra_attempts(self):
+        with AtomicHTTPFixture() as fixture:
+            admission = dynamic.MutationAdmission(0.5)
+            fixture.ctx._case_guard = dynamic.Guard(time.monotonic() + 6, request_timeout=5)
+            fixture.ctx._case_mutation_admission = admission
+            admission.admit(fixture.ctx._case_guard)
+            writes, reads, errors = files._atomic_workers(
+                fixture.ctx, "source", str(fixture.path), fixture.patterns,
+                write_limit=1, reads_per_reader=4, duration=5, request_timeout=3)
+            self.assertFalse(errors)
+            self.assertEqual((len(writes), len(reads)), (1, 8))
+            self.assertTrue(all(row["start"] >= writes[0]["start"] for row in reads))
+            self.assertGreater(writes[0]["wall_ms"], 1500)
+            self.assertGreater(writes[0]["wall_ms"],
+                               (writes[0]["end"] - writes[0]["start"]) * 1000 + 1500)
+            with self.assertRaisesRegex(Fail, "insufficient real overlap"):
+                files._atomic_evaluate(fixture.ctx, "source", writes, reads, errors)
+            io_ms = (writes[0]["end"] - writes[0]["start"]) * 1000
+            self.assertLessEqual(fixture.ctx.metrics["atomic_overlap_writes"], 1)
+            self.assertLessEqual(fixture.ctx.metrics["atomic_overlap_ms"], io_ms)
+            self.assertLess(fixture.ctx.metrics["atomic_overlap_ms"], writes[0]["wall_ms"] - 1500)
+            self.assertEqual(fixture.ctx.metrics["atomic_write_attempts"], fixture.write_calls)
+            self.assertEqual(fixture.ctx.metrics["atomic_read_attempts"], fixture.read_calls)
+            self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+            self.assertGreater(fixture.ctx.timings["atomic_write"][0], 1500)
+
+    def test_atomic_queue_deadline_never_becomes_a_write_attempt_or_overlap(self):
+        with AtomicHTTPFixture() as fixture:
+            admission = dynamic.MutationAdmission(8)
+            admission.admit(dynamic.Guard(time.monotonic() + 5))
+            fixture.ctx._case_guard = dynamic.Guard(time.monotonic() + 0.04)
+            fixture.ctx._case_mutation_admission = admission
+            writes, reads, errors = files._atomic_workers(
+                fixture.ctx, "source", str(fixture.path), fixture.patterns,
+                write_limit=1, reads_per_reader=4, duration=2, request_timeout=1)
+            self.assertEqual(writes, [])
+            self.assertEqual(fixture.write_calls, 0)
+            self.assertEqual(reads, [])
+            self.assertEqual(fixture.read_calls, 0)
+            self.assertTrue(errors)
+            with self.assertRaisesRegex(Fail, "atomic visibility not proved"):
+                files._atomic_evaluate(fixture.ctx, "source", writes, reads, errors)
+            self.assertEqual(fixture.ctx.metrics["atomic_write_attempts"], 0)
+            self.assertEqual(fixture.ctx.metrics["atomic_overlap_ms"], 0)
+            self.assertEqual(fixture.ctx.metrics["atomic_read_attempts"], fixture.read_calls)
+            self.assertEqual(fixture.ctx.metrics["atomic_workers_joined"], 3)
+            self.assertEqual(fixture.path.read_bytes(), fixture.patterns[0])
+            self.assertEqual(fixture.ctx.metrics["state_loss"], 0)
+
+    def test_coordinator_cancel_is_nonpassing_incomplete_not_a_contract_failure(self):
+        with AtomicHTTPFixture() as fixture:
+            stopped = threading.Event()
+            put = files._atomic_put
+
+            def put_then_stop(*args, **kwargs):
+                result = put(*args, **kwargs)
+                stopped.set()
+                return result
+
+            def interrupted_oracle(ctx):
+                for name in files.ATOMIC_COUNTERS:
+                    ctx.metric(name, 0)
+                ctx._case_guard = dynamic.Guard(time.monotonic() + 10, stopped)
+                with patch.object(files, "_atomic_put", side_effect=put_then_stop):
+                    traces = files._atomic_workers(
+                        ctx, "source", str(fixture.path), fixture.patterns,
+                        write_limit=8, reads_per_reader=24, duration=2, request_timeout=0.8)
+                files._atomic_evaluate(ctx, "source", *traces)
+
+            check = core.Check("fixture.atomic.cancel", interrupted_oracle, "files", "correctness", "light")
+            result = core.run_check(check, fixture.ctx.t, "offline-cancel", stop=stopped)
+            self.assertEqual(result["status"], "error")
+            self.assertEqual(result["metrics"]["atomic_worker_failures"], 0)
+            self.assertGreaterEqual(result["metrics"]["atomic_worker_cancellations"], 1)
+            self.assertEqual(result["metrics"]["atomic_violations"], 0)
+            self.assertEqual(result["metrics"]["atomic_concurrency_failures"], 0)
+            self.assertEqual(result["metrics"]["atomic_workers_joined"], 3)
+            self.assertEqual(result["metrics"]["atomic_write_attempts"], 1)
+            self.assertEqual(fixture.write_calls, 1)
+            self.assertEqual(result["metrics"]["atomic_read_attempts"], fixture.read_calls)
+            self.assertEqual(fixture.path.read_bytes(), fixture.patterns[1])
+
+    def test_coordinator_cancel_never_hides_observed_corruption_http_or_worker_faults(self):
+        for fault, counter, state_loss in (
+                ("mixed", "atomic_mixed_reads", 1),
+                ("read_http", "atomic_http_failures", 0),
+                ("worker", "atomic_worker_failures", 0)):
+            with self.subTest(fault=fault), AtomicHTTPFixture(fault) as fixture:
+                fixture.ctx.stop = threading.Event()
+                fixture.ctx._case_guard = dynamic.Guard(time.monotonic() + 10, fixture.ctx.stop)
+                get = files._get
+
+                def get_then_stop(*args, **kwargs):
+                    try:
+                        result = get(*args, **kwargs)
+                        if fault == "worker":
+                            raise RuntimeError("fixture decoder failed after HTTP")
+                        return result
+                    finally:
+                        fixture.ctx.stop.set()
+
+                with patch.object(files, "_get", side_effect=get_then_stop):
+                    traces = fixture.workers()
+                self.assertTrue(fixture.ctx.stop.is_set())
+                with self.assertRaises(Fail):
+                    files._atomic_evaluate(fixture.ctx, "source", *traces)
+                self.assertGreaterEqual(fixture.ctx.metrics[counter], 1)
+                self.assertEqual(fixture.ctx.metrics["state_loss"], state_loss)
+                self.assertEqual(fixture.ctx.metrics["atomic_workers_joined"], 3)
+
+    def test_coordinator_stop_after_complete_wire_overlap_still_cannot_pass(self):
+        with AtomicHTTPFixture(coordinate=True) as fixture:
+            traces = fixture.workers(request_timeout=5, duration=20)
+            fixture.ctx.stop = threading.Event()
+            fixture.ctx.stop.set()
+            with self.assertRaises(dynamic.Incomplete) as interrupted:
+                files._atomic_evaluate(fixture.ctx, "source", *traces)
+            self.assertEqual(interrupted.exception.category, "cancelled")
+            self.assertEqual(fixture.ctx.metrics["atomic_write_successes"], 8)
+            self.assertGreaterEqual(fixture.ctx.metrics["atomic_overlap_reads"], 8)
+            self.assertGreaterEqual(fixture.ctx.metrics["atomic_overlap_writes"], 4)
+            self.assertEqual(fixture.ctx.metrics["atomic_violations"], 0)
+            self.assertEqual(fixture.ctx.metrics["atomic_worker_failures"], 0)
+            self.assertEqual(fixture.ctx.metrics["atomic_worker_cancellations"], 0)
 
     def test_every_torn_partial_empty_or_unexpected_http_body_fails_the_client_oracle(self):
         for fault in ("mixed", "partial", "empty", "unexpected"):

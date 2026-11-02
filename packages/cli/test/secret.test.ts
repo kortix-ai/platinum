@@ -40,12 +40,14 @@ const WARNING = 'the credential is revoked, but the host did not accept the upda
 
 let server: ReturnType<typeof Bun.serve>;
 let apiUrl = '';
+const requests: string[] = [];
 
 beforeAll(() => {
   server = Bun.serve({
     port: 0,
     fetch(req) {
       const p = new URL(req.url).pathname;
+      requests.push(`${req.method} ${p}`);
       if (p.startsWith('/v1/secrets/bindings')) {
         const warn = p.endsWith(WARN_BINDING_ID) ? { warning: WARNING } : {};
         return Response.json({ ...BINDING, ...POISON, ...warn });
@@ -264,5 +266,25 @@ describe('pt secret — allowlist hygiene', () => {
     const noHeader = await pt(['secret', 'create', 'stripe', '--allow', 'api.stripe.com', '--header', ''], 'sk_x\n');
     expect(noHeader.code).not.toBe(0);
     expect(noHeader.err).toContain('--header must name at least one request header');
+  });
+});
+
+describe('pt secret — names resolve to ids', () => {
+  test('get and rm accept the name create and bind take', async () => {
+    for (const cmd of ['get', 'rm']) {
+      requests.length = 0;
+      const r = await pt(['secret', cmd, 'stripe']);
+      expect(r.code).toBe(0);
+      expect(requests).toEqual(['GET /v1/secrets', `${cmd === 'rm' ? 'DELETE' : 'GET'} /v1/secrets/${SECRET.id}`]);
+    }
+  });
+
+  test('an id is used as is and an unknown name is an error', async () => {
+    requests.length = 0;
+    expect((await pt(['secret', 'get', SECRET.id])).code).toBe(0);
+    expect(requests).toEqual([`GET /v1/secrets/${SECRET.id}`]);
+    const r = await pt(['secret', 'rm', 'nope']);
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('no secret named "nope"');
   });
 });

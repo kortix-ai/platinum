@@ -50,7 +50,14 @@ const diskPressureHighWaterPct = 85
 // so a transient statfs error can never trigger an aggressive delete). Used =
 // (total - available)/total, using Bavail (space usable by an unprivileged
 // writer) to match what actually ENOSPCs a materialize/archive.
-func dataDiskUsedPct() (int, bool) {
+func dataDiskUsedPct() (int, bool) { return dataDiskUsage() }
+
+// dataDiskUsage is dataDiskUsedPct's reading of the disk. A variable so a test
+// decides the fill level instead of inheriting its runner's: the "no-op below
+// the mark" test failed every run on a CI runner whose /tmp was 85% full.
+var dataDiskUsage = statDataDiskUsedPct
+
+func statDataDiskUsedPct() (int, bool) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(dataRoot, &st); err != nil {
 		return 0, false
@@ -368,6 +375,15 @@ func reclaimUnderDiskPressure() {
 		}
 	} else {
 		log.Printf("[disk-reclaim] S3 not configured — skipping casGC (chunks can't be safely GC'd without the live manifest set)")
+	}
+
+	// 3b) Stopped sandboxes' scratch disks, oldest stop first (scratch_disk.go):
+	//     rebuildable by definition, and nothing reads them until their box
+	//     starts again. Before the caches, which every sandbox on the host reads.
+	if usedPct, ok := dataDiskUsedPct(); ok && usedPct >= diskPressureHighWaterPct {
+		if n, freed := evictScratchUnderPressure(); n > 0 {
+			log.Printf("[disk-reclaim] scratch eviction freed %d MiB across %d stopped sandbox(es)", freed>>20, n)
+		}
 	}
 
 	// 4) Still over the mark? Give up cache, but only as much as it takes to

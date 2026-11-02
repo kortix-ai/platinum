@@ -4,7 +4,8 @@
 // Prometheus text and never throw.
 import { expect } from 'bun:test';
 import { dbTest } from './test/integration';
-import { regionHealthLines, regionHealth } from './regionHealth';
+import { sql } from 'drizzle-orm';
+import { regionHealthLines, regionHealth, OUTBOX_HEALTH_SQL } from './regionHealth';
 import { GLOBAL_DB_IS_SEPARATE } from './db/global';
 import { db } from './db/client';
 import { createReplicationHealthReader } from './replicationHealth';
@@ -35,5 +36,35 @@ dbTest('replication catalogue query works on supported PostgreSQL, including no 
     expect(h.replicationHealthy).toBe(0);
     expect(h.replicationPositionKnown).toBe(0);
     expect(h.replicationLagBytes).toBe(-1);
+  }
+});
+
+dbTest('the outbox gauges read only pending rows, through the pending index', async () => {
+  // Shipped rows are retained for weeks, so prod's outbox is millions of rows
+  // with a handful pending. Counting them with FILTER scanned the whole table on
+  // every scrape and hit the 30 s statement_timeout.
+  const tag = `rh-int-${Date.now()}`;
+  try {
+    await db.execute(sql`
+      INSERT INTO billing_settlement_outbox (key, kind, target, org_id, period_start, micros, created_at, shipped_at)
+      SELECT ${tag} || ':s:' || g, 'sampler', 'org', ${tag}, now(), 1, now() - interval '2 days', now() - interval '1 day'
+        FROM generate_series(1, 20000) g`);
+    await db.execute(sql`
+      INSERT INTO billing_settlement_outbox (key, kind, target, org_id, period_start, micros, created_at, attempts)
+      VALUES (${tag + ':p:1'}, 'sampler', 'org', ${tag}, now(), 1, now() - interval '300 seconds', 2),
+             (${tag + ':p:2'}, 'sampler', 'org', ${tag}, now(), 1, now(), 0)`);
+    await db.execute(sql`ANALYZE billing_settlement_outbox`);
+
+    const plan = (await db.execute(sql`EXPLAIN ${OUTBOX_HEALTH_SQL}`) as any[]).map((r) => r['QUERY PLAN']).join('\n');
+    expect(plan).toContain('billing_settlement_outbox_pending_idx');
+    expect(plan).not.toContain('Seq Scan');
+
+    const [row] = await db.execute(OUTBOX_HEALTH_SQL) as any[];
+    expect(row.pending).toBeGreaterThanOrEqual(2);
+    expect(row.failing).toBeGreaterThanOrEqual(1);
+    // The shipped rows are older than either pending row and must not set the age.
+    expect(row.oldest_age_s).toBeLessThan(86_400);
+  } finally {
+    await db.execute(sql`DELETE FROM billing_settlement_outbox WHERE org_id = ${tag}`);
   }
 });

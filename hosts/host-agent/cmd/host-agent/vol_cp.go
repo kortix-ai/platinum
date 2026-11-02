@@ -58,12 +58,28 @@ func volPost(ctx context.Context, path string, body, out any, timeout time.Durat
 	defer drainClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
-		return &httpStatusError{status: resp.StatusCode, body: string(b)}
+		return &httpStatusError{status: resp.StatusCode, body: string(b), retryAfter: volRetryAfter(resp, b)}
 	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)
 	}
 	return nil
+}
+
+// volRetryAfter is the wait a refusal asked for: the body's retry_after
+// (merge_pending), else the Retry-After header in seconds (a shed or
+// draining control plane), else 0.
+func volRetryAfter(resp *http.Response, body []byte) time.Duration {
+	var e struct {
+		RetryAfter float64 `json:"retry_after"`
+	}
+	if json.Unmarshal(body, &e) == nil && e.RetryAfter > 0 {
+		return time.Duration(e.RetryAfter * float64(time.Second))
+	}
+	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
+		return time.Duration(s) * time.Second
+	}
+	return 0
 }
 
 // volIdemKey names one request: the path and its body.
@@ -113,6 +129,22 @@ var (
 )
 
 var errVolHeadDeriving = &vold.CodedError{Code: "unavailable", Msg: "sync: the sub_path image of the head is still being derived; retrying", Retryable: true}
+
+// errVolHeadBusy is a head read the control plane did not answer: the read
+// ran out its own budget, or the CP shed it (overloaded, or its database
+// stalled) without asking for a retry. It is not retried here: the sync
+// reads head with the mount's commits held, and a second read of a stalled
+// CP doubles the hold. The sync defers instead, letting the hold go, and
+// tries again after its own backoff.
+var errVolHeadBusy = &vold.CodedError{Code: "unavailable", Msg: "sync: the control plane could not answer the head read in time; retrying", Retryable: true}
+
+// volHeadReadSlack is what one head read waits past its long-poll wait for
+// the CP's answer (a variable for tests).
+var volHeadReadSlack = 15 * time.Second
+
+// volHeadBusyCodes are the CP's 503 codes for a request it shed or could not
+// reach its database for (apiOnError): transient, unlike a 503 of the route.
+var volHeadBusyCodes = map[string]bool{"unavailable": true, "overloaded": true, "auth_unavailable": true}
 
 // volHeadUnavailable is a head read the CP marked retryable, with the wait
 // it asked for (retry_after in the body, or Retry-After).
@@ -164,8 +196,15 @@ func (volCP) headOnce(ctx context.Context, mountID, afterJob string, wait time.D
 	}
 	q.Set("waitMs", fmt.Sprint(wait.Milliseconds()))
 	p := volPath("mounts/%s/head", url.PathEscape(mountID)) + "?" + q.Encode()
-	cctx, cancel := context.WithTimeout(ctx, wait+15*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, wait+volHeadReadSlack)
 	defer cancel()
+	// Only this read's own budget ran out, not the caller's: the CP stalled.
+	budgetOut := func(err error) error {
+		if cctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			return fmt.Errorf("%w (%v)", errVolHeadBusy, err)
+		}
+		return err
+	}
 	req, err := http.NewRequestWithContext(cctx, http.MethodGet, cpURL+p, nil)
 	if err != nil {
 		return out, err
@@ -173,17 +212,25 @@ func (volCP) headOnce(ctx context.Context, mountID, afterJob string, wait time.D
 	req.Header.Set("Authorization", "Bearer "+bearerToken())
 	resp, err := (&http.Client{Transport: cpTransport}).Do(req)
 	if err != nil {
-		return out, err
+		return out, budgetOut(err)
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return out, budgetOut(err)
+	}
 	if resp.StatusCode >= 300 {
 		se := &httpStatusError{status: resp.StatusCode, body: string(b)}
 		var e struct {
+			Code       string  `json:"code"`
 			Retryable  bool    `json:"retryable"`
 			RetryAfter float64 `json:"retry_after"`
 		}
-		if resp.StatusCode >= 500 && json.Unmarshal(b, &e) == nil && e.Retryable {
+		decoded := resp.StatusCode >= 500 && json.Unmarshal(b, &e) == nil
+		if decoded && resp.StatusCode == http.StatusServiceUnavailable && !e.Retryable && volHeadBusyCodes[e.Code] {
+			return out, fmt.Errorf("%w (%v)", errVolHeadBusy, se)
+		}
+		if decoded && e.Retryable {
 			after := time.Duration(e.RetryAfter * float64(time.Second))
 			if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && after == 0 {
 				after = time.Duration(s) * time.Second
@@ -235,6 +282,12 @@ func (volCP) WaitApplied(ctx context.Context, mountID, commit string, wait time.
 // plane may drop its copy.
 func (volCP) MetaFlushed(ctx context.Context, volumeID, commitID string) error {
 	return volPost(ctx, volPath("commits/%s/meta-flushed", url.PathEscape(commitID)), map[string]any{"volumeId": volumeID}, nil, 15*time.Second)
+}
+
+// CommitIndexed reports the file index of a commit accepted without one
+// (policy.asyncIndex): index.bin and its pages are in S3.
+func (volCP) CommitIndexed(ctx context.Context, commitID string, r vold.IndexReport) error {
+	return volPost(ctx, volPath("commits/%s/index", url.PathEscape(commitID)), r, nil, 30*time.Second)
 }
 
 // BlocksFlushed reports fast-acked blocks of one commit ("" for blocks

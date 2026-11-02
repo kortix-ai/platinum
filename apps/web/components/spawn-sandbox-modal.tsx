@@ -30,12 +30,6 @@ interface Template {
   default_disk_gb?: number;
 }
 
-interface Region {
-  region: string;
-  label?: string;
-  gpuAvailable?: boolean;
-}
-
 // One volume, as GET /v1/volumes lists it. Mount path, read-only and subdir
 // belong to the mount, not to the volume, so they live on the form row.
 interface VolumeOption {
@@ -58,7 +52,16 @@ interface Secret {
 // overridden, otherwise the object form carrying only what differs.
 type SecretEntry = string | { secret: string; alias?: string; header?: string };
 
-export interface RuntimeOption { key: string; label?: string; status?: string; description?: string }
+// One runtime, as GET /v1/runtimes lists it. `stage` labels an available one
+// ('beta'); `capabilities` decide which fields this form offers for it.
+export interface RuntimeOption {
+  key: string;
+  label?: string;
+  status?: string;
+  stage?: string;
+  description?: string;
+  capabilities?: { volumes?: boolean; gpu?: boolean; snapshot?: boolean };
+}
 
 export interface SpawnSandboxModalProps {
   /** GET /v1/runtimes. Optional: a caller that does not pass it gets a microVM, which is the default anyway. */
@@ -68,9 +71,10 @@ export interface SpawnSandboxModalProps {
   onCreated?: (sandbox: any) => void;
   apiPost: ApiPost;
   templates?: Template[];
-  regions?: Region[];
   secrets?: Secret[];
   gpuEnabled?: boolean;
+  /** The deployment offers network.residential_proxy (GET /v1/auth/me features). */
+  residentialProxyEnabled?: boolean;
   templatesLoaded?: boolean;  // false while the caller's /v1/templates fetch is in flight
   /** GET /v1/volumes. The Volumes block renders only when volumesEnabled (me.features.volV1Enabled). */
   volumes?: VolumeOption[];
@@ -120,8 +124,14 @@ function Modal({ title, subtitle, onClose, children, footer, wide, panel }: any)
   );
 }
 
+// "No template": the API boots its default image (defaultTemplate.ts), which
+// every org can use. Always offered, and chosen when the org has no template.
+const DEFAULT_TPL = '__platinum_default__';
+const DEFAULT_SPEC = { cpu: 1, ramMb: 512, diskGb: 2 };   // defaultImageSpec() in apps/api
+const CELL_RUNNER = /(^|__)pt-celld$/;
+
 // One standard control across the whole panel so every field lines up: same
-// height (h-9 = 36px) and text size for name, template, resources, region,
+// height (h-9 = 36px) and text size for name, template, resources,
 // lifecycle and env inputs. `inputCls` is the height-less base so multi-line
 // textareas can reuse it with their own rows; `fieldCls` is the single-line
 // input/select; `numericCls` right-aligns numbers; `areaCls` is for textareas.
@@ -150,23 +160,26 @@ export function SpawnSandboxModal({
   onCreated,
   apiPost,
   templates = [],
-  regions = [],
   secrets = [],
   gpuEnabled = false,
+  residentialProxyEnabled = false,
   templatesLoaded = true,
   volumes = [],
   volumesEnabled = false,
 }: SpawnSandboxModalProps) {
-  const ready = (templates || []).filter(t => t.state === 'ready');
+  // The microVM template list. A cell's runner template (pt-celld; an org's
+  // inline build is <org>__pt-celld) only runs cells, and on prod it was the
+  // ONE shared template a new org saw — so it was preselected for every first
+  // microVM. It never belongs here: a cell picks its runner by itself.
+  const ready = (templates || []).filter(t => t.state === 'ready' && !CELL_RUNNER.test(t.name));
   const initialTpl = (
     ready.find(t => t.name === 'kortix-computer') ??
     ready.find(t => t.name === 'pt-base') ??
     ready[0]
-  )?.name ?? '';
+  )?.name ?? DEFAULT_TPL;
 
   const [name, setName] = useState('');
   const [tpl,  setTpl]  = useState<string>(initialTpl);
-  const [region, setRegion] = useState(''); // empty keeps the existing template/default placement
   const [runtime, setRuntime] = useState<string>('microvm');
   // A cell's Worker: its folder under the org prefix (workers/<name>). Only meaningful for runtime 'cell'.
   const [worker, setWorker] = useState<string>('');
@@ -183,6 +196,10 @@ export function SpawnSandboxModal({
   // changes it behind the user's back. Restricted mode is an explicit hardening
   // choice and the secret destinations become its managed exceptions.
   const [openEgress, setOpenEgress] = useState(true);
+  // Residential exit: web traffic (:80/:443) leaves through a residential IP.
+  // `resiCountry` is an ISO alpha-2 code, '' = any country.
+  const [residential, setResidential] = useState(false);
+  const [resiCountry, setResiCountry] = useState('');
   // Volume mounts: one row per mount. The same volume may be mounted twice
   // (say a read-only root and a read/write subdir), so rows are keyed by index.
   const [mounts, setMounts] = useState<MountRow[]>([]);
@@ -213,9 +230,26 @@ export function SpawnSandboxModal({
 
   const [busy, setBusy] = useState(false);
   const [err,  setErr]  = useState('');
+  // The create was refused for credit (402 insufficient_credits): the way on is
+  // Billing, where credit is added and a pending signup trial is offered.
+  const [noCredit, setNoCredit] = useState(false);
+
+  // Only runtimes a sandbox can be created with. A planned one has no backend
+  // yet (create answers 501), so offering it offers an error.
+  const runtimeOptions = runtimes.filter(r => r.status !== 'planned');
+  const rt = runtimeOptions.find(r => r.key === runtime);
+  // A cell's runner is managed: the API picks its template and sizes it from
+  // that template, so the form asks for neither.
+  const managed = runtime === 'cell';
+  // Fields follow the runtime's capabilities. An API that predates them keeps every field.
+  const canVolumes = rt?.capabilities?.volumes  !== false;
+  const canGpu     = rt?.capabilities?.gpu      !== false;
+  const canArchive = rt?.capabilities?.snapshot !== false;   // archiving stores a snapshot
+  const tplRegion  = ready.find(t => t.name === tpl)?.region;
 
   // Snap CPU/RAM/disk to chosen template defaults whenever it changes.
   useEffect(() => {
+    if (tpl === DEFAULT_TPL) { setCpu(DEFAULT_SPEC.cpu); setRam(DEFAULT_SPEC.ramMb); setDisk(DEFAULT_SPEC.diskGb); return; }
     const t = ready.find(x => x.name === tpl);
     if (!t) return;
     setCpu (t.defaultCpu     ?? t.default_cpu      ?? 1);
@@ -231,7 +265,7 @@ export function SpawnSandboxModal({
   // (disabled: busy || !tpl) so the click silently no-ops. Re-sync to a valid
   // default once templates load, without clobbering an explicit user pick.
   useEffect(() => {
-    if (ready.length && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
+    if (tpl !== DEFAULT_TPL && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready.length]);
 
@@ -243,7 +277,6 @@ export function SpawnSandboxModal({
   useEffect(() => {
     if (!open) {
       setErr(''); setName(''); setSecretSel([]); setOpenEgress(true); setMounts([]);
-      setRegion('');
     }
   }, [open]);
 
@@ -329,6 +362,7 @@ export function SpawnSandboxModal({
 
   const submit = async () => {
     setErr('');
+    setNoCredit(false);
     let env: any, metadata: any;
     if (envMode === 'table') {
       const obj = pairsToObj(envPairs);
@@ -340,14 +374,13 @@ export function SpawnSandboxModal({
     try { metadata = metadataRaw.trim() ? JSON.parse(metadataRaw) : undefined; }
     catch { setErr('metadata: invalid JSON'); return; }
 
-    if (mountPlan.error) { setErr(mountPlan.error); return; }
-    if (region && !regions.some(r => r.region === region)) { setErr('Selected region is no longer available. Choose another region.'); return; }
+    if (canVolumes && mountPlan.error) { setErr(mountPlan.error); return; }
 
     setBusy(true);
     try {
       const body = {
-        template: tpl,
-        ...(region ? { region } : {}),
+        // A sandbox runs where its template is: there is no region to send.
+        ...(managed || tpl === DEFAULT_TPL ? {} : { template: tpl }),
         // Omitted for the default so a request from this modal is byte-identical
         // to one from before runtimes existed; the API defaults to microvm.
         ...(runtime && runtime !== 'microvm' ? { runtime } : {}),
@@ -355,21 +388,20 @@ export function SpawnSandboxModal({
         // Optional display name — omit when blank so the API leaves it unset
         // (the id is shown instead). Trimmed; the API re-validates + dedupes.
         ...(name.trim() ? { name: name.trim() } : {}),
-        cpu:    Number(cpu),
-        ram_mb: Number(ram),
-        disk_gb: Number(disk),
+        ...(managed ? {} : { cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk) }),
         auto_stop_minutes: Number(autoStopMin)    || 0,
-        auto_archive_days: Number(autoArchiveDay) || 0,
+        auto_archive_days: canArchive ? Number(autoArchiveDay) || 0 : 0,
         auto_delete_days:  Number(autoDeleteDay)  || 0,
         ...(secretSel.length ? { secrets: secretSel.map(toEntry) } : {}),
         // Map shape: { "/data": { volume, read_only, subdir } }.
-        ...(mountPlan.map ? { volumes: mountPlan.map } : {}),
+        ...(canVolumes && mountPlan.map ? { volumes: mountPlan.map } : {}),
         // A secret must never choose the sandbox's network posture implicitly.
         // With no secrets, omit the ordinary open default unless the user chose
         // Restricted. With secrets, send the explicit choice so the request is
         // unambiguous and the server can compose the credential routes onto it.
         ...((secretSel.length || !openEgress) ? { allow_internet_access: openEgress } : {}),
-        ...(gpuEnabled && Number(gpus) > 0 ? { gpus: Number(gpus) } : {}),
+        ...(!managed && residential ? { network: { residential_proxy: resiCountry.trim() ? { country: resiCountry.trim().toLowerCase() } : true } } : {}),
+        ...(gpuEnabled && canGpu && Number(gpus) > 0 ? { gpus: Number(gpus) } : {}),
         ...(env      ? { env } : {}),
         ...(metadata ? { metadata } : {}),
       };
@@ -378,6 +410,7 @@ export function SpawnSandboxModal({
       onClose?.();
     } catch (e: any) {
       setErr(e?.message ? String(e.message) : String(e));
+      setNoCredit(e?.body?.code === 'insufficient_credits');
     } finally {
       setBusy(false);
     }
@@ -416,7 +449,7 @@ export function SpawnSandboxModal({
       h('button', {
         type: 'button',
         onClick: submit,
-        disabled: busy || !tpl || !!mountPlan.error,
+        disabled: busy || (!managed && !tpl) || (canVolumes && !!mountPlan.error),
         className: 'h-9 px-4 text-[12px] bg-zinc-100 text-zinc-950 font-medium hover:bg-white disabled:opacity-50 disabled:cursor-not-allowed',
       }, busy ? 'creating…' : 'Create sandbox'),
     ),
@@ -428,15 +461,20 @@ export function SpawnSandboxModal({
       onSelect: (id: any) => { setMtab(id); if (id !== 'config') setRightTab(id); },
     }),
 
-    // LEFT pane — the core config (Name · Template · Lifecycle · Resources ·
-    // Region). Scrolls independently; on mobile it's the Configure tab.
+    // LEFT pane — the core config (Name · Runtime · Template or Worker ·
+    // Lifecycle · Resources · Network). Scrolls independently; on mobile it's the Configure tab.
     (!mobile || mtab === 'config') && h('div', { className: (mobile ? 'flex-1 min-h-0' : 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900') + ' overflow-y-auto p-5 flex flex-col gap-4' },
 
       // Error banner — pinned at the top so a spawn failure (e.g. the usage-limit
       // 402) is visible immediately, not hidden below the fold past the form.
       err && h('div', {
         className: 'border border-red-900/60 bg-red-950/20 text-red-300 text-[11px] px-3 py-2',
-      }, err),
+      }, err,
+        noCredit && h('a', {
+          href: '#billing', onClick: () => onClose?.(),
+          className: 'ml-2 underline text-red-200 hover:text-red-100 whitespace-nowrap',
+        }, 'Open Billing'),
+      ),
 
       // ── 0. Name (optional) ───────────────────────────────────────────────
       h('label', { className: 'flex flex-col gap-1' },
@@ -449,50 +487,49 @@ export function SpawnSandboxModal({
           maxLength: 63,
           autoComplete: 'off', spellCheck: false,
           className: fieldCls,
-          onKeyDown: (e: any) => { if (e.key === 'Enter' && tpl && !busy) submit(); },
+          onKeyDown: (e: any) => { if (e.key === 'Enter' && (managed || tpl) && !busy) submit(); },
         }),
         h('span', { className: hintCls },
           'Optional — must be unique among your active sandboxes.'),
       ),
 
-      // ── 1. Template ──────────────────────────────────────────────────────
-      h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: labelCls }, 'Template'),
-        h(PlatinumSelect, {
-          value: tpl,
-          onChange: (e: any) => setTpl(e.target.value),
-          disabled: ready.length === 0,
-          className: fieldCls,
-        },
-          ready.length === 0
-            ? h('option', { value: '' }, templatesLoaded ? 'no templates in this organization' : 'loading templates…')
-            // Name only — the region lives in its own field below, so repeating
-            // it here just pushed these long ppwarm-<uuid> names past the edge.
-            : ready.map(t => h('option', { key: t.id, value: t.name }, t.name)),
-        ),
-        (templatesLoaded && ready.length === 0) && h('span', { className: hintWarnCls },
-          'None available here — build one in the Templates tab, or switch organization.'),
-      ),
-
-      // ── 1b. Runtime — only when there is a choice to make ─────────────────
-      // Every runtime the registry lists is offered, including ones marked
-      // planned: the API answers 501 with the reason, and that answer is more
-      // useful than a picker that hides what exists. The description rides in
-      // the title so the reason is one hover away.
-      (runtimes && runtimes.length > 1) ? h('label', { className: 'flex flex-col gap-1' },
+      // ── 1. Runtime — only when there is a choice to make ─────────────────
+      // Planned runtimes are left out (see runtimeOptions). The description
+      // rides in the title, so it is one hover away.
+      (runtimeOptions.length > 1) ? h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Runtime'),
         h(PlatinumSelect, {
           value: runtime,
           onChange: (e: any) => setRuntime(e.target.value),
           className: fieldCls,
-          title: runtimes.find(r => r.key === runtime)?.description ?? '',
+          title: rt?.description ?? '',
         },
-          runtimes.map(r => h('option', { key: r.key, value: r.key, title: r.description || '' },
-            (r.label || r.key) + (r.status && r.status !== 'available' ? ` (${r.status})` : ''))),
+          runtimeOptions.map(r => h('option', { key: r.key, value: r.key, title: r.description || '' },
+            (r.label || r.key) + (r.stage ? ` (${r.stage})` : r.status && r.status !== 'available' ? ` (${r.status})` : ''))),
         ),
+        managed && h('span', { className: hintCls }, 'Platinum runs and sizes the cell’s runner.'),
       ) : null,
-      // ── 1c. Worker — only for a cell: the folder it boots from ───────────
-      runtime === 'cell' ? h('label', { className: 'flex flex-col gap-1' },
+
+      // ── 2. Template — what a microVM boots, and where it runs ────────────
+      !managed && h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: labelCls }, 'Template'),
+        h(PlatinumSelect, {
+          value: tpl,
+          onChange: (e: any) => setTpl(e.target.value),
+          className: fieldCls,
+        },
+          h('option', { key: DEFAULT_TPL, value: DEFAULT_TPL }, 'Platinum default image'),
+          // Name only: long ppwarm-<uuid> names already reach the edge. The
+          // region shows under the field instead.
+          ...ready.map(t => h('option', { key: t.id, value: t.name }, t.name)),
+        ),
+        tpl === DEFAULT_TPL
+          ? h('span', { className: hintCls }, 'A general-purpose Linux image. Build your own in Templates.')
+          : tplRegion && h('span', { className: hintCls }, `Runs in ${tplRegion}, the template’s region.`),
+      ),
+
+      // ── 2. Worker — a cell's folder: workers/<name> ─────────────────────
+      managed && h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Worker'),
         h('input', {
           value: worker, onChange: (e: any) => setWorker(e.target.value),
@@ -500,22 +537,23 @@ export function SpawnSandboxModal({
           className: fieldCls,
           title: 'The Worker this cell serves: its own deploy/, cells/ and fleet/ under workers/<name>. Empty = the org root (one Worker per org).',
         }),
-      ) : null,
+      ),
 
-      // ── 2. Lifecycle — three numeric thresholds (minutes / days / days), same
-      //     control shape as Resources. 0 = never.
+      // ── 3. Lifecycle — numeric thresholds (minutes / days / days), same
+      //     control shape as Resources. 0 = never. Archiving stores a snapshot,
+      //     so a runtime without snapshots (a cell) has no archive step.
       h('div', { className: 'flex flex-col gap-2' },
         h('span', { className: labelCls }, 'Lifecycle'),
-        h('div', { className: 'grid grid-cols-3 gap-2' },
+        h('div', { className: 'grid gap-2 ' + (canArchive ? 'grid-cols-3' : 'grid-cols-2') },
           lifeField('Auto-stop · min',    autoStopMin,    setAutoStopMin,    43200),
-          lifeField('Auto-archive · days', autoArchiveDay, setAutoArchiveDay, 30),
+          canArchive && lifeField('Auto-archive · days', autoArchiveDay, setAutoArchiveDay, 30),
           lifeField('Auto-delete · days',  autoDeleteDay,  setAutoDeleteDay,  365),
         ),
         h('span', { className: hintCls }, '0 = never'),
       ),
 
-      // ── 3. Resources ─────────────────────────────────────────────────────
-      h('div', { className: 'grid gap-2 grid-cols-' + (gpuEnabled ? '4' : '3') },
+      // ── 4. Resources — a microVM's size (a cell's runner is sized for it) ──
+      !managed && h('div', { className: 'grid gap-2 grid-cols-' + (gpuEnabled && canGpu ? '4' : '3') },
         h('label', { className: 'flex flex-col gap-1' },
           h('span', { className: labelCls }, 'CPU · cores'),
           h('input', {
@@ -540,7 +578,7 @@ export function SpawnSandboxModal({
             className: numericCls,
           }),
         ),
-        gpuEnabled && h('label', { className: 'flex flex-col gap-1' },
+        gpuEnabled && canGpu && h('label', { className: 'flex flex-col gap-1' },
           h('span', { className: labelCls }, 'GPUs'),
           h('input', {
             type: 'number', min: 0, max: 8, value: gpus,
@@ -550,7 +588,7 @@ export function SpawnSandboxModal({
         ),
       ),
 
-      // ── 4. Network access ──────────────────────────────────────────────
+      // ── 5. Network access ──────────────────────────────────────────────
       // This is deliberately separate from Secrets below. A credential route
       // controls where Platinum may authenticate; this control decides where
       // the sandbox may connect at all.
@@ -596,18 +634,50 @@ export function SpawnSandboxModal({
           'Credentials stay on their routes. Their data doesn’t.'),
       ),
 
-      (regions.length > 1 || !!region) && h('label', { className: 'flex flex-col gap-1.5' },
-        h('span', { className: labelCls }, 'Region'),
-        h(PlatinumSelect, {
-          value: region, onChange: (e: { target: { value: string } }) => setRegion(e.target.value), className: fieldCls,
-          'aria-label': 'Sandbox region',
-        }, h('option', { value: '' }, 'Template default'),
-        ...regions.map(r => h('option', { key: r.region, value: r.region }, r.label || r.region))),
-        h('span', { className: hintCls }, 'The template must be available in the selected region.'),
+      !managed && residentialProxyEnabled && h('div', { className: 'flex flex-col gap-1.5' },
+        h('span', { className: labelCls }, 'Exit IP'),
+        h('div', {
+          role: 'group',
+          'aria-label': 'Exit IP address',
+          className: 'grid grid-cols-2 border border-zinc-800 p-1 gap-1 bg-black/20',
+        },
+          h('button', {
+            type: 'button',
+            'aria-pressed': !residential,
+            onClick: () => setResidential(false),
+            className: 'h-9 px-3 text-left text-[12px] border transition-colors ' +
+              (!residential
+                ? 'border-zinc-600 bg-zinc-900 text-zinc-100'
+                : 'border-transparent text-zinc-500 hover:text-zinc-300'),
+          }, 'Datacenter'),
+          h('button', {
+            type: 'button',
+            'aria-pressed': residential,
+            onClick: () => setResidential(true),
+            className: 'h-9 px-3 text-left text-[12px] border transition-colors ' +
+              (residential
+                ? 'border-zinc-600 bg-zinc-900 text-zinc-100'
+                : 'border-transparent text-zinc-500 hover:text-zinc-300'),
+          }, 'Residential'),
+        ),
+        residential && h('label', { className: 'flex items-center gap-2' },
+          h('span', { className: subLabelCls }, 'Country'),
+          h('input', {
+            value: resiCountry, placeholder: 'any', maxLength: 2, spellCheck: false,
+            'aria-label': 'Exit country (ISO code)',
+            onChange: (e: { target: { value: string } }) => setResiCountry(e.target.value.replace(/[^a-zA-Z]/g, '').toLowerCase()),
+            className: fieldCls.replace('w-full', 'w-16') + ' font-mono text-center',
+          }),
+          h('span', { className: hintCls }, 'ISO code such as us or de'),
+        ),
+        h('span', { className: hintCls },
+          residential
+            ? 'Web traffic leaves through a residential IP, one per sandbox. UDP other than DNS is blocked. Billed per GiB.'
+            : 'Traffic leaves from the host’s datacenter address.'),
       ),
 
-      // ── Volumes (only when the org has the feature and at least one volume) ──
-      volumesEnabled && volumes.length > 0 && h('div', { className: 'flex flex-col gap-1.5' },
+      // ── 6. Volumes (the feature, at least one volume, and a runtime that mounts) ──
+      canVolumes && volumesEnabled && volumes.length > 0 && h('div', { className: 'flex flex-col gap-1.5' },
         h('div', { className: 'flex items-center justify-between' },
           h('span', { className: labelCls }, mounts.length ? `Volumes (${mounts.length} of ${VOL_MAX_MOUNTS})` : 'Volumes'),
           mounts.length < VOL_MAX_MOUNTS && h('button', {
@@ -656,7 +726,7 @@ export function SpawnSandboxModal({
                 : 'Writes reach the volume when the sandbox commits: every few seconds, on sync, and on stop. A missing subdir is created.'),
       ),
 
-      // ── 5. Secrets (only when the org has any) ──────────────────────────
+      // ── 7. Secrets (only when the org has any) ──────────────────────────
       // An org credential the sandbox SPENDS but never HOLDS: the host's egress
       // proxy writes it into the request header on the way out. Nothing about it
       // reaches the guest, which is why a row offers a header and not a value.

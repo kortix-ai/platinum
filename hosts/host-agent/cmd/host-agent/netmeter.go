@@ -486,12 +486,24 @@ func meterReleaseTap(tapName string) {
 // durably on disk. A failed spool write leaves the counter in the kernel,
 // unowned, for the next reconcile to finalize again.
 func meterFinalizeLocked(b *meterBinding, why string) {
+	// Both elements in one transaction: each nft commit is 25-30 ms on a dev
+	// host, and this runs in every stop's teardown. One that fails (an element
+	// already gone) leaves the other to go on its own.
+	var dels []string
 	for _, a := range []struct{ set, ip string }{{"m4", b.ip4}, {"m6", b.ip6}} {
 		if a.ip == "" || meter.owner[a.ip] != b.counter {
 			continue
 		}
 		delete(meter.owner, a.ip)
-		meterNft("", "delete", "element", "inet", meterTable, a.set, "{ "+a.ip+" }")
+		dels = append(dels, fmt.Sprintf("delete element inet %s %s { %s }", meterTable, a.set, a.ip))
+	}
+	if len(dels) > 1 {
+		if _, err := meterNft(strings.Join(dels, "\n")+"\n", "-f", "-"); err == nil {
+			dels = nil
+		}
+	}
+	for _, d := range dels {
+		meterNft("", strings.Fields(d)...)
 	}
 	n, ok := readMeterCounter(b.counter)
 	if !ok {
@@ -678,8 +690,11 @@ type meterRecord struct {
 	SandboxID   string `json:"sandboxId"`
 	Epoch       string `json:"epoch"`
 	EgressBytes uint64 `json:"egressBytes"`
-	Final       bool   `json:"final,omitempty"`
-	At          int64  `json:"at,omitempty"`
+	// ResidentialBytes is set only on residential records (Epoch == resiEpoch,
+	// see upstream.go), whose EgressBytes is always 0.
+	ResidentialBytes uint64 `json:"residentialBytes,omitempty"`
+	Final            bool   `json:"final,omitempty"`
+	At               int64  `json:"at,omitempty"`
 }
 
 type meterKey struct{ sandboxID, epoch string }
@@ -887,11 +902,20 @@ func meterReportOnce(now time.Time) {
 		live = meterLiveRecords(st, meterLastAcked, now)
 		// Forget keys whose counter is gone; a final carries them now.
 		for k := range meterLastAcked {
+			if k.epoch == resiEpoch {
+				continue
+			}
 			if n, ok := meterCounterName(k.sandboxID, k.epoch); !ok || st.counters[n] == 0 {
 				delete(meterLastAcked, k)
 			}
 		}
 	}
+	for k := range meterLastAcked {
+		if k.epoch == resiEpoch && !residentialCounterLive(k.sandboxID) {
+			delete(meterLastAcked, k)
+		}
+	}
+	live = append(live, residentialLiveRecords(meterLastAcked, now)...)
 	finals := meterSpoolPending(now)
 	for i := range finals {
 		finals[i].At = 0 // spool bookkeeping, not wire
@@ -935,7 +959,7 @@ func meterReportOnce(now time.Time) {
 			if r.Final {
 				finalAcks[k] = true
 			} else {
-				meterLastAcked[k] = meterAck{bytes: r.EgressBytes, at: now}
+				meterLastAcked[k] = meterAck{bytes: r.EgressBytes + r.ResidentialBytes, at: now}
 			}
 		}
 		if err := meterSpoolAck(finalAcks, now); err != nil {

@@ -97,18 +97,32 @@ def on_all_hosts(ctx, cmd, timeout=120):
     return out
 
 
-def refs_acked(ctx, sid, timeout=90):
-    """'ok' once the CP's row carries snapshot refs for the latest stop (what prod's evictor
-    requires), 'unacked' after timeout. Without a CP shell (no DB access), 'ok' as before."""
+def refs_acked(ctx, sids, timeout=90):
+    """Require fresh CP refs for every SID in a batch, with one read per poll.
+
+    Return 'unacked' at the deadline or 'unavailable' without CP access. Both
+    timestamps must exist; then accept the current capture identity or the
+    CP's legacy upload-after-stop fallback. Completion/reconciliation may
+    restamp stopped_at after the current capture was acknowledged.
+    An uploaded object is not an acknowledgement and unknown proof is never 'ok'.
+    """
     import chaos
     from core import Skip
+    sids = tuple(dict.fromkeys(sids))
+    if not sids:
+        return "unacked"
+    ids = ", ".join(f"'{sid}'" for sid in sids)
+    query = (f"SELECT count(*) = {len(sids)} FROM sandboxes WHERE id IN ({ids}) "
+             "AND snap_refs_uploaded_at IS NOT NULL AND stopped_at IS NOT NULL "
+             "AND ((snap_refs_capture_token IS NOT NULL AND snap_refs_capture_token <> '' "
+             "AND snap_refs_capture_token = snap_capture_token) "
+             "OR snap_refs_uploaded_at >= stopped_at)")
     end = time.time() + timeout
     while True:
         try:
-            rows = chaos.db(ctx, "SELECT (snap_refs_uploaded_at IS NOT NULL AND stopped_at IS NOT NULL "
-                                 f"AND snap_refs_uploaded_at >= stopped_at) FROM sandboxes WHERE id = '{sid}'")
+            rows = chaos.db(ctx, query)
         except Skip:
-            return "ok"
+            return "unavailable"
         if rows and rows[0][0] == "t":
             return "ok"
         if time.time() >= end:
@@ -296,6 +310,8 @@ class Pool:
 
     def _drop(self, box, why=""):
         t0 = time.time()
+        with self.lock:
+            box.state = "deleting"      # get/checkout stop picking it before the DELETE is sent
         code, _, _ = box.org.req("DELETE", f"/v1/sandboxes/{box.sid}", timeout=90)
         with self.lock:
             if box.running_since:
@@ -445,9 +461,9 @@ class Pool:
             if st == "ok":
                 # The upload line is not publication: the host still has to POST the refs to the
                 # CP, and that can fail (host↔CP cut, chaos f, 2026-10-16: the harness evicted, the
-                # CP had no refs, the next start cold-booted). Prod's evictor asks the CP, which
-                # only offers a stop once snap_refs_uploaded_at >= stopped_at. Do the same.
-                st = refs_acked(self.ctx, box.sid)
+                # CP had no refs, the next start cold-booted). Require the CP's current capture
+                # acknowledgement or its legacy upload-after-stop proof before eviction.
+                st = refs_acked(self.ctx, [box.sid])
             row["publish_ms"] = round((time.time() - t0) * 1000 - stop_ms, 1)
             row["publish"] = st
             if st == "ok":
@@ -484,6 +500,11 @@ def op_get(pool, i, t):
     if not box:
         return {"op": "get", "code": 0, "ok": False, "harness": True, "error": "harness: no box"}
     code, b, _ = box.org.req("GET", f"/v1/sandboxes/{box.sid}", timeout=30, retry_503=False, retry_429=False)
+    if code == 404 and box.state not in ("running", "stopped"):
+        # The pool's own delete (a recreate, retire or close) reached the API while this GET was in
+        # flight. A 404 for a box the pool never started deleting stays a platform failure.
+        return {"op": "get", "code": code, "ok": False, "harness": True,
+                "error": "harness: the pool deleted this box while the GET was in flight"}
     if code != 200:
         return {"op": "get", "code": code, "ok": False}
     if not isinstance(b, dict) or b.get("id") != box.sid:

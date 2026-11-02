@@ -61,6 +61,9 @@ type volShareAtt struct {
 	MountPath    string `json:"mountPath"`
 	SubPath      string `json:"subPath,omitempty"`
 	ReadOnly     bool   `json:"readOnly,omitempty"`
+	// Optional: a boot whose guest cannot mount it goes on without it
+	// (vold.VolMount.Optional).
+	Optional bool `json:"optional,omitempty"`
 }
 
 func (a volShareAtt) valid() error {
@@ -323,7 +326,13 @@ func volShareEnsureListener(sandboxID string) {
 	defer cancel()
 	if err := c.ShareListen(ctx, volShareSocket(sandboxID)); err != nil {
 		log.Printf("[host-agent] %s: node share socket: %v", sandboxID, err)
+		return
 	}
+	// The vold daemon (root) binds this socket; CH (PT_CH_UID user) connects to
+	// it, so hand it over. A boot-time listener is already covered by the jail
+	// chown; this covers a listener started after launch, so it goes to the uid
+	// the running CH has (chOwnerForRunningCH).
+	chownForRunningCH(jailAPISock(sandboxID), volShareSocket(sandboxID))
 }
 
 // volShareStopListener closes the sandbox's share socket (its VM is down).

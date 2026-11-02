@@ -63,6 +63,18 @@ func assembleBlock(ctx context.Context, cs ChunkStore, org, sha string) ([]byte,
 	if err != nil {
 		return nil, err
 	}
+	_, cached := recipeCache.get(recipeKey(org, sha))
+	buf, err := assembleOnce(ctx, cs, org, sha, want)
+	if err != nil && cached && ctx.Err() == nil {
+		// The cached recipe may be one a later write replaced (a pack
+		// compaction moved the block): read it again once.
+		recipeCache.del(recipeKey(org, sha))
+		buf, err = assembleOnce(ctx, cs, org, sha, want)
+	}
+	return buf, err
+}
+
+func assembleOnce(ctx context.Context, cs ChunkStore, org, sha string, want SHA) ([]byte, error) {
 	rec, err := cs.GetRecipe(ctx, org, sha)
 	if err != nil {
 		return nil, err
@@ -84,7 +96,7 @@ func assembleBlock(ctx context.Context, cs ChunkStore, org, sha string) ([]byte,
 // recipeFirst decides where a read of org's block looks first.
 func (s *S3Store) recipeFirst(ctx context.Context, org string) bool {
 	switch formatOf(ctx) {
-	case FormatChunked:
+	case FormatChunked, FormatPacked:
 		return true
 	case 0:
 		if t, ok := s.chunkedOrgs.Load(org); ok {
@@ -289,12 +301,22 @@ func (s *S3Store) ReadChunks(ctx context.Context, org string, refs []ChunkRef) (
 
 // readPackRange reads one coalesced range of a pack and decodes its frames.
 func (s *S3Store) readPackRange(ctx context.Context, org string, pr packRange, refs []ChunkRef) (map[frameKey][]byte, error) {
+	return s.readPackRangeOpt(ctx, org, pr, refs, true)
+}
+
+// readPackRangeOpt is readPackRange; restore puts a quarantined pack back
+// from the trash (a recipe's read), else a missing pack is ErrNotFound (a
+// locator's read: only a recipe proves the pack is still wanted).
+func (s *S3Store) readPackRangeOpt(ctx context.Context, org string, pr packRange, refs []ChunkRef, restore bool) (map[frameKey][]byte, error) {
 	key := s.key(ObjectKey(org, KindPacks, pr.pack.String()))
 	n := int64(pr.end - pr.off)
 	var body []byte
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		body, err = s.getHedgedRange(ctx, key, getTimeout<<(2*attempt), n+64, attempt < 2, int64(pr.off), n)
+		if errors.Is(err, ErrNotFound) && !restore {
+			return nil, err
+		}
 		if errors.Is(err, ErrNotFound) && attempt == 0 {
 			// Quarantined by the sweep: a read puts it back, as for blocks.
 			if rerr := s.restorePack(ctx, org, pr.pack); rerr == nil {

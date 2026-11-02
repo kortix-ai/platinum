@@ -23,6 +23,9 @@
 // "every host runs microVMs" behaviour until a second backend lands.
 
 export type RuntimeStatus = 'available' | 'planned' | 'experimental';
+// How finished an AVAILABLE runtime is, for people choosing one. Shown, never
+// gated on: status decides whether create boots it; stage only labels it.
+export type RuntimeStage = 'beta';
 
 export type BilledUnit = 'cpu' | 'ram' | 'storage' | 'requests';
 
@@ -134,6 +137,7 @@ export interface RuntimeDef {
   key: string;
   label: string;
   status: RuntimeStatus;   // 'available' = bootable now; 'planned' = registered, backend not yet built
+  stage?: RuntimeStage;    // 'beta' = available, still maturing; shown next to the label
   isDefault?: boolean;
   description: string;
   runnerKind: RunnerKind;
@@ -233,7 +237,10 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     key: 'cell',
     label: 'Durable cell',
     status: 'available',
-    description: 'Stateful V8 isolate with a private SQLite database replicated to object storage — implemented, and gated OFF by default: create returns 501 until an operator enables flags.cell_runtime_enabled.',
+    stage: 'beta',
+    // Create answers 501 until an operator enables flags.cell_runtime_enabled.
+    // This text is what a customer reads (GET /v1/runtimes, the dashboard picker).
+    description: 'A stateful V8 isolate for a Worker, with a private SQLite database replicated to object storage. Platinum manages its runner.',
     runnerKind: 'isolate',
     isolation: 'v8-isolate',
     // ONE ORG PER RUNNER. Cells are isolates inside one celld process; an

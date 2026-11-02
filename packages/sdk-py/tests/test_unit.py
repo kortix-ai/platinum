@@ -2350,3 +2350,10 @@ def test_create_runtime_reaches_the_body_and_is_omitted_when_unset():
         dn.sandboxes.create(template="pt-base")
     assert seen[0]["runtime"] == "cell"
     assert "runtime" not in seen[1]
+
+
+def test_serialize_network_residential_proxy():
+    from platinum import serialize_network
+    assert serialize_network({"residential_proxy": True}) == {"residential_proxy": True}
+    assert serialize_network({"residentialProxy": {"country": "us"}}) == {"residential_proxy": {"country": "us"}}
+    assert "residential_proxy" not in serialize_network({"allow_out": ["1.1.1.1"]})

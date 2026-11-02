@@ -169,6 +169,7 @@ def forks_diverge(ctx):
     sees none of them, and its own later write reaches no fork."""
     n = 3
     sid, _ = ctx.create()
+    ctx.reserve(n)
     seed_matrix(ctx, sid, mb=16)
 
     def fork(i):

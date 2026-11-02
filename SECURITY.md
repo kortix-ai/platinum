@@ -51,10 +51,11 @@ Trust levels (highest to lowest):
 - **KVM hardware isolation**. Each sandbox is a microVM with its own kernel — not a Docker namespace. The standard KVM threat model applies (CVE-history is real but bounded). Far stronger than shared-kernel containers.
 - CH runs with `--seccomp true`. Subset of allowed syscalls.
 - Host kernel: **lockdown=integrity**, **SMT off** (no hyperthread side channels), **KSPP sysctls**.
-- Host agent runs as root (needed for `ip tuntap`) but the per-VM CH process inherits no special ambient capabilities beyond what CH needs.
+- Host agent runs as root (needed for `ip tuntap`). **By default the per-VM CH process is root too, with the full capability set**: `systemd-run --scope` adds cgroup limits, not privilege limits, so a guest that escapes the VMM holds every capability on the host.
+- **Opt-in privilege drop**: `PT_CH_PRIVDROP=1` in `/etc/platinum/host.env` plus an agent restart execs every CH launch (boot, resume, restore, clone) through `setpriv --no-new-privs` with an empty capability bounding, inheritable and ambient set. A VFIO GPU launch keeps only `CAP_IPC_LOCK`. CH needs nothing more: the agent pre-creates each TAP with no owner and already up, and every device and file CH opens is root-owned with owner bits that allow the access. The readiness self-test refuses a host whose `setpriv` cannot run that drop.
 
 **Gaps**:
-- We don't run CH itself in a netns/cgroup hardening jail (it could be sandboxed further).
+- CH runs in a per-VM cgroup scope (resource limits only), in the host's mount, network and PID namespaces, with no Landlock. It stays uid 0 with `PT_CH_PRIVDROP=1` alone, so an escaped VMM can still read and write root-owned files (the agent binary, `/etc/platinum/host.env`) and signal other root processes. `PT_CH_UID=platinum-vmm` moves it off uid 0 but runs every VM as that one user, which owns every jail. `PT_CH_UID_PER_VM=1` gives each launch its own uid and a `0700` jail owned by it, so one escaped VMM cannot open another sandbox's jail; it still holds the `platinum` group (to traverse `/var/platinum`), so data outside the jails that is world- or group-readable (template images, volumes) stays readable to it.
 - No SEV-SNP / Intel TDX yet (CH supports Intel TDX; we haven't enabled it).
 
 ### 2. Cross-tenant traffic on the bridge
@@ -104,6 +105,14 @@ regardless of how it was built):
   remote attacker lacks — but "neighbours are unreachable" is not literally true. The
   guest input chain keeps this path (via the host's public address) on purpose and closes
   everything else on the host.
+  The edge's peer gate (`EDGE_PEER_GATE`, `apps/edge/src/peerGate.ts`) closes it when
+  enforced. It judges the connection's peer address before any route lookup: loopback and
+  `EDGE_TRUSTED_PEERS` (the lane's control-plane addresses) pass, and a request from a
+  guest comes from neither. Modes: unset, `off` or `0` (the default) serves every peer, so the
+  path above is open; `audit` serves every peer and logs each untrusted one; `enforce` refuses
+  untrusted peers with a 404 `peer-not-trusted`. `enforce` with no usable trusted address
+  runs as `audit`, and a value that is not one of the three also runs as `audit`. It is set
+  per host in the edge environment (OPS.md, "Turning on `EDGE_PEER_GATE`"). Direct TCP listeners are not gated.
 - Anti-spoof is **IPv4 only**. Guest-to-guest IPv6 is covered (the bridge drop is
   ethertype-agnostic), but a guest can still forge an IPv6 link-local source toward the
   host.
@@ -196,7 +205,7 @@ installed and still enforcing, just no longer reconciled; remove it with
 **Posture**:
 - Scheduler tracks `cpu_allocated`, `ram_allocated_mb`, `disk_allocated_gb` per host. Returns 503 `no capacity` when exhausted.
 - Admission control at the API edge (see OPS.md → Admission control): a pre-auth token bucket ahead of every route, per-org write buckets, a per-org/per-IP spawn bucket, and concurrency lanes on the auth path that shed as `503` rather than queueing on the DB pool. The control loops (reconciler, leader lease, host probe) hold a reserved connection pool, so request volume cannot delay heartbeat processing into marking hosts `lost`.
-- KSM dedupes pages, so memory is somewhat fungible across templates.
+- Guest RAM is not shared or deduplicated between sandboxes. Each guest's memory is its own `shared=on` mapping (required for snapshot/restore) and is never marked mergeable, so the host's KSM merges none of it.
 - Reconciler frees zombie sandboxes within 5 minutes.
 
 **Gaps**:
@@ -204,15 +213,25 @@ installed and still enforcing, just no longer reconciled; remove it with
 - The per-IP request buckets are a courtesy limiter, not a DoS control: behind our own reverse proxy the forwarded chain is client-suppliable, so an attacker can rotate the bucket key. The auth concurrency lanes and the reserved control-loop DB pool are what actually hold. Limits are also per-process, so a multi-CP deployment is N times looser.
 - No bandwidth/disk-IO quota inside the sandbox.
 
-### 7. Image supply chain
+### 7. Image supply chain and template builds
 
-**Threat**: malicious base template (e.g., poisoned Docker image used for `template-from-docker.sh`).
+**Threat**: a malicious base image, or a hostile Dockerfile `RUN` step, attacks the host it is built on or a sandbox running next to it.
 
 **Posture**:
-- Templates are explicitly built by a host operator with the Docker image they specify. Not user-uploadable.
+- Any organization can build a template through the API: from an image, a declarative spec, an uploaded build context, or a repository URL (`apps/api/src/api/templates.ts`). A template is scoped to its organization; `global` is admin-only.
+- Builds that run a Dockerfile (spec, build context, repository) use **rootful podman with `--network=host`**: the root host agent runs `podman build --network=host` (`hosts/host-agent/cmd/host-agent/templates.go`), so `RUN` steps run as root in the container and in the **host's network namespace**. Host networking avoids a netavark per-build-bridge race that failed builds.
+- Builds are placed on **general-pool hosts** (`hosts.pool = 'general'` in the build-host pick, `apps/api/src/api/templates.ts`), the same hosts that run customer sandboxes.
+- A **build egress guard** (`chain inet platinum_filter pt_build_out` on the output hook, `hosts/host-agent/internal/l2iso/buildguard.go`) matches sockets in the build slice (systemd's `pt-builds.slice`, cgroup `pt.slice/pt-builds.slice`, where every build process runs: `podman build` and its `RUN` steps, `template-from-docker.sh` and its package-install chroot, `git clone`, `podman pull`) and drops build traffic to every host-local address unless the socket receiving it belongs to the same build: in the slice and in the sender's own cgroup one level below it, a `RUN` step's `--cgroup-parent` leaf or a command's `systemd-run` scope (a build's own `127.0.0.1` server, never a concurrent build's; `pt_build_in` on the input hook decides at the first packet against the sender recorded in the `pt_build_peer` set and carries the verdict in the conntrack mark), IPv4 link-local (`169.254.0.0/16`, including cloud metadata), RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, which covers co-resident guests on `10.42.0.0/16`), CGNAT (`100.64.0.0/10`), and IPv6 loopback, ULA (`fc00::/7`), link-local (`fe80::/10`) and the metadata embeddings. DNS to the host's stub resolver and public egress stay open, so package installs work. `PT_BUILD_EGRESS` unset means enforce; `audit` only counts (`c_build_egr`).
 - Built images live on the host disk under `/var/platinum/data/templates/<name>/` with restrictive perms.
+- **Opt-in user namespace for the wrapper's chroot**: every build path, plain from-image included, ends in `template-from-docker.sh`, which chroots into the rootfs and runs the image's own `/bin/sh` and package manager there. `PT_BUILD_USERNS=1` in `/etc/platinum/host.env` runs that chroot as root of a user namespace mapped onto an unprivileged host range (`root:2147483647:4194304` in `/etc/subuid` and `/etc/subgid`, one 65536-id slot per concurrent build), in its own PID namespace, through an idmapped bind of the rootfs, so on-disk ownership is unchanged. `/sys` is read-only and `/dev` stays synthetic; network and cgroup are unchanged. A host without the range refuses the build instead of falling back to root.
+- **Opt-in rootless `podman build`**: `PT_BUILD_ROOTLESS=1` in `/etc/platinum/host.env` runs the spec, build-context and repository builds' `podman build` as the unprivileged system user `pt-builder` through `infra/scripts/pt-builder-podman.sh` (rootless podman, `setpriv`, no PAM session), with its own image store on the data volume bind-mounted at `/var/lib/pt-builder` (`/var/platinum` stays closed to it) and its config root-owned in `/etc/pt-builder`. A `RUN` step is root of a user namespace whose host ids are `pt-builder`'s uid and `pt-builder:1073741824:268435456`. Rootless storage keeps container ids in the layers, and `template-from-docker.sh --rootless` exports from that store, so the rootfs is identical in owner, group, mode and type to a rootful build's (Dev, 2026-10-29). `--network=host` is kept, and each build runs in its own leaf `pt.slice/pt-builds.slice/r-<n>`, under the cgroup the egress guard matches, so the guard pairs it only with its own listeners, as it does a rootful build's `--cgroup-parent` leaf. `infra/scripts/ensure-build-rootless.sh` provisions it; a host without it refuses the build. From-image builds run no `RUN` step and stay rootful.
 
 **Gaps**:
+- With `PT_BUILD_ROOTLESS` unset, Dockerfile `RUN` steps (spec, build context, repository) still run as root in rootful podman in the host network namespace, on a host that runs other tenants' sandboxes. The guard filters where build traffic may go; it is not a container-escape boundary. With `PT_BUILD_USERNS` unset the wrapper's chroot is host root too, in the host PID namespace with its `/proc` mounted.
+- With `PT_BUILD_ROOTLESS=1`, every tenant's build shares `pt-builder` and its store: a `RUN` step that escapes its container is `pt-builder` and can alter the cached layers a later build reuses (cross-tenant cache poisoning on that host). It stays in the host network namespace, so it can bind ports from 1024 up and reach the host's abstract unix sockets.
+- A user-namespaced rootful `podman build` is not shipped: on podman 4.9.3 (Dev, 2026-10-29) a build with `--userns-uid-map` committed layers owned by the host-shifted ids and file capabilities in the namespaced (v3) form, which would break ownership and capabilities in the guest.
+- `/var/platinum` is 0755 on part of the fleet, and sandbox disks and template rootfs files under it are 0644, so any local uid can read them there, including the host uid of an escaped user-namespaced build.
+- The build guard does **not** gate schedulability. Installing it is best-effort (logged and reported in the heartbeat), so a host that fails to install it keeps taking builds. It is a no-op on hosts without `pt-builds.slice`.
 - No image signature verification (cosign/sigstore).
 - No content addressing (see GAPS.md N5).
 - Users can't verify which template version their sandbox was built from.

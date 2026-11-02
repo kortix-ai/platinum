@@ -148,7 +148,8 @@ def arm_state(ctx, sid, mb=128):
     """Give the guest state a cold boot cannot fake: random bytes in RAM (tmpfs) and a
     running process. Returns (sha, pid)."""
     ctx.exec(sid, f"head -c {mb}M /dev/urandom > /dev/shm/giga && sync")
-    ctx.exec(sid, "setsid sh -c 'echo $$ > /run/giga.pid; exec sleep 1000000' </dev/null >/dev/null 2>&1 & i=0; while [ ! -s /run/giga.pid ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done")
+    # A previous probe's PID file is not readiness for its replacement process.
+    ctx.exec(sid, "set -e; rm -f /run/giga.pid; setsid sh -c 'echo $$ > /run/giga.pid; exec sleep 1000000' </dev/null >/dev/null 2>&1 & i=0; while [ ! -s /run/giga.pid ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done")
     pid = ctx.exec(sid, "cat /run/giga.pid")[0].strip()
     sha = ctx.exec(sid, "sha256sum /dev/shm/giga | cut -c1-64")[0].strip()
     if not pid.isdigit() or len(sha) != 64:
@@ -185,9 +186,12 @@ def verify_same_machine(ctx, sid, sha, pid, what):
     if match[1] != sha:
         raise StateLoss(f"{what}: RAM changed (a cold boot or corruption): /dev/shm/giga differs")
     process = _state_exec(ctx, sid, f"if [ ! -d /proc/{pid} ]; then echo gone; "
-                          f"elif kill -0 {pid}; then echo alive; else exit 2; fi", what)
-    if process == "gone":
-        raise StateLoss(f"{what}: the process started before the stop (pid {pid}) is gone")
+                          f"elif kill -0 {pid}; then record=$(cat /proc/{pid}/stat) || exit 2; "
+                          "state=${record##*) }; state=${state%% *}; "
+                          "case \"$state\" in Z|X|x) echo dead;; "
+                          "R|S|D|T|t|W|K|P|I) echo alive;; *) exit 2;; esac; else exit 2; fi", what)
+    if process in ("gone", "dead"):
+        raise StateLoss(f"{what}: the process started before the stop (pid {pid}) is {process}")
     if process != "alive":
         raise StateProbeIncomplete(f"{what}: invalid process response {process[:120]!r}")
     t1, m1 = time.time(), time.monotonic()
@@ -282,16 +286,17 @@ def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None, bef
 
 
 def evict_local_stopsnap(ctx, sid, since, timeout=300):
-    """What prod's evictor does (stopsnap_evict.go), but only AFTER the snapshot is
-    published (sidecar + snap_refs): the agent's 'snap → S3 elapsed=' line. Evicting
-    earlier deletes the only complete copy and forces a lossy cold boot."""
+    """Evict only after a nonempty upload and fresh CP refs acknowledgement.
+
+    The upload completion line alone cannot authorize removal of the local copy.
+    """
     end = time.time() + timeout
     while time.time() < end:
         out = host(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | "
                         f"grep -E 'sandbox {sid} (snap → S3 elapsed=|snap→S3 failed|snap→S3 partial)' | tail -1")
         if ("snap → S3 elapsed=" in out and " mem=0B" not in out):
             import loadmix
-            if loadmix.refs_acked(ctx, sid) != "ok":   # uploaded, but the CP never got the refs
+            if loadmix.refs_acked(ctx, [sid]) != "ok":   # uploaded, but the CP never got the refs
                 return False
             host(ctx, f"sudo -n rm -rf {VMS}/{sid}/stop-snap /var/platinum/data/snap-upload/{sid}")
             time.sleep(1.0)

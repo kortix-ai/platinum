@@ -1,0 +1,172 @@
+// A mount commit still running is not a failure, and asking again joins it.
+//
+// A commit on a big volume can run for minutes. The route used to answer one
+// still running after its wait with 503 commit_failed, which the SDKs retry,
+// and every retry queued another volume.commit behind the first. Now a client
+// that sends `Prefer: respond-async` gets 202 with the command id and polls;
+// any repeat (a poll, or an older SDK's retry of the 503) waits on the same
+// command. Drives the real route against real Postgres; the test plays the
+// host and finishes each commit when it chooses.
+
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { Hono } from 'hono';
+import { dbTest, DB_READY, intPg } from '../test/integration';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { K, setConfig } from '../config';
+import { newCommitId, newVolumeId } from '../vol/paths';
+import { sandboxVolumesRoute } from './volumes';
+
+const pg = intPg();
+const sha = (c: string) => c.repeat(64).slice(0, 64);
+const FP = 'a'.repeat(64);
+let ORG = '', hostId = '', tpl = '', volId = '', volName = '', head = '';
+const sbxIds: string[] = [];
+const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
+let flagsBefore: Array<{ key: string; value: unknown }> = [];
+
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => {
+  c.set('auth', { role: 'user', orgId: ORG, orgRole: 'owner', apiKeyId: null, userId: null });
+  await next();
+});
+app.route('/v1/sandboxes', sandboxVolumesRoute);
+
+const ASYNC = { prefer: 'respond-async, wait=1' };
+const commit = (sbx: string, body: Record<string, unknown> = {}, headers: Record<string, string> = {}) =>
+  app.request(`/v1/sandboxes/${sbx}/volumes/%2Fdata/commit`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+  });
+const commitCommands = (sbx: string) =>
+  pg`SELECT id, status FROM host_commands WHERE sandbox_id = ${sbx} AND op = 'volume.commit' ORDER BY created_at`;
+const finish = (id: string, status: 'done' | 'failed', result: unknown, error: string | null = null) =>
+  pg`UPDATE host_commands SET status = ${status}, result = ${pg.json(result as any)}, error_message = ${error}, finished_at = now() WHERE id = ${id}`;
+
+// A running sandbox with /data mounted (the mount command finished at once).
+async function mountedSandbox(): Promise<string> {
+  const sbx = await makeSandbox(pg, { orgId: ORG, templateId: tpl, hostId }, { state: 'running' });
+  sbxIds.push(sbx);
+  const attaching = app.request(`/v1/sandboxes/${sbx}/volumes/_`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mount_path: '/data', volume: volName }),
+  });
+  for (let i = 0; i < 100; i++) {
+    const done = await pg`UPDATE host_commands SET status = 'done', result = '{}'::jsonb
+                           WHERE sandbox_id = ${sbx} AND op = 'volume.mount' AND status = 'pending' RETURNING id`;
+    for (const r of done) await pg`UPDATE volume_mounts SET state = 'mounted' WHERE command_id = ${r.id}`;
+    if (done.length) break;
+    await Bun.sleep(20);
+  }
+  expect((await attaching).status).toBe(201);
+  return sbx;
+}
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
+  for (const k of FLAGS) await setConfig(k, true, 'volumes.commit.int');
+  ORG = await makeOrg(pg);
+  hostId = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP} WHERE id = ${hostId}`;
+  tpl = await makeTemplate(pg);
+  volId = newVolumeId(); volName = volId.toLowerCase();
+  head = newCommitId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+             gateway_host_id, vol_format, commit_seq, sync_mode)
+           VALUES (${volId}, ${ORG}, ${volName}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 'git')`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${head}, ${volId}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true)`;
+  await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${volId}`;
+});
+
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  await pg`DELETE FROM volume_mounts WHERE volume_id = ${volId}`;
+  await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
+  await pg`DELETE FROM volume_commits WHERE volume_id = ${volId}`;
+  await pg`DELETE FROM volumes WHERE id = ${volId}`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg(sbxIds)}`;
+  await pg`DELETE FROM sandboxes WHERE id IN ${pg(sbxIds)}`;
+  await cleanupOrg(pg, ORG);
+  await pg`DELETE FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}`;
+  for (const r of flagsBefore) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${r.key}, ${pg.json(r.value as any)}, 'volumes.commit.int')`;
+  await pg.end();
+});
+
+dbTest('a commit still running answers 202, and every repeat joins the one command', async () => {
+  const sbx = await mountedSandbox();
+  const first = await commit(sbx, {}, ASYNC);
+  expect(first.status).toBe(202);
+  expect(first.headers.get('location')).toBe(`/v1/sandboxes/${sbx}/volumes/%2Fdata/commit`);
+  const a = await first.json() as any;
+  expect(a.command_id).toMatch(/^cmd_/);
+
+  // A fresh request, a poll by id, and a request that does not wait all name the same command.
+  const again = await commit(sbx, {}, ASYNC);
+  expect(again.status).toBe(202);
+  expect((await again.json() as any).command_id).toBe(a.command_id);
+  const poll = await commit(sbx, { command_id: a.command_id }, ASYNC);
+  expect(poll.status).toBe(202);
+  expect((await commit(sbx, { wait: false })).status).toBe(202);
+
+  // An older client (no Prefer) resending its 503: it waits on the same command and gets its answer.
+  const legacy = commit(sbx);
+  await Bun.sleep(300);
+  await finish(a.command_id, 'done', {});
+  const r = await legacy;
+  expect(r.status).toBe(200);
+  expect((await r.json() as any).outcome).toBe('noop');
+  expect((await commitCommands(sbx)).length).toBe(1);
+
+  // Polled after it finished: the command's own answer, not a new commit.
+  const late = await commit(sbx, { command_id: a.command_id }, ASYNC);
+  expect(late.status).toBe(200);
+  expect((await commitCommands(sbx)).length).toBe(1);
+
+  // Once it has finished, the next commit is a new command.
+  const next = await commit(sbx, {}, ASYNC);
+  expect(next.status).toBe(202);
+  expect((await next.json() as any).command_id).not.toBe(a.command_id);
+  expect((await commitCommands(sbx)).length).toBe(2);
+}, 90_000);
+
+// A commit the host has picked may already have frozen the guest: a write
+// made after that is not in it, so a later request must not be handed it.
+dbTest('a commit already running is not joined: one follow-up starts after the request, and later requests join that', async () => {
+  const sbx = await mountedSandbox();
+  const a = (await (await commit(sbx, {}, ASYNC)).json() as any).command_id;
+  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now() WHERE id = ${a}`;
+  // ... the guest writes here, after A froze ...
+  const bAt = new Date((await pg`SELECT now() AS t`)[0].t);
+  const b = await commit(sbx, {}, ASYNC);
+  expect(b.status).toBe(202);
+  const follow = (await b.json() as any).command_id;
+  expect(follow).not.toBe(a);
+  const [row] = await pg`SELECT created_at, picked_at FROM host_commands WHERE id = ${follow}`;
+  expect(new Date(row.created_at).getTime()).toBeGreaterThanOrEqual(bAt.getTime());
+  expect(row.picked_at).toBeNull();
+  // Every request until the host takes the follow-up joins it; A's poll still answers for A.
+  for (let i = 0; i < 3; i++) expect((await (await commit(sbx, {}, ASYNC)).json() as any).command_id).toBe(follow);
+  expect((await (await commit(sbx, { command_id: a }, ASYNC)).json() as any).command_id).toBe(a);
+  expect((await commitCommands(sbx)).length).toBe(2);
+  // Once the host has picked the follow-up too, the next request gets its own.
+  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now() WHERE id = ${follow}`;
+  const c = (await (await commit(sbx, {}, ASYNC)).json() as any).command_id;
+  expect([a, follow]).not.toContain(c);
+  expect((await commitCommands(sbx)).length).toBe(3);
+}, 90_000);
+
+dbTest('a commit that failed keeps its error code', async () => {
+  const sbx = await mountedSandbox();
+  const first = await commit(sbx, {}, ASYNC);
+  expect(first.status).toBe(202);
+  const { command_id } = await first.json() as any;
+  await finish(command_id, 'failed', { code: 'commit_failed', retryable: true }, 'commit_failed: s3 put: 503');
+  const r = await commit(sbx, { command_id }, ASYNC);
+  expect(r.status).toBe(503);
+  expect((await r.json() as any).code).toBe('commit_failed');
+}, 90_000);
+
+dbTest('a poll names only a commit of this mount', async () => {
+  const sbx = await mountedSandbox();
+  const r = await commit(sbx, { command_id: 'cmd_nope' }, ASYNC);
+  expect(r.status).toBe(404);
+});

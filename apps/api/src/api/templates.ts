@@ -115,7 +115,7 @@ export async function pickHealthyBuildHost(
   region?: string | null,
   excludeHostId?: string | null,
   opts: { avoidHostIds?: readonly string[] } = {},
-): Promise<{ id: string; region: string | null; freeSlots: number } | null> {
+): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; stale: boolean } | null> {
   const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
   if (region && (!dcs || dcs.length === 0)) return null;
@@ -173,7 +173,8 @@ export async function pickHealthyBuildHost(
   // spreads it within one reconciler cycle of BUILD_REBALANCE_AFTER_S.
   const pick = async (withinSeconds: number) => {
     const rows = await db.execute(sqlExpr`
-      SELECT hosts.id, hosts.region, (${HOST_BUILD_SLOTS_SQL} - load.open)::int AS "freeSlots"
+      SELECT hosts.id, hosts.region, (${HOST_BUILD_SLOTS_SQL} - load.open)::int AS "freeSlots",
+             (COALESCE(hosts.metadata->>'cordoned','') = 'true') AS cordoned
         FROM hosts
         CROSS JOIN LATERAL (
           SELECT count(*)::int AS open FROM host_commands hc
@@ -195,13 +196,13 @@ export async function pickHealthyBuildHost(
     return (rows as any[])[0] ?? null;
   };
   const fresh = await pick(BUILD_HOST_FRESH_S);
-  if (fresh) return fresh;
+  if (fresh) return { ...fresh, stale: false };
   const stale = await pick(BUILD_HOST_TOLERANCE_S);
   if (stale) {
     console.warn(`[build] no host with a fresh heartbeat; queueing on ${stale.id} `
       + `(last seen within ${BUILD_HOST_TOLERANCE_S}s) instead of 503ing the caller`);
   }
-  return stale;
+  return stale ? { ...stale, stale: true } : null;
 }
 
 // Prepaid-credit gate for a build path, mirroring native create

@@ -6,7 +6,11 @@
 // replica on the sandbox's compute node, so every sandbox there sees one real
 // filesystem. The control plane records what it decided in
 // volume_mounts.share_effective and, when it runs a "node" request private,
-// why (share_fallback_reason). A fallback is silent: the attach succeeds.
+// why (share_fallback_reason). Whether a "node" request may fall back at all
+// is the caller's choice, `share_fallback: "refuse" | "private"`: refused, the
+// attach answers 409 share_unavailable and writes nothing. Without the field a
+// volume that is already node-shared somewhere refuses (a private copy beside
+// a shared one diverges until a merge), any other volume falls back.
 //
 // The runtime path (vol/nodeReplicas.ts: the host replica, the nodefs relay)
 // ships with P1d, still behind the flag and the org override, both off by
@@ -15,9 +19,10 @@
 // (volNodeShareXnode, hosts at VOL_V_REPLICA_SYNC) lifts that: one replica per
 // host, converging through the drive change log.
 
-import { eq } from 'drizzle-orm';
+import { and, eq, isNull, notInArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { templates } from '../db/schema';
+import { templates, volumeNodeReplicas } from '../db/schema';
+import { VolConflict } from './commits';
 import { volNodeShareDraining, volNodeShareEnabled } from '../config';
 import { hostVolV } from './fastack';
 import { VOL_V_NODE_REPLICA } from './meta';
@@ -56,6 +61,79 @@ export function parseShare(raw: unknown, field = 'share'): ShareMode | undefined
   if (raw === undefined || raw === null) return undefined;
   if (raw !== 'node' && raw !== 'private') throw new VolPathError(`${field} must be "node" or "private"`);
   return raw;
+}
+
+/** What a "node" request does when node share cannot serve it. */
+export type ShareFallback = 'refuse' | 'private';
+
+/** A mount request's `share_fallback`: undefined when absent, else the policy; anything else is a 400. */
+export function parseShareFallback(raw: unknown, field = 'share_fallback'): ShareFallback | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (raw !== 'refuse' && raw !== 'private') throw new VolPathError(`${field} must be "refuse" or "private"`);
+  return raw;
+}
+
+/**
+ * Reasons that switch node share off for every mount of the org at once: the
+ * kill switch (flag_off), a drain (which converts every node attachment back
+ * to private) and the unshipped runtime. Under them the shared copy is going
+ * away, or never existed, so a private copy is what every mount gets; refusing
+ * by default would turn an operator's kill switch into failed attaches and
+ * creates. An explicit `refuse` still refuses.
+ */
+const PLATFORM_OFF: ReadonlySet<ShareFallbackReason> = new Set(['flag_off', 'draining', 'not_implemented']);
+
+/**
+ * The policy for a request that names none: refuse on a volume that is
+ * node-shared somewhere now (it has a live replica), so a private copy never
+ * silently diverges beside the shared one; private anywhere else, which is
+ * what an attach has always done, and whenever node share is off platform-wide
+ * (PLATFORM_OFF). A volume has no "shared" mark of its own yet: its live
+ * replica is the mark.
+ */
+export function defaultShareFallback(volume: { nodeShared: boolean }, reason?: ShareFallbackReason | null): ShareFallback {
+  if (reason && PLATFORM_OFF.has(reason)) return 'private';
+  return volume.nodeShared ? 'refuse' : 'private';
+}
+
+/**
+ * Whether a volume is node-shared anywhere now: it has a replica that is not
+ * closed or failed. Every running node attachment points at one; a node row
+ * parked for lack of room (mounts.ts insertMountRows) has none and serves
+ * nothing, so it does not count.
+ */
+export async function volumeNodeShared(volumeId: string, ex: Tx = db): Promise<boolean> {
+  const [r] = await ex.select({ one: sql<number>`1` }).from(volumeNodeReplicas)
+    .where(and(eq(volumeNodeReplicas.volumeId, volumeId), isNull(volumeNodeReplicas.closedAt),
+      notInArray(volumeNodeReplicas.state, ['closed', 'fenced', 'failed']))).limit(1);
+  return !!r;
+}
+
+/** The 409 for a "node" request that would run private under `refuse`. */
+export function shareUnavailable(reason: ShareFallbackReason | null, volume: { id: string; name?: string | null }, explicit: boolean): VolConflict {
+  const why = reason ?? 'unknown';
+  const name = volume.name ?? volume.id;
+  return new VolConflict(409, 'share_unavailable',
+    `share "node" cannot be served here (${why}), and ${explicit ? 'share_fallback is "refuse"' : `volume ${name} is node-shared elsewhere, so it refuses by default`}; nothing was mounted. Pass share_fallback "private" to mount a private copy instead`,
+    { reason: why, share_fallback: 'refuse', volume_id: volume.id });
+}
+
+/**
+ * Apply the fallback policy to decided share columns. A request that runs
+ * what it asked for, or that never asked for node, passes as it is. A node
+ * request that runs private passes under `private` and throws
+ * share_unavailable under `refuse`; with no policy given, the volume's
+ * current sharing picks it (defaultShareFallback), read only on this path
+ * and never while node share is off platform-wide.
+ */
+export async function enforceShareFallback<C extends Pick<ShareColumns, 'shareRequested' | 'shareEffective' | 'shareFallbackReason'>>(
+  cols: C, fallback: ShareFallback | undefined, volume: { id: string; name?: string | null }, ex: Tx = db,
+): Promise<C> {
+  if (cols.shareRequested !== 'node' || cols.shareEffective === 'node') return cols;
+  const policy = fallback
+    ?? (cols.shareFallbackReason && PLATFORM_OFF.has(cols.shareFallbackReason) ? 'private' : defaultShareFallback({ nodeShared: await volumeNodeShared(volume.id, ex) }));
+  if (policy === 'refuse') throw shareUnavailable(cols.shareFallbackReason, volume, fallback !== undefined);
+  return cols;
 }
 
 /** The mode a request asked for, with an absent one reading as the default. */

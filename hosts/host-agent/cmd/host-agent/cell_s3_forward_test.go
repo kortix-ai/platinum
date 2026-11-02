@@ -598,12 +598,14 @@ func TestSpawnPathOrderingIsFenced(t *testing.T) {
 		t.Fatalf("managed storage env must be applied after the caller's and before the stash (fold=%d stash=%d)", fold, stash)
 	}
 
-	// The IP binding must land after setupTAP (there is no address before it)
-	// and before the VM is launched (or a guest could send while unbound).
-	tap := strings.Index(src, "if err := setupTAP(tapName, mac, ip); err != nil {")
+	// The IP binding must land after the TAP is set up (there is no address
+	// before it) and before the VM is launched (or a guest could send while
+	// unbound).
+	tap := strings.Index(src, "prepareTapNetwork(sandboxID, tapName, mac, ip, egress, false)")
 	bind := strings.Index(src, "bindCellS3IdentityIP(sandboxID, ip)")
-	if tap < 0 || bind < 0 || bind < tap {
-		t.Fatalf("the credential must be bound after setupTAP (tap=%d bind=%d)", tap, bind)
+	launch := strings.Index(src, "tTap := time.Now()")
+	if tap < 0 || bind < 0 || bind < tap || launch < bind {
+		t.Fatalf("the credential must be bound after the TAP and before the launch (tap=%d bind=%d launch=%d)", tap, bind, launch)
 	}
 
 	// Revocation must be on the delete path, above the teardown that can fail.

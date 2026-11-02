@@ -2714,6 +2714,7 @@ def serialize_network(network: dict[str, Any]) -> dict[str, Any]:
           "deny_out":  lambda ctx: [ctx.all_traffic],     # addresses only
           "rules": {"api.example.com": [{"transform": {"headers": {"X-H": "v"}}}]},
           "allow_internet_access": False,
+          "residential_proxy": {"country": "us"},       # or True; exit through a residential IP
         }
 
     **Allow always wins over deny.** Using a hostname requires denying
@@ -2743,6 +2744,9 @@ def serialize_network(network: dict[str, Any]) -> dict[str, Any]:
         out["rules"] = rules
     if internet is not None:
         out["allow_internet_access"] = internet
+    residential = network.get("residential_proxy", network.get("residentialProxy"))
+    if residential is not None:
+        out["residential_proxy"] = residential
     return out
 
 
