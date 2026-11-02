@@ -38,6 +38,10 @@ export const orgPrefix = (cfg: S3Cfg, org: string) => `${volRoot(cfg)}${org}/`;
 export const commitDir = (cfg: S3Cfg, org: string, volumeId: string, commitId: string) =>
   `${orgPrefix(cfg, org)}${volumeId}/commits/${commitId}/`;
 export const tagsKey = (cfg: S3Cfg, org: string, volumeId: string) => `${orgPrefix(cfg, org)}${volumeId}/tags.json`;
+/** Where an unlanded commit's files wait (a day-stamped copy) before they are purged. Outside every org's prefix, so no sweep lists it. */
+export const commitTrashRoot = (cfg: S3Cfg) => `${volRoot(cfg)}_trash/commits/`;
+export const commitTrashKey = (cfg: S3Cfg, day: string, org: string, volumeId: string, commitId: string, file: string) =>
+  `${commitTrashRoot(cfg)}${day}/${org}/${volumeId}/${commitId}/${file}`;
 export const platformEmptyDir = (cfg: S3Cfg, sizeGiB: number) => `${volRoot(cfg)}_platform/empty/${sizeGiB}/`;
 /**
  * Content-addressed namespaces: blocks, map segments and index pages, format

@@ -24,6 +24,7 @@ import { clearSubCurrent, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
 import { ChunkClaimBody, ChunkStoredBody, chunksStored, claimChunks } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
+import { volS3, commitDir, statObject } from './s3';
 
 // A host's head long-poll (up to 30 s) is woken in-process by notifyVol the
 // moment this CP moves the head; the backstop only covers a write another CP
@@ -326,6 +327,29 @@ export async function hostReleaseIntent(hostId: string, intentId: string): Promi
   return ok({});
 }
 
+/**
+ * image.json and index.bin of a commit sent without inline metadata are in S3
+ * before it is recorded. Checked here, where a gap is still cheap to repair:
+ * a mount that retried one frozen commit id for weeks can find them reaped or
+ * lost, and its stored-index memory would not put them again. Not asked of a
+ * commit that changes nothing (its image is its base's) or sends no index yet.
+ */
+async function missingCommitFiles(b: z.infer<typeof CommitBody>, noIndex: boolean, inline: boolean): Promise<string[]> {
+  const s3 = volS3();
+  if (!s3 || inline || b.unchanged) return [];
+  const [vol] = await db.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1);
+  if (!vol) return [];
+  if (await commitById(b.commitId)) return [];
+  if (b.baseCommitId) {
+    const base = await commitById(b.baseCommitId);
+    if (base && base.imageSha === b.imageSha) return [];
+  }
+  const dir = commitDir(s3.cfg, vol.orgId, b.volumeId, b.commitId);
+  const names = noIndex ? ['image.json'] : ['image.json', 'index.bin'];
+  const found = await Promise.all(names.map((n) => statObject(s3, `${dir}${n}`)));
+  return names.filter((_, i) => !found[i]);
+}
+
 export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = CommitBody.parse(raw);
@@ -345,6 +369,13 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       return { status: 409, body: { error: 'this commit must carry its file index', code: 'index_required' } };
     }
     const meta = verifyInlineMeta(b.meta, b);
+    const missing = await missingCommitFiles(b, noIndex, meta.length > 0);
+    if (missing.length) {
+      // The host's try stored these (or believed an earlier try had), and they
+      // are gone: a commit recorded without them has no image to mount and
+      // stalls the org's block sweep. Retryable, so the host puts them again.
+      return { status: 503, body: { error: `commit files not in storage (${missing.join(', ')}); the commit is retried`, code: 'commit_files_missing', retryable: true, retry_after: 5 } };
+    }
     // Per-volume slots like the /v1 file writers' (writeSlots.ts): a submit
     // ends on the volume row lock, and past the cap it waits here, in memory,
     // instead of holding a pooled connection in the lock queue. Prod
