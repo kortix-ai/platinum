@@ -223,3 +223,26 @@ func (r *rawInodes) unowned(maybe []uint64, inos []uint32) []uint64 {
 	}
 	return out
 }
+
+// holders returns which of inos (sorted) hold a block of maybe (sorted),
+// reading them only until every block of maybe is held.
+func (r *rawInodes) holders(maybe []uint64, inos []uint32) map[uint32]bool {
+	out := map[uint32]bool{}
+	held := make([]bool, len(maybe))
+	left := len(maybe)
+	for _, ino := range inos {
+		if left == 0 {
+			break
+		}
+		r.blocks(ino, func(lo, hi uint64) {
+			for i := sort.Search(len(maybe), func(i int) bool { return maybe[i] >= lo }); i < len(maybe) && maybe[i] < hi; i++ {
+				out[ino] = true
+				if !held[i] {
+					held[i] = true
+					left--
+				}
+			}
+		})
+	}
+	return out
+}
