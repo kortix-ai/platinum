@@ -173,8 +173,27 @@ func newFastMount(t *testing.T, size int64, inline bool) (*Mount, *fastCP, *memO
 	}
 	m.st.VolumeID = "vol_fast"
 	m.st.Policy.InlineMeta = inline
-	t.Cleanup(m.baseWG.Wait) // before the temp dir goes
+	t.Cleanup(func() { stopLoopForCleanup(t, m) }) // before the temp dir goes
 	return m, cp, objs
+}
+
+// stopLoopForCleanup ends a test's mount: its commit loop first, when the test
+// started one, then the base.bin writes the loop queued. A closed mount's loop
+// keeps retrying its commit after the test returns. Left running, it calls
+// persistBase while this cleanup waits on baseWG (`go test -race` reports Add
+// during Wait: the f119824f7 prod deploy, 2026-11-02) or after it returned, and
+// writes base.bin into a temp dir being removed ("directory not empty").
+func stopLoopForCleanup(t *testing.T, m *Mount) {
+	if m.stopOnce != nil {
+		m.closeStop()
+		select {
+		case <-m.loopDone:
+		case <-time.After(30 * time.Second):
+			t.Errorf("%s: the commit loop did not stop within 30 s of the test's end", m.key())
+			return
+		}
+	}
+	m.baseWG.Wait()
 }
 
 func takeEpoch(t *testing.T, m *Mount) *epoch {
