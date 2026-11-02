@@ -1,0 +1,47 @@
+name: PR report
+# After every Tests run of a pull request: ONE comment on the PR, kept up to date, with
+# every CI job's result and the tests it really ran (counted from its own log), the PR's
+# feature evidence (evidence/README.md) and its pre-prod gate verdict. evidence/pr_report.py.
+#
+# workflow_run runs from the default branch with a write token. It never checks out or runs
+# the PR's code: the reporter comes from the default branch and reads the PR's evidence JSON
+# through the API (json.loads, nothing executed). A run that admitted no job (no
+# ready-for-test label, a label event's no-op run) leaves the comment as it is.
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+      run:
+        description: Tests run id (default the newest completed one for the PR head)
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-report-${{ github.event.workflow_run.head_sha || inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  report:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'pull_request' && toJSON(github.event.workflow_run.pull_requests) != '[]')
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4   # the default branch: the reporter is never taken from the PR
+      - name: post the report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr || github.event.workflow_run.pull_requests[0].number }}
+          RUN: ${{ inputs.run || github.event.workflow_run.id }}
+        run: python3 evidence/pr_report.py --repo "$GITHUB_REPOSITORY" --pr "$PR" ${RUN:+--run "$RUN"} --post --out "$GITHUB_STEP_SUMMARY"

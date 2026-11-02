@@ -197,6 +197,10 @@ type Daemon struct {
 	// shares serves node shares into guests (shares.go).
 	shares *Shares
 
+	// noFreeze: the last failed freeze of each mount in a run of them
+	// (Mount.noFreeze), which tells a stalled host from one wedged guest.
+	noFreezeMu sync.Mutex
+	noFreeze   map[*Mount]time.Time
 	// commitUploads counts commits in their upload wave; the write-behind
 	// stays out of their way meanwhile.
 	commitUploads atomic.Int64
@@ -798,7 +802,8 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 			return nil, fmt.Errorf("%s epoch %d: %w", dir, r.E, err)
 		}
 		e.commitID = r.CommitID
-		e.crash = r.Crash
+		e.crash = r.Crash || r.LiveCrash
+		e.live.Store(r.LiveCrash)
 		e.firstWrite.Store(r.FirstWrite)
 		switch r.State {
 		case epActive:
@@ -1415,4 +1420,31 @@ func (d *Daemon) Shutdown() {
 		rs.thawAll()
 	}
 	d.cancel()
+}
+
+// noteNoFreeze records m's failed freeze at at and returns how many mounts,
+// m included, failed one within hostStallWindow of it.
+func (d *Daemon) noteNoFreeze(m *Mount, at time.Time) int {
+	d.noFreezeMu.Lock()
+	defer d.noFreezeMu.Unlock()
+	if d.noFreeze == nil {
+		d.noFreeze = map[*Mount]time.Time{}
+	}
+	d.noFreeze[m] = at
+	n := 0
+	for k, t := range d.noFreeze {
+		if at.Sub(t) > hostStallWindow {
+			delete(d.noFreeze, k)
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// clearNoFreeze forgets m's run of failed freezes.
+func (d *Daemon) clearNoFreeze(m *Mount) {
+	d.noFreezeMu.Lock()
+	defer d.noFreezeMu.Unlock()
+	delete(d.noFreeze, m)
 }

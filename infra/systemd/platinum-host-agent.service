@@ -82,6 +82,12 @@ EnvironmentFile=-/etc/platinum/host.env
 # cgroupIsolationCordon (apps/api/src/api/cgroupIsolation.ts), which bounds the
 # blast radius to already-degraded hardware.
 LimitCORE=0
+# Every Cloud Hypervisor inherits this (Go hands a child the limit the agent
+# started with; systemd-run --scope keeps it). Unset, it was systemd's soft 1024,
+# and a big VM ran out: prod 2026-11-02, main2's CH stopped accepting on
+# vsock.sock and every host dial into the guest timed out. The agent also raises
+# the limit of each CH it owns at launch and adoption (ch_nofile.go).
+LimitNOFILE=1048576
 MemorySwapMax=0
 
 # Public egress shaper, opt-in with PT_PUBLIC_EGRESS_MBIT (infra/scripts/egress-shape.sh):

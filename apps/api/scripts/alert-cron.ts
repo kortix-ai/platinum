@@ -92,6 +92,8 @@ export interface Config {
   volSaveErrorMin: number;
   volSaveStalledMin: number;
   volSaveStalledBytes: number;
+  /** guest_unreachable: consecutive missed 30 s agent probes (3 = over 60 s). */
+  guestUnreachableMisses: number;
   webhookUrl: string;
 }
 
@@ -221,6 +223,9 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     volSaveErrorMin:      num('PT_ALERT_VOL_SAVE_ERROR_MIN', 15),
     volSaveStalledMin:    num('PT_ALERT_VOL_SAVE_STALLED_MIN', 10),
     volSaveStalledBytes:  num('PT_ALERT_VOL_SAVE_STALLED_BYTES', 1024 * 1024),
+    // The host probes every running guest's agent every 30 s and the CP counts
+    // consecutive misses (hosts.ts). Three misses: over a minute unreachable.
+    guestUnreachableMisses: num('PT_ALERT_GUEST_UNREACHABLE_MISSES', 3),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -446,6 +451,15 @@ export interface Metrics {
   // not depend on flags.vol_rpo_enabled, which is off by default.
   /** Live root or exclusive mounts with a commit error and no commit for volSaveErrorMin, or over volSaveStalledBytes unsaved and no commit for volSaveStalledMin. */
   volLiveSaveStalled: number;
+  // Prod 2026-11-02 17:02-17:22: main2's Cloud Hypervisor ran out of file
+  // descriptors and stopped accepting on vsock.sock. The guest ran on, but every
+  // host dial into it (sync, fsfreeze, exec, the 30 s agent probe) timed out for
+  // twenty minutes. The heartbeat carried it the whole time (metadata.agent:
+  // ready=false, misses climbing) and nothing paged. A running box whose agent
+  // has missed every probe for a minute is a customer locked out of their
+  // machine with their disk not saving.
+  /** Running sandboxes whose in-VM agent has missed guestUnreachableMisses consecutive 30 s probes, on a host still reporting. */
+  guestUnreachable: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -1670,6 +1684,16 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // stale page said "stuck" for days without naming it. app_config is the
     // global table, read here through this region's replica: the copy the
     // sweep's own config refresh reads. A failed check is 0: today's verdict.
+    // A running guest the host cannot reach: see Metrics.guestUnreachable. The
+    // sample must be fresh (the host is still reporting; a silent host is
+    // host_silent's), and the box must have been running for two minutes, so a
+    // guest that is still booting is not counted.
+    ['guestUnreachable', sql`SELECT count(*)::int AS n FROM sandboxes s
+        WHERE s.deleted_at IS NULL AND s.state = 'running'
+          AND s.metadata->'agent'->>'ready' = 'false'
+          AND COALESCE((s.metadata->'agent'->>'misses')::int, 0) >= ${cfg.guestUnreachableMisses}
+          AND (s.metadata->'agent'->>'at')::timestamptz > now() - interval '3 minutes'
+          AND COALESCE(s.started_at, s.created_at) < now() - interval '2 minutes'`],
     ['volSweepPausedSec', sql`SELECT COALESCE((SELECT EXTRACT(EPOCH FROM now() - updated_at)::bigint FROM app_config
         WHERE key = 'vol.gc.block_sweep_paused' AND value = 'true'::jsonb), 0)::int AS n`],
     ['volSweepPausedDetail', sql`SELECT COALESCE((SELECT 'set by ' || COALESCE(updated_by, '?') || ' at '
@@ -1683,7 +1707,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '';
@@ -2195,6 +2219,14 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `${Math.round(m.usageExportUnprunedAgeSec / 86400)} days old — billing_usage_outbox is append-only and `
         + `nothing is removing it. limits.usage_export_retention_days is 0, which is the shipped default, so this `
         + `state is reached by enabling capture and changing nothing else. Set a retention window` });
+  if (m.guestUnreachable > 0)
+    alerts.push({ key: 'guest_unreachable', severity: 'critical', count: m.guestUnreachable,
+      message: `${m.guestUnreachable} running sandbox(es) have not answered their host for over `
+        + `${cfg.guestUnreachableMisses * 30}s: exec, terminals and links fail, and a root disk stops saving (its freeze needs the guest). `
+        + `The guest may well be running: first check its Cloud Hypervisor (host-diagnostics.yml sandbox=<id>: ch_fd_table, ch.log; `
+        + `2026-11-02 it was out of file descriptors). Do not stop it before its disk has saved. `
+        + `SELECT id, host_id, metadata->'agent' FROM sandboxes WHERE deleted_at IS NULL AND state = 'running' `
+        + `AND metadata->'agent'->>'ready' = 'false' ORDER BY (metadata->'agent'->>'misses')::int DESC` });
   // ── Volumes v1 ───────────────────────────────────────────────────────────
   if (m.volLiveSaveStalled > 0)
     alerts.push({ key: 'vol_live_save_stalled', severity: 'critical', count: m.volLiveSaveStalled,

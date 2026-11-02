@@ -23,7 +23,7 @@ func (m *Mount) foldStuck() error {
 			return nil
 		}
 		old, next := ls.frozen[n-1], ls.frozen[n-2]
-		if old.crash || old.replay != nil || old.carrier || next.carrier {
+		if old.crash || old.rp() != nil || old.carrier || next.carrier {
 			return nil
 		}
 		buf := make([]byte, UnitSize)

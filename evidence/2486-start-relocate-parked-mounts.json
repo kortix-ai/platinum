@@ -1,0 +1,178 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "start-relocate-parked-mounts",
+  "pr": 2486,
+  "commit": "b7232701623642eac11e1a4675d27f4bc48b1402",
+  "claim": "A stopped box whose private mounts are parked clean relocates when its host is full; prod refused 258 such starts on 2026-11-02 and relocated 0.",
+  "metrics": [
+    {
+      "name": "/start answered 503 capacity because the source host was full (no room)",
+      "unit": "requests",
+      "before": 258,
+      "after": null,
+      "n": 258,
+      "where": "prod",
+      "window": "2026-11-02T00:00Z/2026-11-02T15:30Z",
+      "source": "journalctl -u platinum-control-plane@* --since 2026-11-02 | grep 'has no room for' (pt-cp), grouped by host and sandbox: 9 boxes on 4 hosts"
+    },
+    {
+      "name": "capacity relocations instead (re-placed ... source host full)",
+      "unit": "requests",
+      "before": 0,
+      "after": null,
+      "n": 258,
+      "where": "prod",
+      "window": "2026-11-02T00:00Z/2026-11-02T15:30Z",
+      "source": "same journal grep for 're-placed on .* source host full'"
+    },
+    {
+      "name": "live private mounts of stopped boxes that are parked with 0 dirty bytes and no unsaved write",
+      "unit": "mounts",
+      "before": 1176,
+      "n": 1176,
+      "where": "prod",
+      "window": "2026-11-02T15:40Z",
+      "source": "SELECT m.state, count(*), sum(dirty_bytes), count(*) FILTER (WHERE unsaved_since IS NOT NULL) FROM volume_mounts m JOIN sandboxes s ON s.id = m.sandbox_id WHERE s.state = 'stopped' AND m.unmounted_at IS NULL AND share_effective <> 'node' GROUP BY 1 (read-only, pt-cp): 816 boxes"
+    },
+    {
+      "name": "start of a full-source box with one parked clean private mount (integration test)",
+      "unit": "HTTP status",
+      "before": 503,
+      "after": 200,
+      "n": 1,
+      "where": "local",
+      "source": "bun test src/api/sandboxes.start-capacity-relocate.int.test.ts on the old guard (privateMountCount) and on this commit"
+    },
+    {
+      "name": "lane e2e: /start of a stopped box with a parked drive mount whose host is full",
+      "unit": "HTTP status",
+      "before": 503,
+      "after": 200,
+      "n": 1,
+      "where": "lane",
+      "window": "2026-11-02T17:29Z/2026-11-02T17:37Z",
+      "source": "research_notes/autoeng-loop/preprod/relocate_e2e.py under lane-run on the bench CP: lane at e5419d1af (before) and at ada105eba (after); hosts.cpu_total=1 on the box's host"
+    },
+    {
+      "name": "lane e2e: relocated start time (802 ms) with drive file, 64 MiB RAM file and process all intact",
+      "unit": "ms",
+      "after": 802,
+      "n": 1,
+      "where": "lane",
+      "window": "2026-11-02T17:37Z",
+      "source": "relocate_e2e.py: sha256 of /data/proof.bin and /dev/shm/proof before the stop and after the start, kill -0 on the setsid'd pid"
+    }
+  ],
+  "tests": [
+    {
+      "id": "sandboxes.start-capacity-relocate.int.test.ts: a private mount parked clean and reported saved relocates with its box; the mount follows to the target",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.start-capacity-relocate.int.test.ts (Postgres 16, bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with privateMountCount as the guard the start answered 503 instead of 200 (Expected 200, Received 503)"
+    },
+    {
+      "id": "sandboxes.start-capacity-relocate.int.test.ts: pinned to a full source (unflushed, dirty, unsaved, listed unflushed, no list, full list, not reported since parking)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.start-capacity-relocate.int.test.ts (20/20)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "startCapacityRelocation.test.ts, vol/nodeShareMove.int.test.ts, api/sandboxes.resume-by-host.full.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test each file (11/11, 9/9, 7/7)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "preprod-gate",
+      "commit": "b7232701623642eac11e1a4675d27f4bc48b1402",
+      "run_id": "b72327016236-20261102T160430Z",
+      "verdict": "PASS",
+      "reference": "813eb6c16093-20261102T142631Z",
+      "giga": "026b7a0ce366",
+      "tests": {
+        "pass": 213,
+        "fail": 0,
+        "not_run": 0,
+        "skipped": 1,
+        "total": 214,
+        "tiers": {
+          "light": {
+            "checks": 142,
+            "pass": 142,
+            "fail": 0,
+            "skip": 0
+          },
+          "heavy": {
+            "checks": 68,
+            "pass": 67,
+            "fail": 0,
+            "skip": 1
+          },
+          "destructive": {
+            "checks": 4,
+            "pass": 4,
+            "fail": 0,
+            "skip": 0
+          }
+        }
+      },
+      "latency_p50_ms": {
+        "client.create": {
+          "candidate": 1173,
+          "reference": 1182,
+          "state": "steady"
+        },
+        "client.start": {
+          "candidate": 113,
+          "reference": 115,
+          "state": "steady"
+        },
+        "client.stop": {
+          "candidate": 392,
+          "reference": 384,
+          "state": "steady"
+        },
+        "host.create": {
+          "candidate": 1161,
+          "reference": 1171,
+          "state": "steady"
+        },
+        "host.start": {
+          "candidate": 97,
+          "reference": 99,
+          "state": "steady"
+        },
+        "boot.waitGuestReady": {
+          "candidate": 1104,
+          "reference": 1111,
+          "state": "steady"
+        }
+      },
+      "detail": "213/214 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against 813eb6c16093-20261102T142631Z",
+      "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh b7232701623642eac11e1a4675d27f4bc48b1402 (bench CP: /var/lib/giga/preprod/b72327016236-20261102T160430Z/metrics.json)"
+    },
+    {
+      "kind": "bench",
+      "commit": "ada105ebaae2f25994ce70386e3f7344bb5e9a02",
+      "result": "pass",
+      "detail": "lane e2e: relocated host 4FQB9F to RVZ63W in 802 ms; drive file sha 6f6610af, 64 MiB RAM sha 4de71b76 and pid 238 intact; the same lane on e5419d1af answered 503 capacity",
+      "source": "bench CP /root/relocate-after.json and /root/relocate-before.json (relocate_e2e.py)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "prod start-capacity 503s after the change",
+      "why": "needs review by the vold owner, merge and promotion; then count 'has no room' against 'source host full' per day"
+    }
+  ],
+  "rollback": "git revert this PR's commit (no migration); or set placement.start_relocate_on_capacity=false to restore the plain capacity 503 for every box",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/2486"
+  ]
+}
