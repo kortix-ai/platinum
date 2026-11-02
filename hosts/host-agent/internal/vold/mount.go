@@ -325,6 +325,9 @@ type Mount struct {
 	// to index (treeTooLarge). Commits back off to every 15 minutes; a close
 	// keeps the changes and the retries go on (stranded).
 	tooLarge atomic.Bool
+	// otherImage: a try refused to write over a commit recorded with
+	// another image; alerted once per mount, not on every retry.
+	otherImage atomic.Bool
 	// stranded: closed while tooLarge, its writes kept and retried; the
 	// alert for it went out.
 	stranded atomic.Bool

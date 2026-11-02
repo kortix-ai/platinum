@@ -3063,6 +3063,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await hostMetaFlushed(id, c.req.param('commitId'));
     return c.json(r.body, r.status as any);
   })
+  // What the control plane recorded for a commit id (a retry's lookup
+  // before it writes the commit's index.bin).
+  .post('/:id/vol/commits/:commitId/lookup', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { hostLookupCommit } = await import('../vol/hostApi');
+    const r = await hostLookupCommit(id, c.req.param('commitId'), await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
   // ptxp-v2 P1: the file index of a commit accepted without one landed.
   .post('/:id/vol/commits/:commitId/index', async (c) => {
     const id = c.req.param('id');

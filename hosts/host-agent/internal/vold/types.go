@@ -177,7 +177,14 @@ const (
 // 13: a volume.logapply may carry its append's rows (prev, last, entries:
 // cmd/host-agent vol_logapply.go); a run whose cursor is at or past prev
 // applies them before it reads the log (it still reads it after them).
-const VolCapability = 13
+// 14: a volume.logapply that arrives while the mount's run goes on hands its
+// rows to that run, which applies them instead of reading them from the log
+// again (13 dropped them, and every carried row crossed the link twice); a
+// run that fails is run again, backing off, and a run deferred past its
+// tries goes on at a slow pace instead of stopping; and a run that left
+// entries to the merge has the mount synced once the log goes quiet. The
+// control plane carries rows only to hosts at 14 (VOL_V_DRIVE_LOG_INLINE).
+const VolCapability = 14
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).
@@ -524,6 +531,16 @@ type MetaCP interface {
 	// GetMeta reads a metadata object the control plane still holds for a
 	// commit whose flush has not landed. ErrMetaNotFound when it has none.
 	GetMeta(ctx context.Context, kind, org, volumeID, sha string) ([]byte, error)
+}
+
+// CommitLookupCP reads what the control plane recorded for a commit id: its
+// ref, or nil when the id is not recorded. A try of a commit that an earlier
+// try may have landed asks before it writes the commit's index.bin (see
+// lookupLanded), and so does a late index before it stores one. verify asks
+// the control plane to repair the commit's row to its stored index first,
+// when they differ (a base whose index no longer loads).
+type CommitLookupCP interface {
+	LookupCommit(ctx context.Context, volumeID, mountID, commitID string, verify bool) (*CommitRef, error)
 }
 
 // BlocksCP reports fast-acked blocks that reached S3.

@@ -1218,6 +1218,78 @@ func cpTransient(err error) bool {
 	return false
 }
 
+// lookupLanded reads what the control plane recorded for a commit id an
+// earlier try may have landed: nil when it recorded none.
+//
+// WHY. A try writes the commit's index.bin before it submits, at a key named
+// by the commit id alone, and a retry of a commit the control plane already
+// took is answered from its row (submitCommit's prior path), the row keeping
+// the sha the first try sent. A retry by another host-agent build (vold
+// handed over mid-commit on a host roll) indexes the same image into other
+// bytes (folder vids), and its index.bin over the recorded one failed every
+// later load of the commit with "index.bin sha mismatch", and every merge
+// based on it, for good. Now such a retry keeps the recorded index and
+// writes none of its own (commitEpochFinish, keepRecorded).
+//
+// A control plane that cannot answer (no such route yet, a refusal) leaves
+// the try as it was before; one that may answer later fails the try.
+func (m *Mount) lookupLanded(ctx context.Context, st mountState, commitID string) (*CommitRef, error) {
+	lc, ok := m.d.cfg.CP.(CommitLookupCP)
+	if !ok {
+		return nil, nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ref, err := lc.LookupCommit(lctx, st.VolumeID, st.MountID, commitID, false)
+	if err == nil {
+		return ref, nil
+	}
+	if cpCannotLookUp(err) {
+		log.Printf("[vold] %s commit %s: the control plane cannot look it up (%v); trying it as before", m.key(), commitID, err)
+		return nil, nil
+	}
+	return nil, fmt.Errorf("look up commit %s: %w", commitID, err)
+}
+
+// cpCannotLookUp: a lookup the control plane answered for good without a
+// commit (a build without the route, a refusal); the submit decides.
+func cpCannotLookUp(err error) bool {
+	switch httpStatus(err) {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed:
+		return true
+	}
+	return false
+}
+
+// refreshBaseIndex takes the base commit's recorded index sha when the one
+// the mount holds no longer loads: the lookup (verify) has the control plane
+// repair the commit's row to the index.bin it stores first
+// (vol/indexRepair.ts), and every try would otherwise fail on the base index. Only the index sha of the same image is
+// taken; the next try deltas from it.
+func (m *Mount) refreshBaseIndex(ctx context.Context, st mountState, idxErr error) {
+	if idxErr == nil || st.BaseRef.IndexSha == "" || st.BaseRef.CommitID == "" || !strings.Contains(idxErr.Error(), "index.bin sha mismatch") {
+		return
+	}
+	lc, ok := m.d.cfg.CP.(CommitLookupCP)
+	if !ok {
+		return
+	}
+	lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ref, err := lc.LookupCommit(lctx, st.VolumeID, st.MountID, st.BaseRef.CommitID, true)
+	if err != nil || ref == nil || ref.ImageSha != st.BaseRef.ImageSha || ref.IndexSha == "" || ref.IndexSha == st.BaseRef.IndexSha {
+		return
+	}
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	if m.st.BaseRef.CommitID != st.BaseRef.CommitID || m.st.BaseRef.IndexSha != st.BaseRef.IndexSha {
+		return
+	}
+	log.Printf("[vold] %s base %s: index %s no longer loads; the control plane records %s, the next try deltas from it", m.key(), st.BaseRef.CommitID, st.BaseRef.IndexSha, ref.IndexSha)
+	m.st.BaseRef.IndexSha = ref.IndexSha
+	_ = m.saveStateLocked()
+}
+
 // cpRetryAfter is the wait a failed call's answer asked for, or 0.
 func cpRetryAfter(err error) time.Duration {
 	var r interface{ RetryAfter() time.Duration }
@@ -1577,6 +1649,16 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			adoptSent[i].PlacedAt = 0
 		}
 	}
+	// A commit id an earlier try may have landed is looked up before this
+	// try writes the commit's files (lookupLanded).
+	var recorded *CommitRef
+	if e.tried.Swap(true) && !e.carrier {
+		r, err := m.lookupLanded(ctx, st, e.commitID)
+		if err != nil {
+			return fail(err)
+		}
+		recorded = r
+	}
 	metaCP, _ := cp.(MetaCP)
 	// The inline commit: metadata rides in the head CAS instead of an S3
 	// wave of its own, and the intent is lazy.
@@ -1804,6 +1886,23 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	imgJSON := desc.Canonical()
 	imageSha := sum(imgJSON).String()
 	tCompose := time.Since(t0)
+	// The commit landed already, of this image: it keeps the index it was
+	// recorded with (lookupLanded). Of another image it writes nothing: its
+	// image.json and index.bin, at the commit's own keys, would go over the
+	// recorded ones, and the control plane answers the submit from the row
+	// (it never compares the image), so every load of the commit failed.
+	// The try fails before any of its commit files is stored, and alerts.
+	keepRecorded := recorded != nil && recorded.ImageSha == imageSha
+	if recorded != nil && !keepRecorded {
+		upCancel()
+		wg.Wait()
+		err := fmt.Errorf("commit %s was recorded with image %s, this try composed %s: its files are not written over the recorded ones",
+			e.commitID, recorded.ImageSha, imageSha)
+		if m.otherImage.CompareAndSwap(false, true) {
+			m.d.alert("vold.commit_recorded_other_image", err, map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "commitId": e.commitID})
+		}
+		return failIntent(err)
+	}
 	// The hint for the next mounts of this commit (boottrace.go): stored
 	// while the blocks upload, so that it is usually there when the commit
 	// is, by a commit with an intent (the control plane drops the hint of
@@ -1898,6 +1997,13 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		stats.ChangedPaths, stats.DeletedPaths = idx.ChangedPaths, idx.DeletedPaths
 		return nil
 	}()
+	m.refreshBaseIndex(ctx, st, idxErr)
+	if idxErr == nil && keepRecorded && indexSha != recorded.IndexSha {
+		// The try that landed stored its index (or left it to the late
+		// index, ""): this one's bytes, of another build, never go over it.
+		log.Printf("[vold] %s commit %s landed in an earlier try with index %q; keeping it (this try built %q)", m.key(), e.commitID, recorded.IndexSha, indexSha)
+		indexSha, indexPending = recorded.IndexSha, recorded.IndexSha == ""
+	}
 	var chunkRes ChunkedResult
 	var tChunks time.Duration
 	// The wait for the chunk write's last catalog reports, handed over when
@@ -1989,7 +2095,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 				objs = append(objs, MetaObject{Kind: MetaMaps, Sha: sum(b).String(), Body: b})
 			}
 		}
-		if idx.Root != nil && !idx.RootStored {
+		if idx.Root != nil && !idx.RootStored && !keepRecorded {
 			// An index page or root an earlier try stored goes up once. The
 			// store's known set already skips most such pages; index.bin,
 			// a commit file, it does not.
