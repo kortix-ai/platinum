@@ -378,6 +378,7 @@ func runVoldChild() {
 			regionalCacheHTTPConfig = hc
 		}
 	}
+	cfg.RootLost = voldFailRootVM
 	d, err := vold.New(cfg)
 	if err != nil {
 		log.Fatalf("[vold] %v", err)
@@ -454,6 +455,28 @@ func runVoldChild() {
 	}
 	srv.SetRecovering(false)
 	select {}
+}
+
+// voldFailRootVM kills the hypervisor of a sandbox whose root disk is a
+// volume whose device did not come back after a daemon restart
+// (vold.Config.RootLost). With "/" failing its I/O the guest is gone in all but
+// name: the VM fails, and the host-agent reports its death as for any
+// hypervisor that dies, so its next start recovers it. A volume that is not
+// the root disk only fails its own I/O; its sandbox runs on.
+func voldFailRootVM(sandboxID string) {
+	procs, ok := scanCHProcs()
+	if !ok {
+		log.Printf("[vold] %s: its root disk's device is gone, but the hypervisors could not be listed; not failing the VM", sandboxID)
+		return
+	}
+	pid := procs[filepath.Join(jailDirFor(sandboxID), "api.sock")]
+	if pid <= 0 {
+		return
+	}
+	log.Printf("[vold] %s: its root disk's device is gone; failing the VM (hypervisor pid %d)", sandboxID, pid)
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		log.Printf("[vold] %s: kill hypervisor pid %d: %v", sandboxID, pid, err)
+	}
 }
 
 // voldMemoryShare: without GOMEMLIMIT the daemon's heap is held to this
