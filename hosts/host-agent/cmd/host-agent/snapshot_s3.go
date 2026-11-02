@@ -590,7 +590,21 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 				// Runs inside this goroutine so it overlaps with the rootfs
 				// materialize alongside it.
 				prefaultAt := time.Now()
-				warmOneSnapshot(snapDir)
+				if background {
+					warmOneSnapshot(snapDir)
+				} else {
+					// A foreground fetch is followed at once by the resume, and
+					// this warm is on its critical path: the memory side
+					// (materialize + warm, ~357 + ~377 ms on the bench twin)
+					// outlasted the rootfs materialize (~540 ms) it runs beside.
+					// The resume's own sync warm reads less and faster — only
+					// the pages memory-hot names when the sidecar carries it
+					// (PT_RESUME_SYNC_WARM_HOT), else every data extent with
+					// parallel readers instead of this one sequential reader —
+					// so run that one here, still beside the rootfs; the resume
+					// then finds the image resident and skips its own pass.
+					warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
+				}
 				prefaultMS = time.Since(prefaultAt).Milliseconds()
 			}
 			errs <- ferr{name: "memory", err: err, materializeMS: materializeMS, prefaultMS: prefaultMS}
