@@ -79,3 +79,31 @@ dbTest('volume_commit_uploads equals the uploads summed from volume_commits thro
   const { orgStoredBytes } = await import('./service');
   expect(await orgStoredBytes(org)).toBe(40 + 9);
 });
+
+// A regional database's application role holds per-table grants
+// (docs/multi-region-db.md). The trigger writes volume_commit_uploads as its
+// owner, so a role that may read and write volume_commits and nothing else
+// still saves.
+dbTest('a role with grants only on volume_commits can save a commit that uploaded bytes', async () => {
+  const [{ can }] = await pg`SELECT rolsuper OR rolcreaterole AS can FROM pg_roles WHERE rolname = current_user` as any[];
+  if (!can) return; // the integration DB's role cannot create roles: nothing to prove here
+  if (!org) org = await makeOrg(pg);
+  const role = `pt_cu_app_${process.pid}`;
+  const v = vol(9);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb) VALUES (${v}, ${org}, 'cu9', 'vol', 'vold', 'volume', 'available', 1)`;
+  await pg.unsafe(`CREATE ROLE ${role} NOLOGIN`);
+  try {
+    await pg.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON volume_commits TO ${role}`);
+    const id = `vc_cu_${org}_grant`.slice(0, 60);
+    await pg.begin(async (tx) => {
+      await tx.unsafe(`SET LOCAL ROLE ${role}`);
+      await tx`INSERT INTO volume_commits (id, volume_id, org_id, kind, author_kind, image_sha, size_bytes, stats)
+               VALUES (${id}, ${v}, ${org}, 'fast', 'sandbox', 'img', 1, ${pg.json({ uploadedBytes: 123 })})`;
+      await tx`UPDATE volume_commits SET stats = ${pg.json({ uploadedBytes: 456 })} WHERE id = ${id}`;
+    });
+    expect(Number((await pg`SELECT uploaded_bytes FROM volume_commit_uploads WHERE commit_id = ${id}`)[0]!.uploaded_bytes)).toBe(456);
+  } finally {
+    await pg.unsafe(`REVOKE ALL ON volume_commits FROM ${role}`);
+    await pg.unsafe(`DROP ROLE ${role}`);
+  }
+});

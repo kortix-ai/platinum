@@ -8,20 +8,39 @@
 -- 29 days ago are left out: the row reaper (vol/gc.ts, ROW_EOL_DAYS) may
 -- delete one while this runs, and its row here would then fail the foreign key.
 --
--- Outside a transaction, as this lane runs: the copy reads volume_commits
--- under ACCESS SHARE and writes only the new table, so no commit waits on it.
--- The table comment marks it done; every later deploy skips the copy.
-SELECT COALESCE(obj_description('volume_commit_uploads'::regclass, 'pg_class'), '') <> 'backfilled: commits since sweep' AS vcu_backfill \gset
-\if :vcu_backfill
-INSERT INTO volume_commit_uploads (commit_id, volume_id, created_at, uploaded_bytes)
-SELECT c.id, c.volume_id, c.created_at, c.u
-  FROM volumes v
-  CROSS JOIN LATERAL (
-    SELECT id, volume_id, created_at, vol_commit_uploaded(stats) AS u FROM volume_commits
-     WHERE volume_id = v.id AND created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)
-       AND NOT (purged_at IS NOT NULL AND purged_at < now() - interval '29 days')
-  ) c
- WHERE v.driver = 'vold' AND c.u <> 0
-ON CONFLICT (commit_id) DO NOTHING;
-COMMENT ON TABLE volume_commit_uploads IS 'backfilled: commits since sweep';
-\endif
+-- In batches of 200 volumes, each committed on its own, so the FOR KEY SHARE
+-- locks each batch's foreign-key checks take on volume_commits are short. The
+-- table comment carries the progress: "backfill through <volume id>" after each
+-- batch, "backfilled: commits since sweep" when done. A run that stops (a lock
+-- timeout, a killed deploy) resumes after the last committed batch; once done,
+-- every later deploy skips it. Needs psql's autocommit (this lane runs so): a
+-- DO block may COMMIT only outside a transaction block.
+DO $$
+DECLARE
+  done CONSTANT text := 'backfilled: commits since sweep';
+  mark text := COALESCE(obj_description('public.volume_commit_uploads'::regclass, 'pg_class'), '');
+  last text := '';
+  ids text[];
+BEGIN
+  IF mark = done THEN RETURN; END IF;
+  IF mark LIKE 'backfill through %' THEN last := substr(mark, length('backfill through ') + 1); END IF;
+  LOOP
+    SELECT array_agg(id ORDER BY id) INTO ids
+      FROM (SELECT id FROM volumes WHERE id > last AND driver = 'vold' ORDER BY id LIMIT 200) s;
+    EXIT WHEN ids IS NULL;
+    INSERT INTO volume_commit_uploads (commit_id, volume_id, created_at, uploaded_bytes)
+    SELECT c.id, c.volume_id, c.created_at, c.u
+      FROM volumes v
+      CROSS JOIN LATERAL (
+        SELECT id, volume_id, created_at, vol_commit_uploaded(stats) AS u FROM volume_commits
+         WHERE volume_id = v.id AND created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)
+           AND NOT (purged_at IS NOT NULL AND purged_at < now() - interval '29 days')
+      ) c
+     WHERE v.id = ANY (ids) AND c.u <> 0
+    ON CONFLICT (commit_id) DO NOTHING;
+    last := ids[array_length(ids, 1)];
+    EXECUTE format('COMMENT ON TABLE volume_commit_uploads IS %L', 'backfill through ' || last);
+    COMMIT;
+  END LOOP;
+  EXECUTE format('COMMENT ON TABLE volume_commit_uploads IS %L', done);
+END $$;

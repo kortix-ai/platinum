@@ -11,13 +11,23 @@
 -- new: a commit that uploaded anything gets a row on insert, and a later change
 -- of its stats, created_at or volume follows it. The table is created empty, so its index and
 -- foreign key cost nothing here; the triggers lock volume_commits only until
--- this migration commits.
+-- this migration commits, and wait for that lock at most 2 s.
 --
 -- The commits already in volume_commits are copied by the hand lane
 -- (migrations/2026-11-02-volume-commit-uploads-backfill.sql) after this commits,
 -- outside any transaction and with the triggers already live, so no commit is
 -- missed and no writer waits on the copy. Expand-only: older code never reads
 -- the table.
+-- The foreign key and the triggers take SHARE ROW EXCLUSIVE on volume_commits,
+-- held until the batch commits. Behind an open writer (the reaper's DELETE, an
+-- anti-wraparound vacuum) every commit insert would queue behind this wait, so
+-- it is bounded at 2 s here instead of the migrator's PT_MIGRATE_LOCK_TIMEOUT.
+-- A timeout is 55P03: the batch rolls back and src/db/migrateRetry.ts retries
+-- it. The migrator's value is put back after the last lock below.
+SELECT set_config('pt.migrate_lock_timeout', current_setting('lock_timeout'), true);
+--> statement-breakpoint
+SET LOCAL lock_timeout = '2s';
+--> statement-breakpoint
 CREATE TABLE IF NOT EXISTS "volume_commit_uploads" (
 	"commit_id" text PRIMARY KEY NOT NULL,
 	"volume_id" text NOT NULL,
@@ -43,7 +53,12 @@ CREATE OR REPLACE FUNCTION vol_commit_uploaded(stats jsonb) RETURNS bigint LANGU
     0)
 $$;
 --> statement-breakpoint
-CREATE OR REPLACE FUNCTION volume_commit_uploads_apply() RETURNS trigger LANGUAGE plpgsql AS $$
+-- SECURITY DEFINER: the trigger writes volume_commit_uploads as its owner (the
+-- migrating role), so an application role with grants only on volume_commits
+-- (a regional database's per-table grants, docs/multi-region-db.md) can still
+-- save a commit; without it every such save would fail 42501.
+CREATE OR REPLACE FUNCTION volume_commit_uploads_apply() RETURNS trigger LANGUAGE plpgsql
+  SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
   u bigint := vol_commit_uploaded(NEW.stats);
 BEGIN
@@ -69,3 +84,5 @@ CREATE TRIGGER volume_commit_uploads_upd AFTER UPDATE OF stats, created_at, volu
   FOR EACH ROW WHEN (vol_commit_uploaded(OLD.stats) IS DISTINCT FROM vol_commit_uploaded(NEW.stats)
                      OR OLD.created_at IS DISTINCT FROM NEW.created_at OR OLD.volume_id IS DISTINCT FROM NEW.volume_id)
   EXECUTE FUNCTION volume_commit_uploads_apply();
+--> statement-breakpoint
+SELECT set_config('lock_timeout', current_setting('pt.migrate_lock_timeout'), true);
