@@ -22,6 +22,7 @@ type epoch struct {
 	commitID string
 	crash    bool          // switched without a guest freeze: publish after journal replay
 	replay   *Scratch      // the journal replay of a crash epoch, once done
+	live     bool          // a crash epoch whose guest kept running: its replay stays off the device
 	pause    time.Duration // how long the guest was frozen for it
 	sync     time.Duration // the guest sync before the freeze
 	// cut (unix ns): every guest change that completed before it is in

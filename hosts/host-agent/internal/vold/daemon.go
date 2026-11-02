@@ -799,6 +799,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		}
 		e.commitID = r.CommitID
 		e.crash = r.Crash
+		e.live = r.Crash && r.Live
 		e.firstWrite.Store(r.FirstWrite)
 		switch r.State {
 		case epActive:

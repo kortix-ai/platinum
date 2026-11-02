@@ -3,6 +3,7 @@
 package vold
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -270,12 +271,16 @@ func errNoFreeze(why string) error {
 // freezeSwitch takes a point-in-time epoch: with the guest frozen (a few ms
 // of paused writes), or, when the VM is down, at a write boundary.
 //
-// A running guest is never given a crash-consistent epoch. Committing one
-// replays its journal, and the replay is part of the base afterwards: the
-// device would then show the running guest a journal it never wrote (empty,
+// A guest that will not freeze fails the commit, which retries. Once that
+// has gone on for CrashFallbackAfter (and crashFallbackTries tries), the
+// commit takes a crash-consistent epoch of the running guest instead
+// (noFreeze): the device as it stands, which is what a power loss would
+// leave, so a wedged guest agent cannot hold off every save. The epoch's
+// journal replay is kept off the device the guest reads (shieldReplay): it
+// would otherwise show the running guest a journal it never wrote (empty,
 // recovery flag cleared), and a later crash epoch would replay nothing and
-// drop committed transactions. So a guest that will not freeze fails the
-// commit, which retries.
+// drop committed transactions. Every try still asks for the freeze first,
+// so the first one that answers ends the fallback.
 func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Duration, error) {
 	// A pause holds freezeMu while it waits for commitMu (AwaitFlushed); the
 	// pause already switched the epoch, so there is nothing to take here.
@@ -309,13 +314,13 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	}
 	g := m.guest()
 	if g == nil {
-		return nil, 0, errNoFreeze("no guest channel")
+		return m.noFreeze(errNoFreeze("no guest channel"))
 	}
 	if !m.hasCap(ctx, g) {
 		if m.activeClean(true) {
 			return nil, 0, nil
 		}
-		return nil, 0, errNoFreeze("the guest agent does not answer with the vol1 capability")
+		return m.noFreeze(errNoFreeze("the guest agent does not answer with the vol1 capability"))
 	}
 	// A guest that can sync one filesystem writes its dirty pages back
 	// first, without pausing anything. When that leaves the active epoch
@@ -340,6 +345,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 			}
 			log.Printf("[vold] %s guest sync: %v; freezing without it", m.key(), serr)
 		} else if m.activeClean(true) {
+			m.guestBack("synced")
 			m.deferSince = time.Time{}
 			m.cleanCut.Store(ts.UnixNano())
 			return nil, 0, nil
@@ -353,8 +359,9 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		if m.activeClean(true) {
 			return nil, 0, nil
 		}
-		return nil, 0, errNoFreeze(err.Error())
+		return m.noFreeze(errNoFreeze(err.Error()))
 	}
+	m.guestBack("froze")
 	// The freeze wrote back the guest's dirty pages, so only now does the
 	// active epoch say whether there is anything to commit.
 	tFrozen := time.Since(t0)
@@ -386,6 +393,140 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		e.sync = tSync
 	}
 	return e, pause, err
+}
+
+// noFreeze answers a commit of a running guest that did not freeze (err).
+// It fails the commit until the run of such commits has lasted
+// CrashFallbackAfter and crashFallbackTries tries; from then on it takes a
+// crash-consistent epoch of the guest as it runs: what reached the device
+// is saved, what is still in the guest's page cache is not (a power loss
+// loses the same). Only with a journal replayer: the epoch's image is only
+// a clean filesystem after its replay. An active epoch that holds nothing
+// but the copies the last shield made (onlyShield) is not committed again.
+// Callers hold commitMu and freezeMu.
+func (m *Mount) noFreeze(err error) (*epoch, time.Duration, error) {
+	now := time.Now()
+	if m.noFreezeSince.IsZero() {
+		m.noFreezeSince = now
+	}
+	m.noFreezeTries++
+	stuck := now.Sub(m.noFreezeSince)
+	if stuck < CrashFallbackAfter || m.noFreezeTries < crashFallbackTries || m.d.cfg.Journal == nil {
+		return nil, 0, err
+	}
+	ls := m.ls.Load()
+	if m.activeClean(true) || m.onlyShield(ls.active) {
+		return nil, 0, nil
+	}
+	e, serr := m.switchEpochAs(true, true)
+	if serr != nil || e == nil {
+		return e, 0, serr
+	}
+	log.Printf("[vold] %s commit %s: crash-consistent, without a freeze: the guest has not frozen for %s (%d tries; %v)",
+		m.key(), e.commitID, stuck.Round(time.Second), m.noFreezeTries, err)
+	return e, 0, nil
+}
+
+// guestBack ends a run of commits without a freeze: the guest answered
+// (how). Callers hold commitMu.
+func (m *Mount) guestBack(how string) {
+	if m.noFreezeSince.IsZero() {
+		return
+	}
+	log.Printf("[vold] %s the guest %s again after %s of commits without a freeze (%d tries): saving normally", m.key(), how,
+		time.Since(m.noFreezeSince).Round(time.Second), m.noFreezeTries)
+	m.noFreezeSince, m.noFreezeTries = time.Time{}, 0
+}
+
+// onlyShield reports whether epoch e holds nothing but the units the last
+// shieldReplay copied into it: no guest write has reached it.
+func (m *Mount) onlyShield(e *epoch) bool {
+	return e.firstWrite.Load() == 0 && m.shieldEp.Load() == int64(e.id)+1 && e.bm.setUnits.Load() <= m.shieldUnits.Load()
+}
+
+// shieldReplay keeps the journal replay of a live crash epoch e (sc) off
+// the device its running guest reads. The replay is the commit's image; the
+// guest must go on seeing the device it wrote, journal and recovery flag
+// included, or a later crash epoch would replay nothing. So each unit the
+// replay changed, unless a newer layer already holds it, is copied, as it
+// reads below the replay (pre), into the epoch right above e: the active
+// one, or a newer frozen one. Readers see the same bytes before and after,
+// and the copies go out with that epoch's commit, whose image is then again
+// the device as the guest has it. Guest writes are held off meanwhile
+// (wmu), so none lands between the check and the copy. Units the replay
+// left as they were need nothing. Callers hold commitMu.
+func (m *Mount) shieldReplay(ctx context.Context, e *epoch, sc *Scratch, pre ImageView) (int, error) {
+	type unit struct {
+		u int64
+		b []byte
+	}
+	var keep []unit
+	rb := make([]byte, UnitSize)
+	for _, u := range sc.Units() {
+		b := make([]byte, UnitSize)
+		if err := pre.ReadAt(ctx, b, u*UnitSize); err != nil {
+			return 0, err
+		}
+		if err := sc.readUnit(u, 0, rb); err != nil {
+			return 0, err
+		}
+		if !bytes.Equal(b, rb) {
+			keep = append(keep, unit{u, b})
+		}
+	}
+	if len(keep) == 0 {
+		return 0, nil
+	}
+	m.wmu.Lock()
+	defer m.wmu.Unlock()
+	m.lsMu.Lock()
+	defer m.lsMu.Unlock()
+	ls := m.ls.Load()
+	var above []*epoch // newest first
+	if ls.active != nil {
+		above = append(above, ls.active)
+	}
+	for _, f := range ls.frozen {
+		if f == e {
+			break
+		}
+		above = append(above, f)
+	}
+	if len(above) == 0 {
+		return 0, fmt.Errorf("no epoch above crash epoch %d to keep its replay off the device", e.id)
+	}
+	to := above[len(above)-1]
+	n := 0
+	for _, k := range keep {
+		held := false
+		for _, a := range above {
+			if a.bm.state(k.u) != unitNone || a.replay.Has(k.u) {
+				held = true
+				break
+			}
+		}
+		if held {
+			continue
+		}
+		if _, err := to.ovl.WriteAt(k.b, k.u*UnitSize); err != nil {
+			return n, fmt.Errorf("keep the replay of epoch %d off the device: %w", e.id, err)
+		}
+		to.bm.setWritten(k.u, k.u+1)
+		to.bm.bump(k.u/unitsPerBlock, k.u/unitsPerBlock) // what the write-behind stored of it is stale
+		if to == ls.active {
+			m.markFlushDirty(k.u/unitsPerBlock, k.u/unitsPerBlock)
+		}
+		n++
+	}
+	if n > 0 {
+		if m.shieldEp.Load() == int64(to.id)+1 {
+			m.shieldUnits.Add(int64(n))
+		} else {
+			m.shieldEp.Store(int64(to.id) + 1)
+			m.shieldUnits.Store(int64(n))
+		}
+	}
+	return n, nil
 }
 
 // freezeGuest freezes the guest's filesystem for hold. Callers hold freezeMu:
@@ -1382,16 +1523,26 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	base := m.ls.Load().base
 	if e.crash && e.replay == nil && m.d.cfg.Journal != nil {
 		enterStage(ctx, "replay")
-		// Only ever a VM that is down (freezeSwitch): the replay becomes part
-		// of the base once this commit lands.
+		// The replay becomes part of the base once this commit lands. A VM
+		// that is down reads none of it; a running guest's (e.live) is kept
+		// off its device by shieldReplay.
 		pin := &layerSet{frozen: []*epoch{e}, base: base}
-		sc, serr := NewScratch(view{ls: pin, br: commitReader{m}}, replayPath(m.dir, e.id), MaxReplayBytes)
+		pv := view{ls: pin, br: commitReader{m}}
+		sc, serr := NewScratch(pv, replayPath(m.dir, e.id), MaxReplayBytes)
 		if serr != nil {
 			return failIntent(fmt.Errorf("journal replay: %w", serr))
 		}
 		if rerr := safely(func() error { return m.d.cfg.Journal.Replay(ctx, sc, m.d.cfg.Helper) }); rerr != nil {
 			sc.Remove()
 			return failIntent(fmt.Errorf("journal replay: %w", rerr))
+		}
+		if e.live && sc.Len() > 0 {
+			n, serr := m.shieldReplay(ctx, e, sc, pv)
+			if serr != nil {
+				sc.Remove()
+				return failIntent(fmt.Errorf("journal replay: %w", serr))
+			}
+			log.Printf("[vold] %s commit %s: journal replay rewrote %d units; %d kept off the running guest's device", m.key(), e.commitID, sc.Len(), n)
 		}
 		if sc.Len() == 0 {
 			sc.Remove()

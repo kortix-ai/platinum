@@ -34,6 +34,9 @@ type epochRec struct {
 	State    string `json:"state"`
 	CommitID string `json:"commitId,omitempty"`
 	Crash    bool   `json:"crash,omitempty"`
+	// Live: a crash epoch of a guest that kept running (freezeSwitch's
+	// fallback). Its journal replay is kept off the device (shieldReplay).
+	Live bool `json:"live,omitempty"`
 	// FirstWrite (unix ns) is the epoch's first write, recorded when it is
 	// frozen: the age of the oldest unsaved write survives a restart.
 	FirstWrite int64 `json:"firstWrite,omitempty"`
@@ -284,6 +287,16 @@ type Mount struct {
 	// deferSince: when cadence commits started being put off for a guest
 	// writing hard (Policy.SyncBudgetMs). Under commitMu.
 	deferSince time.Time
+	// noFreezeSince / noFreezeTries: the run of commits whose guest did not
+	// freeze, from its first failure (crash fallback). Under commitMu.
+	noFreezeSince time.Time
+	noFreezeTries int
+	// shieldEp / shieldUnits: the epoch the last shieldReplay copied units
+	// into, and how many. Such an epoch holds no guest write until its
+	// firstWrite is set (onlyShield). shieldEp holds the epoch's id+1 (0:
+	// none).
+	shieldEp    atomic.Int64
+	shieldUnits atomic.Int64
 	// freezing: a commit's freeze holds the guest filesystem. The FLUSH the
 	// freeze itself sends is the commit's own write-back, already in the
 	// epoch it takes; it must not schedule the next commit.
@@ -849,7 +862,11 @@ func (m *Mount) punch(u0, u1 int64) error {
 
 // switchEpoch freezes the active epoch and opens a new one, with writes
 // excluded. It returns the frozen epoch, or nil when nothing was written.
-func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
+func (m *Mount) switchEpoch(crash bool) (*epoch, error) { return m.switchEpochAs(crash, false) }
+
+// switchEpochAs is switchEpoch; live marks a crash epoch of a guest that is
+// still running (see epoch.live).
+func (m *Mount) switchEpochAs(crash, live bool) (*epoch, error) {
 	t0 := time.Now()
 	// The records the image can hold copies of. Every caller has the guest
 	// frozen or not writing here, and a record goes in before its copy is
@@ -878,6 +895,7 @@ func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
 	frozen := cur.active
 	frozen.commitID = NewID("vc")
 	frozen.crash = crash
+	frozen.live = crash && live
 	frozen.adopt, frozen.adoptTaken = adopt, true
 	m.stMu.Lock()
 	for i := range m.st.Epochs {
@@ -885,6 +903,7 @@ func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
 			m.st.Epochs[i].State = epFrozen
 			m.st.Epochs[i].CommitID = frozen.commitID
 			m.st.Epochs[i].Crash = crash
+			m.st.Epochs[i].Live = frozen.live
 			m.st.Epochs[i].FirstWrite = frozen.firstWrite.Load()
 		}
 	}
