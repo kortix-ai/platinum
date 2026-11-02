@@ -9,7 +9,8 @@
 import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { inOrder } from '../db/pipeline';
-import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
+import { hostCommands, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
+import { notifyCommand, notifySandbox } from '../sandboxEvents';
 import { cfgNumber, K } from '../config';
 import { enqueueHostCommand, mergeVisibilityTimeoutS } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
@@ -166,7 +167,18 @@ export type SubmitArgs = {
    * refuse (the transaction then rolls back having written nothing).
    */
   authorize?: { read: (tx: Tx) => any; decide: (rows: any[]) => Partial<Omit<SubmitArgs, 'authorize'>> };
+  /**
+   * The volume.commit host commands this commit answers, and the result the
+   * host would complete them with (vold's CommitResult for a fast-forward).
+   * They are finished in the commit's own transaction when it lands on the
+   * head (finishCommands); the host's later completion is then a duplicate.
+   */
+  finish?: CommitFinish;
 };
+
+/** SubmitArgs.finish. */
+export type CommitFinish = { ids: string[]; result: Record<string, unknown> };
+type HostCommandRow = typeof hostCommands.$inferSelect;
 
 /**
  * A root volume (some sandbox boots from it: a mount at "/" that has not
@@ -242,7 +254,52 @@ export function removedCopiesOf(stats: unknown): Array<{ path: string; vid: stri
   return out;
 }
 
-export type SubmitResult = { outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string };
+export type SubmitResult = {
+  outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string;
+  /** The commands of SubmitArgs.finish that are finished with this commit as their answer. */
+  commandsFinished?: string[];
+};
+
+/**
+ * Whether a host's planned completion is this commit's answer: only a
+ * commit on the head ends the host's command at the head CAS. A queued one
+ * still waits for its merge on the host, and a noop is answered with the
+ * mount's previous commit, so either is completed by the host as before.
+ */
+function finishAnswers(f: CommitFinish, commitId: string): boolean {
+  const r = f.result;
+  return r.commitId === commitId && r.outcome === 'fast' && r.headCommitId === commitId && !r.mergeJobId;
+}
+
+/**
+ * Finish the host's volume.commit commands for this commit, as the host's
+ * completion would (api/hosts.ts commands/complete: status, result,
+ * finished_at, attempts + 1). Only this host's open commands for this mount:
+ * a command already finished (completed, failed by a reaper, finished by an
+ * earlier try of this commit) is left as it is, first write wins.
+ */
+function finishCommands(tx: Tx, args: SubmitArgs, f: CommitFinish): Promise<HostCommandRow[]> {
+  return tx.update(hostCommands).set({
+    status: 'done', result: f.result, finishedAt: new Date(), attempts: sql`${hostCommands.attempts} + 1`,
+  }).where(and(
+    inArray(hostCommands.id, f.ids), eq(hostCommands.hostId, args.hostId!), eq(hostCommands.op, 'volume.commit'),
+    sql`${hostCommands.payload}->>'mountId' = ${args.mountId!}`, isNull(hostCommands.finishedAt),
+  )).returning();
+}
+
+/**
+ * A retry of a commit already on the head: its commands were finished with
+ * it by the try that landed (or are finished now). Named back to the host,
+ * so it answers them with the result recorded, not a second one.
+ */
+async function finishedWith(tx: Tx, args: SubmitArgs, f: CommitFinish): Promise<{ rows: HostCommandRow[]; ids: string[] }> {
+  const rows = await finishCommands(tx, args, f);
+  const done = await tx.select({ id: hostCommands.id }).from(hostCommands).where(and(
+    inArray(hostCommands.id, f.ids), eq(hostCommands.hostId, args.hostId!), eq(hostCommands.op, 'volume.commit'),
+    eq(hostCommands.status, 'done'), sql`${hostCommands.result}->>'commitId' = ${args.commitId}`,
+  ));
+  return { rows, ids: [...new Set([...rows.map((r) => r.id), ...done.map((r: { id: string }) => r.id)])] };
+}
 
 /** How far givenBase follows a mount's chain of side commits down to the head commit under it. */
 const GIVEN_CHAIN_MAX = 64;
@@ -557,8 +614,13 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
   let foreignOnly = false;
   let unchanged = false;
   let queuedUnsettled = false; // the side commit's job was queued to run
+  // The host commands this commit finished (SubmitArgs.finish), for their
+  // waiters once it commits.
+  let finishedRows: HostCommandRow[] = [];
+  let finishedIds: string[] = [];
   const result: SubmitResult = await db.transaction(async (tx: Tx) => {
     clamped = null; droppedCopies = 0; queuedUnsettled = false; // a retried transaction decides again
+    finishedRows = []; finishedIds = [];
     // NO KEY UPDATE, not UPDATE: it still serializes every head mover, but
     // not the FK KEY SHARE each insert of a volume's child row takes. Under
     // FOR UPDATE a transaction holding this commit's mount row and then
@@ -604,7 +666,11 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (!vol || vol.driver !== 'vold') throw new VolConflict(404, 'volume_not_found', 'volume not found');
     if (prior) {
       if (prior.volumeId !== vol.id) throw new VolConflict(409, 'conflict', 'commit id belongs to another volume');
-      if (prior.onHead) return { outcome: 'fast', headCommitId: vol.headCommitId!, seq: Number(prior.seq), commitId: prior.id };
+      if (prior.onHead) {
+        const f = args.finish;
+        if (f && args.hostId && args.mountId && finishAnswers(f, prior.id)) ({ rows: finishedRows, ids: finishedIds } = await finishedWith(tx, args, f));
+        return { outcome: 'fast', headCommitId: vol.headCommitId!, seq: Number(prior.seq), commitId: prior.id };
+      }
       const [job] = await tx.select().from(volumeMergeJobs).where(eq(volumeMergeJobs.sideCommitId, prior.id)).limit(1);
       queuedUnsettled = job?.state !== 'done';
       return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id };
@@ -702,6 +768,12 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
         lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(vol.id, seq, pending.length > 0),
       }).where(eq(volumes.id, vol.id)));
       out = { outcome: 'fast', headCommitId: args.commitId, seq, commitId: args.commitId };
+      // The host's commands for this commit end with it: their waiters (the
+      // API commit route) hear at this commit, not a host round later.
+      const f = args.finish;
+      if (f && args.hostId && args.mountId && finishAnswers(f, args.commitId)) {
+        writes.push(finishCommands(tx, args, f).then((rows) => { finishedRows = rows; finishedIds = rows.map((r) => r.id); }));
+      }
     } else {
       const jobId = newMergeJobId();
       // Settled on the head as it stands only when that head holds every
@@ -756,6 +828,13 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     await Promise.all(writes);
     return out;
   });
+  // Committed: wake whatever waits on those commands, as their completion
+  // would have (api/hosts.ts notifyCommand, notifySandbox).
+  for (const row of finishedRows) {
+    notifyCommand(row.id, row);
+    if (row.sandboxId) notifySandbox(row.sandboxId);
+  }
+  if (finishedIds.length) result.commandsFinished = finishedIds;
   if (written) void writeCommitJson(written);
   const clampedBase = clamped as { declared: string; used: string } | null;
   if (clampedBase) alertClampedBase(args, clampedBase);

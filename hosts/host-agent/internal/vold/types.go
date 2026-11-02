@@ -306,6 +306,11 @@ type CommitResult struct {
 	// HeadRef is the head a merge wait saw land (the derived image for a
 	// sub_path mount), so a pull can open it without asking again.
 	HeadRef *CommitRef `json:"headRef,omitempty"`
+	// Finished: the host commands (CommitOpts.CommandID) the control plane
+	// finished with this result at the head CAS (CommitReq.Command). Like
+	// Ref, between vold and host-agent only: the agent clears it before it
+	// completes the command, so its completion carries what was recorded.
+	Finished []string `json:"finished,omitempty"`
 }
 
 // CommitStats is the `stats` object sent with a commit.
@@ -404,6 +409,18 @@ type CommitReq struct {
 	// only as a fast-forward of a single-writer mount; anything else is
 	// refused with index_required and the mount indexes inline again.
 	IndexPending bool `json:"indexPending,omitempty"`
+	// Command: the volume.commit host commands this commit answers, and the
+	// result each would be completed with if the commit lands on the head.
+	// The control plane finishes them in the head CAS's transaction and
+	// names them in CommitResp.CommandsFinished; one that does not know the
+	// field ignores it, and the host completes them as before.
+	Command *CommitCommand `json:"command,omitempty"`
+}
+
+// CommitCommand is CommitReq.Command.
+type CommitCommand struct {
+	IDs    []string     `json:"ids"`
+	Result CommitResult `json:"result"`
 }
 
 // IndexReport is the file index of a commit accepted without one
@@ -428,6 +445,9 @@ type CommitResp struct {
 	HeadCommitID string `json:"headCommitId"`
 	Seq          *int64 `json:"seq,omitempty"`
 	MergeJobID   string `json:"mergeJobId,omitempty"`
+	// CommandsFinished: the ids of CommitReq.Command finished with this
+	// commit as their answer (CommitReq.Command's result).
+	CommandsFinished []string `json:"commandsFinished,omitempty"`
 }
 
 type HeadResp struct {

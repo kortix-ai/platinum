@@ -82,6 +82,8 @@ const IntentBody = z.object({
   // The mount generation the host holds: a root volume's commits are fenced on it.
   generation: z.number().int().positive().nullish(),
 });
+/** The largest command result a submit may carry (a fast commit's is ~200 bytes). */
+const COMMAND_RESULT_MAX = 16 * 1024;
 const CommitBody = IntentBody.extend({
   intentId: z.string().max(64).nullish(), subPath: z.string().max(4096).optional(),
   // indexSha '' with indexPending: the commit comes without its file index
@@ -108,7 +110,24 @@ const CommitBody = IntentBody.extend({
   // The commit's file index is its base's (vold IndexResult.Unchanged): only
   // filesystem metadata moved, and a merge of it would change nothing.
   unchanged: z.boolean().optional(),
+  // The volume.commit commands this commit answers, and the result the host
+  // would complete them with: finished with the commit when it lands on the
+  // head (submitCommit finish), named back in commandsFinished. A control
+  // plane without this drops the field, and the host completes them itself.
+  // One this control plane cannot take is dropped the same way (commandOf),
+  // never a reason to refuse the commit.
+  command: z.unknown().optional(),
 });
+const CommandBody = z.object({
+  ids: z.array(z.string().min(1).max(64)).min(1).max(16),
+  result: z.record(z.unknown()).refine((r) => JSON.stringify(r).length <= COMMAND_RESULT_MAX, 'command result too large'),
+});
+/** CommitBody.command, when it is one this control plane takes. */
+function commandOf(raw: unknown): z.infer<typeof CommandBody> | undefined {
+  if (raw == null) return undefined;
+  const c = CommandBody.safeParse(raw);
+  return c.success ? c.data : undefined;
+}
 const ReportBody = z.object({
   // lost: the host restarted and dropped the mount's uncommitted data.
   // failed: the guest could not mount it (code says why, e.g. template_lacks_volume_support).
@@ -211,13 +230,14 @@ async function replicaSubmitCommit(hostId: string, b: z.infer<typeof CommitBody>
     authorKind: 'system', authorId: a.replica.id, sideKind: 'side',
     meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
     pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
-    generation: b.generation ?? null, foreignOnly: b.foreignOnly === true,
+    generation: b.generation ?? null, foreignOnly: b.foreignOnly === true, finish: commandOf(b.command),
   }), SUBMIT_RETRY);
   await db.update(volumeNodeReplicas).set({ lastCommitId: b.commitId, hbAt: new Date(), updatedAt: new Date() })
     .where(and(eq(volumeNodeReplicas.id, a.replica.id), eq(volumeNodeReplicas.epoch, a.replica.epoch)));
   const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
   if (r.seq !== undefined) body.seq = r.seq;
   if (r.mergeJobId) body.mergeJobId = r.mergeJobId;
+  if (r.commandsFinished?.length) body.commandsFinished = r.commandsFinished;
   return ok(body);
 }
 
@@ -463,7 +483,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
         } : undefined,
         meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
         pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
-        generation: b.generation ?? null,
+        generation: b.generation ?? null, finish: mountId ? commandOf(b.command) : undefined,
       }), SUBMIT_RETRY));
     } catch (e) {
       if (e instanceof SubmitRefused) return e.reply ?? await denyMount(hostId, b.volumeId, mountId, 'this host does not own that mount or volume');
@@ -472,6 +492,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
     if (r.mergeJobId) body.mergeJobId = r.mergeJobId;
+    if (r.commandsFinished?.length) body.commandsFinished = r.commandsFinished;
     return ok(body);
   } catch (e) { return fail(e); }
 }
