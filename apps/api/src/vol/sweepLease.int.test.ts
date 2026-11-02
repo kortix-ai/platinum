@@ -247,7 +247,7 @@ dbTest('an admin one-org run waits for the sweep lease, and one at its own clock
     // While a run holds the lease: refused.
     await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
     await pg`INSERT INTO leader_lease (scope, holder, acquired_at, renewed_at, expires_at) VALUES ('vol-block-sweep', 'the-real-run', now(), now(), now() + interval '1 hour')`;
-    const busy = await gcRun({ org_id: org, retention: false });
+    const busy = await gcRun({ org_id: org, retention: false, wait: true });
     expect(busy.status).toBe(409);
     expect((await pg`SELECT holder FROM leader_lease WHERE scope = 'vol-block-sweep'`)[0]?.holder).toBe('the-real-run');
     await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
@@ -256,7 +256,7 @@ dbTest('an admin one-org run waits for the sweep lease, and one at its own clock
     const before = await row();
     const bill = await swept();
     store.set(ok('blocks', sha('garbage')), new Uint8Array(100));
-    const res = await gcRun({ org_id: org, retention: false, now_ms: Date.now() + 5 * 86_400_000 });
+    const res = await gcRun({ org_id: org, retention: false, wait: true, now_ms: Date.now() + 5 * 86_400_000 });
     expect(res.status).toBe(200);
     const out = await res.json() as { sweeps: Array<{ ran: boolean; reason?: string }> };
     expect(out.sweeps[0]!.reason).toBeUndefined();
@@ -270,13 +270,60 @@ dbTest('an admin one-org run waits for the sweep lease, and one at its own clock
 
     // Before the real run's clock: the row would read as ahead of it and be
     // discarded. Detached too, so the row and the bill stay.
-    const past = await gcRun({ org_id: org, retention: false, now_ms: real.now - 86_400_000 });
+    const past = await gcRun({ org_id: org, retention: false, wait: true, now_ms: real.now - 86_400_000 });
     expect(past.status).toBe(200);
     expect(((await past.json()) as { sweeps: Array<{ reason?: string }> }).sweeps[0]!.reason).toBeUndefined();
     expect(await row()).toEqual(before);
     expect(await swept()).toEqual(bill);
   } finally {
     await pg`DELETE FROM region_state WHERE key = ${key}`;
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+  }
+}, 60_000);
+
+// The sweep takes minutes on a big org: the endpoint answers 202 with a run
+// id at once and the run is polled. It holds the same lease as the daily run
+// and the platinum-vol-sweep unit, so none of them runs beside it.
+dbTest('an admin gc run answers 202 with an id, is polled to done, and never runs beside another sweep', async () => {
+  const { adminRoute } = await import('../api/admin');
+  const { resetBlockSweepStopForTests, setSweepLeaseForTests } = await import('./gc');
+  resetBlockSweepStopForTests();
+  setSweepLeaseForTests({ leaseS: 900, tickMs: 60_000 });
+  const app = new Hono<{ Variables: { auth: any } }>();
+  app.use('*', async (c, next) => { c.set('auth', { role: 'admin', orgId: org, userId: 'usr_sweeplease', apiKeyId: 'key_sweeplease' }); await next(); });
+  app.route('/a', adminRoute);
+  const post = (body: object) => app.request('/a/vol/gc/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  try {
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+    let release!: () => void;
+    hangList = new Promise<void>((r) => { release = r; });
+    const res = await post({ org_id: org, retention: false });
+    expect(res.status).toBe(202);
+    const { run_id } = await res.json() as { run_id: string };
+    expect(run_id).toMatch(/^gcr_/);
+    // Running: the lease is held, so a second run and the daily run are refused.
+    expect((await post({ org_id: org, retention: false })).status).toBe(409);
+    expect((await post({ retention: false })).status).toBe(409);
+    const mid = await app.request(`/a/vol/gc/run/${run_id}`);
+    expect(mid.status).toBe(202);
+    expect(((await mid.json()) as { state: string }).state).toBe('running');
+    release();
+    hangList = null;
+    let st: any;
+    for (let i = 0; i < 400; i++) {
+      const r = await app.request(`/a/vol/gc/run/${run_id}`);
+      st = await r.json();
+      if (st.state !== 'running') break;
+      await Bun.sleep(100);
+    }
+    expect(st.state).toBe('done');
+    expect(st.sweeps[0].ran).toBe(true);
+    expect(await pg`SELECT holder FROM leader_lease WHERE scope = 'vol-block-sweep'`).toHaveLength(0);
+    expect((await app.request('/a/vol/gc/run/gcr_nope')).status).toBe(404);
+  } finally {
+    hangList = null;
+    await pg`DELETE FROM region_state WHERE key LIKE 'vol.gc.admin_run.%'`;
+    await pg`DELETE FROM region_state WHERE key = ${`vol.gc.block_sweep.org.${org}`}`;
     await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
   }
 }, 60_000);

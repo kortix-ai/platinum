@@ -1641,15 +1641,92 @@ export function blockSweepOutOfProcess(unit = VOL_SWEEP_UNIT): boolean {
  * one-org run is how a paused sweep is looked at).
  */
 export async function sweepOrgHoldingLease(org: string, opts: { dryRun?: boolean; now?: number } = {}): Promise<OrgSweepResult | null> {
+  const run = await acquireOrgSweep(org, opts);
+  return run ? run() : null;
+}
+
+/**
+ * Takes the sweep lease for one org's on-demand run now and returns the run
+ * (which releases the lease when it ends), or null while another run holds
+ * it. Split from sweepOrgHoldingLease so the admin endpoint can answer 409
+ * before it goes asynchronous (startAdminGc).
+ */
+async function acquireOrgSweep(org: string, opts: { dryRun?: boolean; now?: number } = {}): Promise<(() => Promise<OrgSweepResult>) | null> {
   const holder = `vol-sweep-admin-${hostname()}-${process.pid}-${randomBytes(4).toString('hex')}`;
   if (!(await leaseRequest(holder).catch(() => false))) return null;
   const lease = leaseKeeper(holder, undefined, false);
-  try {
-    return await sweepOrg(org, { dryRun: opts.dryRun, now: opts.now, alive: lease.alive, detached: opts.now !== undefined });
-  } finally {
-    lease.stop();
-    await rawSql`DELETE FROM leader_lease WHERE scope = ${SWEEP_SCOPE} AND holder = ${holder}`.catch(() => {});
+  return async () => {
+    try {
+      return await sweepOrg(org, { dryRun: opts.dryRun, now: opts.now, alive: lease.alive, detached: opts.now !== undefined });
+    } finally {
+      lease.stop();
+      await rawSql`DELETE FROM leader_lease WHERE scope = ${SWEEP_SCOPE} AND holder = ${holder}`.catch(() => {});
+    }
+  };
+}
+
+// ── admin GC runs: answered at once, polled by id ─────────────────────────
+// A 175k-object org's sweep takes minutes (prod rig 2026-11-01: 680 s), longer
+// than a client waits. The admin endpoint starts the run and returns its id;
+// the run's record is in region_state, so any control plane answers the poll.
+
+export const adminGcRunKey = (id: string) => `vol.gc.admin_run.${id}`;
+export type AdminGcRun = {
+  id: string; state: 'running' | 'done' | 'failed'; org: string | null; dry_run: boolean; retention: boolean;
+  started_at: string; finished_at?: string; retained?: unknown; sweeps?: OrgSweepResult[]; error?: string;
+};
+const ADMIN_RUN_KEEP_MS = 7 * 24 * HOUR;
+/** Runs this process is executing: a second admin run waits for the first. */
+const adminRunsLive = new Set<string>();
+
+async function writeAdminRun(run: AdminGcRun): Promise<void> {
+  const key = adminGcRunKey(run.id);
+  await db.insert(regionState).values({ key, value: run, updatedBy: hostname() })
+    .onConflictDoUpdate({ target: regionState.key, set: { value: run, updatedBy: hostname(), updatedAt: new Date() } });
+}
+
+/**
+ * Starts retention (unless dry) and the block sweep for one org, or for every
+ * org, in the background. One org takes the sweep lease before returning, so
+ * a run beside the real sweep (or the platinum-vol-sweep unit) is refused,
+ * not started: null. A sweep of every org takes the lease inside
+ * runBlockSweep, as the daily run does, and finds it held the same way.
+ */
+export async function startAdminGc(opts: { org?: string; retention: boolean; dryRun: boolean; now?: number }): Promise<AdminGcRun | null> {
+  if (adminRunsLive.size) return null;
+  const run: AdminGcRun = { id: `gcr_${randomBytes(8).toString('hex')}`, state: 'running', org: opts.org ?? null, dry_run: opts.dryRun, retention: opts.retention, started_at: new Date().toISOString() };
+  const go = opts.org ? await acquireOrgSweep(opts.org, { dryRun: opts.dryRun, now: opts.now }) : null;
+  if (opts.org && !go) return null;
+  adminRunsLive.add(run.id);
+  try { await writeAdminRun(run); } catch (e) { adminRunsLive.delete(run.id); await go?.().catch(() => {}); throw e; }
+  void (async () => {
+    try {
+      const retained = opts.retention && !opts.dryRun ? await runRetention(opts.now ?? Date.now()) : null;
+      const sweeps = go ? [await go()] : await runBlockSweep({ dryRun: opts.dryRun });
+      await writeAdminRun({ ...run, state: 'done', finished_at: new Date().toISOString(), retained, sweeps });
+    } catch (e: any) {
+      console.error(`[vol-gc] admin run ${run.id} failed: ${e?.message ?? e}`);
+      await writeAdminRun({ ...run, state: 'failed', finished_at: new Date().toISOString(), error: String(e?.message ?? e).slice(0, 500) }).catch(() => {});
+    } finally {
+      adminRunsLive.delete(run.id);
+      await rawSql`DELETE FROM region_state WHERE key LIKE 'vol.gc.admin_run.%' AND updated_at < ${new Date(Date.now() - ADMIN_RUN_KEEP_MS).toISOString()}::timestamptz`.catch(() => {});
+    }
+  })();
+  return run;
+}
+
+/** A run's record plus, for one org, how many shards its sweep has finished (the sweep's own progress row). */
+export async function adminGcStatus(id: string): Promise<(AdminGcRun & { updated_at: string; progress: { shards_done: number; shards: number } | null }) | null> {
+  const [row] = await db.select().from(regionState).where(eq(regionState.key, adminGcRunKey(id))).limit(1);
+  if (!row) return null;
+  const run = row.value as AdminGcRun;
+  let progress: { shards_done: number; shards: number } | null = null;
+  if (run.org && run.state === 'running') {
+    const [p] = await db.select().from(regionState).where(eq(regionState.key, sweepProgressKey(run.org))).limit(1);
+    const v = p?.value as { done?: number[]; shards?: number } | undefined;
+    if (v?.done) progress = { shards_done: v.done.length, shards: v.shards ?? 0 };
   }
+  return { ...run, updated_at: new Date(row.updatedAt).toISOString(), progress };
 }
 
 /** One run of the block sweep if one is due (region_state), else nothing. */

@@ -145,6 +145,8 @@ export type SweepOpts = {
   shardsPerPass?: number;
   /** Shards listed and swept at once within a pass. */
   shardParallel?: number;
+  /** Kinds of one shard listed and swept at once (default 3). */
+  kindParallel?: number;
   /** Bound on the parsed map cache, in block shas held. */
   mapCacheShas?: number;
   parallel?: number;
@@ -1209,51 +1211,58 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           counters.quarantined++;
         };
         const drain = async <T>(items: T[], fn: (x: T) => Promise<void>) => { if (items.length) { alive(); await eachLimit(items, par, fn); } };
-        for (const kind of kinds) {
+        // Kinds are separate key prefixes with no state between them but the
+        // sizes (merged below in kind order) and the pack list, so a shard's
+        // kinds run side by side: each kind's list, quarantine and trash
+        // pass is the serial one, only the round trips overlap.
+        const sizesOf = new Map<ObjKind, Map<string, number>>();
+        const gonepacks: string[] = [];
+        await eachLimit(kinds, opts.kindParallel ?? 3, async (kind) => {
+          const ks = new Map<string, number>();
+          sizesOf.set(kind, ks);
           let page: Array<{ key: string; kind: ObjKind; sha: string; mtimeMs: number }> = [];
           for await (const o of io.listObjects(kind, shard)) {
             const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
             // A listing with few candidates drains rarely: progress, a page at a time.
             if (++counters.listed % 1000 === 0) alive();
             // A locator shares its segment's sha: billed beside it, not over it.
-            sizes.set(sha, kind === 'locs' ? (sizes.get(sha) ?? 0) + o.size : o.size);
+            ks.set(sha, kind === 'locs' ? (ks.get(sha) ?? 0) + o.size : o.size);
             if (!candidate(o, sha) || opts.dryRun) continue;
             page.push({ key: o.key, kind, sha, mtimeMs: o.mtimeMs });
             if (page.length >= 1000) { await drain(page, quarantine); page = []; }
           }
           await drain(page, quarantine);
-        }
-        if (!opts.dryRun) {
-          const gonepacks: string[] = [];
-          for (const kind of kinds) {
-            const handle = async (o: SweepListed) => {
-              const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
-              // What this pass moved to the trash sits there a full window
-              // whatever the clocks say.
-              const act = justQuarantined.has(o.key) && !live.has(sha) ? 'keep' : trashAction({ sha, mtimeMs: o.mtimeMs }, live, now, opts.trashMs);
-              if (act === 'keep') return;
-              if (act === 'restore') {
-                const orig = io.objKey(kind, sha);
-                if (!(await io.stat(orig))) await io.copy(o.key, orig);
-                await io.del(o.key);
-                counters.trashRestored++;
-                return;
-              }
+          if (opts.dryRun) return;
+          const handle = async (o: SweepListed) => {
+            const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
+            // What this pass moved to the trash sits there a full window
+            // whatever the clocks say.
+            const act = justQuarantined.has(o.key) && !live.has(sha) ? 'keep' : trashAction({ sha, mtimeMs: o.mtimeMs }, live, now, opts.trashMs);
+            if (act === 'keep') return;
+            if (act === 'restore') {
+              const orig = io.objKey(kind, sha);
+              if (!(await io.stat(orig))) await io.copy(o.key, orig);
               await io.del(o.key);
-              counters.trashDeleted++;
-              if (kind === 'packs') gonepacks.push(sha);
-            };
-            let page: SweepListed[] = [];
-            for await (const o of io.listTrash(kind, shard)) {
-              page.push(o);
-              if (page.length >= 1000) { await drain(page, handle); page = []; }
+              counters.trashRestored++;
+              return;
             }
-            await drain(page, handle);
+            await io.del(o.key);
+            counters.trashDeleted++;
+            if (kind === 'packs') gonepacks.push(sha);
+          };
+          let tpage: SweepListed[] = [];
+          for await (const o of io.listTrash(kind, shard)) {
+            tpage.push(o);
+            if (tpage.length >= 1000) { await drain(tpage, handle); tpage = []; }
           }
-          // The catalog must not send a writer to a pack that is gone (a
-          // writer that finds one gone also drops its rows).
-          if (gonepacks.length && io.forgetPacks) await io.forgetPacks(gonePacksOnce(gonepacks));
+          await drain(tpage, handle);
+        });
+        for (const kind of kinds) {
+          for (const [sha, size] of sizesOf.get(kind) ?? []) sizes.set(sha, kind === 'locs' ? (sizes.get(sha) ?? 0) + size : size);
         }
+        // The catalog must not send a writer to a pack that is gone (a
+        // writer that finds one gone also drops its rows).
+        if (!opts.dryRun && gonepacks.length && io.forgetPacks) await io.forgetPacks(gonePacksOnce(gonepacks));
         // Billed bytes: each distinct live object's stored size, charged to the
         // volume that owns it (above).
         for (const [sha, size] of sizes) {
