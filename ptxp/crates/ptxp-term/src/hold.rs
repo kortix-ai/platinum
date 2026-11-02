@@ -552,7 +552,6 @@ fn restored_base(old_total: u64) -> u64 {
     ((old_total >> 40) + 1) << 40
 }
 
-/// The line between the old screen and the new shell.
 /// Process group leader `pg` has a child in its own group: something runs
 /// in front under it.
 fn runs_in_group(pg: libc::pid_t) -> bool {
@@ -574,6 +573,7 @@ fn is_shell(name: &str) -> bool {
     matches!(name, "zsh" | "bash" | "sh" | "dash" | "fish" | "ksh" | "mksh" | "tcsh" | "csh" | "nu" | "xonsh" | "elvish")
 }
 
+/// The line between the old screen and the new shell.
 fn restart_note(r: &record::Record, machine: Option<&str>, same_boot: bool, cwd: &str) -> Vec<u8> {
     let who = machine.unwrap_or("this machine");
     let what = if same_boot { "this session's holder stopped".to_string() } else { format!("{who} restarted") };
@@ -1623,10 +1623,8 @@ mod tests {
         // A program in front gets everything as typed.
         sv.front = Some(false);
         assert_eq!(sv.typed(b"\x1b[<35;1;1M".to_vec()), b"\x1b[<35;1;1M");
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
+        // Not closed here: the fds are left to the process (closing them while
+        // other tests run in parallel can close one of theirs).
     }
 
     /// A ring trimmed past its limit starts at the next sequence (or
@@ -1693,10 +1691,8 @@ mod tests {
         // SAFETY: a valid buffer.
         let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), buf.len()) };
         assert_eq!(&buf[..n as usize], b"abc");
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
+        // Not closed here: the fds are left to the process (closing them while
+        // other tests run in parallel can close one of theirs).
     }
 
     /// START names the stream's end and the modes where the window resumes.

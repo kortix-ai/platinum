@@ -422,6 +422,7 @@ pub(crate) async fn run_timed_gated<R: Remote>(
         filter_at: None,
         local_quiet: false,
         trusted: false,
+        strip: Default::default(),
         catchup: None,
         stdin_ended: false,
         slow_at: Some(tokio::time::Instant::from_std(t0) + SLOW),
@@ -517,6 +518,8 @@ struct Session<'a, R: Remote> {
     /// lets its terminal report mouse, focus or theme, and drops what it
     /// sends anyway: fail closed.
     trusted: bool,
+    /// Without it, the output's reporting modes never reach the terminal.
+    strip: crate::modes::ReportStrip,
     /// A reconnect's replay: what it asked the terminal is stripped, for this
     /// many more bytes of the stream.
     catchup: Option<(crate::modes::Queries, u64)>,
@@ -1232,11 +1235,19 @@ impl<R: Remote> Session<'_, R> {
                 $self.filter.clear();
                 $self.filter_at = None;
                 $self.trusted = reveal.modes().is_some();
+                $self.strip = Default::default();
                 match reveal.modes() {
                     Some(st) => $self.sync_local(st),
                     None if $self.local_quiet => {
+                        // The terminal back in the tracked modes, reporting
+                        // ones excepted: no holder vouches for them.
                         let st = $self.modes.state.clone();
-                        $self.sync_local(st);
+                        let b = $self.local_state().to(&st.quiet());
+                        if !b.is_empty() && $self.term.tty {
+                            $self.term.out.write(&b);
+                        }
+                        $self.modes = crate::modes::Modes::new(st);
+                        $self.local_quiet = true;
                     }
                     None => {}
                 }
@@ -1317,7 +1328,12 @@ impl<R: Remote> Session<'_, R> {
                             }
                             let was = self.modes.state.clone();
                             self.modes.observe(&o);
-                            self.term.out.write(&o);
+                            if self.trusted {
+                                self.term.out.write(&o);
+                            } else {
+                                let shown = self.strip.strip(&o);
+                                self.term.out.write(&shown);
+                            }
                             let changed = was.reports() != self.modes.state.reports() || was.mouse != self.modes.state.mouse;
                             self.keep_untrusted_quiet(&o, changed);
                             tail.extend_from_slice(&o);
