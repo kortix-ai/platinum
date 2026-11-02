@@ -68,8 +68,8 @@ type volNSStep struct {
 type volNSFolder struct {
 	vid   string
 	known bool
-	// logMade: the drive change log made it (not yet in a commit of this
-	// mount's that its index shows).
+	// logMade: a sync or the drive change log made it (not yet in a
+	// commit of this mount's that its index shows).
 	logMade bool
 }
 
@@ -194,15 +194,15 @@ func volLogFolderSeen(v, base string) bool {
 }
 
 // volLogFolderOf is the version of the folder the guest holds at p, when
-// this mount knows it by its inode: the one the log made there (logMade:
-// vold's log-applied record of it), or the mount's commit's (mIdx), while
-// the guest still has that same folder. A folder the guest made itself, or
-// made again, is neither.
-func volLogFolderOf(ctx context.Context, logMade map[string]vold.AdoptEntry, mIdx *volimg.Index, p string, local volLocal) volNSFolder {
+// this mount knows it by its inode: the one a sync or the log made there
+// and no commit has indexed yet (copied: vold's records of it), or the
+// mount's commit's (mIdx), while the guest still has that same folder. A
+// folder the guest made itself, or made again, is neither.
+func volLogFolderOf(ctx context.Context, copied map[string]vold.AdoptEntry, mIdx *volimg.Index, p string, local volLocal) volNSFolder {
 	if !local.exists || !local.isDir || local.isLink || local.ino == 0 {
 		return volNSFolder{}
 	}
-	if r, ok := logMade[p]; ok && r.Dir && !r.Gone && r.Ino == local.ino {
+	if r, ok := copied[p]; ok && r.Dir && !r.Gone && r.Ino == local.ino {
 		return volNSFolder{vid: r.Vid, known: true, logMade: true}
 	}
 	e, ok, err := mIdx.Lookup(ctx, p)
@@ -408,16 +408,24 @@ func (a *volLogApplier) stepNS(ctx context.Context, s volLogStep) error {
 	}
 	synced, _ := volSynced.LoadOrStore(a.mountID, map[string]volSyncedFile{})
 	done := synced.(map[string]volSyncedFile)
-	logMade := map[string]vold.AdoptEntry{}
+	// Folders a sync or the log made that no commit has indexed yet: the
+	// unsettled adoption records (kept until a commit settles them), and
+	// the log's own records of the last minute (they may be newer).
+	copied := map[string]vold.AdoptEntry{}
+	if recs, err := a.c.AdoptedFolders(ctx, a.mountID, a.gen); err == nil {
+		for _, r := range recs {
+			copied[r.Path] = r
+		}
+	}
 	for _, r := range mi.LogApplied {
 		if r.Dir && !r.Gone {
-			logMade[r.Path] = r
+			copied[r.Path] = r
 		}
 	}
 	steps, pn := volLogPlanNS(run, locals, func(p string, l volLocal) (string, bool) {
 		return volLogCurOf(ctx, a.mountID, mIdx, done, p, l)
 	}, func(p string, l volLocal) volNSFolder {
-		return volLogFolderOf(ctx, logMade, mIdx, p, l)
+		return volLogFolderOf(ctx, copied, mIdx, p, l)
 	})
 	for k, v := range pn {
 		n[k] += v

@@ -78,7 +78,7 @@ func TestMergeStaleFolderRemovalKeepsTheFolderMadeAgain(t *testing.T) {
 			H:       spec{"": "d:" + v3, "s": "d:" + v3, "s/X": "d:" + v3, "s/f": "f:" + v3},
 			B:       spec{"": "d:" + v1, "X": "d:" + v1, "f": "f:" + v1},
 			M:       spec{"": "d:" + side},
-			want:    spec{"s": "d:" + side, "s/X": "d:" + v3, "s/f": "f:" + v3},
+			want:    spec{"s": "d:" + v3, "s/X": "d:" + v3, "s/f": "f:" + v3},
 			skipped: []string{"/s/X delete_lost_to_newer_remote", "/s/f delete_lost_to_newer_remote"},
 		},
 	} {
@@ -144,10 +144,10 @@ func TestMergeFolderRemovalOfTheVersionSeen(t *testing.T) {
 	}
 }
 
-// Another writer removed X. A job whose base had X and whose folder only
-// moved in its times (it removed a child of X, or made and removed one) has
-// not changed X: X stays removed. A folder the job changed itself, or one
-// it wrote a child into, comes back as before.
+// Another writer removed X. A job whose base had X and that only removed a
+// child of X (X, the same folder, moved only in its times) has not changed
+// X: X stays removed. A folder the job changed itself, made again (a new
+// inode), or wrote a child into, comes back as before.
 func TestMergeFolderTimesAloneDoNotResurrect(t *testing.T) {
 	v1, side := at(1, "base"), at(4, "side")
 	for _, c := range []folderCase{
@@ -162,7 +162,7 @@ func TestMergeFolderTimesAloneDoNotResurrect(t *testing.T) {
 			name: "sub_path: times only",
 			sub:  "s",
 			H:    spec{"s": "d:" + v1},
-			B:    spec{"X": "d:" + v1},
+			B:    spec{"X": "d:" + v1, "X/a": "f:" + v1},
 			M:    spec{"X": "d:" + side},
 			want: spec{"s": "d:" + v1},
 		},
@@ -171,6 +171,14 @@ func TestMergeFolderTimesAloneDoNotResurrect(t *testing.T) {
 			H:    spec{},
 			B:    spec{"X": "d:" + v1},
 			M:    spec{"X": "d:" + side + ":700"},
+			want: spec{"X": "d:" + side},
+		},
+		{
+			// rm -rf X && mkdir X: a new folder at the path.
+			name: "git: made again",
+			H:    spec{},
+			B:    spec{"X": "d:" + v1, "X/a": "f:" + v1},
+			M:    spec{"X": "d:" + side + "#77"},
 			want: spec{"X": "d:" + side},
 		},
 		{

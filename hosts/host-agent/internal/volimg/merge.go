@@ -417,6 +417,12 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		return nil, err
 	}
 	var dels, writes []Change
+	kidChanged := map[string]bool{} // folders (job paths) a change was made in
+	for _, c := range valid {
+		if c.Path != "" {
+			kidChanged[ParentOf(c.Path)] = true
+		}
+	}
 	for _, c := range valid {
 		if fams[c.Path] {
 			continue
@@ -674,6 +680,23 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 				}
 			}
 		}
+		if !o.KeepBoth && w.B != nil && dirTimesOnly(w.B, w.M) {
+			// Git mode: the same folder as the base had, only its times
+			// moved. Nothing of its own to apply: head keeps its version
+			// (R12), so a folder's vid moves only when the folder itself
+			// changes, and a remover's R10 still finds the version it saw.
+			// Where head removed it and the job changed a child of it (the
+			// child's own rules decided that), it is not brought back; a
+			// child written under it does that (R4). Decided before the
+			// ancestors, which it would otherwise bring back too.
+			cur, ok, err := h.Lookup(ctx, p)
+			if err != nil {
+				return nil, err
+			}
+			if ok && cur.Type == TypeDir || !ok && kidChanged[w.Path] {
+				continue
+			}
+		}
 		// Ancestors, shallowest first (the root always exists).
 		if p != "" {
 			parts := strings.Split(p, "/")
@@ -691,13 +714,6 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		}
 		switch {
 		case !ok:
-			if w.B != nil && me.Type == TypeDir && w.B.Type == TypeDir && sameDirMeta(w.B, &me) {
-				// Head removed a folder this job only saw its children or
-				// times change in: no change of the folder's own to
-				// resurrect it with (a child it wrote brings it back
-				// through ensureDir, R4).
-				continue
-			}
 			if w.B != nil {
 				plan.over(p, ReasonResurrected) // R1
 			}
@@ -870,11 +886,16 @@ func dirUnchangedSince(ctx context.Context, o PlanOpts, p string, cur, b *Entry)
 	return !madeAfter(cur, b), nil
 }
 
-// sameDirMeta reports whether two folder entries differ only in what moves
-// with their children (times, size, link count): the same mode, owner and
-// extended attributes.
-func sameDirMeta(a, b *Entry) bool {
-	return a.Mode == b.Mode && a.UID == b.UID && a.GID == b.GID && bytes.Equal(a.Xattrs, b.Xattrs)
+// dirTimesOnly reports whether m is the folder b was, changed only in what
+// moves with its children (times, size, link count): the same object (inode
+// and generation: a folder removed and made again is a new one) with the
+// same mode, owner and extended attributes. b and m are a job's base and
+// side, entries of the same image's history, so an unchanged folder keeps
+// its inode; where they are not (another image's numbering), they differ
+// and the folder is applied as before.
+func dirTimesOnly(b, m *Entry) bool {
+	return b.Type == TypeDir && m.Type == TypeDir && b.Ino == m.Ino && b.Igen == m.Igen &&
+		b.Mode == m.Mode && b.UID == m.UID && b.GID == m.GID && bytes.Equal(b.Xattrs, m.Xattrs)
 }
 
 // conflictLabel is the " (conflict …)" label a copy's name carries, and
