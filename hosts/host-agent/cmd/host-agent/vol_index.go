@@ -494,15 +494,11 @@ func volAdoptMatches(e *volimg.Entry, a vold.AdoptEntry) bool {
 }
 
 // volForeignOnly reports whether a commit's delta (after volAdoptOps) holds
-// nothing of the mount's own: every file, link or directory carries another
-// commit's vid (a copy a sync or the change log brought in, still as it was
-// left), a removal is one recorded as head's (Gone) or the old row of a path
-// an adopted copy replaced, and a directory of the mount's own changed only
-// in its times, size or link count (its children moved). At least one copy
-// or removal: a commit of directory times alone, or no changes, is false.
-// A commit of nothing but adopted folders is foreign-only too: merged, the
-// drive merge drops each as another version's copy and, with nothing of the
-// side's own, refuses it (volgw checkOwnVersions).
+// nothing of the mount's own: every file or link carries another commit's
+// vid (a copy a sync or the change log brought in, still as it was left), a
+// removal is one recorded as head's (Gone) or the old row of a path an
+// adopted copy replaced, and a directory changed only in its times, size or
+// link count (its children moved). Anything else, or no changes, is false.
 func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, adopt []vold.AdoptEntry) bool {
 	own := volimg.VidOf(commitID)
 	gone := map[string]bool{}
@@ -517,25 +513,28 @@ func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryO
 			foreignPut[op.Entry.Path] = true
 		}
 	}
-	foreign := 0
+	files := 0
 	for _, op := range ops {
 		if op.Del {
 			if !gone[op.Path] && !foreignPut[op.Path] {
 				return false
 			}
-			foreign++
+			files++
 			continue
 		}
 		e := op.Entry
 		if e == nil {
 			return false
 		}
-		if e.Vid != own {
-			foreign++ // a copy, or a directory a sync or the log made, adopted by its inode
+		if e.Type != volimg.TypeDir {
+			if e.Vid == own {
+				return false
+			}
+			files++
 			continue
 		}
-		if e.Type != volimg.TypeDir {
-			return false
+		if e.Vid != own {
+			continue // a directory a copy brought in, adopted by its inode
 		}
 		b, ok, err := base.Lookup(ctx, e.Path)
 		if err != nil || !ok || b.Type != volimg.TypeDir || b.Mode != e.Mode || b.UID != e.UID || b.GID != e.GID ||
@@ -543,7 +542,7 @@ func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryO
 			return false
 		}
 	}
-	return foreign > 0
+	return files > 0
 }
 
 // volChangedFiles lists the regular files an index delta writes, with their

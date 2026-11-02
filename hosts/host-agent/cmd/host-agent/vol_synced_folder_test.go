@@ -74,45 +74,6 @@ func TestVolAdoptKeepsAFolderTheBaseHolds(t *testing.T) {
 	}
 }
 
-// A commit whose changes are all copies is foreign-only, folders a sync or
-// the log made (adopted with another commit's vid) included: a commit of
-// nothing but such folders was not, and its merge refused it as a side with
-// no version of its own. Anything of the mount's own is not.
-func TestVolForeignOnlyCountsAdoptedFolders(t *testing.T) {
-	ctx := context.Background()
-	const commitID = "vc_01J00000000000000000000002"
-	own := volimg.VidOf(commitID)
-	head, _ := volimg.ParseULID(vidAt(5_000, 'h'))
-	base := syncedBase(t, volimg.VidOf("vc_01J00000000000000000000001"))
-	dir := func(p string, ino uint64, vid [16]byte, mode uint32) volimg.EntryOp {
-		return volimg.EntryOp{Path: p, Entry: &volimg.Entry{Path: p, Type: volimg.TypeDir, Mode: mode, Ino: ino, Igen: 1, MtimeNs: 9_000, Vid: vid}}
-	}
-	file := func(p string, vid [16]byte) volimg.EntryOp {
-		return volimg.EntryOp{Path: p, Entry: &volimg.Entry{Path: p, Type: volimg.TypeFile, Mode: 0o100644, Ino: 20, Igen: 1, Size: 3, Vid: vid}}
-	}
-	adopt := []vold.AdoptEntry{{Path: "nd", Vid: volimg.VidString(head), Dir: true, Ino: 13}}
-	for _, c := range []struct {
-		name string
-		ops  []volimg.EntryOp
-		want bool
-	}{
-		{"only folders carrying head's vid", []volimg.EntryOp{dir("nd", 13, head, 0o40755), dir("nd/e", 14, head, 0o40755)}, true},
-		{"head's folders and the base's folder's times", []volimg.EntryOp{dir("ws", 10, own, 0o40755), dir("ws/nd", 13, head, 0o40755)}, true},
-		{"synced files and the base's folder's times", []volimg.EntryOp{dir("ws", 10, own, 0o40755), file("ws/new", head)}, true},
-		{"the base's folder's times alone", []volimg.EntryOp{dir("ws", 10, own, 0o40755)}, false},
-		{"head's folder and an own file", []volimg.EntryOp{dir("nd", 13, head, 0o40755), file("nd/x", own)}, false},
-		{"head's folder and an own new folder", []volimg.EntryOp{dir("nd", 13, head, 0o40755), dir("mine", 15, own, 0o40755)}, false},
-		{"head's folder and the base's folder's mode changed", []volimg.EntryOp{dir("nd", 13, head, 0o40755), dir("ws", 10, own, 0o40700)}, false},
-		{"no changes", nil, false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			if got := volForeignOnly(ctx, base, c.ops, commitID, adopt); got != c.want {
-				t.Fatalf("foreign only = %v, want %v", got, c.want)
-			}
-		})
-	}
-}
-
 // The rig's sequence, on a real image: a sync writes another mount's file
 // into a folder the mount's last commit holds (recording the file, and the
 // folder as head's version), and the mount commits. The folder keeps the
