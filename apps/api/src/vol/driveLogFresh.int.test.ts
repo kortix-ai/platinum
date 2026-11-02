@@ -390,11 +390,19 @@ dbTest('a command that sat pending while another writer\'s full-path append skip
   const page = await hostReadDriveLog(hostB, c, { after: String(cursor) });
   applied.push(...(page.body.entries as any[]).map((e) => e.seq));
   expect([applied, page.body.last]).toEqual([[2, 3], 3]);
-  // A claimed command does not suppress the next one, which carries its own rows.
+  // A claimed command (the receiver's run going on) does not suppress the
+  // next one, but that one carries no rows: the run reads them, with every
+  // other append's meanwhile, in one page.
   await pg`UPDATE host_commands SET status = 'in_progress' WHERE id = ${cmd.id}`;
   expect((await hostAppendDriveLog(hostA, a, { generation: 1, commit: unrecorded('a2'), entries: [inline('a/2', '2')] })).status).toBe(200);
   await wait(2);
-  expect((await mine()).map((x) => [x.status, x.payload.prev, x.payload.last])).toEqual([['in_progress', 1, 2], ['pending', 3, 4]]);
+  expect((await mine()).map((x) => [x.status, x.payload.prev, x.payload.last, x.payload.from])).toEqual([['in_progress', 1, 2, 2], ['pending', undefined, undefined, 4]]);
+  // Once it is done, the next append's command carries its rows again.
+  await pg`UPDATE host_commands SET status = 'done' WHERE id = ${cmd.id}`;
+  await pg`DELETE FROM host_commands WHERE payload->>'mountId' = ${c} AND status = 'pending'`;
+  expect((await hostAppendDriveLog(hostA, a, { generation: 1, commit: unrecorded('a3'), entries: [inline('a/3', '3')] })).status).toBe(200);
+  await wait(2);
+  expect((await mine()).map((x) => [x.status, x.payload.prev, x.payload.last])).toEqual([['done', 1, 2], ['pending', 4, 5]]);
 }, 30_000);
 
 dbTest('the carried rows over all of an append\'s commands stay under the total: past it, receivers get plain commands', async () => {
