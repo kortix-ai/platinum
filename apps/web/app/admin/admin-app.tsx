@@ -1257,7 +1257,12 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
       <div class="flex items-start justify-between gap-2">
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
-          <div class="text-[10px] text-zinc-500 mt-0.5">${[h.zone && h.zone !== h.region ? h.zone : null, h.family].filter(Boolean).join(' · ') || '—'}</div>
+          <div class="text-[10px] text-zinc-500 mt-0.5 flex min-w-0 gap-1">
+            <span class="truncate min-w-0">${[h.zone && h.zone !== h.region ? h.zone : null, h.family].filter(Boolean).join(' · ') || '—'}</span>
+            ${h.publicIp && html`<span class="shrink-0">· <button type="button" onClick=${() => copyToClipboard(h.publicIp)}
+              class="font-mono text-zinc-400 hover:text-zinc-200"
+              title=${`${h.publicIp}${h.internalIp ? ` · internal ${h.internalIp}` : ''} — click to copy`}>${h.publicIp}</button></span>`}
+          </div>
           ${h.pool && h.pool !== 'general'
             ? html`<div class="text-[10px] text-violet-300 mt-0.5" title="dedicated host pool — only sandboxes created with this pool are placed here">pool ${h.pool}</div>`
             : null}
