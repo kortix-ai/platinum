@@ -635,14 +635,17 @@ def build_report(date, jobs, names, extra_suspect=None):
 
 def write_report(report, date):
     os.makedirs(OUT_DIR, exist_ok=True)
-    json.dump(report, open(f"{OUT_DIR}/{date}.json", "w"), indent=1, ensure_ascii=False)
-    json.dump(report, open(f"{OUT_DIR}/latest.json", "w"), indent=1, ensure_ascii=False)
+    with open(f"{OUT_DIR}/{date}.json", "w") as handle:
+        json.dump(report, handle, indent=1, ensure_ascii=False)
+    with open(f"{OUT_DIR}/latest.json", "w") as handle:
+        json.dump(report, handle, indent=1, ensure_ascii=False)
     print(json.dumps(report, indent=1, ensure_ascii=False)[:6000])
 
 
 def rebuild(date, extra_suspect):
-    """Re-derive a night's report from its runs (new fields, no alert): --rebuild 2026-10-18."""
-    old = json.load(open(f"{OUT_DIR}/{date}.json"))
+    """Refresh receipt details without erasing the original battery's unfinished disposition."""
+    with open(f"{OUT_DIR}/{date}.json") as handle:
+        old = json.load(handle)
     cat = unwrap(call("GET", "/catalog"), "catalog")
     names = {w["id"]: w.get("name", w["id"]) for w in cat.get("workflows") or []}
     jobs = [{k: r[k] for k in ("preset", "id", "target", "note", "requested_checks") if k in r} for r in old.get("runs") or []]
@@ -650,7 +653,7 @@ def rebuild(date, extra_suspect):
     report["ts"] = old.get("ts", report["ts"])
     report["rebuilt"] = time.time()
     report["leaks"] = old.get("leaks") or []
-    for key in ("selection", "manifest", "submission_errors", "correctness_battery",
+    for key in ("selection", "manifest", "submission_errors", "unfinished", "correctness_battery",
                 "cohort_kind", "benchmark_profile", "expected_runtime_identity", "benchmark_source", "benchmark_pin_id"):
         if key in old:
             report[key] = old[key]

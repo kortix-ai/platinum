@@ -1,0 +1,216 @@
+{
+  "schema_version": 1,
+  "scope": "Local real HTTP/subprocess/filesystem transport and atomic-oracle contracts plus isolated SDK domain prerequisites; not live Platinum all-pass or latency qualification",
+  "source": {
+    "baseline_commit": "cd8e1ffdca34e0e358c2a1489f68918a9a3cd662",
+    "transport_commit": "7aa2db7018845c95b042f8c5f92f14ba32f3c181",
+    "report_commit": "96e10eb8ef727bb214f45e5a9276e80af62b8a11",
+    "publication_at_capture": "local_commits_only"
+  },
+  "verification": {
+    "integrated_suite_before_final_edge_corrections": {
+      "tests": 574,
+      "seconds": 238.693,
+      "result": "PASS",
+      "observed_HTTPError_ownership_warning_retained": true
+    },
+    "final_affected_suites": {
+      "tests": 250,
+      "seconds": 123.793,
+      "result": "PASS",
+      "failures": 0,
+      "errors": 0
+    },
+    "atomic_before": {
+      "result": "FAIL",
+      "seconds": 10.621,
+      "valid_reads": 192,
+      "overlapping_reads": 0,
+      "overlapping_writes": 0,
+      "pattern_a_reads": 192,
+      "pattern_b_reads": 0
+    },
+    "atomic_after": {
+      "result": "PASS",
+      "seconds": 10.718,
+      "same_default_limits": {
+        "writes": 24,
+        "reads_per_reader": 96,
+        "duration_seconds": 30,
+        "request_timeout_seconds": 8
+      },
+      "native_competitors": 5,
+      "overlap_and_pattern_thresholds_unchanged": true,
+      "server_does_not_wait_for_reader_progress": true
+    },
+    "HTTP_observation_before": {
+      "real_HTTP_dispatch_order": [
+        [
+          "GET",
+          "/data"
+        ],
+        [
+          "PUT",
+          "/data"
+        ],
+        [
+          "GET",
+          "/refusal"
+        ]
+      ],
+      "serialized_callback_read_incorrectly_credited_as_writer_overlap": true,
+      "recorded_read_interval": {
+        "start": 637470.94265175,
+        "end": 637470.954929583
+      },
+      "recorded_write_interval": {
+        "start": 637470.942632333,
+        "end": 637470.955313916
+      },
+      "real_refusal_response_closed": false,
+      "actual_HTTP_requests": 3,
+      "expected_requests": 3,
+      "target": "loopback_only",
+      "all_live_qualification": false
+    },
+    "HTTP_observation_after": {
+      "real_HTTP_dispatch_order": [
+        [
+          "GET",
+          "/data"
+        ],
+        [
+          "PUT",
+          "/data"
+        ],
+        [
+          "GET",
+          "/refusal"
+        ]
+      ],
+      "serialized_callback_read_incorrectly_credited_as_writer_overlap": false,
+      "recorded_read_interval": {
+        "start": 637616.029575541,
+        "end": 637616.041798916
+      },
+      "recorded_write_interval": {
+        "start": 637616.041806666,
+        "end": 637616.042305041
+      },
+      "real_refusal_response_closed": true,
+      "actual_HTTP_requests": 3,
+      "expected_requests": 3,
+      "target": "loopback_only",
+      "all_live_qualification": false
+    },
+    "history_replay": {
+      "records": 39,
+      "record_classes": {
+        "PASS": 31,
+        "UNQUALIFIED": 8
+      },
+      "references": 184,
+      "unique_evidence_files": 65,
+      "journal_bytes": 145718,
+      "journal_sha256": "03021eb67dc7416e2d655ff629f6f42f40e191b28226173d81f94ae7ae7ab54d"
+    }
+  },
+  "contracts": {
+    "shared_case_mutations_per_second": 8,
+    "physical_JSON_and_both_raw_transports_share_one_budget": true,
+    "native_admitted_once": true,
+    "reads_and_load_continuity_performance_W1_victim_clients_not_paced": true,
+    "queue_wait_consumes_request_and_case_deadlines": true,
+    "cleanup_independently_bounded_thread_local_and_nested_deadlines_not_extended": true,
+    "native_refusals_not_retried_or_forgiven": true,
+    "atomic_readers_schedule_around_admitted_write_dispatch": true,
+    "admission_and_dispatch_notification_time_not_HTTP_overlap": true,
+    "real_HTTP_refusal_responses_closed": true,
+    "planned_tail_is_unfinished_not_submission_error": true,
+    "positive_native_progress_is_failure_only_not_qualified_counts": true,
+    "submission_observation_linear_GET_count": true
+  },
+  "observed_reporting_delay_before": {
+    "first_failure_event_at": 1792963135.48,
+    "first_coordinator_capture_at": 1792963673.0085866,
+    "seconds": 537.5285866260529,
+    "pre_bank_positive_progress_capture_available": false,
+    "modeled_lifecycle_test_not_claimed_historical_replay": true
+  },
+  "isolated_SDK_domain": {
+    "before": {
+      "actual_running_public_domain_environment": {
+        "PT_E2B_DOMAIN": "",
+        "PT_SBX_DOMAIN": "78.232.61.154.sslip.io",
+        "caddy_host_matches": [
+          "*.78.232.61.154.sslip.io",
+          "*.eu-west.78.232.61.154.sslip.io"
+        ]
+      },
+      "secret_values_exported": false,
+      "changed": false
+    },
+    "after": {
+      "configuration": {
+        "domain": "e2b.78.232.61.154.sslip.io",
+        "source_version": "git:cd8e1ffdca34e0e358c2a1489f68918a9a3cd662",
+        "health": 200,
+        "compat_token_secret": "fresh_lane_only_generated_on_CP",
+        "secret_values_exported": false,
+        "rendered_base_environment_modified": false,
+        "encrypted_profiles_modified": false,
+        "caddy_before_sha256": "673488907f8fe2255cd12d18aa8b766883d8b924c63c509efef5ead9b866703d",
+        "caddy_after_sha256": "974cc2fb959a76228f412f60bd664116c0689e4824f3c4637ebc8008ec19424c",
+        "existing_preview_routes_retained": true,
+        "production_mutated": false
+      },
+      "dns": {
+        "host": "api.e2b.78.232.61.154.sslip.io",
+        "addresses": [
+          "78.232.61.154"
+        ],
+        "provider": "existing sslip.io resolution; no DNS provider records changed"
+      },
+      "tls": {
+        "verified_from_benchmark_machine": true,
+        "verification_disabled": false,
+        "certificate_sha256": "efe3662e79bb84ef4aa7cf55994b00a049e4d44b956d7ee8dc37c7a8417e6257",
+        "subject_alt_names": [
+          [
+            "DNS",
+            "*.e2b.78.232.61.154.sslip.io"
+          ]
+        ],
+        "issuer": [
+          [
+            [
+              "commonName",
+              "Caddy Local Authority - ECC Intermediate"
+            ]
+          ]
+        ]
+      },
+      "authenticated_E2B_list_status": 200,
+      "unauthenticated_E2B_auth_gate": 401,
+      "sandboxes_created": 0,
+      "production_mutated": false,
+      "full_SDK_journey_qualification": false
+    },
+    "actual_Bun_shared_environment_TLS_probe": {
+      "exit": 0,
+      "stdout": "{\"client\":\"bench Bun with actual shared run EnvironmentFile\",\"status\":401,\"tlsVerificationDisabled\":false}\n",
+      "stderr": "Running as unit: platinum-pr-bun-e2b-tls-20261025.service; invocation ID: 368ef00fa5304efb9894b50cf7f24b0c\nFinished with result: success\nMain processes terminated with: code=exited/status=0\nService runtime: 55ms\nCPU time consumed: 13ms\nMemory peak: 260.0K\nMemory swap peak: 0B\n",
+      "verification_disabled": false,
+      "sandboxes_created": 0
+    }
+  },
+  "qualification": {
+    "all_live_correctness_passed": false,
+    "native_reference_qualified": false,
+    "performance_win": false,
+    "statistical_win": false,
+    "score": null,
+    "production_mutated": false,
+    "failed_experiments_remain_nonpassing": true
+  }
+}

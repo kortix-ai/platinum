@@ -29,6 +29,8 @@
 !apps/api/.env.example
 
 *.pem
+# Public certificates compiled into the guest kernel (infra/kernel/README.md); not a key.
+!infra/kernel/ubuntu-6.8.0-88-trusted-certs.pem
 *.key
 *_rsa
 *_ed25519

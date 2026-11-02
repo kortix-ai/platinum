@@ -27,6 +27,7 @@ const state: any = {
   createOrderCalls: [] as any[],
   createOrderImpl: null as null | ((a: any) => Promise<any>),
   sessionCreate: [] as any[],
+  customerUpdates: [] as any[],
   sessionCreateImpl: null as null | ((a: any) => Promise<any>),
   sessionRetrieve: null as null | ((id: string, params?: any) => Promise<any>),
   executed: [] as any[],
@@ -46,6 +47,8 @@ const state: any = {
   pageCalls: [] as any[],
   billingConfigured: true,
   orderBySession: {} as Record<string, any>,
+  enforced: false,
+  postpaid: false,
 };
 
 mock.module('../db/client', () => {
@@ -66,7 +69,10 @@ mock.module('../config', () => ({
   cfgJson: (k: string) => (k === 'billing.credit_packs' ? state.packs : (k === 'billing.custom_amount' ? state.custom : cfg.cfgJson(k))),
 }));
 
-mock.module('../billingGate', () => ({ billingEnforcedFor: async () => false }));
+mock.module('../billingGate', () => ({
+  billingEnforcedFor: async () => state.enforced,
+  orgIsPostpaid: async () => state.postpaid,
+}));
 
 // The real allowlist is read from PT_DASHBOARD_ORIGINS at import time, which a
 // test cannot set after the fact. Pin one dashboard origin instead.
@@ -79,7 +85,10 @@ mock.module('../dashboardOrigins', () => ({
 mock.module('../stripe', () => ({
   billingConfigured: () => state.billingConfigured,
   getStripe: () => ({
-    customers: { create: async () => ({ id: 'cus_1' }) },
+    customers: {
+      create: async () => ({ id: 'cus_1' }),
+      update: async (id: string, a: any) => { state.customerUpdates.push({ id, ...a }); return { id }; },
+    },
     checkout: {
       sessions: {
         create: async (a: any) => {
@@ -235,6 +244,7 @@ beforeEach(() => {
   state.createOrderCalls = [];
   state.createOrderImpl = null;
   state.sessionCreate = [];
+  state.customerUpdates = [];
   state.sessionCreateImpl = null;
   state.sessionRetrieve = null;
   state.retrieveCount = 0;
@@ -254,6 +264,8 @@ beforeEach(() => {
   state.pageCalls = [];
   state.billingConfigured = true;
   state.orderBySession = {};
+  state.enforced = false;
+  state.postpaid = false;
 });
 
 // ── finiteInt ─────────────────────────────────────────────────────────────
@@ -361,6 +373,24 @@ test('a VALID bonus pack (credit > charge) is allowed through — bonuses are le
   expect(order.quotedChargeCents).toBe(5000);
   expect(order.quotedCreditMicros).toBe(60_000_000);      // $60 credit on a $50 charge
   expect(order.packSnapshot).toEqual({ id: 'pro', usd: 50, bonus_pct: 20 });
+});
+
+// Stripe mails receipts and invoices to the customer's email. The customer was
+// made without one, so nobody ever got a receipt; an existing customer gets the
+// buyer's address the next time the org pays.
+test('a customer with no email gets the buyer\'s address before checkout', async () => {
+  state.ledgerRows = [{ email: 'buyer@example.com', pref: 0 }];   // the billingEmail lookup
+  const r = await post('/checkout', { pack_id: 'starter' });
+  expect(r.status).toBe(200);
+  expect(state.customerUpdates).toEqual([{ id: 'cus_1', email: 'buyer@example.com' }]);
+  expect(state.executed.some((q: any) => String(q?.queryChunks?.map?.((c: any) => c?.value ?? '').join('') ?? q).includes('UPDATE billing_customers SET email'))).toBe(true);
+});
+
+test('no address found means no Stripe update, and checkout still works', async () => {
+  state.ledgerRows = [];
+  const r = await post('/checkout', { pack_id: 'starter' });
+  expect(r.status).toBe(200);
+  expect(state.customerUpdates).toEqual([]);
 });
 
 test('the quote is frozen BEFORE the Stripe session is created', async () => {
@@ -548,11 +578,30 @@ test('GET /account returns the full contract the dashboard codes against', async
     negative_since: '2026-07-24T12:00:00.000Z',
     grace_minutes: 60,
     enforced: false,
+    postpaid: false,
     low_balance_warn_usd: 5,
     // Shadow by default: metered, nothing debited, no promo redemption.
     billing_live: false,
     promotions_available: false,
+    // Not a personal org awaiting its trial (the mocked DB has no such row).
+    trial_on_verify_usd: 0,
   });
+});
+
+// A postpaid org is debited but never refused or stopped, so the dashboard must
+// show what it owes, not threaten a stop that never comes.
+test('GET /account: a postpaid org is not "enforced" even where enforcement is live', async () => {
+  state.account = { orgId: 'org_a', balanceMicros: -465_260_000, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null, autoTopupPaymentMethodId: null, autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, negativeSince: new Date('2026-10-28T12:00:00Z') };
+  state.enforced = true;
+  state.postpaid = true;
+  const b: any = await (await get('/account')).json();
+  expect(b.balance_usd).toBe(-465.26);
+  expect(b.postpaid).toBe(true);
+  expect(b.enforced).toBe(false);
+  state.postpaid = false;
+  const prepaid: any = await (await get('/account')).json();
+  expect(prepaid.postpaid).toBe(false);
+  expect(prepaid.enforced).toBe(true);
 });
 
 test('GET /account with no card and no auto-topup returns nulls, not undefined', async () => {

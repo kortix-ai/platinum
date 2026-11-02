@@ -324,6 +324,44 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
 
 The policy survives stop and start. Read it back with `GET /v1/sandboxes/$ID/network`.
 
+## Exit through a residential IP
+
+A residential proxy sends the sandbox's web traffic (ports 80 and 443) out through a home-network IP address instead of the datacenter address. Use it when a site blocks or challenges datacenter traffic. Each sandbox gets its own exit IP and keeps it while that home connection stays online. When the connection drops, the sandbox moves to another residential IP (in the same country, when you set one). A request made during the switch can fail; it never leaves through the datacenter address.
+
+The residential proxy is available after your org has [bought credits](billing.md#add-credits). Trial and promotional credit do not count. Until then, a request that turns it on gets `402` with code `residential_proxy_requires_payment`.
+
+```ts
+const sbx = await client.sandboxes.create({ network: { residentialProxy: true } });
+await sbx.updateNetwork({ residentialProxy: { country: "us" } });
+```
+
+```python
+sbx = client.sandboxes.create(network={"residential_proxy": True})
+sbx.update_network({"residential_proxy": {"country": "us"}})
+```
+
+```bash
+pt sandbox create --residential-proxy on
+pt sandbox network $ID --residential-proxy us
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"template": "pt-base", "network": {"residential_proxy": {"country": "us"}}}'
+```
+
+| Option | Meaning |
+|---|---|
+| `true` | On. The exit can be in any country. |
+| `country` | ISO 3166-1 alpha-2 code of the exit country, for example `us` or `de`. |
+| `bypass` | Hosts that connect directly, exact or `*.wildcard`. Common package registries, GitHub and `*.platinum.dev` always connect directly. |
+| `false` | Off. |
+
+While it is on, the sandbox's UDP traffic is dropped, except DNS. Browsers fall back from HTTP/3 to TCP, and WebRTC cannot reveal the datacenter address. Traffic on other TCP ports leaves from the datacenter address.
+
+Traffic through the proxy is billed per GiB, in both directions, as **Residential proxy** on the [usage page](billing.md). A sandbox whose org runs out of credits, or whose purchases are all refunded, loses its web connections within 5 minutes. It never falls back to the datacenter address.
+
 ## Add headers to outbound requests
 
 A rule injects headers into requests to one host. Register rules under `network.rules`.

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+- `residential_proxy` in the network config (create and `update_network`): `True`, or
+  `{"country": "us", "bypass": [...]}`. The sandbox's web traffic exits through a residential IP
+  of its own, kept while that residential device stays online.
+- `share_fallback` for a share `node` mount: `vol.share("node", "refuse" | "private")` and
+  `sbx.volumes.attach(path, vol, share="node", share_fallback=...)`. `"refuse"` makes the API answer
+  409 `share_unavailable` instead of mounting a private copy.
+- Mount reads carry `stale` (the volume has a commit the mount did not write and does not show) and
+  `durability` (`"commit"` today).
+
 ### Fixed
 - A sandbox handle pins itself, and your token, to the server-supplied `api_url` only when it is
   https (http only for loopback or an `http://` API you configured), carries no credentials, and

@@ -18,6 +18,12 @@
 #                           `runtime` copies the minimal Platinum transport
 #                           set. `container` also copies the complete guest
 #                           module tree for dockerd/Podman inside the VM.
+#   --userns                run the package-install chroot in its own user and
+#                           PID namespace (see _chroot_sh). Same as
+#                           PT_BUILD_USERNS=1, which the host agent passes on.
+#   --rootless              the image is in pt-builder's rootless store, where a
+#                           PT_BUILD_ROOTLESS=1 `podman build` committed it: every
+#                           podman call below goes through pt-builder-podman.sh.
 #
 # Examples:
 #   sudo template-from-docker.sh python:3.13-slim    aec-python --size-mb 768
@@ -28,7 +34,8 @@
 
 set -euo pipefail
 
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kernel-lib.sh"
+_PT_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$_PT_SCRIPTS/kernel-lib.sh"
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
 IMAGE="${1:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
@@ -39,6 +46,8 @@ MAX_SIZE_MB=0         # 0 = unlimited; else hard ceiling (e.g. per-org cap)
 ENTRYPOINT_MODE="auto"
 SKIP_PULL=0
 KERNEL_MODULES="runtime"
+USERNS=0; [ "${PT_BUILD_USERNS:-}" = 1 ] && USERNS=1
+ROOTLESS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --size-mb)     SIZE_MB="$2"; shift 2;;
@@ -46,6 +55,8 @@ while [ $# -gt 0 ]; do
     --entrypoint)  ENTRYPOINT_MODE="$2"; shift 2;;
     --kernel-modules) KERNEL_MODULES="$2"; shift 2;;
     --skip-pull)   SKIP_PULL=1;   shift;;
+    --userns)      USERNS=1;      shift;;
+    --rootless)    ROOTLESS=1;    shift;;
     *)             echo "unknown flag: $1"; exit 1;;
   esac
 done
@@ -163,6 +174,44 @@ _kfs_ns=0
 unshare --mount --propagation private -- true 2>/dev/null && _kfs_ns=1
 _kfs_mounted=""
 _kfs_devrfs=""
+# --userns (PT_BUILD_USERNS=1): the chroot runs as root of a fresh USER namespace
+# whose ids are an unprivileged host range, in a fresh PID namespace with its own
+# /proc. Off, every path below is exactly what it was. On:
+#   - the rootfs dir is bind-mounted over itself with that range as its idmap, so
+#     a file the install writes as namespace root lands on disk owned by 0, and
+#     what is already there keeps its owner, mode, setuid bit and file capability:
+#     mkfs.ext4 -d copies the same tree it copies today;
+#   - /sys is read-only and the namespace holds no capability over the host's, so
+#     neither /sys nor /proc/sys is writable; /dev is the same synthetic set;
+#   - network and cgroup are unchanged, so pt_build_out still filters the egress.
+# The range is root:2147483647:4194304 in /etc/subuid and /etc/subgid
+# (infra/scripts/ensure-build-userns.sh): 64 slots of 65536 ids. It is root's
+# because `unshare --map-users` writes the map through newuidmap, which grants
+# only the caller's own subordinate ids. A run holds its slot by flock until it
+# exits, so two concurrent builds never share host ids. A host without the range
+# or without unshare refuses the build; the flag never falls back to host root.
+_PT_SUBID_DIR="${PT_SUBID_DIR:-/etc}"
+_PT_USERNS_LOCKS="${PT_USERNS_LOCK_DIR:-/run/pt-build-userns}"
+_PT_USERNS_FIRST=2147483647
+_PT_USERNS_SLOTS=64
+_PT_USERNS=""
+_userns_slot() {
+  local line="root:$_PT_USERNS_FIRST:$((_PT_USERNS_SLOTS * 65536))" i=0
+  # util-linux 2.39 is the first with this --map-users syntax and X-mount.idmap.
+  if [ "$_kfs_ns" != 1 ] || ! unshare --help 2>/dev/null | grep -qF -- '--map-users=<inneruid>:<outeruid>' \
+     || ! grep -qxF "$line" "$_PT_SUBID_DIR/subuid" 2>/dev/null || ! grep -qxF "$line" "$_PT_SUBID_DIR/subgid" 2>/dev/null; then
+    echo "ERROR: --userns needs util-linux >= 2.39 unshare and '$line' in $_PT_SUBID_DIR/subuid and $_PT_SUBID_DIR/subgid (infra/scripts/ensure-build-userns.sh). Refusing to run the package install as host root." >&2
+    exit 1
+  fi
+  mkdir -p "$_PT_USERNS_LOCKS"
+  while [ "$i" -lt "$_PT_USERNS_SLOTS" ]; do
+    exec 9>>"$_PT_USERNS_LOCKS/$i.lock"
+    if flock -n 9; then _PT_USERNS=$((_PT_USERNS_FIRST + i * 65536)); return 0; fi
+    i=$((i + 1))
+  done
+  echo "ERROR: all $_PT_USERNS_SLOTS build user-namespace slots are in use" >&2
+  exit 1
+}
 # Lay the synthetic /dev into rootfs dir $1 WITHOUT mounting anything: just the
 # char nodes (mknod needs only CAP_MKNOD, which root has even where no mount can
 # be made) + the std* symlinks. Used by the no-namespace fallback; the namespaced
@@ -185,6 +234,7 @@ _mk_dev_nodes() {
 mount_chroot_kfs() {
   local rfs="$1"
   mkdir -p "$rfs/proc" "$rfs/sys" "$rfs/dev"
+  if [ "${USERNS:-0}" = 1 ]; then _userns_slot; fi
   # Namespace mode: _chroot_sh mounts /proc + /sys and lays the synthetic /dev
   # per run, inside its own namespace.
   [ "$_kfs_ns" = 1 ] && return 0
@@ -221,7 +271,35 @@ umount_chroot_kfs() {
 # /proc, /sys and a synthetic /dev mounted for that run. Every chroot of the
 # build goes through here.
 _chroot_sh() {
-  if [ "$_kfs_ns" = 1 ]; then
+  if [ -n "$_PT_USERNS" ]; then
+    # --userns (see _userns_slot). The same synthetic /dev as the branch below,
+    # laid by host root before the user namespace exists (mknod is not allowed
+    # inside one). Then, from inside the rootfs: cd + --root=. because the
+    # namespace's root cannot traverse /var/platinum (0750) to look the path up,
+    # and --setuid/--setgid 0 because --map-users leaves the caller's own uid
+    # (host 0) unmapped, and an unmapped uid can create no file. --mount-proc is
+    # the new PID namespace's /proc. fd 9 (the slot lock) stays out of it.
+    unshare --mount --propagation private -- /bin/sh -c '
+      rfs="$1"; cmd="$2"; map="0:$3:65536"
+      mount --bind -o X-mount.idmap="b:$map" "$rfs" "$rfs" || exit 125
+      mount -t sysfs -o ro,nosuid,nodev,noexec sysfs "$rfs/sys" 2>/dev/null
+      mount -t tmpfs -o mode=755,nosuid tmpfs "$rfs/dev" 2>/dev/null
+      set -- $_PT_DEV_NODES
+      while [ $# -ge 5 ]; do
+        mknod -m "$5" "$rfs/dev/$1" "$2" "$3" "$4" 2>/dev/null || true
+        shift 5
+      done
+      mkdir -p "$rfs/dev/pts" "$rfs/dev/shm" 2>/dev/null
+      mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts "$rfs/dev/pts" 2>/dev/null
+      mount -t tmpfs  -o mode=1777,nosuid,nodev   tmpfs  "$rfs/dev/shm" 2>/dev/null
+      ln -sf /proc/self/fd   "$rfs/dev/fd"     2>/dev/null
+      ln -sf /proc/self/fd/0 "$rfs/dev/stdin"  2>/dev/null
+      ln -sf /proc/self/fd/1 "$rfs/dev/stdout" 2>/dev/null
+      ln -sf /proc/self/fd/2 "$rfs/dev/stderr" 2>/dev/null
+      cd "$rfs" || exit 125
+      exec unshare --user --map-users="$map" --map-groups="$map" --setuid 0 --setgid 0 \
+        --pid --fork --kill-child --root=. --mount-proc=/proc -- /bin/sh -c "$cmd"' pt-chroot "$WORK/rfs" "$1" "$_PT_USERNS" 9>&-
+  elif [ "$_kfs_ns" = 1 ]; then
     # /proc + /sys, then a synthetic /dev on a PRIVATE TMPFS (never a bind of the
     # host's /dev — see the whitelist rationale above; this is the twin of
     # _mk_dev_nodes). devpts for /dev/pts and a tmpfs /dev/shm round it out. All
@@ -263,17 +341,23 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# --rootless: the image lives in pt-builder's store, not root's. A rootless
+# export writes the container's own ids into the tar, exactly as root's does.
+_podman() {
+  if [ "$ROOTLESS" = 1 ]; then bash "$_PT_SCRIPTS/pt-builder-podman.sh" "$@"; else podman "$@"; fi
+}
+
 if [ "$SKIP_PULL" -eq 0 ]; then
   log "Pulling image $IMAGE via podman"
-  podman pull "$IMAGE"
+  _podman pull "$IMAGE"
 else
   log "Using local image $IMAGE (--skip-pull set)"
 fi
 
 log "Exporting image rootfs"
-CTID=$(podman create "$IMAGE")
-podman export "$CTID" > "$WORK/rootfs.tar"
-podman rm "$CTID" >/dev/null
+CTID=$(_podman create "$IMAGE")
+_podman export "$CTID" > "$WORK/rootfs.tar"
+_podman rm "$CTID" >/dev/null
 
 # --- PRE-BUILD CAPACITY GUARD ------------------------------------------------
 # Fail FAST and CLEAN if the build disk can't hold the whole build, instead of
@@ -309,7 +393,18 @@ fi
 
 log "Extracting tar → working dir"
 mkdir "$WORK/rfs"
-tar -xf "$WORK/rootfs.tar" -C "$WORK/rfs"
+# File capabilities survive the extraction, and no other xattr does. podman
+# export writes each file's security.capability into the tar (ping's
+# cap_net_raw, newuidmap's cap_setuid, newgidmap's cap_setgid), and a plain
+# `tar -xf` dropped it: every template shipped those binaries without their
+# capability, so a non-root user could not ping or map a user namespace for
+# rootless Docker/podman. GNU tar sets security.capability after its chown,
+# which would clear it, and mkfs.ext4 -d copies it into the image.
+# --xattrs-include restores that one key only: no security.selinux,
+# security.ima, trusted.* or user.* from an image reaches the build host. A
+# capability grants no more than the setuid-root bit tar already restores, and
+# $WORK is root's 0700 scratch.
+tar --xattrs --xattrs-include=security.capability -xf "$WORK/rootfs.tar" -C "$WORK/rfs"
 
 log "Detecting distro family"
 if [ -f "$WORK/rfs/etc/alpine-release" ]; then
@@ -763,8 +858,14 @@ pt_tmp_sweep() {
         {freed += $2 * 512; sub(/^[^\t]*\t[^\t]*\t/, ""); print}' \
     | while IFS= read -r f; do flock -n "$f" rm -f -- "$f"; done
 }
-pt_tmp_on_disk >/dev/null 2>&1 \
-  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
+# Built in the BACKGROUND: the image's mkfs + loop mount is ~100 ms that nothing
+# before invm-agent needs (measured in a dev guest 2026-10-28: truncate 5 ms,
+# mkfs 81 ms, loop mount 21 ms on a 10 GiB root, more on a larger one), so it
+# runs while the rest of boot does and is waited for just before invm-agent
+# starts -- the moment the sandbox can be reached at all (wait "$PT_TMP_PID").
+( pt_tmp_on_disk >/dev/null 2>&1 \
+  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null ) &
+PT_TMP_PID=$!
 ( while sleep 3600; do pt_tmp_sweep /tmp; done ) >/dev/null 2>&1 &
 # <<< pt-tmp
 
@@ -802,7 +903,11 @@ elif [ -n "$NETCONF" ]; then
 fi
 
 # Load virtio + vsock chain directly (skip modprobe to avoid modules.dep parse).
-KVER=$(uname -r)
+# A driver the kernel already has (built in, as in the Platinum guest kernel)
+# is on the virtio bus before init runs. Its .ko would only be refused, after
+# insmod has read and decompressed it: ~20 ms of every boot for the vsock trio
+# and virtiofs, which most templates carry as both .ko and .ko.zst.
+read -r KVER < /proc/sys/kernel/osrelease || KVER=$(uname -r)
 for mod in \
   /lib/modules/$KVER/kernel/drivers/virtio/virtio.ko* \
   /lib/modules/$KVER/kernel/drivers/virtio/virtio_ring.ko* \
@@ -814,10 +919,14 @@ for mod in \
   /lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko* \
   /lib/modules/$KVER/kernel/fs/fuse/fuse.ko* \
   /lib/modules/$KVER/kernel/fs/fuse/virtiofs.ko*; do
+  case "$mod" in
+    */vsock.ko*|*/vmw_vsock_virtio_transport*.ko*) [ -e /sys/bus/virtio/drivers/vmw_vsock_virtio_transport ] && continue ;;
+    */virtiofs.ko*) [ -e /sys/bus/virtio/drivers/virtiofs ] && continue ;;
+  esac
   [ -e "$mod" ] && insmod "$mod" 2>/dev/null
 done
 
-CMDLINE=$(cat /proc/cmdline)
+read -r CMDLINE < /proc/cmdline || CMDLINE=$(cat /proc/cmdline)
 PT_IP=""; PT_GW=""; PT_MASK="24"
 for tok in $CMDLINE; do
   case "$tok" in
@@ -996,7 +1105,7 @@ ulimit -Hn 1048576 2>/dev/null || true
 ulimit -Sn 65536   2>/dev/null || true
 # Resolvable hostname — the kernel boots as "(none)", so sudo/JVMs/some tooling
 # warn or stall. Set it and make it resolve in /etc/hosts.
-_hn=$(cat /etc/hostname 2>/dev/null); [ -n "$_hn" ] || _hn=aec-sandbox
+_hn=; [ -r /etc/hostname ] && { read -r _hn < /etc/hostname || :; }; [ -n "$_hn" ] || _hn=aec-sandbox
 hostname "$_hn" 2>/dev/null || true
 grep -qi "[[:space:]]$_hn\(\$\|[[:space:]]\)" /etc/hosts 2>/dev/null || echo "127.0.1.1 $_hn" >> /etc/hosts 2>/dev/null || true
 # machine-id: dbus/Electron/Chromium derive identity from it; empty → warnings.
@@ -1011,6 +1120,8 @@ grep -qi "[[:space:]]$_hn\(\$\|[[:space:]]\)" /etc/hosts 2>/dev/null || echo "12
 # It starts with SIGHUP and SIGINT ignored (nohup, `&`) so nothing can stop it
 # before it is up; it then handles both itself, which gives every command it
 # runs the default dispositions back (invm-agent childenv.go).
+# /tmp is ready before anything can reach the sandbox (pt-tmp block).
+wait "$PT_TMP_PID" 2>/dev/null
 nohup /usr/local/bin/invm-agent >/var/log/invm-agent.log 2>&1 &
 AGENT_PID=$!
 
@@ -1210,7 +1321,7 @@ IMG_WORKDIR=""
 if [ "$ENTRYPOINT_MODE" != "none" ]; then
   log "Inspecting image OCI config (Env / User / WorkingDir)"
   # One inspect, reused by the entrypoint case below via $INSPECT_JSON.
-  INSPECT_JSON=$(podman image inspect "$IMAGE" 2>/dev/null || echo '[]')
+  INSPECT_JSON=$(_podman image inspect "$IMAGE" 2>/dev/null || echo '[]')
   # Config.Env is a JSON array of "KEY=VALUE" strings — emit them verbatim, one
   # per line, into a KEY=VALUE file identical in format to /etc/pt-env. NO shell
   # evaluation ever touches these values (pt-init parses line-by-line, split on

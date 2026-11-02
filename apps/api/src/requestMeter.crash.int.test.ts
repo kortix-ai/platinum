@@ -17,7 +17,7 @@ beforeAll(async () => {
   org = await makeOrg(pg);
 });
 afterAll(async () => {
-  await rm(marker, { force: true });
+  await Promise.all([rm(marker, { force: true }), rm(marker + '.tmp', { force: true })]);
   if (!pg) return;
   await cleanupOrg(pg, org);
   await pg.end();
@@ -35,6 +35,7 @@ dbTest('SIGKILL loses only what was served after the last journal write; recover
   const child = Bun.spawn([process.execPath, '--eval', `
     import { RequestBuffer } from ${mod('./requestBuffer.ts')};
     import { journalRequestBuffer } from ${mod('./requestMeter.ts')};
+    import { rename } from 'node:fs/promises';
     const b = new RequestBuffer(async () => { throw new Error('not settling'); });
     const p = { sandbox_id: 'sbx_crash', org_id: process.env.METER_ORG, user_id: null,
       ts: '2026-09-08T12:00:00.000Z', unit: 7, rows_enabled: true, accumulators: true, enforced: false };
@@ -42,13 +43,20 @@ dbTest('SIGKILL loses only what was served after the last journal write; recover
     await journalRequestBuffer(b);
     // Served inside the journal interval that the kill cuts short.
     b.reserve(p).served(); b.reserve(p).served();
-    await Bun.write(process.env.METER_MARKER, JSON.stringify({ served: b.counts().get('sbx_crash'), id: [...b.ids()][0] }));
+    await Bun.write(process.env.METER_MARKER + '.tmp', JSON.stringify({ served: b.counts().get('sbx_crash'), id: [...b.ids()][0] }));
+    await rename(process.env.METER_MARKER + '.tmp', process.env.METER_MARKER);
     setInterval(() => {}, 1_000);
   `], { env: { ...process.env, METER_MARKER: marker, METER_ORG: org }, stdout: 'ignore', stderr: 'pipe' });
-  await waitFor(marker);
-  const { served, id } = JSON.parse(await readFile(marker, 'utf8'));
+  let captured: { served: number; id: string };
+  try {
+    await waitFor(marker);
+    captured = JSON.parse(await readFile(marker, 'utf8'));
+  } finally {
+    child.kill('SIGKILL');
+    await child.exited;
+  }
+  const { served, id } = captured;
   expect(served).toBe(5);
-  child.kill('SIGKILL');
   expect(await child.exited).not.toBe(0);
 
   // Another control plane, once the dead writer's rows are stale.

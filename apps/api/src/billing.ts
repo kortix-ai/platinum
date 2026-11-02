@@ -36,6 +36,8 @@ import { noteSampleCycle } from './billingSamplerCounters';
 import { sampleVolumeBilling } from './volumeMetering';
 import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
 import { sampleSnapshotBilling } from './snapshotMetering';
+import { measureWorkerStorage, WORKER_STORAGE_MEASURE_MS } from './workerStorageMeter';
+import { rollupHostCommandCosts } from './internalCosts';
 import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
 export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
@@ -112,6 +114,9 @@ export function startSpendLimitRefresher(
 
 const METER_SWEEP_MS = 10 * 60_000;
 let lastMeterSweepAt = 0;
+let lastInternalCostsAt = 0;
+let lastWorkerStorageAt = 0;
+let workerStorageRunning = false;
 
 export function startBillingSampler(): void {
   if (started) return;
@@ -172,6 +177,23 @@ export function startBillingSampler(): void {
           try { await pruneEgressMetering(); } catch (e: any) { console.warn(`[billing] egress-prune err: ${e.message}`); }
           try { await sampleSnapshotBilling(); } catch (e: any) { console.warn(`[billing] snapshot-metering err: ${e.message}`); }
         }
+        // Worker object storage: listing the bucket can take minutes, so it
+        // runs beside the loop, one at a time. Each measurement bills from its
+        // own time on (workerStorageMeter.ts).
+        if (!workerStorageRunning && Date.now() - lastWorkerStorageAt >= WORKER_STORAGE_MEASURE_MS) {
+          lastWorkerStorageAt = Date.now();
+          workerStorageRunning = true;
+          void measureWorkerStorage()
+            .then((r) => console.log(`[billing] worker storage measured: orgs=${r.orgs} folders=${r.folders} bytes=${r.bytes} gone=${r.gone} failed=${r.failedOrgs.length}${r.skipped ? ` skipped=${r.skipped}` : ''}`))
+            .catch((e: any) => console.warn(`[billing] worker-storage-metering err: ${e?.message ?? e}`))
+            .finally(() => { workerStorageRunning = false; });
+        }
+      }
+      // Absorbed work per org (internalCosts.ts): not metering, so it runs in
+      // every billing mode.
+      if (Date.now() - lastInternalCostsAt >= METER_SWEEP_MS) {
+        lastInternalCostsAt = Date.now();
+        try { await rollupHostCommandCosts(); } catch (e: any) { console.warn(`[billing] internal-costs err: ${e.message}`); }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       // Everything below is ACCOUNT work on global tables — top-ups, spend
@@ -358,8 +380,9 @@ import { deltaFor, deltasByPeriod, periodDeltas, periodStartMs, numLit, lit, ZER
 import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
-import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
+import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, computeSampleSecs, num,
          boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
+         settlementTruncated,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, ARCHIVED_SETTLE_SECS } from './billingMeter';
 
@@ -597,6 +620,15 @@ export function buildSampleRows(
   storageSecs: number;
   computeFromMs: number;
   storageFromMs: number;
+  /**
+   * Whether each resource's settlement was TRUNCATED: the arrears bound wrote
+   * part of it off, or the cap left a remainder for the next cycle. Only a
+   * truncated settlement is isolated in its own segment (billingSegments
+   * isolates). `capped` is the catch-up counter and says nothing about this:
+   * a 960 s settlement that billed all 960 s is capped and not truncated.
+   */
+  computeTruncated: boolean;
+  storageTruncated: boolean;
   /** The per-GB-hour price this candidate's storage rows carry (archived differs). */
   storagePrice: number;
 } {
@@ -606,6 +638,7 @@ export function buildSampleRows(
   let capped = false;
   let forgivenSecs = 0;
   let computeSecs = 0, storageSecs = 0;
+  let computeTruncated = false, storageTruncated = false;
   // THE BASE COMES FROM THE METER, not from a second expression written here.
   // These two used to be spelled out again, one line apart from the
   // computeSampleSecs calls below that derive the seconds from the same rule —
@@ -623,6 +656,9 @@ export function buildSampleRows(
   const sb = applyArrearsBound(rawStorageFromMs, sampledAtMs, maxArrearsSecs);
   const computeFromMs = cb.baseMs;
   const storageFromMs = sb.baseMs;
+  // The arrears bound above already cut the base to within maxArrearsSecs, so
+  // this cap lets one settlement retire the whole remaining debt.
+  const capSecs = catchUpCapSecs(maxArrearsSecs);
   // Reported even for a resource this cycle does not bill: the write-off is a
   // property of how far behind the watermark is, not of what was metered.
   let computeToMs = sampledAtMs, storageToMs = sampledAtMs;
@@ -635,8 +671,9 @@ export function buildSampleRows(
   // about who owns those seconds.
   if (isComputeState(c.state)) {
     forgivenSecs += cb.forgivenSecs;
-    const secs = boundedSecs(computeFromMs, sampledAtMs);
+    const secs = boundedSecs(computeFromMs, sampledAtMs, capSecs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
+    computeTruncated = cb.forgivenSecs > 0 || settlementTruncated(computeFromMs, sampledAtMs, secs);
     computeSecs = secs;
     // The sub-millisecond correction applies only when the base is still the
     // stored watermark. Once the arrears bound has moved it, the base is derived
@@ -663,8 +700,9 @@ export function buildSampleRows(
     // because no compute row is built then, so the compute watermark never moves.
     // Steady state was a 15x over-bill on stopped storage.
     forgivenSecs += sb.forgivenSecs;
-    const secs = boundedSecs(storageFromMs, sampledAtMs);
+    const secs = boundedSecs(storageFromMs, sampledAtMs, capSecs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
+    storageTruncated = sb.forgivenSecs > 0 || settlementTruncated(storageFromMs, sampledAtMs, secs);
     storageSecs = secs;
     // Advanced by exactly the seconds billed, like compute: settling through the
     // sample instant stepped over the 0-999 ms floor() remainder every cycle
@@ -684,6 +722,7 @@ export function buildSampleRows(
     rows: rows.filter((r) => Number.isFinite(r.quantity) && r.quantity > 0),
     capped, forgivenSecs, computeSecs, storageSecs,
     computeFromMs, storageFromMs, computeToMs, storageToMs, storagePrice,
+    computeTruncated, storageTruncated,
   };
 }
 
@@ -1369,6 +1408,8 @@ export async function sampleUptime(
                   // settlement continues from or the planner reads a gap.
                   computeToMs: ctx.built.computeToMs,
                   storageToMs: ctx.built.storageToMs,
+                  computeTruncated: ctx.built.computeTruncated,
+                  storageTruncated: ctx.built.storageTruncated,
                   toMs: sampledAt.getTime(),
                   shape: ctx.shape,
                   prices: { cpu: prices.cpu, ram: prices.ram, storage: ctx.built.storagePrice },
@@ -1573,7 +1614,7 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
       -- (usageMicros carries every class's divisor).
       SUM(${usageMicros()}) AS micros_total,
       COUNT(*)::int AS rows
-    FROM ${usageWindow(since)} usage_events
+    FROM ${usageWindow(since, null, orgId)} usage_events
     WHERE org_id = ${orgId}
     GROUP BY event_type, size_class
     ORDER BY event_type, size_class
@@ -1615,7 +1656,7 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
       -- (usageMicros carries every class's divisor).
       SUM(${usageMicros()}) AS micros_total,
       COUNT(*)::int AS rows
-    FROM ${usagePeriod(since)} usage_events
+    FROM ${usagePeriod(since, orgId)} usage_events
     WHERE org_id = ${orgId}
     GROUP BY event_type, size_class
     ORDER BY event_type, size_class
@@ -1639,7 +1680,7 @@ export async function getUserSpendMicros(orgId: string, userId: string, sinceMs:
   const since = new Date(sinceMs);
   const rows = await ex.execute(sql`
     SELECT COALESCE(SUM(${usageMicros()}), 0) AS micros
-    FROM ${usagePeriod(since)} usage_events
+    FROM ${usagePeriod(since, orgId)} usage_events
     WHERE org_id = ${orgId}
       AND user_id = ${userId}
   `);

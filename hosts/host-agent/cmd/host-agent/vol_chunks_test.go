@@ -125,7 +125,9 @@ func TestVolCatalogWire(t *testing.T) {
 	if err := cat.Stored(context.Background(), "org", "vol_1", "vc_up", refs); err != nil {
 		t.Fatal(err)
 	}
-	if len(stored) != 2 || len(stored[0]) != 4096 || len(stored[1]) != 904 {
+	// 5000 refs go as reports of at most volCatalogStoredMax.
+	want := (5000 + volCatalogStoredMax - 1) / volCatalogStoredMax
+	if len(stored) != want || len(stored[0]) != volCatalogStoredMax || len(stored[want-1]) != 5000-(want-1)*volCatalogStoredMax {
 		t.Fatalf("reports %d", len(stored))
 	}
 	for _, p := range paths {

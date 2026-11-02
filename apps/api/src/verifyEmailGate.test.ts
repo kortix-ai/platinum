@@ -18,7 +18,7 @@ import { test, expect, describe, beforeEach } from 'bun:test';
 // suite passed alone and failed in the full run. Re-assert per test and clear
 // the memo so the value below wins regardless of collection order.
 process.env.PT_DASHBOARD_ORIGINS = 'https://platinum.dev';
-const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SEND_PATH, MAX_PEEK_BYTES } =
+const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SEND_PATH, RESET_SEND_PATH, SIGN_IN_PATH, SIGN_UP_PATH, ATTEMPT_RATES, MAX_PEEK_BYTES } =
   await import('./verifyEmailGate');
 const { __resetDashboardOriginsForTests } = await import('./dashboardOrigins');
 
@@ -170,7 +170,7 @@ describe('the 429 itself', () => {
 describe('it cannot touch anything else', () => {
   test('a different path is never gated, even hammered', async () => {
     for (let i = 0; i < PER_IP.burst * 3; i++) {
-      const req = post('other@example.com', { ip: '198.51.100.40', path: '/api/auth/sign-in/email' });
+      const req = post('other@example.com', { ip: '198.51.100.40', path: '/api/auth/get-session' });
       expect(await call(req, T0 + i)).toBeNull();
     }
   });
@@ -235,5 +235,84 @@ describe('body handling', () => {
     }
     const res = await call(post(undefined, { ip, body: '{not json' }), T0 + PER_IP.burst);
     expect(res?.status).toBe(429);
+  });
+});
+
+// POST /api/auth/request-password-reset has the same shape (no session, mail to
+// the address in the body), so it gets the same two buckets, kept apart from
+// the verification ones: a reset must not spend a verification send, or the
+// reverse.
+describe('password reset sends', () => {
+  test('the per-address limit bites on the reset path', async () => {
+    const addr = 'reset-victim@example.com';
+    for (let i = 0; i < PER_EMAIL.burst; i++) {
+      expect(await call(post(addr, { path: RESET_SEND_PATH }), T0 + i)).toBeNull();
+    }
+    const r = await call(post(addr, { path: RESET_SEND_PATH }), T0 + PER_EMAIL.burst);
+    expect(r?.status).toBe(429);
+    expect(((await r!.json()) as { error: string }).error).toContain('password reset emails');
+  });
+
+  test('reset and verification buckets are separate', async () => {
+    const addr = 'both-paths@example.com';
+    for (let i = 0; i < PER_EMAIL.burst; i++) {
+      expect(await call(post(addr, { path: RESET_SEND_PATH }), T0 + i)).toBeNull();
+    }
+    expect(await call(post(addr), T0 + PER_EMAIL.burst)).toBeNull();
+  });
+
+  test('the per-IP limit bites on the reset path', async () => {
+    const ip = '198.51.100.77';
+    for (let i = 0; i < PER_IP.burst; i++) {
+      expect(await call(post(`r${i}@example.com`, { ip, path: RESET_SEND_PATH }), T0 + i)).toBeNull();
+    }
+    expect((await call(post('rN@example.com', { ip, path: RESET_SEND_PATH }), T0 + PER_IP.burst))?.status).toBe(429);
+  });
+});
+
+// Sign-in and sign-up spend an argon2id hash each, and a sign-in spends a
+// password guess. Nothing else limits them once signups are public.
+describe('sign-in and sign-up attempts', () => {
+  test('sign-in is held per ADDRESS, the key a guesser cannot rotate', async () => {
+    const addr = 'guessed@example.com';
+    const { burst } = ATTEMPT_RATES.signIn.email;
+    for (let i = 0; i < burst; i++) {
+      expect(await call(post(addr, { path: SIGN_IN_PATH }), T0)).toBeNull();   // every try from a fresh IP
+    }
+    const r = await call(post(addr, { path: SIGN_IN_PATH }), T0);
+    expect(r?.status).toBe(429);
+    expect(((await r!.json()) as { error: string }).error).toContain('sign-in attempts');
+    // and it refills at the documented rate: one try per 30 s
+    expect(await call(post(addr, { path: SIGN_IN_PATH }), T0 + 31_000)).toBeNull();
+  });
+
+  test('a person mistyping a few times is never refused', async () => {
+    for (let i = 0; i < 8; i++) {
+      expect(await call(post('typo@example.com', { ip: '198.51.100.90', path: SIGN_IN_PATH }), T0 + i * 1000)).toBeNull();
+    }
+  });
+
+  test('sign-in from one IP is held too, more loosely (shared offices)', async () => {
+    const ip = '198.51.100.91';
+    for (let i = 0; i < ATTEMPT_RATES.signIn.ip.burst; i++) {
+      expect(await call(post(`office${i}@example.com`, { ip, path: SIGN_IN_PATH }), T0)).toBeNull();
+    }
+    expect((await call(post('officeN@example.com', { ip, path: SIGN_IN_PATH }), T0))?.status).toBe(429);
+  });
+
+  test('sign-up is held per IP', async () => {
+    const ip = '198.51.100.92';
+    for (let i = 0; i < ATTEMPT_RATES.signUp.ip.burst; i++) {
+      expect(await call(post(`new${i}@example.com`, { ip, path: SIGN_UP_PATH }), T0)).toBeNull();
+    }
+    const r = await call(post('newN@example.com', { ip, path: SIGN_UP_PATH }), T0);
+    expect(r?.status).toBe(429);
+    expect(((await r!.json()) as { error: string }).error).toContain('sign-up attempts');
+  });
+
+  test('the verification bucket is not spent by sign-ins', async () => {
+    const addr = 'mixed@example.com';
+    for (let i = 0; i < ATTEMPT_RATES.signIn.email.burst; i++) await call(post(addr, { path: SIGN_IN_PATH }), T0);
+    expect(await call(post(addr), T0)).toBeNull();
   });
 });

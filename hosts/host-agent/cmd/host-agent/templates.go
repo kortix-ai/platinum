@@ -330,7 +330,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	if entrypoint != "" {
 		args = append(args, "--entrypoint", entrypoint)
 	}
-	args = maybeSudo(args)
+	args = maybeSudo(append(args, builderUsernsArgs()...))
 	log.Printf("[host-agent] template-build: %s template=%s image=%s", script, templateName, image)
 	cmd := lowPrioBuildCommand(args...)
 	// INVM_AGENT path is normally root-only (/var/platinum/data/builds/...). Forward
@@ -388,7 +388,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
-	work, err := os.MkdirTemp("", "aec-build-*")
+	work, err := buildWorkDir("aec-build-*")
 	if err != nil {
 		return "", err
 	}
@@ -528,10 +528,16 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 	// Idle-class I/O (see lowPrioBuildCommand): podman's layer extraction + overlay
 	// writes must not starve a co-resident guest boot's disk I/O.
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
-	args := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "--no-cache=false", work)...))
+	// Rootful, or pt-builder's rootless podman (build_rootless.go).
+	bprefix, bdone, perr := podmanBuildArgv(work)
+	if perr != nil {
+		return dockerfile, perr
+	}
+	args := maybeSudo(append(bprefix, "-t", localTag, "--no-cache=false", work))
 	sink := buildLogSink(templateID)
 	bcmd := lowPrioBuildCommand(args...)
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
+	bdone()
 	logs := redactSecrets(dockerfile + "\n\n---- podman build ----\n" + string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
@@ -568,7 +574,7 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
-	sargs = maybeSudo(sargs)
+	sargs = maybeSudo(append(append(sargs, builderUsernsArgs()...), builderRootlessArgs()...))
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
@@ -608,7 +614,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
-	work, err := os.MkdirTemp("", "aec-ctx-*")
+	work, err := buildWorkDir("aec-ctx-*")
 	if err != nil {
 		return "", err
 	}
@@ -661,9 +667,15 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	// host net — see spec-build (avoids netavark chain race). idle I/O class via
 	// lowPrioBuildCommand → the build's disk I/O never starves a guest boot.
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
-	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, ctxDir)...))
+	// Rootful, or pt-builder's rootless podman (build_rootless.go).
+	bprefix, bdone, perr := podmanBuildArgv(work)
+	if perr != nil {
+		return perr.Error(), perr
+	}
+	bargs := maybeSudo(append(bprefix, "-t", localTag, "-f", dfPath, ctxDir))
 	bcmd := lowPrioBuildCommand(bargs...)
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
+	bdone()
 	logs := redactSecrets("---- podman build ----\n" + string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
@@ -699,7 +711,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
-	sargs = maybeSudo(sargs)
+	sargs = maybeSudo(append(append(sargs, builderUsernsArgs()...), builderRootlessArgs()...))
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
@@ -730,7 +742,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
-	work, err := os.MkdirTemp("", "aec-git-*")
+	work, err := buildWorkDir("aec-git-*")
 	if err != nil {
 		return "", err
 	}
@@ -841,8 +853,14 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] git-build: podman build -t %s -f %s (ctx %s)", localTag, dfPath, buildCtx)
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
-	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, buildCtx)...))
+	// Rootful, or pt-builder's rootless podman (build_rootless.go).
+	bprefix, bdone, perr := podmanBuildArgv(work)
+	if perr != nil {
+		return logs, perr
+	}
+	bargs := maybeSudo(append(bprefix, "-t", localTag, "-f", dfPath, buildCtx))
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand(bargs...))
+	bdone()
 	logs += "\n---- podman build ----\n" + redactSecrets(string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
@@ -873,7 +891,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	if script == "" {
 		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
 	}
-	sargs := maybeSudo(append([]string{"bash", script, localTag, name}, append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull")...))
+	sargs := maybeSudo(append([]string{"bash", script, localTag, name}, append(append(append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull"), builderUsernsArgs()...), builderRootlessArgs()...)...))
 	scmd := lowPrioBuildCommand(sargs...)
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)

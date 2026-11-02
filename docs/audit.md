@@ -70,7 +70,7 @@ The log covers account and sandbox management. It records code execution as an e
 | Prefix | Events |
 |---|---|
 | `auth.*` | `sign_up`, `sign_in`, `sign_in_failed`, `sign_out`, `password_changed`, `session_revoked`, `admin_token_used` |
-| `org.*` | `create`, `delete`, `member_invited`, `invite_accepted`, `invite_revoked`, `member_removed`, `member_role_updated`, `gpu_enabled_set`, `internal_set` |
+| `org.*` | `create`, `delete`, `member_invited`, `invite_accepted`, `invite_revoked`, `member_removed`, `member_role_updated`, `gpu_enabled_set`, `internal_set`, `postpaid_set` |
 | `apikey.*` | `created`, `revoked` |
 | `sandbox.*` | `create`, `exec`, `run_code`, `rename`, `stop`, `start`, `pause`, `resume`, `snapshot`, `restore`, `clone`, `fork`, `archive`, `backup`, `restore_from_backup`, `resize`, `expose`, `unexpose`, `revoke_token`, `egress_policy`, `delete` |
 | `snapshot.*` | `delete` |

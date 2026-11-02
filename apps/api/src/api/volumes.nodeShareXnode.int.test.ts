@@ -184,13 +184,13 @@ dbTest('a host below VOL_V_REPLICA_SYNC, or the flag off, keeps P1: replica_else
   const sa = await sandbox(hostA);
   expect((await (await attach(sa, { mount_path: '/shared', volume: v.name, share: 'node' })).json() as any).share_effective).toBe('node');
   const so = await sandbox(hostOld);
-  const bo = await (await attach(so, { mount_path: '/shared', volume: v.name, share: 'node' })).json() as any;
+  const bo = await (await attach(so, { mount_path: '/shared', volume: v.name, share: 'node', share_fallback: 'private' })).json() as any;
   expect([bo.share_effective, bo.share_fallback_reason]).toEqual(['private', 'replica_elsewhere']);
 
   await setConfig(K.VOL_NODE_SHARE_XNODE, false, 'volumes.nodeShareXnode.int');
   try {
     const sb = await sandbox(hostB);
-    const bb = await (await attach(sb, { mount_path: '/shared', volume: v.name, share: 'node' })).json() as any;
+    const bb = await (await attach(sb, { mount_path: '/shared', volume: v.name, share: 'node', share_fallback: 'private' })).json() as any;
     expect([bb.share_effective, bb.share_fallback_reason]).toEqual(['private', 'replica_elsewhere']);
   } finally {
     await setConfig(K.VOL_NODE_SHARE_XNODE, true, 'volumes.nodeShareXnode.int');

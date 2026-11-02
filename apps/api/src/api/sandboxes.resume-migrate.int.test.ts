@@ -663,8 +663,10 @@ describe('cross-host resume: concurrency', () => {
 
   dbTest('two simultaneous no-target resumes are serialized and book nothing', async () => {
     // The claim at the top of /resume is the serializer. One caller owns the
-    // fail-closed decision; the other joins it (202) or, if the winner already
-    // gave the claim back, is refused (409), and neither books the invalid
+    // fail-closed decision; the other joins it (202), is refused while the
+    // winner still holds the claim (409), or, when the winner gave the claim
+    // back before it asked, takes the claim itself and fails closed the same
+    // way (503: CI 2026-11-01 ran that order). Neither books the invalid
     // non-S3 target.
     const fam = uniqFamily();
     const src = await readyHost(fam, { alive: false, s3: false });
@@ -678,8 +680,9 @@ describe('cross-host resume: concurrency', () => {
     const winner = a.status === 503 ? a : b;
     const loser = winner === a ? b : a;
     expect(winner.status).toBe(503);
-    expect([202, 409]).toContain(loser.status);
+    expect([202, 409, 503]).toContain(loser.status);
     if (loser.status === 409) expect((await loser.json() as any).code).toBe('in_progress');
+    if (loser.status === 503) expect(await loser.json()).toMatchObject({ code: 'relocation_unavailable', state: 'stopped' });
 
     expect(await winner.json()).toMatchObject({ code: 'relocation_unavailable', state: 'stopped' });
     expect(await hostAlloc(tgt)).toMatchObject(before);

@@ -128,7 +128,14 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // (migration 0108), which are regional, so a trigger cannot place them
   // anywhere else. The money they become reaches the global database the same
   // way every other regional meter does — through the settlement outbox.
-  'volume_billing_intervals', 'volume_billing_usage', 'volume_barriers',
+  'volume_billing_intervals', 'volume_billing_interval_closes', 'volume_billing_usage', 'volume_barriers',
+  // A sandbox's scratch disk: one host's local file, billed through the same
+  // volume meter (migration 0159), so regional with its sandbox.
+  'sandbox_scratch_disks',
+  // The volume meter's billing events (GET /v1/billing/events), written with its
+  // receipts; a Worker folder's measured bytes, billed by the same meter; and
+  // the per-org counters of work Platinum absorbs (migration 0165).
+  'volume_billing_events', 'worker_storage_usage', 'org_internal_costs',
   // Storage nodes are fleet hardware, like hosts and cache_nodes.
   'storage_nodes', 'storage_node_bootstrap_tokens',
   // Per-host CAS tier counters: foreign-keyed to hosts, which is regional.

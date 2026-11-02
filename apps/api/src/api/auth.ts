@@ -30,7 +30,8 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
+import { residentialProxyConfigured } from '../residentialProxy';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -130,15 +131,19 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const signupDomains = (process.env.PT_SIGNUP_DOMAIN_ALLOWLIST ?? '')
       .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
     const modeAllows = mode === 'open' || mode === 'allowlist';
+    // flags.signups_paused: the live brake (auth/index.ts) refuses every stranger.
+    const paused = signupsPaused();
     return c.json({
       signupMode: mode,
-      signupsOpen: modeAllows && signupDomains.length === 0,
+      signupsOpen: modeAllows && signupDomains.length === 0 && !paused,
+      signupsPaused: paused,
       // Empty = anyone. Non-empty = only these email domains are accepted, and
       // signupsOpen is false because it is not open to the public.
       signupDomains,
       // No SMTP wired → no password reset codes can be delivered. Dashboard
       // hides "Forgot password?" when this is false.
-      passwordResetEnabled: !!process.env.PT_SMTP_URL,
+      // Reset mails go through the same provider as every other mail.
+      passwordResetEnabled: emailEnabled(),
       // An email provider configured → invites are emailed. When false, the dashboard
       // shows the copy-link fallback instead of promising "we emailed them".
       emailEnabled: emailEnabled(),
@@ -233,6 +238,14 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Named models are on for every org; false only for an org switched off
       // (override inference: false) or with the global kill switch off.
       namedInferenceEnabled: auth.role === 'admin' || (inferenceEnabled(auth.orgId) && namedInferenceAllowed(auth.orgId)),
+      // PTXP, the Platinum Experience (flags.ptxp_enabled / the org's `ptxp`
+      // override). The one answer the web's /ptxp pages, installer and releases
+      // routes, `ptxp` and `pt box` all check before showing or doing anything.
+      ptxpEnabled: ptxpEnabled(auth.orgId),
+      // Residential proxy (network.residential_proxy): a provider credential is
+      // configured and flags.residential_proxy_enabled is on. The create modal
+      // offers the exit choice only then, so it never offers what create refuses.
+      residentialProxyEnabled: residentialProxyConfigured() && cfgBool(K.RESIDENTIAL_PROXY),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a
@@ -553,7 +566,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cap: caps.templates,
         ...TEMPLATE_QUOTA_CAPABILITIES,
       },
-      perSandbox: { maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb },
+      // maxRootDiskGb: a sandbox whose root disk is a volume (rootDiskCapGb).
+      perSandbox: { maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb, maxRootDiskGb: rootDiskCapGb(auth.orgId) },
       pool: {
         cpu:    { used: used.cpu,    cap: pool.maxTotalCpu    > 0 ? pool.maxTotalCpu    : null },
         ramMb:  { used: used.ramMb,  cap: pool.maxTotalRamMb  > 0 ? pool.maxTotalRamMb  : null },

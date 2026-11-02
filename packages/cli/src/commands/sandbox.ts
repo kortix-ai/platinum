@@ -61,9 +61,19 @@ const isDoomed = (s: string) => s === 'deleted' || /fail|error/i.test(String(s |
 
 // Poll a sandbox until it reaches `state` (or a terminal-failure state), or the
 // deadline elapses. The killer feature for a sandbox CLI.
-async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number): Promise<any> {
+//
+// The first look is immediate and the next ones come quickly, backing off to
+// 1.5 s: a create or resume lands in ~0.2-0.6 s, and a fixed 1.5 s step answered
+// every wait ~0.75 s late on average (prod 2026-10-31: running 0.49 s after the
+// create, seen by the CLI at 1.83 s).
+export const WAIT_POLL_START_MS = 150;
+export const WAIT_POLL_MAX_MS = 1500;
+export const nextWaitPoll = (ms: number) => Math.min(WAIT_POLL_MAX_MS, Math.round(ms * 1.6));
+export async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number,
+  sleep: (ms: number) => Promise<unknown> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<any> {
   const deadline = Date.now() + timeoutMs;
   const sp = spinner(`waiting for ${id} → ${state}`);
+  let step = WAIT_POLL_START_MS;
   try {
     for (;;) {
       const sb = await ctx.client.get(`/v1/sandboxes/${id}`);
@@ -71,9 +81,18 @@ async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number): 
       if (isDoomed(sb.state)) throw new CliError(`sandbox ${id} → ${sb.state}${sb.errorMessage ? `: ${sb.errorMessage}` : ''} (waiting for ${state})`, 'check `pt sandbox get` — the host may be unhealthy');
       if (Date.now() > deadline) throw new CliError(`timed out waiting for ${id} → ${state} (last: ${sb.state})`, 'raise --timeout, or check `pt sandbox get`');
       sp.update(`waiting for ${id} → ${state}  (now ${sb.state})`);
-      await new Promise((r) => setTimeout(r, 1500));
+      await sleep(step);
+      step = nextWaitPoll(step);
     }
   } finally { sp.stop(); }
+}
+
+// `create` waits on the server (the same event-driven wait the SDK uses), not by
+// polling: the reply comes the moment the sandbox is running. A wait that runs
+// out answers with the sandbox still starting, and waitFor takes over.
+export function createWaitQuery(args: { 'no-wait'?: unknown; timeout?: unknown }): Record<string, string | number> | undefined {
+  if (noWait(args as any)) return undefined;
+  return { wait_for_state: 'running', wait_timeout_ms: Math.min(Number(args.timeout || 120) * 1000, 180_000) };
 }
 
 const list = defineCommand({
@@ -151,6 +170,10 @@ export function publicSandbox(s: any): Record<string, unknown> {
   const mounts = pick('volume_mounts', 'volumeMounts');
   if (mounts) out.volume_mounts = mounts;
   if (s?.recoverable) out.recoverable = true;
+  // Whether the latest stop saved memory: false = the next start cold-boots and every
+  // process is gone. Only once a stop reported it, so a running sandbox's view is unchanged.
+  const memorySaved = pick('memory_saved', 'memorySaved');
+  if (typeof memorySaved === 'boolean') out.memory_saved = memorySaved;
   return out;
 }
 
@@ -183,6 +206,8 @@ const create = defineCommand({
     volume: { type: 'string', alias: 'v', description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
+    'residential-proxy': { type: 'string', description: "Exit through a residential IP: 'on', or a country code (us, de, ...) for the exit country" },
+    'residential-bypass': { type: 'string', description: 'With --residential-proxy: comma-separated hosts dialed directly (package registries already are)' },
   },
   run: handler(async (ctx, args) => {
     // Resolve the template. No --template? Pick a real ready one from the org
@@ -224,10 +249,12 @@ const create = defineCommand({
     if (secrets.length) body.secrets = secrets;
     const volumes = volumeFlagsToMap(repeated(args.volume));
     if (volumes) body.volumes = volumes;
+    const residential = residentialFlag(args);
+    if (residential !== undefined) body.network = { residential_proxy: residential };
     const sp = spinner('creating sandbox');
     let sb;
     try {
-      sb = await ctx.client.post('/v1/sandboxes', body);
+      sb = await ctx.client.post('/v1/sandboxes', body, createWaitQuery(args));
     } catch (e: any) {
       sp.stop();
       // If the template was the problem, show what actually exists in this org.
@@ -829,6 +856,20 @@ const egressClear = defineCommand({
   }),
 });
 
+// --residential-proxy on|<country> [--residential-bypass a,b] → the API's
+// `residential_proxy` value. 'off' sends false; absent sends nothing.
+function residentialFlag(args: Record<string, unknown>): boolean | { country?: string; bypass?: string[] } | undefined {
+  const v = args['residential-proxy'] === undefined ? undefined : String(args['residential-proxy']).trim().toLowerCase();
+  const bypass = args['residential-bypass'] ? String(args['residential-bypass']).split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  if (v === undefined) {
+    if (bypass) throw new CliError('--residential-bypass needs --residential-proxy', 'add --residential-proxy on (or a country code)');
+    return undefined;
+  }
+  if (v === 'off' || v === 'false') return false;
+  const country = v === 'on' || v === 'true' || v === '' ? undefined : v;
+  return country || bypass ? { ...(country ? { country } : {}), ...(bypass ? { bypass } : {}) } : true;
+}
+
 // POST /:id/network — the full policy surface: allow/deny lists that accept
 // hostnames as well as addresses, plus per-host header transforms.
 //
@@ -844,6 +885,8 @@ const network = defineCommand({
     'no-internet': { type: 'boolean', description: 'Block all outbound (same as --deny-out all)' },
     header: { type: 'string', description: "Repeatable 'host:Name:Value' — inject a header on requests to host" },
     show: { type: 'boolean', description: 'Print the policy in force and exit' },
+    'residential-proxy': { type: 'string', description: "Exit through a residential IP: 'on', or a country code (us, de, ...) for the exit country" },
+    'residential-bypass': { type: 'string', description: 'With --residential-proxy: comma-separated hosts dialed directly (package registries already are)' },
   },
   run: handler(async (ctx, args) => {
     if (args.show) {
@@ -876,6 +919,8 @@ const network = defineCommand({
     if (denyOut) body.deny_out = denyOut;
     if (Object.keys(rules).length) body.rules = rules;
     if (args['no-internet']) body.allow_internet_access = false;
+    const residential = residentialFlag(args);
+    if (residential !== undefined) body.residential_proxy = residential;
     render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
   }),
 });
