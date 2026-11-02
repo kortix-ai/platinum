@@ -355,6 +355,17 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		}
 		return nil, 0, errNoFreeze(err.Error())
 	}
+	// The guest is frozen. A panic before the thaw below (a fault reading
+	// the epoch files) thaws it on the way out instead of leaving its
+	// writers held until the guest's own watchdog.
+	thawed := false
+	defer func() {
+		if !thawed {
+			tctx, cancel := context.WithTimeout(context.Background(), thawTimeout)
+			_ = g.Thaw(tctx, m.st.SandboxID, m.device.Serial)
+			cancel()
+		}
+	}()
 	// The freeze wrote back the guest's dirty pages, so only now does the
 	// active epoch say whether there is anything to commit.
 	tFrozen := time.Since(t0)
@@ -368,6 +379,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		m.cleanCut.Store(t0.UnixNano())
 	}
 	tSwitched := time.Since(t0)
+	thawed = true
 	tctx, cancel := context.WithTimeout(context.Background(), thawTimeout)
 	terr := g.Thaw(tctx, m.st.SandboxID, m.device.Serial)
 	cancel()
@@ -718,12 +730,16 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	if m.reopened.Load() {
 		return CommitResult{}, ErrClosed
 	}
+	if m.faulted.Load() {
+		return CommitResult{}, errMountFaulted
+	}
 	m.switchMu.Lock()
 	switched := sync.OnceFunc(m.switchMu.Unlock)
 	defer switched()
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("vold: commit of %s failed: panic: %v", m.key(), p)
+			m.notePanic("commit", p)
 			m.noteFailure(err)
 			m.d.alert("vold.commit_panic", err, map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID})
 		}
@@ -1670,6 +1686,15 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			defer wg.Done()
 			defer func() { tChunks = time.Since(t0) }()
 			var err error
+			// It reads the epoch's files: a fault fails this commit (and
+			// fences a live epoch), never the daemon.
+			defer faultsAsPanics()()
+			defer func() {
+				if p := recover(); p != nil {
+					m.notePanic("chunked blocks", p)
+					errs <- fmt.Errorf("chunked blocks: panic: %v", p)
+				}
+			}()
 			chunkRes, err = m.writeChunked(hctx, e, base, newMap, dirty, files, packed, func(wait func() int) { reportsWait = wait })
 			if err != nil {
 				err = fmt.Errorf("chunked blocks: %w", err)

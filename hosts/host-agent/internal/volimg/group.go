@@ -25,8 +25,12 @@ func Catch(err *error) {
 	}
 }
 
-// Safely runs fn, turning a panic into an error.
+// Safely runs fn, turning a panic into an error. A memory fault counts: fn
+// may read a mapping (a mount's epoch files, through Dirty or Image.ReadAt)
+// that was unmapped under it, and without SetPanicOnFault the runtime ends
+// the process on it, and every volume the process serves with it.
 func Safely(fn func() error) (err error) {
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 	defer Catch(&err)
 	return fn()
 }

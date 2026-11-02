@@ -139,3 +139,17 @@ func TestVolStuckMountIsSeenThroughStaleStats(t *testing.T) {
 		t.Fatalf("volStuckMount = %q, %v; want vm_held named", why, stuck)
 	}
 }
+
+// A mount the daemon fenced after a memory fault is named, so the supervisor
+// hands the daemon off and the next one reopens it; a healthy list is not.
+func TestVolFaultedMount(t *testing.T) {
+	ms := []vold.MountInfo{{MountStats: vold.MountStats{MountID: "vm_a", Generation: 1}}}
+	if why, ok := volFaultedMount(ms); ok {
+		t.Fatalf("healthy mounts read as faulted: %s", why)
+	}
+	ms = append(ms, vold.MountInfo{MountStats: vold.MountStats{MountID: "vm_b", Generation: 3, SandboxID: "sbx_1", Faulted: true}})
+	why, ok := volFaultedMount(ms)
+	if !ok || !strings.Contains(why, "vm_b/g3") {
+		t.Fatalf("faulted mount not named: %q %v", why, ok)
+	}
+}

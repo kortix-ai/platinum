@@ -107,29 +107,72 @@ func (w *writeBehind) loop() {
 			if m.st.ReadOnly || m.closed.Load() || !m.st.Policy.WriteBehind || m.st.Policy.Format >= FormatChunked {
 				continue
 			}
-			w.scan(m)
+			w.scanGuarded(m)
 		}
 	}
+}
+
+// scanGuarded is scan for the loop: a fault reading the epoch files ends
+// this scan (and fences a live epoch), never the daemon.
+func (w *writeBehind) scanGuarded(m *Mount) {
+	defer faultsAsPanics()()
+	defer m.recoverFault("write-behind scan")
+	w.scan(m)
 }
 
 // scan uploads the active epoch's idle blocks.
 func (w *writeBehind) scan(m *Mount) {
 	ls := m.acquire()
+	handed := false // the upload goroutine releases ls once it took it over
+	defer func() {
+		if !handed {
+			m.release(ls)
+		}
+	}()
 	a := ls.active
 	if a == nil || len(ls.frozen) > 0 || a.bm.wseq == nil {
 		// With an epoch waiting for its commit, the layers under the active
 		// one are not the base the commit will compose on.
-		m.release(ls)
 		return
 	}
 	dirty := a.bm.dirtyBlocks()
 	if len(dirty) < wbMinDirty {
-		m.release(ls)
 		return
 	}
-	now := time.Now()
 	s := &m.wb
+	todo := w.idleBlocks(s, a, dirty, time.Now())
+	if len(todo) == 0 {
+		return
+	}
+	handed = true
+	go func() {
+		defer m.release(ls)
+		var wg sync.WaitGroup
+		for _, blk := range todo {
+			if w.d.commitUploads.Load() > 0 || w.d.ctx.Err() != nil {
+				s.mu.Lock()
+				delete(s.busy, blk)
+				s.mu.Unlock()
+				continue
+			}
+			w.sem <- struct{}{}
+			wg.Add(1)
+			go func(blk int64) {
+				defer wg.Done()
+				defer func() { <-w.sem }()
+				w.upload(m, ls, a, blk)
+			}(blk)
+		}
+		wg.Wait()
+	}()
+}
+
+// idleBlocks marks busy, and returns, the dirty blocks of a that no write
+// touched for w.idle. The lock is released by a defer, so a fault reading
+// the epoch cannot leave it held.
+func (w *writeBehind) idleBlocks(s *mountWB, a *epoch, dirty []int64, now time.Time) []int64 {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.epoch != a.id || s.recs == nil {
 		s.recs, s.seen, s.busy, s.epoch = map[int64]wbRec{}, map[int64]wbSeen{}, map[int64]bool{}, a.id
 	}
@@ -153,34 +196,12 @@ func (w *writeBehind) scan(m *Mount) {
 	for _, blk := range todo {
 		s.busy[blk] = true
 	}
-	s.mu.Unlock()
-	if len(todo) == 0 {
-		m.release(ls)
-		return
-	}
-	go func() {
-		defer m.release(ls)
-		var wg sync.WaitGroup
-		for _, blk := range todo {
-			if w.d.commitUploads.Load() > 0 || w.d.ctx.Err() != nil {
-				s.mu.Lock()
-				delete(s.busy, blk)
-				s.mu.Unlock()
-				continue
-			}
-			w.sem <- struct{}{}
-			wg.Add(1)
-			go func(blk int64) {
-				defer wg.Done()
-				defer func() { <-w.sem }()
-				w.upload(m, ls, a, blk)
-			}(blk)
-		}
-		wg.Wait()
-	}()
+	return todo
 }
 
-// upload composes one block of the active epoch a and stores it.
+// upload composes one block of the active epoch a and stores it. A fault
+// reading the epoch fails this block (and fences a live epoch), never the
+// daemon.
 func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 	s := &m.wb
 	defer func() {
@@ -188,6 +209,8 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 		delete(s.busy, blk)
 		s.mu.Unlock()
 	}()
+	defer faultsAsPanics()()
+	defer m.recoverFault("write-behind upload")
 	ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "wb/"+m.key()), time.Minute)
 	defer cancel()
 	q := a.bm.wseqOf(blk)
