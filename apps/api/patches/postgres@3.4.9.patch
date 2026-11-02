@@ -1,5 +1,5 @@
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..ae53082e63f36e5e047be1eae23d2b933757c8dc 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a4a7a947025ff0c3b144d106e81fabb8a4791fd8 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -106,6 +106,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -507,19 +507,28 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..ae53082e63f36e5e047be1eae23d2b93
      }
    }
  
-@@ -855,6 +1196,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -855,6 +1196,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function CopyInResponse() {
-+    // Platinum: a COPY in a pipelined BEGIN's group. The group's Sync reached
-+    // the server while it was in copy-in mode, which ignores Sync, so the
-+    // copy's end is followed by one of its own: once, after CopyDone or
-+    // CopyFail, whichever goes first (the stream is destroyed after its final).
-+    let resync = query.grouped && groupZ
++    // Platinum: a COPY in a pipelined BEGIN's group. The group's Sync follows
++    // the COPY on the wire, so it reaches the server in copy-in mode, which
++    // ignores Sync; the copy's end is then followed by one Sync of its own:
++    // once, after CopyDone or CopyFail, whichever goes first (the stream is
++    // destroyed after its final). The copy's bytes go to the socket directly,
++    // so the group's Sync, still in `chunk` if BEGIN's reply came in the same
++    // read as this, is flushed first: written after CopyDone it would end the
++    // group itself and the extra Sync would be one ReadyForQuery too many,
++    // shifting every later statement's result by one.
++    // A grouped statement pipelined behind the COPY already ended copy-in mode
++    // on the server (any non-copy message aborts it), so the group's Sync is
++    // not ignored and no Sync of the copy's own is due.
++    let resync = query.grouped && groupZ && !(sent.length && sent.peek().grouped)
++    resync && chunk && nextWrite()
      stream = new Stream.Writable({
        autoDestroy: true,
        write(chunk, encoding, callback) {
-@@ -863,10 +1209,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -863,10 +1218,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        destroy(error, callback) {
          callback(error)
          socket.write(b().f().str(error + b.N).end())
@@ -532,7 +541,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..ae53082e63f36e5e047be1eae23d2b93
          final = callback
          stream = null
        }
-@@ -921,7 +1269,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -921,7 +1278,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* c8 ignore next 3 */
    function EmptyQueryResponse() {

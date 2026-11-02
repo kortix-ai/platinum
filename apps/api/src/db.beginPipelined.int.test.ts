@@ -218,21 +218,41 @@ run('an error in the pipelined first statement rolls back and leaves the connect
 // A client-side proxy that records every frontend message and can corrupt the
 // next BEGIN on its way to the server (`begin` -> `bXgin`, a syntax error), so
 // the server really refuses a plain BEGIN with statements pipelined behind it.
+// With `holdForCopyIn` it holds what the server sends until a CopyInResponse
+// is among it, then hands it all over in one write: BEGIN's reply and the
+// CopyInResponse arrive in one read.
 type Msg = { type: string; text?: string };
 async function recordingProxy() {
   const target = new URL(url!);
-  const state = { corruptNextBegin: false, msgs: [] as Msg[] };
+  const state = { corruptNextBegin: false, holdForCopyIn: false, msgs: [] as Msg[] };
   const listener = Bun.listen<{ upstream?: Awaited<ReturnType<typeof Bun.connect>>; pending: Uint8Array[]; buf: Buffer; started: boolean }>({
     hostname: '127.0.0.1',
     port: 0,
     socket: {
       async open(client) {
         client.data = { pending: [], buf: Buffer.alloc(0), started: false };
+        let sbuf = Buffer.alloc(0); // the server stream past its last whole message
+        let held: Buffer[] = [];
         client.data.upstream = await Bun.connect({
           hostname: target.hostname,
           port: Number(target.port || 5432),
           socket: {
-            data(_up, chunk) { client.write(new Uint8Array(chunk)); },
+            data(_up, chunk) {
+              const copy = Buffer.from(chunk);
+              let b = Buffer.concat([sbuf, copy]);
+              let copyIn = false;
+              while (b.length >= 5 && b.length >= 1 + b.readInt32BE(1)) {
+                copyIn ||= b[0] === 0x47; // 'G'
+                b = b.subarray(1 + b.readInt32BE(1));
+              }
+              sbuf = Buffer.from(b);
+              if (!state.holdForCopyIn) return void client.write(new Uint8Array(copy));
+              held.push(copy);
+              if (!copyIn) return;
+              state.holdForCopyIn = false;
+              client.write(new Uint8Array(Buffer.concat(held)));
+              held = [];
+            },
             close() { client.end(); },
             error() { client.end(); },
           },
@@ -432,6 +452,45 @@ run('a COPY FROM STDIN right behind BEGIN completes and the transaction commits'
   } finally {
     await one`drop table if exists begin_pipelined_copy`;
     await one.end({ timeout: 2 });
+  }
+});
+
+// BEGIN's reply and the CopyInResponse in one read: the group's Sync is still
+// unsent when the copy's bytes go out. It must go out ahead of them, where
+// copy-in mode ignores it; behind CopyDone it is one ReadyForQuery too many and
+// the next statement resolves with the COPY's reply instead of its own.
+run('a COPY whose CopyInResponse lands with BEGIN\'s reply keeps every result its own', async () => {
+  for (const prepare of [false, true]) {
+    const proxy = await recordingProxy();
+    const one = postgres(proxy.url, { max: 1, prepare, ssl: false, onnotice: () => {} });
+    try {
+      await one`create table if not exists begin_pipelined_copy2 (id int primary key, v text)`;
+      await one`truncate begin_pipelined_copy2`;
+      for (let i = 0; i < 3; i++) {
+        proxy.state.msgs.length = 0;
+        proxy.state.holdForCopyIn = true;
+        const done = one.begin(async (tx) => {
+          const w = await tx`copy begin_pipelined_copy2 (id, v) from stdin`.writable();
+          w.write(`${i}\tcopied\n`);
+          w.end();
+          await new Promise((res, rej) => { w.on('finish', res); w.on('error', rej); });
+          const [{ n }] = await tx`select count(*)::int as n from begin_pipelined_copy2`;
+          const [{ v }] = await tx`select ${i + 100}::int as v`;
+          return [n, v];
+        });
+        const got = await Promise.race([done, new Promise((_, rej) => setTimeout(() => rej(new Error('copy wedged the connection')), 3000))]);
+        expect(got).toEqual([i + 1, i + 100]);
+        const copy = proxy.state.msgs.slice(proxy.state.msgs.findIndex((m) => m.type === 'Q'));
+        // The group's Sync before the copy's data, then CopyDone and the copy's own Sync.
+        expect(copy.map((m) => m.type).slice(0, 5).join(' ')).toBe('Q S d c S');
+        const [{ z }] = await one`select ${-i - 1}::int as z`;
+        expect(z).toBe(-i - 1);
+      }
+    } finally {
+      await one`drop table if exists begin_pipelined_copy2`;
+      await one.end({ timeout: 2 });
+      proxy.stop();
+    }
   }
 });
 
