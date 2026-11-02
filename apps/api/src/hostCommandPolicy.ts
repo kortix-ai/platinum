@@ -1133,6 +1133,24 @@ export async function enqueueHostCommand<O extends string>(
   return insertCommand(args, await commandRow(args, tx), tx);
 }
 
+/**
+ * enqueueHostCommand in two halves, for a caller with a write of its own to make
+ * first: the reads that build the row (the egress replay, the size read, the
+ * mounts) go out NOW, beside that write, and the INSERT waits for insert().
+ * /start reads beside its claim re-check this way, instead of after it: one
+ * sequential database round trip fewer per start (scripts/cp-roundtrips.sh).
+ *
+ * Never transactional. A read failure surfaces from insert(), exactly as from
+ * enqueueHostCommand; a caller that returns without inserting leaves nothing
+ * written and no rejection unhandled.
+ */
+export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>): { insert: () => Promise<string> } {
+  const args = argsIn as EnqueueArgs;
+  const row = commandRow(args);
+  row.catch(() => {});
+  return { insert: async () => insertCommand(args, await row) };
+}
+
 /** The row enqueueHostCommand inserts, with the reads it takes to build it. */
 async function commandRow(args: EnqueueArgs, tx?: any) {
   const id = `cmd_${ulid()}`;

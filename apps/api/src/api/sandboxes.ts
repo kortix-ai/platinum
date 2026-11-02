@@ -114,7 +114,7 @@ import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
 // part — an OOM cascade is a worse availability outcome than a predictable 503.
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
-import { enqueueHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
+import { enqueueHostCommand, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
@@ -7921,6 +7921,61 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           503, { 'Retry-After': String(ra) });
       }
     }
+    // Carry snap_refs (CAS chunk manifests) so the host can fetch the rootfs +
+    // memory snapshot from S3 when the local stop-snap dir is missing (host
+    // restart lost the jaildir, a cleanup reaped it, or a cross-host land). Same
+    // self-heal /resume already had; /start was the odd one out and hit
+    // "read stop-meta: ENOENT" → failed-start whenever the local files were gone.
+    const startRefsFresh = snapRefsFreshForCurrentStop(fresh!);
+    if (hasCompleteImmutableResumeRefs(fresh!) && !startRefsFresh) {
+      console.log(`[start] ${id}: withholding snap refs (generation ${fresh!.snapRefsGeneration} uploaded before the current stop)`);
+    }
+    const startSnapRefs = hasCompleteImmutableResumeRefs(fresh!) && startRefsFresh ? {
+      rootfsManifestKey: fresh!.snapRefsRootfsKey,
+      rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
+      memManifestKey:    fresh!.snapRefsMemKey,
+      memSizeBytes:      fresh!.snapRefsMemSize ?? 0,
+      sidecarS3Key:      fresh!.snapRefsSidecarKey ?? '',
+	  sidecarSizeBytes:  fresh!.snapRefsSidecarSize ?? 0,
+      s3Bucket:          fresh!.snapRefsBucket ?? '',
+      descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
+      descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
+      generation:        fresh!.snapRefsGeneration ?? '',
+      captureToken:      fresh!.snapCaptureToken ?? '',
+    } : null;
+    // The stored egress policy is spliced in by the enqueue — sandbox.start is
+    // classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
+    // from scratch here, taking the per-sandbox nft chain with it.
+    //
+    // ENV, because a resume is a COLD BOOT and the guest's environment is
+    // built from the kernel cmdline the host writes at start. The agent's
+    // pendingEnvVars is in-memory, filled by sandbox.create; a start that
+    // sends none leaves a cell running with no configuration at all.
+    // Measured on dev 2026-09-08: a cell created with CELLD_VAR_* answered
+    // `{"backend":"cell"}` before a stop/start and `{"backend":"daemon"}`
+    // after it — every resumed session came back unconfigured, with no
+    // model and none of its own tools, and nothing reported an error.
+    //
+    // The command's own reads (the egress replay and the size read, see
+    // prepareHostCommand) need nothing from the claim re-check below, so they go
+    // out beside it instead of after it: one database round trip fewer per
+    // start. The INSERT still waits for the claim to hold.
+    const startCommand = prepareHostCommand({
+      hostId: fresh!.hostId!,
+      sandboxId: id,
+      op: 'sandbox.start',
+      // runtime/orgId for the same reason sandbox.create carries them: a host
+      // that never held this sandbox has no storage identity for it and no
+      // marker to recover one from. Without these a cell resumed anywhere but
+      // its original host boots with that host's credential and 403s on every
+      // storage request. Absent on an older agent, which ignores them.
+      payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
+                 envVars: sbx.envVars ?? {},
+                 // The address the memory image carries. Lets the host refuse an
+                 // occupied one before it fetches the snapshot from S3.
+                 ...(fresh!.internalIp ? { ip: fresh!.internalIp } : {}),
+                 ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
+    });
     // RE-CHECK THE TOMBSTONE. The claim at the top of this route took
     // `deleted_at IS NULL`, but everything between there and here can WAIT:
     // sandbox.unarchive inline for up to UNARCHIVE_INLINE_WAIT_MS (45 s), and
@@ -7975,56 +8030,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     claim = { state: 'starting', token: (stillOurs as any[])[0].claim_token };
     invalidateSbx(id);
-    // Carry snap_refs (CAS chunk manifests) so the host can fetch the rootfs +
-    // memory snapshot from S3 when the local stop-snap dir is missing (host
-    // restart lost the jaildir, a cleanup reaped it, or a cross-host land). Same
-    // self-heal /resume already had; /start was the odd one out and hit
-    // "read stop-meta: ENOENT" → failed-start whenever the local files were gone.
-    const startRefsFresh = snapRefsFreshForCurrentStop(fresh!);
-    if (hasCompleteImmutableResumeRefs(fresh!) && !startRefsFresh) {
-      console.log(`[start] ${id}: withholding snap refs (generation ${fresh!.snapRefsGeneration} uploaded before the current stop)`);
-    }
-    const startSnapRefs = hasCompleteImmutableResumeRefs(fresh!) && startRefsFresh ? {
-      rootfsManifestKey: fresh!.snapRefsRootfsKey,
-      rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
-      memManifestKey:    fresh!.snapRefsMemKey,
-      memSizeBytes:      fresh!.snapRefsMemSize ?? 0,
-      sidecarS3Key:      fresh!.snapRefsSidecarKey ?? '',
-	  sidecarSizeBytes:  fresh!.snapRefsSidecarSize ?? 0,
-      s3Bucket:          fresh!.snapRefsBucket ?? '',
-      descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
-      descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
-      generation:        fresh!.snapRefsGeneration ?? '',
-      captureToken:      fresh!.snapCaptureToken ?? '',
-    } : null;
-    // The stored egress policy is spliced in by enqueueHostCommand — sandbox.start
-    // is classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
-    // from scratch here, taking the per-sandbox nft chain with it.
     try {
-      // ENV, because a resume is a COLD BOOT and the guest's environment is
-      // built from the kernel cmdline the host writes at start. The agent's
-      // pendingEnvVars is in-memory, filled by sandbox.create; a start that
-      // sends none leaves a cell running with no configuration at all.
-      // Measured on dev 2026-09-08: a cell created with CELLD_VAR_* answered
-      // `{"backend":"cell"}` before a stop/start and `{"backend":"daemon"}`
-      // after it — every resumed session came back unconfigured, with no
-      // model and none of its own tools, and nothing reported an error.
-      await enqueueHostCommand({
-        hostId: fresh!.hostId!,
-        sandboxId: id,
-        op: 'sandbox.start',
-        // runtime/orgId for the same reason sandbox.create carries them: a host
-        // that never held this sandbox has no storage identity for it and no
-        // marker to recover one from. Without these a cell resumed anywhere but
-        // its original host boots with that host's credential and 403s on every
-        // storage request. Absent on an older agent, which ignores them.
-        payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
-                   envVars: sbx.envVars ?? {},
-                   // The address the memory image carries. Lets the host refuse an
-                   // occupied one before it fetches the snapshot from S3.
-                   ...(fresh!.internalIp ? { ip: fresh!.internalIp } : {}),
-                   ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
-      });
+      await startCommand.insert();
       timing.mark('enqueue');
     } catch (e: any) {
       // Both branches own exactly one reservation here: schedule() for a move,
