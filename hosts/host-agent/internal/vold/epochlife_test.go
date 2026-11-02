@@ -188,6 +188,37 @@ func TestEpochLifetimeStress(t *testing.T) {
 	}
 }
 
+// panicCP fails a commit the hard way: a panic inside the try, which
+// runCommit recovers.
+type panicCP struct{ *fastCP }
+
+func (panicCP) SubmitCommit(context.Context, CommitReq) (CommitResp, error) {
+	panic("a fault inside the commit")
+}
+
+// A commit try that panics still unpins the set it read its epoch through:
+// otherwise the retire that follows could never free the epoch, and its
+// files, mappings and retired directory stayed until a restart.
+func TestCommitPanicUnpins(t *testing.T) {
+	m, cp, _ := newFastMount(t, 8*BlockSize, true)
+	lifeWrite(t, m, 3, "one")
+	e := takeEpoch(t, m)
+	m.d.cfg.CP = panicCP{cp}
+	pinned := m.ls.Load()
+	func() {
+		defer func() { _ = recover() }() // runCommit's recover
+		m.commitMu.Lock()
+		defer m.commitMu.Unlock()
+		_, _ = m.drainFrozen(context.Background())
+		t.Fatal("the commit did not panic")
+	}()
+	if r := pinned.refs.Load(); r != 0 {
+		t.Fatalf("the set the panicked try pinned has refs=%d", r)
+	}
+	m.d.retireOnce(m)
+	waitFor(t, "the retired mount's epoch to be freed", e.freed.Load)
+}
+
 // The read path: pin, read units held by an epoch, unpin.
 func BenchmarkReadPinnedEpoch(b *testing.B) {
 	m := newTestMount(b, 8*BlockSize)

@@ -5,6 +5,7 @@ package vold
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -128,18 +129,22 @@ func replayPath(dir string, id int) string {
 // reused the directory and the number.
 func (e *epoch) remove(dir string) {
 	op, bp := epochPaths(dir, e.id)
-	for _, pf := range []struct {
+	files := []struct {
 		path string
 		f    *os.File
-	}{{op, e.ovl}, {bp, e.bm.f}} {
+	}{{op, e.ovl}, {bp, e.bm.f}}
+	if r := e.rp(); r != nil && r.f != nil {
+		files = append(files, struct {
+			path string
+			f    *os.File
+		}{r.path, r.f})
+	}
+	for _, pf := range files {
 		if a, err := pf.f.Stat(); err == nil {
 			if b, err := os.Stat(pf.path); err == nil && os.SameFile(a, b) {
 				_ = os.Remove(pf.path)
 			}
 		}
-	}
-	if e.rp() != nil {
-		e.rp().Remove()
 	}
 	e.dropJournal(dir)
 	e.close()
@@ -152,8 +157,18 @@ func (e *epoch) release(fn func()) {
 	e.free.Store(&fn)
 	if e.users.Load() == 0 {
 		e.runFree()
+		return
 	}
+	time.AfterFunc(epochHeldWarn, func() {
+		if !e.freed.Load() {
+			log.Printf("[vold] epoch %d released %s ago is still held by %d layer sets a reader pins: its files stay open", e.id, epochHeldWarn, e.users.Load())
+		}
+	})
 }
+
+// epochHeldWarn is how long a released epoch may wait for its readers before
+// the wait is logged (a read that never ends keeps its files open).
+const epochHeldWarn = 10 * time.Minute
 
 // unuse drops one retired set's hold on the epoch.
 func (e *epoch) unuse() {
