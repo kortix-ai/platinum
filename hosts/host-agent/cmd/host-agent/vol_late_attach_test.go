@@ -26,8 +26,21 @@ type lateAttachVold struct {
 	release  chan struct{}
 }
 
+// forgetAttachState drops the process-wide attach registry's entry for one
+// mount: a detach leaves a mark that refuses any later attach of the mount
+// id, so a test that detaches would poison its own re-run (-count=N) and any
+// other test using the id.
+func forgetAttachState(mount string) {
+	volAttachMu.Lock()
+	delete(volDetached, mount)
+	delete(volAttaches, mount)
+	volAttachMu.Unlock()
+}
+
 func startLateAttachVold(t *testing.T, mount string) *lateAttachVold {
 	t.Helper()
+	forgetAttachState(mount)
+	t.Cleanup(func() { forgetAttachState(mount) })
 	v := &lateAttachVold{openSeen: make(chan struct{}, 4), release: make(chan struct{})}
 	mi := vold.MountInfo{MountPath: "/data"}
 	mi.MountID, mi.Generation = mount, 1
