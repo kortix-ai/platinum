@@ -65,6 +65,9 @@ type Gateway struct {
 	// subNoReadAhead turns a sub_path build's read-ahead off (tests compare
 	// the two).
 	subNoReadAhead bool
+	// subDeltaCheckEvery overrides subDeltaCheckEvery (tests: 1 checks
+	// every delta derivation).
+	subDeltaCheckEvery int
 }
 
 // New builds a gateway.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // A sub_path mount's sync under a head that moves on every read and whose
@@ -116,5 +118,44 @@ func TestVolSyncSubPathDeriveOldControlPlane(t *testing.T) {
 	}
 	if r := rig.sync(t); r["deferred"] != "deriving" {
 		t.Fatalf("sync = %v, want deferred=deriving", r)
+	}
+}
+
+// Against an earlier head's image (Behind), a record of what the log applied
+// never runs out: that image may predate the writer's commit the log applied
+// ahead of it, however long ago, and taking it would roll the file back (or
+// remove it) until the next sync. Against the head, the record runs out at
+// volLogHoldFor as before. The same for a read-only view (volViewOwed).
+func TestVolLogHoldNeverRunsOutAgainstAnEarlierImage(t *testing.T) {
+	const mount = "vm_logbehind"
+	t.Cleanup(func() { volLogMu.Lock(); delete(volLogRecs, mount); volLogMu.Unlock() })
+	older := volimg.VidOf("vc_01M3WFYCJCNZN6Z7P83HT1FEPW")
+	logged := volimg.VidOf("vc_01M3WG2Y0J81Q8ZQ5J0Y3W8C2B")
+	now := time.Now()
+	note := func() {
+		volLogNote(mount, map[string]volLogRec{
+			"put": {op: "put", vid: logged, at: now.Add(-2 * volLogHoldFor)},
+			"del": {op: "del", vid: older, at: now.Add(-2 * volLogHoldFor)},
+		})
+	}
+	changes := func() []volimg.Change {
+		return []volimg.Change{{Path: "put", M: logFile("put", older)}, {Path: "del", M: logFile("del", older)}}
+	}
+	note()
+	if out, held := volLogHoldBack(mount, changes(), volLogHoldClock(now, true)); held != 2 || len(out) != 0 {
+		t.Fatalf("behind: held %d, applied %d; want both held", held, len(out))
+	}
+	if _, ok := volLogRecFor(mount, "put"); !ok {
+		t.Fatal("the record went against an earlier image")
+	}
+	// A view's catch-up keeps them waiting too, instead of bringing the
+	// paths to the earlier image's state.
+	idx := testLogIndex(t, logFile("del", older), logFile("put", older))
+	owed, settled, waiting, err := volViewOwed(context.Background(), mount, idx, nil, volLogHoldClock(now, true))
+	if err != nil || len(owed) != 0 || len(settled) != 0 || waiting != 2 {
+		t.Fatalf("view behind: owed=%d settled=%d waiting=%d err=%v; want 2 waiting", len(owed), len(settled), waiting, err)
+	}
+	if out, held := volLogHoldBack(mount, changes(), volLogHoldClock(now, false)); held != 0 || len(out) != 2 {
+		t.Fatalf("at head: held %d, applied %d; want the run-out records applied", held, len(out))
 	}
 }

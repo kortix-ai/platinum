@@ -153,6 +153,7 @@ func TestSubImageDeltaEqualsBuild(t *testing.T) {
 	for _, seed := range []int64{1, 2, 3} {
 		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) {
 			r := newSubRig(t, 0)
+			r.g.subDeltaCheckEvery = 1 // and no correct delta is reported diverged
 			rng := rand.New(rand.NewSource(seed))
 			p := subGenesis(r.mergeRig, true)
 			pSub := r.derive(r.g, p, nil)
@@ -164,6 +165,9 @@ func TestSubImageDeltaEqualsBuild(t *testing.T) {
 				r.must(err)
 				if r.logged(mark, " delta from="+p.CommitID) {
 					deltas++
+				}
+				if r.logged(mark, "diverged") {
+					t.Fatalf("round %d: a correct delta was reported diverged", round)
 				}
 				gotDesc := describeTree(r.mergeRig, h, got)
 				// The index the delta published is what its image holds.

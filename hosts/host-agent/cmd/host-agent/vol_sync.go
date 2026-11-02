@@ -627,9 +627,13 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if try == volSyncSettleTries {
 			wait = volSyncHeldWait
 		}
-		// From M: a sub_path mount's head read is answered at once, with an
-		// earlier head's image of the folder that contains M or with
-		// nothing newer yet, never held while the head's image is derived.
+		// From M: a sub_path mount's head read is never held while the
+		// head's image is derived. It is answered with the head's image, an
+		// earlier head's that contains M, or, when the folder has no image
+		// newer than M yet, after waiting a few seconds at most for the
+		// derivation in flight (a delta: it lands well within that). The
+		// commits stay held meanwhile; a writer's sync waits for that one
+		// derivation instead of ending empty and committing again.
 		hr, err = (volCP{}).AwaitSettledHead(wctx, mountID, m.CommitID, wait)
 		if yielded() {
 			return nil, errVolSyncYielded
@@ -708,7 +712,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	steps.mark("diff")
 	// Paths the drive change log brought further than head has yet.
-	changes, logHeld := volLogHoldBack(mountID, changes, time.Now())
+	changes, logHeld := volLogHoldBack(mountID, changes, volLogHoldClock(time.Now(), hr.Behind))
 	changes = volDropDirTimes(changes)
 	changes = volSyncIgnored(ctx, sandboxID, mi, gw, hIdx, h, changes)
 	if len(changes) == 0 && logHeld == 0 {
@@ -1357,7 +1361,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	// (volLogHoldBack); the paths it holds back, and every other one the log
 	// recorded, are brought to head once head has them (volViewOwed).
 	defer volFileGate(mountID)()
-	now := time.Now()
+	now := volLogHoldClock(time.Now(), hr.Behind)
 	owed, settled, waiting, err := volViewOwed(ctx, mountID, hIdx, changes, now)
 	if err != nil {
 		return nil, fmt.Errorf("sync: log records: %w", err)

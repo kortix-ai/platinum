@@ -14,7 +14,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
-import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, syncSubimage } from './mounts';
+import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, retryFolderDerivation, syncSubimage } from './mounts';
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
@@ -1290,6 +1290,11 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
           if (p.subPath) await scheduleFolderSync(p.volumeId, p.subPath);
         } else if (p.volumeId) {
           notifyVol(`vol-sub:${p.volumeId}`);
+          // Failed: asked for again once, so a mount told it was being
+          // derived is not left to the minute reconcile.
+          if (body.status === 'failed' && p.subPath && r.code !== 'sub_path_too_large') {
+            await retryFolderDerivation(p.volumeId, p.subPath);
+          }
         }
         return;
       case 'volume.flush_l2':
