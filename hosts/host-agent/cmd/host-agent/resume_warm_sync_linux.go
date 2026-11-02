@@ -4,9 +4,9 @@ package main
 
 import (
 	"encoding/binary"
-	"io"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
