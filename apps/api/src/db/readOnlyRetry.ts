@@ -29,7 +29,7 @@
 // on the client every query already goes through, and no call site opts in.
 
 import type { Sql } from 'postgres';
-import { isConnectTimeoutError, isDroppedConnectionError, isReadOnlyDbError, isUnsentStatementError } from '../dbErrors';
+import { connectionAgeFields, isConnectTimeoutError, isDroppedConnectionError, isReadOnlyDbError, isUnsentStatementError } from '../dbErrors';
 
 // Hardcoded on purpose (no new env knobs). 4 attempts over ~230ms: long enough
 // for the pooler to route us somewhere else several times, short enough that the
@@ -195,6 +195,8 @@ async function retrying<T>(
   let connects = 0;
   let unsent = 0;
   let readOnly = 0;
+  let dropFields = '';
+  let unsentFields = '';
   for (;;) {
     try {
       const out = await run();
@@ -202,14 +204,14 @@ async function retrying<T>(
         droppedReadRetryStats.recovered++;
         console.warn(
           `[db.dropped] recovered after ${drops} dropped connection(s) under ${label(what)} ` +
-          `(total retries=${droppedReadRetryStats.retries}, recovered=${droppedReadRetryStats.recovered})`,
+          `(total retries=${droppedReadRetryStats.retries}, recovered=${droppedReadRetryStats.recovered})${dropFields}`,
         );
       }
       if (unsent > 0) {
         unsentRetryStats.recovered++;
         console.warn(
           `[db.unsent] recovered after ${unsent} statement(s) lost before they ran under ${label(what)} ` +
-          `(total retries=${unsentRetryStats.retries}, recovered=${unsentRetryStats.recovered})`,
+          `(total retries=${unsentRetryStats.retries}, recovered=${unsentRetryStats.recovered})${unsentFields}`,
         );
       }
       if (connects > 0) {
@@ -245,6 +247,7 @@ async function retrying<T>(
       if (isUnsentStatementError(e) && connectRetryable()) {
         if (unsent + 1 < UNSENT_ATTEMPTS) {
           unsentRetryStats.retries++;
+          unsentFields = connectionAgeFields(e);
           await new Promise((r) => setTimeout(r, UNSENT_BACKOFF_MS[unsent++]));
           continue;
         }
@@ -254,6 +257,7 @@ async function retrying<T>(
       if (!isReadOnlyDbError(e)) {
         if (drops + 1 < DROP_ATTEMPTS && isDroppedConnectionError(e) && pureRead?.()) {
           droppedReadRetryStats.retries++;
+          dropFields = connectionAgeFields(e);
           await new Promise((r) => setTimeout(r, DROP_BACKOFF_MS[drops++]));
           continue;
         }

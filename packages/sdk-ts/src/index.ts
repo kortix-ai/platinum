@@ -874,7 +874,7 @@ export {
   PlatinumTimeoutError, PlatinumConnectionError,
   AtomicReplaceUnsupportedError,
   VolumeNotFoundError, VolumeExistsError, VolumeBusyError, QuotaExceededError,
-  ReadOnlyMountError, CommitFailedError,
+  ReadOnlyMountError, CommitFailedError, VolumeLockedError,
 } from './errors.js';
 export type { VolumeHolder } from './errors.js';
 
