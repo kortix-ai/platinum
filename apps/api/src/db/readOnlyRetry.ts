@@ -246,7 +246,9 @@ export async function recycleSilent(client: any, q: any, since: number, unanswer
   try {
     silentStats.checked++;
     if (quietFor() < hedge.ms) {
-      await new Promise((r) => { const t = setTimeout(r, hedge.ms - quietFor()); (t as any).unref?.(); });
+      // Rounded up: a timer of 4,999.4 ms fires at 4,999, and "quiet for less than the
+      // window" would then leave a silent socket alone by a fraction of a millisecond.
+      await new Promise((r) => { const t = setTimeout(r, Math.ceil(hedge.ms - quietFor()) + 1); (t as any).unref?.(); });
     }
     if (quietFor() < hedge.ms || !unanswered()) { silentStats.answered++; left('it answered'); return; }
     const rows: any = await Promise.race([
