@@ -5,6 +5,7 @@ package main
 // point, syncfs, FIFREEZE and FITHAW go through the seams in vol.go.
 
 import (
+	"math/rand"
 	"os"
 	"path/filepath"
 	"sync"
@@ -89,5 +90,153 @@ func TestVolStuckFreezeHoldsOnlyItsOwnVolume(t *testing.T) {
 	}
 	if r := doVolThaw(req{Op: "vol_thaw", Serial: stuck}); !r.OK {
 		t.Fatalf("thaw: %+v", r)
+	}
+}
+
+// agent_upgrade refuses while a freeze is under way, not only once it is
+// recorded: an exec mid-freeze left a filesystem frozen with no record or
+// watchdog, or waited for good on a syncfs stuck in uninterruptible sleep.
+func TestVolAnyFrozenCountsAFreezeUnderWay(t *testing.T) {
+	const s = "pvinflight-1"
+	dir := t.TempDir()
+	release, entered := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unstick := func() { releaseOnce.Do(func() { close(release) }) }
+	oldMP, oldSync, oldFreeze, oldThaw := volFreezeMountPoint, volSyncfs, volFIFreeze, volFIThaw
+	volFreezeMountPoint = func(string) (string, resp, bool) { return dir, resp{}, true }
+	volSyncfs = func(*os.File) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	volFIFreeze = func(*os.File) syscall.Errno { return 0 }
+	volFIThaw = func(*os.File) syscall.Errno { return 0 }
+	volLegacyStateDirOverride = t.TempDir()
+	t.Cleanup(func() {
+		unstick()
+		volFreezeMountPoint, volSyncfs, volFIFreeze, volFIThaw = oldMP, oldSync, oldFreeze, oldThaw
+		volLegacyStateDirOverride = ""
+		volFreezeMu.Lock()
+		if st := volFrozen[s]; st != nil {
+			st.f.Close()
+			delete(volFrozen, s)
+		}
+		volFreezeMu.Unlock()
+	})
+	done := make(chan resp, 1)
+	go func() { done <- doVolFreeze(req{Op: "vol_freeze", Serial: s, FreezeTimeoutMs: 60_000}) }()
+	<-entered
+	got := make(chan bool, 1)
+	go func() { got <- volAnyFrozen() }()
+	select {
+	case v := <-got:
+		if !v {
+			t.Fatal("volAnyFrozen = false while a freeze was in its syncfs: an upgrade would exec under it")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("volAnyFrozen blocked behind a freeze in its syncfs")
+	}
+	unstick()
+	if r := <-done; !r.OK {
+		t.Fatalf("freeze: %+v", r)
+	}
+	if !volAnyFrozen() {
+		t.Fatal("volAnyFrozen = false with the freeze recorded")
+	}
+	if r := doVolThaw(req{Op: "vol_thaw", Serial: s}); !r.OK || volAnyFrozen() {
+		t.Fatalf("thaw: %+v, anyFrozen=%v", r, volAnyFrozen())
+	}
+}
+
+// Freeze, refreeze, thaw and watchdog thaws racing on the same and on
+// different volumes, against a fake filesystem that tracks what is really
+// frozen. Once quiet, nothing is frozen without a record (no watchdog would
+// thaw it), no record outlives its hold, no FITHAW hits a closed file, and
+// the per-volume lock table is empty again.
+func TestVolFreezeThawRacesKeepRecords(t *testing.T) {
+	serials := []string{"pvra-1", "pvrb-1", "pvrc-1"}
+	dirs := map[string]string{}
+	for _, s := range serials {
+		dirs[s] = t.TempDir()
+	}
+	var mu sync.Mutex
+	frozen := map[string]bool{} // by path
+	oldMP, oldSync, oldFreeze, oldThaw := volFreezeMountPoint, volSyncfs, volFIFreeze, volFIThaw
+	volFreezeMountPoint = func(s string) (string, resp, bool) { return dirs[s], resp{}, true }
+	volSyncfs = func(*os.File) error { time.Sleep(time.Duration(rand.Intn(300)) * time.Microsecond); return nil }
+	volFIFreeze = func(f *os.File) syscall.Errno {
+		mu.Lock()
+		defer mu.Unlock()
+		if frozen[f.Name()] {
+			return syscall.EBUSY
+		}
+		frozen[f.Name()] = true
+		return 0
+	}
+	volFIThaw = func(f *os.File) syscall.Errno {
+		if _, err := f.Stat(); err != nil {
+			t.Errorf("FITHAW on a closed file: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !frozen[f.Name()] {
+			return syscall.EINVAL
+		}
+		frozen[f.Name()] = false
+		return 0
+	}
+	volLegacyStateDirOverride = t.TempDir()
+	t.Cleanup(func() {
+		volFreezeMountPoint, volSyncfs, volFIFreeze, volFIThaw = oldMP, oldSync, oldFreeze, oldThaw
+		volLegacyStateDirOverride = ""
+	})
+	var wg sync.WaitGroup
+	for w := 0; w < 12; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			r := rand.New(rand.NewSource(int64(w)))
+			for i := 0; i < 400; i++ {
+				s := serials[r.Intn(len(serials))]
+				switch r.Intn(4) {
+				case 0, 1:
+					id := ""
+					if r.Intn(2) == 0 {
+						id = "fz-" + s
+					}
+					doVolFreeze(req{Op: "vol_freeze", Serial: s, FreezeID: id, Refreeze: id != "" && r.Intn(2) == 0, FreezeTimeoutMs: 1 + r.Intn(5)})
+				case 2:
+					doVolThaw(req{Op: "vol_thaw", Serial: s})
+				case 3:
+					volThawSerial(s, dirs[s])
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	deadline := time.Now().Add(2 * time.Second) // watchdogs (holds of at most 5 ms) fire
+	for {
+		volFreezeMu.Lock()
+		quiet := len(volFrozen) == 0 && len(volSerialMu) == 0 && volFreezing == 0
+		volFreezeMu.Unlock()
+		if quiet || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	volFreezeMu.Lock()
+	defer volFreezeMu.Unlock()
+	for _, s := range serials {
+		if frozen[dirs[s]] && volFrozen[s] == nil {
+			t.Errorf("%s frozen with no record: no watchdog will thaw it", s)
+		}
+		if volFrozen[s] != nil {
+			t.Errorf("%s still has a record after its watchdog's hold", s)
+		}
+	}
+	if len(volSerialMu) != 0 || volFreezing != 0 {
+		t.Errorf("per-volume locks left: %d, freezes counted under way: %d", len(volSerialMu), volFreezing)
 	}
 }
