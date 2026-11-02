@@ -790,6 +790,13 @@ fi
 #           | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE] [HOST_IP]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
+# Keep a copy of everything this script prints: it ends in a reboot, which takes
+# the terminal (and any stage output an operator did not save) with it.
+# Root-only: a failing stage can print a token or key it was handed.
+PT_INSTALL_LOG="\${PT_INSTALL_LOG:-/var/log/platinum-install.log}"
+( umask 077; : >> "\$PT_INSTALL_LOG" )
+exec > >(tee -a "\$PT_INSTALL_LOG") 2>&1
+echo "[install] \$(date -u +%Y-%m-%dT%H:%M:%SZ) start — full log: \$PT_INSTALL_LOG"
 
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
@@ -976,6 +983,13 @@ if [ "$BUNDLE_READY" != 1 ]; then
   echo "[install] FATAL: no control-plane listener served one exact $EXPECTED_SOURCE_VERSION host artifact" >&2
   exit 1
 fi
+# Replace, don't overlay: files a previous install left behind (a script or unit
+# since removed, a bin/vmlinux this bundle no longer ships) would otherwise be
+# picked up by the steps below. Only the paths the bundle ships; host.env, data
+# and edge node_modules live elsewhere or are kept.
+case "$INSTALL_DIR" in /|"") echo "[install] FATAL: refusing to install into '$INSTALL_DIR'" >&2; exit 1 ;; esac
+rm -rf "$INSTALL_DIR/bin" "$INSTALL_DIR/infra" "$INSTALL_DIR/VERSION" "$INSTALL_DIR/apps/edge/src" \\
+  "$INSTALL_DIR/apps/edge/package.json" "$INSTALL_DIR/apps/edge/bun.lock" "$INSTALL_DIR/apps/edge/tsconfig.json"
 tar xzf "$BUNDLE_FILE" -C "$INSTALL_DIR"
 rm -f "$BUNDLE_FILE"
 echo "[install] extracted bundle to $INSTALL_DIR (\$(du -sh $INSTALL_DIR | cut -f1))"

@@ -132,7 +132,38 @@ var (
 	// Authorization bearer — the bootstrap token is single-use and would
 	// 401 on the first /commands/poll if we kept using it.
 	hostKeyFile = envOr("HOST_API_KEY_FILE", "/var/lib/platinum/host-api-key")
+	// Written once this process has registered. platinum-edge-env-sync waits for it, so it
+	// renders the edge's bearer from the key this boot settled on rather than a key from
+	// another control plane that the register is about to replace. Lives on tmpfs: a
+	// reboot clears it.
+	hostRegisteredFile = envOr("PT_HOST_REGISTERED_FILE", "/run/platinum/host-registered")
 )
+
+// hostKeyAdoptedThisProcess is set when /register returned a new per-host key.
+var hostKeyAdoptedThisProcess bool
+
+func clearHostRegistered() { _ = os.Remove(hostRegisteredFile) }
+
+func markHostRegistered() {
+	if err := os.MkdirAll(filepath.Dir(hostRegisteredFile), 0755); err == nil {
+		err = os.WriteFile(hostRegisteredFile, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0644)
+		if err == nil {
+			return
+		}
+	}
+	log.Printf("[host-agent] could not write %s; platinum-edge-env-sync falls back to its timeout", hostRegisteredFile)
+}
+
+// kickEdgeEnvSync re-renders the edge's control-plane bearer after this process adopted a
+// new host key. At boot the sync unit is usually still waiting for hostRegisteredFile, and
+// starting an active oneshot is a no-op; after an agent restart it runs the sync again.
+// Hosts without the unit (no edge proxy) ignore the error.
+func kickEdgeEnvSync() {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return
+	}
+	_ = exec.Command("systemctl", "--no-block", "start", "platinum-edge-env-sync.service").Run()
+}
 
 // A host key is minted BY one control plane and is meaningless to any other:
 // it is a row in that control plane's database, bound to a host id in the same
@@ -951,6 +982,7 @@ func main() {
 	// token — the env one is the bootstrap token, which gets consumed on
 	// first register and is no longer valid.
 	hostID = loadHostID()
+	clearHostRegistered()
 	if k := loadHostKey(); k != "" && hostKey == "" {
 		adminToken = k
 		persistedHostKeyAtBoot = true
@@ -974,6 +1006,10 @@ func main() {
 	hostID = id
 	saveHostID(hostID)
 	log.Printf("[host-agent] registered as %s", hostID)
+	markHostRegistered()
+	if hostKeyAdoptedThisProcess {
+		kickEdgeEnvSync()
+	}
 	reportCHCapabilities()
 
 	// Self-heal vsock trust: re-publish our :18048 cert to the CP (idempotent).
@@ -1642,6 +1678,7 @@ func register() (string, error) {
 	if resp.ApiKey != "" {
 		adminToken = resp.ApiKey
 		saveHostKey(resp.ApiKey)
+		hostKeyAdoptedThisProcess = true
 		log.Printf("[host-agent] received + stored long-lived host api key (replacing one-shot bootstrap token)")
 	}
 	return resp.ID, nil
@@ -3000,6 +3037,16 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if ready {
 			markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
+			// A new sandbox on a copied disk: the template's (or a builder's)
+			// machine-id and SSH host keys are replaced before anyone can use
+			// them (clone_hygiene.go). Its CRNG booted on its own, so a failure
+			// is logged, not fatal. A root volume may be an existing sandbox
+			// starting again, so it keeps an identity it already has.
+			hygMode := hygieneNewDisk
+			if _, rootVol := volRootDisk(p.SandboxID); rootVol {
+				hygMode = hygieneAdoptDisk
+			}
+			_, _ = guestCloneHygiene(p.SandboxID, hygMode)
 			// The RX-stall keepalive from the moment the guest answers, not from
 			// the next 30 s ensureNetKeepalives sweep. Kortix's first download
 			// after a cold boot (a ~40 MB project snapshot from S3) gets its
@@ -3277,6 +3324,13 @@ func handle(ctx context.Context, c hostCommand) {
 			refused.closeDisks()
 			errMsg = "restore: " + refused.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else if herr := reseedReplayedImage(p.SandboxID, p.SnapshotID); herr != nil {
+			// A memory snapshot can be restored again and again: each restore
+			// would replay the same CRNG output. Same handling as a guest that
+			// never answered: keep the disk, refuse the start.
+			stopVMKeepDisk(p.SandboxID)
+			errMsg = fmt.Sprintf("restore: clone hygiene: CRNG reseed refused: %v", herr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
 			// The devices opened at the head the control plane read when it
 			// sent the restore, which is older than the final commit above.
@@ -3303,6 +3357,17 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if waitForGuestReady(p.SandboxID, guestReadyTimeout()) {
+			// A clone is a new sandbox with its source's disk: new identity.
+			// From a memory image (a legacy snapshot) it also resumed the
+			// source's CRNG, so there the reseed is required, as on restore_clone.
+			if snapshotIsDiskOnly(p.SourceSandboxID, p.SnapshotID) {
+				_, _ = guestCloneHygiene(p.SandboxID, hygieneNewDisk)
+			} else if _, herr := guestCloneHygiene(p.SandboxID, hygieneSharedImage); herr != nil {
+				errMsg = fmt.Sprintf("clone hygiene: CRNG reseed refused, not serving a clone of a memory image: %v", herr)
+				stopVM(p.SandboxID)
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+				break
+			}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after clone", guestReadyTimeout())

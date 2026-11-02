@@ -697,11 +697,15 @@ const UPLOADED = sql`COALESCE((c.stats->>'uploadedBytes')::bigint, (c.stats->>'u
  * so a limit can only be stricter than the bill, never looser; the next sweep
  * brings both to the same measured number.
  *
- * `growthSince` is the uploaded-since-sweep sum for the volumes `where` selects.
+ * `growthSinceSweep` is the uploaded-since-sweep sum for the volumes `where`
+ * selects. It reads volume_commit_uploads, the same per-commit number (UPLOADED)
+ * kept by triggers on volume_commits (0166), so the sum is an index-only range
+ * per volume; read from volume_commits it was one wide heap page per commit
+ * (prod 2026-11-01: ~11.6k pages for one org, 7-30 s, 503 at the 30 s timeout).
  */
 const growthSinceSweep = (where: SQL) => sql`(SELECT COALESCE(sum(g.u), 0)::bigint FROM volumes v
-  CROSS JOIN LATERAL (SELECT COALESCE(sum(${UPLOADED}), 0) AS u FROM volume_commits c
-                       WHERE c.volume_id = v.id AND c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)) g
+  CROSS JOIN LATERAL (SELECT COALESCE(sum(cu.uploaded_bytes), 0) AS u FROM volume_commit_uploads cu
+                       WHERE cu.volume_id = v.id AND cu.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)) g
   WHERE ${where})`;
 /** The volumes the org budget counts: live v1 volumes that are not a root disk (volume_org_usage's rows). */
 const orgCounted = (orgId: string) => sql`v.org_id = ${orgId} AND v.driver = 'vold' AND v.deleted_at IS NULL AND v.mount_path IS DISTINCT FROM '/'`;

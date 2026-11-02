@@ -1686,9 +1686,6 @@
           "via": {
             "type": "string"
           },
-          "warm": {
-            "type": "boolean"
-          },
           "pool": {
             "type": [
               "string",

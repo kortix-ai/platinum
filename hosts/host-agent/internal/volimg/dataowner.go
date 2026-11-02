@@ -67,7 +67,13 @@ const (
 
 // blocks calls fn with each block range ino holds: data, extent tree nodes,
 // its xattr block. Nothing for a free inode.
-func (r *rawInodes) blocks(ino uint32, fn func(lo, hi uint64)) {
+func (r *rawInodes) blocks(ino uint32, fn func(lo, hi uint64)) { r.held(ino, true, fn) }
+
+// fileBlocks is blocks without the xattr block: one block can hold the
+// xattrs of many inodes, so it names none of them.
+func (r *rawInodes) fileBlocks(ino uint32, fn func(lo, hi uint64)) { r.held(ino, false, fn) }
+
+func (r *rawInodes) held(ino uint32, withACL bool, fn func(lo, hi uint64)) {
 	raw := r.inode(ino)
 	if raw == nil {
 		return
@@ -82,7 +88,7 @@ func (r *rawInodes) blocks(ino uint32, fn func(lo, hi uint64)) {
 	nblocks := le.Uint32(raw[28:])
 	var iblock [60]byte
 	copy(iblock[:], raw[40:100]) // raw is the cached block's: copied before a node read reuses it
-	if acl != 0 {
+	if acl != 0 && withACL {
 		fn(acl, acl+1)
 	}
 	switch {

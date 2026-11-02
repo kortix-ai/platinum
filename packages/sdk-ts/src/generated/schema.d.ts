@@ -1736,7 +1736,6 @@ export interface components {
             state: string;
             host_id?: string;
             via?: string;
-            warm?: boolean;
             /** @description Host pool requested; null = none. */
             pool?: string | null;
             /** @description 'any' | 'none'; null without a pool. */

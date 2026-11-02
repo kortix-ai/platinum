@@ -149,6 +149,7 @@ import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
+import { specSteps } from './templateSpecSteps';
 import { createPhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 
@@ -164,7 +165,7 @@ import { recordCreateTiming } from '../createTimingLog';
 // dance (POST /v1/templates/from-spec → poll → POST /v1/sandboxes).
 const ImageSpecZ = z.object({
   base_image:      z.string().min(1).max(256),
-  steps:           z.array(z.record(z.unknown())).default([]),
+  steps:           specSteps.default([]),
   entrypoint:      z.string().optional(),
   ready_cmd:       z.string().optional(),
   default_cpu:     z.number().int().min(1).max(16).optional(),
@@ -3589,7 +3590,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // made for auth.sign_in_failed. It makes "is anyone actually hitting the
       // documented default?" a query instead of a guess.
       fireForget('audit', audit(auth, 'sandbox.create.template_not_found', String(raw.template ?? ''), c));
-      return c.json({ error: 'template not found', template: raw.template }, 404);
+      return c.json({ error: 'template not found', code: 'template_not_found', template: raw.template }, 404);
     }
     if (tpl.state !== 'ready') return c.json({ error: 'template not ready', state: tpl.state }, 409);
     // Org isolation (defense-in-depth, mainly for the by-id path): users can only
@@ -3597,7 +3598,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // anything. lookupTemplate already scopes by-name resolution, so a name can no
     // longer surface a foreign-org row here.
     if (auth.role !== 'admin' && tpl.orgId && tpl.orgId !== auth.orgId) {
-      return c.json({ error: 'template not found', template: raw.template }, 404);
+      return c.json({ error: 'template not found', code: 'template_not_found', template: raw.template }, 404);
     }
     // A cell's RUNTIME declares a contract — a celld node, listening,
     // replicating to the bucket the host points it at — and the TEMPLATE is

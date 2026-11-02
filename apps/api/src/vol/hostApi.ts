@@ -6,9 +6,10 @@
 
 import { and, eq, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import { decodeTime } from 'ulid';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
-import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
+import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeSubimages, volumeNodeReplicas } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
@@ -24,6 +25,7 @@ import { clearSubCurrent, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
 import { ChunkClaimBody, ChunkStoredBody, chunksStored, claimChunks } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
+import { volS3, commitDir, statObject } from './s3';
 
 // A host's head long-poll (up to 30 s) is woken in-process by notifyVol the
 // moment this CP moves the head; the backstop only covers a write another CP
@@ -339,6 +341,57 @@ export async function hostReleaseIntent(hostId: string, intentId: string): Promi
   return ok({});
 }
 
+/**
+ * image.json and index.bin of a commit sent without inline metadata are in S3
+ * before it is recorded. Checked here, where a gap is still cheap to repair:
+ * a mount that retried one frozen commit id for weeks can find them reaped or
+ * lost, and its stored-index memory would not put them again.
+ *
+ * Asked only of a commit id old enough to have been reaped: ids are ULIDs
+ * carrying the time the host minted them, and the reaper touches files only
+ * after COMMIT_FILES_QUIET_DAYS without a write, so a younger id skips the
+ * check (every healthy save). Not asked of a commit that changes nothing (its
+ * image is its base's, or its sub_path base's derived image) or that sends no
+ * index yet. Only a definite absence counts as missing: a storage error here
+ * is logged and the file taken as present (the commit is not worse off than
+ * before the check).
+ */
+export const COMMIT_CHECK_AFTER_DAYS = 6;
+/** Whether missingCommitFiles looks in storage for this submit at all. */
+export function commitFilesCheckDue(b: z.infer<typeof CommitBody>, inline: boolean): boolean {
+  if (!volS3() || inline || b.unchanged) return false;
+  let mintedMs = NaN;
+  try { mintedMs = decodeTime(b.commitId.slice(3)); } catch { /* not a ULID: checked */ }
+  return !(Date.now() - mintedMs < COMMIT_CHECK_AFTER_DAYS * 86_400_000);
+}
+
+export async function missingCommitFiles(b: z.infer<typeof CommitBody>, noIndex: boolean, inline: boolean, subPath: string): Promise<string[]> {
+  if (!commitFilesCheckDue(b, inline)) return [];
+  const s3 = volS3()!;
+  const [[vol], landed, base, sub] = await Promise.all([
+    db.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1),
+    commitById(b.commitId),
+    b.baseCommitId ? commitById(b.baseCommitId) : Promise.resolve(null),
+    b.baseCommitId && subPath
+      ? db.select({ imageSha: volumeSubimages.imageSha }).from(volumeSubimages)
+        .where(and(eq(volumeSubimages.volumeId, b.volumeId), eq(volumeSubimages.commitId, b.baseCommitId), eq(volumeSubimages.subPath, subPath))).limit(1)
+      : Promise.resolve([] as Array<{ imageSha: string }>),
+  ]);
+  if (!vol || landed) return [];
+  if (base && base.imageSha === b.imageSha) return [];
+  if (sub[0] && sub[0].imageSha === b.imageSha) return [];
+  const dir = commitDir(s3.cfg, vol.orgId, b.volumeId, b.commitId);
+  const names = noIndex ? ['image.json'] : ['image.json', 'index.bin'];
+  const found = await Promise.all(names.map(async (n) => {
+    try { return await statObject(s3, `${dir}${n}`); }
+    catch (e: any) {
+      console.warn(`[vol] commit ${b.commitId}: cannot tell whether ${n} is stored (${e?.message ?? e}); taken as present`);
+      return { mtimeMs: 0, size: 0 };
+    }
+  }));
+  return names.filter((_, i) => !found[i]);
+}
+
 export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = CommitBody.parse(raw);
@@ -368,6 +421,23 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
       unchanged: b.unchanged === true && auth.kind === 'mount',
     });
+    // A late retry of an old commit checks its files are still stored, and
+    // that check needs the mount's sub_path: such a submit reads its
+    // authority up front, as before. Every other submit reads it inside the
+    // head CAS's first batch.
+    let known = gateway;
+    if (b.mountId && commitFilesCheckDue(b, meta.length > 0)) {
+      known = await authority(hostId, b.volumeId, b.mountId);
+      if (!known) return denyMount(hostId, b.volumeId, b.mountId, 'this host does not own that mount or volume');
+      if (known.kind === 'mount' && known.mount.readOnly) return { status: 409, body: { error: 'the mount is read-only', code: 'read_only_mount' } };
+    }
+    const missing = await missingCommitFiles(b, noIndex, meta.length > 0, known ? from(known).subPath : '');
+    if (missing.length) {
+      // The host's try stored these (or believed an earlier try had), and they
+      // are gone: a commit recorded without them has no image to mount and
+      // stalls the org's block sweep. Retryable, so the host puts them again.
+      return { status: 503, body: { error: `commit files not in storage (${missing.join(', ')}); the commit is retried`, code: 'commit_files_missing', retryable: true, retry_after: 5 } };
+    }
     const mountId = b.mountId;
     // Per-volume slots like the /v1 file writers' (writeSlots.ts): a submit
     // ends on the volume row lock, and past the cap it waits here, in memory,
@@ -381,8 +451,8 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
         volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
         mountId: mountId ?? null,
         imageSha: b.imageSha, indexSha: noIndex ? null : b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
-        authorKind: 'system', ...(gateway ? from(gateway) : {}),
-        authorize: mountId ? {
+        authorKind: 'system', ...(known ? from(known) : {}),
+        authorize: mountId && !known ? {
           read: (tx) => mountAuthorityQuery(tx, b.volumeId, mountId),
           decide: ([row]) => {
             const auth = mountAuthorityOf(hostId, row);

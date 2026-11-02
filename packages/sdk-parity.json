@@ -61,6 +61,7 @@
     { "op": "restore_from_backup", "ts": "restoreFromBackup", "py": "restore_from_backup" },
     { "op": "archive",     "ts": "archive",     "py": "archive" },
     { "op": "rename",      "ts": "rename",      "py": "rename" },
+    { "op": "set_env",     "ts": "setEnv",      "py": "set_env" },
     { "op": "backup",      "ts": "backup",      "py": "backup" },
     { "op": "exec",        "ts": "exec",        "py": "exec" },
     { "op": "sh",          "ts": "sh",          "py": "sh" },

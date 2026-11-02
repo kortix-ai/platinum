@@ -1,6 +1,6 @@
 import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, type Column } from '../output';
@@ -116,18 +116,20 @@ const list = defineCommand({
     if (args.roots) q.parent_id = 'none';
     else if (args.parent) q.parent_id = args.parent;
     const r = await ctx.client.get('/v1/sandboxes', q);
-    render(r.rows ?? r, ctx.output, COLS);
+    renderSandboxes(ctx, r.rows ?? r);
   }),
 });
 
 // The tree view. Separate from `list --parent` because this goes through the
 // server's /children route, which 404s on a sandbox you don't own instead of
 // returning an empty list — so a wrong id reads as "not yours", not "no kids".
+// A child is a sandbox created with parent_id. A fork is not a child: it names
+// its source in forked_from_id instead.
 const children = defineCommand({
-  meta: { name: 'children', description: 'List the child sandboxes of a sandbox.' },
+  meta: { name: 'children', description: 'List the child sandboxes (created with parent_id) of a sandbox. Forks are not children; they carry forked_from_id.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Parent sandbox id' } },
   run: handler(async (ctx, args) => {
-    render(await ctx.client.get(`/v1/sandboxes/${args.id}/children`), ctx.output, COLS);
+    renderSandboxes(ctx, await ctx.client.get(`/v1/sandboxes/${args.id}/children`));
   }),
 });
 
@@ -144,6 +146,7 @@ export function publicSandbox(s: any): Record<string, unknown> {
     template: pick('templateName', 'template_name'),
     template_id: pick('templateId', 'template_id'),
     region: pick('region'),
+    runtime: pick('runtime'),
     cpu: pick('cpu'),
     ram_mb: pick('ramMb', 'ram_mb'),
     disk_gb: pick('diskGb', 'disk_gb'),
@@ -175,6 +178,13 @@ export function publicSandbox(s: any): Record<string, unknown> {
   const memorySaved = pick('memory_saved', 'memorySaved');
   if (typeof memorySaved === 'boolean') out.memory_saved = memorySaved;
   return out;
+}
+
+/** Sandbox rows as a table, or, for -o json/yaml, the same user-facing view
+ *  (and snake_case field names) that `get` prints. */
+function renderSandboxes(ctx: Ctx, rows: unknown): void {
+  if ((ctx.output !== 'json' && ctx.output !== 'yaml') || !Array.isArray(rows)) return render(rows, ctx.output, COLS);
+  render(rows.map(publicSandbox), ctx.output);
 }
 
 const get = defineCommand({
@@ -500,17 +510,29 @@ const cp = defineCommand({
     if (s && d) throw new CliError('both paths are remote', 'one side must be local');
     if (!s && !d) throw new CliError('neither path is remote', 'use id:/path for the sandbox side');
     if (d) { // upload local → sandbox
-      const [, rawId, path] = d;
+      const [, rawId, target] = d;
       const id = resourceIdSegment(rawId, 'sandbox id');
       const bytes = new Uint8Array(readFileSync(src));
-      await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      // Like cp(1): a target that names a directory (a trailing slash, or an
+      // existing directory the API refuses to overwrite) receives the file
+      // under its own name.
+      const into = (dir: string) => posix.join(dir, basename(src));
+      let path = target.endsWith('/') ? into(target) : target;
+      try {
+        await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      } catch (e) {
+        if (!(e instanceof ApiError && e.code === 'not_a_file') || path !== target) throw e;
+        path = into(target);
+        await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      }
       note(ctx, paint.green('✓') + ` ${src} → ${id}:${path} (${bytes.byteLength} B)`);
     } else { // download sandbox → local
       const [, rawId, path] = s!;
       const id = resourceIdSegment(rawId, 'sandbox id');
       const buf = await ctx.client.getBuffer(`/v1/sandboxes/${id}/files`, { path });
       let out = dst;
-      try { if (statSync(dst).isDirectory()) out = join(dst, basename(path)); } catch {}
+      if (/[\\/]$/.test(dst)) out = join(dst, posix.basename(path));
+      else try { if (statSync(dst).isDirectory()) out = join(dst, posix.basename(path)); } catch {}
       writeFileSync(out, buf);
       note(ctx, paint.green('✓') + ` ${id}:${path} → ${out} (${buf.byteLength} B)`);
     }
@@ -576,7 +598,7 @@ const fsRm = defineCommand({
   }),
 });
 const fsMkdir = defineCommand({
-  meta: { name: 'mkdir', description: 'Create a directory (-p) in a sandbox.' },
+  meta: { name: 'mkdir', description: 'Create a directory in a sandbox, with any missing parents.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
     await ctx.client.post(`/v1/sandboxes/${args.id}/files/mkdir`, {}, { path: args.path });
@@ -685,11 +707,11 @@ const fsCmd = defineCommand({
 
 // ── snapshot / fork / clone ────────────────────────────────────────────────
 const snapshot = defineCommand({
-  meta: { name: 'snapshot', description: 'Snapshot a running sandbox (disk + memory).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Snapshot name' } },
+  meta: { name: 'snapshot', description: 'Snapshot a running sandbox\'s disk (memory and processes are not captured).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
     const sp = spinner('snapshotting');
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/snapshot`, args.name ? { name: args.name } : {}).finally(() => sp.stop());
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/snapshot`, {}).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` snapshot ${r.snapshot_id || r.id || ''}`);
     render(r, ctx.output);
   }),
@@ -767,10 +789,18 @@ const fork = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Name for the fork' } },
   run: handler(async (ctx, args) => {
     const sp = spinner('forking');
-    const body: Record<string, unknown> = {};
-    if (args.name) body.name = args.name;
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/fork`, body).finally(() => sp.stop());
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/fork`, {}).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` forked → ${r.id || ''} ${r.state ? stateColor(r.state) : ''}`);
+    // The fork endpoint takes no body, so the name is set on the new sandbox
+    // afterwards. A failure here leaves the fork in place, unnamed.
+    if (args.name && r.id) {
+      try {
+        const named = await ctx.client.patch(`/v1/sandboxes/${resourceIdSegment(String(r.id), 'sandbox id')}`, { name: String(args.name) });
+        r.name = named?.name ?? String(args.name);
+      } catch (e: any) {
+        throw new CliError(`forked ${r.id} but could not name it: ${e?.message ?? e}`, `pt sandbox rename ${r.id} <name>`);
+      }
+    }
     render(r, ctx.output);
   }),
 });
@@ -1105,7 +1135,7 @@ export const shellCommand = defineCommand({
       template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
     }
     const volumes = volumeFlagsToMap(repeated(args.volume), '/mnt');
-    const body: Record<string, unknown> = { template, type: 'ephemeral' };
+    const body: Record<string, unknown> = { template };
     if (volumes) body.volumes = volumes;
     if (args.region || ctx.region) body.region = args.region || ctx.region;
     const waitMs = Number(args.timeout || 120) * 1000;

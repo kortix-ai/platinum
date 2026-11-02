@@ -1085,7 +1085,6 @@ class SandboxCreated(BaseModel):
     state: str
     host_id: str | None = None
     via: str | None = None
-    warm: bool | None = None
     pool: str | None = Field(None, description='Host pool requested; null = none.')
     pool_fallback: str | None = Field(None, description="'any' | 'none'; null without a pool.")
     placed_pool: str | None = Field(None, description="Host pool it landed in ('general' or the requested pool).")

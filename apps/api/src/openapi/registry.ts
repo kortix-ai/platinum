@@ -486,7 +486,6 @@ export const COMPONENTS: Record<string, JSON> = {
       state: { type: 'string' },
       host_id: { type: 'string' },
       via: { type: 'string' },
-      warm: { type: 'boolean' },
       pool: { type: ['string', 'null'], description: 'Host pool requested; null = none.' },
       pool_fallback: { type: ['string', 'null'], description: "'any' | 'none'; null without a pool." },
       placed_pool: { type: ['string', 'null'], description: "Host pool it landed in ('general' or the requested pool)." },

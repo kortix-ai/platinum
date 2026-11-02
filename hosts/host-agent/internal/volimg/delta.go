@@ -43,7 +43,11 @@ type DeltaStats struct {
 	DataUnmapped bool
 	DataWalk     bool
 	DataOwners   int
-	DataTime     time.Duration
+	// DataUnowned counts the dirty blocks DataBlocks left that the data
+	// walk found no owner for, not even among the files with unwritten
+	// extents (past maxRawNodes, or a layout it cannot read).
+	DataUnowned int
+	DataTime    time.Duration
 }
 
 // maxDirentScan, plus one per candidate inode, bounds how many dirty blocks
@@ -107,7 +111,7 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	}
 	d := &deltaRun{ctx: ctx, fs: fs, base: base, vid: vid, now: map[uint32]*Entry{}, emitted: map[string]bool{},
 		paths: newPathBudget(ctx), walked: map[uint32]string{}, rescannedAt: map[string]bool{}, hidden: hidden,
-		dirty: dirty, bs: uint64(geo.BlockSize), orphanFileIno: orphanFileIno(fs.img)}
+		dirty: dirty, bs: uint64(geo.BlockSize), geo: geo, orphanFileIno: orphanFileIno(fs.img)}
 	if len(cands) > 0 {
 		// The candidates' entries stay loaded for the whole delta: charged
 		// before they are read, a commit of millions of new files waits
@@ -314,6 +318,7 @@ type deltaRun struct {
 	unmapped      bool            // the block map cannot read the layout: no data check
 	orphanFileIno uint32          // the superblock's orphan file inode, 0: none
 	bs            uint64          // fs block size
+	geo           Geometry
 }
 
 // differs reports whether e (the image's) is another version of the file
@@ -321,6 +326,20 @@ type deltaRun struct {
 // data blocks.
 func (d *deltaRun) differs(e, old *Entry) bool {
 	return !e.SameContent(old) || d.wrote(e)
+}
+
+// holey reports whether a regular file has bytes below its size that no
+// extent of e maps: a hole, or an unwritten (fallocated) extent, which
+// pt-volfs leaves out of the index like a hole.
+func (d *deltaRun) holey(e *Entry) bool {
+	if e.Type != TypeFile || d.bs == 0 {
+		return false
+	}
+	var mapped uint64
+	for _, x := range e.Extents {
+		mapped += x.Len
+	}
+	return mapped < (e.Size+d.bs-1)/d.bs*d.bs
 }
 
 // wrote reports whether the commit wrote any of a regular file's data blocks.
@@ -351,30 +370,87 @@ func (d *deltaRun) dataOwners(st *DeltaStats) error {
 		path string
 		ino  uint32
 		igen uint32
+		old  *Entry // the base's entry, for a file found by its inode's blocks
 	}
 	var found []owner
 	plan := make([]int, len(d.base.Root.Pages))
 	for i := range plan {
 		plan[i] = i
 	}
-	before, stop := d.warmPages(plan)
-	defer stop()
-	n := 0
-	err := d.base.walk(d.ctx, "", func(e *Entry) bool {
-		if n++; n%65536 == 0 {
-			Progressed(d.ctx)
+	walk := func(fn func(e *Entry)) error {
+		before, stop := d.warmPages(plan)
+		defer stop()
+		n := 0
+		err := d.base.walk(d.ctx, "", func(e *Entry) bool {
+			if n++; n%65536 == 0 {
+				Progressed(d.ctx)
+			}
+			if e.Type == TypeFile && e.Ino <= uint64(^uint32(0)) && !d.emitted[e.Path] {
+				fn(e)
+			}
+			return true
+		}, before)
+		stop()
+		if err != nil {
+			return err
 		}
-		if e.Type == TypeFile && e.Ino <= uint64(^uint32(0)) && !d.emitted[e.Path] && d.wrote(e) {
-			found = append(found, owner{e.Path, uint32(e.Ino), e.Igen})
+		return d.ctx.Err()
+	}
+	if err := walk(func(e *Entry) {
+		if d.wrote(e) {
+			found = append(found, owner{path: e.Path, ino: uint32(e.Ino), igen: e.Igen})
 		}
-		return true
-	}, before)
-	stop()
-	if err != nil {
+	}); err != nil {
 		return err
 	}
-	if err := d.ctx.Err(); err != nil {
-		return err
+	// What the found files' own inodes do not hold (their data, extent
+	// nodes, xattr block, read off the image) has no owner the base's
+	// extents name: a write into an unwritten (fallocated) extent, which
+	// pt-volfs leaves out of the index like a hole. Under an extent tree
+	// deeper than the inode, it changes only that block and the leaf
+	// that marks it written. The base is walked again, only then, for
+	// the files with bytes below their size that no extent maps, and
+	// each one's inode is read off the image for those blocks (leaf and
+	// unwritten extents included). Only the files that hold one are kept.
+	raw := newRawInodes(d.fs.img, d.geo)
+	inos := make([]uint32, 0, len(found))
+	for _, o := range found {
+		inos = append(inos, o.ino)
+	}
+	sort.Slice(inos, func(i, j int) bool { return inos[i] < inos[j] })
+	var left []uint64
+	for _, r := range d.resid {
+		for b := r[0]; b < r[1]; b++ {
+			left = append(left, b)
+		}
+	}
+	if left = raw.unowned(left, inos); len(left) > 0 {
+		held := make([]bool, len(left))
+		nheld := 0
+		if err := walk(func(e *Entry) {
+			if nheld == len(left) || d.wrote(e) || !d.holey(e) {
+				return
+			}
+			hit := false
+			raw.fileBlocks(uint32(e.Ino), func(lo, hi uint64) {
+				for i := sort.Search(len(left), func(i int) bool { return left[i] >= lo }); i < len(left) && left[i] < hi; i++ {
+					hit = true
+					if !held[i] {
+						held[i] = true
+						nheld++
+					}
+				}
+			})
+			if hit {
+				old := *e
+				old.Extents = append([]Extent(nil), e.Extents...)
+				old.Xattrs = append([]byte(nil), e.Xattrs...)
+				found = append(found, owner{path: e.Path, ino: uint32(e.Ino), igen: e.Igen, old: &old})
+			}
+		}); err != nil {
+			return err
+		}
+		st.DataUnowned = len(left) - nheld
 	}
 	var missing []uint32
 	asked := map[uint32]bool{}
@@ -397,7 +473,13 @@ func (d *deltaRun) dataOwners(st *DeltaStats) error {
 		cur := d.now[o.ino]
 		// A changed object was decided as a candidate already; this is
 		// the same file at the same path, only its data written.
-		if cur == nil || cur.Igen != o.igen || cur.Type != TypeFile || d.emitted[o.path] || !d.wrote(cur) {
+		if cur == nil || cur.Igen != o.igen || cur.Type != TypeFile || d.emitted[o.path] {
+			continue
+		}
+		// One found by its inode's blocks changed only if it now reads
+		// otherwise: data written into an unwritten extent whose leaf
+		// still marks it unwritten is not the file's.
+		if o.old != nil && cur.SameContent(o.old) || o.old == nil && !d.wrote(cur) {
 			continue
 		}
 		if err := d.paths.Charge(len(o.path)); err != nil {

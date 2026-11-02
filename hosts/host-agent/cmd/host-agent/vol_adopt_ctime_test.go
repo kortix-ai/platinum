@@ -30,7 +30,7 @@ func TestVolAdoptMatchesTheCopysCtime(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := &volimg.Entry{Path: "f", Type: volimg.TypeFile, Size: 3, MtimeNs: 5_000_000, CtimeNs: c.ctime, Ino: 12}
-			volAdoptOps([]volimg.EntryOp{{Path: "f", Entry: e}}, []vold.AdoptEntry{c.rec})
+			volAdoptOps([]volimg.EntryOp{{Path: "f", Entry: e}}, []vold.AdoptEntry{c.rec}, nil)
 			if got := volimg.VidString(e.Vid) == head; got != c.adopt {
 				t.Fatalf("adopted = %v, want %v", got, c.adopt)
 			}

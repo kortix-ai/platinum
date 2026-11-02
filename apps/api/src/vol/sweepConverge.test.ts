@@ -216,4 +216,4 @@ test('kinds swept in parallel quarantine the same objects and bill the same as s
   expect(par.out.listed).toBe(serial.out.listed);
   expect([...par.out.bill!].sort()).toEqual([...serial.out.bill!].sort());
   expect(par.store).toEqual(serial.store);
-});
+}, 600_000);

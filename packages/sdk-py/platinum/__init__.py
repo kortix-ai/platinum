@@ -30,6 +30,7 @@ import json as _json
 import os
 import re
 import time
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, cast
 
@@ -520,6 +521,18 @@ class Platinum:
         return cast("dict[str, Any]", self.request("GET", "/v1/me"))
 
 
+def _warn_deprecated(message: str) -> None:
+    """Emit a DeprecationWarning attributed to the SDK caller's line."""
+    warnings.warn(message, DeprecationWarning, stacklevel=3)
+
+
+_TYPE_DEPRECATED = ("sandboxes.create(type=...) is ignored by the API and is no longer sent; "
+                    "set auto_stop_minutes / auto_archive_days / auto_delete_days instead. "
+                    "The parameter will be removed in the next minor release.")
+_SNAPSHOT_NAME_DEPRECATED = ("snapshot(name=...) is ignored by the API and is no longer sent. "
+                             "The parameter will be removed in the next minor release.")
+
+
 class _Sandboxes:
     def __init__(self, client: "Platinum"):
         self._c = client
@@ -602,14 +615,19 @@ class _Sandboxes:
         ``vol.subdir("/users/42").read_only()`` spec, or a volume name or id::
 
             volumes={"/data": vol, "/ref": other.read_only()}
+
+        ``type`` is deprecated: the API ignores it, so it is no longer sent and
+        passing it emits a DeprecationWarning.
         """
+        if type is not None:
+            _warn_deprecated(_TYPE_DEPRECATED)
         body: Dict[str, Any] = {}
         if template is not None:
             body["template"] = template
         if image is not None:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
-            ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
+            ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("pool", pool), ("pool_fallback", pool_fallback),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars),
@@ -655,7 +673,7 @@ class _Sandboxes:
         # The handle talks to the control plane that OWNS the sandbox (its
         # region); the client object keeps talking to the global endpoint.
         sbx = Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
-                      host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
+                      host_id=r.get("host_id"), exposed=r.get("exposed") or [])
         if query is not None and r.get("state") != "running":
             sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
                             poll_past_deadline=False, last=r)
@@ -1227,12 +1245,10 @@ def _settled(r: Any, s: dict[str, Any], sandbox_id: str) -> dict[str, Any]:
 class Sandbox:
     def __init__(self, client: Platinum, sandbox_id: str, *,
                  state: Optional[str] = None, name: Optional[str] = None,
-                 host_id: Optional[str] = None, warm: Optional[bool] = None,
+                 host_id: Optional[str] = None,
                  exposed: Optional[list[dict[str, Any]]] = None):
         self._c = client
         self.id = sandbox_id
-        # True if create() returned a warm-pool VM (claim, not fresh spawn).
-        self.warm = bool(warm)
         self.name = name
         self.host_id = host_id
         # Ports pre-exposed via the inline `expose:` field on create — list of
@@ -1332,9 +1348,10 @@ class Sandbox:
 
     def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                  clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
-        """Take a DISK snapshot. ``name`` is accepted for compatibility but
-        currently ignored by the API. The scrub flags wipe secrets before the
-        disk image is taken (useful for snapshots that will be shared).
+        """Take a DISK snapshot. The scrub flags wipe secrets before the disk
+        image is taken (useful for snapshots that will be shared). ``name`` is
+        deprecated: the API ignores it, so it is no longer sent and passing it
+        emits a DeprecationWarning.
 
         Snapshots capture disk state only. RAM and running processes are NOT
         captured, so clone()/restore() cold-boot the snapshot disk and tmpfs
@@ -1348,8 +1365,10 @@ class Sandbox:
 
         A slow snapshot returns 202 with state='in_progress' — poll
         list_snapshots() for the row."""
+        if name is not None:
+            _warn_deprecated(_SNAPSHOT_NAME_DEPRECATED)
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/snapshot",
-                               json=_compact({"name": name, "scrub_env": scrub_env,
+                               json=_compact({"scrub_env": scrub_env,
                                               "clear_tmp": clear_tmp,
                                               "clear_ssh_keys": clear_ssh_keys})))
 
@@ -1367,6 +1386,21 @@ class Sandbox:
         """Whether an inbound request to an exposed port may wake this sandbox
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return self._c.sandboxes.update(self.id, auto_resume=enabled)
+
+    def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
+        """Merge environment variables into this sandbox. A ``None`` value
+        REMOVES that key; keys you do not mention are left untouched.
+
+        New commands and processes (exec, processes, run_code) see the change
+        at once, removals included. Processes already running, and anything
+        started from the guest's boot environment (services started at boot,
+        terminal shells), keep the old environment until the sandbox's next
+        cold boot. The new values also persist across cold boots.
+
+        Values are never echoed back: the response carries key names only
+        (``env_var_keys``)."""
+        return cast("dict[str, Any]", self._c.request(
+            "PATCH", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/env", json={"env": env}))
 
     def backup(self) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/backup", json={}))

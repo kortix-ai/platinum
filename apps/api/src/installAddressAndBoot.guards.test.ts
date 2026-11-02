@@ -178,6 +178,22 @@ test('setup-vsock-rpc.sh regenerates the :18048 cert when its SAN lacks a wanted
   }
 });
 
+test('install.sh replaces the bundle tree instead of extracting over a previous install', () => {
+  const i = SRC.indexOf('tar xzf "$BUNDLE_FILE" -C "$INSTALL_DIR"');
+  expect(i).toBeGreaterThan(0);
+  const before = SRC.slice(Math.max(0, i - 800), i);
+  expect(before).toContain(`case "$INSTALL_DIR" in /|"")`);
+  const rm = before.slice(before.indexOf('rm -rf "$INSTALL_DIR/')).replace(/\\\\\n\s*/g, ' ');
+  const removed = [...rm.matchAll(/"\$INSTALL_DIR\/([^"]+)"/g)].map((m) => m[1]).sort();
+  // Exactly what the bundle ships (the tar call that builds it), nothing else:
+  // host.env, data dirs and apps/edge/node_modules are not in the bundle.
+  const tarAt = SRC.indexOf("'tar', '-czf', bundlePath,");
+  const tarCall = SRC.slice(tarAt, SRC.indexOf(']);', tarAt));
+  const shipped = [...tarCall.replace(/\/\/[^\n]*/g, '').matchAll(/'\.\/([^']+)'/g)].map((m) => m[1]).sort();
+  expect(shipped).toContain('infra');
+  expect(removed).toEqual(shipped);
+});
+
 test('setup-vsock-rpc.sh persists only its own block on top of the base ruleset, never a ruleset dump', () => {
   const T = mkdtempSync(join(tmpdir(), 'vsock-nft-'));
   try {
