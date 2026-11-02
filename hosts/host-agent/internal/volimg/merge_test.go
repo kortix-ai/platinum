@@ -12,6 +12,7 @@ import (
 )
 
 // tree spec: path -> "f:vid" | "f:vid:size" (1 byte by default) | "d:vid" |
+// "d:vid:perm" (octal, 755 by default) |
 // "l:vid" | "l:vid:target" (symlink, target "x" by default), the vid
 // optionally followed by "@<mtime ns>". The root "" is added as "d:root"
 // when missing.
@@ -44,6 +45,10 @@ func buildIndex(t *testing.T, st BlockStore, s spec) *Index {
 			}
 		case "d":
 			e.Type, e.Mode = TypeDir, 0o40755
+			if hasTarget { // "d:vid:700": the folder's permissions
+				perm, _ := strconv.ParseUint(target, 8, 32)
+				e.Mode = 0o40000 | uint32(perm)
+			}
 		case "l":
 			e.Type, e.Mode, e.Target = TypeSymlink, 0o120777, target
 		}

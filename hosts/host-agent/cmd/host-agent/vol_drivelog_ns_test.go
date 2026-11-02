@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
@@ -99,6 +101,16 @@ func (v versions) cur(p string, l volLocal) (string, bool) {
 	return "", false
 }
 
+// folders is a folder oracle: the version this mount knows a folder by.
+type folders map[string]volNSFolder
+
+func (f folders) of(p string, l volLocal) volNSFolder {
+	if !l.exists || !l.isDir {
+		return volNSFolder{}
+	}
+	return f[p]
+}
+
 func mvEntry(seq int64, src, dst, vid, srcBase, base string) volLogEntry {
 	return volLogEntry{Seq: seq, Op: "mv", Path: dst, Vid: vid, BaseVid: base, SrcPath: src, SrcBaseVid: srcBase}
 }
@@ -131,7 +143,8 @@ func TestVolLogNSAppliesGuardedInOrder(t *testing.T) {
 		{Seq: 6, Op: "rmdir", Path: "d", BaseVid: "D0"},
 		{Seq: 7, Op: "rmdir", Path: "e", BaseVid: "E0"},
 	}
-	steps, n := volLogPlanNS(entries, locals, known.cur)
+	dirs := folders{"d": {vid: "D0", known: true}, "e": {vid: "E0", known: true}}
+	steps, n := volLogPlanNS(entries, locals, known.cur, dirs.of)
 	if n["kept"] != 1 || len(steps) != 6 {
 		t.Fatalf("planned %d steps, %v; want 6 and one kept", len(steps), n)
 	}
@@ -164,7 +177,7 @@ func TestVolLogNSAppliesGuardedInOrder(t *testing.T) {
 	// nothing runs a second time.
 	locals = g.stat(paths...)
 	after := versions{"c": {"V3", locals["c"].raw}}
-	steps, _ = volLogPlanNS(entries, locals, after.cur)
+	steps, _ = volLogPlanNS(entries, locals, after.cur, dirs.of)
 	for _, s := range steps {
 		if s.kind != 'K' && s.kind != 'R' {
 			t.Errorf("replayed a move: %+v", s.e)
@@ -193,7 +206,7 @@ func TestVolLogNSMoveOntoAnExistingPath(t *testing.T) {
 	steps, n := volLogPlanNS([]volLogEntry{
 		mvEntry(1, "src2", "taken", "S2", "S1", ""), // taken appeared: the writer thought it absent
 		mvEntry(2, "tmp", "over", "T2", "T1", "O1"), // an atomic save over over
-	}, locals, known.cur)
+	}, locals, known.cur, folders{}.of)
 	if n["kept"] != 1 || len(steps) != 1 || steps[0].e.Path != "over" || steps[0].expDst != locals["over"].raw {
 		t.Fatalf("steps %+v, %v", steps, n)
 	}
@@ -253,5 +266,102 @@ func TestVolLogNSRecordsFolderAhead(t *testing.T) {
 	volAdoptOps([]volimg.EntryOp{{Path: f.Path, Entry: f}}, recs, nil)
 	if f.Vid != ([16]byte{}) {
 		t.Fatalf("a file adopted as the writer's folder")
+	}
+}
+
+// vidAt is a version made at unix ms t.
+func vidAt(t int64, tag byte) string {
+	var v [16]byte
+	for i := 0; i < 6; i++ {
+		v[i] = byte(t >> (40 - 8*i))
+	}
+	v[15] = tag
+	return volimg.VidString(v)
+}
+
+// A writer removes an empty folder X it had at version v1. The log takes
+// that to a mount only while the mount's X is that folder: the same version
+// or an older one. One made again since (a newer version), or one this
+// mount does not know (made in the guest, not committed), stays, as the
+// merge keeps a folder made again after a remover's base.
+func TestVolLogNSRmdirOnlyTheFolderTheWriterRemoved(t *testing.T) {
+	v0, v1, v3 := vidAt(1_000, 'a'), vidAt(2_000, 'b'), vidAt(4_000, 'c')
+	g := newNSGuest(t)
+	for _, p := range []string{"same", "older", "remade", "unknown", "logmade"} {
+		g.mkdir(p)
+	}
+	paths := []string{"same", "older", "remade", "unknown", "logmade", "late"}
+	locals := g.stat(paths...)
+	dirs := folders{
+		"same":    {vid: v1, known: true},
+		"older":   {vid: v0, known: true}, // the mount's own version, its times moved before v1
+		"remade":  {vid: v3, known: true}, // made again after the writer's base
+		"logmade": {vid: v1, known: true, logMade: true},
+	}
+	var entries []volLogEntry
+	for i, p := range paths[:5] {
+		entries = append(entries, volLogEntry{Seq: int64(i + 1), Op: "rmdir", Path: p, BaseVid: v1})
+	}
+	// A folder the run makes and a later entry removes: its version is the
+	// mkdir's.
+	entries = append(entries,
+		volLogEntry{Seq: 6, Op: "mkdir", Path: "late", Vid: v1},
+		volLogEntry{Seq: 7, Op: "rmdir", Path: "late", BaseVid: v1})
+	steps, n := volLogPlanNS(entries, locals, versions{}.cur, dirs.of)
+	if n["kept"] != 2 {
+		t.Errorf("kept %d at plan, want 2 (remade, unknown): %v", n["kept"], n)
+	}
+	var planned []string
+	for _, s := range steps {
+		planned = append(planned, string(s.kind)+" "+s.e.Path)
+		if s.kind == 'R' && (s.dirVid != "") != (s.e.Path == "logmade" || s.e.Path == "late") {
+			t.Errorf("%s: kept-folder version %q", s.e.Path, s.dirVid)
+		}
+	}
+	if want := "R same,R older,R logmade,K late,R late"; strings.Join(planned, ",") != want {
+		t.Fatalf("planned %v, want %s", planned, want)
+	}
+	g.run(steps)
+	for p, want := range map[string]bool{"same": false, "older": false, "logmade": false, "late": false, "remade": true, "unknown": true} {
+		if g.exists(p) != want {
+			t.Errorf("%s exists %v, want %v", p, !want, want)
+		}
+	}
+}
+
+// A removal the guest refuses (something is in the folder now) leaves the
+// folder the log made recorded as the writer's, not as gone: else the next
+// commit indexed it with this mount's own vid, a folder its base lacked,
+// and the merge brought it back at head after its writer removed it.
+func TestVolLogNSRefusedRmdirKeepsTheWritersFolder(t *testing.T) {
+	writer := vidAt(2_000, 'w')
+	g := newNSGuest(t)
+	g.mkdir("e05")
+	locals := g.stat("e05")
+	dirs := folders{"e05": {vid: writer, known: true, logMade: true}}
+	steps, _ := volLogPlanNS([]volLogEntry{{Seq: 1, Op: "rmdir", Path: "e05", BaseVid: writer}}, locals, versions{}.cur, dirs.of)
+	if len(steps) != 1 {
+		t.Fatalf("steps %+v", steps)
+	}
+	recs := volNSRecords(steps, 1) // ahead: e05 gone
+	g.write("e05/new", "a file the guest put there")
+	if tags := g.run(steps); tags[0] != "KEPT" {
+		t.Fatalf("answers %v", tags)
+	}
+	kept, ok := volNSKeptFolder(steps[0], time.Now())
+	if !ok {
+		t.Fatal("no record for the refused removal's folder")
+	}
+	recs = append(recs, kept) // last record per path wins
+	dir := &volimg.Entry{Path: "e05", Type: volimg.TypeDir, Ino: locals["e05"].ino, Mode: 0o40755}
+	volAdoptOps([]volimg.EntryOp{{Path: dir.Path, Entry: dir}}, []vold.AdoptEntry{recs[len(recs)-1]}, nil)
+	if got := volimg.VidString(dir.Vid); got != writer {
+		t.Fatalf("kept folder indexed as %q, want the writer's %q", got, writer)
+	}
+	// A folder the mount's own commit holds is no copy: a refused removal
+	// leaves it to that commit's version (no record).
+	own := volNSStep{e: volLogEntry{Op: "rmdir", Path: "x", BaseVid: writer}, kind: 'R'}
+	if _, ok := volNSKeptFolder(own, time.Now()); ok {
+		t.Error("a committed folder re-recorded as a copy")
 	}
 }

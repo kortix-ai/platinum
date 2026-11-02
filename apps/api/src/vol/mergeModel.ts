@@ -74,7 +74,13 @@ export function mergeOne(B: Tree, M: Tree, H: Tree, subPath = ''): MergeOutcome 
     if (!h) continue; // R9
     if (b.type === 'dir') {
       if (h.type !== 'dir') { skipped.push({ path: at, reason: 'delete_lost_to_newer_remote' }); continue; } // R8 (type differs)
-      if (!hasChildren(head, at)) { head.delete(at); continue; }
+      if (!hasChildren(head, at)) {
+        // R10, as R7/R8 for a file: only the folder this writer removed, not
+        // one made again (a new version) after its base.
+        if (h.vid === b.vid) head.delete(at);
+        else skipped.push({ path: at, reason: 'delete_lost_to_newer_remote' });
+        continue;
+      }
       // R10: children that survived are either ones my base never saw (kept,
       // reported here) or ones whose own delete lost (already reported).
       const unseen = descendants(head, at).some((d) => !B.has(d.slice(subPath ? subPath.length + 1 : 0)));
@@ -113,6 +119,9 @@ export function mergeOne(B: Tree, M: Tree, H: Tree, subPath = ''): MergeOutcome 
     const h = head.get(at);
     const b = B.get(p);
     if (!h) {
+      // A folder has no content of its own here: one head removed is not
+      // brought back by its times alone (a child written under it is, R4).
+      if (b?.type === 'dir' && m.type === 'dir') continue;
       if (b) over(at, 'resurrected'); // R1
       head.set(at, m); // R3 / R13
       continue;

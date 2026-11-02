@@ -1,6 +1,7 @@
 package volimg
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"regexp"
@@ -493,7 +494,17 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			return nil, err
 		}
 		if len(kids) == 0 {
-			h.remove(p) // R10
+			// R10, as R7/R8 for a file: only the folder this writer removed.
+			// One made again (or changed) after its base is a newer change.
+			ok, err := dirUnchangedSince(ctx, o, p, cur, d.B)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				plan.skip(p, ReasonDeleteLost)
+				continue
+			}
+			h.remove(p)
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 			continue
 		}
@@ -680,6 +691,13 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		}
 		switch {
 		case !ok:
+			if w.B != nil && me.Type == TypeDir && w.B.Type == TypeDir && sameDirMeta(w.B, &me) {
+				// Head removed a folder this job only saw its children or
+				// times change in: no change of the folder's own to
+				// resurrect it with (a child it wrote brings it back
+				// through ensureDir, R4).
+				continue
+			}
 			if w.B != nil {
 				plan.over(p, ReasonResurrected) // R1
 			}
@@ -813,8 +831,50 @@ func sameLink(a, b *Entry) bool {
 // new one, which it never saw. A copy of head's link indexed with the
 // mount's own vid was taken after head's version, so it still matches.
 func madeAfter(cur, b *Entry) bool {
-	c, o := vidNs(cur.Vid), vidNs(b.Vid)
+	return VidAfter(cur.Vid, b.Vid)
+}
+
+// VidAfter reports whether vid a names a commit taken after the one b
+// names (their ULID times). A vid that is not a commit's decides nothing.
+func VidAfter(a, b [16]byte) bool {
+	c, o := vidNs(a), vidNs(b)
 	return c > 0 && o > 0 && c > o
+}
+
+// dirUnchangedSince reports whether head's empty folder cur at p is the one
+// a job's deletion removed (b, the job's base entry): the same version, or,
+// in drive mode, none newer. A folder's vid is the last commit that changed
+// its inode, so one made again after b has a newer vid.
+//
+// In git mode b is a head commit's entry: any other vid at head is a later
+// change. In drive mode b is the mount's previous commit's, whose folders
+// carry the mount's own vid once their times moved (and its merge skipped
+// that as no change, so head kept its own): only a head version made after
+// b, and not the one the mount was last given (Given), is newer.
+func dirUnchangedSince(ctx context.Context, o PlanOpts, p string, cur, b *Entry) (bool, error) {
+	if cur.Vid == b.Vid {
+		return true, nil
+	}
+	if !o.KeepBoth {
+		return false, nil
+	}
+	if o.Given != nil {
+		g, ok, err := o.Given.Lookup(ctx, p)
+		if err != nil {
+			return false, err
+		}
+		if ok && g.Type == TypeDir && g.Vid == cur.Vid {
+			return true, nil // the mount was given this version and removed it
+		}
+	}
+	return !madeAfter(cur, b), nil
+}
+
+// sameDirMeta reports whether two folder entries differ only in what moves
+// with their children (times, size, link count): the same mode, owner and
+// extended attributes.
+func sameDirMeta(a, b *Entry) bool {
+	return a.Mode == b.Mode && a.UID == b.UID && a.GID == b.GID && bytes.Equal(a.Xattrs, b.Xattrs)
 }
 
 // conflictLabel is the " (conflict …)" label a copy's name carries, and
