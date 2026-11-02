@@ -42,6 +42,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
+import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal } from '../migration';
@@ -1307,7 +1308,8 @@ function bumpActivity(sandboxId: string): void {
   if (now - (lastBump.get(sandboxId) ?? 0) < 10_000) return;
   if (lastBump.size > 10_000) lastBump.clear();   // unbounded-growth backstop
   lastBump.set(sandboxId, now);
-  db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sandboxId}`)
+  // Setting a timestamp to now is safe to repeat after a dropped connection.
+  retryIdempotentWrite(() => db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sandboxId}`))
     .catch((e) => console.warn(`[bumpActivity] ${sandboxId} update failed:`, e?.message ?? e));
 }
 

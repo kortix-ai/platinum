@@ -1,4 +1,5 @@
 import { flushRequestUsage } from './requestMeter';
+import { retryIdempotentWrite } from './db/retry';
 // Billing — emits events on lifecycle transitions + periodic uptime sampling.
 //
 // Pricing model (runtime config, whole µ$ per unit; defaults in config.ts):
@@ -300,7 +301,10 @@ export async function sampleHostSpend(nowMs: number = Date.now(), clock: HostSpe
 // Called from POST /v1/sandboxes when a fresh sandbox is materialized
 // (whether warm-claim, restore-clone, or cold-boot).
 export async function emitCreate(orgId: string, sandboxId: string, userId: string | null, cpu: number, ramMb: number, diskGb: number): Promise<void> {
-  await db.insert(billingEvents).values({
+  // The id is fixed before the first attempt and the insert ignores a repeat, so
+  // a retry after a dropped connection (the first may have committed) lands one
+  // row.
+  const row = {
     id: `bill_${ulid()}`,
     orgId,
     sandboxId,
@@ -311,7 +315,8 @@ export async function emitCreate(orgId: string, sandboxId: string, userId: strin
     quantity: 1,
     unitPriceMicros: 0,
     ts: new Date(),
-  });
+  };
+  await retryIdempotentWrite(() => db.insert(billingEvents).values(row).onConflictDoNothing({ target: billingEvents.id }));
 }
 
 // The delete/stop flush used to live here (emitDelete -> emitUptimeRow, plus an
