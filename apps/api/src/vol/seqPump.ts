@@ -22,8 +22,7 @@
 // from the change log and its sync, as in P2. Off the leader, or with the
 // flag off for every org, the pump holds no connection at all.
 
-import { sequenceStream, streamReplicas, type SequenceResult, type StreamReplica } from './seqStream';
-import { recordLogHanded } from './driveLog';
+import { sequenceStream, streamReplicas, type HandTo, type SequenceResult, type StreamReplica } from './seqStream';
 import { VSOCK_PROXY_PORT_EXPORT, VSOCK_PROXY_TOKEN_EXPORT, vsockProxyTLSOpts } from '../invmAgent';
 
 export type SeqAck = { replicaId: string; epoch: number; boot: string; upTo: number; fenced?: boolean };
@@ -96,15 +95,13 @@ export type PumpOpts = {
   isLeader: () => boolean;
   transport?: Transport;
   list?: () => Promise<StreamReplica[]>;
-  sequence?: (hostId: string, body: unknown) => Promise<SequenceResult>;
   /**
-   * Record that a push hands a replica's epoch the log rows up to `last`,
-   * before it goes out (driveLog.ts recordLogHanded): a version handed to a
-   * replica is one its commit may remove a copy of (commits.ts
-   * givenRemovedCopies). A push whose record fails is not sent; the replica
-   * reads those rows from the log, which records them.
+   * Sequence one hand-over. `handTo` is who its rows will be pushed to: the
+   * sequencer records each one's hand-over mark (driveLog.ts
+   * recordLogHanded) in the same transaction, so the mark is down before
+   * any push goes out and costs no round trip of its own.
    */
-  handed?: (replicaId: string, epoch: number, last: number) => Promise<void>;
+  sequence?: (hostId: string, body: unknown, handTo: HandTo[]) => Promise<SequenceResult>;
   refreshMs?: number;
   waitMs?: number;
   log?: (msg: string) => void;
@@ -114,7 +111,6 @@ export function createSeqPump(opts: PumpOpts) {
   const transport = opts.transport ?? httpTransport;
   const list = opts.list ?? (() => streamReplicas());
   const sequence = opts.sequence ?? sequenceStream;
-  const handed = opts.handed ?? ((id: string, epoch: number, last: number) => recordLogHanded(id, last, epoch));
   const waitMs = opts.waitMs ?? PULL_WAIT_MS;
   const log = opts.log ?? ((m: string) => console.log(m));
   const stats: PumpStats = { hosts: 0, replicas: 0, pulls: 0, pullErrors: 0, batches: 0, ops: 0, pushes: 0, pushErrors: 0, gaps: 0, fenced: 0, refused: 0, lastPushMs: 0 };
@@ -162,32 +158,46 @@ export function createSeqPump(opts: PumpOpts) {
     if (t.totalMs >= SLOW_MS) { slow.push(t); if (slow.length > 32) slow.shift(); }
   }
 
+  /**
+   * Per replica: what waits for its push in flight, in seq order. The next
+   * push carries all of it at once: a receiver that is slow to apply gets
+   * one push for what piled up behind it, not one per hand-over in turn.
+   */
+  const waiting = new Map<string, Array<{ r: Extract<SequenceResult, { kind: 'ok' }>; clock: Clock }>>();
+
+  async function pushOnce(t: StreamReplica, items: Array<{ r: Extract<SequenceResult, { kind: 'ok' }>; clock: Clock }>) {
+    const first = items[0].r;
+    const prev = pushed.get(t.id) ?? first.fresh[0].seq - 1;
+    const last = Math.max(...items.map((i) => i.r.last));
+    const entries = items.flatMap((i) => i.r.fresh);
+    const t0 = Date.now();
+    const started = now();
+    try {
+      const resp = await transport.push(t.ip, { replicaId: t.id, epoch: t.epoch, prev, last, entries });
+      stats.pushes++;
+      stats.lastPushMs = Date.now() - t0;
+      for (const i of items) timed(i.clock, t.id, started);
+      if (resp.gap) stats.gaps++;
+      pushed.set(t.id, resp.cursor);
+    } catch (e: any) {
+      stats.pushErrors++;
+      // Its chain is not known any more: the next push starts at its
+      // first entry, and the replica reads the log for what lies between.
+      pushed.delete(t.id);
+      if (stats.pushErrors % 50 === 1) log(`[vol-seq] push to ${t.id} on ${t.hostId}: ${e?.message ?? e}`);
+    }
+  }
+
   function queuePush(t: StreamReplica, r: Extract<SequenceResult, { kind: 'ok' }>, clock: Clock) {
+    const w = waiting.get(t.id);
+    if (w) { w.push({ r, clock }); return; }
+    waiting.set(t.id, [{ r, clock }]);
     const run = async () => {
-      const prev = pushed.get(t.id) ?? r.fresh[0].seq - 1;
-      const t0 = Date.now();
-      const started = now();
-      try {
-        await handed(t.id, t.epoch, r.last);
-      } catch (e: any) {
-        stats.pushErrors++;
-        pushed.delete(t.id);
-        if (stats.pushErrors % 50 === 1) log(`[vol-seq] push to ${t.id} on ${t.hostId}: not recorded: ${e?.message ?? e}`);
-        return;
-      }
-      try {
-        const resp = await transport.push(t.ip, { replicaId: t.id, epoch: t.epoch, prev, last: r.last, entries: r.fresh });
-        stats.pushes++;
-        stats.lastPushMs = Date.now() - t0;
-        timed(clock, t.id, started);
-        if (resp.gap) stats.gaps++;
-        pushed.set(t.id, resp.cursor);
-      } catch (e: any) {
-        stats.pushErrors++;
-        // Its chain is not known any more: the next push starts at its
-        // first entry, and the replica reads the log for what lies between.
-        pushed.delete(t.id);
-        if (stats.pushErrors % 50 === 1) log(`[vol-seq] push to ${t.id} on ${t.hostId}: ${e?.message ?? e}`);
+      for (;;) {
+        const items = waiting.get(t.id);
+        if (!items?.length) { waiting.delete(t.id); return; }
+        waiting.set(t.id, []);
+        await pushOnce(t, items);
       }
     };
     const next = (chains.get(t.id) ?? Promise.resolve()).then(run, run);
@@ -203,7 +213,8 @@ export function createSeqPump(opts: PumpOpts) {
     stats.ops += b.ops.length;
     const res = await withVolume(volumeId, async () => {
       const locked = now();
-      const r = await sequence(hostId, b);
+      const handTo = replicas.filter((t) => t.volumeId === volumeId && t.id !== b.replicaId).map((t) => ({ id: t.id, volumeId: t.volumeId, epoch: t.epoch }));
+      const r = await sequence(hostId, b, handTo);
       const sequenced = now();
       seqW.add(sequenced - locked);
       if (r.kind === 'ok' && r.fresh.length) {
@@ -243,15 +254,21 @@ export function createSeqPump(opts: PumpOpts) {
         continue;
       }
       const polled = now();
-      for (const b of resp.batches ?? []) {
-        if (!b || !Array.isArray(b.ops) || !b.ops.length) continue;
-        try { acks.push(await handle(hostId, b, polled)); } catch (e: any) {
+      // Each replica's hand-over at once: a volume's are still sequenced in
+      // order (withVolume queues them as they are started, in this order),
+      // and one volume's transaction no longer waits for another's.
+      let failed = false;
+      const handled = await Promise.all((resp.batches ?? []).filter((b) => b && Array.isArray(b.ops) && b.ops.length).map(async (b) => {
+        try { return await handle(hostId, b, polled); } catch (e: any) {
           // The database went away mid-hand-over: not acknowledged, so the
           // host sends it again (the log dedupes what was written).
           log(`[vol-seq] sequence ${b.replicaId}: ${e?.message ?? e}`);
-          await Bun.sleep(500);
+          failed = true;
+          return null;
         }
-      }
+      }));
+      for (const a of handled) if (a) acks.push(a);
+      if (failed) await Bun.sleep(500);
     }
   }
 
