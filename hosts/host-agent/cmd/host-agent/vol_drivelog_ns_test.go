@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -363,5 +364,57 @@ func TestVolLogNSRefusedRmdirKeepsTheWritersFolder(t *testing.T) {
 	own := volNSStep{e: volLogEntry{Op: "rmdir", Path: "x", BaseVid: writer}, kind: 'R'}
 	if _, ok := volNSKeptFolder(own, time.Now()); ok {
 		t.Error("a committed folder re-recorded as a copy")
+	}
+}
+
+// The log made X here (recorded as v1). Head then removed X and made it
+// again (v2); this mount's sync, finding a folder at X, only gave it head's
+// mode and owner. A writer that never saw v2 then logs its removal of v1.
+// The folder is head's v2 now: the removal is refused, as the merge keeps
+// v2. Known either way: the sync's record of the folder it brought to v2,
+// or this mount's commit of it at v2, wins over the older record.
+func TestVolLogNSRmdirAfterASyncBroughtTheFolderToANewerVersion(t *testing.T) {
+	ctx := context.Background()
+	v1, v2 := vidAt(1_000, 'a'), vidAt(3_000, 'b')
+	g := newNSGuest(t)
+	g.mkdir("X")
+	locals := g.stat("X")
+	l := locals["X"]
+	made := vold.AdoptEntry{Path: "X", Vid: v1, Dir: true, Ino: l.ino}
+	v2e, _ := volimg.ParseULID(v2)
+	empty, err := volimg.WriteIndex(ctx, volimg.NewMemStore(), "org", nil, []volimg.EntryOp{{Entry: &volimg.Entry{Path: "", Type: volimg.TypeDir, Mode: 0o40755}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := []volLogEntry{{Seq: 1, Op: "rmdir", Path: "X", BaseVid: v1}}
+	plan := func(copied map[string]vold.AdoptEntry, mIdx *volimg.Index) []volNSStep {
+		steps, _ := volLogPlanNS(stale, locals, versions{}.cur, func(p string, l volLocal) volNSFolder {
+			return volLogFolderOf(ctx, copied, mIdx, p, l)
+		})
+		return steps
+	}
+	if steps := plan(map[string]vold.AdoptEntry{"X": made}, empty); len(steps) != 1 {
+		t.Fatalf("the log's own folder at v1 is the writer's to remove: %+v", steps)
+	}
+
+	// The sync's record replaces the log's (vold keeps the last per path).
+	synced, ok := volSyncedFolder("X", &volimg.Entry{Path: "X", Type: volimg.TypeDir, Mode: 0o40755, Vid: v2e}, l)
+	if !ok || synced.Vid != v2 || synced.Ino != l.ino {
+		t.Fatalf("sync record %+v", synced)
+	}
+	if steps := plan(map[string]vold.AdoptEntry{"X": synced}, empty); len(steps) != 0 {
+		t.Fatalf("a stale removal planned against head's newer folder: %+v", steps)
+	}
+
+	// Or the record still names v1, and the mount's commit holds X at v2.
+	mIdx, err := volimg.WriteIndex(ctx, volimg.NewMemStore(), "org", nil, []volimg.EntryOp{
+		{Entry: &volimg.Entry{Path: "", Type: volimg.TypeDir, Mode: 0o40755}},
+		{Entry: &volimg.Entry{Path: "X", Type: volimg.TypeDir, Mode: 0o40755, Ino: l.ino, Vid: v2e}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if steps := plan(map[string]vold.AdoptEntry{"X": made}, mIdx); len(steps) != 0 {
+		t.Fatalf("an outdated record let a stale removal through: %+v", steps)
 	}
 }

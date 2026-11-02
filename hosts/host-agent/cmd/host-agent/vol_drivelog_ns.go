@@ -202,14 +202,32 @@ func volLogFolderOf(ctx context.Context, copied map[string]vold.AdoptEntry, mIdx
 	if !local.exists || !local.isDir || local.isLink || local.ino == 0 {
 		return volNSFolder{}
 	}
+	var f volNSFolder
 	if r, ok := copied[p]; ok && r.Dir && !r.Gone && r.Ino == local.ino {
-		return volNSFolder{vid: r.Vid, known: true, logMade: true}
+		f = volNSFolder{vid: r.Vid, known: true, logMade: true}
 	}
-	e, ok, err := mIdx.Lookup(ctx, p)
-	if err != nil || !ok || e.Type != volimg.TypeDir || e.Ino != local.ino {
-		return volNSFolder{}
+	// The mount's commit's version, when it is the same folder and newer
+	// than the record (a record can outlive the version it names).
+	if e, ok, err := mIdx.Lookup(ctx, p); err == nil && ok && e.Type == volimg.TypeDir && e.Ino == local.ino {
+		v := volimg.VidString(e.Vid)
+		if !f.known || volLogVidNewer(v, f.vid) {
+			f = volNSFolder{vid: v, known: true}
+		}
 	}
-	return volNSFolder{vid: volimg.VidString(e.Vid), known: true}
+	return f
+}
+
+// volLogVidNewer reports whether version a was made after version b.
+func volLogVidNewer(a, b string) bool {
+	av, err := volimg.ParseULID(a)
+	if err != nil {
+		return false
+	}
+	bv, err := volimg.ParseULID(b)
+	if err != nil {
+		return false
+	}
+	return volimg.VidAfter(av, bv)
 }
 
 // volNSScript runs planned steps in order, each guarded in place:

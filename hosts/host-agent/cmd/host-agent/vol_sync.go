@@ -971,6 +971,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 				if err := g.dirMeta(ctx, ch.Path, e); err != nil {
 					return nil, err
 				}
+				if a, ok := volSyncedFolder(ch.Path, e, local); ok {
+					adopt = append(adopt, a)
+				}
 				break
 			}
 			copied = append(copied, ch.Path) // made below, then adopted with the links
@@ -1987,6 +1990,18 @@ func (g volGuestFS) mkdir(ctx context.Context, p string, e *volimg.Entry) error 
 // umask (022: it is the guest's init) narrowed it: a group- or
 // other-writable mode, or sticky (setuid and setgid never apply:
 // volGuestMode). The mode goes after the chown.
+// volSyncedFolder is the record of a folder the guest already had that the
+// sync brought to head's version e (its mode and owner): head's version
+// now, by its inode. Without it, a record of the version a sync or the log
+// first made it as stayed, and a removal logged against that older version
+// (by a writer that never saw head's newer one) took the folder.
+func volSyncedFolder(p string, e *volimg.Entry, local volLocal) (vold.AdoptEntry, bool) {
+	if local.ino == 0 || e.Type != volimg.TypeDir {
+		return vold.AdoptEntry{}, false
+	}
+	return vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Ino: local.ino, Dir: true}, true
+}
+
 // dirMeta gives an existing directory head's mode and owner, and leaves a
 // path that is no longer a directory alone.
 func (g volGuestFS) dirMeta(ctx context.Context, p string, e *volimg.Entry) error {
