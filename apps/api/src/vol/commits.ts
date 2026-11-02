@@ -290,15 +290,19 @@ function finishCommands(tx: Tx, args: SubmitArgs, f: CommitFinish): Promise<Host
 /**
  * A retry of a commit already on the head: its commands were finished with
  * it by the try that landed (or are finished now). Named back to the host,
- * so it answers them with the result recorded, not a second one.
+ * so it answers them with the result recorded, not a second one, and handed
+ * to their waiters again: the try that landed may have woken none (its
+ * answer was lost with the control plane that ran it), and a second wake is
+ * only a re-read.
  */
-async function finishedWith(tx: Tx, args: SubmitArgs, f: CommitFinish): Promise<{ rows: HostCommandRow[]; ids: string[] }> {
+async function finishedWith(tx: Tx, args: SubmitArgs, f: CommitFinish): Promise<HostCommandRow[]> {
   const rows = await finishCommands(tx, args, f);
-  const done = await tx.select({ id: hostCommands.id }).from(hostCommands).where(and(
+  const done: HostCommandRow[] = await tx.select().from(hostCommands).where(and(
     inArray(hostCommands.id, f.ids), eq(hostCommands.hostId, args.hostId!), eq(hostCommands.op, 'volume.commit'),
     eq(hostCommands.status, 'done'), sql`${hostCommands.result}->>'commitId' = ${args.commitId}`,
   ));
-  return { rows, ids: [...new Set([...rows.map((r) => r.id), ...done.map((r: { id: string }) => r.id)])] };
+  const fresh = new Set(rows.map((r) => r.id));
+  return [...rows, ...done.filter((r) => !fresh.has(r.id))];
 }
 
 /** How far givenBase follows a mount's chain of side commits down to the head commit under it. */
@@ -667,8 +671,14 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (prior) {
       if (prior.volumeId !== vol.id) throw new VolConflict(409, 'conflict', 'commit id belongs to another volume');
       if (prior.onHead) {
+        // The commit is on the head already: whatever fenced it was decided
+        // by the try that landed it. Only the caller's authority (authorize,
+        // above) is checked again, so only its own commands are named.
         const f = args.finish;
-        if (f && args.hostId && args.mountId && finishAnswers(f, prior.id)) ({ rows: finishedRows, ids: finishedIds } = await finishedWith(tx, args, f));
+        if (f && args.hostId && args.mountId && finishAnswers(f, prior.id)) {
+          finishedRows = await finishedWith(tx, args, f);
+          finishedIds = finishedRows.map((r) => r.id);
+        }
         return { outcome: 'fast', headCommitId: vol.headCommitId!, seq: Number(prior.seq), commitId: prior.id };
       }
       const [job] = await tx.select().from(volumeMergeJobs).where(eq(volumeMergeJobs.sideCommitId, prior.id)).limit(1);
@@ -768,8 +778,9 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
         lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(vol.id, seq, pending.length > 0),
       }).where(eq(volumes.id, vol.id)));
       out = { outcome: 'fast', headCommitId: args.commitId, seq, commitId: args.commitId };
-      // The host's commands for this commit end with it: their waiters (the
-      // API commit route) hear at this commit, not a host round later.
+      // The host's commands for this commit end with it, after every fence
+      // above: their waiters (the API commit route) hear at this commit, not
+      // a host round later.
       const f = args.finish;
       if (f && args.hostId && args.mountId && finishAnswers(f, args.commitId)) {
         writes.push(finishCommands(tx, args, f).then((rows) => { finishedRows = rows; finishedIds = rows.map((r) => r.id); }));

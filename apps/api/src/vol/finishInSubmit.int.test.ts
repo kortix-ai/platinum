@@ -125,28 +125,42 @@ dbTest('the command\'s waiter (the API commit route) wakes on the submit, with t
   expect(Date.now() - t0).toBeLessThan(2000);
 });
 
+/** Until some backend of this database waits on a lock while running a statement matching `re`. */
+async function lockWaitOn(re: RegExp, ms = 5000): Promise<void> {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    const rows = await pg`SELECT query FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+    if (rows.some((r: any) => re.test(String(r.query)))) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error(`no backend waited on a lock for ${re}`);
+}
+
 dbTest('a submit that rolls back leaves the command open; the host completes it as before', async () => {
   const m = await mounted();
+  const elsewhere = await mounted();
   const cmd = await takenCommand(hostId, m.sbx, m.mount);
-  // The mount row's update is in the same batch as the command's finish:
-  // failing it rolls back the whole transaction.
-  await pg.unsafe(`CREATE OR REPLACE FUNCTION finish_in_submit_fail() RETURNS trigger LANGUAGE plpgsql AS $$
-    BEGIN IF NEW.id = '${m.mount}' AND NEW.last_commit_id IS DISTINCT FROM OLD.last_commit_id THEN RAISE EXCEPTION 'injected submit failure'; END IF; RETURN NEW; END $$`);
-  await pg`CREATE TRIGGER finish_in_submit_fail BEFORE UPDATE ON volume_mounts FOR EACH ROW EXECUTE FUNCTION finish_in_submit_fail()`;
   const commitId = newCommitId();
-  let threw = '';
-  try { await submit(hostId, m, commitId, { command: { ids: [cmd], result: fastResult(commitId) } }); }
-  catch (e: any) { threw = String(e?.message ?? e); }
-  finally {
-    await pg`DROP TRIGGER IF EXISTS finish_in_submit_fail ON volume_mounts`;
-    await pg`DROP FUNCTION IF EXISTS finish_in_submit_fail()`;
-  }
-  expect(threw).toContain('injected submit failure');
+  // Another transaction records the same commit id (on another volume)
+  // after the submit read it as new: the submit's commit insert, the first
+  // of the write batch that carries the command's finish, waits on it and
+  // then fails on the key, and the whole transaction rolls back.
+  let submitted!: Promise<{ ok: boolean; code?: string }>;
+  await pg.begin(async (t) => {
+    await t`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+            VALUES (${commitId}, ${elsewhere.vol}, ${orgId}, null, false, 'side', 'system', ${sha('5')}, ${sha('6')}, 1073741824, true)`;
+    submitted = submit(hostId, m, commitId, { command: { ids: [cmd], result: fastResult(commitId) } })
+      .then(() => ({ ok: true }), (e: any) => ({ ok: false, code: e?.code }));
+    await lockWaitOn(/insert into "volume_commits"/i);
+  });
+  expect(await submitted).toEqual({ ok: false, code: '23505' });
   const c = await row(cmd);
   expect(c.status).toBe('in_progress');
   expect(c.finished_at).toBeNull();
-  expect(await pg`SELECT 1 FROM volume_commits WHERE id = ${commitId}`).toHaveLength(0);
+  const [v] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${m.vol}`;
+  expect(v!.head_commit_id).toBe(m.head);
   // vold retries the same request; this time it lands and finishes the command.
+  await pg`DELETE FROM volume_commits WHERE id = ${commitId}`;
   const r = await submit(hostId, m, commitId, { command: { ids: [cmd], result: fastResult(commitId) } });
   expect(r).toMatchObject({ status: 200, body: { outcome: 'fast', commandsFinished: [cmd] } });
   expect((await row(cmd)).status).toBe('done');
@@ -270,4 +284,22 @@ dbTest('a command this control plane cannot take is dropped, never a reason to r
   expect(r).toMatchObject({ status: 200, body: { outcome: 'fast' } });
   expect(r.body.commandsFinished).toBeUndefined();
   expect((await row(cmd)).status).toBe('in_progress');
+});
+
+dbTest('a retry after a lost reply wakes the command\'s waiter again, with the recorded row', async () => {
+  const { waitForCommandRow } = await import('../sandboxEvents');
+  const m = await mounted();
+  const cmd = await takenCommand(hostId, m.sbx, m.mount);
+  const commitId = newCommitId();
+  await submit(hostId, m, commitId, { command: { ids: [cmd], result: fastResult(commitId) } });
+  // A waiter that missed that wake (another control plane ran the submit,
+  // or it crashed between its commit and the wake) hears the retry.
+  const woke = waitForCommandRow<any>(cmd, 5000);
+  const t0 = Date.now();
+  const again = await submit(hostId, m, commitId, { command: { ids: [cmd], result: fastResult(commitId, 99) } });
+  expect(again.body.commandsFinished).toEqual([cmd]);
+  const w = await woke;
+  expect(w.woken).toBe(true);
+  expect(w.payload).toMatchObject({ id: cmd, status: 'done', result: fastResult(commitId) });
+  expect(Date.now() - t0).toBeLessThan(1000);
 });
