@@ -311,6 +311,45 @@ hostApp.onError((e: any, c: any) => c.json({ error: String(e?.message ?? e) }, 5
 // ── fixtures (outside any request context: never counted) ────────────────────
 
 const pg = postgres(url, { max: 4, onnotice: () => {} });
+// Prod's app_config where it can change the path being counted (EU prod,
+// read 2026-11-02): with the code defaults a create took the in-transaction
+// placement and the per-org spawn lock, neither of which prod runs. Tenant caps,
+// pricing and alert state stay at their defaults. CPRT_APP_CONFIG='{"key": value}'
+// adds or overrides keys; CPRT_APP_CONFIG=defaults counts the code defaults.
+const PROD_APP_CONFIG: Record<string, unknown> = {
+  'create.collapse_spawn_tx': true,
+  'placement.reserve_before_spawn_tx': true,
+  'placement.prefer_polling_hosts': true,
+  'limits.spawn_skip_lock_unlimited_orgs': true,
+  'limits.db_warm_on_open': 64,
+  'billing.write_mode': 'accumulators',
+  'flags.billing_enforced': true,
+  'flags.bill_storage': true,
+  'flags.bill_volumes': true,
+  'flags.inline_guest_contract': true,
+  'flags.webhook_secret_aad': true,
+  'flags.cell_runtime_enabled': true,
+  'flags.tier_auto_upgrade': true,
+  'flags.volumes_enabled': true,
+  'flags.vol_v1_enabled': true,
+  'flags.vol_root_volume_enabled': true,
+  'flags.shared_volumes_enabled': true,
+  'flags.shared_volume_creation_enabled': true,
+  'flags.juicefs_volumes_enabled': true,
+  'flags.juicefs_multi_rw_enabled': true,
+  'flags.storage_nodes_enabled': true,
+  'overcommit.ram_alloc_ratio': 1.3,
+  'stopsnap.local_ttl_min': 720,
+};
+{
+  const raw = process.env.CPRT_APP_CONFIG;
+  const cfg: Record<string, unknown> = raw === 'defaults' ? {} : { ...PROD_APP_CONFIG, ...(raw ? JSON.parse(raw) : {}) };
+  for (const [key, value] of Object.entries(cfg)) {
+    await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${key}, ${pg.json(value as any)}, 'cp-roundtrips')
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by`;
+  }
+  log(`app_config: ${raw === 'defaults' ? 'code defaults' : `${Object.keys(cfg).length} prod keys`}`);
+}
 await loadConfig(); // as server.ts does at boot: app_config, not the code defaults
 
 const RUN = `${process.pid.toString(36)}${realNow().toString(36)}`;
