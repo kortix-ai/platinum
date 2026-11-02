@@ -161,11 +161,14 @@ export function toStrictChat(body: Record<string, any>): Record<string, unknown>
   if (out.reasoning_effort === undefined && typeof out.reasoning?.effort === 'string') out.reasoning_effort = out.reasoning.effort;
   for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
   if (!Array.isArray(out.messages)) return out;
-  out.messages = out.messages.map(({ reasoning, reasoning_details, annotations, ...message }: Record<string, any>) => {
+  out.messages = out.messages.map((original: Record<string, any>) => {
+    // The route rejects non-object messages (malformedMessages); an internal caller gets them back untouched.
+    if (typeof original !== 'object' || original === null) return original;
+    const { reasoning, reasoning_details, annotations, ...message } = original;
     const details = Array.isArray(reasoning_details) ? reasoning_details.map((d) => d?.text ?? '').join('') : '';
     const prior = details || (typeof reasoning === 'string' ? reasoning : '');
     if (message.reasoning_content === undefined && prior) message.reasoning_content = prior;
-    if (Array.isArray(message.content)) message.content = message.content.map(({ cache_control, ...part }: Record<string, unknown>) => part);
+    if (Array.isArray(message.content)) message.content = message.content.map((part: any) => (typeof part === 'object' && part !== null ? (({ cache_control, ...rest }) => rest)(part) : part));
     return message;
   });
   return out;
