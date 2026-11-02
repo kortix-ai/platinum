@@ -104,7 +104,7 @@ test('a 10k-volume org completes across a deploy every 6 h, stopped mid-walk and
     // and their trash).
     trigger = deploys % 2 ? { roots: Math.floor(VOLS / 3) } : { lists: 2 * 16 * 6 + 20 };
     try {
-      out = await sweepSharded(sweepIO, { now: clock, trashMs: TRASH_MS, parallel: 16, alive });
+      out = await sweepSharded(sweepIO, { now: clock, trashMs: TRASH_MS, parallel: 16, alive, kindParallel: 1 });
       if (out.complete) break;
     } catch (e) {
       if (!(e instanceof SweepAbort)) throw e;
@@ -199,3 +199,21 @@ test('saved progress resumes on its own clock for its whole MAX_RUN_AGE_MS, save
   expect(progress.p!.done).toEqual([]);
   expect(warned2.some((l) => l.includes(`sweep org_x: discarding progress of ${saved.done.length}/256 shards`) && l.includes('older than MAX_RUN_AGE_MS'))).toBe(true);
 }, 600_000);
+
+// A shard's kinds listed and swept side by side reclaim exactly what serial
+// kinds do, and bill the same bytes.
+test('kinds swept in parallel quarantine the same objects and bill the same as serial kinds', async () => {
+  const run = async (kindParallel: number) => {
+    const w = org();
+    const progress: { p: SweepProgress | null } = { p: null };
+    const out = await sweepSharded(io(w, progress, {}), { now: T0 + 72 * H, trashMs: TRASH_MS, parallel: 16, kindParallel });
+    return { out, store: [...w.store.keys()].sort() };
+  };
+  const serial = await run(1);
+  const par = await run(3);
+  expect(par.out.complete).toBe(true);
+  expect(par.out.quarantined).toBe(serial.out.quarantined);
+  expect(par.out.listed).toBe(serial.out.listed);
+  expect([...par.out.bill!].sort()).toEqual([...serial.out.bill!].sort());
+  expect(par.store).toEqual(serial.store);
+});

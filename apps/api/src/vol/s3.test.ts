@@ -29,6 +29,14 @@ test('withS3Retry retries throttling and network failures, not refusals', async 
   n = 0;
   await expect(withS3Retry(async () => { n++; throw new Error("You're being rate limited! Please try again later."); }, { baseMs: 1 })).rejects.toThrow('rate limited');
   expect(n).toBe(8);
+  // An error answer without an XML body, as the client reports it.
+  n = 0;
+  const bare = () => Object.assign(new Error('an unexpected error has occurred'), { name: 'S3Error', code: 'UnknownError' });
+  expect(await withS3Retry(async () => { if (++n < 3) throw bare(); return 'ok'; }, { baseMs: 1 })).toBe('ok');
+  expect(n).toBe(3);
+  n = 0;
+  await expect(withS3Retry(async () => { n++; throw Object.assign(new Error('Access Denied'), { code: 'AccessDenied' }); }, { baseMs: 1 })).rejects.toThrow('Access Denied');
+  expect(n).toBe(1);
 });
 
 test('a listing passes each object\'s etag through, unquoted, and none when the store lists none', async () => {

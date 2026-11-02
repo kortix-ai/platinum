@@ -62,6 +62,9 @@ type Gateway struct {
 	// subs serializes the builds of one derived sub_path image and bounds a
 	// volume's concurrent builds, apart from the volume lock (subimage.go).
 	subs subLocks
+	// subNoReadAhead turns a sub_path build's read-ahead off (tests compare
+	// the two).
+	subNoReadAhead bool
 }
 
 // New builds a gateway.

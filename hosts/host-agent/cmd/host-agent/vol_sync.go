@@ -989,6 +989,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 				return nil, fmt.Errorf("sync: head image: %w", err)
 			}
 			a, err := g.writeFile(ctx, ch.Path, e, func(w io.Writer) error {
+				volFromHead(ctx, c, mi, x, e)
 				return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
 			})
 			if err != nil {
@@ -1111,6 +1112,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			continue
 		}
 		n, err := g.applyChunk(ctx, c, mi, chunk, func(e *volimg.Entry, w io.Writer) error {
+			volFromHead(ctx, c, mi, x, e)
 			return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
 		}, done)
 		applied, kept = applied+n.applied, kept+n.kept

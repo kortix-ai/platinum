@@ -1392,8 +1392,8 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		e.holdSince = t0
 	}
 	hreq := HoldReq{Since: e.holdSince, Need: e.holdNeed}
-	if chunked && !packed {
-		hreq.Blocks = len(dirty)
+	if chunked {
+		hreq.Blocks, hreq.Whole = len(dirty), packed
 	}
 	hctx, release, herr := m.d.hold(ctx, hreq)
 	if herr != nil {
@@ -2335,10 +2335,15 @@ func (m *Mount) uploadBlock(ctx context.Context, e *epoch, base *ImageMap, blk i
 	var got string
 	var up bool
 	var err error
-	if fs, ok := m.d.cfg.Store.(freshPutter); ok {
+	if fs, ok := m.d.cfg.Store.(freshPutter); ok && !m.isFromHead(sha) {
 		got, up, err = fs.PutFresh(ctx, org, buf)
 	} else {
+		// A block a sync copied from head is most likely stored already: the
+		// dedup HEAD saves its upload (FromHead).
 		got, up, err = m.d.cfg.Store.Put(ctx, org, buf)
+		if err == nil && got == h {
+			m.tookFromHead(sha)
+		}
 	}
 	if err == nil && got != h {
 		return false, fmt.Errorf("block %d stored as %s, want %s", blk, got, h)

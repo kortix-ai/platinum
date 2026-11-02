@@ -24,6 +24,17 @@ type SubImageReq struct {
 	Commit   volimg.CommitRef `json:"commit"`
 	SubPath  string           `json:"subPath"`
 	MaxBytes int64            `json:"maxBytes"`
+	// From, when set, is an earlier derived image of the same folder: when
+	// nothing at or below SubPath differs between its commit and Commit,
+	// its two root objects are this image too.
+	From *SubImageFrom `json:"from,omitempty"`
+}
+
+// SubImageFrom names an earlier derived image of a folder and the commit it
+// was derived from.
+type SubImageFrom struct {
+	Commit volimg.CommitRef `json:"commit"`
+	Sub    SubImageResult   `json:"sub"`
 }
 
 // SubImageResult is its result.
@@ -72,6 +83,19 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 	if res, err := g.cachedSub(ctx, dir, r.OrgID); err == nil {
 		return res, nil
 	}
+	if r.From != nil {
+		res, err := g.reuseSub(ctx, r, sub, maxBytes, dir)
+		if err == nil {
+			return res, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		g.cfg.Logf("[perf] volgw subimage %s %s reuse-miss from=%s reason=%v", r.VolumeID, r.Commit.CommitID, r.From.Commit.CommitID, err)
+	}
+	var steps stepTimer
+	steps.mark("")
+	started := time.Now()
 	srcIdx, err := volimg.LoadIndex(ctx, st, r.OrgID, r.VolumeID, r.Commit)
 	if err != nil {
 		return nil, err
@@ -106,19 +130,24 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 				map[string]any{"max_bytes": maxBytes, "bytes": content})
 		}
 	}
+	steps.mark("walk")
 	srcMap, err := volimg.LoadImage(ctx, st, r.OrgID, r.VolumeID, r.Commit)
 	if err != nil {
 		return nil, err
 	}
+	steps.mark("srcImage")
 	emptyMap, emptyIdx, err := g.emptyFor(ctx, srcMap.Desc.SizeBytes)
 	if err != nil {
 		return nil, err
 	}
+	steps.mark("empty")
 	s, err := g.openOn(ctx, r.OrgID, r.VolumeID, volimg.CommitRef{CommitID: r.Commit.CommitID, SubPath: sub}, emptyMap, emptyIdx, r.Commit.CommitID)
 	if err != nil {
 		return nil, err
 	}
 	defer s.abort()
+	s.steps.b = append(steps.b, s.steps.b...)
+	s.started = started
 	// The empty image carries mkfs's lost+found at its root. The derived
 	// root is the subdirectory, which has none unless it made one: left
 	// there, the mount would show a stray directory and its first commit
@@ -144,6 +173,13 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 	blockSHA := func(i int64) (volimg.SHA, bool) {
 		sha, _ := srcMap.BlockSHA(i)
 		return sha, true
+	}
+	// Every source block the puts read, in the order they read them, read
+	// ahead in a bounded window as a merge's apply does: a folder of small
+	// files, each in its own source block, was otherwise read one store
+	// round trip per file.
+	if !g.subNoReadAhead {
+		defer src.WarmStream(entryReads(entries, srcMap), applyReadPar, applyReadWindow)()
 	}
 	for i := range entries {
 		e := &entries[i]
@@ -251,6 +287,94 @@ func trimSub(p, sub string) string {
 		return ""
 	}
 	return p[len(sub)+1:]
+}
+
+// reuseSub makes r's image out of r.From's when the folder is the same in
+// both commits: the derived image holds only the folder, its image.json and
+// index.bin name no commit (segments and pages are content addressed) and
+// its entries keep their source vids, so the earlier image is, byte for
+// byte, a valid derivation of the new commit. Any error means "build it".
+//
+// The earlier image's blocks stay rooted meanwhile: the control plane only
+// names one it used within the day and marks it used again as it enqueues,
+// and a missing or replaced root object fails its sha check here.
+func (g *Gateway) reuseSub(ctx context.Context, r SubImageReq, sub string, maxBytes int64, dir string) (*SubImageResult, error) {
+	t0 := time.Now()
+	f := r.From
+	switch {
+	case f.Commit.CommitID == "" || f.Commit.CommitID == r.Commit.CommitID:
+		return nil, errors.New("same commit")
+	case f.Commit.SizeBytes <= 0 || f.Commit.SizeBytes != r.Commit.SizeBytes:
+		return nil, errors.New("size class changed")
+	case f.Sub.ContentBytes <= 0 || f.Sub.ContentBytes > maxBytes:
+		// Unknown (0) or over today's cap, which only a build enforces.
+		return nil, fmt.Errorf("content bytes %d", f.Sub.ContentBytes)
+	case f.Sub.ImageSha == "" || f.Sub.IndexSha == "":
+		return nil, errors.New("no earlier image")
+	case f.Commit.IndexSha == "" || r.Commit.IndexSha == "":
+		return nil, errors.New("an index is not landed")
+	}
+	st := g.cfg.Store
+	pIdx, err := volimg.LoadIndex(ctx, st, r.OrgID, r.VolumeID, f.Commit)
+	if err != nil {
+		return nil, fmt.Errorf("earlier index: %w", err)
+	}
+	hIdx, err := volimg.LoadIndex(ctx, st, r.OrgID, r.VolumeID, r.Commit)
+	if err != nil {
+		return nil, fmt.Errorf("index: %w", err)
+	}
+	// A folder missing from either side is left to a build: its derived
+	// root is stamped with the commit, and that build is cheap anyway.
+	for _, x := range []*volimg.Index{pIdx, hIdx} {
+		e, ok, err := x.Lookup(ctx, sub)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || e.Type != volimg.TypeDir {
+			return nil, errors.New("folder missing or not a directory")
+		}
+	}
+	same, pages, err := volimg.SubtreeSame(ctx, pIdx, hIdx, sub)
+	if err != nil {
+		return nil, err
+	}
+	if !same {
+		return nil, fmt.Errorf("folder changed (pages=%d)", pages)
+	}
+	compare := time.Since(t0)
+	from := volimg.SubDir(r.OrgID, r.VolumeID, f.Commit.CommitID, sub)
+	idxRaw, err := st.GetFile(ctx, from+"/index.bin")
+	if err != nil {
+		return nil, fmt.Errorf("earlier index.bin: %w", err)
+	}
+	if volimg.Sum(idxRaw).String() != f.Sub.IndexSha {
+		return nil, errors.New("earlier index.bin sha mismatch")
+	}
+	imgRaw, err := st.GetFile(ctx, from+"/image.json")
+	if err != nil {
+		return nil, fmt.Errorf("earlier image.json: %w", err)
+	}
+	if volimg.Sum(imgRaw).String() != f.Sub.ImageSha {
+		return nil, errors.New("earlier image.json sha mismatch")
+	}
+	d, err := volimg.ParseImageDesc(imgRaw)
+	if err != nil {
+		return nil, err
+	}
+	if d.SizeBytes != f.Sub.SizeBytes || d.SizeBytes != r.Commit.SizeBytes {
+		return nil, fmt.Errorf("earlier image is %d bytes", d.SizeBytes)
+	}
+	// index.bin first: cachedSub wants both, so a crash between the two
+	// leaves a miss, never half an image, and a retry writes the same bytes.
+	if err := st.PutFile(ctx, dir+"/index.bin", idxRaw); err != nil {
+		return nil, err
+	}
+	if err := st.PutFile(ctx, dir+"/image.json", imgRaw); err != nil {
+		return nil, err
+	}
+	g.cfg.Logf("[perf] volgw subimage %s %s reuse from=%s compare=%dms pages=%d total=%dms",
+		r.VolumeID, r.Commit.CommitID, f.Commit.CommitID, compare.Milliseconds(), pages, time.Since(t0).Milliseconds())
+	return &SubImageResult{ImageSha: f.Sub.ImageSha, IndexSha: f.Sub.IndexSha, SizeBytes: d.SizeBytes, ContentBytes: f.Sub.ContentBytes}, nil
 }
 
 func (g *Gateway) cachedSub(ctx context.Context, dir, org string) (*SubImageResult, error) {

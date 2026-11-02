@@ -602,6 +602,34 @@ func (g volGuestFS) rmAbs(ctx context.Context, abs []string) error {
 	return nil
 }
 
+// volFromHead names to vold the blocks of img under e before a copy of e is
+// written into the mount (vold.Mount.FromHead), so the mount's commit checks
+// storage for them before it uploads them. Only a file of a block or more
+// (a smaller one shares its blocks with other data), and only on a mount that
+// stores whole blocks: a chunked one dedups through the chunk catalog. A
+// daemon that cannot take the names costs uploads, never the copy.
+func volFromHead(ctx context.Context, c *vold.Client, mi vold.MountInfo, img *volimg.ImageMap, e *volimg.Entry) {
+	if c == nil || img == nil || e.Size < volimg.BlockSize || mi.Policy.Format >= vold.FormatChunked {
+		return
+	}
+	var shas []string
+	last := int64(-1)
+	for _, x := range e.Extents {
+		if x.Len == 0 {
+			continue
+		}
+		for blk := int64(x.ImageOff / volimg.BlockSize); blk <= int64((x.ImageOff+x.Len-1)/volimg.BlockSize); blk++ {
+			if sha, ok := img.BlockSHA(blk); ok && blk != last {
+				shas = append(shas, sha.String())
+			}
+			last = blk
+		}
+	}
+	if len(shas) > 0 {
+		_ = c.FromHead(ctx, mi.MountID, mi.Generation, shas)
+	}
+}
+
 // applyChunk copies one chunk of files: stage each beside its path, set its
 // owner and times, record the copies with vold, then rename them into place
 // with the guarded batch. Temp files it leaves on a failure are removed.

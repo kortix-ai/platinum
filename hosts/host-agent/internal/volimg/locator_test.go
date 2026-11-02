@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func testSha(b byte) SHA {
@@ -253,5 +254,46 @@ func TestAssembleBlockRetriesStaleCachedRecipe(t *testing.T) {
 	st.Delete(ObjectKey(org, KindPacks, r2.Pack.String()))
 	if _, err := assembleBlock(ctx, st, org, sha.String()); err == nil {
 		t.Fatal("expected an error with every pack gone")
+	}
+}
+
+// The store remembers a missing locator only for locatorNegTTL and keeps no
+// found ones (the reader caches those): a locator another host writes is
+// seen once the miss expires, and a deleted one is not served from memory.
+func TestS3StoreLocatorMissExpires(t *testing.T) {
+	ctx := context.Background()
+	st, fake := newFakeStore(t)
+	seg := testSha(41)
+	org := "org-locmiss"
+	if _, err := st.GetLocator(ctx, org, seg); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing locator: %v", err)
+	}
+	l := &Locator{Entries: []LocEntry{{Pack: testSha(2), Off: 9, Stored: 10}}}
+	key := "vol/" + ObjectKey(org, KindLocs, seg.String())
+	fake.mu.Lock()
+	fake.objs[key] = Encode(EncodeLocator(l))
+	fake.mu.Unlock()
+	if _, err := st.GetLocator(ctx, org, seg); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("within the miss TTL: %v", err)
+	}
+	k := org + "/" + seg.String()
+	locatorMiss.mu.Lock()
+	locatorMiss.m[k] = time.Now().Add(-locatorNegTTL - time.Second)
+	locatorMiss.mu.Unlock()
+	got, err := st.GetLocator(ctx, org, seg)
+	if err != nil || !reflect.DeepEqual(got, l) {
+		t.Fatalf("after the miss expired: %+v, %v", got, err)
+	}
+	fake.mu.Lock()
+	delete(fake.objs, key)
+	fake.mu.Unlock()
+	if _, err := st.GetLocator(ctx, org, seg); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a deleted locator served from memory: %v", err)
+	}
+	if err := st.PutLocator(ctx, org, seg, l); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetLocator(ctx, org, seg); err != nil || !reflect.DeepEqual(got, l) {
+		t.Fatalf("after this host wrote it: %+v, %v", got, err)
 	}
 }

@@ -1233,6 +1233,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 			_, err := w.Write(p.body)
 			return err
 		}
+		volFromHead(ctx, c, mi, p.src.img, e)
 		return a.gw.Read(ctx, a.org, p.src.img, e, 0, int64(e.Size), w)
 	}, done)
 	n["applied"], n["kept"] = n["applied"]+cn.applied, n["kept"]+cn.kept

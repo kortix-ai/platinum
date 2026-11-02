@@ -199,6 +199,9 @@ type genReq struct {
 	Adopt []AdoptEntry `json:"adopt,omitempty"`
 	// Placed (POST mounts/<id>/placed): adopted copies now in place.
 	Placed []AdoptEntry `json:"placed,omitempty"`
+	// FromHead (POST mounts/<id>/fromhead): shas of head's blocks a sync is
+	// about to copy in (Mount.FromHead).
+	FromHead []string `json:"fromHead,omitempty"`
 	// HoldMs (POST mounts/<id>/hold): hold commits this long, 0 releases.
 	HoldMs int64 `json:"holdMs,omitempty"`
 	// KeepView (close): keep a read-only view's overlay for a memory resume.
@@ -474,6 +477,15 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		writeJSON(w, 200, map[string]any{})
 	case "placed":
 		m.Placed(req.Placed)
+		writeJSON(w, 200, map[string]any{})
+	case "fromhead":
+		shas := make([]Sha, 0, len(req.FromHead))
+		for _, h := range req.FromHead {
+			if s, err := ParseSha(h); err == nil {
+				shas = append(shas, s)
+			}
+		}
+		m.FromHead(shas)
 		writeJSON(w, 200, map[string]any{})
 	case "hold":
 		if req.ReleaseAll {
@@ -763,6 +775,19 @@ func (c *Client) adoptBatches(ctx context.Context, id string, gen int, entries [
 			return err
 		}
 		entries = entries[n:]
+	}
+	return nil
+}
+
+// FromHead names blocks of head a sync is about to copy into the guest
+// (Mount.FromHead), in batches under the daemon's body limit.
+func (c *Client) FromHead(ctx context.Context, id string, gen int, shas []string) error {
+	for len(shas) > 0 {
+		n := min(len(shas), adoptBatchBytes/68)
+		if err := c.do(ctx, http.MethodPost, "mounts/"+id+"/fromhead", genReq{Gen: gen, FromHead: shas[:n]}, nil); err != nil {
+			return err
+		}
+		shas = shas[n:]
 	}
 	return nil
 }

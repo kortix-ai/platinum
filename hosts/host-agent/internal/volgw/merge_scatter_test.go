@@ -61,11 +61,11 @@ func TestMergeOfScatteredSmallFilesReadsAhead(t *testing.T) {
 	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
 	r.must(err)
 	r.st.forget()
-	r.st.lat = 20 * time.Millisecond
+	r.st.lat.Store(int64(20 * time.Millisecond))
 	start := time.Now()
 	out := runMerge(r, g, b)
 	took := time.Since(start)
-	r.st.lat = 0
+	r.st.lat.Store(int64(0))
 	t.Logf("merge took %s, %d cold reads", took, r.st.cold.Load())
 	if len(out.Jobs) != writers {
 		t.Fatalf("%d jobs merged, want %d", len(out.Jobs), writers)

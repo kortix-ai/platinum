@@ -104,7 +104,11 @@ export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: numbe
       // Throttling gets more patience than a blip: the provider asks for it
       // back off, and a sweep that gives up aborts the whole org's pass.
       const throttled = !isNotFound(e) && /SlowDown|rate ?limit|too many requests|\b429\b/i.test(text);
-      const transient = throttled || e instanceof S3Transient || (!isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(text));
+      // Bun's client turns an error answer without an XML body (Scaleway's
+      // 5xx: the bare phrase "an unexpected error has occurred", or nothing)
+      // into code UnknownError with that phrase and no status. A refusal with
+      // a body (AccessDenied, NoSuchKey) keeps its own code and is not retried.
+      const transient = throttled || e instanceof S3Transient || (!isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|UnknownError|unexpected error|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(text));
       if (!transient || i >= (throttled ? Math.max(attempts, 8) : attempts)) throw e;
       await Bun.sleep(Math.min((o.baseMs ?? 250) * 2 ** (i - 1), 8_000));
     }

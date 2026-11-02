@@ -688,7 +688,7 @@ func journalPoolMemory(observe func(int64)) func(context.Context, int64) error {
 	}
 }
 func journalPoolHold(ctx context.Context, r HoldReq) (context.Context, func() int64, error) {
-	return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks)
+	return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks, r.Whole)
 }
 
 // epochJournalMem reads the journal under jmu: a background retire can nil it.
@@ -793,7 +793,7 @@ func TestJournalReplayAdmissionRetainsPendingEpochs(t *testing.T) {
 		all = append(all, pending{m, e, cp, sha256.Sum256(b)})
 	}
 	volimg.SetMaxWalkBytes(16 << 20)
-	blockCtx, unblock, err := volimg.WithCommitHold(context.Background(), time.Now().Add(-time.Hour), 0, 0)
+	blockCtx, unblock, err := volimg.WithCommitHold(context.Background(), time.Now().Add(-time.Hour), 0, 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -865,13 +865,13 @@ func TestJournalIndexRefusalKeepsBufferedPack(t *testing.T) {
 	beforePool := volimg.MaxWalkBytes()
 	defer volimg.SetMaxWalkBytes(beforePool)
 	volimg.SetMaxWalkBytes(48 << 20)
-	blockCtx, unblock, err := volimg.WithCommitHold(context.Background(), time.Now().Add(-time.Hour), 0, 0)
+	blockCtx, unblock, err := volimg.WithCommitHold(context.Background(), time.Now().Add(-time.Hour), 0, 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	volimg.KeepHeld(blockCtx, 512<<20)
 	defer unblock()
-	hctx, release, err := volimg.WithCommitHold(context.Background(), time.Now(), 0, 0)
+	hctx, release, err := volimg.WithCommitHold(context.Background(), time.Now(), 0, 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -905,7 +905,7 @@ func TestJournalIndexRefusalKeepsBufferedPack(t *testing.T) {
 		t.Fatal("journal retained its refused attempt's RAM")
 	}
 	volimg.SetMaxWalkBytes(beforePool)
-	hctx, releaseRetry, err := volimg.WithCommitHold(context.Background(), time.Now(), 0, 0)
+	hctx, releaseRetry, err := volimg.WithCommitHold(context.Background(), time.Now(), 0, 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}

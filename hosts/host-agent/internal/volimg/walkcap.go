@@ -227,12 +227,17 @@ func newHold(ctx context.Context, since time.Time) (context.Context, func() int6
 // plan now, before it reads any of them, and one that needed need bytes on
 // an earlier try (what release returned) fails busy now unless the pool
 // can hold them or it is the oldest large hold: a retry refused is refused
-// before it composes, indexes or uploads anything.
-func WithCommitHold(ctx context.Context, since time.Time, need int64, blocks int) (context.Context, func() int64, error) {
+// before it composes, indexes or uploads anything. whole: the blocks are
+// stored whole (format 3), a chunk each, as plannedChunks counts them.
+func WithCommitHold(ctx context.Context, since time.Time, need int64, blocks int, whole bool) (context.Context, func() int64, error) {
 	hctx, release := newHold(ctx, since)
 	r := holdOf(hctx)
 	if blocks > 0 {
-		n := int64(blocks) * chunksPerBlock * plannedChunkBytes
+		per := chunksPerBlock
+		if whole {
+			per = 1
+		}
+		n := int64(blocks) * per * plannedChunkBytes
 		r.plan.Store(n)
 		if err := r.charge(n); err != nil {
 			release()
