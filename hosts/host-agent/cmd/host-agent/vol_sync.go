@@ -1986,15 +1986,14 @@ func (g volGuestFS) mkdir(ctx context.Context, p string, e *volimg.Entry) error 
 	return g.chown(ctx, p, e)
 }
 
-// chown gives p head's owner, and head's mode where the guest agent's
-// umask (022: it is the guest's init) narrowed it: a group- or
-// other-writable mode, or sticky (setuid and setgid never apply:
-// volGuestMode). The mode goes after the chown.
 // volSyncedFolder is the record of a folder the guest already had that the
 // sync brought to head's version e (its mode and owner): head's version
 // now, by its inode. Without it, a record of the version a sync or the log
 // first made it as stayed, and a removal logged against that older version
-// (by a writer that never saw head's newer one) took the folder.
+// (by a writer that never saw head's newer one) took the folder. It is the
+// drive log's rmdir guard's: a commit whose base holds the folder keeps it
+// as its own (volOwnSinceBase), so a commit of the files the sync wrote into
+// it still carries a version of its own.
 func volSyncedFolder(p string, e *volimg.Entry, local volLocal) (vold.AdoptEntry, bool) {
 	if local.ino == 0 || e.Type != volimg.TypeDir {
 		return vold.AdoptEntry{}, false
@@ -2031,6 +2030,10 @@ func volMetaScript(own bool, mode uint32) string {
 	return script
 }
 
+// chown gives p head's owner, and head's mode where the guest agent's
+// umask (022: it is the guest's init) narrowed it: a group- or
+// other-writable mode, or sticky (setuid and setgid never apply:
+// volGuestMode). The mode goes after the chown.
 func (g volGuestFS) chown(ctx context.Context, p string, e *volimg.Entry) error {
 	mode := volGuestMode(e.Mode)
 	own := e.UID != 0 || e.GID != 0

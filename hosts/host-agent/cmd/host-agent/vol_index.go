@@ -226,7 +226,7 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	}
 	tDiff := time.Since(t0)
 	ops = volDropTransient(ops)
-	adopted := volAdoptOps(ops, r.Adopt, volWrittenSinceBase(ctx, base, blocks, bs))
+	adopted := volAdoptOps(ops, r.Adopt, volOwnSinceBase(ctx, base, blocks, bs))
 	sfs, err := fs.StatFS()
 	if err != nil {
 		return vold.IndexResult{}, err
@@ -342,8 +342,8 @@ func volDropTransient(ops []volimg.EntryOp) []volimg.EntryOp {
 // version's vid, while it is still exactly as the sync left it (same size,
 // same mtime to the millisecond, and the same inode when the sync knew it).
 // It returns every adopted path the ops
-// decided, adopted or not. A file own reports true for is the mount's own
-// write whatever its record says (see volWrittenSinceBase); own may be nil.
+// decided, adopted or not. An entry own reports true for is the mount's own
+// whatever its record says (see volOwnSinceBase); own may be nil.
 func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry, own func(*volimg.Entry) bool) []string {
 	if len(adopt) == 0 {
 		return nil
@@ -380,6 +380,31 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry, own func(*volimg
 		}
 	}
 	return settled
+}
+
+// volOwnSinceBase reports an entry the commit's base already holds that a
+// record must not take as a copy: a file written since (volWrittenSinceBase),
+// or a folder the base holds as the same object (inode and generation). A
+// sync that only gave such a folder head's mode and owner, or wrote files
+// into it, made no copy of it: its record (volSyncedFolder) tells the drive
+// log's rmdir guard which version the guest holds, and the commit keeps the
+// folder as its own, its times moved. Taken as head's, a commit of synced-in
+// files carried no version of its own, and its merge refused it
+// (volgw checkOwnVersions). A guest's own change to the folder (its mode, an
+// owner) stays the mount's too. nil without a base.
+func volOwnSinceBase(ctx context.Context, base *volimg.Index, dirty []uint64, bs uint64) func(*volimg.Entry) bool {
+	if base == nil {
+		return nil
+	}
+	written := volWrittenSinceBase(ctx, base, dirty, bs)
+	return func(e *volimg.Entry) bool {
+		if e.Type != volimg.TypeDir {
+			return written != nil && written(e)
+		}
+		b, ok, err := base.Lookup(ctx, e.Path)
+		// A failed read leaves the record to decide, as before.
+		return err == nil && ok && b.Type == volimg.TypeDir && b.Ino == e.Ino && b.Igen == e.Igen
+	}
 }
 
 // volWrittenSinceBase reports a file the commit's base already holds, the
@@ -469,11 +494,15 @@ func volAdoptMatches(e *volimg.Entry, a vold.AdoptEntry) bool {
 }
 
 // volForeignOnly reports whether a commit's delta (after volAdoptOps) holds
-// nothing of the mount's own: every file or link carries another commit's
-// vid (a copy a sync or the change log brought in, still as it was left), a
-// removal is one recorded as head's (Gone) or the old row of a path an
-// adopted copy replaced, and a directory changed only in its times, size or
-// link count (its children moved). Anything else, or no changes, is false.
+// nothing of the mount's own: every file, link or directory carries another
+// commit's vid (a copy a sync or the change log brought in, still as it was
+// left), a removal is one recorded as head's (Gone) or the old row of a path
+// an adopted copy replaced, and a directory of the mount's own changed only
+// in its times, size or link count (its children moved). At least one copy
+// or removal: a commit of directory times alone, or no changes, is false.
+// A commit of nothing but adopted folders is foreign-only too: merged, the
+// drive merge drops each as another version's copy and, with nothing of the
+// side's own, refuses it (volgw checkOwnVersions).
 func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, adopt []vold.AdoptEntry) bool {
 	own := volimg.VidOf(commitID)
 	gone := map[string]bool{}
@@ -488,28 +517,25 @@ func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryO
 			foreignPut[op.Entry.Path] = true
 		}
 	}
-	files := 0
+	foreign := 0
 	for _, op := range ops {
 		if op.Del {
 			if !gone[op.Path] && !foreignPut[op.Path] {
 				return false
 			}
-			files++
+			foreign++
 			continue
 		}
 		e := op.Entry
 		if e == nil {
 			return false
 		}
-		if e.Type != volimg.TypeDir {
-			if e.Vid == own {
-				return false
-			}
-			files++
+		if e.Vid != own {
+			foreign++ // a copy, or a directory a sync or the log made, adopted by its inode
 			continue
 		}
-		if e.Vid != own {
-			continue // a directory a copy brought in, adopted by its inode
+		if e.Type != volimg.TypeDir {
+			return false
 		}
 		b, ok, err := base.Lookup(ctx, e.Path)
 		if err != nil || !ok || b.Type != volimg.TypeDir || b.Mode != e.Mode || b.UID != e.UID || b.GID != e.GID ||
@@ -517,7 +543,7 @@ func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryO
 			return false
 		}
 	}
-	return files > 0
+	return foreign > 0
 }
 
 // volChangedFiles lists the regular files an index delta writes, with their
