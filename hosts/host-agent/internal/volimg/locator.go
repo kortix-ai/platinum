@@ -225,8 +225,12 @@ const (
 	packedReadMax = PackTargetWhole + (1 << 20)
 )
 
-// locatorNegTTL: how long a missing locator is remembered missing.
-const locatorNegTTL = 10 * time.Minute
+// locatorNegTTL: how long a missing locator is remembered missing. A
+// locator another host writes later (a segment of the same content committed
+// in format 3 after this host found none) is found within this; meanwhile the
+// segment's blocks read through their recipes. One 404 per segment per TTL
+// on a host is cheap.
+const locatorNegTTL = time.Minute
 
 type locNeg struct {
 	mu sync.Mutex
@@ -259,18 +263,12 @@ func (n *locNeg) drop(k string) {
 	n.mu.Unlock()
 }
 
-var (
-	// A decoded locator is ~4096 entries of ~56 bytes: 512 of them are
-	// about 115 MiB at most, some 2 TiB of image.
-	locatorCache = newCountLRU[*Locator](512)
-	locatorMiss  locNeg
-)
+// locatorMiss remembers missing locators. Found ones are not cached here:
+// the reader (vold's packState) keeps the one bounded cache of them.
+var locatorMiss locNeg
 
 func (s *S3Store) GetLocator(ctx context.Context, org string, seg SHA) (*Locator, error) {
 	k := org + "/" + seg.String()
-	if l, ok := locatorCache.get(k); ok {
-		return l, nil
-	}
 	if locatorMiss.has(k) {
 		return nil, ErrNotFound
 	}
@@ -290,7 +288,6 @@ func (s *S3Store) GetLocator(ctx context.Context, org string, seg SHA) (*Locator
 	if err != nil {
 		return nil, fmt.Errorf("volimg: locator %s: %w", seg, err)
 	}
-	locatorCache.put(k, l)
 	return l, nil
 }
 
@@ -298,10 +295,7 @@ func (s *S3Store) PutLocator(ctx context.Context, org string, seg SHA, l *Locato
 	if err := s.put(ctx, s.key(ObjectKey(org, KindLocs, seg.String())), Encode(EncodeLocator(l))); err != nil {
 		return err
 	}
-	k := org + "/" + seg.String()
-	locatorMiss.drop(k)
-	locatorCache.del(k)
-	locatorCache.put(k, l)
+	locatorMiss.drop(org + "/" + seg.String())
 	return nil
 }
 

@@ -91,9 +91,12 @@ const (
 	// packAheadAgain: a pack read ahead is not read ahead again for this
 	// long (its blocks are in L1, or were evicted for good reason).
 	packAheadAgain = 2 * time.Minute
-	// locatorCacheMax: decoded locators kept per daemon (each ~4096
-	// entries of 48 bytes: about 100 MiB at most, some 2 TiB of image).
+	// locatorCacheMax: decoded locators kept per daemon, the host's one
+	// cache of them (the store keeps none; each ~4096 entries of 48 bytes:
+	// about 100 MiB at most, some 2 TiB of image).
 	locatorCacheMax = 512
+	// warmLocatorsPerMount: a mount's locator reads at once when it opens.
+	warmLocatorsPerMount = 16
 )
 
 // packAheadSem bounds the packs read ahead at once, host-wide: each holds
@@ -132,6 +135,15 @@ func (p *packState) init() {
 	if p.locs == nil {
 		p.locs, p.lru, p.ahead, p.hits = map[string]*list.Element{}, list.New(), map[string]time.Time{}, map[string]packHit{}
 	}
+}
+
+// cachedLocator reports whether seg's locator is in the cache.
+func (d *Daemon) cachedLocator(org string, seg Sha) bool {
+	p := &d.packs
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.locs[org+"/"+seg.String()]
+	return ok
 }
 
 // locator returns the locator of seg, or nil when there is none or it
@@ -221,31 +233,48 @@ func (d *Daemon) segLocator(ctx context.Context, org string, base *ImageMap, blk
 }
 
 // warmLocators reads the locators of base's segments into the cache, a few
-// at once, so a mount's first cold reads do not each wait for one.
+// at once, so a mount's first cold reads do not each wait for one. Each read
+// also takes one of the host's metadata prefetch slots (metaSem), so the
+// mounts opening together share that bound instead of each sending
+// warmLocatorsPerMount; a locator already cached costs nothing.
 func (d *Daemon) warmLocators(org string, base *ImageMap) {
 	if base == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(d.lane(d.ctx, "ra/locs/"+org), time.Minute)
 	defer cancel()
-	sem := make(chan struct{}, 16)
+	sem := make(chan struct{}, warmLocatorsPerMount)
 	var wg sync.WaitGroup
+	defer wg.Wait()
 	for i := range base.segShas {
 		if base.segShas[i] == nil {
 			continue
 		}
+		if s, err := ParseSha(*base.segShas[i]); err != nil || d.cachedLocator(org, s) {
+			continue
+		}
 		sem <- struct{}{}
+		if d.metaSem != nil {
+			select {
+			case d.metaSem <- struct{}{}:
+			case <-ctx.Done():
+				<-sem
+				return
+			}
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
+			if d.metaSem != nil {
+				defer func() { <-d.metaSem }()
+			}
 			_ = safely(func() error {
 				d.segLocator(ctx, org, base, int64(i)*SegmentBlocks)
 				return nil
 			})
 		}()
 	}
-	wg.Wait()
 }
 
 // fetchAt is the L1 fetch of block blk (sha) of base for a format 3 mount:

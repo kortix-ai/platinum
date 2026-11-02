@@ -89,8 +89,10 @@ type HoldReq struct {
 	Since time.Time
 	// Need is the most the commit's earlier tries held.
 	Need int64
-	// Blocks are the dirty blocks a format 2 commit will chunk.
+	// Blocks are the dirty blocks a format 2 or 3 commit will chunk.
 	Blocks int
+	// Whole: they are stored whole (format 3), one chunk each.
+	Whole bool
 }
 
 // startMountDevice brings up a mount's block device (Mount.startDevice); a

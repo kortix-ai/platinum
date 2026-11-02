@@ -969,6 +969,18 @@ export type VolNeeds = { minVolV: number; volFingerprint: string | null; minVolC
 export const VOL_CHUNK_READ_V = 1;
 /** A host that writes them (chunks a format 2 volume's commits) advertises volChunkV >= this. */
 export const VOL_CHUNK_WRITE_V = 2;
+/**
+ * A host that reads and writes format 3 (packed blocks with locators)
+ * advertises volChunkV >= this. An older host would read a format 3 volume
+ * only through its recipes and commit it as format 2, so it gets none.
+ */
+export const VOL_CHUNK_PACKED_V = 3;
+
+/** The volChunkV a host needs to mount volumes of these formats; 0 for none. */
+function minChunkVFor(formats: number[]): number {
+  if (formats.some((f) => f >= VOL_FORMAT_PACKED)) return VOL_CHUNK_PACKED_V;
+  return formats.some((f) => f >= VOL_FORMAT_CHUNKED) ? VOL_CHUNK_READ_V : 0;
+}
 
 /** The heartbeat's volChunkV of a host row (hosts.metadata), 0 when absent. */
 export function hostChunkV(host: { metadata?: unknown } | null | undefined): number {
@@ -978,18 +990,19 @@ export function hostChunkV(host: { metadata?: unknown } | null | undefined): num
 
 /**
  * Hosts a sandbox with these mounts may land on: vol_v >= 1 and the volumes'
- * object store, and one that reads chunked blocks when any is format 2.
+ * object store, and one that reads chunked blocks when any is format 2 (one
+ * at VOL_CHUNK_PACKED_V when any is format 3).
  */
 export function mountPlacement(prepared: Array<{ vol: VolumeRecord; behindHead?: boolean }>): VolNeeds {
   if (!prepared.length) return { minVolV: 0, volFingerprint: null };
   const fps = new Set(prepared.map((p) => p.vol.storageConfigFingerprint ?? ''));
   if (fps.size > 1) throw new VolConflict(409, 'conflict', 'the requested volumes live on different object stores and cannot be mounted together');
   const fp = [...fps][0] || null;
-  const chunked = prepared.some((p) => volumeFormat(p.vol) >= VOL_FORMAT_CHUNKED);
+  const minChunkV = minChunkVFor(prepared.map((p) => volumeFormat(p.vol)));
   // A mount that opens behind its head needs a host that runs volume.sync,
   // or it would stay behind.
   const minVolV = prepared.some((p) => p.behindHead) ? DRIVE_SYNC_MIN_VOL_V : 1;
-  return { minVolV, volFingerprint: fp, ...(chunked ? { minVolChunkV: VOL_CHUNK_READ_V } : {}) };
+  return { minVolV, volFingerprint: fp, ...(minChunkV ? { minVolChunkV: minChunkV } : {}) };
 }
 
 /**
@@ -1056,8 +1069,15 @@ export async function sandboxMountPlacement(sandboxId: string, ex: Tx = db): Pro
     .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
     .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt))).limit(MAX_MOUNTS_PER_SANDBOX);
   if (!rows.length) return { minVolV: 0, volFingerprint: null };
-  const chunked = rows.some((r: { format: number | null }) => volumeFormat({ volFormat: r.format }) >= VOL_FORMAT_CHUNKED);
-  return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null, ...(chunked ? { minVolChunkV: VOL_CHUNK_READ_V } : {}) };
+  const minChunkV = minChunkVFor(rows.map((r: { format: number | null }) => volumeFormat({ volFormat: r.format })));
+  return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null, ...(minChunkV ? { minVolChunkV: minChunkV } : {}) };
+}
+
+/** Why a sandbox with these mounts found no host: the create's 503 message. */
+export function volHostRefusal(needs: VolNeeds): string {
+  return (needs.minVolChunkV ?? 0) >= VOL_CHUNK_PACKED_V
+    ? `no capacity on a host that can mount these volumes: a format 3 volume mounts only on hosts at volChunkV ${VOL_CHUNK_PACKED_V} or later`
+    : 'no capacity on a host that can mount these volumes';
 }
 
 /** Does an already-chosen host satisfy a sandbox's mount requirement? */

@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // fakePacks is a PackStore over in-memory locators and frames.
@@ -434,4 +436,80 @@ func TestWriteLocators(t *testing.T) {
 			t.Fatal("wrote with no store")
 		}
 	})
+}
+
+// A format 3 commit asks for the same memory hold as a format 2 one, for
+// its dirty blocks stored whole.
+func TestPackedCommitHoldsItsBlocks(t *testing.T) {
+	ctx := context.Background()
+	m, _, _ := newFastMount(t, 4*BlockSize, false)
+	ms := volimg.NewMemStore()
+	m.d.cfg.Store, m.d.cfg.Index = chunkStore{ms}, &fakeIndex{pageBytes: 64}
+	m.d.cfg.Chunks = &testChunker{st: ms}
+	m.st.Policy.Format = FormatPacked
+	var reqs []HoldReq
+	m.d.cfg.Hold = func(ctx context.Context, r HoldReq) (context.Context, func() int64, error) {
+		reqs = append(reqs, r)
+		return ctx, func() int64 { return 0 }, nil
+	}
+	data := make([]byte, 2*BlockSize)
+	for i := range data {
+		data[i] = byte(i * 13)
+	}
+	if err := m.writeAt(ctx, data, BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	if len(reqs) != 1 || reqs[0].Blocks != 2 || !reqs[0].Whole {
+		t.Fatalf("hold requests: %+v", reqs)
+	}
+}
+
+// warmLocators reads each uncached locator once, inside the host's metadata
+// slots, and never more of them at once than those slots.
+func TestWarmLocatorsShareMetaSlots(t *testing.T) {
+	f := newPackFixture(t, 4)
+	f.d.metaSem = make(chan struct{}, 1)
+	segs := 6
+	base := EmptyImage(int64(segs) * SegmentBlocks * BlockSize)
+	var inFlight, peak atomic.Int64
+	slow := &slowLocators{fakePacks: f.fp, in: &inFlight, peak: &peak}
+	f.d.cfg.Packs = slow
+	for i := 0; i < segs; i++ {
+		s := sum([]byte{byte(i), 'w'}).String()
+		base.segShas[i] = &s
+		f.fp.locs[s] = &Locator{Entries: make([]LocEntry, SegmentBlocks)}
+	}
+	f.d.warmLocators("org", base)
+	if n := slow.gets.Load(); n != int64(segs) {
+		t.Fatalf("locator reads: %d, want %d", n, segs)
+	}
+	if peak.Load() != 1 {
+		t.Fatalf("locator reads at once: %d, want 1 (the host's slots)", peak.Load())
+	}
+	if len(f.d.metaSem) != 0 {
+		t.Fatal("a metadata slot was not given back")
+	}
+	f.d.warmLocators("org", base)
+	if n := slow.gets.Load(); n != int64(segs) {
+		t.Fatalf("cached locators read again: %d reads", n)
+	}
+}
+
+type slowLocators struct {
+	*fakePacks
+	in, peak *atomic.Int64
+	gets     atomic.Int64
+}
+
+func (s *slowLocators) GetLocator(ctx context.Context, org string, seg Sha) (*Locator, error) {
+	s.gets.Add(1)
+	n := s.in.Add(1)
+	defer s.in.Add(-1)
+	for p := s.peak.Load(); n > p && !s.peak.CompareAndSwap(p, n); p = s.peak.Load() {
+	}
+	time.Sleep(5 * time.Millisecond)
+	return s.fakePacks.GetLocator(ctx, org, seg)
 }

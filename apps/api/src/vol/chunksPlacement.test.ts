@@ -2,7 +2,7 @@
 // mounts only on a host that reads chunked blocks, and its mounts are told
 // the format and get no write-behind or fast ack.
 import { describe, expect, test } from 'bun:test';
-import { hostChunkV, hostMeetsVol, mountPlacement, mountPolicy, VOL_CHUNK_READ_V } from './mounts';
+import { hostChunkV, hostMeetsVol, mountPlacement, mountPolicy, volHostRefusal, VOL_CHUNK_PACKED_V, VOL_CHUNK_READ_V } from './mounts';
 import { ChunkClaimBody, ChunkStoredBody } from './chunks';
 
 const vol = (volFormat: number | null, fp = 'f'.repeat(64)) => ({ vol: { storageConfigFingerprint: fp, volFormat } as any });
@@ -26,6 +26,16 @@ describe('format 2 placement', () => {
     expect(hostMeetsVol(null, f2)).toBe(false);
     expect(hostChunkV({ metadata: { volChunkV: 'x' } })).toBe(0);
     expect(hostChunkV(undefined)).toBe(0);
+  });
+
+  test('a format 3 volume among the mounts needs a host that reads and writes packed blocks', () => {
+    const f3 = mountPlacement([vol(2), vol(3)]);
+    expect(f3.minVolChunkV).toBe(VOL_CHUNK_PACKED_V);
+    expect(hostMeetsVol(host(1), f3)).toBe(false);
+    expect(hostMeetsVol(host(2), f3)).toBe(false);
+    expect(hostMeetsVol(host(3), f3)).toBe(true);
+    expect(volHostRefusal(f3)).toContain(`volChunkV ${VOL_CHUNK_PACKED_V}`);
+    expect(volHostRefusal(mountPlacement([vol(2)]))).toBe('no capacity on a host that can mount these volumes');
   });
 });
 

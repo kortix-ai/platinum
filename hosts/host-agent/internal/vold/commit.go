@@ -1392,8 +1392,8 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		e.holdSince = t0
 	}
 	hreq := HoldReq{Since: e.holdSince, Need: e.holdNeed}
-	if chunked && !packed {
-		hreq.Blocks = len(dirty)
+	if chunked {
+		hreq.Blocks, hreq.Whole = len(dirty), packed
 	}
 	hctx, release, herr := m.d.hold(ctx, hreq)
 	if herr != nil {

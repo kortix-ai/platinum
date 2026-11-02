@@ -328,7 +328,7 @@ func runVoldChild() {
 		Progress: volimg.WithProgress,
 		// A commit's index and chunk write share the index walks' pool.
 		Hold: func(ctx context.Context, r vold.HoldReq) (context.Context, func() int64, error) {
-			return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks)
+			return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks, r.Whole)
 		},
 		JournalMemory: func(ctx context.Context, n int64) error {
 			if n < 0 {
