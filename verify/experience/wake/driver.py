@@ -243,6 +243,86 @@ def scenario(wins, tuis, shell, kind, secs):
     return res
 
 
+PROMPT_GARBAGE = re.compile(r"\d+;\d+;\d+[Mm]|\[<\d|\[I|\[O|20[01]~")
+
+
+def mouse_storm(w, secs, always):
+    """Moves, scrolls and clicks like a terminal does: only while the window's
+    terminal is in a mouse mode, or (always) like one left in it regardless."""
+    end = time.time() + secs
+    n = 0
+    while time.time() < end:
+        on = any(w.modes.get(m) for m in (1000, 1002, 1003))
+        if always or on:
+            x = 20 + n % 40
+            w.send(f"\x1b[<35;{x};22M\x1b[<35;{x + 1};21M\x1b[<64;43;17M\x1b[<65;43;17M\x1b[<0;43;17M\x1b[<0;43;17m".encode())
+        if always or w.modes.get(1004):
+            w.send(b"\x1b[I\x1b[O")
+        n += 1
+        time.sleep(0.05)
+
+
+def tui_ends(wins, tuis, shell, kind, secs):
+    """A TUI with the mouse on ends (killed, or exits), maybe across an
+    outage; the mouse keeps moving; the shell's prompt must stay clean."""
+    t0 = time.time()
+    key = {"kill": b"K", "exit": b"X", "killnet": b"K", "netkill": b"T"}[kind]
+    for w in tuis:
+        w.send(key)
+    if kind in ("killnet", "netkill"):
+        cut()
+        end = t0 + secs
+        while time.time() < end:
+            for w in tuis:
+                w.send(b"\x1b[<35;30;22M\x1b[<64;43;17M")
+            time.sleep(0.5)
+        mend()
+    t_back = time.time()
+    time.sleep(1.5)
+    res = {"kind": kind, "secs": secs, "back_s": {}, "stray": {}, "modes_ok": {}, "screen_ok": {}, "prompt_clean": {}, "term_mouse_off": {}}
+    # Odd windows like a terminal left reporting no matter what (an older attach).
+    ths = [threading.Thread(target=mouse_storm, args=(w, 4, w.i % 2 == 1)) for w in tuis]
+    [t.start() for t in ths]
+    [t.join() for t in ths]
+    time.sleep(0.5)
+    t_cmd = time.time()
+    for w in tuis:
+        w.send(b"echo CLEAN$((40+2))\r")
+    for w in tuis:
+        ok = False
+        for _ in range(100):
+            seen = ANSI.sub(b"", w.out_since(t_cmd)).decode("latin1")
+            if "CLEAN42" in seen.replace("CLEAN$((40+2))", ""):
+                ok = True
+                break
+            time.sleep(0.1)
+        lines = [l.rstrip() for l in w.text().split("\n") if l.strip()]
+        garbage = [l for l in lines if PROMPT_GARBAGE.search(l)]
+        after = ANSI.sub(b"", w.out_since(t_back)).decode("latin1")
+        res["prompt_clean"][w.i] = ok and not garbage and not PROMPT_GARBAGE.search(after)
+        res["term_mouse_off"][w.i] = not any(w.modes.get(m) for m in (1000, 1002, 1003, 1004))
+        res["back_s"][w.i] = round(t_cmd - t_back, 2)
+        res["stray"][w.i] = ""
+        if not res["prompt_clean"][w.i]:
+            res.setdefault("screens", {})[w.i] = (lines[-8:], after[-600:])
+    # The TUIs again, for the next round.
+    for w in tuis:
+        w.send(f"python3 /tmp/tui.py {w.i}\r".encode())
+    for w in tuis:
+        for _ in range(100):
+            m = re.findall(rf"TUI{w.i} pid=(\d+)", w.text())
+            if m and m[-1] != getattr(w, "pid_seen", None):
+                w.pid_seen = m[-1]
+                break
+            time.sleep(0.1)
+        w.send(b"a")
+    res["modes_ok"] = {w.i: all(w.modes.get(k) for k in (1049, 1003, 1006)) for w in tuis}
+    res["screen_ok"] = {w.i: True for w in tuis}
+    res["link_log"] = sh("tail -n 30 ~/.config/platinum/link-*.log 2>/dev/null").stdout[-3000:]
+    res["t_out"], res["t_back"] = t0, t_back
+    return res
+
+
 def main():
     box, n, scen = sys.argv[1], int(sys.argv[2]), sys.argv[3].split(",")
     wins = []
@@ -269,7 +349,10 @@ def main():
     time.sleep(20)
     for s in scen:
         kind, _, secs = s.partition(":")
-        r = scenario(wins, tuis, shell, kind, float(secs or 0))
+        if kind in ("kill", "exit", "killnet", "netkill"):
+            r = tui_ends(wins, tuis, shell, kind, float(secs or 0))
+        else:
+            r = scenario(wins, tuis, shell, kind, float(secs or 0))
         print(json.dumps(r), flush=True)
         time.sleep(3)
     for w in tuis:

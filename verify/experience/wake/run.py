@@ -221,6 +221,10 @@ def main():
                 f"stray {[k for k, s in v['stray'].items() if s]}  modes {all(v['modes_ok'].values())}  "
                 f"screens {all(v['screen_ok'].values())}  shell clean {v.get('shell_clean')}  "
                 f"bootstrap shown {[k for k, s in v.get('boot_shown', {}).items() if s]}  fragment {[k for k, s in v.get('fragment', {}).items() if s]}")
+            if "prompt_clean" in v:
+                log(f"  {v['kind']}: prompt clean {v['prompt_clean']}  terminal mouse off {v['term_mouse_off']}")
+                for k, sc in (v.get("screens") or {}).items():
+                    log(f"  window {k} prompt: {sc[0][-3:]!r}")
             for k, s in list(v.get("boot_shown", {}).items())[:2]:
                 if s:
                     log(f"  window {k} showed: {s!r}")
@@ -234,7 +238,7 @@ def main():
         # 10 s after it ended); a scenario that kept its windows connected
         # (DNS alone failing) delivers what was typed, as it should.
         stray = []
-        ok = {b"a", b"p", b"Q", b"\x1b[<35;81;6M"}
+        ok = {b"a", b"p", b"Q", b"K", b"X", b"T", b"\x1b[<35;81;6M"}
         tok = re.compile(rb"\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[IO]|\x1b|.", re.S)
         open(os.path.join(os.environ.get("WAKE_OUT", "/tmp"), f"{name}-box-input.log"), "w").write(out)
         for l in out.splitlines():
