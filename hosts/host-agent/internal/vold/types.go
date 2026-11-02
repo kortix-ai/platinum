@@ -803,8 +803,10 @@ type ChunkedReq struct {
 	Prefetch []Sha
 	// Reported, when set, is handed the wait for the write's catalog
 	// reports still in flight when it returns (volimg.ChunkedWrite.Reported):
-	// the caller runs it before it is done. Unset, the write waits itself.
-	Reported func(wait func())
+	// the caller runs it before it is done, and it answers those reports'
+	// catalog errors. Bounded once the write's context is done. Unset, the
+	// write waits itself.
+	Reported func(wait func() (catalogErrors int))
 }
 
 // ChunkedResult describes a format 2 write.

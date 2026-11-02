@@ -17,7 +17,7 @@ const FormatChunked = 2
 // journal keeps (chunkjournal.go), and the writer claims each one's pack
 // again before it reuses it: after a restart, the journal's packs are
 // claimed ahead of the plan, in parallel.
-func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap, dirty []int64, files []FileExtents, whole bool, reported func(wait func())) (ChunkedResult, error) {
+func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap, dirty []int64, files []FileExtents, whole bool, reported func(wait func() int)) (ChunkedResult, error) {
 	blocks := map[int64]Sha{}
 	bases := map[int64]Sha{}
 	for _, blk := range dirty {
