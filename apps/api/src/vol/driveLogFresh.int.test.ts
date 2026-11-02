@@ -327,7 +327,7 @@ dbTest('per receiver type, the rows a command carries are exactly the page a log
   for (const [m, salt] of [[whole, 'w0'], [sub, 's0']] as const) {
     const r = await hostAppendDriveLog(hostA, m, { generation: 1, commit: unrecorded(salt), entries: [inline(`${salt}/warm`, 'w')] });
     expect(r.status).toBe(200);
-    await cmds(r.body.seqs[0]);
+    await cmds((r.body.seqs as number[])[0]);
     await clear();
   }
   const appends: Array<[string, any]> = [
@@ -345,7 +345,7 @@ dbTest('per receiver type, the rows a command carries are exactly the page a log
     const k = await oneTrips();
     const r = await hostAppendDriveLog(hostA, w, body);
     expect([r.status, await oneTrips()]).toEqual([200, k + 1]);
-    const cs = await cmds(r.body.seqs[0]);
+    const cs = await cmds((r.body.seqs as number[])[0]);
     await clear();
     const by = (m: string) => cs.find((c) => c.mountId === m)!;
     expect(by(old).entries).toBeUndefined();
