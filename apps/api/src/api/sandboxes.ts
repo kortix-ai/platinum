@@ -75,6 +75,7 @@ import {
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { admitInflight, consumeInflight, releaseInflight } from '../spawnInflightGate';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
+import { cpuFeaturesGate, cpuFeaturesMissing, cpuFeaturesOf, type CpuFeatures } from '../cpuFeatures';
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -1473,6 +1474,29 @@ async function joinOrRefuseStart(c: any, id: string, waitSince: number): Promise
 }
 
 /**
+ * The CPU features a box's memory image needs from its restore host
+ * (cpuFeatures.ts): what its last stop recorded from the host it ran on. A stop
+ * from before that record falls back to the current report of the host that
+ * took it: the relocation origin while one is set, else the row's host, whose
+ * metadata the caller usually has already.
+ */
+async function memoryImageCpuFeatures(
+  sbx: { hostId: string | null; stopCpuFeatures?: unknown; relocationOriginHostId?: string | null },
+  hostMetadata: unknown,
+): Promise<CpuFeatures | null> {
+  const stamped = cpuFeaturesOf({ cpuFeatures: sbx.stopCpuFeatures });
+  if (stamped) return stamped;
+  const origin = sbx.relocationOriginHostId && sbx.relocationOriginHostId !== sbx.hostId ? sbx.relocationOriginHostId : null;
+  if (!origin) return cpuFeaturesOf(hostMetadata);
+  const [h] = await db.select({ metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, origin)).limit(1);
+  return cpuFeaturesOf(h?.metadata);
+}
+
+/** True only when both sides are known and `hostMetadata`'s host lacks something the image needs. */
+const cannotRestoreOn = (image: CpuFeatures | null, hostMetadata: unknown) =>
+  (cpuFeaturesMissing(image, cpuFeaturesOf(hostMetadata))?.length ?? 0) > 0;
+
+/**
  * The claim one /start request holds: the state its atomic UPDATE wrote and a
  * token for the lifecycle_claimed_at it stamped (epoch text, because a JS Date
  * would cut the microseconds and never match). Every write that gives the claim
@@ -1582,7 +1606,8 @@ export async function startWhenRelocated(
     return;
   }
   const moved = await db.execute(sqlExpr`
-    UPDATE ${sandboxes} SET host_id = ${o.targetHostId}, error_message = NULL, state = 'stopped'
+    UPDATE ${sandboxes} SET host_id = ${o.targetHostId}, error_message = NULL, state = 'stopped',
+           relocation_origin_host_id = COALESCE(relocation_origin_host_id, ${o.origHostId})
      WHERE id = ${id} AND host_id = ${o.origHostId} AND deleted_at IS NULL AND state = ${o.claim.state}
        AND extract(epoch from lifecycle_claimed_at)::text = ${o.claim.token}
     RETURNING id`) as unknown as unknown[];
@@ -7306,7 +7331,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       metadata: sqlExpr<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(
         'wedgedSandboxes', ${hosts.metadata}->'wedgedSandboxes',
         'volChunkV', ${hosts.metadata}->'volChunkV',
-        'cordoned', ${hosts.metadata}->'cordoned'))`,
+        'cordoned', ${hosts.metadata}->'cordoned',
+        'cpuFeatures', ${hosts.metadata}->'cpuFeatures',
+        'kernelRelease', ${hosts.metadata}->'kernelRelease'))`,
     }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
     const earlyHostId = sbx.hostId;
     const earlyIp = sbx.internalIp;
@@ -7415,6 +7442,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // Re-place onto a host that can RUN this backend, not merely fit it.
               runtime: sbx.runtime,
               family: origHost?.family || null,
+              // ...and every CPU feature that image was taken with (cpuFeatures.ts).
+              memoryImageCpuFeatures: await memoryImageCpuFeatures(sbx, origHost?.metadata),
               requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV, ...volNeeds,
               excludeHostIds: [sbx.hostId], requireS3Configured: true,
@@ -7546,6 +7575,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         && hostMeetsVol(origHost, volNeeds);
       const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const immutableRefs = hasCompleteImmutableResumeRefs(sbx);
+      // The CPU features the memory image needs (cpuFeatures.ts). A box left on
+      // a host that cannot offer them (a relocation's target that refused it
+      // while its origin was down, or this host after a kernel upgrade) leaves
+      // it the way a dead host's box does, rather than fail here again.
+      // Bounded like a capacity relocation: a box that already started on
+      // resume_flap_host_cap hosts in 10 min tries here instead of hopping again
+      // (a fleet mid kernel roll must not walk it around).
+      const imageCpu = await memoryImageCpuFeatures(sbx, origHost?.metadata);
+      const cpuIncompatibleHere = cannotRestoreOn(imageCpu, origHost?.metadata)
+        && (await resumeHostHops(db, id)) < resumeFlapHostCap();
       // A wedged VMM on the source: the box must leave, like a dead host, and
       // only through a current, generation-bound stop-snap (wedgedSandbox.ts).
       const wedgedDecision = wedgedStartDecision({
@@ -7651,7 +7690,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           console.warn(`[start] ${id}: source host ${sbx.hostId} is full — re-placing from its S3 stop-snap`);
         }
       }
-      const mustRelocate = !origAlive || ipConflict || capacityRefused || wedged || awayFromFleet;
+      const mustRelocate = !origAlive || ipConflict || capacityRefused || wedged || awayFromFleet || cpuIncompatibleHere;
       if (mustRelocate && (!refsFresh || !immutableRefs)) {
         await dropStartClaim(id, claim);
         return c.json({
@@ -7677,6 +7716,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // Re-place onto a host that can RUN this backend, not merely fit it.
             runtime: sbx.runtime,
             family: origHost?.family || null,
+            // ...and a host whose kernel offers every CPU feature the memory
+            // image was taken with, or CH refuses the restore (cpuFeatures.ts).
+            memoryImageCpuFeatures: imageCpu,
             minSecretPolicyV, ...volNeeds,
             // Without this the scheduler is free to hand back the very host we
             // are re-placing AWAY FROM, and it does: the host still has the
@@ -7781,8 +7823,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // Move the host pointer only if THIS request's claim still holds: the
           // state its claim wrote ('starting', or 'unarchiving' for an archived
           // box, which has no archive_s3_key and so relocates here) and its token.
+          // The source keeps its copy until the target reports the box running,
+          // and a start that fails there sends it back (relocationOrigin.ts). A
+          // box that has not run since an earlier move keeps that first origin.
           const moved = await db.execute(sqlExpr`
-            UPDATE ${sandboxes} SET host_id = ${sched.hostId}, error_message = NULL
+            UPDATE ${sandboxes} SET host_id = ${sched.hostId}, error_message = NULL, relocation_origin_host_id = COALESCE(relocation_origin_host_id, ${sbx.hostId})
              WHERE id = ${id} AND host_id = ${sbx.hostId} AND deleted_at IS NULL AND state = ${claim.state}
                AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
             RETURNING id`) as unknown as unknown[];
@@ -7795,7 +7840,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             console.log(`[start] ${id}: node attachments rehomed onto ${sched.hostId}: ${JSON.stringify(rh)}`);
           }
           console.warn(`[start] ${id}: re-placed on ${sched.hostId} from its S3 stop-snap `
-            + `(${capacityRefused ? 'source host full' : wedged ? 'VMM wedged on source' : origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
+            + `(${capacityRefused ? 'source host full' : wedged ? 'VMM wedged on source' : cpuIncompatibleHere ? 'source host lacks a CPU feature the image needs' : origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
         } catch (e: any) {
           if (reservedTarget) {
             await releaseCapacity(reservedTarget, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
@@ -9132,7 +9177,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // a compatible target. Read the source host's family up front
           // (one row, already-cached via the load above wouldn't be — just
           // fetch it explicitly).
-          const [srcHostForFamily] = await db.select({ family: hosts.family })
+          const [srcHostForFamily] = await db.select({ family: hosts.family, metadata: hosts.metadata })
             .from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
           const family = srcHostForFamily?.family || null;
           // Restore stays in-region — the S3 archive is region-local. No-op on
@@ -9144,6 +9189,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // Re-place onto a host that can RUN this backend, not merely fit it.
             runtime: sbx.runtime,
             family, minSecretPolicyV, ...volNeeds,
+            // ...and every CPU feature that image was taken with (cpuFeatures.ts).
+            memoryImageCpuFeatures: await memoryImageCpuFeatures(sbx, srcHostForFamily?.metadata),
             requiredVsockCid: sbx.vsockCid,
             ...poolPlacementOf(sbx),
             // The archived rootfs carries the template's guest-kernel modules.
@@ -9259,7 +9306,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           code: 'relocation_snapshot_unavailable', state: 'stopped',
         }, 503);
       }
+      // The CPU features the memory image needs from its restore host
+      // (cpuFeatures.ts): the same family is not enough across kernels, and a
+      // host that cannot offer them is no place to resume it either.
+      const srcCpuFeatures = await memoryImageCpuFeatures(sbx, srcHost?.metadata);
+      // Bounded by the same host-hop cap as /start's (resume_flap_host_cap).
+      const cpuIncompatibleHere = cannotRestoreOn(srcCpuFeatures, srcHost?.metadata)
+        && (await resumeHostHops(db, id)) < resumeFlapHostCap();
       const cantStartHere = ipConflict || sourceUnavailable
+        || cpuIncompatibleHere
         // The admission rule reserveCapacity() applies to a resident /start, not
         // the raw totals: a host filled past its raw line under an alloc ratio > 1
         // can still take its own box back, and must not push it across hosts.
@@ -9308,6 +9363,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                AND r.snap_version = (SELECT snap_version FROM ${sandboxes} WHERE id = ${id})
                AND h.state        = 'ready'
                AND h.family       = ${family}
+               AND ${cpuFeaturesGate(srcCpuFeatures, sqlExpr`h.metadata`)}
                -- Host pool fence (src/hostPools.ts), the same tiers schedule()
                -- would try: an unpooled box never resumes onto a dedicated host.
                AND h.pool = ANY(ARRAY[${sqlExpr.join(poolTiers(poolPlacementOf(sbx)).map((t) => sqlExpr`${t}`), sqlExpr`, `)}]::text[])
@@ -9360,6 +9416,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // Re-place onto a host that can RUN this backend, not merely fit it.
             runtime: sbx.runtime,
             family, minSecretPolicyV, ...volNeeds,
+            // Same rule as /start: every CPU feature the image was taken with.
+            memoryImageCpuFeatures: srcCpuFeatures,
             // When the source is only unusable FOR THIS BOX — its guest address
             // is held by a live neighbour — the host is otherwise healthy and
             // the scheduler will happily pick it again. The migrate branch below
@@ -9465,7 +9523,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             }
             invalidateSbx(id);
             try {
-              await migrateSandbox(id, { targetHostId: target, keepStopped: true });
+              // The start below follows: the source keeps its copy until the
+              // target runs the box (relocationOrigin.ts).
+              await migrateSandbox(id, { targetHostId: target, keepStopped: true, keepSourceUntilRunning: true });
               // 'starting' and the start commit together, and only onto a live
               // row: a DELETE after the migrate returned must not be answered by
               // booting the box on the target (migration.ts, the same race).

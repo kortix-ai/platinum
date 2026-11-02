@@ -1246,6 +1246,15 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	return res, nil
 }
 
+// errDetachDaemonUnavailable: a detach that could not reach the volume daemon
+// (none on this host yet, or one still coming back after a restart) before it
+// touched the guest or the device. Nothing changed, so it is not a failed
+// commit: coded commit_failed (errVolUnavailable, or the generic code of a
+// committing op) the control plane parked the mount unflushed, a state only a
+// drain ends, for a mount that was still attached and clean. The control plane
+// sends the detach again instead (vol/hostApi.ts).
+var errDetachDaemonUnavailable = &vold.CodedError{Code: "volume_unavailable", Msg: "volume daemon unavailable on this host; the detach changed nothing", Retryable: true}
+
 func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err error) {
 	var p struct {
 		SandboxID string `json:"sandboxId"`
@@ -1278,7 +1287,7 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 	defer lk.(*sync.Mutex).Unlock()
 	c := volClient()
 	if c == nil {
-		return nil, errVolUnavailable
+		return nil, errDetachDaemonUnavailable
 	}
 	// A drive sync writing into this mount stops at its next chunk: after
 	// the guest unmount its writes would land in the bare mount point.
@@ -1288,7 +1297,11 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 		return map[string]any{"finalCommit": nil}, nil // already gone: idempotent
 	}
 	if err != nil {
-		return nil, err
+		var ce *vold.CodedError
+		if errors.As(err, &ce) {
+			return nil, err
+		}
+		return nil, &vold.CodedError{Code: errDetachDaemonUnavailable.Code, Msg: "volume daemon: " + err.Error() + "; the detach changed nothing", Retryable: true}
 	}
 	if volIsRootMount(mi) {
 		return nil, errRootVolumeFixed

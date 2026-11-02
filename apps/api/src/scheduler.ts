@@ -1,6 +1,7 @@
 // Minimal scheduler: filter by available capacity, pick first host. K-of-N+score added later.
 // Reference: BUILD.md §10.1.
 
+import { cpuFeaturesGate, type CpuFeatures } from './cpuFeatures';
 import { db } from './db/client';
 import { hostCommands, hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
@@ -641,6 +642,8 @@ async function tryAllocateOnAnyHost(
   // The preferred hosts rank first only while their allocated RAM after this
   // placement stays at or under this fraction of their raw RAM. null = always.
   preferRamLine: number | null = null,
+  // A memory resume: the CPU features of the host its snapshot was taken on.
+  memoryImageCpuFeatures: CpuFeatures | null = null,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
@@ -700,6 +703,10 @@ async function tryAllocateOnAnyHost(
         -- src.family ?? null; legacy sandboxes whose source host has
         -- empty family pass null and skip this clause entirely.
         AND ${family ? sql`family = ${family}` : sql`true`}
+        -- ...and family is not enough: the same CPU under a different kernel
+        -- can offer a different CPUID, and CH refuses a restore that needs a
+        -- feature the host lacks (cpuFeatures.ts, rig 2026-11-02: RDSEED).
+        AND ${cpuFeaturesGate(memoryImageCpuFeatures, sql`metadata`)}
         AND extract(epoch from now() - last_heartbeat) < 30
         -- Fail-CLOSED on missing/stale metadata: a host that didn't ship
         -- cpu_used_pct in its last heartbeat is treated as saturated.
@@ -983,6 +990,10 @@ export type ScheduleRequest = {
     // snapshot. Empty/omitted = no family pin (legacy hosts, cold-boot
     // placements where there's no snapshot to preserve).
     family?: string | null;
+    // A memory resume: the CPU features of the host its snapshot was taken on
+    // (cpuFeatures.ts). Only hosts that offer all of them are eligible; hosts
+    // that report none are not judged. Null/omitted = no constraint.
+    memoryImageCpuFeatures?: CpuFeatures | null;
     // Warm-snapshot locality (stateful templates): prefer hosts whose
     // heartbeat'd snapshotTemplates already include this snapshot, so the
     // spawn forks warm instead of cold-booting. Outranks preferTemplateDir.
@@ -1091,6 +1102,7 @@ export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ 
       const r = await tryAllocateOnAnyHost(
         dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHosts, pollingHostIds, pool, guestKernel,
         req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null,
+        req.memoryImageCpuFeatures ?? null,
       );
       if (r) return { id: r.id, pool };
     }

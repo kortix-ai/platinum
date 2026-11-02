@@ -164,7 +164,7 @@ async function waitUntil(what: string, fn: () => Promise<boolean>, ms = 4000): P
 }
 
 const sbxRow = async (id: string) =>
-  (await pg!`SELECT state, host_id, metadata FROM sandboxes WHERE id = ${id}`)[0] as any;
+  (await pg!`SELECT state, host_id, metadata, relocation_origin_host_id FROM sandboxes WHERE id = ${id}`)[0] as any;
 
 const hostAlloc = async (id: string) =>
   (await pg!`SELECT cpu_allocated AS cpu, ram_allocated_mb AS ram, disk_allocated_gb AS disk,
@@ -228,8 +228,15 @@ describe('cross-host resume: the migrate actually runs', () => {
           && (await cmdOps(tgt)).includes('sandbox.start');
       });
       expect(await cmdOps(tgt)).toContain('sandbox.fetch_snap');
-      await waitUntil('source cleanup command with incarnation fence', async () =>
-        (await cmdOps(src)).includes('sandbox.delete_dir'));
+      // The source keeps its copy until the target has resumed the box
+      // (relocationOrigin.ts): no cleanup yet, and the row names where it came from.
+      expect(await cmdOps(src)).not.toContain('sandbox.delete_dir');
+      expect((await sbxRow(id)).relocation_origin_host_id).toBe(src);
+      // The target reports it running: now the source's copy is released.
+      await pg!`UPDATE sandboxes SET state = 'running' WHERE id = ${id}`;
+      const { releaseRelocationOrigin } = await import('../relocationOrigin');
+      expect(await releaseRelocationOrigin(id, tgt)).toBe(src);
+      expect((await sbxRow(id)).relocation_origin_host_id).toBeNull();
       expect(await commandPayload(src, 'sandbox.delete_dir')).toMatchObject({
         sandboxId: id,
         expectedCaptureToken: `cmd_capture_${id}`,

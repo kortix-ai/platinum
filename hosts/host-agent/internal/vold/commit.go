@@ -4161,49 +4161,104 @@ func (m *Mount) activeClean(noise bool) bool {
 	ls := m.acquire()
 	defer m.release(ls)
 	a := ls.active
-	return a == nil || a.bm.empty() || (noise && onlyThawNoise(a))
+	return a == nil || a.bm.empty() || (noise && m.onlyThawNoise())
 }
 
-// onlyThawNoise reports whether an epoch holds nothing but the bookkeeping
-// ext4 writes with no file changing: the superblock (unit 0), rewritten by
-// every freeze, thaw and mount, and the journal superblock, which a mount
-// rewrites too. Committing that alone would make a commit, and on a volume
-// whose head moved a merge, out of every mount and every thaw.
-func onlyThawNoise(e *epoch) bool {
-	n := e.bm.setUnits.Load()
-	if n == 0 || n > 2 {
+// onlyThawNoise reports whether the active epoch holds nothing but the
+// bookkeeping ext4 writes with no file changing: the superblock (unit 0),
+// rewritten by every freeze, thaw, mount and unmount, the journal
+// superblock, and the journal transactions that log only the superblock,
+// which a writable mount makes the first time anything opens a file on it
+// (journalLogsOnlySuper). Committing that alone would make a commit out of
+// every mount and every thaw, and a detach that commits nothing would wait
+// for it.
+//
+// A superblock, written in place or logged, counts only while it differs
+// from the committed one in bookkeeping fields alone (ext4SuperBookkeeping):
+// an error the guest's ext4 recorded, a feature or a label is a change.
+//
+// Such an epoch stays in the overlay while the mount is open, and the next
+// real write commits it with that write. A close of a mount holding nothing
+// else drops it: it changed nothing.
+func (m *Mount) onlyThawNoise() bool {
+	ls := m.acquire()
+	defer m.release(ls)
+	e := ls.active
+	if e == nil {
 		return false
 	}
+	n := e.bm.setUnits.Load()
+	if n == 0 || n > bookkeepingMaxUnits {
+		return false
+	}
+	units := map[int64][]byte{}
 	for _, blk := range e.bm.dirtyBlocks() {
 		for u := blk * unitsPerBlock; u < (blk+1)*unitsPerBlock; u++ {
 			switch st := e.bm.state(u); {
-			case st == unitNone || u == 0:
-			case st != unitWritten || !isJournalSuper(e, u):
+			case st == unitNone:
+			case st != unitWritten:
 				return false
+			default:
+				b := make([]byte, UnitSize)
+				if _, err := e.ovl.ReadAt(b, u*UnitSize); err != nil {
+					return false
+				}
+				units[u] = b
 			}
 		}
 	}
-	return true
-}
-
-// isJournalSuper reports whether unit u of the epoch holds a jbd2 journal
-// superblock (magic c03b3998, block type 3 or 4, big-endian).
-func isJournalSuper(e *epoch, u int64) bool {
-	var h [8]byte
-	if _, err := e.ovl.ReadAt(h[:], u*UnitSize); err != nil {
+	ref, err := m.committedSuper(ls)
+	if err != nil {
 		return false
 	}
-	magic := uint32(h[0])<<24 | uint32(h[1])<<16 | uint32(h[2])<<8 | uint32(h[3])
-	typ := uint32(h[4])<<24 | uint32(h[5])<<16 | uint32(h[6])<<8 | uint32(h[7])
-	return magic == 0xC03B3998 && (typ == 3 || typ == 4)
+	if sb, ok := units[0]; ok {
+		if !ext4SuperBookkeepingOnly(ref, sb) {
+			return false
+		}
+		delete(units, 0)
+	}
+	return journalLogsOnlySuper(units, ref)
 }
+
+// superRef is block 0's first unit as the layers under an active epoch
+// have it: base and below (the newest frozen epoch, nil: none) say which.
+type superRef struct {
+	base  *ImageMap
+	below *epoch
+	b     []byte
+}
+
+// committedSuper reads unit 0 under ls's active epoch, once per layer set
+// beneath it.
+func (m *Mount) committedSuper(ls *layerSet) ([]byte, error) {
+	var below *epoch
+	if len(ls.frozen) > 0 {
+		below = ls.frozen[0]
+	}
+	if r := m.superRef.Load(); r != nil && r.base == ls.base && r.below == below {
+		return r.b, nil
+	}
+	ctx, cancel := context.WithTimeout(m.d.ctx, 10*time.Second)
+	defer cancel()
+	b := make([]byte, UnitSize)
+	if err := ls.readAt(ctx, commitReader{m}, b, 0, true); err != nil {
+		return nil, err
+	}
+	m.superRef.Store(&superRef{base: ls.base, below: below, b: b})
+	return b, nil
+}
+
+// bookkeepingMaxUnits bounds the units onlyThawNoise reads: a mount's
+// bookkeeping is about five (superblock, journal superblock, descriptor, the
+// superblock's copy, commit).
+const bookkeepingMaxUnits = 16
 
 // isClean reports whether nothing is left to commit. The superblock write of
 // the last thaw alone does not count: the committed image is the frozen one.
 func (m *Mount) isClean() bool {
 	ls := m.acquire()
 	defer m.release(ls)
-	return len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active))
+	return len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || m.onlyThawNoise())
 }
 
 // settled reports whether a closed mount has nothing left to do: nothing to

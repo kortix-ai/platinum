@@ -23,6 +23,7 @@ import { requiredSecretPolicyVForSandbox } from './scheduler';
 import { guestKernelCompatible } from './guestKernel';
 import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
 import { GENERAL_POOL } from './hostPools';
+import { cpuFeaturesCompatReason } from './cpuFeatures';
 
 export type MigrateOpts = {
   targetHostId: string; keepStopped?: boolean;
@@ -38,6 +39,14 @@ export type MigrateOpts = {
    * rolls the migration back like any other failure.
    */
   beforeStart?: (targetHostId: string) => Promise<void>;
+  /**
+   * The caller starts the box on the target next (/resume). The source keeps its
+   * copy until the target reports it running, and a start that fails there puts
+   * the box back on the source (relocationOrigin.ts), instead of this migration
+   * deleting the source's directory before anything has tried to restore it.
+   * Moves with no start behind them (drain, rebalance) release the source here.
+   */
+  keepSourceUntilRunning?: boolean;
 };
 
 // Cross-host S3 restore is safe only when every object is bound to one
@@ -279,6 +288,11 @@ export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string 
       `check across microarchs/vendors — the EVC layer covers TSC + phys-bits WITHIN a microarch, not ` +
       `CPUID. Pick a ${a} target.`;
   }
+  // Same microarch is necessary, not sufficient: the kernel decides which of
+  // the CPU's features KVM offers a guest (cpuFeatures.ts; rig 2026-11-02, two
+  // EPYC 4245P hosts on different kernels, RDSEED on one only).
+  const cpu = cpuFeaturesCompatReason(src, tgt);
+  if (cpu) return `cross-kernel migration refused: ${cpu}`;
   // Host-pool fence (src/hostPools.ts). A drain, a rebalance or an operator
   // migrate moves a sandbox WITHOUT going through schedule(), so this is the
   // only place those paths learn that a dedicated pool is reserved: evacuating
@@ -371,6 +385,11 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
 
   console.log(`[migrate] ${sandboxId}: ${src.id} (${srcRoot}) → ${tgt.id} (${tgtRoot})`);
   const startedRunning = sbx.state === 'running';
+  // Only a stopped move whose start the caller makes: a running migration
+  // starts the box itself and waits for it before Step 5 releases the source.
+  const keepSource = opts.keepSourceUntilRunning === true && !(startedRunning && !opts.keepStopped);
+  // The row's relocation origin before the flip, which a rollback restores.
+  let prevOrigin: string | null = null;
   // Hoisted out of the try below so the post-migration summary log can read them.
   let fastPathOk = false;
   let fetchMs = 0;
@@ -695,11 +714,15 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // either the tombstone is visible here and the row stays on the source, where
   // the delete went, or the delete runs after this commit and goes to the target.
   await db.transaction(async (tx) => {
-    const [locked] = await tx.select({ hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt })
+    const [locked] = await tx.select({ hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt, origin: sandboxes.relocationOriginHostId })
       .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1).for('update');
     if (locked?.deletedAt) throw new MigrationAbortedByDelete(sandboxId);
     if (!locked || locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
-    await tx.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
+    prevOrigin = locked.origin ?? null;
+    await tx.update(sandboxes).set({
+      hostId: tgt.id,
+      ...(keepSource ? { relocationOriginHostId: sql`COALESCE(${sandboxes.relocationOriginHostId}, ${src.id})` } : {}),
+    }).where(eq(sandboxes.id, sandboxId));
   });
   flipped = true;
 
@@ -791,7 +814,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // Each rollback write is guarded too: a delete can also land DURING it.
     if (flipped) {
       await db.transaction(async (tx) => {
-        await tx.update(sandboxes).set({ hostId: src.id }).where(live);
+        // Back as it was before the flip, an earlier move's origin included.
+        await tx.update(sandboxes).set({ hostId: src.id, ...(keepSource ? { relocationOriginHostId: prevOrigin } : {}) }).where(live);
       }).catch(() => {});
       console.warn(`[migrate] ${sandboxId}: rolled host_id back to source ${src.id} after failure: ${(e as any)?.message}`);
     }
@@ -823,22 +847,27 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   }
 
   // Step 5: cleanup source's dir (best-effort). Queued on source host-agent
-  // because it has the file perms; result not awaited.
-  // FMEA G3/C4: host_commands are at-least-once; a redelivered delete_dir could
-  // RemoveAll a dir that the sandbox has since ROUND-TRIPPED back to (A→B→A) and
-  // re-materialized → data loss. Stamp the moment we scheduled the cleanup; the
-  // host-agent skips the delete if the dir's rootfs was (re)written after it.
-  await enqueueHostCommand({
-    hostId: src.id, sandboxId, op: 'sandbox.delete_dir',
-    payload: {
-      sandboxId,
-      notAfterMs: Date.now(),
-      // A delayed at-least-once cleanup may arrive after A -> B -> A and a
-      // second stop. The source agent deletes only if its durable local marker
-      // still names this exact stopped incarnation.
-      expectedCaptureToken: cleanupCaptureToken,
-    },
-  });
+  // because it has the file perms; result not awaited. Not for a move whose
+  // start is still to come (keepSourceUntilRunning): the source's copy is the
+  // fallback until the target runs the box, and releasing it is the start
+  // completion's job (relocationOrigin.ts).
+  if (!keepSource) {
+    // FMEA G3/C4: host_commands are at-least-once; a redelivered delete_dir could
+    // RemoveAll a dir that the sandbox has since ROUND-TRIPPED back to (A→B→A) and
+    // re-materialized → data loss. Stamp the moment we scheduled the cleanup; the
+    // host-agent skips the delete if the dir's rootfs was (re)written after it.
+    await enqueueHostCommand({
+      hostId: src.id, sandboxId, op: 'sandbox.delete_dir',
+      payload: {
+        sandboxId,
+        notAfterMs: Date.now(),
+        // A delayed at-least-once cleanup may arrive after A -> B -> A and a
+        // second stop. The source agent deletes only if its durable local marker
+        // still names this exact stopped incarnation.
+        expectedCaptureToken: cleanupCaptureToken,
+      },
+    });
+  }
 
   const [final] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
 

@@ -134,3 +134,23 @@ dbTest('a mount that is leaving is not replayed: the attach is refused until it 
   expect(r.status).toBe(409);
   expect((await r.json() as any).code).toBe('path_exists');
 });
+
+// Rig 2026-11-02: a host agent restarted mid-detach. The stuck-command reaper put
+// the mount back to mounted ("the detach did not finish; detach again") and left
+// the failed volume.unmount on the row, so a later detach's late report still
+// ends it. A replay of the same attach then waited on THAT command and answered
+// 503 "could not be attached; retry" for a mount that was attached all along.
+dbTest('the same attach of a mount whose detach gave up answers 200 with it, not 503', async () => {
+  const sbx = await sandbox();
+  const first = await attach(sbx, { mount_path: '/kept', volume: volName });
+  expect(first.status).toBe(201);
+  const a = await first.json() as any;
+  const [{ id: detach }] = await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, error_message, finished_at)
+    VALUES (${`cmd_detachgaveup_${a.id}`}, ${hostId}, ${sbx}, 'volume.unmount', ${pg.json({ sandboxId: sbx, mountId: a.id })}, 'failed',
+            'host agent restarted while this was running', now()) RETURNING id`;
+  await pg`UPDATE volume_mounts SET state = 'mounted', command_id = ${detach}, error = 'the detach did not finish; detach again' WHERE id = ${a.id}`;
+  const again = await attach(sbx, { mount_path: '/kept', volume: volName });
+  expect(again.status, await again.clone().text()).toBe(200);
+  expect((await again.json() as any).id).toBe(a.id);
+  expect(await mountCommands(sbx)).toBe(1);
+});
