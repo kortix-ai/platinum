@@ -836,8 +836,9 @@ export function isFreshTapOp(op: string): boolean {
 }
 
 import { ulid } from 'ulid';
-import { sql, type SQL } from 'drizzle-orm';
+import { getTableColumns, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
+import { inOrder } from './db/pipeline';
 import { hostCommands } from './db/schema';
 import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
@@ -1122,11 +1123,18 @@ function withStartShape(payload: unknown, row: any): unknown {
   return { ...shape, ...(payload as Record<string, unknown>) };
 }
 
+type EnqueueIn<O extends string> = Omit<EnqueueArgs, 'op' | 'destroys'> & { op: O } & RequireDestroyProof<O>;
+
 export async function enqueueHostCommand<O extends string>(
-  argsIn: Omit<EnqueueArgs, 'op' | 'destroys'> & { op: O } & RequireDestroyProof<O>,
+  argsIn: EnqueueIn<O>,
   tx?: any,
 ): Promise<string> {
   const args = argsIn as EnqueueArgs;
+  return insertCommand(args, await commandRow(args, tx), tx);
+}
+
+/** The row enqueueHostCommand inserts, with the reads it takes to build it. */
+async function commandRow(args: EnqueueArgs, tx?: any) {
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
@@ -1185,7 +1193,7 @@ export async function enqueueHostCommand<O extends string>(
     }
     if (volRw) visibilityTimeoutS += VOL_FLUSH_EXTRA_S;
   }
-  const command = {
+  return {
     id,
     hostId: args.hostId,
     sandboxId: args.sandboxId ?? null,
@@ -1195,6 +1203,11 @@ export async function enqueueHostCommand<O extends string>(
     visibilityTimeoutS,
     maxAttempts:        args.maxAttempts        ?? policy.maxAttempts,
   };
+}
+
+async function insertCommand(args: EnqueueArgs, command: Awaited<ReturnType<typeof commandRow>>, tx?: any): Promise<string> {
+  const dbOrTx = tx ?? db;
+  const id = command.id;
 
   // cas.gc is a host-wide idempotent sweep. The partial unique index on
   // (host_id) for pending/in_progress cas.gc rows is the authority here:
@@ -1256,3 +1269,39 @@ export async function enqueueHostCommand<O extends string>(
   if (!tx) wakeHost(args.hostId);
   return id;
 }
+
+/**
+ * enqueueHostCommand, unless `existing` (a SELECT of one `id`) finds a row to
+ * join: one statement, so the check and the insert share one snapshot and
+ * cost one round trip. Inside the caller's transaction (who wakes the host
+ * after COMMIT, as for enqueueHostCommand with a tx). Returns the joined row's
+ * id, or the new one's. A lock the check relies on is sent before this is
+ * called (inOrder), so the statement runs once it is held.
+ */
+export async function enqueueHostCommandUnless<O extends string>(
+  argsIn: EnqueueIn<O>,
+  tx: any,
+  existing: SQL,
+): Promise<{ id: string; joined: boolean }> {
+  const args = argsIn as EnqueueArgs;
+  if (args.op === 'cas.gc') throw new Error('enqueueHostCommandUnless: cas.gc has its own unique index');
+  const command = await commandRow(args, tx);
+  const cols = getTableColumns(hostCommands) as Record<string, any>;
+  const keys = Object.keys(command);
+  const names = sql.join(keys.map((k) => sql.identifier(cols[k].name)), sql`, `);
+  const values = sql.join(keys.map((k) => sql`${cols[k].mapToDriverValue((command as Record<string, unknown>)[k])}::${sql.raw(cols[k].getSQLType())}`), sql`, `);
+  const [sent] = inOrder(tx, [sql`
+    WITH existing AS (${existing}),
+    ins AS (
+      INSERT INTO host_commands (${names})
+      SELECT ${values} WHERE NOT EXISTS (SELECT 1 FROM existing)
+      RETURNING id
+    )
+    SELECT (SELECT id FROM existing) AS joined, (SELECT id FROM ins) AS inserted`]);
+  const rows = await sent as Array<{ joined: string | null; inserted: string | null }>;
+  const row = rows[0];
+  if (row?.joined) return { id: row.joined, joined: true };
+  if (!row?.inserted) throw new Error(`enqueue of ${args.op} for ${args.sandboxId ?? args.hostId} inserted nothing`);
+  return { id: row.inserted, joined: false };
+}
+

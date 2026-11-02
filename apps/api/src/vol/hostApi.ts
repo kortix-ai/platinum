@@ -142,18 +142,31 @@ type Authority = { kind: 'mount'; mount: typeof volumeMounts.$inferSelect; sandb
  */
 async function authority(hostId: string, volumeId: string, mountId: string | null | undefined): Promise<Authority | null> {
   if (mountId) {
-    const [row] = await db.select({ m: volumeMounts, sbx: sandboxes.id, deletedAt: sandboxes.deletedAt, sbxHost: sandboxes.hostId, prevHost: sandboxes.prevHostId })
-      .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
-      .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
-    if (!row) return null;
-    const owner = row.m.hostId === hostId;
-    // A root disk or an exclusive mount has no departing writer: the host the
-    // sandbox left is fenced (commits.ts assertRootWriter), never let through.
-    const leftHost = !owner && row.m.mountPath !== '/' && !row.m.exclusive && !!row.sbx && row.prevHost === hostId && row.sbxHost !== hostId;
-    return owner || leftHost ? { kind: 'mount', mount: row.m, sandboxDeleted: !row.sbx || !!row.deletedAt } : null;
+    const [row] = await mountAuthorityQuery(db, volumeId, mountId);
+    return mountAuthorityOf(hostId, row);
   }
   const [vol] = await db.select({ gw: volumes.gatewayHostId }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
   return vol?.gw === hostId ? { kind: 'gateway' } : null;
+}
+
+function mountAuthorityQuery(ex: Pick<typeof db, 'select'>, volumeId: string, mountId: string) {
+  return ex.select({ m: volumeMounts, sbx: sandboxes.id, deletedAt: sandboxes.deletedAt, sbxHost: sandboxes.hostId, prevHost: sandboxes.prevHostId })
+    .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+    .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
+}
+
+function mountAuthorityOf(hostId: string, row: Awaited<ReturnType<typeof mountAuthorityQuery>>[number] | undefined): Authority | null {
+  if (!row) return null;
+  const owner = row.m.hostId === hostId;
+  // A root disk or an exclusive mount has no departing writer: the host the
+  // sandbox left is fenced (commits.ts assertRootWriter), never let through.
+  const leftHost = !owner && row.m.mountPath !== '/' && !row.m.exclusive && !!row.sbx && row.prevHost === hostId && row.sbxHost !== hostId;
+  return owner || leftHost ? { kind: 'mount', mount: row.m, sandboxDeleted: !row.sbx || !!row.deletedAt } : null;
+}
+
+/** A submit its authority check refused, from inside the submit's transaction. */
+class SubmitRefused extends Error {
+  constructor(readonly reply: HostReply | null) { super('submit refused'); }
 }
 
 // ── node replicas as commit participants ──────────────────────────────────
@@ -344,12 +357,17 @@ export async function hostReleaseIntent(hostId: string, intentId: string): Promi
  * before the check).
  */
 export const COMMIT_CHECK_AFTER_DAYS = 6;
-export async function missingCommitFiles(b: z.infer<typeof CommitBody>, noIndex: boolean, inline: boolean, subPath: string): Promise<string[]> {
-  const s3 = volS3();
-  if (!s3 || inline || b.unchanged) return [];
+/** Whether missingCommitFiles looks in storage for this submit at all. */
+export function commitFilesCheckDue(b: z.infer<typeof CommitBody>, inline: boolean): boolean {
+  if (!volS3() || inline || b.unchanged) return false;
   let mintedMs = NaN;
   try { mintedMs = decodeTime(b.commitId.slice(3)); } catch { /* not a ULID: checked */ }
-  if (Date.now() - mintedMs < COMMIT_CHECK_AFTER_DAYS * 86_400_000) return [];
+  return !(Date.now() - mintedMs < COMMIT_CHECK_AFTER_DAYS * 86_400_000);
+}
+
+export async function missingCommitFiles(b: z.infer<typeof CommitBody>, noIndex: boolean, inline: boolean, subPath: string): Promise<string[]> {
+  if (!commitFilesCheckDue(b, inline)) return [];
+  const s3 = volS3()!;
   const [[vol], landed, base, sub] = await Promise.all([
     db.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1),
     commitById(b.commitId),
@@ -385,38 +403,72 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       return { status: 409, body: { error: 'this commit must carry its file index', code: 'index_required' } };
     }
     if (isReplicaId(b.mountId)) return await replicaSubmitCommit(hostId, b);
-    const auth = await authority(hostId, b.volumeId, b.mountId);
-    if (!auth) return denyMount(hostId, b.volumeId, b.mountId, 'this host does not own that mount or volume');
-    if (auth.kind === 'mount' && auth.mount.readOnly) return { status: 409, body: { error: 'the mount is read-only', code: 'read_only_mount' } };
-    const subPath = auth.kind === 'mount' ? auth.mount.subPath : (b.subPath ?? '');
-    if (noIndex && auth.kind !== 'mount') {
+    // The gateway's authority is a read of its own. A mount's goes out as the
+    // first statement of the submit's first batch (submitCommit authorize):
+    // one round trip less on every save.
+    const gateway = b.mountId ? null : await authority(hostId, b.volumeId, null);
+    if (!b.mountId && !gateway) return denyMount(hostId, b.volumeId, b.mountId, 'this host does not own that mount or volume');
+    if (noIndex && gateway) {
       return { status: 409, body: { error: 'this commit must carry its file index', code: 'index_required' } };
     }
     const meta = verifyInlineMeta(b.meta, b);
-    const missing = await missingCommitFiles(b, noIndex, meta.length > 0, subPath);
+    const from = (auth: Authority) => ({
+      sandboxId: auth.kind === 'mount' ? auth.mount.sandboxId : null,
+      subPath: auth.kind === 'mount' ? auth.mount.subPath : (b.subPath ?? ''),
+      authorKind: auth.kind === 'mount' ? 'sandbox' as const : 'system' as const,
+      authorId: auth.kind === 'mount' ? auth.mount.sandboxId : null,
+      sideKind: auth.kind === 'mount' && auth.sandboxDeleted ? 'orphan' as const : 'side' as const,
+      foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
+      unchanged: b.unchanged === true && auth.kind === 'mount',
+    });
+    // A late retry of an old commit checks its files are still stored, and
+    // that check needs the mount's sub_path: such a submit reads its
+    // authority up front, as before. Every other submit reads it inside the
+    // head CAS's first batch.
+    let known = gateway;
+    if (b.mountId && commitFilesCheckDue(b, meta.length > 0)) {
+      known = await authority(hostId, b.volumeId, b.mountId);
+      if (!known) return denyMount(hostId, b.volumeId, b.mountId, 'this host does not own that mount or volume');
+      if (known.kind === 'mount' && known.mount.readOnly) return { status: 409, body: { error: 'the mount is read-only', code: 'read_only_mount' } };
+    }
+    const missing = await missingCommitFiles(b, noIndex, meta.length > 0, known ? from(known).subPath : '');
     if (missing.length) {
       // The host's try stored these (or believed an earlier try had), and they
       // are gone: a commit recorded without them has no image to mount and
       // stalls the org's block sweep. Retryable, so the host puts them again.
       return { status: 503, body: { error: `commit files not in storage (${missing.join(', ')}); the commit is retried`, code: 'commit_files_missing', retryable: true, retry_after: 5 } };
     }
+    const mountId = b.mountId;
     // Per-volume slots like the /v1 file writers' (writeSlots.ts): a submit
     // ends on the volume row lock, and past the cap it waits here, in memory,
     // instead of holding a pooled connection in the lock queue. Prod
     // 2026-10-30: host submits sat 30 s in that queue and came back 503.
     // A pool of their own (`host:` key): a /v1 writer holds its slot across a
     // gateway call, so a host submit must never queue behind one.
-    const r = await withVolumeWriteSlot(`host:${b.volumeId}`, () => withRetry(() => submitCommit({
-      volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
-      mountId: b.mountId ?? null, sandboxId: auth.kind === 'mount' ? auth.mount.sandboxId : null, subPath,
-      imageSha: b.imageSha, indexSha: noIndex ? null : b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
-      authorKind: auth.kind === 'mount' ? 'sandbox' : 'system', authorId: auth.kind === 'mount' ? auth.mount.sandboxId : null,
-      sideKind: auth.kind === 'mount' && auth.sandboxDeleted ? 'orphan' : 'side',
-      meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
-      pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
-      generation: b.generation ?? null, foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
-      unchanged: b.unchanged === true && auth.kind === 'mount',
-    }), SUBMIT_RETRY));
+    let r: Awaited<ReturnType<typeof submitCommit>>;
+    try {
+      r = await withVolumeWriteSlot(`host:${b.volumeId}`, () => withRetry(() => submitCommit({
+        volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
+        mountId: mountId ?? null,
+        imageSha: b.imageSha, indexSha: noIndex ? null : b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
+        authorKind: 'system', ...(known ? from(known) : {}),
+        authorize: mountId && !known ? {
+          read: (tx) => mountAuthorityQuery(tx, b.volumeId, mountId),
+          decide: ([row]) => {
+            const auth = mountAuthorityOf(hostId, row);
+            if (!auth) throw new SubmitRefused(null);
+            if (auth.kind === 'mount' && auth.mount.readOnly) throw new SubmitRefused({ status: 409, body: { error: 'the mount is read-only', code: 'read_only_mount' } });
+            return from(auth);
+          },
+        } : undefined,
+        meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
+        pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
+        generation: b.generation ?? null,
+      }), SUBMIT_RETRY));
+    } catch (e) {
+      if (e instanceof SubmitRefused) return e.reply ?? await denyMount(hostId, b.volumeId, mountId, 'this host does not own that mount or volume');
+      throw e;
+    }
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
     if (r.mergeJobId) body.mergeJobId = r.mergeJobId;

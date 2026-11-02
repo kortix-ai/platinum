@@ -96,6 +96,10 @@ mock.module('drizzle-orm', () => ({
   or:  () => ({}),
   isNull:  () => ({}),
   inArray: () => ({}),
+  is: () => false,
+  SQL: class {},
+  fillPlaceholders: (params: unknown[]) => params,
+  getTableColumns: () => ({}),
 }));
 
 const { adminRoute } = await import('./admin');
