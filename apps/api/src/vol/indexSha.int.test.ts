@@ -173,6 +173,15 @@ dbTest('a commit whose stored index is not its recorded one is repaired to the s
   const w = await volume({ recorded: oldRoot, stored: root(pageOf('never stored')) });
   expect(await repairIndexSha(w.c)).toBe('skipped');
   expect((await indexOf(w.c)).index_sha).toBe(sha(oldRoot));
+  // Refused, it is not scanned again for a while: the pages landing now
+  // change nothing until the cooldown ends; concurrent asks share one scan.
+  store.set(idxKey(pageOf('never stored')), pageOf('never stored'));
+  expect(await repairIndexSha(w.c)).toBe('skipped');
+  expect((await indexOf(w.c)).index_sha).toBe(sha(oldRoot));
+  const z = await volume({ recorded: oldRoot, stored: newRoot, pages: [pageOf('new')] });
+  const [a, b] = [repairIndexSha(z.c), repairIndexSha(z.c)];
+  expect(a).toBe(b);
+  expect(await a).toBe('repaired');
 
   // Nor is one of another image.
   const x = await volume({ recorded: oldRoot, stored: newRoot, pages: [pageOf('new')] });

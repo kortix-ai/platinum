@@ -46,7 +46,37 @@ export function mismatchedIndexCommits(error: string | null | undefined): string
 
 export type IndexRepair = 'repaired' | 'flushed' | 'ok' | 'skipped';
 
-export async function repairIndexSha(commitId: string): Promise<IndexRepair> {
+/** How long a commit found sound or left as it is is not scanned again. */
+export const REPAIR_COOLDOWN_MS = 5 * 60_000;
+const inFlight = new Map<string, Promise<IndexRepair>>();
+const settled = new Map<string, { at: number; r: IndexRepair }>();
+
+/**
+ * repairIndexSha once per commit at a time, and not again for
+ * REPAIR_COOLDOWN_MS after it found the commit sound or could not repair it:
+ * every failed read and every retry of a mount asks (gatewayCall, the
+ * lookup's verify), and a scan reads the root and the image and stats every
+ * page. A commit it refused (pages missing, another image) would otherwise
+ * be scanned on each of them, for good.
+ */
+export function repairIndexSha(commitId: string): Promise<IndexRepair> {
+  const now = Date.now();
+  const last = settled.get(commitId);
+  if (last && now - last.at < REPAIR_COOLDOWN_MS) return Promise.resolve(last.r);
+  const running = inFlight.get(commitId);
+  if (running) return running;
+  const p = scanAndRepair(commitId).then((r) => {
+    if (r === 'ok' || r === 'skipped') {
+      settled.set(commitId, { at: Date.now(), r });
+      if (settled.size > 10_000) for (const [k, v] of settled) if (Date.now() - v.at >= REPAIR_COOLDOWN_MS) settled.delete(k);
+    }
+    return r;
+  }).finally(() => inFlight.delete(commitId));
+  inFlight.set(commitId, p);
+  return p;
+}
+
+async function scanAndRepair(commitId: string): Promise<IndexRepair> {
   const s3 = volS3();
   const c = await commitById(commitId);
   if (!s3 || !c || !c.indexSha || c.subPath) return 'skipped';

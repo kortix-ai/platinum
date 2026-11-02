@@ -1864,7 +1864,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		wg.Wait()
 		err := fmt.Errorf("commit %s was recorded with image %s, this try composed %s: its files are not written over the recorded ones",
 			e.commitID, recorded.ImageSha, imageSha)
-		m.d.alert("vold.commit_recorded_other_image", err, map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "commitId": e.commitID})
+		if m.otherImage.CompareAndSwap(false, true) {
+			m.d.alert("vold.commit_recorded_other_image", err, map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "commitId": e.commitID})
+		}
 		return failIntent(err)
 	}
 	// The hint for the next mounts of this commit (boottrace.go): stored

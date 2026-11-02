@@ -189,6 +189,9 @@ type Daemon struct {
 
 	// metaQ feeds the inline-metadata flushers (metaflush.go).
 	metaQ chan string
+	// metaStale: commit ids whose inline metadata an earlier process left
+	// (requeueMetaFlush), looked up before they are flushed.
+	metaStale sync.Map
 
 	// replicas are the node replicas this host mounts (replica.go); nil
 	// until EnableReplicas.

@@ -431,8 +431,11 @@ func TestRetryOfAnotherImageWritesNoCommitFile(t *testing.T) {
 			if _, err := os.Stat(m.d.metaPendingPath(e.commitID)); err == nil {
 				t.Errorf("the refused try left inline metadata to flush")
 			}
-			if len(alerts) == 0 || alerts[0] != "vold.commit_recorded_other_image" {
-				t.Errorf("alerts %v", alerts)
+			if _, err := m.commitEpoch(ctx, e); err == nil {
+				t.Fatal("the second refused try succeeded")
+			}
+			if len(alerts) != 1 || alerts[0] != "vold.commit_recorded_other_image" {
+				t.Errorf("alerts %v, want one per mount", alerts)
 			}
 		})
 	}
@@ -493,5 +496,48 @@ func TestLateIndexOfAnIndexedCommitBuildsNothing(t *testing.T) {
 	defer idx.mu.Unlock()
 	if idx.builds != n {
 		t.Fatalf("%d builds for a commit already indexed", idx.builds-n)
+	}
+}
+
+// Inline metadata an earlier process left is flushed only when the commit
+// was recorded with it: a try that never landed, or one whose commit a later
+// try of another build landed with other bytes, is dropped unflushed.
+func TestStaleMetaPendingFlushesOnlyTheRecorded(t *testing.T) {
+	m, cp, _, objs := newHandoffMount(t, true)
+	img := []byte(`{"v":1}`)
+	root := []byte("PTVI root vids=old")
+	for _, c := range []struct {
+		name    string
+		row     *CommitRef
+		flushed bool
+	}{
+		{"never recorded", nil, false},
+		{"recorded with another index", &CommitRef{ImageSha: sum(img).String(), IndexSha: sum([]byte("PTVI root vids=new")).String()}, false},
+		{"recorded with another image", &CommitRef{ImageSha: sum([]byte("other")).String(), IndexSha: sum(root).String()}, false},
+		{"recorded as left", &CommitRef{ImageSha: sum(img).String(), IndexSha: sum(root).String()}, true},
+	} {
+		id := NewID("vc")
+		if c.row != nil {
+			r := *c.row
+			r.CommitID = id
+			cp.mu.Lock()
+			cp.rows[id] = r
+			cp.mu.Unlock()
+		}
+		if err := m.d.saveMetaPending(metaPending{OrgID: "org", VolumeID: "vol_fast", CommitID: id, Meta: []MetaObject{
+			{Kind: MetaImage, Sha: sum(img).String(), Body: img}, {Kind: MetaIndex, Sha: sum(root).String(), Body: root}}}); err != nil {
+			t.Fatal(err)
+		}
+		m.d.metaStale.Store(id, true) // as requeueMetaFlush marks it
+		if err := m.d.flushMeta(id); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		_, stored := objs.get(id + "/index.bin")
+		if (stored == nil) != c.flushed {
+			t.Errorf("%s: index.bin stored=%v, want %v", c.name, stored == nil, c.flushed)
+		}
+		if _, err := os.Stat(m.d.metaPendingPath(id)); err == nil {
+			t.Errorf("%s: left pending", c.name)
+		}
 	}
 }
