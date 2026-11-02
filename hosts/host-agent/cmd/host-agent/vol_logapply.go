@@ -138,7 +138,7 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		if !deferred {
 			// Ended any other way (applied, or the mount ended): no
 			// follow-up holds on to the mount.
-			volLogFollowUp(p.MountID, nil)
+			volLogFollowUp(p.MountID, nil, nil)
 		}
 		if handoff || late && !deferred && !gone {
 			go func() { _, _ = volCmdLogApply(context.Background(), p.plain()) }()
@@ -291,11 +291,12 @@ func volLogReadBusy(err error) bool {
 
 // A deferred or failed run's follow-ups: the first after volLogRetryMin,
 // doubling to volLogRetryMax; past volLogRetryTries in a row, one every
-// volLogRetrySlow until a run ends undeferred or the mount ends. Never none:
-// the cursor is past what a run read, so an entry it kept for later (in
-// memory) is applied by a later run of this mount or not at all, and a
-// volume.sync does not bring back a removal of a file its commit never
-// held. (Variables for tests.)
+// volLogRetrySlow, and past twice that, one every volLogRetryRare, with an
+// alert, until a run ends undeferred or the mount ends. Never none: the
+// cursor is past what a run read, so an entry it kept for later (in memory)
+// is applied by a later run of this mount or not at all. A failure that
+// does not clear (a guest that refuses every batch) costs a log read every
+// volLogRetryRare. (Variables for tests.)
 var (
 	volLogRetryMu    sync.Mutex
 	volLogRetries    = map[string]*volLogRetry{}
@@ -303,6 +304,7 @@ var (
 	volLogRetryMax   = 30 * time.Second
 	volLogRetryTries = 8
 	volLogRetrySlow  = 2 * time.Minute
+	volLogRetryRare  = 15 * time.Minute
 )
 
 // volLogRetryRun runs a follow-up (a variable for tests).
@@ -323,7 +325,7 @@ type volLogRetry struct {
 // itself, and the command ends done (a failed volume.logapply pages).
 func volLogDeferRun(sandboxID, mountID string, payload json.RawMessage, why string, total map[string]int, err error) map[string]any {
 	log.Printf("[host-agent] %s: volume.logapply %s deferred (%s): %v", sandboxID, mountID, why, err)
-	volLogFollowUp(mountID, payload)
+	volLogFollowUp(mountID, payload, err)
 	return map[string]any{"deferred": why, "applied": total["applied"], "kept": total["kept"], "skipped": total["skipped"], "cursor": volLogCursorSave(mountID)}
 }
 
@@ -335,13 +337,14 @@ func volLogDeferRun(sandboxID, mountID string, payload json.RawMessage, why stri
 // writers quiet, for good).
 func volLogFailRun(sandboxID, mountID string, payload json.RawMessage, err error) error {
 	log.Printf("[host-agent] %s: volume.logapply %s failed; running it again: %v", sandboxID, mountID, err)
-	volLogFollowUp(mountID, payload)
+	volLogFollowUp(mountID, payload, err)
 	return err
 }
 
 // volLogFollowUp schedules the mount's next run after a deferral or a
-// failure (payload set), or ends its follow-ups (nil).
-func volLogFollowUp(mountID string, payload json.RawMessage) {
+// failure (payload set; why, what ended the run), or ends its follow-ups
+// (nil).
+func volLogFollowUp(mountID string, payload json.RawMessage, why error) {
 	volLogRetryMu.Lock()
 	defer volLogRetryMu.Unlock()
 	r := volLogRetries[mountID]
@@ -360,7 +363,14 @@ func volLogFollowUp(mountID string, payload json.RawMessage) {
 			r.delay = volLogRetryMax
 		}
 	}
-	if r.tries++; r.tries > volLogRetryTries {
+	switch r.tries++; {
+	case r.tries > 2*volLogRetryTries:
+		if r.tries == 2*volLogRetryTries+1 {
+			captureErr(fmt.Errorf("volume.logapply %s: deferred or failed %d times in a row, the last: %v; running it every %s",
+				mountID, r.tries-1, why, volLogRetryRare), "vol-logapply-stuck", map[string]string{"mount": mountID})
+		}
+		r.delay = volLogRetryRare
+	case r.tries > volLogRetryTries:
 		if r.tries == volLogRetryTries+1 {
 			log.Printf("[host-agent] volume.logapply %s: deferred or failed %d times in a row; running it every %s until one goes through",
 				mountID, volLogRetryTries, volLogRetrySlow)
@@ -1270,7 +1280,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 			continue
 		}
 		bv, _ := volimg.ParseULID(e.BaseVid)
-		dels = append(dels, volGuardOp{del: true, path: e.Path, expect: local.raw})
+		dels = append(dels, volGuardOp{del: true, path: e.Path, expect: local.guard()})
 		delRec[e.Path] = volLogRec{op: "del", vid: bv}
 		delEff[e.Path] = e
 	}
@@ -1293,7 +1303,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 		}
 		expect := "MISSING"
 		if local.exists {
-			expect = local.raw
+			expect = local.guard()
 		}
 		items = append(items, volStageItem{path: e.Path, e: p.we, expect: expect})
 		byEntry[p.we] = p

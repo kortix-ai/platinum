@@ -208,7 +208,7 @@ func TestVolLogApplyReadsAfterCarriedRows(t *testing.T) {
 		delete(volLogCursors, mount)
 		delete(volLogPending, mount)
 		volLogMu.Unlock()
-		volLogFollowUp(mount, nil)
+		volLogFollowUp(mount, nil, nil)
 	})
 	payload, _ := json.Marshal(map[string]any{"sandboxId": sbx, "mountId": mount, "from": 2, "prev": 1, "last": 2,
 		"entries": []volLogEntry{{Seq: 2, Path: "b", Op: "del", BaseVid: "V2", MountID: "vm_writer"}}})

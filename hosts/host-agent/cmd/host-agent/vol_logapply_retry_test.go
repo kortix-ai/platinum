@@ -91,7 +91,7 @@ func newVolLogRig(t *testing.T, mount string, page func(after int64) volLogPage)
 		volClientV = prevC
 		volClientMu.Unlock()
 		volGW.Store(prevGW)
-		volLogFollowUp(mount, nil)
+		volLogFollowUp(mount, nil, nil)
 		volLogMu.Lock()
 		delete(volLogCursors, mount)
 		delete(volLogPending, mount)

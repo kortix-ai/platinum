@@ -257,7 +257,7 @@ dbTest('one round trip beside full-path appends and stream hand-overs: one dense
   }
 }, 60_000);
 
-dbTest('the fan-out carries the rows to a receiver at VOL_V_DRIVE_LOG_INLINE exactly as its read would serve them; older hosts read; no mark until a read', async () => {
+dbTest('the fan-out carries the rows to a receiver at VOL_V_DRIVE_LOG_INLINE exactly as its read would serve them; older hosts read; the hand-over mark moves with the rows', async () => {
   const { hostAppendDriveLog, hostReadDriveLog } = await import('./driveLog');
   const v = await volume();
   const w = await mount(v, hostA);
@@ -283,10 +283,10 @@ dbTest('the fan-out carries the rows to a receiver at VOL_V_DRIVE_LOG_INLINE exa
   const r = await send('2', [inline('x/b', 'two'), { path: 'x/a', op: 'del', vid: '', baseVid: 'V', size: 0 }]);
   expect([r.status, await oneTrips()]).toEqual([200, k + 1]);
   const cs = await cmds();
-  // Queued, not handed over: no mark moves until the host reads (a command
-  // that is reaped, failed or lost to a restart never hands anything).
+  // The rows went out in the commands: those receivers' marks moved with
+  // them, as a read's would; the plain command's receiver reads first.
   await pg`DELETE FROM host_commands WHERE id IN ${pg(cs.map((c) => c.id))}`;
-  expect(await marks()).toEqual({ [rb]: null, [rc]: null, [rep]: null });
+  expect(await marks()).toEqual({ [rb]: 3, [rc]: null, [rep]: 3 });
   const by = (m: string) => cs.find((c) => c.payload.mountId === m)!.payload;
   for (const m of [rb, rep]) {
     const p = by(m);
@@ -296,7 +296,7 @@ dbTest('the fan-out carries the rows to a receiver at VOL_V_DRIVE_LOG_INLINE exa
   }
   expect(by(rc).entries).toBeUndefined();
   expect(by(rc).from).toBe(2);
-  expect(await marks()).toEqual({ [rb]: 3, [rep]: 3, [rc]: null }); // the reads' marks
+  expect(await marks()).toEqual({ [rb]: 3, [rep]: 3, [rc]: null });
 }, 30_000);
 
 dbTest('per receiver type, the rows a command carries are exactly the page a log read after its prev serves that receiver', async () => {
@@ -360,6 +360,45 @@ dbTest('per receiver type, the rows a command carries are exactly the page a log
   // The sub_path writer's rows name its subdir, as a read serves them.
   const subRows = (await pg`SELECT path, commit_sub_path FROM volume_drive_log WHERE volume_id = ${v} AND mount_id = ${sub} ORDER BY seq`) as any[];
   expect(subRows.map((x) => [x.path, x.commit_sub_path])).toEqual([['sub/s0/warm', 'sub'], ['sub/k/f', 'sub'], ['sub/k/r', 'sub']]);
+}, 30_000);
+
+dbTest('a copy the carried rows gave a receiver is one its commit may remove: the mark covers the rows, and an empty read after them', async () => {
+  const { hostAppendDriveLog, hostReadDriveLog } = await import('./driveLog');
+  const { givenOf, givenRemovedCopies } = await import('./commits');
+  const { db } = await import('../db/client');
+  const out: Record<string, unknown> = {};
+  for (const mode of ['carried', 'plain'] as const) {
+    const v = await volume();
+    const a = await mount(v, hostA);
+    const c = await mount(v, mode === 'carried' ? hostB : hostC); // hostC is below VOL_V_DRIVE_LOG_INLINE
+    const mine = async () => pg`SELECT payload FROM host_commands WHERE op = 'volume.logapply' AND payload->>'mountId' = ${c} ORDER BY created_at, id` as Promise<any[]>;
+    const wait = async (k: number) => { const end = Date.now() + 5000; while ((await mine()).length < k && Date.now() < end) await Bun.sleep(20); };
+    // A warm-up append (a's next one takes one round trip), read by the receiver: mark 1.
+    expect((await hostAppendDriveLog(hostA, a, { generation: 1, commit: unrecorded('w' + mode), entries: [inline('warm', 'w')] })).status).toBe(200);
+    await wait(1);
+    await hostReadDriveLog(mode === 'carried' ? hostB : hostC, c, { after: '0' });
+    await pg`DELETE FROM host_commands WHERE payload->>'mountId' = ${c}`;
+    const put = inline('task.json', 'job');
+    const r = await hostAppendDriveLog(hostA, a, { generation: 1, commit: await commit(v, 'c' + mode), entries: [put] });
+    expect(r.status).toBe(200);
+    await wait(1);
+    const [cmd] = await mine();
+    expect([mode, Array.isArray(cmd.payload.entries)]).toEqual([mode, mode === 'carried']);
+    if (mode === 'carried') {
+      // The host applies the carried rows, then reads after them: empty.
+      const page = await hostReadDriveLog(hostB, c, { after: String(cmd.payload.last) });
+      expect([page.body.entries, page.body.last]).toEqual([[], cmd.payload.last]);
+    } else {
+      await hostReadDriveLog(hostC, c, { after: String(cmd.payload.from - 1) });
+    }
+    const [m] = await pg`SELECT drive_log_read_seq::int AS mark FROM volume_mounts WHERE id = ${c}`;
+    expect([mode, m.mark]).toEqual([mode, (r.body.seqs as number[])[0]]);
+    // The guest consumes task.json and removes it: its next commit names the removed copy.
+    const res = await db.transaction(async (tx: any) =>
+      givenRemovedCopies(tx, v, c, await givenOf(tx, v, c, 1), [{ path: 'task.json', vid: put.vid }]));
+    out[mode] = res.dropped ? 'dropped' : 'kept';
+  }
+  expect(out).toEqual({ carried: 'kept', plain: 'kept' });
 }, 30_000);
 
 dbTest('a command that sat pending while another writer\'s full-path append skipped it: the run\'s read after the carried rows finds that append', async () => {

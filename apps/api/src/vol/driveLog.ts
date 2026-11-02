@@ -735,8 +735,8 @@ const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
  * under load (most commands find a run going on) those commands' bytes held
  * up the appends themselves. The host applies those first and then reads the log as
  * before: a command that sat pending while later appends skipped it does not
- * hold their rows. The receiver's hand-over mark is that read's (it never
- * runs ahead of what the host was handed). Never throws (falls back to
+ * hold their rows. A receiver sent the rows has its hand-over mark moved to
+ * last here, as a read would move it. Never throws (falls back to
  * fanOutLogApply).
  */
 export async function fanOutFresh(volumeId: string, orgId: string, writerMountId: string, from: number, last: number,
@@ -798,7 +798,22 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
                        ELSE '{}'::jsonb END,
                'pending', ${policy.visibilityTimeoutS}::int, ${policy.maxAttempts}::int
           FROM go
-        RETURNING host_id)
+        RETURNING host_id),
+      -- Handed over: the hand-over mark of each receiver whose command
+      -- carries the rows moves to last, as a log read's would (before the
+      -- host has them). Left behind, a copy the guest removes was not one
+      -- its commit could take out of head (commits.ts givenRemovedCopies):
+      -- the host reads after the carried rows, and that read is empty.
+      mk AS (
+        UPDATE volume_mounts m SET drive_log_read_seq = ${last}::bigint FROM go
+         WHERE go.inl AND NOT go.replica AND m.id = go.id
+           AND (m.drive_log_read_seq IS NULL OR m.drive_log_read_seq < ${last}::bigint)
+        RETURNING 1),
+      rk AS (
+        UPDATE volume_node_replicas r SET drive_log_read_seq = ${last}::bigint FROM go
+         WHERE go.inl AND go.replica AND r.id = go.id AND r.closed_at IS NULL AND r.epoch = go.epoch
+           AND (r.drive_log_read_seq IS NULL OR r.drive_log_read_seq < ${last}::bigint)
+        RETURNING 1)
       SELECT host_id FROM ins
     `) as Array<{ host_id: string }>;
     for (const h of new Set(rows.map((x) => x.host_id))) wakeHost(h);
@@ -1084,8 +1099,11 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   const last = page.length ? Number(page[page.length - 1].seq) : after;
   // Recorded before the host has the page: a version the log hands this
   // mount is one it may remove a copy of before head has it (commits.ts
-  // givenRemovedCopies).
+  // givenRemovedCopies). An empty page says the host holds every row up to
+  // after (a command carried the last of them): the mark goes to the
+  // volume's newest row, which is at or before after.
   if (page.length) await recordLogHanded(mountId, last);
+  else if (after > 0) await recordLogHanded(mountId, Math.min(after, await maxSeq(volumeId)));
   const entries = page.filter(served).map(logEntryOut);
   return ok({ entries, last, more });
 }
