@@ -1079,7 +1079,21 @@ export function volUnflushedList(raw: unknown[]): Array<Record<string, unknown>>
 // ── command completion ────────────────────────────────────────────────────
 
 /** Ops that run inside the agent process and cannot outlive it. */
-const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage'];
+const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage', 'volume.unmount'];
+
+/**
+ * How many times a detach whose agent died under it is sent again. Each one is
+ * a whole detach from the top (volCmdUnmount is idempotent: a guest path
+ * already unmounted, a disk already removed or a mount the daemon no longer
+ * holds all go through), so one is the normal case; the cap only stops a host
+ * whose agent dies on every detach from looping. Past it the mount goes back
+ * to mounted with the detach's error (gc.ts settleStuckMountCommands).
+ */
+export const DETACH_RESUMES_MAX = 3;
+/** The host's code for a detach that could not reach its volume daemon and changed nothing (vol_attach.go). */
+export const DETACH_DAEMON_UNAVAILABLE = 'volume_unavailable';
+/** How long a detach the daemon could not take waits before it is sent again. Overridable for tests only. */
+const detachResendDelayMs = () => Number(process.env.PT_DETACH_RESEND_DELAY_MS) || 5_000;
 export const AGENT_RESTARTED = 'host agent restarted while this was running';
 
 /**
@@ -1132,10 +1146,53 @@ export async function afterVolCommandsDiedWithAgent(hostId: string, dead: Array<
       if (c.op === 'volume.gateway.merge') await onMergeCommandFailed(c.id, AGENT_RESTARTED, { retryable: true, code: 'unavailable' });
       else if (c.op === 'volume.sync' && typeof p.mountId === 'string') await scheduleMountSync(p.mountId);
       else if (c.op === 'volume.gateway.subimage' && typeof p.volumeId === 'string') notifyVol(subimageKey(p.volumeId));
+      else if (c.op === 'volume.unmount' && typeof p.mountId === 'string') await resumeDetach(hostId, c.id, p);
     } catch (e: any) {
       console.warn(`[hosts] ${c.op} ${c.id} died with the agent on ${hostId}: ${e?.message ?? e}`);
     }
   }
+}
+
+/**
+ * A detach the host agent died in the middle of: send it again, to the agent
+ * that replaced it, under a new command the mount row names.
+ *
+ * Rig 2026-11-02 (vvsmall, allen-metal): the agent restarted 2 min into a
+ * volume.unmount. The restarted agent gave the claim back failed, the mount
+ * stayed 'unmounting' until settleStuckMountCommands put it back to mounted
+ * with "the detach did not finish; detach again", and every attach of the same
+ * volume at the same path answered 503 "could not be attached; retry" until
+ * someone detached it by hand. The vold daemon had reopened the mount, so the
+ * device was still in the guest: the only thing missing was the detach.
+ *
+ * Only while the row still waits on THAT command, on the host it ran on, and
+ * its sandbox still runs there: a stop or delete ends its mounts itself, and a
+ * newer detach or a late report owns the row.
+ */
+async function resumeDetach(hostId: string, deadCmdId: string, p: Record<string, unknown>): Promise<void> {
+  const mountId = p.mountId as string;
+  const resumes = Number(p.detachResumes ?? 0);
+  if (!Number.isFinite(resumes) || resumes >= DETACH_RESUMES_MAX) {
+    console.warn(`[vol] detach of ${mountId} died with the agent on ${hostId} ${resumes} time(s); not sent again`);
+    return;
+  }
+  const sent = await db.transaction(async (tx: any) => {
+    const [m] = await tx.select({ sandboxId: volumeMounts.sandboxId }).from(volumeMounts).where(and(
+      eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, 'unmounting'),
+      eq(volumeMounts.commandId, deadCmdId), eq(volumeMounts.hostId, hostId))).limit(1).for('update');
+    if (!m) return null;
+    const [sbx] = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
+      eq(sandboxes.id, m.sandboxId), eq(sandboxes.hostId, hostId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).limit(1);
+    if (!sbx) return null;
+    const id = await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: 'volume.unmount',
+      payload: { ...p, detachResumes: resumes + 1 } } as any, tx);
+    await tx.update(volumeMounts).set({ commandId: id, updatedAt: new Date() }).where(eq(volumeMounts.id, mountId));
+    return id;
+  });
+  if (!sent) return;
+  wakeHost(hostId);
+  notifyVol(mountKey(mountId));
+  console.warn(`[vol] detach of ${mountId} died with the agent on ${hostId} (${deadCmdId}); sent again as ${sent}`);
 }
 
 type Cmd ={ id: string; op: string; hostId: string; sandboxId: string | null; payload: unknown };
@@ -1260,6 +1317,18 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         if (body.status === 'done') {
           await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: now, updatedAt: now, dirtyBytes: 0 })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+        } else if (r.code === DETACH_DAEMON_UNAVAILABLE) {
+          // The host could not reach its volume daemon before it touched the
+          // guest or the device (one still coming back after a restart): the
+          // mount is attached and unchanged, not unflushed. It stays
+          // 'unmounting' on this command and the detach is sent again once the
+          // daemon has had a moment, under the same cap as a resend after an
+          // agent restart.
+          const deadId = cmd.id, payload = { ...p };
+          setTimeout(() => {
+            resumeDetach(cmd.hostId, deadId, payload).catch((e: any) =>
+              console.warn(`[vol] resend of detach ${deadId}: ${e?.message ?? e}`));
+          }, detachResendDelayMs()).unref?.();
         } else if (r.code === 'commit_failed') {
           // commandId remembers that a DETACH left it unflushed: once it drains,
           // the mount ends instead of parking (mounts.ts detachRequested).

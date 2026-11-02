@@ -317,6 +317,8 @@ type Mount struct {
 	// epoch it takes; it must not schedule the next commit.
 	freezing atomic.Bool
 	lastThaw atomic.Int64 // unix nanos
+	// superRef is the committed superblock onlyThawNoise compares with.
+	superRef atomic.Pointer[superRef]
 	caps     atomic.Pointer[[]string]
 	lastErr  atomic.Pointer[string]
 	// lastAlert throttles this mount's unflushed alert (unix nanos).
@@ -550,7 +552,7 @@ func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),
 		Device: m.device,
 		// A faulted mount's epoch files are not read again (notePanic).
-		Clean: !m.faulted.Load() && len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active)),
+		Clean: !m.faulted.Load() && len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || m.onlyThawNoise()),
 	}
 	if e := m.lastErr.Load(); e != nil {
 		s.LastError = *e
