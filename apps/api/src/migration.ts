@@ -388,6 +388,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // Only a stopped move whose start the caller makes: a running migration
   // starts the box itself and waits for it before Step 5 releases the source.
   const keepSource = opts.keepSourceUntilRunning === true && !(startedRunning && !opts.keepStopped);
+  // The row's relocation origin before the flip, which a rollback restores.
+  let prevOrigin: string | null = null;
   // Hoisted out of the try below so the post-migration summary log can read them.
   let fastPathOk = false;
   let fetchMs = 0;
@@ -712,10 +714,11 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // either the tombstone is visible here and the row stays on the source, where
   // the delete went, or the delete runs after this commit and goes to the target.
   await db.transaction(async (tx) => {
-    const [locked] = await tx.select({ hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt })
+    const [locked] = await tx.select({ hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt, origin: sandboxes.relocationOriginHostId })
       .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1).for('update');
     if (locked?.deletedAt) throw new MigrationAbortedByDelete(sandboxId);
     if (!locked || locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
+    prevOrigin = locked.origin ?? null;
     await tx.update(sandboxes).set({
       hostId: tgt.id,
       ...(keepSource ? { relocationOriginHostId: sql`COALESCE(${sandboxes.relocationOriginHostId}, ${src.id})` } : {}),
@@ -811,7 +814,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // Each rollback write is guarded too: a delete can also land DURING it.
     if (flipped) {
       await db.transaction(async (tx) => {
-        await tx.update(sandboxes).set({ hostId: src.id, ...(keepSource ? { relocationOriginHostId: null } : {}) }).where(live);
+        // Back as it was before the flip, an earlier move's origin included.
+        await tx.update(sandboxes).set({ hostId: src.id, ...(keepSource ? { relocationOriginHostId: prevOrigin } : {}) }).where(live);
       }).catch(() => {});
       console.warn(`[migrate] ${sandboxId}: rolled host_id back to source ${src.id} after failure: ${(e as any)?.message}`);
     }

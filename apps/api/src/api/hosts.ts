@@ -3544,6 +3544,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let webhookSbxRow: { orgId: string } | undefined;
     let duplicateRace = false;
     let sandboxStateUpdatePlacementOwned = false;
+    // A relocation origin this completion's running transition released (relocationOrigin.ts).
+    let releasedOrigin: { sandboxId: string; origin: string; token: string } | null = null;
     let sandboxStateUpdateCausallyOwned = false;
     // Set inside the transaction, read after it: the committed transition (for
     // the waiters' event) and the row the completion locked (for the audit).
@@ -3840,6 +3842,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // it. A host that does not say (an older agent) leaves no record, which
         // reads as unknown: never as disk-only, and never as an earlier stop's.
         if (u.state === 'stopped' && origCmd?.op === 'sandbox.stop') {
+          // The CPU this stop's memory image was taken on: what a memory resume
+          // elsewhere is placed by (cpuFeatures.ts), whatever this host reports
+          // after a later kernel upgrade.
+          upd.stopCpuFeatures = sql`(SELECT metadata->'cpuFeatures' FROM ${hosts} WHERE id = ${hostId})`;
+          upd.stopKernelRelease = sql`(SELECT metadata->>'kernelRelease' FROM ${hosts} WHERE id = ${hostId})`;
           stopMemorySaved = stopMemorySavedFromResult(body.result);
           const meta = upd.metadata ?? sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb)`;
           upd.metadata = stopMemorySaved === null
@@ -3856,6 +3863,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // upload for that stop lands later. A crash converged to stopped /
         // failed-start then falls back to the stopped_at time fence, as before.
         if (u.state === 'running') upd.snapRefsCaptureToken = sql`'ran:' || ${sandboxes.snapCaptureToken}`;
+        // Running anywhere, by any op (a start, a resize boot, a restore), ends a
+        // relocation's claim on the host it left: that copy is released after
+        // the commit (relocationOrigin.ts). So does the box going away.
+        if (u.state === 'running' && lockedSandbox?.relocationOriginHostId) {
+          upd.relocationOriginHostId = null;
+          if (lockedSandbox.relocationOriginHostId !== hostId) {
+            releasedOrigin = { sandboxId: u.sandboxId, origin: lockedSandbox.relocationOriginHostId, token: lockedSandbox.snapCaptureToken ?? '' };
+          }
+        }
+        if ((u.state === 'deleted' || u.state === 'archived') && lockedSandbox?.relocationOriginHostId) upd.relocationOriginHostId = null;
         // error_message describes the latest failed transition, not permanent
         // sandbox identity. In particular /start uses a preserved duplicate-IP
         // refusal to avoid the same host on the next retry; once a start works,
@@ -4290,10 +4307,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // A memory resume re-placed from another host (relocationOrigin.ts): running
     // here releases the copy the origin kept; failing here puts the box back on
     // the origin, stopped, with its memory image.
+    // (Assigned inside the transaction callback, which narrowing cannot see.)
+    const released = releasedOrigin as { sandboxId: string; origin: string; token: string } | null;
+    if (released) {
+      const { cleanupOriginCopy } = await import('../relocationOrigin');
+      await cleanupOriginCopy(released.sandboxId, hostId, released.origin, released.token);
+    }
     if (origCmd?.op === 'sandbox.start' && origCmd.sandboxId && sandboxStateUpdateCausallyOwned
-        && body.sandboxStateUpdate?.sandboxId === origCmd.sandboxId) {
-      const { settleRelocationOrigin } = await import('../relocationOrigin');
-      await settleRelocationOrigin(origCmd.sandboxId, hostId, body.sandboxStateUpdate.state,
+        && body.sandboxStateUpdate?.sandboxId === origCmd.sandboxId && body.sandboxStateUpdate.state === 'failed-start') {
+      const { returnToRelocationOrigin } = await import('../relocationOrigin');
+      await returnToRelocationOrigin(origCmd.sandboxId, hostId,
         body.sandboxStateUpdate.errorMessage ?? body.errorMessage ?? null)
         .catch((e: any) => console.warn(`[hosts] relocation origin of ${origCmd.sandboxId}: ${e?.message ?? e}`));
     }

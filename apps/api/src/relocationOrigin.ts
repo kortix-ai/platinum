@@ -20,15 +20,30 @@
 //   - the origin keeps the sandbox's directory (api/hosts.ts keepableJailDirs);
 //   - a start that fails on the new host puts the box back on the origin,
 //     stopped, with its memory image, so the next start resumes it there (or
-//     re-places it onto a host that can restore it). Nothing is cold-booted: a
-//     cold boot runs the disk on, and the memory image could never be used again;
-//   - the new host reporting the box running ends it: the origin's copy is
-//     released (delete_dir, fenced on the capture it holds, and the keep-set no
-//     longer names it).
+//     re-places it onto a host that can restore it). Only an origin that is
+//     ready, heartbeating and not cordoned; otherwise the box is left stopped
+//     where it is and the next start re-places it from its S3 stop-snap.
+//     Nothing is cold-booted: a cold boot runs the disk on, and the memory
+//     image could never be used again;
+//   - the box running anywhere ends it (api/hosts.ts clears it in the same
+//     write as the running transition, whatever op got it there; a delete or
+//     archive clears it too), and the origin's copy is released: delete_dir,
+//     fenced on the capture it holds, and the keep-set no longer names it.
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { sandboxes } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
+
+/** Release the copy `origin` kept: the same guarded cleanup a migration sends its source. */
+export async function cleanupOriginCopy(sandboxId: string, runningHostId: string, origin: string, token: string): Promise<void> {
+  if (origin === runningHostId) return;
+  // Skipped there if the directory holds a later capture than the one this box left with.
+  await enqueueHostCommand({
+    hostId: origin, sandboxId, op: 'sandbox.delete_dir',
+    payload: { sandboxId, notAfterMs: Date.now(), expectedCaptureToken: token },
+  }).catch((e: any) => console.warn(`[relocation] ${sandboxId}: cleanup on ${origin} not queued (${e?.message ?? e}); the heartbeat reaper collects it`));
+  console.log(`[relocation] ${sandboxId}: running on ${runningHostId}; released the copy kept on ${origin}`);
+}
 
 /**
  * The box runs on `hostId`: release the copy the host it came from kept. A
@@ -44,15 +59,8 @@ export async function releaseRelocationOrigin(sandboxId: string, hostId: string)
      WHERE s.id = ${sandboxId} AND s.host_id = ${hostId} AND s.state = 'running'
     RETURNING o.origin AS origin, o.token AS token`) as unknown as Array<{ origin: string; token: string | null }>;
   const r = rows[0];
-  if (!r) return null;
-  if (r.origin === hostId) return null;
-  // Same guarded cleanup a migration sends its source: skipped there if the
-  // directory holds a later capture than the one this box left with.
-  await enqueueHostCommand({
-    hostId: r.origin, sandboxId, op: 'sandbox.delete_dir',
-    payload: { sandboxId, notAfterMs: Date.now(), expectedCaptureToken: r.token ?? '' },
-  }).catch((e: any) => console.warn(`[relocation] ${sandboxId}: cleanup on ${r.origin} not queued (${e?.message ?? e}); the heartbeat reaper collects it`));
-  console.log(`[relocation] ${sandboxId}: running on ${hostId}; released the copy kept on ${r.origin}`);
+  if (!r || r.origin === hostId) return null;
+  await cleanupOriginCopy(sandboxId, hostId, r.origin, r.token ?? '');
   return r.origin;
 }
 
@@ -64,17 +72,33 @@ export async function releaseRelocationOrigin(sandboxId: string, hostId: string)
 export async function returnToRelocationOrigin(sandboxId: string, hostId: string, why: string | null): Promise<string | null> {
   const note = `the resume on ${hostId} failed (${(why ?? 'no detail').slice(0, 300)}); `
     + 'back on the host it was stopped on, with its memory image: start it again';
+  const noteHere = `the resume on ${hostId} failed (${(why ?? 'no detail').slice(0, 300)}); `
+    + 'start it again to place it on a host that can restore its memory image';
+  // An origin that is down, silent or cordoned would only bounce the next start
+  // again: then the box stays where it is, stopped, and the next start
+  // re-places it from its S3 stop-snap like any box on a host that refused it.
   const rows = await db.execute(sql`
     WITH o AS (
-      SELECT relocation_origin_host_id AS origin FROM ${sandboxes}
-       WHERE id = ${sandboxId} AND relocation_origin_host_id IS NOT NULL FOR UPDATE)
+      SELECT s.relocation_origin_host_id AS origin,
+             EXISTS (SELECT 1 FROM hosts h WHERE h.id = s.relocation_origin_host_id AND h.state = 'ready'
+                       AND h.last_heartbeat > now() - interval '60 seconds'
+                       AND COALESCE(h.metadata->>'cordoned', '') <> 'true') AS usable
+        FROM ${sandboxes} s
+       WHERE s.id = ${sandboxId} AND s.relocation_origin_host_id IS NOT NULL FOR UPDATE OF s)
     UPDATE ${sandboxes} s
-       SET host_id = o.origin, relocation_origin_host_id = NULL, state = 'stopped', error_message = ${note}
+       SET host_id = CASE WHEN o.usable THEN o.origin ELSE s.host_id END,
+           relocation_origin_host_id = NULL, state = 'stopped',
+           error_message = CASE WHEN o.usable THEN ${note} ELSE ${noteHere} END
       FROM o
      WHERE s.id = ${sandboxId} AND s.host_id = ${hostId} AND o.origin <> ${hostId}
        AND s.deleted_at IS NULL AND s.state IN ('failed-start', 'stopped')
-       AND EXISTS (SELECT 1 FROM hosts h WHERE h.id = o.origin)
-    RETURNING o.origin AS origin`) as unknown as Array<{ origin: string }>;
+    RETURNING o.origin AS origin, o.usable AS usable`) as unknown as Array<{ origin: string; usable: boolean }>;
+  if (rows[0] && !rows[0].usable) {
+    const { invalidateSbx } = await import('./api/sandboxes');
+    invalidateSbx(sandboxId);
+    console.warn(`[relocation] ${sandboxId}: start failed on ${hostId} (${why ?? 'no detail'}); origin ${rows[0].origin} is not ready, left stopped here for the next start to re-place`);
+    return null;
+  }
   const origin = rows[0]?.origin ?? null;
   if (!origin) return null;
   const { invalidateSbx } = await import('./api/sandboxes');
@@ -87,10 +111,4 @@ export async function returnToRelocationOrigin(sandboxId: string, hostId: string
   });
   console.warn(`[relocation] ${sandboxId}: start failed on ${hostId} (${why ?? 'no detail'}); back on ${origin}, stopped, memory image kept`);
   return origin;
-}
-
-/** The completion of a sandbox.start on `hostId`: whichever of the two applies. */
-export async function settleRelocationOrigin(sandboxId: string, hostId: string, state: string | undefined, why: string | null): Promise<void> {
-  if (state === 'running') await releaseRelocationOrigin(sandboxId, hostId);
-  else if (state === 'failed-start') await returnToRelocationOrigin(sandboxId, hostId, why);
 }

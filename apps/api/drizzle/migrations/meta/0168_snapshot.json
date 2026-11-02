@@ -1,5 +1,5 @@
 {
-  "id": "9d5ac3b0-3867-4e4d-8bfc-5d1f85f4e477",
+  "id": "0db71e5e-5af2-4b6f-af25-7592b775a9f5",
   "prevId": "6257bae7-6667-490b-93be-7cb7d56eb2ae",
   "version": "7",
   "dialect": "postgresql",
@@ -13488,6 +13488,18 @@
         },
         "relocation_origin_host_id": {
           "name": "relocation_origin_host_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "stop_cpu_features": {
+          "name": "stop_cpu_features",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "stop_kernel_release": {
+          "name": "stop_kernel_release",
           "type": "text",
           "primaryKey": false,
           "notNull": false

@@ -22,6 +22,7 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { newCommitId, newMountId, newVolumeId } from '../vol/paths';
 import { sandboxesRoute } from './sandboxes';
 import { hostsRoute, keepableJailDirs } from './hosts';
 
@@ -30,6 +31,7 @@ let ORG = '', TPL = '';
 let seq = 0;
 const hostIds: string[] = [];
 const sbxIds: string[] = [];
+const volIds: string[] = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
@@ -49,7 +51,7 @@ const family = () => `reloc-origin-${process.pid}-${Date.now().toString(36)}-${s
 const OLD_KERNEL = { '0x1.0.ecx': 0xf6d83203, '0x7.0.eax': 1, '0x7.0.ebx': 0xf1bf07ab, '0x80000001.0.ecx': 0x75c237ff };
 const NEW_KERNEL = { ...OLD_KERNEL, '0x7.0.ebx': 0xf1bb07ab };
 
-async function host(fam: string, o: { full?: boolean; cpuFeatures?: Record<string, number>; kernel?: string } = {}): Promise<string> {
+async function host(fam: string, o: { full?: boolean; cpuFeatures?: Record<string, number>; kernel?: string; volFp?: string } = {}): Promise<string> {
   const id = await makeHost(pg!, { state: 'ready' });
   hostIds.push(id);
   await pg!`
@@ -57,6 +59,7 @@ async function host(fam: string, o: { full?: boolean; cpuFeatures?: Record<strin
       state = 'ready', cpu_total = ${o.full ? 1 : 64}, ram_total_mb = 262144, disk_total_gb = 2000, gpu_total = 0,
       cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
       family = ${fam}, region = 'test-dc', secret_policy_v = 0, proxy_reachable = true, last_heartbeat = now(),
+      vol_v = ${o.volFp ? 1 : 0}, vol_config_fingerprint = ${o.volFp ?? null},
       metadata = jsonb_build_object(
         'cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true, 'runnerKinds', jsonb_build_array('microvm', 'isolate'),
         'diskUsage', jsonb_build_object('fsTotalBytes', 10000000000000, 'fsAvailBytes', 9000000000000)
@@ -100,7 +103,7 @@ function fakeFetch(hostId: string) {
 }
 
 const row = async (id: string) => (await pg!`
-  SELECT state, host_id, relocation_origin_host_id AS origin, error_message, snap_refs_mem_key
+  SELECT state, host_id, relocation_origin_host_id AS origin, error_message, snap_refs_mem_key, stop_cpu_features, stop_kernel_release
     FROM sandboxes WHERE id = ${id}`)[0] as any;
 const ops = async (hostId: string) =>
   (await pg!`SELECT op FROM host_commands WHERE host_id = ${hostId} ORDER BY created_at`).map((r: any) => r.op as string);
@@ -131,6 +134,11 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
+  for (const v of volIds) {
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volumes WHERE id = ${v}`;
+  }
   for (const id of sbxIds) await pg`DELETE FROM host_commands WHERE sandbox_id = ${id}`;
   for (const id of sbxIds) {
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
@@ -289,5 +297,130 @@ describe('a relocated memory resume lands only where the kernel offers what the 
     expect((await beat({ cpuFeatures: { '0x7.0.ebx': -1 } })).status).toBe(200);
     [md] = await pg!`SELECT metadata FROM hosts WHERE id = ${h}`;
     expect(md!.metadata.cpuFeatures).toEqual(NEW_KERNEL);
+  });
+});
+
+describe('the incident case and its edges', () => {
+  const volFp = (fam: string) => Bun.hash(fam).toString(16).padStart(16, '0').repeat(4).slice(0, 64);
+  /** A private volume mount parked clean after the box's stop, which lets the box relocate. */
+  async function parkedMount(src: string, id: string, fp: string): Promise<string> {
+    const v = newVolumeId();
+    volIds.push(v);
+    await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, commit_seq, storage_config_fingerprint)
+              VALUES (${v}, ${ORG}, ${v.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, 1, ${fp})`;
+    const c1 = newCommitId();
+    await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, merged_from, author_kind, image_sha, index_sha, size_bytes, s3_written)
+              VALUES (${c1}, ${v}, ${ORG}, 1, true, 'init', ${pg!.json([])}, 'system', ${'a'.repeat(64)}, ${'e'.repeat(64)}, 1, true)`;
+    await pg!`UPDATE volumes SET head_commit_id = ${c1} WHERE id = ${v}`;
+    const mid = newMountId();
+    await pg!`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, read_only, generation, mounted_commit_id, state, dirty_bytes, updated_at)
+              VALUES (${mid}, ${v}, ${ORG}, ${id}, ${src}, '/data', false, 1, ${c1}, 'parked', 0, now() - interval '2 minutes')`;
+    await pg!`UPDATE hosts SET last_heartbeat = now(), metadata = metadata || jsonb_build_object('volUnflushed', '[]'::jsonb) WHERE id = ${src}`;
+    return mid;
+  }
+
+  // Rig 2026-11-02: a box WITH A VOLUME, stopped on a full host, re-placed for its
+  // start, the restore refused on the target. It comes back to its origin with its
+  // memory image, and its next start there (room made) resumes it with the volume.
+  dbTest('THE INCIDENT: a box with a volume mount comes back to its origin and starts there with its volume', async () => {
+    const fam = family();
+    const fp = volFp(fam);
+    const src = await host(fam, { full: true, volFp: fp });
+    const tgt = await host(fam, { volFp: fp });
+    const id = await stopped(src);
+    const mid = await parkedMount(src, id, fp);
+    await relocate(src, tgt);
+    // (relocate() made a box of its own; this case drives `id`.)
+    const finish = fakeFetch(tgt);
+    try {
+      const res = await start(id);
+      expect(res.status, await res.clone().text()).toBe(200);
+    } finally { await finish(); }
+    expect(await row(id)).toMatchObject({ host_id: tgt, origin: src });
+    await completeStart(tgt, id, false);
+    expect(await row(id)).toMatchObject({ host_id: src, state: 'stopped', origin: null });
+    expect(await keepableJailDirs([id], src)).toContain(id);
+    // Room on the origin again: the next start resumes there, the mount with it.
+    await pg!`UPDATE hosts SET cpu_total = 64 WHERE id = ${src}`;
+    const again = await start(id);
+    expect(again.status, await again.clone().text()).toBe(200);
+    expect(await row(id)).toMatchObject({ host_id: src, state: 'starting' });
+    const [cmd] = await pg!`SELECT payload->'volMounts' AS vm FROM host_commands WHERE host_id = ${src} AND sandbox_id = ${id} AND op = 'sandbox.start'`;
+    expect(((cmd as any)?.vm ?? []).map((m: any) => m.mountId ?? m.mount_id ?? m.id)).toContain(mid);
+    expect((await pg!`SELECT host_id FROM volume_mounts WHERE id = ${mid}`)[0]).toMatchObject({ host_id: src });
+  });
+
+  dbTest('an origin that is not ready is not returned to: the box stays stopped where it failed', async () => {
+    const fam = family();
+    const src = await host(fam, { full: true });
+    const tgt = await host(fam);
+    const id = await relocate(src, tgt);
+    await pg!`UPDATE hosts SET metadata = metadata || '{"cordoned":"true"}'::jsonb WHERE id = ${src}`;
+    await completeStart(tgt, id, false);
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'stopped', origin: null });
+    expect(await keepableJailDirs([id], src)).not.toContain(id);
+  });
+
+  dbTest('a stop records the CPU it ran on, and placement goes by that record, not the host\'s later report', async () => {
+    const fam = family();
+    const src = await host(fam, { cpuFeatures: OLD_KERNEL, kernel: '6.8.0-88-generic' });
+    const id = await stopped(src);
+    await pg!`UPDATE sandboxes SET state = 'stopping' WHERE id = ${id}`;
+    const [{ id: stopCmd }] = await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, picked_at, acked_at)
+      VALUES (${`cmd_relstop_${id}`}, ${src}, ${id}, 'sandbox.stop', ${pg!.json({ sandboxId: id })}, 'in_progress', now(), now()) RETURNING id`;
+    const res = await app.request(`/h/${src}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-test-host-id': src },
+      body: JSON.stringify({ commandId: stopCmd, status: 'done', sandboxStateUpdate: { sandboxId: id, state: 'stopped' } }),
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(await row(id)).toMatchObject({ state: 'stopped', stop_cpu_features: OLD_KERNEL, stop_kernel_release: '6.8.0-88-generic' });
+    // The source upgrades its kernel and is full; a peer on the new kernel lacks RDSEED.
+    await pg!`UPDATE hosts SET cpu_total = 1, metadata = metadata || ${pg!.json({ cpuFeatures: NEW_KERNEL, kernelRelease: '6.8.0-139-generic' })}::jsonb WHERE id = ${src}`;
+    const lacking = await host(fam, { cpuFeatures: NEW_KERNEL });
+    const r = await start(id);
+    expect(r.status).toBe(503);
+    expect(await ops(lacking)).toEqual([]);
+  });
+
+  dbTest('a box on a host that cannot restore its image leaves it, though that host has room', async () => {
+    const fam = family();
+    const lacking = await host(fam, { cpuFeatures: NEW_KERNEL });
+    const able = await host(fam, { cpuFeatures: OLD_KERNEL });
+    const id = await stopped(lacking);
+    await pg!`UPDATE sandboxes SET stop_cpu_features = ${pg!.json(OLD_KERNEL)} WHERE id = ${id}`;
+    const finish = fakeFetch(able);
+    try {
+      const res = await start(id);
+      expect(res.status, await res.clone().text()).toBe(200);
+    } finally { await finish(); }
+    expect(await row(id)).toMatchObject({ host_id: able, origin: lacking });
+    expect(await ops(lacking)).not.toContain('sandbox.start');
+  });
+
+  dbTest('running by any op releases the origin (a resize boot), and a delete clears it', async () => {
+    const fam = family();
+    const src = await host(fam, { full: true });
+    const tgt = await host(fam);
+    const id = await relocate(src, tgt);
+    const [{ id: rb }] = await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, picked_at, acked_at)
+      VALUES (${`cmd_relrb_${id}`}, ${tgt}, ${id}, 'sandbox.resize_boot', ${pg!.json({ sandboxId: id })}, 'in_progress', now(), now()) RETURNING id`;
+    const res = await app.request(`/h/${tgt}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-test-host-id': tgt },
+      body: JSON.stringify({ commandId: rb, status: 'done', sandboxStateUpdate: { sandboxId: id, state: 'running', internalIp: '10.42.9.98' } }),
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'running', origin: null });
+    expect(await ops(src)).toContain('sandbox.delete_dir');
+
+    const id2 = await relocate(src, tgt);
+    await pg!`UPDATE sandboxes SET state = 'stopping', deleted_at = now() WHERE id = ${id2}`;
+    const [{ id: del }] = await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, picked_at, acked_at)
+      VALUES (${`cmd_reldel_${id2}`}, ${tgt}, ${id2}, 'sandbox.delete', ${pg!.json({ sandboxId: id2 })}, 'in_progress', now(), now()) RETURNING id`;
+    const d = await app.request(`/h/${tgt}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-test-host-id': tgt },
+      body: JSON.stringify({ commandId: del, status: 'done', sandboxStateUpdate: { sandboxId: id2, state: 'deleted' } }),
+    });
+    expect(d.status, await d.clone().text()).toBe(200);
+    expect((await row(id2)).origin).toBeNull();
   });
 });

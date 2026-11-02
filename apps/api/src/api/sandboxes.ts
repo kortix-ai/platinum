@@ -75,7 +75,7 @@ import {
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { admitInflight, consumeInflight, releaseInflight } from '../spawnInflightGate';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
-import { cpuFeaturesGate, cpuFeaturesOf } from '../cpuFeatures';
+import { cpuFeaturesGate, cpuFeaturesMissing, cpuFeaturesOf, type CpuFeatures } from '../cpuFeatures';
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -1472,6 +1472,29 @@ async function joinOrRefuseStart(c: any, id: string, waitSince: number): Promise
     state: cur.state,
   }, 409);
 }
+
+/**
+ * The CPU features a box's memory image needs from its restore host
+ * (cpuFeatures.ts): what its last stop recorded from the host it ran on. A stop
+ * from before that record falls back to the current report of the host that
+ * took it: the relocation origin while one is set, else the row's host, whose
+ * metadata the caller usually has already.
+ */
+async function memoryImageCpuFeatures(
+  sbx: { hostId: string | null; stopCpuFeatures?: unknown; relocationOriginHostId?: string | null },
+  hostMetadata: unknown,
+): Promise<CpuFeatures | null> {
+  const stamped = cpuFeaturesOf({ cpuFeatures: sbx.stopCpuFeatures });
+  if (stamped) return stamped;
+  const origin = sbx.relocationOriginHostId && sbx.relocationOriginHostId !== sbx.hostId ? sbx.relocationOriginHostId : null;
+  if (!origin) return cpuFeaturesOf(hostMetadata);
+  const [h] = await db.select({ metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, origin)).limit(1);
+  return cpuFeaturesOf(h?.metadata);
+}
+
+/** True only when both sides are known and `hostMetadata`'s host lacks something the image needs. */
+const cannotRestoreOn = (image: CpuFeatures | null, hostMetadata: unknown) =>
+  (cpuFeaturesMissing(image, cpuFeaturesOf(hostMetadata))?.length ?? 0) > 0;
 
 /**
  * The claim one /start request holds: the state its atomic UPDATE wrote and a
@@ -7420,7 +7443,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               runtime: sbx.runtime,
               family: origHost?.family || null,
               // ...and every CPU feature that image was taken with (cpuFeatures.ts).
-              memoryImageCpuFeatures: cpuFeaturesOf(origHost?.metadata),
+              memoryImageCpuFeatures: await memoryImageCpuFeatures(sbx, origHost?.metadata),
               requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV, ...volNeeds,
               excludeHostIds: [sbx.hostId], requireS3Configured: true,
@@ -7552,6 +7575,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         && hostMeetsVol(origHost, volNeeds);
       const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const immutableRefs = hasCompleteImmutableResumeRefs(sbx);
+      // The CPU features the memory image needs (cpuFeatures.ts). A box left on
+      // a host that cannot offer them (a relocation's target that refused it
+      // while its origin was down, or this host after a kernel upgrade) leaves
+      // it the way a dead host's box does, rather than fail here again.
+      const imageCpu = await memoryImageCpuFeatures(sbx, origHost?.metadata);
+      const cpuIncompatibleHere = cannotRestoreOn(imageCpu, origHost?.metadata);
       // A wedged VMM on the source: the box must leave, like a dead host, and
       // only through a current, generation-bound stop-snap (wedgedSandbox.ts).
       const wedgedDecision = wedgedStartDecision({
@@ -7657,7 +7686,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           console.warn(`[start] ${id}: source host ${sbx.hostId} is full — re-placing from its S3 stop-snap`);
         }
       }
-      const mustRelocate = !origAlive || ipConflict || capacityRefused || wedged || awayFromFleet;
+      const mustRelocate = !origAlive || ipConflict || capacityRefused || wedged || awayFromFleet || cpuIncompatibleHere;
       if (mustRelocate && (!refsFresh || !immutableRefs)) {
         await dropStartClaim(id, claim);
         return c.json({
@@ -7685,7 +7714,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             family: origHost?.family || null,
             // ...and a host whose kernel offers every CPU feature the memory
             // image was taken with, or CH refuses the restore (cpuFeatures.ts).
-            memoryImageCpuFeatures: cpuFeaturesOf(origHost?.metadata),
+            memoryImageCpuFeatures: imageCpu,
             minSecretPolicyV, ...volNeeds,
             // Without this the scheduler is free to hand back the very host we
             // are re-placing AWAY FROM, and it does: the host still has the
@@ -7807,7 +7836,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             console.log(`[start] ${id}: node attachments rehomed onto ${sched.hostId}: ${JSON.stringify(rh)}`);
           }
           console.warn(`[start] ${id}: re-placed on ${sched.hostId} from its S3 stop-snap `
-            + `(${capacityRefused ? 'source host full' : wedged ? 'VMM wedged on source' : origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
+            + `(${capacityRefused ? 'source host full' : wedged ? 'VMM wedged on source' : cpuIncompatibleHere ? 'source host lacks a CPU feature the image needs' : origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
         } catch (e: any) {
           if (reservedTarget) {
             await releaseCapacity(reservedTarget, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
@@ -9157,7 +9186,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             runtime: sbx.runtime,
             family, minSecretPolicyV, ...volNeeds,
             // ...and every CPU feature that image was taken with (cpuFeatures.ts).
-            memoryImageCpuFeatures: cpuFeaturesOf(srcHostForFamily?.metadata),
+            memoryImageCpuFeatures: await memoryImageCpuFeatures(sbx, srcHostForFamily?.metadata),
             requiredVsockCid: sbx.vsockCid,
             ...poolPlacementOf(sbx),
             // The archived rootfs carries the template's guest-kernel modules.
@@ -9273,7 +9302,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           code: 'relocation_snapshot_unavailable', state: 'stopped',
         }, 503);
       }
+      // The CPU features the memory image needs from its restore host
+      // (cpuFeatures.ts): the same family is not enough across kernels, and a
+      // host that cannot offer them is no place to resume it either.
+      const srcCpuFeatures = await memoryImageCpuFeatures(sbx, srcHost?.metadata);
       const cantStartHere = ipConflict || sourceUnavailable
+        || cannotRestoreOn(srcCpuFeatures, srcHost?.metadata)
         // The admission rule reserveCapacity() applies to a resident /start, not
         // the raw totals: a host filled past its raw line under an alloc ratio > 1
         // can still take its own box back, and must not push it across hosts.
@@ -9292,9 +9326,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // a CH /restore failure. Empty source-family (legacy host pre-
         // taxonomy) → null, which the scheduler treats as no pin.
         const family = srcHost?.family || null;
-        // The CPU features the memory image needs from its restore host
-        // (cpuFeatures.ts): the same family is not enough across kernels.
-        const srcCpuFeatures = cpuFeaturesOf(srcHost?.metadata);
 
         // Phase 2 replica-aware scheduling: before falling into the
         // generic same-family scheduler, ask if any family peer already
