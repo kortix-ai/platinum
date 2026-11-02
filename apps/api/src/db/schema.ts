@@ -1583,6 +1583,20 @@ export const volumeCommits = pgTable('volume_commits', {
   kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),
 }));
 
+// Each commit's uploaded bytes (stats.uploadedBytes), one narrow row per commit
+// that uploaded any, written by a trigger on volume_commits (0166). The
+// stored-bytes measure sums a volume's uploads since its sweep
+// (vol/service.ts growthSinceSweep); read from volume_commits that is one wide
+// heap page per commit, here it is an index-only range.
+export const volumeCommitUploads = pgTable('volume_commit_uploads', {
+  commitId: text('commit_id').primaryKey().references(() => volumeCommits.id, { onDelete: 'cascade' }),
+  volumeId: text('volume_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  uploadedBytes: bigint('uploaded_bytes', { mode: 'number' }).notNull(),
+}, (t) => ({
+  volCreatedIdx: index('volume_commit_uploads_volume_created_idx').on(t.volumeId, t.createdAt, t.uploadedBytes),
+}));
+
 // Commit metadata the host sent inline with the commit (image.json, index.bin,
 // map segments, index and ino pages), held until the same bytes are in S3.
 // Readers fall back to it on an S3 miss (GET /internal/hosts/:id/vol/meta);
