@@ -16,23 +16,24 @@ import (
 // 2026-11-02, the retry's index bytes replaced the ones the control plane
 // had recorded, and every merge based on that commit failed with
 // "index.bin sha mismatch". So the submit is a point of no return: a try
-// that reached it is seen through, never cancelled by a handoff. (A retry
-// that adopts the commit's recorded index, #2522, is the backstop for a
-// process that dies there anyway.)
+// that reached it is waited for, within handoffSubmitWait, and cancelled
+// only past it (a control plane slow to answer). A retry that adopts the
+// commit's recorded index (#2522) is the backstop then, as for a process
+// that dies mid-submit.
 
 // HandoffDrain is how long a handoff lets the commit tries in flight finish
 // on their own. Past it, the ones not yet submitting are cancelled; the
-// submitting ones are waited for, up to handoffSubmitWait. A try still
-// running after that (a control plane that never answers) is cancelled with
-// the daemon, and handoffAbortWait bounds the wait for it. (Variables for
-// tests.)
+// submitting ones are waited for, up to handoffSubmitWait. Every try still
+// running after that is cancelled, submitting or not, with the daemon, and
+// handoffAbortWait bounds the wait for them. (Variables for tests.)
 //
-// handoffSubmitWait covers a submit stage: its retries end cpRetryBudget
-// after its first failure, plus the call in flight then (on jang the
-// slowest submit of a day took 100 s).
+// handoffSubmitWait covers a submit's answer (on jang over a day: p90
+// 11.7 s, p99 40 s). The rare slower one is cut and left to #2522's
+// adopting retry, so a roll, and the host's volume work that waits for the
+// next daemon, is not held for a submit's whole retry budget.
 var (
 	HandoffDrain      = 30 * time.Second
-	handoffSubmitWait = cpRetryBudget + 30*time.Second
+	handoffSubmitWait = 45 * time.Second
 	handoffAbortWait  = 10 * time.Second
 )
 
@@ -44,7 +45,7 @@ func HandoffWait() time.Duration {
 }
 
 // errHandoffCut is the cause a handoff cancels a try with.
-var errHandoffCut = errors.New("vold: cut short by a handoff before its submit")
+var errHandoffCut = errors.New("vold: cut short by a handoff")
 
 // HandingOff reports whether Handoff has begun.
 func (d *Daemon) HandingOff() bool { return d.handoff.Load() }
@@ -124,6 +125,23 @@ func (d *Daemon) cutTries() (cut, submitting int) {
 	return cut, submitting
 }
 
+// cancelTries cancels every try, submitting or not: the last resort, once
+// the submits had handoffSubmitWait. A flush's try runs on its RPC's
+// context, which the daemon's cancel does not reach.
+func (d *Daemon) cancelTries() {
+	d.triesMu.Lock()
+	defer d.triesMu.Unlock()
+	d.triesCut = true
+	for t := range d.tries {
+		t.mu.Lock()
+		t.cut = true
+		if t.cancel != nil {
+			t.cancel(errHandoffCut)
+		}
+		t.mu.Unlock()
+	}
+}
+
 // enterIndexReport admits a late index to its report stage (the root over
 // the commit's key, then the report), which a handoff waits for. Refused
 // once a handoff began.
@@ -193,6 +211,7 @@ func (d *Daemon) Handoff(drain time.Duration) {
 	}
 	if left > 0 {
 		log.Printf("[vold] handoff: %d still in flight after %s more; cancelling them (a submit that landed is adopted by the next daemon's retry)", left, handoffSubmitWait)
+		d.cancelTries()
 		d.cancel()
 		left = settle(time.Now().Add(handoffAbortWait))
 	}

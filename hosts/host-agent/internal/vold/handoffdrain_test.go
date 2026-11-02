@@ -494,3 +494,36 @@ func TestHandoffCutsAStopsFlushBeforeItsSubmit(t *testing.T) {
 		t.Fatalf("oldest frozen epoch %v, want %d kept for the next daemon", f, e.id)
 	}
 }
+
+// A submit not answered within handoffSubmitWait is cancelled after all: a
+// roll is not held for its whole retry budget. Its epoch stays frozen under
+// the id, and the next daemon's retry adopts what the control plane
+// recorded (#2522).
+func TestHandoffCancelsASubmitPastItsWait(t *testing.T) {
+	prev := handoffSubmitWait
+	handoffSubmitWait = 300 * time.Millisecond
+	t.Cleanup(func() { handoffSubmitWait = prev })
+	m, cp, e, done := submitHeld(t, func(m *Mount, _ *epoch) error {
+		_, err := m.AwaitFlushed(context.Background())
+		return err
+	})
+	t0 := time.Now()
+	m.d.Handoff(20 * time.Millisecond)
+	if el := time.Since(t0); el > 5*time.Second {
+		t.Fatalf("handoff took %s with a submit that never answers", el)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the unanswered submit succeeded")
+		}
+	default:
+		t.Fatal("the handoff returned with the submit still running")
+	}
+	if !cp.cancelled.Load() {
+		t.Fatal("the submit was not cancelled")
+	}
+	if f := m.oldestFrozen(); f != e {
+		t.Fatalf("oldest frozen epoch %v, want %d kept for the next daemon's retry", f, e.id)
+	}
+}

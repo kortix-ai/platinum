@@ -21,12 +21,14 @@ import (
 func inDaemonWindow(t *testing.T, wait time.Duration) {
 	t.Helper()
 	setVoldClient(t, nil)
-	prevMax, prevRec := volClientWaitMax, volDaemonRecovering.Load()
-	volClientWaitMax = wait
+	prevStart, prevStop, prevMount, prevRec := volWaitStart, volWaitStop, volWaitMount, volDaemonRecovering.Load()
+	volWaitStart, volWaitStop, volWaitMount = wait, wait, wait
 	volDaemonRecovering.Store(true)
+	volWaitsReset()
 	t.Cleanup(func() {
-		volClientWaitMax = prevMax
+		volWaitStart, volWaitStop, volWaitMount = prevStart, prevStop, prevMount
 		volDaemonRecovering.Store(prevRec)
+		volWaitsReset()
 	})
 }
 
@@ -155,10 +157,13 @@ func TestVolCloseAllWaitsOutAHandoff(t *testing.T) {
 	}
 }
 
-// Past the wait a stop reports what the daemon's state on disk holds for the
-// sandbox as unflushed, never "nothing to do".
-func TestVolCloseAllPastTheWaitReportsItsMountsUnflushed(t *testing.T) {
+// A stop whose daemon does not come back within its budget: its steps
+// (listing, final commit, hold, close) share the one budget, so together
+// they wait no longer than one of them, and it reports what the daemon's
+// state on disk holds for the sandbox unflushed, never "nothing to do".
+func TestVolStopPastItsBudgetReportsUnflushedWithinIt(t *testing.T) {
 	const sbx = "sbx_handoff_nodaemon"
+	const budget = 400 * time.Millisecond
 	prevRoot := dataRoot
 	dataRoot = t.TempDir()
 	t.Cleanup(func() { dataRoot = prevRoot })
@@ -171,16 +176,29 @@ func TestVolCloseAllPastTheWaitReportsItsMountsUnflushed(t *testing.T) {
 		t.Fatal(err)
 	}
 	reports := captureReports(t)
-	inDaemonWindow(t, 200*time.Millisecond)
+	inDaemonWindow(t, budget)
 	volNoteSandbox(sbx)
+	t0 := time.Now()
+	if _, err := volSandboxMountsErr(sbx); !errors.Is(err, errVolUnavailable) {
+		t.Fatalf("listing = %v, want errVolUnavailable", err)
+	}
+	failed := volFinalCommit(sbx, false)
+	volHoldForTeardown(sbx)
 	got := volCloseAll(sbx, false)
+	el := time.Since(t0)
+	if el < budget-50*time.Millisecond {
+		t.Fatalf("the stop waited %s, less than its budget", el)
+	}
+	if el > budget+300*time.Millisecond {
+		t.Fatalf("the stop's steps waited %s in all: each took its own budget of %s", el, budget)
+	}
+	if !failed["vm_disk"] {
+		t.Fatalf("final commit failed = %v, want vm_disk", failed)
+	}
 	if len(got) != 1 || got[0].MountID != "vm_disk" || got[0].Generation != 4 {
 		t.Fatalf("unflushed = %+v, want vm_disk g4", got)
 	}
 	if r := reports()["vm_disk"]; r.State != "unflushed" || r.Generation != 4 {
 		t.Fatalf("vm_disk reported %+v, want unflushed", r)
-	}
-	if failed := volFinalCommit(sbx, false); !failed["vm_disk"] {
-		t.Fatalf("final commit failed = %v, want vm_disk", failed)
 	}
 }

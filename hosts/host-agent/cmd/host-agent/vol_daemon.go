@@ -724,6 +724,9 @@ func volSetClient(c *vold.Client) {
 	volClientMu.Lock()
 	volClientV = c
 	volClientMu.Unlock()
+	if c != nil {
+		volWaitsReset()
+	}
 	volReplicaOK.Store(c != nil && volProbeReplicas(c))
 	volCapable.Store(c != nil && volCapabilityOK())
 }
@@ -937,33 +940,81 @@ func volAwaitHandoff(pid int) bool {
 // volumes); volume work waits for the daemon (volClientWait).
 func volAwaitingDaemon() bool { return volDaemonRecovering.Load() || volHandoffPid() > 0 }
 
-// volClientWaitMax bounds volClientWait: a handoff's whole wait, after which
-// the old daemon is killed as wedged and the next one starts (a variable for
-// tests).
-var volClientWaitMax = vold.HandoffWait() + time.Minute
+// The caps of a command's wait for the daemon (volClientWait), well inside
+// the control plane's deadlines for the commands (hostCommandPolicy.ts),
+// with room left for the work itself: a start's is 180 s + 4 s/GB (reaped,
+// it becomes failed-start), a stop's 45 s + 30 s/GiB + 120 s, a volume
+// call's 120 s (a mount opened later is an orphan). (Variables for tests.)
+var (
+	volWaitStart = 60 * time.Second
+	volWaitStop  = 60 * time.Second
+	volWaitMount = 45 * time.Second
+)
 
-// volClientWait is volClient for volume work of a sandbox: through a
-// handoff or a recovery it waits for the daemon (within volClientWaitMax and
-// ctx) instead of failing a start that only needed to be late, or skipping
-// a stop's freeze and flush. Outside such a window it never waits. Nil:
-// still no daemon, and the caller fails as for an unavailable one.
-func volClientWait(ctx context.Context) *vold.Client {
+// volWaits holds each sandbox's wait budget: the end of the wait its
+// command's first step began. Every later step of the command (a stop's
+// listing, freeze, final commit, hold and close) waits only for what is
+// left of it, so the steps together wait no longer than the first alone. A
+// budget is the command's while its steps follow one another
+// (volWaitReuse past its end); a new window (the client back) starts none.
+var volWaits struct {
+	mu sync.Mutex
+	m  map[string]time.Time
+}
+
+const volWaitReuse = 15 * time.Second
+
+// volWaitUntil is when a wait for key's command ends: the budget its first
+// wait opened (now + limit), or a fresh one. An empty key shares nothing.
+func volWaitUntil(key string, limit time.Duration) time.Time {
+	now := time.Now()
+	if key == "" {
+		return now.Add(limit)
+	}
+	volWaits.mu.Lock()
+	defer volWaits.mu.Unlock()
+	if u, ok := volWaits.m[key]; ok && now.Before(u.Add(volWaitReuse)) {
+		return u
+	}
+	if volWaits.m == nil {
+		volWaits.m = map[string]time.Time{}
+	}
+	u := now.Add(limit)
+	volWaits.m[key] = u
+	return u
+}
+
+// volWaitsReset drops every budget: a daemon serves again.
+func volWaitsReset() {
+	volWaits.mu.Lock()
+	volWaits.m = nil
+	volWaits.mu.Unlock()
+}
+
+// volClientWait is volClient for volume work of a sandbox's command (key:
+// the sandbox): through a handoff or a recovery it waits for the daemon,
+// within the command's budget (volWaitUntil, limit at most) and ctx,
+// instead of failing a start that only needed to be late, or skipping a
+// stop's freeze and flush. Outside such a window it never waits. Nil: still
+// no daemon, and the caller fails as for an unavailable one (a start
+// retryably, a stop reporting its mounts unflushed).
+func volClientWait(ctx context.Context, key string, limit time.Duration) *vold.Client {
 	c := volClient()
 	if c != nil || !volAwaitingDaemon() {
 		return c
 	}
-	ctx, cancel := context.WithTimeout(ctx, volClientWaitMax)
+	ctx, cancel := context.WithDeadline(ctx, volWaitUntil(key, limit))
 	defer cancel()
 	t := time.NewTicker(50 * time.Millisecond)
 	defer t.Stop()
 	for {
+		if c := volClient(); c != nil || !volAwaitingDaemon() {
+			return c
+		}
 		select {
 		case <-ctx.Done():
 			return volClient()
 		case <-t.C:
-		}
-		if c := volClient(); c != nil || !volAwaitingDaemon() {
-			return c
 		}
 	}
 }
