@@ -269,9 +269,24 @@ def effect_chart(doc):
     if not by:
         return ""
     unit, group = max(by.items(), key=lambda kv: len(kv[1]))   # a tie keeps the first unit seen
+    feature = doc.get("feature") or "this change"
+    # One metric per unit: one bar says little. Every pair then draws as after relative to its
+    # own before (the line is 100 %), so different units share one axis.
+    rel = [m for g in by.values() for m in g if m["before"] != 0]
+    if len(group) < 2 and len(rel) >= 2:
+        rel = rel[:6]
+        pct = [round(100 * m["after"] / m["before"], 1) for m in rel]
+        top = max(pct)
+        capped = top > RELATIVE_CAP
+        return chart(f"Effect: {feature}, after as % of before (line 100 %{f', bars capped at {RELATIVE_CAP} %' if capped else ''})",
+                     [_words(m.get("name"), 24) for m in rel], [min(v, RELATIVE_CAP) for v in pct], [100] * len(rel), y="% of before")
     group = group[:6]
-    return chart(f"Effect: {doc.get('feature') or 'this change'} in {unit} (bars after, line before)",
+    return chart(f"Effect: {feature} in {unit} (bars after, line before)",
                  [_words(m.get("name"), 24) for m in group], [m["after"] for m in group], [m["before"] for m in group], y=unit)
+
+
+# A 30x change would flatten every other bar; the table below the panel keeps the exact numbers.
+RELATIVE_CAP = 400
 
 
 def _words(s, limit):

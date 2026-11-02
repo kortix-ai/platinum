@@ -32,13 +32,18 @@ func TestVolLogApplyHoldBehindAStalledCommitDefers(t *testing.T) {
 	}
 }
 
-// A deferred run schedules its next one, backing off, at most
-// volLogRetryTries in a row; a run that ends undeferred stops them.
+// A deferred run schedules its next one, backing off; past
+// volLogRetryTries in a row it goes on at volLogRetrySlow, and past twice
+// that at volLogRetryRare, instead of giving up (the entries it kept would
+// wait for an append that may never come). A run that ends undeferred stops
+// them.
 func TestVolLogApplyDeferredRunFollowsUp(t *testing.T) {
-	prevRun, prevMin, prevTries := volLogRetryRun, volLogRetryMin, volLogRetryTries
+	prevRun, prevMin, prevTries, prevSlow, prevRare := volLogRetryRun, volLogRetryMin, volLogRetryTries, volLogRetrySlow, volLogRetryRare
 	ran := make(chan string, 16)
-	volLogRetryMin, volLogRetryTries = 10*time.Millisecond, 2
-	t.Cleanup(func() { volLogRetryRun, volLogRetryMin, volLogRetryTries = prevRun, prevMin, prevTries })
+	volLogRetryMin, volLogRetryTries, volLogRetrySlow, volLogRetryRare = 10*time.Millisecond, 2, 50*time.Millisecond, 150*time.Millisecond
+	t.Cleanup(func() {
+		volLogRetryRun, volLogRetryMin, volLogRetryTries, volLogRetrySlow, volLogRetryRare = prevRun, prevMin, prevTries, prevSlow, prevRare
+	})
 	volLogStallCP(t, 0, "")
 	volLogRetryRun = func(p json.RawMessage) { ran <- string(p) }
 	const mount = "vm_logfollow"
@@ -50,21 +55,32 @@ func TestVolLogApplyDeferredRunFollowsUp(t *testing.T) {
 			t.Fatalf("run = %v, %v; want deferred=cp_busy", res, err)
 		}
 	}
-	for i := 0; i < 2; i++ {
-		run()
+	follows := func(i int) time.Duration {
+		t0 := time.Now()
 		select {
 		case p := <-ran:
-			if p != string(payload) {
-				t.Fatalf("follow-up payload %s, want %s", p, payload)
+			if q, err := volParseApplyTarget("volume.logapply", json.RawMessage(p)); err != nil || q.SandboxID != "sbx_logfollow" || q.MountID != mount {
+				t.Fatalf("follow-up payload %s", p)
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatalf("no follow-up after deferral %d", i+1)
+			t.Fatalf("no follow-up after deferral %d", i)
+		}
+		return time.Since(t0)
+	}
+	for i := 1; i <= 6; i++ { // two within the tries, two past them, two past twice them
+		run()
+		d := follows(i)
+		switch {
+		case i > 4 && d < 120*time.Millisecond:
+			t.Fatalf("follow-up %d past twice volLogRetryTries after %s, want volLogRetryRare", i, d)
+		case i > 2 && i <= 4 && (d < 40*time.Millisecond || d >= 145*time.Millisecond):
+			t.Fatalf("follow-up %d past volLogRetryTries after %s, want volLogRetrySlow", i, d)
 		}
 	}
-	run() // the third in a row: no more follow-ups
+	volLogFollowUp(mount, nil, nil) // a run that ended undeferred
 	select {
 	case <-ran:
-		t.Fatal("a follow-up past volLogRetryTries")
+		t.Fatal("a follow-up after the mount's run went through")
 	case <-time.After(200 * time.Millisecond):
 	}
 	volLogRetryMu.Lock()

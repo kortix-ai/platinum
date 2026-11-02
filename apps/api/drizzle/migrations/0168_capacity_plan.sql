@@ -113,7 +113,7 @@ UPDATE app_config c
                                      OR NOT ('{"enterprise":1,"ultra":1}'::jsonb ? e.key)))
                   ), '{}'::jsonb) ELSE e.value END), '{}'::jsonb)
            FROM jsonb_each(c.value) e),
-       updated_by = 'migration-0167',
+       updated_by = 'migration-0168',
        updated_at = now()
  WHERE c.key IN ('limits.tiers', 'limits.org_overrides')
    AND jsonb_typeof(c.value) = 'object'

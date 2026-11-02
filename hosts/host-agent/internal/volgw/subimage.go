@@ -1,15 +1,19 @@
 package volgw
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -90,6 +94,10 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		var ae *Error
+		if errors.As(err, &ae) && ae.Code == "sub_path_too_large" {
+			return nil, err // a build of the same folder refuses it the same way
 		}
 		g.cfg.Logf("[perf] volgw subimage %s %s reuse-miss from=%s reason=%v", r.VolumeID, r.Commit.CommitID, r.From.Commit.CommitID, err)
 	}
@@ -293,7 +301,9 @@ func trimSub(p, sub string) string {
 // both commits: the derived image holds only the folder, its image.json and
 // index.bin name no commit (segments and pages are content addressed) and
 // its entries keep their source vids, so the earlier image is, byte for
-// byte, a valid derivation of the new commit. Any error means "build it".
+// byte, a valid derivation of the new commit. When the folder changed, the
+// earlier image takes just the difference (deltaSub). Any other error means
+// "build it".
 //
 // The earlier image's blocks stay rooted meanwhile: the control plane only
 // names one it used within the day and marks it used again as it enqueues,
@@ -334,12 +344,12 @@ func (g *Gateway) reuseSub(ctx context.Context, r SubImageReq, sub string, maxBy
 			return nil, errors.New("folder missing or not a directory")
 		}
 	}
-	same, pages, err := volimg.SubtreeSame(ctx, pIdx, hIdx, sub)
+	changes, pages, err := volimg.SubtreeDiff(ctx, pIdx, hIdx, sub)
 	if err != nil {
 		return nil, err
 	}
-	if !same {
-		return nil, fmt.Errorf("folder changed (pages=%d)", pages)
+	if len(changes) > 0 {
+		return g.deltaSub(ctx, r, sub, maxBytes, dir, changes, hIdx, t0)
 	}
 	compare := time.Since(t0)
 	from := volimg.SubDir(r.OrgID, r.VolumeID, f.Commit.CommitID, sub)
@@ -375,6 +385,213 @@ func (g *Gateway) reuseSub(ctx context.Context, r SubImageReq, sub string, maxBy
 	g.cfg.Logf("[perf] volgw subimage %s %s reuse from=%s compare=%dms pages=%d total=%dms",
 		r.VolumeID, r.Commit.CommitID, f.Commit.CommitID, compare.Milliseconds(), pages, time.Since(t0).Milliseconds())
 	return &SubImageResult{ImageSha: f.Sub.ImageSha, IndexSha: f.Sub.IndexSha, SizeBytes: d.SizeBytes, ContentBytes: f.Sub.ContentBytes}, nil
+}
+
+// deltaMaxShare: a delta derivation is used while the folder's changed
+// paths are at most this share of its entries; past it a build, which reads
+// each entry once and writes it into an empty image, costs no more.
+const deltaMaxShare = 2
+
+// deltaSub derives r's image from r.From's, as an incremental snapshot send
+// does: open the earlier derived image, apply only the paths that differ
+// under the folder between the two commits (changes, from SubtreeDiff), and
+// publish. Every path it writes is written exactly as a build writes it
+// (the entry's attributes, xattrs, vid and bytes from the new commit), and
+// every path it does not write is the same entry in both commits, so the
+// result serves the same tree as a build of r.Commit. Only the layout
+// differs (inode numbers, block placement, a directory's allocated size).
+//
+// A derivation per head move used to walk and copy the whole folder:
+// 0.2 s for a small one, 70-230 s for a large one, and a head that moves
+// every few seconds kept every sync of the folder waiting for an image
+// that was out of date before it was done. The difference of one head move
+// is a few files, whatever the folder's size.
+func (g *Gateway) deltaSub(ctx context.Context, r SubImageReq, sub string, maxBytes int64, dir string, changes []volimg.Change, srcIdx *volimg.Index, t0 time.Time) (*SubImageResult, error) {
+	f := r.From
+	fromRef := volimg.CommitRef{CommitID: f.Commit.CommitID, ImageSha: f.Sub.ImageSha, IndexSha: f.Sub.IndexSha, SizeBytes: f.Sub.SizeBytes, SubPath: sub}
+	st := g.cfg.Store
+	fIdx, err := volimg.LoadIndex(ctx, st, r.OrgID, r.VolumeID, fromRef)
+	if err != nil {
+		return nil, fmt.Errorf("earlier derived index: %w", err)
+	}
+	if n := uint64(len(changes)); n*deltaMaxShare > fIdx.Root.EntryCount {
+		return nil, fmt.Errorf("folder changed (paths=%d of %d)", n, fIdx.Root.EntryCount)
+	}
+	content := f.Sub.ContentBytes
+	for _, c := range changes {
+		if c.B != nil && c.B.Type == volimg.TypeFile {
+			content -= int64(c.B.Size)
+		}
+		if c.M != nil && c.M.Type == volimg.TypeFile {
+			content += int64(c.M.Size)
+		}
+	}
+	if content > maxBytes {
+		return nil, apiErr(422, "sub_path_too_large", "the subdirectory is larger than a sub_path mount allows",
+			map[string]any{"max_bytes": maxBytes, "bytes": content})
+	}
+	compare := time.Since(t0)
+	fMap, err := volimg.LoadImage(ctx, st, r.OrgID, r.VolumeID, fromRef)
+	if err != nil {
+		return nil, fmt.Errorf("earlier derived image: %w", err)
+	}
+	if fMap.Desc.SizeBytes != r.Commit.SizeBytes {
+		return nil, fmt.Errorf("earlier image is %d bytes", fMap.Desc.SizeBytes)
+	}
+	srcMap, err := volimg.LoadImage(ctx, st, r.OrgID, r.VolumeID, r.Commit)
+	if err != nil {
+		return nil, err
+	}
+	s, err := g.openOn(ctx, r.OrgID, r.VolumeID, volimg.CommitRef{CommitID: r.Commit.CommitID, SubPath: sub}, fMap, fIdx, r.Commit.CommitID)
+	if err != nil {
+		return nil, err
+	}
+	defer s.abort()
+	s.started = t0
+	s.img.SpillToStore()
+	var dels, puts []volimg.Change
+	for _, c := range changes {
+		if c.M == nil {
+			dels = append(dels, c)
+		} else {
+			puts = append(puts, c)
+		}
+	}
+	// Deletes deepest first, then writes in path order (a folder before
+	// what it holds), as a build walks them.
+	slices.SortStableFunc(dels, func(a, b volimg.Change) int { return volimg.Depth(b.Path) - volimg.Depth(a.Path) })
+	for _, c := range dels {
+		rel := trimSub(c.Path, sub)
+		if rel == "" {
+			return nil, errors.New("the folder itself is gone") // never: both commits hold it
+		}
+		if err := s.fs.Remove(rel, true); err != nil && !errors.Is(err, syscall.ENOENT) {
+			return nil, fmt.Errorf("volgw: subimage delta: remove %s: %w", rel, err)
+		}
+		if c.B.Type == volimg.TypeDir {
+			s.removed[rel] = true
+		}
+		s.touch(rel, [16]byte{}) // gone: finish indexes it as deleted
+	}
+	src := volimg.NewLayered(ctx, st, r.OrgID, srcMap, 1)
+	blockSHA := func(i int64) (volimg.SHA, bool) {
+		sha, _ := srcMap.BlockSHA(i)
+		return sha, true
+	}
+	if !g.subNoReadAhead {
+		ents := make([]volimg.Entry, len(puts))
+		for i, c := range puts {
+			ents[i] = *c.M
+		}
+		defer src.WarmStream(entryReads(ents, srcMap), applyReadPar, applyReadWindow)()
+	}
+	for _, c := range puts {
+		e := c.M
+		rel := trimSub(e.Path, sub)
+		cp := *e
+		cp.Path = rel
+		if e.Type == volimg.TypeDir {
+			// A folder that stays one keeps its inode and what it holds; a
+			// build makes it with these attributes, so they are set whole
+			// (PutEntry would leave a changed ctime alone).
+			if cur, err := s.fs.Stat(rel); err == nil && cur.Type == volimg.TypeDir {
+				if _, err := s.fs.SetAttr(rel, volimg.AttrsOf(e), true, e.Xattrs); err != nil {
+					return nil, fmt.Errorf("volgw: subimage delta %s: %w", rel, err)
+				}
+				s.touch(rel, e.Vid)
+				continue
+			}
+		}
+		if rel == "" {
+			return nil, notADir(sub) // never: the folder is a directory in both
+		}
+		if c.B != nil && c.B.Type == volimg.TypeDir && e.Type != volimg.TypeDir {
+			s.removed[rel] = true
+		}
+		if err := s.putFromSide(rel, &cp, src, blockSHA); err != nil {
+			if errors.Is(err, volimg.ErrScratchFull) {
+				return nil, apiErr(422, "sub_path_too_large", "the subdirectory is larger than a sub_path mount can build",
+					map[string]any{"max_bytes": maxBytes, "bytes": content})
+			}
+			return nil, fmt.Errorf("volgw: subimage delta %s: %w", rel, err)
+		}
+		s.touch(rel, e.Vid)
+	}
+	if g.sampleDeltaCheck(r.Commit.CommitID) {
+		// A delta trusts the earlier image to be its commit's folder, and
+		// whatever an earlier image got wrong every later delta inherits. A
+		// sample of them is compared with the commit itself before it is
+		// published; one that differs is never at the commit's key (a
+		// later request would find it cached there, should the whole build
+		// that replaces it fail) and is built whole instead.
+		s.verify = func(idx *volimg.Index) error {
+			if err := checkDerived(ctx, idx, srcIdx, sub); err != nil {
+				g.cfg.Logf("[volgw] %s subimage %s delta from=%s diverged from its commit: %v", r.VolumeID, r.Commit.CommitID, f.Commit.CommitID, err)
+				return fmt.Errorf("delta diverged: %w", err)
+			}
+			return nil
+		}
+	}
+	co, err := s.finish(dir, true)
+	if err != nil {
+		return nil, err
+	}
+	g.cfg.Logf("[perf] volgw subimage %s %s delta from=%s paths=%d dels=%d compare=%dms total=%dms",
+		r.VolumeID, r.Commit.CommitID, f.Commit.CommitID, len(changes), len(dels), compare.Milliseconds(), time.Since(t0).Milliseconds())
+	return &SubImageResult{ImageSha: co.Commit.ImageSha, IndexSha: co.Commit.IndexSha, SizeBytes: co.Commit.SizeBytes, ContentBytes: content}, nil
+}
+
+// subDeltaCheckEvery: one delta derivation in this many (chosen by its
+// commit id) is compared with its commit's folder before it is used.
+const subDeltaCheckEvery = 8
+
+func (g *Gateway) sampleDeltaCheck(commitID string) bool {
+	every := subDeltaCheckEvery
+	if g.subDeltaCheckEvery != 0 {
+		every = g.subDeltaCheckEvery
+	}
+	h := fnv.New32a()
+	h.Write([]byte(commitID))
+	return every > 0 && h.Sum32()%uint32(every) == 0
+}
+
+// checkDerived compares a derived image's index with the folder sub of its
+// commit's index (src), entry by entry: the same paths, each with the same
+// vid, type, permissions, owner, mtime, link target, xattrs and, for a file,
+// size. Inode numbers, block placement, link counts and a directory's size
+// are the image's own.
+func checkDerived(ctx context.Context, idx, src *volimg.Index, sub string) error {
+	var mine []volimg.Entry
+	if err := idx.Walk(ctx, "", func(e *volimg.Entry) bool { mine = append(mine, *e); return true }); err != nil {
+		return err
+	}
+	i := 0
+	var bad error
+	err := src.Walk(ctx, sub, func(e *volimg.Entry) bool {
+		rel := trimSub(e.Path, sub)
+		if i >= len(mine) || mine[i].Path != rel {
+			bad = fmt.Errorf("path %q missing from the derived image", rel)
+			if i < len(mine) && mine[i].Path < rel {
+				bad = fmt.Errorf("path %q is not in the commit", mine[i].Path)
+			}
+			return false
+		}
+		m := &mine[i]
+		i++
+		if m.Vid != e.Vid || m.Type != e.Type || m.Mode != e.Mode || m.UID != e.UID || m.GID != e.GID || m.MtimeNs != e.MtimeNs ||
+			m.Target != e.Target || !bytes.Equal(m.Xattrs, e.Xattrs) || (e.Type == volimg.TypeFile && m.Size != e.Size) {
+			bad = fmt.Errorf("path %q differs from the commit", rel)
+			return false
+		}
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if bad == nil && i < len(mine) {
+		bad = fmt.Errorf("path %q is not in the commit", mine[i].Path)
+	}
+	return bad
 }
 
 func (g *Gateway) cachedSub(ctx context.Context, dir, org string) (*SubImageResult, error) {

@@ -153,6 +153,10 @@ type MountStats struct {
 	// mount. Its writes can no longer be saved; it is neither unflushed nor
 	// waiting on a commit.
 	VolumeDeleted bool `json:"volumeDeleted,omitempty"`
+	// Faulted: a memory fault hit one of the mount's live epoch files. It
+	// fails every request and commits nothing; a new daemon reopens it from
+	// its files (the host agent hands the daemon off).
+	Faulted bool `json:"faulted,omitempty"`
 }
 
 // Mount is one generation of one volume mount on this host.
@@ -174,9 +178,8 @@ type Mount struct {
 	dev    *ublk.Device
 	device Device
 
-	ls      atomic.Pointer[layerSet]
-	lsMu    sync.Mutex
-	retired []*layerSet
+	ls   atomic.Pointer[layerSet]
+	lsMu sync.Mutex
 
 	wmu      sync.RWMutex // writes vs the epoch switch
 	stripes  [512]sync.Mutex
@@ -283,6 +286,10 @@ type Mount struct {
 	// fenced: the control plane refused this generation's commits for good
 	// (a root disk started elsewhere). It commits nothing more.
 	fenced atomic.Bool
+	// faulted: a memory fault hit one of this mount's live epoch files
+	// (notePanic). It serves no request and commits nothing until the
+	// daemon is replaced and reopens it from its files.
+	faulted atomic.Bool
 	// volGone: the control plane answered a commit of this still-open mount
 	// with volume_not_found (the volume was deleted). Like fenced, nothing
 	// it holds can ever land: it commits nothing more and is retired once
@@ -310,6 +317,8 @@ type Mount struct {
 	// epoch it takes; it must not schedule the next commit.
 	freezing atomic.Bool
 	lastThaw atomic.Int64 // unix nanos
+	// superRef is the committed superblock onlyThawNoise compares with.
+	superRef atomic.Pointer[superRef]
 	caps     atomic.Pointer[[]string]
 	lastErr  atomic.Pointer[string]
 	// lastAlert throttles this mount's unflushed alert (unix nanos).
@@ -318,6 +327,9 @@ type Mount struct {
 	// to index (treeTooLarge). Commits back off to every 15 minutes; a close
 	// keeps the changes and the retries go on (stranded).
 	tooLarge atomic.Bool
+	// otherImage: a try refused to write over a commit recorded with
+	// another image; alerted once per mount, not on every retry.
+	otherImage atomic.Bool
 	// stranded: closed while tooLarge, its writes kept and retried; the
 	// alert for it went out.
 	stranded atomic.Bool
@@ -536,10 +548,11 @@ func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 		MountID: v.MountID, Generation: v.Generation, SandboxID: v.SandboxID, ReadOnly: v.ReadOnly,
 		DirtyBytes: dirty, Epochs: v.Epochs, PendingEpochs: len(ls.frozen),
 		BaseCommitID: v.BaseCommitID, LastCommitID: v.LastCommitID, LastCommitAt: v.LastCommitAt,
-		Unflushed: v.Unflushed, Closed: v.Closed, VolumeDeleted: m.volGone.Load(),
+		Unflushed: v.Unflushed, Closed: v.Closed, VolumeDeleted: m.volGone.Load(), Faulted: m.faulted.Load(),
 		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),
 		Device: m.device,
-		Clean:  len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active)),
+		// A faulted mount's epoch files are not read again (notePanic).
+		Clean: !m.faulted.Load() && len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || m.onlyThawNoise()),
 	}
 	if e := m.lastErr.Load(); e != nil {
 		s.LastError = *e
@@ -591,14 +604,21 @@ func writeFileDurable(p string, b []byte) error { return writeFile(p, b) }
 // ---- block I/O ----
 
 // handle serves one ublk request. A request that trips a bug fails with EIO
-// and leaves the daemon, and every other mount on the host, serving.
+// and leaves the daemon, and every other mount on the host, serving. That
+// includes a memory fault: a read of an epoch file already unmapped is a
+// panic here, not a SIGSEGV that ends the daemon (faultsAsPanics).
 func (m *Mount) handle(r *ublk.Request) (res int32) {
+	defer faultsAsPanics()()
 	defer func() {
 		if p := recover(); p != nil {
 			m.ioErr("request", r.Off, r.Len, fmt.Errorf("panic: %v", p))
+			m.notePanic("request", p)
 			res = -int32(syscall.EIO)
 		}
 	}()
+	if m.faulted.Load() {
+		return -int32(syscall.EIO)
+	}
 	ctx := r.Ctx
 	switch r.Op {
 	case ublk.OpRead:
@@ -951,6 +971,8 @@ func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
 			fz = append(fz, f)
 		}
 	}
+	// Not in the stack: a retire already released it with the rest.
+	held := len(fz) < len(cur.frozen)
 	m.publish(&layerSet{active: cur.active, frozen: fz, base: newBase})
 	m.lsMu.Unlock()
 	m.stMu.Lock()
@@ -962,11 +984,16 @@ func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
 	}
 	m.st.Epochs = recs
 	m.stMu.Unlock()
+	if !held {
+		return
+	}
 	dir := m.dir
-	m.drainRetired(func() {
-		if !m.superseded.Load() { // the files belong to the reopen's Mount now
-			e.remove(dir)
+	e.release(func() {
+		if m.superseded.Load() { // the paths belong to the reopen's Mount now
+			e.close()
+			return
 		}
+		e.remove(dir)
 	})
 }
 

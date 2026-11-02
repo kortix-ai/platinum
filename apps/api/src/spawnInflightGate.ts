@@ -5,7 +5,7 @@
 // counted only inside the create transaction, which is race-free only under the
 // spawn lock, so only orgs with an UNLIMITED pool could skip the lock. There are
 // no unlimited orgs now (config.ts orgPoolLimits), so the same admission
-// statement checks the pool too: sandbox_spawn_admit_pool (migration 0167)
+// statement checks the pool too: sandbox_spawn_admit_pool (migration 0168)
 // sums the org's allocated sandboxes plus its live admissions' resources and
 // records this create's resources on its admission row.
 //

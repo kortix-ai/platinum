@@ -1,5 +1,5 @@
 {
-  "id": "eba306d7-8d16-4381-8ed7-44fa561b196e",
+  "id": "0db71e5e-5af2-4b6f-af25-7592b775a9f5",
   "prevId": "6257bae7-6667-490b-93be-7cb7d56eb2ae",
   "version": "7",
   "dialect": "postgresql",
@@ -4203,99 +4203,6 @@
           "value": "\"cache_nodes\".\"state\" in ('registering','ready','draining','disabled')"
         }
       },
-      "isRLSEnabled": false
-    },
-    "public.capacity_samples": {
-      "name": "capacity_samples",
-      "schema": "",
-      "columns": {
-        "ts": {
-          "name": "ts",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "region": {
-          "name": "region",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "pool": {
-          "name": "pool",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "org_id": {
-          "name": "org_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "sandboxes": {
-          "name": "sandboxes",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "cpu": {
-          "name": "cpu",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "ram_mb": {
-          "name": "ram_mb",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "disk_gb": {
-          "name": "disk_gb",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {
-        "capacity_samples_org_ts_idx": {
-          "name": "capacity_samples_org_ts_idx",
-          "columns": [
-            {
-              "expression": "org_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "ts",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {
-        "capacity_samples_ts_region_pool_org_id_pk": {
-          "name": "capacity_samples_ts_region_pool_org_id_pk",
-          "columns": [
-            "ts",
-            "region",
-            "pool",
-            "org_id"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.cell_states": {
@@ -13242,27 +13149,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
-        },
-        "cpu": {
-          "name": "cpu",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "ram_mb": {
-          "name": "ram_mb",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "disk_gb": {
-          "name": "disk_gb",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
         }
       },
       "indexes": {
@@ -13596,6 +13482,24 @@
         },
         "prev_host_id": {
           "name": "prev_host_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "relocation_origin_host_id": {
+          "name": "relocation_origin_host_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "stop_cpu_features": {
+          "name": "stop_cpu_features",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "stop_kernel_release": {
+          "name": "stop_kernel_release",
           "type": "text",
           "primaryKey": false,
           "notNull": false

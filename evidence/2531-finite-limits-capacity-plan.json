@@ -150,7 +150,7 @@
       "why": "a vold timing test in Go code this change does not touch; it passed on the PR's first head"
     }
   ],
-  "rollback": "Revert on main and promote; or raise limits.org_max_fleet_share_pct live. Migration 0167 is additive (a function, a table, three defaulted columns); stored pool zeros stay finite.",
+  "rollback": "Revert on main and promote; or raise limits.org_max_fleet_share_pct live. Migration 0168 is additive (a function, a table, three defaulted columns); stored pool zeros stay finite.",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/2531"
   ]

@@ -83,11 +83,14 @@ that a developer and their coding agents live in.
   nothing PTXP makes is ever typed or printed. The one deliberate
   difference: a program that died with mouse/focus reporting on leaves it on
   in a local tab (its shell then gets every move typed); a window turns it
-  off once a shell is at its prompt. When the holder cannot vouch for the
-  program's modes (a box with an older ptxp), the window fails closed: no
-  reporting at all. Guarded in CI by the local-tab oracle
-  (`ptxp-term` session tests `a_window_is_a_local_tab_*`,
-  `over_an_older_holder_*`) and live by `verify/experience/wake/run.py`.
+  off once a shell is at its prompt (the holder does it, so it needs a box
+  on a current ptxp: the link keeps every box current). Whatever the
+  program asks for (mouse, alternate screen, alternate scroll) reaches the
+  terminal unchanged, with any holder: #2485 failed closed over an older
+  holder, and Claude Code's wheel turned into arrow keys in its input
+  (2026-11-02). Guarded in CI by the local-tab oracle (`ptxp-term` session
+  tests `a_window_is_a_local_tab_*`, `a_claude_like_tui_scrolls_*`) and live
+  by `verify/experience/wake/run.py`.
 
 ## Visibility: internal beta
 

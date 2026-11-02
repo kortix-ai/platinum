@@ -47,7 +47,7 @@ test('enterprise and ultra resolve to their FINITE registry pools, not unlimited
 });
 
 test('a STORED 0 never means unlimited: tier 0 falls to the registry tier, override 0 to the tier', async () => {
-  // The prod shape before migration 0167: enterprise stored with 0/0/0.
+  // The prod shape before migration 0168: enterprise stored with 0/0/0.
   await seed([
     { key: 'limits.tiers', value: { enterprise: { inflight: 50, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } } },
     { key: 'limits.org_overrides', value: { [ORG]: { tier: 'enterprise' } } },

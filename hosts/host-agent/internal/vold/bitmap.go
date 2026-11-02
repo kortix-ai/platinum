@@ -51,6 +51,9 @@ type epochBitmap struct {
 	// are in the overlay (write-behind only; nil when it is off). In memory:
 	// a restart forgets every write-behind record with it.
 	wseq []uint64
+	// addr and size are where mem was mapped, kept after close: a memory
+	// fault is matched against them (Mount.notePanic).
+	addr, size uintptr
 }
 
 // wbAlloc allocates the write sequences (the write-behind is on).
@@ -121,7 +124,8 @@ func openBitmap(path string, nBlocks int64) (*epochBitmap, error) {
 		f.Close()
 		return nil, err
 	}
-	b := &epochBitmap{f: f, mem: mem, nBlocks: nBlocks, nUnits: nBlocks * unitsPerBlock}
+	b := &epochBitmap{f: f, mem: mem, nBlocks: nBlocks, nUnits: nBlocks * unitsPerBlock,
+		addr: uintptr(unsafe.Pointer(&mem[0])), size: uintptr(len(mem))}
 	if wbAlloc {
 		b.wseq = make([]uint64, nBlocks)
 	}

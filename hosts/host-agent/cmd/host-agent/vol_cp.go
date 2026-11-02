@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -108,13 +109,20 @@ func (volCP) ReportMount(ctx context.Context, mountID string, r vold.MountReport
 
 // AwaitHead long-polls for the head, optionally until a merge job finishes.
 func (volCP) AwaitHead(ctx context.Context, mountID, afterJob string, wait time.Duration) (vold.HeadResp, error) {
-	return volCP{}.awaitHead(ctx, mountID, afterJob, wait, false)
+	return volCP{}.awaitHead(ctx, mountID, afterJob, "", wait, false)
 }
 
 // AwaitSettledHead is head once every merge of the mount's own commits has
-// landed on it (Unsettled when the wait ran out first).
-func (volCP) AwaitSettledHead(ctx context.Context, mountID string, wait time.Duration) (vold.HeadResp, error) {
-	return volCP{}.awaitHead(ctx, mountID, "", wait, true)
+// landed on it (Unsettled when the wait ran out first). from is the commit
+// the mount shows: a sub_path mount's head read then never waits on the
+// folder's derivation (HeadResp.Behind, HeadResp.Deriving).
+func (volCP) AwaitSettledHead(ctx context.Context, mountID, from string, wait time.Duration) (vold.HeadResp, error) {
+	return volCP{}.awaitHead(ctx, mountID, "", from, wait, true)
+}
+
+// AwaitHeadFrom is AwaitHead for a mount that shows from (AwaitSettledHead).
+func (volCP) AwaitHeadFrom(ctx context.Context, mountID, from string, wait time.Duration) (vold.HeadResp, error) {
+	return volCP{}.awaitHead(ctx, mountID, "", from, wait, false)
 }
 
 // volHeadDeriveBudget bounds how long one head read waits out the control
@@ -129,6 +137,12 @@ var (
 )
 
 var errVolHeadDeriving = &vold.CodedError{Code: "unavailable", Msg: "sync: the sub_path image of the head is still being derived; retrying", Retryable: true}
+
+// errVolHeadDerivingQueued is a sub_path head read the control plane
+// answered with nothing newer than the mount to apply yet (HeadResp.Deriving):
+// it sends the mount a sync once the folder's image is derived, so this host
+// does not retry on its own.
+var errVolHeadDerivingQueued = &vold.CodedError{Code: "unavailable", Msg: "sync: the sub_path image of the head is still being derived; the control plane syncs the mount once it is", Retryable: true}
 
 // errVolHeadBusy is a head read the control plane did not answer: the read
 // ran out its own budget, or the CP shed it (overloaded, or its database
@@ -155,11 +169,11 @@ type volHeadUnavailable struct {
 
 func (e *volHeadUnavailable) Unwrap() error { return e.httpStatusError }
 
-func (volCP) awaitHead(ctx context.Context, mountID, afterJob string, wait time.Duration, settled bool) (vold.HeadResp, error) {
+func (volCP) awaitHead(ctx context.Context, mountID, afterJob, from string, wait time.Duration, settled bool) (vold.HeadResp, error) {
 	deadline := time.Now().Add(volHeadDeriveBudget)
 	delay := volHeadDeriveDelay
 	for {
-		out, err := volCP{}.headOnce(ctx, mountID, afterJob, wait, settled)
+		out, err := volCP{}.headOnce(ctx, mountID, afterJob, from, wait, settled)
 		var un *volHeadUnavailable
 		if !errors.As(err, &un) {
 			return out, err
@@ -185,7 +199,7 @@ func (volCP) awaitHead(ctx context.Context, mountID, afterJob string, wait time.
 	}
 }
 
-func (volCP) headOnce(ctx context.Context, mountID, afterJob string, wait time.Duration, settled bool) (vold.HeadResp, error) {
+func (volCP) headOnce(ctx context.Context, mountID, afterJob, from string, wait time.Duration, settled bool) (vold.HeadResp, error) {
 	var out vold.HeadResp
 	q := url.Values{}
 	if afterJob != "" {
@@ -193,6 +207,9 @@ func (volCP) headOnce(ctx context.Context, mountID, afterJob string, wait time.D
 	}
 	if settled {
 		q.Set("settled", "1")
+	}
+	if from != "" {
+		q.Set("from", from)
 	}
 	q.Set("waitMs", fmt.Sprint(wait.Milliseconds()))
 	p := volPath("mounts/%s/head", url.PathEscape(mountID)) + "?" + q.Encode()
@@ -288,6 +305,27 @@ func (volCP) MetaFlushed(ctx context.Context, volumeID, commitID string) error {
 // (policy.asyncIndex): index.bin and its pages are in S3.
 func (volCP) CommitIndexed(ctx context.Context, commitID string, r vold.IndexReport) error {
 	return volPost(ctx, volPath("commits/%s/index", url.PathEscape(commitID)), r, nil, 30*time.Second)
+}
+
+// LookupCommit reads what the control plane recorded for a commit id; nil
+// when it recorded none (404 commit_not_found). Any other answer, a control
+// plane without the route among them, is an error.
+func (volCP) LookupCommit(ctx context.Context, volumeID, mountID, commitID string, verify bool) (*vold.CommitRef, error) {
+	var out struct {
+		Commit *vold.CommitRef `json:"commit"`
+	}
+	err := volPost(ctx, volPath("commits/%s/lookup", url.PathEscape(commitID)), map[string]any{"volumeId": volumeID, "mountId": mountID, "verify": verify}, &out, 30*time.Second)
+	var se *httpStatusError
+	if errors.As(err, &se) && se.status == http.StatusNotFound && strings.Contains(se.body, `"commit_not_found"`) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if out.Commit == nil || out.Commit.CommitID != commitID {
+		return nil, fmt.Errorf("lookup %s: the control plane answered no commit", commitID)
+	}
+	return out.Commit, nil
 }
 
 // BlocksFlushed reports fast-acked blocks of one commit ("" for blocks

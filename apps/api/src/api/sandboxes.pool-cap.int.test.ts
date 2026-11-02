@@ -4,7 +4,7 @@
 // unlimited org since 2026-11-02). With limits.spawn_skip_lock_unlimited_orgs
 // on, a create skips the per-org spawn lock, so the in-transaction pool count
 // cannot see the creates still in flight. The pool is therefore admitted before
-// the transaction by sandbox_spawn_admit_pool (migration 0167), atomically with
+// the transaction by sandbox_spawn_admit_pool (migration 0168), atomically with
 // the in-flight cap.
 //
 // Real router, real Postgres, 40 concurrent POSTs of 1 vCPU from one org whose
