@@ -256,7 +256,7 @@ def main():
             stray.append((kind, round(float(ts) - during[0]["t_back"], 2) if during else None, d[:80]))
         for v in results:
             v["box_stray"] = [f"{t}s {d.decode('latin1')}" for k, t, d in stray if k == f"{v['kind']}:{int(v['secs'])}"][:10]
-        summary = {"label": a.label, "box": name, "results": [{k: v[k] for k in ("kind", "secs", "back_s", "stray", "modes_ok", "screen_ok", "shell_clean", "box_stray")} for v in results], "box_stray_n": len(stray)}
+        summary = {"label": a.label, "box": name, "results": [{k: v.get(k) for k in ("kind", "secs", "back_s", "stray", "modes_ok", "screen_ok", "shell_clean", "box_stray", "prompt_clean", "term_mouse_off")} for v in results], "box_stray_n": len(stray)}
         for v in results:
             log(f"box-side stray input in {v['kind']}:{int(v['secs'])}: {len(v['box_stray'])} {v['box_stray'][:4]}")
         log(f"box-side stray input outside any outage: {[d.decode('latin1') for k, t, d in stray if k == 'outside'][:4]}")
