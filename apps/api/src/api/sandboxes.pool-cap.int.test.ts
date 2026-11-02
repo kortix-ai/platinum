@@ -21,7 +21,7 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { ZodError } from 'zod';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { makeOrg, makeTemplate, makeHost, cleanupOrg } from '../test/factories';
+import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
 import { flushAudit } from '../audit';
 import { cfgBool, cfgJson, K, setConfig } from '../config';
@@ -39,16 +39,29 @@ let prevIpRate: string | undefined;
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
-  c.set('auth', { role: 'org', orgId: c.req.header('x-test-org'), apiKeyId: null, userId: 'u_poolcap', scopes: undefined });
+  // x-test-role: admin drives the platform-admin path, which is NOT exempt.
+  c.set('auth', { role: c.req.header('x-test-role') ?? 'org', orgId: c.req.header('x-test-org'), apiKeyId: null, userId: 'u_poolcap', scopes: undefined });
   await next();
 });
 app.route('/v1/sandboxes', sandboxesRoute);
 app.onError((e, c) => e instanceof ZodError ? c.json({ error: 'invalid body', issues: e.issues }, 400) : c.json({ error: String(e) }, 500));
 
-const create = (org: string) => app.request('/v1/sandboxes', {
-  method: 'POST', headers: { 'content-type': 'application/json', 'x-test-org': org },
+const create = (org: string, role = 'org') => app.request('/v1/sandboxes', {
+  method: 'POST', headers: { 'content-type': 'application/json', 'x-test-org': org, 'x-test-role': role },
   body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false }),
 });
+const post = (org: string, path: string, role = 'org') => app.request(`/v1/sandboxes${path}`, {
+  method: 'POST', headers: { 'content-type': 'application/json', 'x-test-org': org, 'x-test-role': role }, body: '{}',
+});
+
+/** An org whose 10 vCPU pool is full: 10 running 1-vCPU boxes, plus one stopped box. */
+async function fullOrg(): Promise<{ org: string; running: string; stopped: string }> {
+  const org = await cappedOrg();
+  const ids: string[] = [];
+  for (let i = 0; i < POOL_CPU; i++) ids.push(await makeSandbox(pg!, { orgId: org, templateId: TPL, hostId: hostIds[0] }, { state: 'running' }));
+  const stopped = await makeSandbox(pg!, { orgId: org, templateId: TPL, hostId: hostIds[0] }, { state: 'stopped' });
+  return { org, running: ids[0], stopped };
+}
 
 const allocatedCpu = async (org: string) => Number((await pg!`
   SELECT COALESCE(sum(cpu), 0)::int AS n FROM sandboxes
@@ -75,8 +88,12 @@ async function burst(org: string) {
   }));
   const admitted = results.filter((r) => r.status === 201).length;
   const pool429 = results.filter((r) => r.status === 429 && r.body?.code === 'pool_exceeded').length;
-  const other = results.filter((r) => r.status !== 201 && !(r.status === 429 && r.body?.code === 'pool_exceeded'));
-  return { admitted, pool429, other, sample: results.find((r) => r.status === 429)?.body };
+  // A loaded runner sheds some creates at the spawn slot (503 spawn_busy,
+  // spawnAdmission.ts) before the pool is reached: a refusal, never an admit.
+  const shed = results.filter((r) => r.status === 503 && JSON.stringify(r.body).includes('spawn_busy')).length;
+  const other = results.filter((r) => r.status !== 201 && !(r.status === 429 && r.body?.code === 'pool_exceeded')
+    && !(r.status === 503 && JSON.stringify(r.body).includes('spawn_busy')));
+  return { admitted, pool429, shed, other, sample: results.find((r) => r.status === 429)?.body };
 }
 
 beforeAll(async () => {
@@ -126,17 +143,19 @@ describe('per-org aggregate pool under a concurrent burst', () => {
     const org = await cappedOrg();
     const r = await burst(org);
     expect(r.other).toEqual([]);
-    expect(r.admitted).toBe(POOL_CPU);
-    expect(r.pool429).toBe(N - POOL_CPU);
+    // Never past the pool; exactly at it when nothing was shed.
+    expect(r.admitted).toBeLessThanOrEqual(POOL_CPU);
+    if (r.shed === 0) expect(r.admitted).toBe(POOL_CPU);
+    expect(r.pool429).toBe(N - r.admitted - r.shed);
     expect(r.sample).toMatchObject({ code: 'pool_exceeded', resource: 'cpu', cap: POOL_CPU, adding: 1 });
-    expect(await allocatedCpu(org)).toBe(POOL_CPU);
+    expect(await allocatedCpu(org)).toBe(r.admitted);
     // Every admission was consumed by its sandbox row or given back.
     expect(await admissionsOf(org)).toBe(0);
     // Every refusal is on the audit log as a denial (the admin Capacity page reads it).
     await flushAudit();
     const denied = Number((await pg!`SELECT count(*)::int AS n FROM audit_events
       WHERE org_id = ${org} AND action = 'sandbox.create.pool_exceeded' AND status = 'denied'`)[0].n);
-    expect(denied).toBe(N - POOL_CPU);
+    expect(denied).toBe(r.pool429);
   }, 60_000);
 
   dbTest(`flag OFF (lock taken): the same ${POOL_CPU} of ${N}`, async () => {
@@ -144,9 +163,10 @@ describe('per-org aggregate pool under a concurrent burst', () => {
     const org = await cappedOrg();
     const r = await burst(org);
     expect(r.other).toEqual([]);
-    expect(r.admitted).toBe(POOL_CPU);
-    expect(r.pool429).toBe(N - POOL_CPU);
-    expect(await allocatedCpu(org)).toBe(POOL_CPU);
+    expect(r.admitted).toBeLessThanOrEqual(POOL_CPU);
+    if (r.shed === 0) expect(r.admitted).toBe(POOL_CPU);
+    expect(r.pool429).toBe(N - r.admitted - r.shed);
+    expect(await allocatedCpu(org)).toBe(r.admitted);
   }, 60_000);
 
   dbTest('flag ON: sandboxes already allocated count against the pool', async () => {
@@ -157,7 +177,32 @@ describe('per-org aggregate pool under a concurrent burst', () => {
     await pg!`UPDATE sandboxes SET state = 'running' WHERE org_id = ${org}`;
     const r = await burst(org);
     expect(r.other).toEqual([]);
-    expect(r.admitted).toBe(3);
+    expect(r.admitted).toBeLessThanOrEqual(3);
+    if (r.shed === 0) expect(r.admitted).toBe(3);
+    expect(await allocatedCpu(org)).toBe(7 + r.admitted);
+  }, 60_000);
+
+  dbTest('a platform ADMIN is not exempt: its create past the org pool is refused too', async () => {
+    await setConfig(K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, true, 'test');
+    const { org } = await fullOrg();
+    const res = await create(org, 'admin');
+    expect(res.status).toBe(429);
+    expect(await res.json()).toMatchObject({ code: 'pool_exceeded', resource: 'cpu', cap: POOL_CPU });
     expect(await allocatedCpu(org)).toBe(POOL_CPU);
+  }, 60_000);
+
+  dbTest('clone, fork, resume and start of a full org are refused with 429 pool_exceeded, for an org key and an admin', async () => {
+    const { org, running, stopped } = await fullOrg();
+    for (const role of ['org', 'admin']) {
+      for (const [path, label] of [[`/${running}/clone`, 'clone'], [`/${running}/fork`, 'fork'], [`/${stopped}/resume`, 'resume'], [`/${stopped}/start`, 'start']] as const) {
+        const res = await post(org, path, role);
+        const body = await res.json().catch(() => ({})) as any;
+        expect({ label, role, status: res.status, code: body.code }).toEqual({ label, role, status: 429, code: 'pool_exceeded' });
+      }
+    }
+    // Nothing was allocated by any refused path; the stopped box is still stopped.
+    expect(await allocatedCpu(org)).toBe(POOL_CPU);
+    expect((await pg!`SELECT state FROM sandboxes WHERE id = ${stopped}`)[0].state).toBe('stopped');
+    expect(Number((await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${org}`)[0].n)).toBe(POOL_CPU + 1);
   }, 60_000);
 });

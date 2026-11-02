@@ -993,6 +993,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.vol_file_org_rate': { type: 'json', default: {}, validate: validateVolFileOrgRate, category: 'limits', description: 'Live throttle on the /v1 volume file API per org, in requests per second: {"<orgId>": 2, "*": 0}. "*" applies to orgs not listed; absent or 0 means no limit. Over the rate a request gets 429 with Retry-After. Burst is 2 s of rate. In-memory per CP process. The lever for one tenant flooding volume files (prod 2026-10-30).' },
   'limits.spawn_org_rate_per_s': { type: 'number', default: 20, min: 0, max: 1000, category: 'limits', description: 'Per-ORG sandbox-spawn request rate (req/s sustained), across every IP and user in the org. Deliberately looser than the per-IP bucket: it is an anti-flood ceiling, not a fair-share quota. 0 disables the org bucket. Independent of PT_SPAWN_RATE_PER_S (the per-IP bucket). Note: in-memory per CP process, so on a multi-CP or blue-green-overlap deploy the effective rate is N x this value.' },
   'limits.spawn_org_burst':      { type: 'number', default: 100, min: 1, max: 10000, category: 'limits', description: 'Burst size for the per-org spawn bucket. Must comfortably exceed a legitimate fan-out (an org may hold 25-500 sandboxes by tier and creates them in bursts), so only abuse trips it.' },
+  // NO ORG MAY TAKE THE REGION DOWN, whatever its tier says (prod 2026-11-02:
+  // one org's pool, sized in isolation, filled the shared fleet and starved
+  // every other org for four hours). An org's EFFECTIVE pool is the smaller of
+  // its configured pool and this share of the region's placeable supply (ready
+  // hosts x allocation ratios), and never less than one host. Applies to every
+  // org, internal ones included, on every path that allocates compute.
+  'limits.org_max_fleet_share_pct': { type: 'number', default: 40, min: 1, max: 100, category: 'limits', description: 'Max share (%) of a region\'s placeable CPU, RAM and disk that ONE org may hold allocated, whatever its tier or override says; never less than one host. Every org, internal ones included, on create, start, resume, resize, clone and fork. The org caps out with 429 pool_exceeded instead of starving the region. Read live.' },
   // PERF lever for create pickup. The create tx takes pg_advisory_xact_lock
   // on sbx-spawn:<org>:<region> (api/sandboxes.ts), which SERIALIZES same-org
   // same-region creates — the measured source of create-pickup p90 for one
@@ -1313,6 +1320,7 @@ export const K = {
   VOL_TRANSFER_ORG_INFLIGHT: 'limits.vol_transfer_org_inflight_bytes',
   SPAWN_ORG_BURST:      'limits.spawn_org_burst',
   SPAWN_SKIP_LOCK_UNLIMITED_ORGS: 'limits.spawn_skip_lock_unlimited_orgs',
+  ORG_MAX_FLEET_SHARE_PCT: 'limits.org_max_fleet_share_pct',
   ORG_OVERRIDES:    'limits.org_overrides',
   TIERS:            'limits.tiers',
   MAX_RETENTION_DAYS: 'limits.max_retention_days',

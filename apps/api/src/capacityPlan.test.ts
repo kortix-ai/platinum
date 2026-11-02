@@ -12,6 +12,8 @@ const host = (pool: string, over: Partial<PlanHost> = {}): PlanHost => ({
   cpuAllocated: 150, ramAllocatedMb: 300 * GB, diskAllocatedGb: 1000, ...over,
 });
 const params = { ...DEFAULT_PLAN_PARAMS, ramRatioFor: (p: string) => (p === 'fast' ? 1.75 : 1.3), cpuRatio: 1 };
+// The world before 2026-11-02: no share ceiling, an org's pool as written.
+const noShare = { ...params, fleetSharePct: 100 };
 const NOW = new Date('2026-11-02T22:00:00Z');
 
 /** One sample per hour for `hours` hours back from NOW, value from fn(hourIndex). */
@@ -37,7 +39,7 @@ test('the 2026-11-02 fleet: an uncapped CI org drives it past supply → critica
   ];
   // Before the fix the CI org's pool was "unlimited": model that as a cap above any use.
   const plan = computeCapacityPlan({
-    region: 'eu-west', now: NOW, hosts, samples, params,
+    region: 'eu-west', now: NOW, hosts, samples, params: noShare,
     orgs: [org('org_ci', 100_000, 100_000), org('org_kortix', 100_000, 100_000), org('org_kortix_dev', 100_000, 100_000)],
   });
   const general = plan.pools.find((p) => p.pool === 'general')!;
@@ -57,7 +59,7 @@ test('the same week with the CI org capped at 1 TB: its demand is cut to its cap
     ...series('org_kortix', 'general', 24 * 7, () => ({ cpu: 300, ramGb: 756 })),
   ];
   const plan = computeCapacityPlan({
-    region: 'eu-west', now: NOW, hosts, samples, params,
+    region: 'eu-west', now: NOW, hosts, samples, params: noShare,
     orgs: [org('org_ci', 1024, 384), org('org_kortix', 1280, 640)],
   });
   const general = plan.pools.find((p) => p.pool === 'general')!;
@@ -79,7 +81,7 @@ test('the same week with the CI org capped at 1 TB: its demand is cut to its cap
 test('room to spare → ok and nothing to buy; a rising trend inside the lead time → buy', () => {
   const hosts = Array.from({ length: 5 }, () => host('general', { ramAllocatedMb: 200 * GB, cpuAllocated: 60 }));
   const flat = computeCapacityPlan({
-    region: 'eu-west', now: NOW, hosts, params,
+    region: 'eu-west', now: NOW, hosts, params: noShare,
     samples: series('org_a', 'general', 24 * 7, () => ({ cpu: 100, ramGb: 500 })),
     orgs: [org('org_a', 1024, 512)],
   });
@@ -90,7 +92,7 @@ test('room to spare → ok and nothing to buy; a rising trend inside the lead ti
 
   // +200 GB a day: 500 → 1700 GB over 7 days. Full (supply / 1.25 = 1962 GB) in ~1.3 days.
   const rising = computeCapacityPlan({
-    region: 'eu-west', now: NOW, hosts, params,
+    region: 'eu-west', now: NOW, hosts, params: noShare,
     samples: series('org_a', 'general', 24 * 7, (i) => ({ cpu: 100, ramGb: 500 + Math.floor(i / 24) * 200 })),
     orgs: [org('org_a', 4096, 2048)],
   });
@@ -138,4 +140,50 @@ test('percentile and slope', () => {
   expect(percentile(Array.from({ length: 100 }, (_, i) => i + 1), 95)).toBe(95);
   expect(slope([0, 1], [0, 1])).toBeNull();
   expect(slope([0, 1, 2, 3], [10, 12, 14, 16])).toBe(2);
+});
+
+test('NO ORG TAKES THE REGION: the 40% share ceiling clamps any pool above it, and the plan says so', () => {
+  const hosts = Array.from({ length: 5 }, () => host('general'));
+  const supplyMb = 5 * Math.floor(386303 * 1.3);
+  const plan = computeCapacityPlan({
+    region: 'eu-west', now: NOW, hosts, params,
+    samples: series('org_ci', 'general', 24 * 7, (i) => ({ cpu: 300, ramGb: i % 24 === 20 ? 1312 : 400 })),
+    // An internal org with a huge pool: the ceiling, not the tier, binds.
+    orgs: [org('org_ci', 100_000, 100_000, { tier: 'ultra' })],
+  });
+  const ci = plan.orgs[0];
+  expect(ci.configured_cap.ramMb).toBe(100_000 * GB);
+  expect(ci.share_ceiling.ramMb).toBe(Math.floor(supplyMb * 0.4));
+  expect(ci.cap.ramMb).toBe(Math.floor(supplyMb * 0.4));
+  expect(ci.clamped).toBe(true);
+  // Its demand on the fleet is cut at the ceiling: 40% of supply, not 1312 GB.
+  expect(plan.pools[0].demand.peak.ramMb).toBe(Math.floor(supplyMb * 0.4));
+  expect(plan.findings.some((f) => f.key === 'clamped:org_ci' && f.severity === 'info')).toBe(true);
+});
+
+test('the ceiling is never below one host, and in a one-host region it does not bind', () => {
+  const plan = computeCapacityPlan({
+    region: 'eu-west', now: NOW, hosts: [host('general')], params,
+    samples: series('org_a', 'general', 24, () => ({ cpu: 10, ramGb: 50 })),
+    orgs: [org('org_a', 100_000, 100_000)],
+  });
+  expect(plan.orgs[0].share_ceiling.ramMb).toBe(Math.floor(386303 * 1.3));
+  expect(plan.orgs[0].clamped).toBe(false);
+  expect(plan.orgs[0].cap.ramMb).toBe(100_000 * GB);
+});
+
+test('findings: critical pools first, then buy, then information', () => {
+  const hosts = Array.from({ length: 5 }, () => host('general'));
+  const plan = computeCapacityPlan({
+    region: 'eu-west', now: NOW, hosts, params: noShare,
+    samples: [
+      ...series('org_ci', 'general', 24 * 7, (i) => ({ cpu: 300, ramGb: i % 24 === 20 ? 1312 : 400 })),
+      ...series('org_kortix', 'general', 24 * 7, () => ({ cpu: 300, ramGb: 756 })),
+      ...series('org_kortix_dev', 'general', 24 * 7, () => ({ cpu: 150, ramGb: 334 })),
+    ],
+    orgs: [org('org_ci', 1024, 384, { denials1h: 5 }), org('org_kortix', 2048, 640), org('org_kortix_dev', 1024, 256)],
+  });
+  expect(plan.findings[0]).toMatchObject({ severity: 'warning', key: 'pool_buy:general' });
+  expect(plan.findings.find((f) => f.key === 'overbooked')).toMatchObject({ severity: 'info' });
+  expect(plan.findings.find((f) => f.key === 'capped:org_ci')!.message).toContain('capped out instead of taking the region');
 });

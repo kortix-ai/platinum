@@ -33,7 +33,9 @@ import { sandboxesRoute } from './sandboxes';
 import { K, resetConfig, setConfig } from '../config';
 
 let pg: ReturnType<typeof postgres> | null = null;
-let ORG = '', TPL = '';
+// NEIGHBOUR owns the boxes that fill a host: another tenant, so the resumed
+// org's own pool (apps/api/src/orgPool.ts) never decides these placements.
+let ORG = '', NEIGHBOUR = '', TPL = '';
 const hostIds: string[] = [];
 const sbxIds: string[] = [];
 
@@ -126,7 +128,7 @@ const arm = (hostId: string) => pg!`
  * floor mid-test.
  */
 async function neighbour(hostId: string, cpu: number, ram: number, disk: number): Promise<void> {
-  const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId }, { state: 'running' });
+  const id = await makeSandbox(pg!, { orgId: NEIGHBOUR, templateId: TPL, hostId }, { state: 'running' });
   sbxIds.push(id);
   await pg!`UPDATE sandboxes SET cpu = ${cpu}, ram_mb = ${ram}, disk_gb = ${disk} WHERE id = ${id}`;
   await pg!`UPDATE hosts SET cpu_allocated = cpu_allocated + ${cpu},
@@ -182,6 +184,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg(8);
   ORG = await makeOrg(pg);
+  NEIGHBOUR = await makeOrg(pg);
   TPL = await makeTemplate(pg);
 });
 
@@ -199,6 +202,7 @@ afterAll(async () => {
   }
   if (TPL) await pg`DELETE FROM templates WHERE id = ${TPL}`;
   if (ORG) await cleanupOrg(pg, ORG);
+  if (NEIGHBOUR) await cleanupOrg(pg, NEIGHBOUR);
   await pg.end();
 });
 

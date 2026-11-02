@@ -3564,6 +3564,26 @@ const PLAN_TONE = {
   no_data:  { cls: 'border-zinc-800 bg-black text-zinc-400', Icon: AlertCircle, tag: 'no samples yet' },
 };
 
+// On every admin tab: a one-line bar when the capacity plan of any region says
+// buy or critical, so "we need more hosts" is never a page someone has to open.
+const CapacityAlertBar = ({ token, onOpen }) => {
+  const { data } = useFetch('/internal/admin/capacity-plan.json?regions=all', token, 120000);
+  const bad = (data?.plans || []).filter((p) => p.status === 'buy' || p.status === 'critical');
+  if (!bad.length) return null;
+  const critical = bad.some((p) => p.status === 'critical');
+  const hosts = bad.reduce((a, p) => a + (p.buy?.hosts || 0), 0);
+  return html`<div role="status" class=${'px-3 py-1.5 text-[11px] border-b '
+      + (critical ? 'border-red-800/50 bg-red-950/40 text-red-300' : 'border-amber-800/50 bg-amber-950/30 text-amber-300')}>
+    <button onClick=${onOpen} class="w-full text-left flex items-center gap-2">
+      <${critical ? AlertCircle : AlertTriangle} className="w-3.5 h-3.5 shrink-0" strokeWidth=${1.5} />
+      <span class="font-medium uppercase tracking-wider">${critical ? 'over capacity' : 'buy hosts'}</span>
+      <span class="truncate opacity-90">${hosts ? `${hosts} host(s) to buy · ` : ''}${bad.map((p) => p.region).join(', ')} · open the capacity plan</span>
+    </button>
+  </div>`;
+};
+
+const FINDING_TONE = { critical: 'text-red-300', warning: 'text-amber-300', info: 'text-zinc-400' };
+
 const CapacityPlanView = ({ token }) => {
   const { data, err, loading, reload } = useFetch('/internal/admin/capacity-plan.json?regions=all', token, 60000);
   const [busy, setBusy] = useState(null);
@@ -3601,11 +3621,19 @@ const CapacityPlanView = ({ token }) => {
           <div class="text-[11px] uppercase tracking-wider font-medium">${tone.tag}</div>
           <div class="text-xs opacity-80">${plan.buy.summary}</div>
         </div>
+        ${(plan.findings || []).length > 0 && html`<ul class="px-3 py-2 space-y-1 border-b border-zinc-800" aria-label="Capacity findings">
+          ${plan.findings.map((f) => html`<li key=${f.key} class=${'text-[11px] ' + (FINDING_TONE[f.severity] || 'text-zinc-400')}>
+            <span class="uppercase tracking-wider mr-2 opacity-70">${f.severity}</span>${f.message}
+          </li>`)}
+        </ul>`}
         <div class="grid grid-cols-2 md:grid-cols-4 gap-2 p-3">
           <${Stat} label="hosts to buy" value=${plan.buy.hosts} sub=${`required = capped peak × ${1 + plan.params.growth_margin} + 1 host`} />
           <${Stat} label="limits sold" value=${resText(plan.committed)} sub="Σ pools of orgs active in the window" />
           <${Stat} label="supply" value=${resText(plan.supply)} sub="ready hosts × allocation ratios" />
           <${Stat} label="overbooking" value=${`${plan.overbooking.ram}× RAM`} sub=${`${plan.overbooking.cpu}× vCPU · limits ÷ supply`} />
+        </div>
+        <div class="px-3 pb-2 text-[11px] text-zinc-500">
+          no org may hold more than its share of this region (limits.org_max_fleet_share_pct) · a new org gets ${resText(plan.signup_pool)} until it climbs a tier
         </div>
         <div class="table-scroll">
         <table class="w-full text-[11px] data-table">
@@ -3632,13 +3660,13 @@ const CapacityPlanView = ({ token }) => {
         <div class="table-scroll">
         <table class="w-full text-[11px] data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-            <th>org</th><th>tier</th><th>pool (limit)</th><th>now</th><th>p95</th><th>peak</th><th>peak / limit</th><th>refused 1 h</th><th>suggested pool</th><th></th>
+            <th>org</th><th>tier</th><th>pool (enforced)</th><th>now</th><th>p95</th><th>peak</th><th>peak / limit</th><th>refused 1 h</th><th>suggested pool</th><th></th>
           </tr></thead>
           <tbody class="divide-y divide-zinc-900">
             ${plan.orgs.map((o) => html`<tr key=${o.org_id}>
               <td><div class="text-zinc-200">${o.name || '—'}</div><div class="font-mono text-[10px] text-zinc-600">${o.org_id}</div></td>
               <td class="font-mono text-zinc-400">${o.tier || 'default'}</td>
-              <td class="tabular-nums">${resText(o.cap)}<div class="text-[10px] text-zinc-600">${o.cap.diskGb.toLocaleString()} GB disk</div></td>
+              <td class="tabular-nums">${resText(o.cap)}<div class="text-[10px] text-zinc-600">${o.cap.diskGb.toLocaleString()} GB disk${o.clamped ? html` · <span class="text-amber-300" title=${`tier/override: ${resText(o.configured_cap)}; region share ceiling: ${resText(o.share_ceiling)}`}>held to region share</span>` : ''}</div></td>
               <td class="tabular-nums">${resText(o.now)}</td>
               <td class="tabular-nums">${resText(o.p95)}</td>
               <td class="tabular-nums">${resText(o.peak)}</td>
@@ -7519,6 +7547,8 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
             </button>
           </div>
         </div>
+
+        <${CapacityAlertBar} token=${token} onOpen=${() => navigate('overview')} />
 
         <!-- Sub-tabs below md. They live in the drawer too, but a drawer
              round-trip per sub-tab is not a workable way to move between

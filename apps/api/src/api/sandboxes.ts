@@ -74,6 +74,7 @@ import {
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { admitInflight, consumeInflight, releaseInflight } from '../spawnInflightGate';
+import { effectiveOrgPool, orgPoolViolation, poolExceededBody, regionSupply, type PoolRefusal } from '../orgPool';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
@@ -1219,28 +1220,10 @@ function belowSpecMin(cpu: number, ramMb: number, diskGb: number):
 async function poolViolation(
   exec: { execute: (q: any) => Promise<any> },
   orgId: string, addCpu: number, addRamMb: number, addDiskGb: number, excludeSbxId?: string,
-): Promise<{ resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number } | null> {
-  // Always finite (orgPoolLimits): every org's pool is counted.
-  const cap = orgPoolLimits(orgId);
-  const rows = await exec.execute(sqlExpr`
-    SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(ram_mb), 0)::int AS ram_mb, COALESCE(SUM(disk_gb), 0)::int AS disk_gb
-      FROM sandboxes
-     WHERE org_id = ${orgId}
-       AND deleted_at IS NULL
-       AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-       AND id <> COALESCE(${excludeSbxId ?? null}, '__none__')
-  `) as any;
-  const used = (rows as any[])[0] ?? { cpu: 0, ram_mb: 0, disk_gb: 0 };
-  if (cap.maxTotalCpu > 0 && used.cpu + addCpu > cap.maxTotalCpu) {
-    return { resource: 'cpu', used: used.cpu, adding: addCpu, cap: cap.maxTotalCpu };
-  }
-  if (cap.maxTotalRamMb > 0 && used.ram_mb + addRamMb > cap.maxTotalRamMb) {
-    return { resource: 'ram_mb', used: used.ram_mb, adding: addRamMb, cap: cap.maxTotalRamMb };
-  }
-  if (cap.maxTotalDiskGb > 0 && used.disk_gb + addDiskGb > cap.maxTotalDiskGb) {
-    return { resource: 'disk_gb', used: used.disk_gb, adding: addDiskGb, cap: cap.maxTotalDiskGb };
-  }
-  return null;
+): Promise<PoolRefusal | null> {
+  // orgPool.ts: min(configured pool, the org's share of the region). Every
+  // role, every allocating path — there is no exemption.
+  return orgPoolViolation(exec, orgId, addCpu, addRamMb, addDiskGb, excludeSbxId);
 }
 
 // Reject path inputs that escape the intended subtree. The actual filesystem
@@ -4175,9 +4158,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (skipSpawnLock) {
       // The org's aggregate pool is admitted in the same statement, against the
       // same sizes the in-transaction poolViolation would count.
-      const pool = orgPoolLimits(auth.orgId);
+      const pool = effectiveOrgPool(auth.orgId, await regionSupply());
       const adm = await admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
-        cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, ...pool,
+        cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
+        maxTotalCpu: pool.maxTotalCpu, maxTotalRamMb: pool.maxTotalRamMb, maxTotalDiskGb: pool.maxTotalDiskGb,
       });
       if (!adm.admitted) {
         if (adm.kind === 'pool') {
@@ -4388,6 +4372,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (pv) { outcome = { kind: 'pool_exceeded', ...pv }; return; }
         // (Prepaid-credit gate runs PRE-tx above — an in-tx copy here poisoned
         // the transaction on transient query errors; see the gate's comment.)
+      } else {
+        // A platform admin skips the lock and the in-flight cap, never the org
+        // pool: an operator's own org can starve the region like any other.
+        const pv = await poolViolation(tx, auth.orgId, body.cpu, body.ram_mb, body.disk_gb);
+        if (pv) { outcome = { kind: 'pool_exceeded', ...pv }; return; }
       }
 
       // Cold-boot path: schedule, INSERT.
@@ -7286,7 +7275,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // unless the start waits inline (an unarchive or an S3 fetch), so its round
     // trip goes out now, beside the reads; a start that waited asks again.
     const poolAsked = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb };
-    const poolEarly = auth.role !== 'admin' ? poolViolation(db, auth.orgId, poolAsked.cpu, poolAsked.ramMb, poolAsked.diskGb, id) : null;
+    // The org pool applies to every role (orgPool.ts).
+    const poolEarly = poolViolation(db, sbx.orgId, poolAsked.cpu, poolAsked.ramMb, poolAsked.diskGb, id);
     poolEarly?.catch(() => {}); // a refusal before the check never reads it
     // Set by the two branches below that rewrite this row (an unarchive, a
     // relocation): only then is the row re-read before the enqueue. ANY new
@@ -7835,10 +7825,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // before re-reserving host capacity. This box is already claimed 'starting' here, so
     // it IS in the running-sum — exclude it and add its size (others' total + this box).
     // On reject, roll the claim back to 'stopped' (mirrors the capacity-503 path below).
-    if (auth.role !== 'admin') {
-      const pv = poolEarly && !rowMoved && fresh!.cpu === poolAsked.cpu && fresh!.ramMb === poolAsked.ramMb && fresh!.diskGb === poolAsked.diskGb
+    {
+      const pv = !rowMoved && fresh!.cpu === poolAsked.cpu && fresh!.ramMb === poolAsked.ramMb && fresh!.diskGb === poolAsked.diskGb
         ? await poolEarly
-        : await poolViolation(db, auth.orgId, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, id);
+        : await poolViolation(db, sbx.orgId, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, id);
       timing.mark('pool');
       if (pv) {
         // A cross-host relocation has already been booked by schedule(). Same-
@@ -8141,10 +8131,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (auth.role !== 'admin') {
       const over = overSpecCap(auth.orgId, newCpu, newRam, newDisk, rootVol);
       if (over) return err(c, 400, 'spec_over_tier_cap', `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap})`, { field: over.field, requested: over.value, cap: over.cap });
+    }
+    {
       // Growing + booting this box re-enters the org pool at its NEW size (it's stopped
       // now, so not yet counted — exclude it defensively and add the new size).
-      const pv = await poolViolation(db, auth.orgId, newCpu, newRam, newDisk, id);
-      if (pv) return err(c, 429, 'pool_exceeded', `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, this resize needs ${pv.adding} more`, { resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap });
+      // Every role: an admin resize can starve the region too (orgPool.ts).
+      const pv = await poolViolation(db, sbx.orgId, newCpu, newRam, newDisk, id);
+      if (pv) return c.json(poolExceededBody(pv), 429);
     }
     // Live cpu/ram resize of a running box (liveResize.ts): reserve the delta,
     // resize the VM in place, settle billing at the old size. A VM that cannot
@@ -8649,6 +8642,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Same spawn budget as POST / — a clone mints a new billed VM.
     const throttledClone = await spawnThrottled(c, auth);
     if (throttledClone) return throttledClone;
+    // A clone is a new sandbox in the org's pool, for every role and both clone
+    // kinds (orgPool.ts): without this a clone loop grew an org past any limit.
+    {
+      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb);
+      if (pv) return c.json(poolExceededBody(pv), 429);
+    }
     if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
       const opts = parseRootForkBody(c, rawBody);
       if (opts instanceof Response) return opts;
@@ -8758,6 +8757,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A fork is a new sandbox in the org's pool, for every role and both fork
+    // kinds (orgPool.ts). Checked first, so a refusal costs no snapshot.
+    {
+      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb);
+      if (pv) return c.json(poolExceededBody(pv), 429);
+    }
     if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
       const gate = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
       if (gate === 'insufficient_credits') return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
@@ -9115,6 +9120,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (sbx.createdBy && isUserOverLimit(sbx.orgId, sbx.createdBy)) {
         return c.json({ error: "the sandbox creator's personal spend cap for this period is reached", code: 'user_usage_limit_exceeded' }, 402);
       }
+    }
+    // The org pool, as on /start, for every caller including the edge's
+    // auto-resume (orgPool.ts). Checked before the claim, so a refusal moves
+    // nothing. 429 is one of the edge's REFUSED statuses (apps/edge/src/autoResume.ts):
+    // it answers the visitor at once instead of polling a box that will not come up.
+    {
+      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb, id);
+      if (pv) return c.json(poolExceededBody(pv), 429);
     }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.

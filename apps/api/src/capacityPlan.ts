@@ -43,6 +43,7 @@ export type PlanParams = {
   criticalPct: number;         // allocated now at this % of supply = critical
   nearCapPct: number;          // an org whose peak reaches this % of its cap is near it
   suggestHeadroom: number;     // suggested cap = peak × this, rounded up
+  fleetSharePct: number;       // limits.org_max_fleet_share_pct: no org above this share of the region
   ramRatioFor: (pool: string) => number;
   cpuRatio: number;
 };
@@ -62,12 +63,17 @@ export type PoolPlan = {
 };
 export type OrgPlan = {
   org_id: string; name: string | null; tier: string | null;
-  cap: Res; now: Res; p95: Res; peak: Res;
-  peak_cap_pct: number;                // max over CPU/RAM/disk of peak / cap
+  cap: Res;                            // the pool ENFORCED: min(configured, share ceiling)
+  configured_cap: Res;                 // its tier / override
+  share_ceiling: Res;                  // fleetSharePct of the region, never below one host
+  clamped: boolean;                    // the share ceiling, not the tier, binds
+  now: Res; p95: Res; peak: Res;
+  peak_cap_pct: number;                // max over CPU/RAM/disk of peak / enforced cap
   near_cap: boolean;
   suggested_cap: Res;
   denials_1h: number;
 };
+export type PlanFinding = { severity: 'info' | 'warning' | 'critical'; key: string; message: string };
 export type CapacityPlan = {
   region: string;
   generated_at: string;
@@ -80,10 +86,14 @@ export type CapacityPlan = {
   overbooking: { cpu: number; ram: number };  // committed / supply
   buy: { hosts: number; summary: string };
   status: 'ok' | 'buy' | 'critical' | 'no_data';
+  /** What an operator must know, worst first: hosts to buy, overbooking, clamped orgs. */
+  findings: PlanFinding[];
+  /** The pool a NEW org gets (no tier yet): the global default, held to the share ceiling. */
+  signup_pool: Res;
 };
 
 export const DEFAULT_PLAN_PARAMS: Omit<PlanParams, 'ramRatioFor' | 'cpuRatio'> = {
-  windowDays: 7, growthMargin: 0.25, leadDays: 14, criticalPct: 90, nearCapPct: 80, suggestHeadroom: 1.35,
+  windowDays: 7, growthMargin: 0.25, leadDays: 14, criticalPct: 90, nearCapPct: 80, suggestHeadroom: 1.35, fleetSharePct: 40,
 };
 
 const ZERO: Res = { cpu: 0, ramMb: 0, diskGb: 0 };
@@ -136,8 +146,33 @@ function modeShape(hosts: PlanHost[]): Res | null {
 
 export function computeCapacityPlan(input: {
   region: string; now: Date; hosts: PlanHost[]; samples: PlanSample[]; orgs: PlanOrg[]; params: PlanParams;
+  signupPool?: Res;
 }): CapacityPlan {
-  const { region, now, hosts, samples, orgs, params: P } = input;
+  const { region, now, hosts, samples, params: P } = input;
+  // The region's placeable supply and the per-org share ceiling, exactly as
+  // orgPool.ts enforces it: fleetSharePct of supply, never below one host.
+  const ready0 = hosts.filter((h) => h.ready);
+  const hostAlloc = ready0.map((h) => ({
+    cpu: Math.floor(h.cpuTotal * P.cpuRatio), ramMb: Math.floor(h.ramTotalMb * P.ramRatioFor(h.pool)), diskGb: h.diskTotalGb,
+  }));
+  const regionSupply = hostAlloc.reduce((a, h) => add(a, h), ZERO);
+  const pct = Math.min(100, Math.max(1, P.fleetSharePct));
+  const ceiling: Res = {
+    cpu: Math.max(Math.floor((regionSupply.cpu * pct) / 100), ...hostAlloc.map((h) => h.cpu), 0),
+    ramMb: Math.max(Math.floor((regionSupply.ramMb * pct) / 100), ...hostAlloc.map((h) => h.ramMb), 0),
+    diskGb: Math.max(Math.floor((regionSupply.diskGb * pct) / 100), ...hostAlloc.map((h) => h.diskGb), 0),
+  };
+  // As orgPool.shareCeiling: a ceiling that is the whole region (one host) does not bind.
+  const binds = { cpu: ceiling.cpu < regionSupply.cpu, ramMb: ceiling.ramMb < regionSupply.ramMb, diskGb: ceiling.diskGb < regionSupply.diskGb };
+  const hasSupply = hostAlloc.length > 0;
+  const enforced = (c: Res): Res => (hasSupply
+    ? {
+        cpu: binds.cpu ? Math.max(1, Math.min(c.cpu, ceiling.cpu)) : c.cpu,
+        ramMb: binds.ramMb ? Math.max(1, Math.min(c.ramMb, ceiling.ramMb)) : c.ramMb,
+        diskGb: binds.diskGb ? Math.max(1, Math.min(c.diskGb, ceiling.diskGb)) : c.diskGb,
+      }
+    : c);
+  const orgs = input.orgs.map((o) => ({ ...o, configured: o.cap, cap: enforced(o.cap) }));
   const orgById = new Map(orgs.map((o) => [o.orgId, o]));
   const cutoff = now.getTime() - P.windowDays * 86_400_000;
   const live = samples.filter((s) => new Date(s.ts).getTime() >= cutoff);
@@ -242,10 +277,13 @@ export function computeCapacityPlan(input: {
   const orgPlans: OrgPlan[] = [...orgIds].map((id) => {
     const o = orgById.get(id);
     const cap = o?.cap ?? ZERO;
+    const configured = o?.configured ?? ZERO;
     const st = seriesStats(orgSeries.get(id) ?? []);
     const peak_cap_pct = Math.max(pctOf(st.peak.cpu, cap.cpu), pctOf(st.peak.ramMb, cap.ramMb), pctOf(st.peak.diskGb, cap.diskGb));
     return {
-      org_id: id, name: o?.name ?? null, tier: o?.tier ?? null, cap, now: st.now, p95: st.p95, peak: st.peak,
+      org_id: id, name: o?.name ?? null, tier: o?.tier ?? null, cap, configured_cap: configured, share_ceiling: ceiling,
+      clamped: hasSupply && ((binds.cpu && configured.cpu > ceiling.cpu) || (binds.ramMb && configured.ramMb > ceiling.ramMb) || (binds.diskGb && configured.diskGb > ceiling.diskGb)),
+      now: st.now, p95: st.p95, peak: st.peak,
       peak_cap_pct, near_cap: peak_cap_pct >= P.nearCapPct,
       suggested_cap: {
         cpu: roundUp(st.peak.cpu * P.suggestHeadroom, 16),
@@ -257,6 +295,7 @@ export function computeCapacityPlan(input: {
   }).sort((a, b) => b.peak.ramMb - a.peak.ramMb || a.org_id.localeCompare(b.org_id));
 
   const committed = orgPlans.filter((o) => o.peak.ramMb > 0 || o.now.ramMb > 0).reduce((a, o) => add(a, o.cap), ZERO);
+  const gbOf = (mb: number) => Math.round(mb / 1024);
   const supply = pools.reduce((a, p) => add(a, p.supply), ZERO);
   const buyPools = pools.filter((p) => p.hosts_to_buy > 0);
   const hostsToBuy = buyPools.reduce((a, p) => a + p.hosts_to_buy, 0);
@@ -268,6 +307,23 @@ export function computeCapacityPlan(input: {
       : 'no hosts to buy';
   const rank = { no_data: 0, ok: 1, buy: 2, critical: 3 } as const;
   const status = pools.reduce<CapacityPlan['status']>((s, p) => (rank[p.status] > rank[s] ? p.status : s), pools.length ? 'ok' : 'no_data');
+  const findings: PlanFinding[] = [];
+  for (const p of pools) {
+    if (p.status === 'critical') findings.push({ severity: 'critical', key: `pool_critical:${p.pool}`, message: `${region}/${p.pool}: ${p.reason}. ${p.hosts_to_buy ? `Buy ${p.hosts_to_buy} host(s) now.` : ''}`.trim() });
+    else if (p.status === 'buy') findings.push({ severity: 'warning', key: `pool_buy:${p.pool}`, message: `${region}/${p.pool}: buy ${p.hosts_to_buy || 1} host(s) — ${p.reason}` });
+  }
+  const supplyAll = pools.reduce((a, p) => add(a, p.supply), ZERO);
+  if (supplyAll.ramMb > 0 && committed.ramMb > supplyAll.ramMb) {
+    findings.push({ severity: 'info', key: 'overbooked', message: `${region}: the pools of active orgs total ${gbOf(committed.ramMb)} GB RAM against ${gbOf(supplyAll.ramMb)} GB of supply (${Math.round((100 * committed.ramMb) / supplyAll.ramMb) / 100}×). Fine while use stays below supply; the buy check above watches the use.` });
+  }
+  for (const o of orgPlans.filter((x) => x.clamped)) {
+    findings.push({ severity: 'info', key: `clamped:${o.org_id}`, message: `${o.name ?? o.org_id}: its ${o.tier ?? 'default'} pool (${o.configured_cap.cpu} vCPU / ${gbOf(o.configured_cap.ramMb)} GB) is above its ${pct}% share of ${region}; it is enforced at ${o.cap.cpu} vCPU / ${gbOf(o.cap.ramMb)} GB until the region grows.` });
+  }
+  for (const o of orgPlans.filter((x) => x.denials_1h > 0)) {
+    findings.push({ severity: 'info', key: `capped:${o.org_id}`, message: `${o.name ?? o.org_id} hit its pool ${o.denials_1h} time(s) in the last hour (429 pool_exceeded): it capped out instead of taking the region.` });
+  }
+  const rankF = { critical: 0, warning: 1, info: 2 } as const;
+  findings.sort((a, b) => rankF[a.severity] - rankF[b.severity]);
   return {
     region, generated_at: now.toISOString(), window_days: P.windowDays,
     params: { growth_margin: P.growthMargin, lead_days: P.leadDays, critical_pct: P.criticalPct, near_cap_pct: P.nearCapPct },
@@ -278,5 +334,7 @@ export function computeCapacityPlan(input: {
     },
     buy: { hosts: hostsToBuy, summary },
     status,
+    findings,
+    signup_pool: enforced(input.signupPool ?? ZERO),
   };
 }
