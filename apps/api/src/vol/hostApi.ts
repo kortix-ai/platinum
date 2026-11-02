@@ -675,11 +675,16 @@ export async function hostGetMeta(hostId: string, kind: string, shaHex: string, 
  * commit it). Only format 2 volumes write chunks.
  */
 async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId: string } | HostReply> {
-  const [vol] = await db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, format: volumes.volFormat }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+  // The mount read goes out with the volume's (one round trip, not two): a
+  // committing mount's host is the usual caller, and the gateway's answer
+  // just does not use it.
+  const [[vol], [m]] = await Promise.all([
+    db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, format: volumes.volFormat }).from(volumes).where(eq(volumes.id, volumeId)).limit(1),
+    db.select({ id: volumeMounts.id }).from(volumeMounts)
+      .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1),
+  ]);
   if (!vol) return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
   if (vol.gw !== hostId) {
-    const [m] = await db.select({ id: volumeMounts.id }).from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1);
     if (!m && !(await hostHasReplica(hostId, volumeId))) return deny('this host neither mounts that volume nor is its gateway');
   }
   if (Number(vol.format ?? 1) < 2) return { status: 409, body: { error: 'the volume stores whole blocks (format 1)', code: 'conflict' } };

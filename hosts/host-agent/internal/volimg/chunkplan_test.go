@@ -225,6 +225,8 @@ type synthCommit struct {
 	n       int
 	lastRes ChunkedResult
 	cdc     *Chunker
+	// reported: ChunkedWrite.Reported (nil: the write waits for its reports).
+	reported func(wait func())
 }
 
 func (c *synthCommit) commit(s *synthImage, dirty map[int64]bool, changed []*synthFile) {
@@ -256,7 +258,7 @@ func (c *synthCommit) commit(s *synthImage, dirty map[int64]bool, changed []*syn
 	base := c.shas
 	res, err := WriteChunked(ctx, ChunkedWrite{
 		Org: c.org, VolumeID: "vol", Upload: fmt.Sprintf("vc_%d_%p", c.n, c), Store: c.st, Catalog: c.cat, Shas: newShas,
-		PendingWait: 2 * time.Second, Logf: c.t.Logf,
+		PendingWait: 2 * time.Second, Logf: c.t.Logf, Reported: c.reported,
 		Plan: ChunkPlanIn{
 			Blocks: plan, CDC: c.cdc,
 			Read:  func(off int64, p []byte) error { copy(p, s.img[off:]); return nil },

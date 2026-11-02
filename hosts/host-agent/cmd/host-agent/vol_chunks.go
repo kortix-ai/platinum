@@ -87,7 +87,7 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 	}
 	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{
 		Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Catalog: cat, Shas: shas, Logf: logf, Known: known,
-		OnStored: onStored, Prefetch: prefetch,
+		OnStored: onStored, Prefetch: prefetch, Reported: r.Reported,
 		Plan: volimg.ChunkPlanIn{
 			Blocks: blocks, Files: files, Dirty: r.Dirty, Whole: r.Whole,
 			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },

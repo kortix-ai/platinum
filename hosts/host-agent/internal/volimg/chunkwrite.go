@@ -96,6 +96,14 @@ type ChunkedWrite struct {
 	// process (whose store has claimed none of them yet) does not claim
 	// them one by one on the planner's path.
 	Prefetch []SHA
+	// Reported, when set, takes over the wait for the write's catalog
+	// reports still in flight when its recipes are stored: the write
+	// returns then, handing Reported the func that waits for them, and the
+	// caller runs that before it is done (vold: beside the head CAS, which
+	// nothing in a report has to precede). Those reports keep ctx's values
+	// but not its cancellation, for at most catalogBudget. Unset, the write
+	// waits for them itself before it returns.
+	Reported func(wait func())
 }
 
 // ChunkedResult describes one format 2 write.
@@ -326,7 +334,12 @@ type chunkWriter struct {
 	repQ      [][]ChunkRef
 	repClosed bool
 	reporters sync.WaitGroup
-	catErrs   atomic.Int64
+	// repCtx is what reports run under: the write's own context, or (a
+	// write whose caller waits for them, ChunkedWrite.Reported) one the
+	// write's return does not cancel. joinOnce ends the write's part.
+	repCtx   context.Context
+	joinOnce sync.Once
+	catErrs  atomic.Int64
 	// storedFails: Stored reports failed in a row, across uploads.
 	storedFails atomic.Int64
 	// storedSpent: nanoseconds spent in Stored reports, across uploads.
@@ -409,6 +422,22 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 		pbIdx: map[SHA][]int{}, packsAhead: make(chan struct{}, packsAheadMax)}
 	cw.pb = cw.newPack()
 	cw.repCond = sync.NewCond(&cw.repMu)
+	cw.repCtx = ctx
+	repCancel := func() {}
+	if w.Reported != nil {
+		cw.repCtx, repCancel = context.WithTimeout(context.WithoutCancel(ctx), catalogBudget)
+	}
+	// The reporters are joined here, or their wait is handed to the caller.
+	joinReports := func() {
+		cw.joinOnce.Do(func() {
+			if w.Reported == nil {
+				cw.reporters.Wait()
+				repCancel()
+				return
+			}
+			w.Reported(func() { cw.reporters.Wait(); repCancel() })
+		})
+	}
 	if w.Catalog != nil {
 		n := reportWidth
 		if w.Parallel > 0 {
@@ -427,7 +456,7 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 		cw.stopRegister()
 		cw.uploads.Wait()
 		cw.closeReports()
-		cw.reporters.Wait()
+		joinReports()
 	}()
 	err := cw.write(t0)
 	if h := holdOf(ctx); h != nil && cw.plan != nil {
@@ -441,7 +470,7 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	cw.stopRegister()
 	cw.uploads.Wait()
 	cw.closeReports()
-	cw.reporters.Wait()
+	joinReports()
 	cw.res.Stored = cw.stored
 	cw.res.CatalogErrors = int(cw.catErrs.Load())
 	return cw.res, err
@@ -1051,8 +1080,9 @@ func (cw *chunkWriter) closeReports() {
 // they were stored, while the budget and the breaker allow; past them the
 // queue is dropped. A report is a hint for other writers, so it runs off
 // the upload slots: a slow catalog costs dedup, not the PUTs. The write
-// waits for its reporters before it returns; what is left for them then is
-// bounded by catalogBudget over the reporters.
+// (or, with ChunkedWrite.Reported, its caller) waits for its reporters;
+// what is left for them then is bounded by catalogBudget over the
+// reporters.
 func (cw *chunkWriter) reporter() {
 	defer cw.reporters.Done()
 	for {
@@ -1076,8 +1106,12 @@ func (cw *chunkWriter) report(refs []ChunkRef) {
 	if cw.storedFails.Load() >= claimFailMax || time.Duration(cw.storedSpent.Load()) >= catalogBudget {
 		return
 	}
+	ctx := cw.repCtx
+	if ctx == nil {
+		ctx = cw.ctx
+	}
 	t0 := time.Now()
-	err := cw.w.Catalog.Stored(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, refs)
+	err := cw.w.Catalog.Stored(ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, refs)
 	d := int64(time.Since(t0))
 	if after := cw.storedSpent.Add(d); time.Duration(after-d) < catalogBudget && time.Duration(after) >= catalogBudget {
 		cw.w.Logf("chunk catalog: reports took %s of this write; storing the rest without reporting it", catalogBudget)

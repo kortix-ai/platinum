@@ -883,13 +883,16 @@ async function handoffWait(c: any, volumeId: string, mountId: string | null) {
  */
 async function apiCommitCommand(sbx: { id: string; hostId: string }, commitMountId: string): Promise<{ cmdId: string; joined: boolean }> {
   const out = await db.transaction(async (tx: any) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`volume.commit:${commitMountId}`}, 0))`);
-    const [row] = await tx.execute(sql`
+    // The lock is started first (.then) and the read pipelined behind it: the
+    // server runs the read once the lock is held, with its own snapshot, in
+    // the same round trip.
+    const locked = tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`volume.commit:${commitMountId}`}, 0))`).then(() => undefined);
+    const [, [row]] = await Promise.all([locked, tx.execute(sql`
       SELECT id FROM host_commands
        WHERE sandbox_id = ${sbx.id} AND host_id = ${sbx.hostId} AND op = 'volume.commit'
          AND status = 'pending' AND picked_at IS NULL
          AND payload->>'mountId' = ${commitMountId} AND payload->>'reason' = 'api'
-       ORDER BY created_at DESC LIMIT 1`) as Array<{ id: string }>;
+       ORDER BY created_at DESC LIMIT 1`) as Promise<Array<{ id: string }>>]);
     if (row) return { cmdId: row.id, joined: true };
     const id = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: commitMountId, reason: 'api' } }, tx);
     return { cmdId: id, joined: false };
@@ -1389,8 +1392,10 @@ export const sandboxVolumesRoute = new Hono<Env>()
   }))
 
   .post('/:id/volumes/:mount/commit', wrap(async (c) => {
-    const sbx = await loadSandbox(c);
-    const m = await findSandboxMount(sbx.id, mountParam(c));
+    // The mount is looked up beside the sandbox (one round trip): it is keyed
+    // by the sandbox id in the path, and nothing of it is used unless the
+    // sandbox is the caller's.
+    const [sbx, m] = await Promise.all([loadSandbox(c), findSandboxMount(c.req.param('id'), mountParam(c))]);
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.readOnly) return err(c, 409, 'read_only_mount', 'a read-only mount has nothing to commit');
     const body = await jsonObjectBody(c.req);

@@ -3534,7 +3534,29 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // tarball an earlier archive of this sandbox left behind. Captured inside
     // the transaction, deleted after the commit (storageReclaim.ts).
     let supersededTarball: { sandboxId: string; key: string; bucket: string | null; etag: string | null } | null = null;
-    await db.transaction(async (tx) => {
+    // The finalized row, handed to the command's waiters (notifyCommand).
+    let finalizedRow: typeof hostCommands.$inferSelect | undefined;
+    const finalize = (h: Pick<typeof db, 'update'>) => h.update(hostCommands).set({
+      status: body.status,
+      result: body.result,
+      errorMessage: body.errorMessage,
+      finishedAt: new Date(),
+      attempts: attemptsAfter,
+    }).where(and(
+      eq(hostCommands.id, body.commandId),
+      eq(hostCommands.hostId, hostId),
+      sql`${hostCommands.finishedAt} IS NULL`,
+    )).returning();
+    // A volume command's completion that carries no sandbox state writes only
+    // its own row in here (its mount rows follow after, onVolCommandComplete):
+    // one statement, which needs no transaction around it, and a transaction
+    // costs two more round trips (BEGIN, COMMIT) before the waiter hears.
+    const finalizeOnly = !!origCmd?.op.startsWith('volume.') && !body.sandboxStateUpdate && !lateStop;
+    if (finalizeOnly) {
+      const finalized = await finalize(db);
+      if (finalized.length) finalizedRow = finalized[0];
+      else duplicateRace = true;
+    } else await db.transaction(async (tx) => {
       // Conditional finalize: WHERE finished_at IS NULL closes the race two
       // concurrent duplicate completes could win past the early check above —
       // only the first finalizes; the loser sees 0 rows and skips all side
@@ -3545,22 +3567,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // transaction ends and releases it.
       const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
       const [finalized, lockedRows] = await Promise.all([
-        tx.update(hostCommands).set({
-          status: body.status,
-          result: body.result,
-          errorMessage: body.errorMessage,
-          finishedAt: new Date(),
-          attempts: attemptsAfter,
-        }).where(and(
-          eq(hostCommands.id, body.commandId),
-          eq(hostCommands.hostId, hostId),
-          sql`${hostCommands.finishedAt} IS NULL`,
-        )).returning({ id: hostCommands.id }),
+        finalize(tx),
         lockSandboxId
           ? tx.select(SANDBOX_NO_ENV).from(sandboxes).where(eq(sandboxes.id, lockSandboxId)).limit(1).for('update')
           : Promise.resolve([] as LockedSandboxRow[]),
       ]);
       if (!finalized.length && !lateStop) { duplicateRace = true; return; }
+      finalizedRow = finalized[0];
 
       // sandbox.backup completes WITHOUT a sandboxStateUpdate (the box is still
       // running) — its result lives on an orthogonal column set (backup_state /
@@ -4075,7 +4088,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The transaction above is COMMITTED. Anyone holding a request open for
     // this command (waitForCommand) or for this sandbox's state (maybeWait)
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
-    notifyCommand(body.commandId);
+    notifyCommand(body.commandId, finalizedRow);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
     if (changedSandboxId) notifySandbox(changedSandboxId, appliedStateRow);
     // A cell that just came up (or went away) changes its host's peer group,

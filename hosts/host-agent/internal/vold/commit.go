@@ -1581,6 +1581,17 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	}()
 	var chunkRes ChunkedResult
 	var tChunks time.Duration
+	// The wait for the chunk write's last catalog reports, handed over when
+	// its recipes are stored: they tell the catalog where this commit's new
+	// chunks went, which the head CAS need not wait for, so they run beside
+	// it. The try still ends after them, as it did. Set by the write's
+	// goroutine before wg.Done; every return below comes after wg.Wait.
+	var reportsWait func()
+	defer func() {
+		if reportsWait != nil {
+			reportsWait()
+		}
+	}()
 	enterStage(ctx, "upload")
 	if chunked && idxErr == nil {
 		enterStage(ctx, "chunks")
@@ -1593,7 +1604,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			defer wg.Done()
 			defer func() { tChunks = time.Since(t0) }()
 			var err error
-			chunkRes, err = m.writeChunked(hctx, e, base, newMap, dirty, files, packed)
+			chunkRes, err = m.writeChunked(hctx, e, base, newMap, dirty, files, packed, func(wait func()) { reportsWait = wait })
 			if err != nil {
 				err = fmt.Errorf("chunked blocks: %w", err)
 			} else if packed {
