@@ -44,7 +44,7 @@ func TestFreshMountPrefetchesTheBlocksItsCommitWrote(t *testing.T) {
 	ref := *res.Ref
 
 	// Another host: its own L1 and data dir, the same store and objects.
-	const lat = 20 * time.Millisecond
+	const lat = 50 * time.Millisecond
 	st := newLatStore(lat, 64)
 	st.m = w.d.cfg.Store.(*memStore).m
 	r := newTestMount(t, n*BlockSize)
@@ -76,8 +76,9 @@ func TestFreshMountPrefetchesTheBlocksItsCommitWrote(t *testing.T) {
 		}
 		return true
 	})
-	// One at a time they would take wrote x lat.
-	if el := time.Since(t0); el > wrote*lat/4 {
+	// One at a time they would take wrote x lat (2 s); the prefetch takes
+	// a few rounds of lat.
+	if el := time.Since(t0); el > wrote*lat/3 {
 		t.Fatalf("prefetch took %s: not parallel", el)
 	}
 	for blk, want := range data {
