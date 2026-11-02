@@ -66,13 +66,78 @@
       "result": "pass",
       "detail": "api-unit, api-int, test-guards and 27 other checks passed on the PR head (30 pass; feature-evidence failed only for this missing file)",
       "source": "https://github.com/kortix-ai/platinum/pull/2487/checks"
+    },
+    {
+      "kind": "preprod-gate",
+      "commit": "e5419d1af5aa0a97deca062bd60d18a395dcd15c",
+      "run_id": "e5419d1af5aa-20261102T165835Z",
+      "verdict": "PASS",
+      "reference": "6431fcb890f4-20261102T163141Z",
+      "giga": "026b7a0ce366",
+      "tests": {
+        "pass": 213,
+        "fail": 0,
+        "not_run": 0,
+        "skipped": 1,
+        "total": 214,
+        "tiers": {
+          "light": {
+            "checks": 142,
+            "pass": 142,
+            "fail": 0,
+            "skip": 0
+          },
+          "heavy": {
+            "checks": 68,
+            "pass": 67,
+            "fail": 0,
+            "skip": 1
+          },
+          "destructive": {
+            "checks": 4,
+            "pass": 4,
+            "fail": 0,
+            "skip": 0
+          }
+        }
+      },
+      "latency_p50_ms": {
+        "client.create": {
+          "candidate": 1173,
+          "reference": 1177,
+          "state": "steady"
+        },
+        "client.start": {
+          "candidate": 114,
+          "reference": 115,
+          "state": "steady"
+        },
+        "client.stop": {
+          "candidate": 384,
+          "reference": 368,
+          "state": "steady"
+        },
+        "host.create": {
+          "candidate": 1164,
+          "reference": 1166,
+          "state": "steady"
+        },
+        "host.start": {
+          "candidate": 99,
+          "reference": 100,
+          "state": "steady"
+        },
+        "boot.waitGuestReady": {
+          "candidate": 1110,
+          "reference": 1106,
+          "state": "steady"
+        }
+      },
+      "detail": "213/214 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against 6431fcb890f4-20261102T163141Z",
+      "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh e5419d1af5aa0a97deca062bd60d18a395dcd15c (bench CP: /var/lib/giga/preprod/e5419d1af5aa-20261102T165835Z/metrics.json)"
     }
   ],
   "not_measured": [
-    {
-      "what": "a pre-prod gate run on this head",
-      "why": "the lane was gating staging candidate 6431fcb89 for the next prod promotion; run it after that run finishes"
-    },
     {
       "what": "prod 500s from socket resets after deploy",
       "why": "not merged yet; after promotion grep 'unhandled: Error: read ECONNRESET' per day (expect 0) and count '[server] ... transient DB connection drop (ECONNRESET)'"
