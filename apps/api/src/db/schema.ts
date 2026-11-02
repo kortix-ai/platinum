@@ -1231,8 +1231,35 @@ export const sandboxSpawnAdmissions = pgTable('sandbox_spawn_admissions', {
   orgId:     text('org_id').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  // The resources this create asks for, so a concurrent admission counts them
+  // against the org's aggregate pool before the sandbox row exists
+  // (sandbox_spawn_admit_pool, migration 0167). 0 on rows written by the
+  // in-flight-only sandbox_spawn_admit.
+  cpu:       integer('cpu').default(0).notNull(),
+  ramMb:     integer('ram_mb').default(0).notNull(),
+  diskGb:    integer('disk_gb').default(0).notNull(),
 }, (t) => ({
   orgExpiresIdx: index('sandbox_spawn_admissions_org_expires_idx').on(t.orgId, t.expiresAt),
+}));
+
+// Allocated compute per org, region and host pool, sampled every 5 minutes by
+// the leader (capacitySampler.ts). The demand side of the capacity plan: its
+// peak and p95 over 7 days, against the fleet's allocatable capacity, say how
+// many hosts to buy (capacityPlan.ts). pool is the pool the sandboxes LANDED in
+// (sandboxes.placed_pool), so a dedicated pool's spill onto the general fleet
+// counts against the general fleet. Kept 35 days.
+export const capacitySamples = pgTable('capacity_samples', {
+  ts:        timestamp('ts', { withTimezone: true }).notNull(),
+  region:    text('region').notNull(),
+  pool:      text('pool').notNull(),
+  orgId:     text('org_id').notNull(),
+  sandboxes: integer('sandboxes').notNull(),
+  cpu:       integer('cpu').notNull(),
+  ramMb:     bigint('ram_mb', { mode: 'number' }).notNull(),
+  diskGb:    integer('disk_gb').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.ts, t.region, t.pool, t.orgId] }),
+  orgTsIdx: index('capacity_samples_org_ts_idx').on(t.orgId, t.ts),
 }));
 
 // Per-sandbox warm-cache replicas. After a sandbox's stop-snap finishes

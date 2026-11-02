@@ -28,7 +28,7 @@ test('below the cap: admitted, with an id to consume or release', async () => {
 
 test('at the cap: refused with the count and the cap the 429 reports', async () => {
   next = async () => [{ admitted: false, inflight: 20 }];
-  expect(await admitInflight('org_a', 20)).toEqual({ admitted: false, inflight: 20, cap: 20 });
+  expect(await admitInflight('org_a', 20)).toEqual({ admitted: false, kind: 'inflight', inflight: 20, cap: 20 });
 });
 
 test('the statement failing lets the create through UNGATED, so the in-tx count still runs', async () => {

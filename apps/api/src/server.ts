@@ -96,6 +96,7 @@ import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
+import { startCapacityPlanner } from './capacitySampler';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startInferenceWarmer } from './inferenceWarm';
 import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled } from './config';
@@ -3155,6 +3156,9 @@ setInterval(() => { if (globalLeader.isLeader()) void promoteMeteringIfReady(); 
 // reconciler, with its own leadership check per pass for the same reason as
 // startBoundarySentinel. Each reaper's flag still gates it.
 startStorageReclaimLoop(() => regionLeader.isLeader());
+// The capacity plan: this region's allocation per org every 5 minutes, and the
+// hosts it must own against the limits its orgs hold (capacitySampler.ts).
+startCapacityPlanner(() => regionLeader.isLeader());
 // The node replicas' sequencer stream (vol/seqPump.ts): one long poll per
 // streaming host and the ordered pushes, on the region leader. It holds no
 // connection while no volume streams (flags.vol_seq_stream).

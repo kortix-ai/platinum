@@ -78,7 +78,7 @@ import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCap
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
@@ -1220,8 +1220,8 @@ async function poolViolation(
   exec: { execute: (q: any) => Promise<any> },
   orgId: string, addCpu: number, addRamMb: number, addDiskGb: number, excludeSbxId?: string,
 ): Promise<{ resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number } | null> {
+  // Always finite (orgPoolLimits): every org's pool is counted.
   const cap = orgPoolLimits(orgId);
-  if (poolIsUnlimited(cap)) return null; // unlimited → no query (same predicate shouldSkipSpawnLock keys on)
   const rows = await exec.execute(sqlExpr`
     SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(ram_mb), 0)::int AS ram_mb, COALESCE(SUM(disk_gb), 0)::int AS disk_gb
       FROM sandboxes
@@ -4146,6 +4146,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     const inflightExceeded = (inflight: number, cap: number) =>
       c.json({ error: `too many starts in flight (${inflight}/${cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight, cap }, 429);
+    const poolExceeded = (resource: 'cpu' | 'ram_mb' | 'disk_gb', used: number, adding: number, cap: number) => {
+      const unit = resource === 'cpu' ? 'vCPU' : resource === 'disk_gb' ? 'GB disk' : 'MB RAM';
+      return c.json({
+        error: `org resource pool exhausted — ${used}/${cap} ${unit} in use, this sandbox needs ${adding} more. Stop some sandboxes or ask the operator to raise your tier.`,
+        code: 'pool_exceeded', resource, used, adding, cap,
+      }, 429);
+    };
 
     // Decided once per request, so the in-flight admission below and the lock
     // decision inside the transaction (and its retries) always agree.
@@ -4166,8 +4173,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // statement failed and the gate let it through) keeps the in-tx count.
     let inflightGated = false;
     if (skipSpawnLock) {
-      const adm = await admitInflight(auth.orgId, orgLimits(auth.orgId).inflight);
-      if (!adm.admitted) return inflightExceeded(adm.inflight, adm.cap);
+      // The org's aggregate pool is admitted in the same statement, against the
+      // same sizes the in-transaction poolViolation would count.
+      const pool = orgPoolLimits(auth.orgId);
+      const adm = await admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
+        cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, ...pool,
+      });
+      if (!adm.admitted) {
+        if (adm.kind === 'pool') {
+          fireForget('audit', audit(auth, 'sandbox.create.pool_exceeded', adm.resource, c, { resource: adm.resource, used: adm.used, adding: adm.adding, cap: adm.cap }));
+          return poolExceeded(adm.resource, adm.used, adm.adding, adm.cap);
+        }
+        return inflightExceeded(adm.inflight, adm.cap);
+      }
       inflightAdmissionId = adm.id;
       inflightGated = adm.gated;
     }
@@ -4360,7 +4378,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                AND deleted_at IS NULL
                AND state IN ('provisioning', 'starting')
           `) as any,
-          poolViolation(tx, auth.orgId, body.cpu, body.ram_mb, body.disk_gb),
+          // Admitted before the transaction with the in-flight cap (inflightGated).
+          inflightGated ? Promise.resolve(null) : poolViolation(tx, auth.orgId, body.cpu, body.ram_mb, body.disk_gb),
         ]);
         if (inflightRows) {
           const inflight = inflightRows[0].inflight as number;
@@ -5014,11 +5033,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     if (outcome.kind === 'inflight_exceeded') return inflightExceeded(outcome.inflight, outcome.cap);
     if (outcome.kind === 'pool_exceeded') {
-      const unit = outcome.resource === 'cpu' ? 'vCPU' : outcome.resource === 'disk_gb' ? 'GB disk' : 'MB RAM';
-      return c.json({
-        error: `org resource pool exhausted — ${outcome.used}/${outcome.cap} ${unit} in use, this sandbox needs ${outcome.adding} more. Stop some sandboxes or ask the operator to raise your tier.`,
-        code: 'pool_exceeded', resource: outcome.resource, used: outcome.used, adding: outcome.adding, cap: outcome.cap,
-      }, 429);
+      fireForget('audit', audit(auth, 'sandbox.create.pool_exceeded', outcome.resource, c, { resource: outcome.resource, used: outcome.used, adding: outcome.adding, cap: outcome.cap }));
+      return poolExceeded(outcome.resource, outcome.used, outcome.adding, outcome.cap);
     }
     if (outcome.kind === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
@@ -10121,6 +10137,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 // everything else commits before the response, as it did pre-helper.
 const BUFFERED_ACTIONS = new Set([
   'sandbox.exec', 'sandbox.run_code', 'sandbox.rename', 'sandbox.create.no_capacity',
+  // An org at its pool cap retries at its own rate (a CI fleet: thousands an hour).
+  'sandbox.create.pool_exceeded',
   // Managed-process I/O arrives at keystroke rate (an interactive PTY sends one
   // stdin write per key, and a terminal resize fires on every drag frame), so
   // these ride the lossy buffer for the same reason exec does: a synchronous
@@ -10131,9 +10149,12 @@ const BUFFERED_ACTIONS = new Set([
 ]);
 async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any, metadata?: Record<string, unknown>) {
   const failed = action.endsWith('.failed') || action.endsWith('.no_capacity');
+  // An org at its own pool cap is the limit working, not a platform fault: a
+  // denial the admin Capacity page counts, never a page.
+  const denied = action.endsWith('.pool_exceeded');
   await writeAudit(c, action, {
     resourceType: 'sandbox', resourceId,
-    status: failed ? 'error' : 'ok',
+    status: failed ? 'error' : denied ? 'denied' : 'ok',
     metadata,
     sync: !BUFFERED_ACTIONS.has(action),
   });

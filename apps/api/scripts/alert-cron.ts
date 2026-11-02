@@ -460,6 +460,16 @@ export interface Metrics {
   // machine with their disk not saving.
   /** Running sandboxes whose in-VM agent has missed guestUnreachableMisses consecutive 30 s probes, on a host still reporting. */
   guestUnreachable: number;
+  // The capacity plan (capacityPlan.ts), stored by this region's leader every 5
+  // minutes in region_state 'capacity.plan'. Prod 2026-11-02: the fleet's 7-day
+  // peak passed what it could place and nothing said "buy a host"; one org's
+  // spill refused every 12 GB create of another for four hours.
+  /** Hosts the plan says to buy across this region's pools. */
+  capacityHostsToBuy: number;
+  /** Pools whose allocation is past the critical share of supply, or whose capped peak exceeds it. */
+  capacityCriticalPools: number;
+  /** Seconds since the plan was last stored; 0 before the first one. */
+  capacityPlanAgeSec: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -584,7 +594,7 @@ export function dbUnreachableAlert(detail: string): Alert {
 // cordonedDetail is context, not a metric: it is the human-readable 'ip (reason)'
 // list that makes the cordon page actionable at a glance. Metrics stays strictly
 // numeric so every value in it is threshold-comparable.
-type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail' | 'staleBackupDetail' | 'diskTrendDetail' | 'volSweepPausedDetail' | 'volSweepAbortedDetail';
+type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail' | 'staleBackupDetail' | 'diskTrendDetail' | 'volSweepPausedDetail' | 'volSweepAbortedDetail' | 'capacityDetail';
 
 export interface GatherResult {
   metrics: Metrics;
@@ -605,6 +615,8 @@ export interface GatherResult {
   volSweepPausedDetail: string;
   /** 'org: reason' for up to three orgs the last block sweep aborted, else ''. */
   volSweepAbortedDetail: string;
+  /** The capacity plan's buy summary per region, else ''. */
+  capacityDetail: string;
   /** The check keys, in the exact order their queries were issued. The unit
    *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
    *  this to bind scripted rows to metrics BY NAME. Without it, inserting a
@@ -1704,13 +1716,27 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     ['volSweepAbortedDetail', sql`SELECT COALESCE((SELECT string_agg(w.key || ': ' || left(w.value, 200), '; ')
           FROM (SELECT key, value FROM jsonb_each_text((SELECT value->'abortedWhy' FROM region_state WHERE key = 'vol.gc.block_sweep'
                   AND jsonb_typeof(value->'abortedWhy') = 'object')) ORDER BY key LIMIT 3) w), '')::text AS n`],
+    // The capacity plan the region leader stores every 5 minutes. Appended
+    // last, like every new check (the suite binds scripted rows by name).
+    ['capacityHostsToBuy', sql`SELECT COALESCE((SELECT sum(COALESCE((p->'buy'->>'hosts')::int, 0))
+          FROM region_state, jsonb_array_elements(CASE WHEN jsonb_typeof(value) = 'array' THEN value ELSE '[]'::jsonb END) p
+         WHERE key = 'capacity.plan'), 0)::int AS n`],
+    ['capacityCriticalPools', sql`SELECT COALESCE((SELECT count(*) FROM region_state,
+          jsonb_array_elements(CASE WHEN jsonb_typeof(value) = 'array' THEN value ELSE '[]'::jsonb END) p,
+          jsonb_array_elements(CASE WHEN jsonb_typeof(p->'pools') = 'array' THEN p->'pools' ELSE '[]'::jsonb END) q
+         WHERE key = 'capacity.plan' AND q->>'status' = 'critical'), 0)::int AS n`],
+    ['capacityPlanAgeSec', sql`SELECT COALESCE((SELECT extract(epoch FROM now() - updated_at)::int
+          FROM region_state WHERE key = 'capacity.plan'), 0)::int AS n`],
+    ['capacityDetail', sql`SELECT COALESCE((SELECT string_agg((p->>'region') || ': ' || left(p->'buy'->>'summary', 400), '; ')
+          FROM region_state, jsonb_array_elements(CASE WHEN jsonb_typeof(value) = 'array' THEN value ELSE '[]'::jsonb END) p
+         WHERE key = 'capacity.plan' AND p->>'status' IN ('buy', 'critical')), '')::text AS n`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
-  let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '';
+  let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '', capDetail = '';
   // Every check shares one run budget, attached in this same tick (see run()'s
   // ordering note): a check still unanswered at the deadline is cancelled and
   // counted failed, so the rest of the run still evaluates and delivers.
@@ -1733,6 +1759,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       else if (key === 'diskTrendDetail') diskDet = typeof n === 'string' ? n : '';
       else if (key === 'volSweepPausedDetail') sweepPaused = typeof n === 'string' ? n : '';
       else if (key === 'volSweepAbortedDetail') sweepAborted = typeof n === 'string' ? n : '';
+      else if (key === 'capacityDetail') capDetail = typeof n === 'string' ? n : '';
       // Returned as text so 'Infinity' survives the wire; a malformed value
       // degrades to Infinity, i.e. no alert.
       else if (key === 'diskDaysToValve') {
@@ -1746,7 +1773,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
     }
   });
-  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, keys: checks.map((c) => c[0]) };
+  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, keys: checks.map((c) => c[0]) };
 }
 
 // Where alert-cron keeps its own bookkeeping, and why it moved.
@@ -1938,7 +1965,7 @@ export function volSweepVerdict(m: Pick<Metrics, 'volSweepStaleSec' | 'volSweepS
   return null;
 }
 
-export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = '', volSweepPausedDetail: string = '', volSweepAbortedDetail: string = ''): Alert[] {
+export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = '', volSweepPausedDetail: string = '', volSweepAbortedDetail: string = '', capacityDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
@@ -2276,6 +2303,21 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `the last volume block sweep aborted for ${m.volSweepAborted} org(s): their unique_bytes (the bill) was not refreshed and `
         + `nothing of theirs was reclaimed.${volSweepAbortedDetail ? ` ${volSweepAbortedDetail}.` : ''} region_state 'vol.gc.block_sweep' -> abortedOrgs and abortedWhy name them; 'journalctl -u platinum-vol-sweep' on the CP box `
         + `(or the CP's '[vol-gc]' lines where the unit is not installed) says why` });
+  // The capacity plan. Production only (fleetCheckEnabled): dev and staging
+  // fleets are toys packed with test junk. The plan already caps every org's
+  // demand at its limit, so "buy" means the limits in force do not fit the
+  // hardware at the measured use, not that one org ran away.
+  if (cfg.fleetCheckEnabled && m.capacityCriticalPools > 0)
+    alerts.push({ key: 'capacity_critical', severity: 'critical', count: m.capacityCriticalPools,
+      message: `${m.capacityCriticalPools} host pool(s) are at or past their allocatable capacity: new creates are being or will be refused. `
+        + `${capacityDetail || 'See the admin Capacity page.'} Add hosts (infra/host-install.sh) or lower the tiers that drive the peak.` });
+  else if (cfg.fleetCheckEnabled && m.capacityHostsToBuy > 0)
+    alerts.push({ key: 'capacity_buy', severity: 'warning', count: m.capacityHostsToBuy,
+      message: `the capacity plan says buy ${m.capacityHostsToBuy} host(s): ${capacityDetail || 'see the admin Capacity page'}` });
+  if (m.capacityPlanAgeSec > 1800)
+    alerts.push({ key: 'capacity_plan_stale', severity: 'warning', count: Math.round(m.capacityPlanAgeSec / 60),
+      message: `the capacity plan is ${Math.round(m.capacityPlanAgeSec / 60)} minutes old (refreshed every 5): the region leader's planner is not running. `
+        + `Its '[capacity]' log lines on the leader CP say why; the admin Capacity page and the buy alert are stale until it runs` });
   if (m.volMetaFlushLag > 0)
     alerts.push({ key: 'vol_meta_flush_lag', severity: 'warning', count: m.volMetaFlushLag,
       message: `${m.volMetaFlushLag} volume commit(s) still hold their inline metadata only in Postgres after 5 minutes (the CP flushes it `
@@ -2702,7 +2744,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   } else {
     const adopted = await adoptLegacyAlertState(sql, deps.home ?? alertRegion().home);
     if (adopted.length) console.log(`[alert-cron] adopted legacy alert state from app_config: ${adopted.join(', ')}`);
-    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail } = await gather(sql, cfg);
+    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail } = await gather(sql, cfg);
     // Unconditional, and BEFORE any early return: the anchor has to be written
     // on the very first tick or no slope is ever computable, and it must keep
     // rolling on ticks that raise nothing — which is most of them. Placing it
@@ -2721,7 +2763,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
       const guestDisk = await trackGuestDiskFull(sql, cfg, (deps.now ?? (() => new Date()))().getTime());
       metrics.guestDiskFull = guestDisk.count;
-      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail, volSweepAbortedDetail);
+      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail);
     }
   }
   // The node's own disk, whatever the database said.
