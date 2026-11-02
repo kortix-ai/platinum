@@ -7579,8 +7579,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // a host that cannot offer them (a relocation's target that refused it
       // while its origin was down, or this host after a kernel upgrade) leaves
       // it the way a dead host's box does, rather than fail here again.
+      // Bounded like a capacity relocation: a box that already started on
+      // resume_flap_host_cap hosts in 10 min tries here instead of hopping again
+      // (a fleet mid kernel roll must not walk it around).
       const imageCpu = await memoryImageCpuFeatures(sbx, origHost?.metadata);
-      const cpuIncompatibleHere = cannotRestoreOn(imageCpu, origHost?.metadata);
+      const cpuIncompatibleHere = cannotRestoreOn(imageCpu, origHost?.metadata)
+        && (await resumeHostHops(db, id)) < resumeFlapHostCap();
       // A wedged VMM on the source: the box must leave, like a dead host, and
       // only through a current, generation-bound stop-snap (wedgedSandbox.ts).
       const wedgedDecision = wedgedStartDecision({
@@ -9306,8 +9310,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // (cpuFeatures.ts): the same family is not enough across kernels, and a
       // host that cannot offer them is no place to resume it either.
       const srcCpuFeatures = await memoryImageCpuFeatures(sbx, srcHost?.metadata);
+      // Bounded by the same host-hop cap as /start's (resume_flap_host_cap).
+      const cpuIncompatibleHere = cannotRestoreOn(srcCpuFeatures, srcHost?.metadata)
+        && (await resumeHostHops(db, id)) < resumeFlapHostCap();
       const cantStartHere = ipConflict || sourceUnavailable
-        || cannotRestoreOn(srcCpuFeatures, srcHost?.metadata)
+        || cpuIncompatibleHere
         // The admission rule reserveCapacity() applies to a resident /start, not
         // the raw totals: a host filled past its raw line under an alloc ratio > 1
         // can still take its own box back, and must not push it across hosts.

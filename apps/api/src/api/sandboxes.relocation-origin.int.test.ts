@@ -21,7 +21,7 @@ import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMountId, newVolumeId } from '../vol/paths';
 import { sandboxesRoute } from './sandboxes';
 import { hostsRoute, keepableJailDirs } from './hosts';
@@ -370,7 +370,7 @@ describe('the incident case and its edges', () => {
       VALUES (${`cmd_relstop_${id}`}, ${src}, ${id}, 'sandbox.stop', ${pg!.json({ sandboxId: id })}, 'in_progress', now(), now()) RETURNING id`;
     const res = await app.request(`/h/${src}/commands/complete`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-test-host-id': src },
-      body: JSON.stringify({ commandId: stopCmd, status: 'done', sandboxStateUpdate: { sandboxId: id, state: 'stopped' } }),
+      body: JSON.stringify({ commandId: stopCmd, status: 'done', sandboxStateUpdate: { sandboxId: id, state: 'stopped', snapCaptureToken: stopCmd } }),
     });
     expect(res.status, await res.clone().text()).toBe(200);
     expect(await row(id)).toMatchObject({ state: 'stopped', stop_cpu_features: OLD_KERNEL, stop_kernel_release: '6.8.0-88-generic' });
@@ -422,5 +422,75 @@ describe('the incident case and its edges', () => {
     });
     expect(d.status, await d.clone().text()).toBe(200);
     expect((await row(id2)).origin).toBeNull();
+  });
+
+  /** `hostId` completes `op` for box `id` with `update`, as its agent would. */
+  async function complete(hostId: string, id: string, op: string, update: Record<string, unknown>, tag: string): Promise<string> {
+    const [{ id: cmd }] = await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, picked_at, acked_at)
+      VALUES (${`cmd_${tag}_${id}`}, ${hostId}, ${id}, ${op}, ${pg!.json({ sandboxId: id })}, 'in_progress', now(), now()) RETURNING id`;
+    const res = await app.request(`/h/${hostId}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-test-host-id': hostId },
+      body: JSON.stringify({ commandId: cmd, status: 'done', sandboxStateUpdate: { sandboxId: id, ...update } }),
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+    return cmd;
+  }
+
+  // A cold move (restore_from_backup) runs the box on a host whose kernel lacks
+  // what its LAST memory image needed. That image is used: the record goes with
+  // it, and a later start of the box (stopped without a new capture) starts in
+  // place, as before, instead of a forced relocation with no refs to move it.
+  dbTest('a cold restore elsewhere clears the CPU record: the next start starts in place, not a 503', async () => {
+    const fam = family();
+    const a = await host(fam, { cpuFeatures: OLD_KERNEL });
+    const b = await host(fam, { cpuFeatures: NEW_KERNEL });
+    const id = await stopped(a);
+    await pg!`UPDATE sandboxes SET state = 'stopping' WHERE id = ${id}`;
+    await complete(a, id, 'sandbox.stop', { state: 'stopped', snapCaptureToken: `cmd_capstop_${id}` }, 'capstop');
+    expect((await row(id)).stop_cpu_features).toEqual(OLD_KERNEL);
+    // restore_from_backup re-homes it, cold, onto b, and it runs there.
+    await pg!`UPDATE sandboxes SET host_id = ${b}, state = 'restoring' WHERE id = ${id}`;
+    await complete(b, id, 'sandbox.restore_from_backup', { state: 'running', internalIp: '10.42.9.97' }, 'rfb');
+    expect(await row(id)).toMatchObject({ host_id: b, state: 'running', stop_cpu_features: null, stop_kernel_release: null });
+    // It goes down without a completed stop (no new capture), and is started again.
+    await pg!`UPDATE sandboxes SET state = 'stopped', stopped_at = now() WHERE id = ${id}`;
+    const res = await start(id);
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(await row(id)).toMatchObject({ host_id: b, state: 'starting' });
+    expect(await ops(b)).toContain('sandbox.start');
+  });
+
+  dbTest('a stop reply with no capture (already stopped) does not stamp; a disk-only stop clears the record', async () => {
+    const fam = family();
+    const a = await host(fam, { cpuFeatures: OLD_KERNEL });
+    const id = await stopped(a);
+    await pg!`UPDATE sandboxes SET state = 'stopping' WHERE id = ${id}`;
+    await complete(a, id, 'sandbox.stop', { state: 'stopped' }, 'nocap');
+    expect((await row(id)).stop_cpu_features).toBeNull();
+    await pg!`UPDATE sandboxes SET state = 'stopping', stop_cpu_features = ${pg!.json(OLD_KERNEL)} WHERE id = ${id}`;
+    const [{ id: cmd }] = await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, picked_at, acked_at)
+      VALUES (${`cmd_diskonly_${id}`}, ${a}, ${id}, 'sandbox.stop', ${pg!.json({ sandboxId: id })}, 'in_progress', now(), now()) RETURNING id`;
+    const res = await app.request(`/h/${a}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-test-host-id': a },
+      body: JSON.stringify({ commandId: cmd, status: 'done', result: { memorySaved: false },
+        sandboxStateUpdate: { sandboxId: id, state: 'stopped', snapCaptureToken: cmd } }),
+    });
+    expect(res.status).toBe(200);
+    expect((await row(id)).stop_cpu_features).toBeNull();
+  });
+
+  dbTest('leaving a host that cannot restore the image is bounded by the host-hop cap', async () => {
+    const fam = family();
+    const lacking = await host(fam, { cpuFeatures: NEW_KERNEL });
+    const able = await host(fam, { cpuFeatures: OLD_KERNEL });
+    const id = await stopped(lacking);
+    await pg!`UPDATE sandboxes SET stop_cpu_features = ${pg!.json(OLD_KERNEL)} WHERE id = ${id}`;
+    for (const h of [lacking, able, await host(fam)]) {
+      await makeHostCommand(pg!, { hostId: h, sandboxId: id }, { op: 'sandbox.start', status: 'done' });
+    }
+    const res = await start(id);
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(await row(id)).toMatchObject({ host_id: lacking, state: 'starting' });
+    expect(await ops(able)).not.toContain('sandbox.fetch_snap');
   });
 });

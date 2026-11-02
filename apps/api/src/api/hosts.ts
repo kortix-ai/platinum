@@ -3851,12 +3851,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // it. A host that does not say (an older agent) leaves no record, which
         // reads as unknown: never as disk-only, and never as an earlier stop's.
         if (u.state === 'stopped' && origCmd?.op === 'sandbox.stop') {
+          stopMemorySaved = stopMemorySavedFromResult(body.result);
           // The CPU this stop's memory image was taken on: what a memory resume
           // elsewhere is placed by (cpuFeatures.ts), whatever this host reports
-          // after a later kernel upgrade.
-          upd.stopCpuFeatures = sql`(SELECT metadata->'cpuFeatures' FROM ${hosts} WHERE id = ${hostId})`;
-          upd.stopKernelRelease = sql`(SELECT metadata->>'kernelRelease' FROM ${hosts} WHERE id = ${hostId})`;
-          stopMemorySaved = stopMemorySavedFromResult(body.result);
+          // after a later kernel upgrade. Only a stop that captured (its token
+          // is the new stop epoch); an "already stopped" reply leaves the record
+          // of the capture it describes, and a disk-only stop has no image.
+          if (u.snapCaptureToken) {
+            upd.stopCpuFeatures = stopMemorySaved === false ? null
+              : sql`(SELECT metadata->'cpuFeatures' FROM ${hosts} WHERE id = ${hostId})`;
+            upd.stopKernelRelease = stopMemorySaved === false ? null
+              : sql`(SELECT metadata->>'kernelRelease' FROM ${hosts} WHERE id = ${hostId})`;
+          }
           const meta = upd.metadata ?? sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb)`;
           upd.metadata = stopMemorySaved === null
             ? sql`(${meta}) - ${LAST_STOP_KEY}::text`
@@ -3872,6 +3878,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // upload for that stop lands later. A crash converged to stopped /
         // failed-start then falls back to the stopped_at time fence, as before.
         if (u.state === 'running') upd.snapRefsCaptureToken = sql`'ran:' || ${sandboxes.snapCaptureToken}`;
+        // ...and the record of the CPU that stop's image needs goes with it: a
+        // box that runs again (a cold restore elsewhere included) has no image
+        // until its next stop records one. Kept, it judged the next start by an
+        // image already used and forced a relocation with no refs to move it.
+        if (u.state === 'running') { upd.stopCpuFeatures = null; upd.stopKernelRelease = null; }
         // Running anywhere, by any op (a start, a resize boot, a restore), ends a
         // relocation's claim on the host it left: that copy is released after
         // the commit (relocationOrigin.ts). So does the box going away.
