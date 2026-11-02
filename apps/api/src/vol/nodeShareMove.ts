@@ -81,6 +81,49 @@ export async function privateMountCount(sandboxId: string, ex: Tx = db): Promise
   return Number(r?.n ?? 0);
 }
 
+/** volUnflushedList caps a heartbeat's list here: a full list may have dropped some. */
+const VOL_UNFLUSHED_LIST_CAP = 256;
+
+/**
+ * The private mounts of a STOPPED sandbox that may still hold data only its
+ * source host has, and so pin it there (startCapacityRelocation.ts). A stop
+ * parks every attached mount after its final commit (mounts.ts
+ * onSandboxState); a failed final commit is reported unflushed instead, and
+ * only that host's vold can reattach it (volMountsForCommand). A parked mount
+ * remounts at head on whichever host the box boots on.
+ *
+ * Free to move only when the control plane and the host agree it is saved:
+ * state parked, no dirty bytes, no unsaved write, not on the source host's
+ * heartbeat list of unflushed mounts, and that heartbeat came AFTER the mount
+ * parked (a late unflushed report would already be on it). A list that is
+ * missing (an agent that does not send it) or full (it may have dropped
+ * entries) proves nothing, so every mount pins. Prod 2026-11-02: 1,176 live
+ * private mounts on 816 stopped boxes, every one parked and clean, while 258
+ * starts that day were refused on a full host because any mount pinned.
+ */
+export async function privateMountsPinningSource(sandboxId: string, sourceHostId: string | null, ex: Tx = db): Promise<number> {
+  const rows = await ex.select({
+    id: volumeMounts.id, state: volumeMounts.state, dirty: volumeMounts.dirtyBytes,
+    unsaved: volumeMounts.unsavedSince, updatedAt: volumeMounts.updatedAt,
+  }).from(volumeMounts)
+    .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
+      sql`coalesce(${volumeMounts.shareEffective}, 'private') <> 'node'`));
+  if (!rows.length) return 0;
+  const [h] = sourceHostId
+    ? await ex.select({ beat: hosts.lastHeartbeat, metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, sourceHostId)).limit(1)
+    : [];
+  const list = (h?.metadata as any)?.volUnflushed;
+  const known = Array.isArray(list) && list.length < VOL_UNFLUSHED_LIST_CAP;
+  const unflushed = new Set<string>(known ? list.map((e: any) => String(e?.mountId ?? '')) : []);
+  const beat = h?.beat ? new Date(h.beat as any).getTime() : 0;
+  return rows.filter((r: { id: string; state: string; dirty: number | null; unsaved: Date | null; updatedAt: Date }) => !known
+    || r.state !== 'parked'
+    || Number(r.dirty ?? 0) > 0
+    || r.unsaved != null
+    || unflushed.has(r.id)
+    || !(beat > new Date(r.updatedAt as any).getTime())).length;
+}
+
 export type ReplicaHost = { replicaId: string; volumeId: string; hostId: string; state: string; attached: number };
 
 /** Every live replica of these volumes, with the live attachments each serves. */
