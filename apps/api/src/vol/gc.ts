@@ -505,6 +505,29 @@ export async function purgeCommitTrash(now = Date.now()): Promise<number> {
   return n;
 }
 
+/** Longest a cleanup pass may hold the in-flight guard before a new one may start. */
+const COMMIT_CLEANUP_MAX_MS = 30 * 60_000;
+let commitCleanup: { p: Promise<void>; startedAt: number } | null = null;
+
+/**
+ * Fire-and-forget dropUnlandedCommitFiles then purgeCommitTrash (in that
+ * order, as before), one pass at a time. A pass stuck past
+ * COMMIT_CLEANUP_MAX_MS no longer blocks the next one.
+ */
+function startCommitFilesCleanup(cutoff: ReturnType<typeof sql>): void {
+  if (commitCleanup && Date.now() - commitCleanup.startedAt < COMMIT_CLEANUP_MAX_MS) return;
+  const p = (async () => {
+    await dropUnlandedCommitFiles(cutoff).catch((e) => console.warn(`[vol-gc] unlanded commit files: ${e?.message ?? e}`));
+    await purgeCommitTrash().catch((e) => console.warn(`[vol-gc] commit trash: ${e?.message ?? e}`));
+  })().finally(() => { if (commitCleanup?.p === p) commitCleanup = null; });
+  commitCleanup = { p, startedAt: Date.now() };
+}
+
+/** Resolves when the commit-file cleanup pass in flight (if any) has finished. For tests. */
+export async function settleCommitFilesCleanup(): Promise<void> {
+  while (commitCleanup) await commitCleanup.p;
+}
+
 async function reapEndedRows(): Promise<number> {
   const cutoff = sql`now() - make_interval(days => ${ROW_EOL_DAYS})`;
   // Parked jobs past PARKED_EOL_DAYS, apart, to say which: each held data
@@ -521,8 +544,11 @@ async function reapEndedRows(): Promise<number> {
       alertKey: 'vol_merge_parked_lapsed', volumeId: j.volume_id, jobId: j.id, commitId: j.side_commit_id, error: j.error,
     });
   }
-  const ownsUnlanded = await dropUnlandedCommitFiles(cutoff).catch((e) => { console.warn(`[vol-gc] unlanded commit files: ${e?.message ?? e}`); return true; });
-  await purgeCommitTrash().catch((e) => console.warn(`[vol-gc] commit trash: ${e?.message ?? e}`));
+  // The S3 cleanup runs off to the side: a slow or unreachable store costs
+  // its own pass, never the row reaping. With S3 configured, dropUnlanded owns
+  // the unlanded intent rows (the hold below) whether or not its pass succeeds.
+  const ownsUnlanded = volS3() !== null;
+  startCommitFilesCleanup(cutoff);
   const batches: Array<ReturnType<typeof sql>> = [
     // A merged job stays while its side commit is retained: restorableCommit
     // follows it from a sub_path side commit (a re-rooted subtree) to the

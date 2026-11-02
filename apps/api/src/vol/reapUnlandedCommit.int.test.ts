@@ -145,8 +145,9 @@ dbTest('retention: an unlanded commit past its end of life has its own files mov
   const shared = [`it/vol/${orgId}/blocks/ab/${sha('blk')}`, `it/vol/${orgId}/maps/cd/${sha('map')}`, `it/vol/${orgId}/idx/ef/${sha('page')}`];
   for (const k of shared) store.set(k, { body: new Uint8Array(8), mtime: Date.now() - 100 * DAY });
 
-  const { runRetention } = await import('./gc');
+  const { runRetention, settleCommitFilesCleanup } = await import('./gc');
   await runRetention(Date.now(), (async () => 0) as any);
+  await settleCommitFilesCleanup();
 
   // Moved, not deleted: the bytes are in today's trash.
   for (const c of [dead, deadTwice]) {
@@ -167,6 +168,7 @@ dbTest('retention: an unlanded commit past its end of life has its own files mov
 
   // A second pass changes nothing more.
   await runRetention(Date.now(), (async () => 0) as any);
+  await settleCommitFilesCleanup();
   for (const c of [landed, active, recent, retried, young]) expect(has(c)).toEqual([true, true, true]);
 }, 60_000);
 
@@ -224,7 +226,7 @@ dbTest('a submit without inline metadata is refused, retryable, until its image.
 
 dbTest('a commit whose files the reaper moved to trash is refused, lands nothing, and lands whole once the host puts them again', async () => {
   const { hostSubmitCommit } = await import('./hostApi');
-  const { runRetention } = await import('./gc');
+  const { runRetention, settleCommitFilesCleanup } = await import('./gc');
   const v = await mountedVolume();
   const c = oldId();
   const image = new TextEncoder().encode('{"v":1,"c":"stuck"}'), index = new TextEncoder().encode('index-stuck');
@@ -236,6 +238,7 @@ dbTest('a commit whose files the reaper moved to trash is refused, lands nothing
   await pg`INSERT INTO volume_commit_intents (id, volume_id, org_id, host_id, commit_id, state, lease_expires_at, finished_at)
            VALUES (${newIntentId()}, ${v.id}, ${v.orgId}, ${v.hostId}, ${c}, 'expired', ${new Date(Date.now() - 45 * DAY)}, ${new Date(Date.now() - 45 * DAY)})`;
   await runRetention(Date.now(), (async () => 0) as any);
+  await settleCommitFilesCleanup();
   expect(store.has(`${dir}image.json`) || store.has(`${dir}index.bin`)).toBe(false);
 
   // The retry, still holding the commit, submits it.
@@ -256,6 +259,7 @@ dbTest('a commit whose files the reaper moved to trash is refused, lands nothing
   expect(new TextDecoder().decode(store.get(`${dir}index.bin`)!.body)).toBe('index-stuck');
   // A later pass leaves a landed commit's files alone.
   await runRetention(Date.now(), (async () => 0) as any);
+  await settleCommitFilesCleanup();
   expect(store.has(`${dir}image.json`) && store.has(`${dir}index.bin`)).toBe(true);
 }, 60_000);
 
@@ -285,7 +289,7 @@ dbTest('a young commit id skips the file check; a storage error on the check is 
 
 dbTest('the reaper puts a commit\'s files straight back when it lands between the pick and the delete', async () => {
   const { __setVolCopyImpl } = await import('./s3');
-  const { runRetention } = await import('./gc');
+  const { runRetention, settleCommitFilesCleanup } = await import('./gc');
   const v = await mountedVolume();
   const c = oldId();
   const dir = `it/vol/${v.orgId}/${v.id}/commits/${c}/`;
@@ -307,6 +311,7 @@ dbTest('the reaper puts a commit\'s files straight back when it lands between th
   });
   try {
     await runRetention(Date.now(), (async () => 0) as any);
+    await settleCommitFilesCleanup();
   } finally { __setVolCopyImpl(null); }
   expect(landed).toBe(true);
   // Nothing of the landed commit is gone or left in trash.
