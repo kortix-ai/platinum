@@ -31,6 +31,19 @@ type DeltaStats struct {
 	// of it spent reading the image's directories and inodes; the rest is
 	// mostly the base index's pages.
 	FullDiff, FullImageReads time.Duration
+	// DataBlocks counts the dirty blocks in use that no changed inode, no
+	// directory and no fs metadata accounts for: file data written in place
+	// with the file's inode left as it was. DataWalk is set when the delta
+	// then read the base index for their owners, DataOwners is how many
+	// paths it found written that way and DataTime how long it took.
+	DataBlocks int
+	// DataUnmapped: the image's layout is one the block map cannot read
+	// (bigalloc among them), so the check for data written in place was not
+	// made.
+	DataUnmapped bool
+	DataWalk     bool
+	DataOwners   int
+	DataTime     time.Duration
 }
 
 // maxDirentScan, plus one per candidate inode, bounds how many dirty blocks
@@ -54,6 +67,11 @@ var maxDirentScan = 16384 // a var for the tests that lower it
 // the kernel, leaves a parent's times alone). Every changed inode still in
 // use must end up at a path; if one does not, the delta is replaced by a
 // diff of a full walk against the base, so the index never misses a path.
+// A file whose blocks the commit wrote changed even when its inode reads the
+// same: a write in place whose inode update never reached the image (a
+// guest killed after fdatasync, before its journal committed the times; a
+// lazytime mount) changes only data blocks. Every such file gets a new
+// vid, so a side or sub_path merge applies its data (see dataOwners).
 // Every emitted entry carries vid = commitID. The ops go to WriteIndex.
 func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uint64, commitID string) ([]EntryOp, DeltaStats, error) {
 	var st DeltaStats
@@ -64,12 +82,32 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	}
 	cands := inodesInBlocks(geo, dirtyFSBlocks)
 	st.CandidateInodes = len(cands)
+	// As ranges, merged as they are read: a rewrite of a whole large volume
+	// is a few runs, not a pair per block.
+	var dirty blockRanges
+	sorted := true
+	for _, b := range dirtyFSBlocks {
+		n := len(dirty)
+		switch {
+		case n > 0 && b >= dirty[n-1][0] && b <= dirty[n-1][1]:
+			dirty[n-1][1] = max(dirty[n-1][1], b+1)
+		default:
+			if n > 0 && b < dirty[n-1][0] {
+				sorted = false
+			}
+			dirty = append(dirty, [2]uint64{b, b + 1})
+		}
+	}
+	if !sorted {
+		dirty.sort()
+	}
 	hidden, err := hiddenInodes(fs.img)
 	if err != nil {
 		return nil, st, err
 	}
 	d := &deltaRun{ctx: ctx, fs: fs, base: base, vid: vid, now: map[uint32]*Entry{}, emitted: map[string]bool{},
-		paths: newPathBudget(ctx), walked: map[uint32]string{}, rescannedAt: map[string]bool{}, hidden: hidden}
+		paths: newPathBudget(ctx), walked: map[uint32]string{}, rescannedAt: map[string]bool{}, hidden: hidden,
+		dirty: dirty, bs: uint64(geo.BlockSize), orphanFileIno: orphanFileIno(fs.img)}
 	if len(cands) > 0 {
 		// The candidates' entries stay loaded for the whole delta: charged
 		// before they are read, a commit of millions of new files waits
@@ -119,6 +157,8 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 		return nil, st, err
 	}
 	st.DirentBlocks = scanned
+	st.DataBlocks = len(d.resid)
+	st.DataUnmapped = d.unmapped
 	if !complete {
 		st.Why = "dirent_cap"
 		return d.finishFull(st)
@@ -214,6 +254,12 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 		}
 	}
 
+	if len(d.resid) > 0 {
+		if err := d.dataOwners(&st); err != nil {
+			return nil, st, err
+		}
+	}
+
 	miss, err := d.placed(cands)
 	if err != nil {
 		return nil, st, err
@@ -249,20 +295,118 @@ func (d *deltaRun) finish(st DeltaStats) ([]EntryOp, DeltaStats, error) {
 }
 
 type deltaRun struct {
-	ctx         context.Context
-	fs          *Volfs
-	base        *Index
-	vid         [16]byte
-	now         map[uint32]*Entry
-	emitted     map[string]bool
-	rescannedAt map[string]bool   // dir paths compared with their base children
-	walked      map[uint32]string // dir inode -> the path it was listed at
-	ops         []EntryOp
-	paths       *PathBudget
-	hidden      map[uint32]bool // inodes the superblock names (journal, orphan file)
-	candBytes   int64           // what the loaded candidates (now) are charged
-	warming     chan struct{}   // the full diff's page reads ahead, at most readAheadPages in flight
-	imageReads  time.Duration   // the full diff's time in ReadDir and IGetN
+	ctx           context.Context
+	fs            *Volfs
+	base          *Index
+	vid           [16]byte
+	now           map[uint32]*Entry
+	emitted       map[string]bool
+	rescannedAt   map[string]bool   // dir paths compared with their base children
+	walked        map[uint32]string // dir inode -> the path it was listed at
+	ops           []EntryOp
+	paths         *PathBudget
+	hidden        map[uint32]bool // inodes the superblock names (journal, orphan file)
+	candBytes     int64           // what the loaded candidates (now) are charged
+	warming       chan struct{}   // the full diff's page reads ahead, at most readAheadPages in flight
+	imageReads    time.Duration   // the full diff's time in ReadDir and IGetN
+	dirty         blockRanges     // the commit's dirty fs blocks
+	resid         blockRanges     // dirty blocks of file data no changed inode accounts for
+	unmapped      bool            // the block map cannot read the layout: no data check
+	orphanFileIno uint32          // the superblock's orphan file inode, 0: none
+	bs            uint64          // fs block size
+}
+
+// differs reports whether e (the image's) is another version of the file
+// than old (the base's): its inode changed, or the commit wrote one of its
+// data blocks.
+func (d *deltaRun) differs(e, old *Entry) bool {
+	return !e.SameContent(old) || d.wrote(e)
+}
+
+// wrote reports whether the commit wrote any of a regular file's data blocks.
+func (d *deltaRun) wrote(e *Entry) bool {
+	if e == nil || e.Type != TypeFile || len(d.dirty) == 0 || d.bs == 0 {
+		return false
+	}
+	for _, x := range e.Extents {
+		if x.Len > 0 && d.dirty.overlaps(x.ImageOff/d.bs, (x.ImageOff+x.Len+d.bs-1)/d.bs) {
+			return true
+		}
+	}
+	return false
+}
+
+// dataOwners puts the base paths of the unchanged inodes whose data blocks
+// the commit wrote (resid): their inodes are not candidates, so nothing
+// else looked at them. ext4 keeps no block-to-inode map, so the base
+// index's extents are read for one: a walk of every path page, run only for
+// a commit with such blocks (a write in place whose inode did not follow),
+// holding only the files it matches. A file's extents stay as the base has
+// them while its inode does not change.
+func (d *deltaRun) dataOwners(st *DeltaStats) error {
+	start := time.Now()
+	st.DataWalk = true
+	defer func() { st.DataTime = time.Since(start) }()
+	type owner struct {
+		path string
+		ino  uint32
+		igen uint32
+	}
+	var found []owner
+	plan := make([]int, len(d.base.Root.Pages))
+	for i := range plan {
+		plan[i] = i
+	}
+	before, stop := d.warmPages(plan)
+	defer stop()
+	n := 0
+	err := d.base.walk(d.ctx, "", func(e *Entry) bool {
+		if n++; n%65536 == 0 {
+			Progressed(d.ctx)
+		}
+		if e.Type == TypeFile && e.Ino <= uint64(^uint32(0)) && !d.emitted[e.Path] && d.wrote(e) {
+			found = append(found, owner{e.Path, uint32(e.Ino), e.Igen})
+		}
+		return true
+	}, before)
+	stop()
+	if err != nil {
+		return err
+	}
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
+	var missing []uint32
+	asked := map[uint32]bool{}
+	for _, o := range found {
+		if _, ok := d.now[o.ino]; !ok && !asked[o.ino] {
+			asked[o.ino] = true
+			missing = append(missing, o.ino)
+		}
+	}
+	if len(missing) > 0 {
+		es, err := d.fs.IGetN(missing)
+		if err != nil {
+			return err
+		}
+		for i, ino := range missing {
+			d.now[ino] = es[i]
+		}
+	}
+	for _, o := range found {
+		cur := d.now[o.ino]
+		// A changed object was decided as a candidate already; this is
+		// the same file at the same path, only its data written.
+		if cur == nil || cur.Igen != o.igen || cur.Type != TypeFile || d.emitted[o.path] || !d.wrote(cur) {
+			continue
+		}
+		if err := d.paths.Charge(len(o.path)); err != nil {
+			return err
+		}
+		d.put(o.path, cur)
+		st.DataOwners++
+	}
+	return nil
 }
 
 // candidateBytes is what one loaded candidate inode is charged: its entry,
@@ -340,7 +484,7 @@ func (d *deltaRun) changedFromBase(pes []pathEntry) ([]bool, error) {
 		if err != nil {
 			return nil, err
 		}
-		out[i] = ok && !pes[i].e.SameContent(old)
+		out[i] = ok && d.differs(pes[i].e, old)
 	}
 	return out, nil
 }
@@ -405,7 +549,7 @@ func (d *deltaRun) rescan(dir string, ino uint32) error {
 		e, known := d.now[de.Ino]
 		if old != nil && uint64(de.Ino) == old.Ino && (!known || (e != nil && e.Igen == old.Igen)) {
 			// The same object. The inode itself may still have changed.
-			if known && e != nil && !e.SameContent(old) {
+			if known && e != nil && d.differs(e, old) {
 				if err := d.paths.Charge(len(old.Path)); err != nil {
 					return err
 				}
@@ -560,6 +704,12 @@ func (r *blockRanges) sort() {
 func (r blockRanges) has(b uint64) bool {
 	i := sort.Search(len(r), func(i int) bool { return r[i][1] > b })
 	return i < len(r) && r[i][0] <= b
+}
+
+// overlaps reports whether any block of [lo, hi) is in the (sorted) set.
+func (r blockRanges) overlaps(lo, hi uint64) bool {
+	i := sort.Search(len(r), func(i int) bool { return r[i][1] > lo })
+	return i < len(r) && r[i][0] < hi
 }
 
 // fullDiff replaces the ops with a diff of the whole image against the
@@ -756,7 +906,7 @@ func (d *deltaRun) diffDir(dir string, ino uint32, seen map[uint32]bool) error {
 			}
 		}
 		present[de.Name] = true
-		if old == nil || !e.SameContent(old) {
+		if old == nil || d.differs(e, old) {
 			if old != nil {
 				// Kept by the ops: charged like a path the walk built.
 				if err := d.paths.Charge(len(p)); err != nil {
@@ -843,6 +993,7 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 	// The journal's blocks hold copies of other blocks, directories' among
 	// them: they name no owner of their own. Nor do the orphan file's and
 	// the quota files'.
+	var orphanFile *Entry
 	if len(d.hidden) > 0 {
 		inos := make([]uint32, 0, len(d.hidden))
 		for ino := range d.hidden {
@@ -852,8 +1003,11 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		if err != nil {
 			return 0, false, err
 		}
-		for _, e := range es {
+		for i, e := range es {
 			data(e)
+			if e != nil && inos[i] == d.orphanFileIno {
+				orphanFile = e
+			}
 		}
 	}
 	skip.sort()
@@ -875,11 +1029,13 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 	if limit > 0 {
 		limit += len(cands)
 	}
+	var meta blockRanges
+	metaRead := false
 	if len(todo) > limit {
 		// Allocations across many groups dirty each one's bitmaps and
 		// descriptor block. Those are found by reading every descriptor,
 		// so only when the scan would otherwise give up.
-		meta := bm.metadata()
+		meta, metaRead = bm.metadata(), true
 		kept := todo[:0]
 		for _, b := range todo {
 			if !meta.has(b) {
@@ -899,6 +1055,8 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		live, old []DirEnt
 		dot       uint32
 	}
+	var maybe []uint64
+	owners := map[uint32]bool{}
 	buf := make([]byte, bs)
 	for i := 0; i < len(todo); i += direntBatch {
 		var blocks []dirBlock
@@ -908,6 +1066,14 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 				return 0, false, err
 			}
 			live, dot, old, ok := parseDirBlock(buf)
+			// Every block here may be file data written in place under an
+			// inode that did not change, a directory block or an extent
+			// node or xattr block included: what one looks like proves
+			// nothing (a file of int32s parses as a directory block, a
+			// file can hold an ext4 image). Each must be held by an inode
+			// the commit changed, a directory its entries name, or an
+			// inode in use with no link; see unownedData.
+			maybe = append(maybe, b)
 			if !ok {
 				continue
 			}
@@ -925,15 +1091,70 @@ func (d *deltaRun) direntOwners(g Geometry, dirty []uint64, cands []uint32, dirs
 		at(math.MaxInt)
 		stop()
 		for _, blk := range blocks {
-			if err := d.direntOwner(blk.live, blk.dot, blk.old, dirs); err != nil {
+			owner, err := d.direntOwner(blk.live, blk.dot, blk.old, dirs)
+			if err != nil {
 				return 0, false, err
+			}
+			if owner != 0 {
+				owners[owner] = true
 			}
 		}
 		if end := i + direntBatch; end%direntProgress == 0 || end >= len(todo) {
 			Progressed(d.ctx)
 		}
 	}
+	if len(maybe) > 0 {
+		if !metaRead {
+			meta = bm.metadata()
+		}
+		for _, b := range d.unownedData(g, bm, meta, maybe, cands, owners, orphanFile) {
+			d.resid = append(d.resid, [2]uint64{b, b + 1})
+		}
+	}
 	return len(todo), true, nil
+}
+
+// unownedData returns the blocks of maybe (dirty, in use, sorted) that no
+// inode accounts for, so file data an unchanged inode holds: not the
+// superblock, a group's descriptor or bitmaps (an allocation anywhere in the
+// group dirties them), nor a block held by a changed inode (whatever its
+// type: a slow symlink's target, a directory's entries, an extent node, an
+// xattr block), by a directory a block's entries name, or by an inode in use
+// with no link (an unlinked file still open, an O_TMPFILE). Those inodes'
+// blocks are read off the image's own inodes, which pt-volfs reports only for
+// regular files at a path. With a layout the block map cannot read (bigalloc
+// among them) a group's metadata and its free blocks cannot be told from
+// data: nothing is returned, and the delta stays as it was without the data
+// check (DeltaStats.DataUnmapped).
+func (d *deltaRun) unownedData(g Geometry, bm *blockMap, meta blockRanges, maybe []uint64, cands []uint32, owners map[uint32]bool, orphanFile *Entry) []uint64 {
+	if !bm.ok {
+		d.unmapped = true
+		return nil
+	}
+	kept := maybe[:0:0]
+	for _, b := range maybe {
+		if b != 0 && !meta.has(b) && bm.vouched(b) {
+			kept = append(kept, b)
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	raw := newRawInodes(d.fs.img, g)
+	// The directories first: most of what is here is their blocks, and the
+	// changed inodes (every one of a commit of many files) are read only
+	// for what the directories leave.
+	dirInos := make([]uint32, 0, len(owners))
+	for ino := range owners {
+		dirInos = append(dirInos, ino)
+	}
+	sort.Slice(dirInos, func(i, j int) bool { return dirInos[i] < dirInos[j] })
+	if kept = raw.unowned(kept, dirInos); len(kept) == 0 {
+		return nil
+	}
+	inos := append(append([]uint32(nil), cands...), orphanInodes(d.fs.img, raw, orphanFile)...)
+	sort.Slice(inos, func(i, j int) bool { return inos[i] < inos[j] })
+	return raw.unowned(kept, inos)
 }
 
 const (
@@ -948,14 +1169,15 @@ const (
 
 // direntOwner adds to dirs the base path of the directory a block with these
 // entries belongs to (see direntOwners).
-func (d *deltaRun) direntOwner(live []DirEnt, dot uint32, old []DirEnt, dirs map[string]bool) error {
+// It returns the directory's inode, 0 when it found none.
+func (d *deltaRun) direntOwner(live []DirEnt, dot uint32, old []DirEnt, dirs map[string]bool) (uint32, error) {
 	if dot != 0 {
 		if e, err := d.entryOf(dot); err != nil {
-			return err
+			return 0, err
 		} else if e != nil && e.Type == TypeDir {
 			rows, err := d.base.ByIno(d.ctx, uint64(dot))
 			if err != nil {
-				return err
+				return 0, err
 			}
 			found := false
 			for _, r := range rows {
@@ -965,16 +1187,25 @@ func (d *deltaRun) direntOwner(live []DirEnt, dot uint32, old []DirEnt, dirs map
 				}
 			}
 			if found {
-				return nil
+				return dot, nil
 			}
 		}
 	}
-	found, err := d.ownerFrom(live, dirs)
+	owner, found, err := d.ownerFrom(live, dirs)
 	if err != nil || found {
-		return err
+		return owner, err
 	}
-	_, err = d.ownerFrom(old, dirs)
-	return err
+	owner, _, err = d.ownerFrom(old, dirs)
+	return owner, err
+}
+
+// orphanFileIno is the superblock's s_orphan_file_inum, 0 when none.
+func orphanFileIno(img ImageIO) uint32 {
+	sb := make([]byte, 1024)
+	if _, err := img.ReadAt(sb, 1024); err != nil || binary.LittleEndian.Uint16(sb[56:]) != 0xEF53 {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(sb[640:])
 }
 
 // hiddenInodes lists the inodes the superblock names for the fs's own use
@@ -1001,21 +1232,27 @@ func hiddenInodes(img ImageIO) (map[uint32]bool, error) {
 }
 
 // ownerFrom adds the base parent of the first of des the base holds under
-// that name.
-func (d *deltaRun) ownerFrom(des []DirEnt, dirs map[string]bool) (bool, error) {
+// that name, and returns that directory's base inode (0 when the base holds
+// no row for it).
+func (d *deltaRun) ownerFrom(des []DirEnt, dirs map[string]bool) (uint32, bool, error) {
 	for _, de := range des {
 		rows, err := d.base.ByIno(d.ctx, uint64(de.Ino))
 		if err != nil {
-			return false, err
+			return 0, false, err
 		}
 		for _, r := range rows {
 			if r.Path != "" && BaseOf(r.Path) == de.Name {
-				dirs[ParentOf(r.Path)] = true
-				return true, nil
+				p := ParentOf(r.Path)
+				dirs[p] = true
+				e, ok, err := d.base.Lookup(d.ctx, p)
+				if err != nil || !ok || e.Ino > uint64(^uint32(0)) {
+					return 0, true, err
+				}
+				return uint32(e.Ino), true, nil
 			}
 		}
 	}
-	return false, nil
+	return 0, false, nil
 }
 
 // parseDirBlock reads b as an ext4 linear directory block: its live entries

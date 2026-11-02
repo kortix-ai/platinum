@@ -37,7 +37,11 @@ type Config struct {
 	Index      IndexBuilder
 	// Chunks writes a format 2 mount's commits (Policy.Format). Without it
 	// such a mount commits whole blocks, which its volume reads as well.
-	Chunks      ChunkWriter
+	Chunks ChunkWriter
+	// Packs reads and writes format 3 locators and reads blocks out of
+	// packs (packed.go). Without it a format 3 mount reads its blocks
+	// through their recipes and writes no locators.
+	Packs       PackStore
 	Journal     JournalReplayer
 	Backend     string // "ublk"
 	Parallelism int
@@ -72,6 +76,10 @@ type Config struct {
 	// busy (retried) when the host's other commits hold the memory the try
 	// needs. Optional.
 	Hold func(ctx context.Context, r HoldReq) (context.Context, func() int64, error)
+	// JournalMemory charges a try's journal allocations before they happen;
+	// negative n releases memory no longer owned. A refused charge must not
+	// leave a debit. Optional, like Hold (tests may use an unpooled daemon).
+	JournalMemory func(ctx context.Context, n int64) error
 }
 
 // HoldReq is what a commit try asks of the host's commit memory.
@@ -161,6 +169,7 @@ type Daemon struct {
 	driveLogQs sync.Map // mountId -> *driveLogQueue (drivelog.go)
 
 	raSem   chan struct{}
+	packs   packState // format 3 reads (packed.go)
 	l2      *l2Tier
 	s3Queue chan fastAckPut
 
@@ -566,6 +575,12 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		}
 	}
 	m.startLoop()
+	if serr != nil && traceable(spec) {
+		m.startBootTrace()
+	}
+	if d.packed(spec.Policy.Format) {
+		go d.warmLocators(m.org(), m.ls.Load().base)
+	}
 	if serr != nil && spec.Policy.Prewarm && !spec.Root && !spec.Reopen {
 		go d.prewarmOpened(spec.VolMount)
 	}
@@ -818,6 +833,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		m.st.NextEpoch++
 	}
 	m.st.Epochs = recs
+	cleanJournals(dir, m.org(), m.st.VolumeID, recs)
 	m.ls.Store(ls)
 	return m, m.saveState()
 }
@@ -1032,6 +1048,27 @@ func (d *Daemon) prefetch(org string, sha Sha) {
 				}
 				return b, err
 			})
+			return err
+		})
+	}()
+}
+
+// prefetchAt is prefetch for block blk of base of a format 3 mount: through
+// its pack, and the rest of the pack with it (packAhead).
+func (d *Daemon) prefetchAt(org string, base *ImageMap, blk int64, sha Sha) {
+	h := sha.String()
+	if d.l1.Has(org, h) || !d.l1.admits() {
+		return
+	}
+	select {
+	case d.raSem <- struct{}{}:
+	default:
+		return
+	}
+	go func() {
+		defer func() { <-d.raSem }()
+		_ = safely(func() error {
+			_, err := d.l1.Ensure(d.ctx, org, h, d.fetchAt(org, base, blk, sha, false))
 			return err
 		})
 	}()

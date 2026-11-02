@@ -12,6 +12,7 @@ import { newCommitId, normalizeVolPath, apiPath } from './paths';
 import { beginIntent, commitById, finishIntent, indexPending, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
 import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
+import { limitRefusal, volumeSizeCap } from './limits';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
 import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue } from './validate';
@@ -74,7 +75,7 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
   const tPrep = Date.now() - t0;
   let res: MutationResult;
   try { res = await run(base, commitId); }
-  catch (e) { await finishIntent(intent.intentId, 'released').catch(() => {}); throw e; }
+  catch (e) { await finishIntent(intent.intentId, 'released').catch(() => {}); throw volumeFull(vol, e, adding); }
   const tRun = Date.now() - t0;
   const out = (r: Partial<CommitResultApi>): CommitResultApi & { extra: MutationResult } => ({
     commit_id: r.commit_id ?? commitId, outcome: r.outcome ?? 'fast', head_commit_id: r.head_commit_id ?? base.id,
@@ -112,6 +113,19 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
   return out(merged
     ? { commit_id: sub.commitId, ...merged, overwritten: [...overwritten, ...merged.overwritten], overwritten_count: overwrittenCount + merged.overwritten_count }
     : { commit_id: sub.commitId, outcome: 'queued', head_commit_id: sub.headCommitId, overwritten, skipped, overwritten_count: overwrittenCount });
+}
+
+/**
+ * The gateway's "the volume is full" (ENOSPC in the volume's filesystem) with
+ * the numbers of the limit it hit: the volume's size, what it held at the
+ * base, and what the write asked for when that is known.
+ */
+export function volumeFull(vol: VolumeRecord, e: unknown, requested?: number): unknown {
+  if (!(e instanceof GatewayError) || e.code !== 'quota_exceeded' || (e.extra as Record<string, unknown>)?.limit !== 'bytes') return e;
+  const max = volumeSizeCap(vol);
+  const used = Number(vol.logicalBytes ?? 0);
+  return limitRefusal(e.status, e.code, 'bytes', { max, used, ...(requested ? { requested } : {}) },
+    `the volume is full: it holds ${used} of ${max} bytes. Remove files or use another volume`, { ...e.extra, limit: 'bytes' });
 }
 
 // ── reads ─────────────────────────────────────────────────────────────────
@@ -478,8 +492,24 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
   // (or, what it really staged, for 48 h after it ends without one).
   const total = plan.files.reduce((a, f) => a + f.size, 0);
   const maxBytes = Number(vol.maxBytes ?? 0);
-  if (maxBytes > 0 && total > maxBytes) {
-    throw new VolConflict(403, 'quota_exceeded', `the upload is ${total} bytes; the volume holds at most ${maxBytes}`, { limit: 'bytes', max: maxBytes });
+  if (maxBytes > 0) {
+    const big = plan.files.find((f) => f.size > maxBytes);
+    if (big) {
+      throw limitRefusal(413, 'file_too_large', 'file_bytes', { max: maxBytes, requested: big.size },
+        `${big.path} is ${big.size} bytes; one file holds at most ${maxBytes}, the volume's size`, { path: big.path });
+    }
+    if (total > maxBytes) {
+      throw limitRefusal(403, 'quota_exceeded', 'bytes', { max: maxBytes, used: Number(vol.logicalBytes ?? 0), requested: total },
+        `the upload is ${total} bytes; the volume holds at most ${maxBytes}`);
+    }
+    // Nothing a plan without overwrite writes replaces anything, so what the
+    // volume holds now plus the plan is a floor of what it would hold: past
+    // the size it cannot commit, and is refused before any block is sent.
+    const used = Number(vol.logicalBytes ?? 0);
+    if (!plan.overwrite && used + total > maxBytes) {
+      throw limitRefusal(403, 'quota_exceeded', 'bytes', { max: maxBytes, used, requested: total },
+        `the volume holds ${used} of ${maxBytes} bytes; the upload adds ${total}. Remove files or use another volume`);
+    }
   }
   const base = await headOf(vol);
   const commitId = newCommitId();
@@ -586,7 +616,8 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
     if (e instanceof GatewayError && e.extra?.uploadReleased === true) {
       const { uploadReleased: _r, stagedBytes, ...rest } = e.extra as Record<string, unknown>;
       if (it) await endUploadIntent(it.id, Number(stagedBytes ?? 0)).catch(() => {});
-      throw new GatewayError(e.status, e.code, e.message, { ...rest, upload_released: true });
+      const out = volumeFull(vol, new GatewayError(e.status, e.code, e.message, { ...rest, upload_released: true }));
+      throw out;
     }
     throw e;
   }

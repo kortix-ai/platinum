@@ -122,18 +122,67 @@ func findVolDisk(serial string) (volDisk, bool) {
 	return volDisk{}, false
 }
 
-// waitVolDisk polls for a disk that may still be arriving through hotplug.
+// volDiskRescan is the longest waitVolDisk goes without looking again: the
+// backstop for a uevent it did not get (no socket, a full receive buffer).
+const volDiskRescan = 10 * time.Millisecond
+
+// waitVolDisk finds the disk carrying serial, waiting up to wait for one still
+// arriving through hotplug. It looks again on each kernel uevent rather than
+// on a timer: a hot-added disk appears a few ms after the host's add-disk
+// returns, and a fixed 10 ms poll then cost most of an interval per attach.
 func waitVolDisk(serial string, wait time.Duration) (volDisk, bool) {
 	deadline := time.Now().Add(wait)
+	// Subscribed before the first scan, so a disk added in between still
+	// wakes the wait.
+	ue := openUevents()
+	if ue >= 0 {
+		defer unix.Close(ue)
+	}
+	var buf []byte
 	for {
 		if d, ok := findVolDisk(serial); ok {
 			return d, true
 		}
-		if time.Now().After(deadline) {
+		left := time.Until(deadline)
+		if left <= 0 {
 			return volDisk{}, false
 		}
-		time.Sleep(10 * time.Millisecond)
+		step := min(left, volDiskRescan)
+		if ue < 0 {
+			time.Sleep(step)
+			continue
+		}
+		fds := []unix.PollFd{{Fd: int32(ue), Events: unix.POLLIN}}
+		n, err := unix.Poll(fds, int((step+time.Millisecond-1)/time.Millisecond))
+		if err != nil && !errors.Is(err, unix.EINTR) {
+			time.Sleep(step)
+			continue
+		}
+		if n > 0 {
+			if buf == nil {
+				buf = make([]byte, 16<<10)
+			}
+			for { // one rescan for the whole burst (pci, virtio, block)
+				if _, _, err := unix.Recvfrom(ue, buf, unix.MSG_DONTWAIT); err != nil {
+					break
+				}
+			}
+		}
 	}
+}
+
+// openUevents subscribes to the kernel's uevent broadcast; -1 when it cannot,
+// and waitVolDisk then polls.
+func openUevents() int {
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_KOBJECT_UEVENT)
+	if err != nil {
+		return -1
+	}
+	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK, Groups: 1}); err != nil {
+		unix.Close(fd)
+		return -1
+	}
+	return fd
 }
 
 // readDevT parses a sysfs "MAJ:MIN" dev attribute.
@@ -375,7 +424,8 @@ func doVolMount(r req) resp {
 	if st, err := os.Lstat(r.MountPath); err == nil && !st.IsDir() {
 		return volFail(volErrMountFailed, r.MountPath+" exists and is not a directory")
 	}
-	if err := os.MkdirAll(r.MountPath, 0o755); err != nil {
+	undo, err := volMkdirMountPoint(r.MountPath)
+	if err != nil {
 		return volFail(volErrMountFailed, "mkdir: "+err.Error())
 	}
 	if view != "" {
@@ -403,12 +453,41 @@ func doVolMount(r req) resp {
 		data = "noload"
 	}
 	if err := unix.Mount(d.node(), r.MountPath, "ext4", flags, data); err != nil {
+		undo()
 		return volFail(volErrMountFailed, fmt.Sprintf("mount %s on %s: %v", d.node(), r.MountPath, err))
 	}
 	if !r.ReadOnly {
 		growMountedVolume(r.Serial, r.MountPath)
 	}
 	return resp{OK: true, Device: d.node()}
+}
+
+// volMkdirMountPoint makes a mount point and the parents it lacks. Its undo
+// removes exactly the directories it made, deepest first, and only while they
+// are still empty. A mount that fails after it (the mount itself, a node
+// share relay) calls undo, so nothing is left at the path. An empty directory
+// where a volume should be reads as an empty volume, and the guest's writes
+// into it land on its root disk and never reach the volume. A host that boots
+// on without an optional mount (host-agent volOptional) relies on this. A
+// directory that was there before (the template's own) is never removed.
+func volMkdirMountPoint(path string) (undo func(), err error) {
+	var made []string
+	for p := filepath.Clean(path); p != "/" && p != "."; p = filepath.Dir(p) {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			break
+		}
+		made = append(made, p)
+	}
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		return func() {}, err
+	}
+	return func() {
+		for _, p := range made {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				return // not empty: a parent of it is not either
+			}
+		}
+	}, nil
 }
 
 // growMountedVolume grows a writable volume's ext4 to fill its disk. A fork

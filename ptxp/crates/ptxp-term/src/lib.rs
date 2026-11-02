@@ -179,7 +179,10 @@ pub fn init_line(session: &str, cols: u16, rows: u16) -> String {
 /// link, the agent's shell that already runs as dev. `dir`: where a new
 /// session starts; `from`: the stream offset a reconnect resumes at.
 pub fn init_line_via(session: &str, cols: u16, rows: u16, link: bool, dir: Option<&str>, from: Option<u64>) -> String {
-    let mut hold = format!("env {HOLD_PROTO} {}={} {BOX_PTXP} hold {session} --cols {cols} --rows {rows}", hold::CLIENT_ENV, window_id());
+    // Each connection of this window numbered: the holder keeps the latest.
+    static CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let conn = CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut hold = format!("env {HOLD_PROTO} {}={}.{conn} {BOX_PTXP} hold {session} --cols {cols} --rows {rows}", hold::CLIENT_ENV, window_id());
     if let Some(d) = dir.filter(|d| safe_dir(d)) {
         hold.push_str(&format!(" --dir '{d}'"));
     }
@@ -393,7 +396,7 @@ mod tests {
         let l = init_line("tab-abc", 120, 40);
         assert!(l.ends_with('\n') && l.matches('\n').count() == 1);
         assert!(l.contains("stty cols 120 rows 40 -echo -icanon -isig -ixon"));
-        assert!(l.contains(&format!("exec su - dev -c \"exec env PTXP_HOLD_PROTO=2 PTXP_HOLD_CLIENT={} /usr/local/bin/ptxp hold tab-abc --cols 120 --rows 40\"", window_id())), "{l}");
+        assert!(l.contains(&format!("exec su - dev -c \"exec env PTXP_HOLD_PROTO=2 PTXP_HOLD_CLIENT={}.", window_id())) && l.contains(" /usr/local/bin/ptxp hold tab-abc --cols 120 --rows 40\""), "{l}");
         // The echo of the line never contains the marker's bytes.
         assert!(!l.as_bytes().windows(READY.len()).any(|w| w == READY));
         assert!(!l.contains('\x1b'));
@@ -410,14 +413,14 @@ mod tests {
         let stubbed = format!("stty() {{ :; }}; su() {{ echo \"su:$*\"; }}; {}", l.replacen("exec su", "su", 1));
         let Ok(out) = std::process::Command::new("bash").arg("--norc").arg("-c").arg(&stubbed).output() else { return };
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("su:- dev -c exec env PTXP_HOLD_PROTO=2 PTXP_HOLD_CLIENT={} /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24", window_id()));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("su:- dev -c exec env PTXP_HOLD_PROTO=2 PTXP_HOLD_CLIENT={}.{} /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24", window_id(), String::from_utf8_lossy(&out.stdout).split(&format!("{}.", window_id())).nth(1).and_then(|r| r.split(' ').next()).unwrap_or("")));
     }
 
     /// Over the link the shell is dev's already: no su.
     #[test]
     fn the_link_init_line_runs_the_holder_directly() {
         let l = init_line_via("tab-x", 80, 24, true, None, Some(7));
-        assert!(l.contains(&format!("; exec env PTXP_HOLD_PROTO=2 PTXP_HOLD_CLIENT={} /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24 --from 7\n", window_id())) && !l.contains("su -"), "{l}");
+        assert!(l.contains(&format!("; exec env PTXP_HOLD_PROTO=2 PTXP_HOLD_CLIENT={}.", window_id())) && l.contains(" /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24 --from 7\n") && !l.contains("su -"), "{l}");
     }
 
     #[test]

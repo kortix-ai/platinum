@@ -350,7 +350,7 @@ func (m *Mount) putFlushBlocks(ctx context.Context, ls *layerSet, blks []int64) 
 	shas := make([]Sha, len(blks))
 	err := m.parallel(ctx, len(blks), func(i int, buf []byte) error {
 		blk := blks[i]
-		if err := ls.readAt(ctx, m, buf, blk*BlockSize, false); err != nil {
+		if err := ls.readAt(ctx, commitReader{m}, buf, blk*BlockSize, false); err != nil {
 			return fmt.Errorf("read block %d: %w", blk, err)
 		}
 		if isZero(buf) {

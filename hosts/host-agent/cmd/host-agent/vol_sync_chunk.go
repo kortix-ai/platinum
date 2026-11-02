@@ -635,21 +635,18 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		}
 	}
 
+	stageErrors := make([]string, len(items))
 	batched := g.batchStage && volStageBatchable(items)
 	if batched {
 		// One call stages the whole chunk, owner, mode and mtime included
-		// (a guest agent with vol1.stage). A file it could not stage is
-		// missing from prepStaged's answer below, so it is kept back.
+		// (a guest agent with vol1.stage). Any failed metadata blocks the
+		// chunk so the sync cannot report head applied without that file.
 		res, err := g.stageFiles(ctx, abs, items, read)
 		if err != nil {
 			cleanup(true, abs)
 			return n, err
 		}
-		for i, e := range res {
-			if e != "" {
-				log.Printf("[host-agent] %s: stage %s: %s (kept back)", mi.MountID, items[i].path, e)
-			}
-		}
+		stageErrors = res
 	} else {
 		// Stage, a few at a time: each is one round trip to the guest agent.
 		errs := make([]error, len(items))
@@ -661,7 +658,17 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 			go func() {
 				defer func() { <-sem; wg.Done() }()
 				e := items[i].e
-				errs[i] = g.stageAt(ctx, tmps[i], e, func(w io.Writer) error { return read(e, w) })
+				if g.batchStage {
+					// Large files still use native metadata, one streamed file
+					// per call, without widening the small-file batch limits.
+					var res []string
+					res, errs[i] = g.stageFiles(ctx, abs[i:i+1], items[i:i+1], read)
+					if errs[i] == nil {
+						stageErrors[i] = res[0]
+					}
+				} else {
+					errs[i] = g.stageAt(ctx, tmps[i], e, func(w io.Writer) error { return read(e, w) })
+				}
 			}()
 		}
 		wg.Wait()
@@ -672,7 +679,13 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 			}
 		}
 	}
-	ids, err := g.prepStaged(ctx, abs, items, batched)
+	for i, e := range stageErrors {
+		if e != "" {
+			cleanup(false, abs)
+			return n, fmt.Errorf("sync: stage %s: %s", items[i].path, e)
+		}
+	}
+	ids, err := g.prepStaged(ctx, abs, items, g.batchStage)
 	if err != nil {
 		cleanup(false, abs)
 		return n, err
@@ -725,7 +738,7 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		}
 		volNoteAdopting(mi.MountID, adopt, true)
 	}
-	res, err := g.renameChunk(ctx, ops)
+	res, ctimes, err := g.renameChunk(ctx, ops)
 	if err != nil {
 		cleanup(false, abs)
 		return n, err
@@ -750,7 +763,9 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		n.applied++
 		done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
 		volSeqHostPut(mi.MountID, items[opItem[k]].path, items[opItem[k]].e.Vid, ops[k].id)
-		placed = append(placed, adopt[k])
+		pl := adopt[k]
+		pl.CtimeNs = ctimes[k]
+		placed = append(placed, pl)
 	}
 	if g.record == nil {
 		volPlaced(ctx, c, mi.MountID, mi.Generation, placed)
@@ -800,18 +815,63 @@ type volChunkOp struct {
 // newer version left alone. One line per file: OK or KEPT. A path expected
 // absent is tested with the shell's own test, not a stat process: a big
 // sync is mostly new files, and a process per check was most of its time.
+// Then one stat of every copy renamed, "C|inode|ctime" each: the rename
+// moved the ctime the copy's record is matched by (AdoptEntry.CtimeNs).
 const volChunkScript = `
 st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
-while [ $# -gt 0 ]; do
-  t=$1; tmp=$2; exp=$4; shift 4
+n=$(($# / 4))
+while [ $n -gt 0 ]; do
+  n=$((n - 1)); t=$1; tmp=$2; exp=$4; shift 4
   if [ ! -f "$tmp" ]; then echo KEPT; continue; fi
   if [ "$exp" = MISSING ] && [ ! -e "$t" ] && [ ! -L "$t" ]; then cur=MISSING; else cur=$(st "$t"); fi
-  if [ "$cur" = "$exp" ] && mv -f -- "$tmp" "$t"; then echo OK; else rm -f -- "$tmp"; echo KEPT; fi
-done`
+  if [ "$cur" = "$exp" ] && mv -f -- "$tmp" "$t"; then echo OK; set -- "$@" "$t"; else rm -f -- "$tmp"; echo KEPT; fi
+done
+[ $# -eq 0 ] || stat -c 'C|%i|%z' -- "$@" 2>/dev/null || true`
+
+// volChunkAnswers parses volChunkScript's output for ops: whether each copy
+// was renamed into place and, for one that was, its ctime there (0 when no
+// stat of it came back).
+func volChunkAnswers(stdout string, ops []volChunkOp) ([]bool, []int64, bool) {
+	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
+	if len(lines) < len(ops) {
+		return nil, nil, false
+	}
+	ok := make([]bool, len(ops))
+	for k := range ops {
+		switch lines[k] {
+		case "OK":
+			ok[k] = true
+		case "KEPT":
+		default:
+			return nil, nil, false
+		}
+	}
+	byIno := map[uint64]int64{}
+	for _, l := range lines[len(ops):] {
+		f := strings.SplitN(l, "|", 3)
+		if len(f) != 3 || f[0] != "C" {
+			return nil, nil, false
+		}
+		ino, ierr := strconv.ParseUint(f[1], 10, 64)
+		ct, perr := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[2])
+		if ierr == nil && perr == nil {
+			byIno[ino] = ct.UnixNano()
+		}
+	}
+	ctimes := make([]int64, len(ops))
+	for k, o := range ops {
+		// A rename keeps the inode the staged copy had (its stat line).
+		if _, _, ino, sok := volParseStatLine(o.id); ok[k] && sok && ino != 0 {
+			ctimes[k] = byIno[ino]
+		}
+	}
+	return ok, ctimes, true
+}
 
 // renameChunk runs volChunkScript, 300 files per exec at most.
-func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]bool, error) {
+func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]bool, []int64, error) {
 	out := make([]bool, 0, len(ops))
+	ctimes := make([]int64, 0, len(ops))
 	for i := 0; i < len(ops); i += volSyncChunkFiles {
 		part := ops[i:min(i+volSyncChunkFiles, len(ops))]
 		args := []string{"sh", "-c", volChunkScript, "sh"}
@@ -820,17 +880,16 @@ func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]bool, 
 		}
 		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 60_000}, nil, 65*time.Second)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		lines := strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n")
-		if r.ExitCode != 0 || len(lines) != len(part) {
-			return nil, fmt.Errorf("guest sync batch: exit %d, %d of %d answers: %s", r.ExitCode, len(lines), len(part), strings.TrimSpace(r.Stderr))
+		ok, cts, parsed := volChunkAnswers(r.Stdout, part)
+		if r.ExitCode != 0 || !parsed {
+			return nil, nil, fmt.Errorf("guest sync batch: exit %d, %d answers for %d: %s", r.ExitCode, strings.Count(r.Stdout, "\n"), len(part), strings.TrimSpace(r.Stderr))
 		}
-		for _, l := range lines {
-			out = append(out, l == "OK")
-		}
+		out = append(out, ok...)
+		ctimes = append(ctimes, cts...)
 	}
-	return out, nil
+	return out, ctimes, nil
 }
 
 // setMeta gives a file written in place head's owner and mtime.
@@ -942,12 +1001,13 @@ exit 0`
 // returns each one's stat line (the guarded batch's format), by
 // guest-absolute path. A file missing from the answer did not stage.
 //
-// metaDone: stage_files already set owner, mode and mtime; only the stat runs.
+// metaDone: stage_files already set owner, mode and nonzero mtime. Epoch
+// zero still needs touch: the native verb treats zero as an omitted mtime.
 func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volStageItem, metaDone bool) (map[string]string, error) {
 	args := []string{"sh", "-c", volPrepScript, "sh"}
 	for i, it := range items {
-		if metaDone {
-			break
+		if metaDone && it.e.MtimeNs != 0 {
+			continue
 		}
 		sparse := "0"
 		var data uint64
@@ -988,6 +1048,22 @@ func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volSta
 			continue // a path with a newline in it: that file is kept back
 		}
 		out[f[4]] = strings.Join(f[:4], "|")
+	}
+	if metaDone {
+		for i, it := range items {
+			raw, ok := out[abs[i]]
+			if !ok {
+				return nil, fmt.Errorf("guest sync prep %s: staged file stat missing", it.path)
+			}
+			if _, _, _, ok := volParseStatLine(raw); !ok {
+				return nil, fmt.Errorf("guest sync prep %s: invalid staged file stat", it.path)
+			}
+			f := strings.SplitN(raw, "|", 4)
+			mt, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
+			if err != nil || mt.UnixNano() != it.e.MtimeNs {
+				return nil, fmt.Errorf("guest sync prep %s: mtime does not match head", it.path)
+			}
+		}
 	}
 	return out, nil
 }

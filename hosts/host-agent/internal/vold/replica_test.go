@@ -242,6 +242,9 @@ func (e *replicaEnv) daemon() *Daemon {
 		// Cancellation is not a join: a commit may still be writing mount state.
 		for _, m := range d.All() {
 			m.stopLoop()
+			// The base.bin write queued behind the last commit runs off the
+			// loop; the temp dir is removed right after this.
+			m.baseWG.Wait()
 		}
 	})
 	if _, err := d.Recover(context.Background()); err != nil {

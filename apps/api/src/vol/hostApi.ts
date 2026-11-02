@@ -4,11 +4,13 @@
 // route requires volume_mounts.host_id = the caller, a gateway route requires
 // volumes.gateway_host_id = the caller. Anything else is a 403.
 
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
-import { hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
+import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
+import { enqueueHostCommand } from '../hostCommandPolicy';
+import { wakeHost } from '../commandWake';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
 import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
@@ -101,6 +103,9 @@ const CommitBody = IntentBody.extend({
   // Every change is a copy another mount made (vold IndexResult.ForeignOnly):
   // a side commit needs no merge.
   foreignOnly: z.boolean().optional(),
+  // The commit's file index is its base's (vold IndexResult.Unchanged): only
+  // filesystem metadata moved, and a merge of it would change nothing.
+  unchanged: z.boolean().optional(),
 });
 const ReportBody = z.object({
   // lost: the host restarted and dropped the mount's uncommitted data.
@@ -355,6 +360,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
       pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
       generation: b.generation ?? null, foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
+      unchanged: b.unchanged === true && auth.kind === 'mount',
     }), SUBMIT_RETRY));
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
@@ -947,6 +953,28 @@ async function onReplicaSyncComplete(replicaId: string, epoch: number, body: Com
   }
 }
 
+/**
+ * A hot attach the host finished after the mount stopped being wanted: a
+ * detach ended the row (its host found nothing to unmount while the attach
+ * was still opening), or it is ending on a detach the host already ran. The
+ * disk is in the guest all the same, so it comes out again, its writes
+ * discarded when the row already ended (the detach answered that nothing was
+ * mounted). A host that holds nothing of it answers the unmount at once.
+ */
+async function unmountUnwantedAttach(cmd: Cmd, mountId: string): Promise<void> {
+  const [m] = await db.select({ state: volumeMounts.state, endedAt: volumeMounts.unmountedAt, hostId: volumeMounts.hostId, sandboxId: volumeMounts.sandboxId,
+    detach: hostCommands.status, detachPayload: hostCommands.payload, sbxState: sandboxes.state, sbxHost: sandboxes.hostId })
+    .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId)).leftJoin(hostCommands, eq(hostCommands.id, volumeMounts.commandId))
+    .where(eq(volumeMounts.id, mountId)).limit(1);
+  if (!m || !m.sandboxId || m.sandboxId !== cmd.sandboxId || m.sbxState !== 'running' || m.sbxHost !== cmd.hostId) return;
+  const ended = !!m.endedAt;
+  if (!ended && !(m.state === 'unmounting' && m.detach === 'done')) return;
+  const commit = ended ? false : (m.detachPayload as any)?.commit !== false;
+  await enqueueHostCommand({ hostId: cmd.hostId, sandboxId: m.sandboxId, op: 'volume.unmount', payload: { sandboxId: m.sandboxId, mountId, commit } } as any);
+  wakeHost(cmd.hostId);
+  console.warn(`[vol] mount ${mountId} attached on host ${cmd.hostId} after it was ${ended ? 'detached' : 'being detached'}; unmounting it`);
+}
+
 type Completion = { status: 'done' | 'failed'; result?: any; errorMessage?: string };
 
 /**
@@ -985,15 +1013,40 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mount?.mountId;
         if (!mountId) return;
         if (body.status === 'done') {
-          await db.update(volumeMounts).set({
-            state: 'mounted', deviceId: r.deviceId ?? null, serial: r.serial ?? null,
-            ...(r.generation ? { generation: Number(r.generation) } : {}),
-            ...(r.mountedCommitId ? { mountedCommitId: r.mountedCommitId, subCurrentCommitId: clearSubCurrent(r.mountedCommitId) } : {}), error: null, updatedAt: now,
-          }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending')));
-        } else {
+          // The completion is the mount's mounted report: the host no longer
+          // sends one first (a round trip on every attach). It applies what
+          // that report applied, to the generation this command opened, and
+          // only while the row still waits for it (an older host's report
+          // already moved it).
+          const gen = Number(r.generation ?? p.mount?.generation ?? 0);
+          const commitId = r.mountedCommitId ?? p.mount?.commit?.commitId;
+          const [got] = await db.update(volumeMounts).set({
+            state: 'mounted', deviceId: r.deviceId ?? null, serial: r.serial ?? null, dirtyBytes: 0,
+            ...(gen ? { generation: gen } : {}),
+            ...(commitId ? { mountedCommitId: commitId, subCurrentCommitId: clearSubCurrent(commitId) } : {}),
+            ...(p.mount?.baseCommitId ? { baseCommitId: p.mount.baseCommitId } : {}), error: null, errorCode: null, updatedAt: now,
+          }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'), isNull(volumeMounts.unmountedAt),
+            ...(gen ? [eq(volumeMounts.generation, gen)] : []))).returning();
+          if (got) {
+            notifyVol(appliedKey(got.volumeId));
+            // As the report did: a temporary volume stays alive, and a drive
+            // mount that opened behind a head that moved meanwhile catches up.
+            void db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, got.volumeId), eq(volumes.temporary, true)))
+              .catch((e: any) => console.warn(`[vol] heartbeat of ${got.volumeId} on mount ${mountId}: ${e?.message ?? e}`));
+            void scheduleMountSync(mountId).catch((e: any) => console.warn(`[vol] sync of mount ${mountId}: ${e?.message ?? e}`));
+            // An optional mount the retry loop attached is announced
+            // (optionalMounts.ts retryHeld).
+            if (got.required === false) {
+              const { emitMountState } = await import('./optionalMounts');
+              emitMountState(got.orgId, got.sandboxId, got.id);
+            }
+          }
+        } else if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code: r.code, error: body.errorMessage }))) {
+          // A detach in flight owns the row: its own completion ends it.
           await db.update(volumeMounts).set({ state: 'failed', error: body.errorMessage ?? r.code ?? 'mount failed', unmountedAt: now, updatedAt: now })
-            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.state, 'unmounting')));
         }
+        if (body.status === 'done') await unmountUnwantedAttach(cmd, mountId);
         notifyVol(mountKey(mountId));
         return;
       }

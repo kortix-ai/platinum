@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 )
@@ -208,13 +209,15 @@ func isVolumeBusyRefusal(result any) bool {
 	return ok && r["code"] == "volume_busy"
 }
 
-// volCallerRefusalCodes: guest refusals of the mount path the caller chose.
-// The CP answers the caller 409/400 naming the path and files the failure
-// benign; nothing on the host is broken, so it does not page.
+// volCallerRefusalCodes: guest refusals of the mount path the caller chose,
+// and a sub_path folder too large to mount. The CP answers the caller
+// 409/400/422 and files the failure benign; nothing on the host is broken,
+// so it does not page.
 var volCallerRefusalCodes = map[string]bool{
 	"mount_path_in_use":        true,
 	"mount_path_not_directory": true,
 	"mount_path_invalid":       true,
+	"sub_path_too_large":       true,
 }
 
 // isVolumeCallerRefusal: a volume op refused with a caller-validation code.
@@ -225,6 +228,32 @@ func isVolumeCallerRefusal(op string, result any) bool {
 	}
 	code, _ := r["code"].(string)
 	return volCallerRefusalCodes[code]
+}
+
+// isOptionalVolumeAttach: an attach of a mount its caller marked required:
+// false (volume.mount, volume.share.attach). Its failure is a state the
+// caller sees, not an incident: the control plane holds the mount pending
+// with the failure's code and attaches it again with backoff
+// (apps/api/src/vol/optionalMounts.ts), and files the failure warn
+// (buildRetry.ts isOptionalMountAttach). Paged, one broken folder would page
+// once per retry for as long as its sandboxes run. A host that is itself
+// broken still pages through its health and every required op.
+func isOptionalVolumeAttach(op string, payload json.RawMessage) bool {
+	switch op {
+	case "volume.mount":
+		var p struct {
+			Mount struct {
+				Optional bool `json:"optional"`
+			} `json:"mount"`
+		}
+		return json.Unmarshal(payload, &p) == nil && p.Mount.Optional
+	case "volume.share.attach":
+		var p struct {
+			Optional bool `json:"optional"`
+		}
+		return json.Unmarshal(payload, &p) == nil && p.Optional
+	}
+	return false
 }
 
 // isVolumeSubjectGone: a volume op whose mount or sandbox ended while it

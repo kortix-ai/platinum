@@ -301,6 +301,10 @@ dbTest('merges while the sampler keeps settling into the same sandboxes', async 
     }
   })();
   try {
+    // The writer gets a head start of one pass over every sandbox, so the
+    // merge always runs into rows it is still settling. Racing the first tick
+    // made "the writer ran" depend on runner speed (CI 2026-11-01: 10 ticks).
+    while (ticks <= W.length) await Bun.sleep(5);
     const done = await mergeAll(true);
     expect(done.runs).toBeGreaterThanOrEqual(W.length);
     expect(done.deleted).toBe(done.members - done.runs);

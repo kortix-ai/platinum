@@ -412,10 +412,13 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // sits there, it is a file, or it is not a usable path). The caller gets a
   // 409/400 naming the path; prod 2026-10-09 21:36 paged on one of these.
   //
+  // sub_path_too_large: the folder a sub_path mount asked for is over the
+  // cap; the mount gets a 422 with the size and the cap in it.
+  //
   // Narrow on purpose: only these codes, only on volume ops. commit_failed and
   // anything else a volume op reports is still a real failure.
   if (op.startsWith('volume.')
-    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid)\b/.test(msg)) return true;
+    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid|sub_path_too_large)\b/.test(msg)) return true;
 
   // The same refusal at create time: a sandbox created WITH a volume on such a
   // template fails its create, and that one refusal was filed twice as paging
@@ -451,6 +454,21 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
 }
 
 /** Volume ops that act on a running sandbox's live mount. */
+/**
+ * An attach of a mount its caller marked required: false (volume.mount,
+ * volume.share.attach). Its failure is a state the caller sees, not an
+ * incident: the mount is held pending with the failure's code and attached
+ * again with backoff (vol/optionalMounts.ts). Filed warn (cmd_failed_benign),
+ * so one broken folder does not page once per retry. The host-agent mirrors it
+ * (buildfault.go isOptionalVolumeAttach).
+ */
+export function isOptionalMountAttach(op?: string | null, payload?: unknown): boolean {
+  const p = (payload ?? {}) as Record<string, any>;
+  if (op === 'volume.mount') return p.mount?.optional === true;
+  if (op === 'volume.share.attach') return p.optional === true;
+  return false;
+}
+
 export const VOL_OPS_ON_A_LIVE_MOUNT = new Set(['volume.sync', 'volume.pull', 'volume.commit', 'volume.mount']);
 
 /**

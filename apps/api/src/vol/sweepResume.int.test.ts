@@ -242,3 +242,64 @@ dbTest('a run stopped mid-pass (a deploy) resumes the shards it had left and bil
   const after = await pg`SELECT count(*)::int AS n FROM volume_billing_intervals WHERE org_id = ${s.org}`;
   expect(after[0]!.n).toBe(intervals[0]!.n);
 }, 60_000);
+
+// Format 2: blocks in the shards the first run finished name packs in a shard
+// it left. The resumed run resolves those blocks again (a done shard's blocks
+// are not in its pass spill): the packs stay, a stray old pack goes, and the
+// bill is the uninterrupted run's.
+const recipe = (packs: string[]) => {
+  const b = Buffer.alloc(12 + packs.length * 32 + 8);
+  b.write('PTVR', 0, 'latin1'); b.writeUInt16LE(1, 4); b.writeUInt32LE(packs.length, 8);
+  packs.forEach((p, i) => b.write(p, 12 + i * 32, 32, 'hex'));
+  return new Uint8Array(b);
+};
+const packIn = (lead: string, tag: string) => { for (let i = 0; ; i++) { const s = sha(`${tag}:${i}`); if (s.startsWith(lead)) return s; } };
+async function seedChunked(tag: string): Promise<Seeded & { packs: string[]; stray: string }> {
+  const s = await seed(tag);
+  await pg`UPDATE volumes SET vol_format = 2 WHERE org_id = ${s.org}`;
+  // Every live block in shards 0-7 is a recipe over one pack in shard f.
+  const early = s.live.filter((b) => b[0]! < '8');
+  const packs = early.map((b, i) => packIn('f', `${tag}-pack-${i % 3}`));
+  early.forEach((b, i) => {
+    store.delete(ok(s.org, 'blocks', b));
+    store.set(ok(s.org, 'recipes', b), recipe([packs[i]!]));
+  });
+  for (const p of new Set(packs)) store.set(ok(s.org, 'packs', p), new Uint8Array(5000));
+  const stray = packIn('f', `${tag}-stray`);
+  store.set(ok(s.org, 'packs', stray), new Uint8Array(5000));
+  return { ...s, packs: [...new Set(packs)], stray };
+}
+const reclaimedChunked = (s: Seeded & { packs: string[]; stray: string }) => {
+  expect(s.packs.filter((p) => !store.has(ok(s.org, 'packs', p)))).toEqual([]);
+  expect(store.has(ok(s.org, 'packs', s.stray))).toBe(false);
+  expect(s.garbage.filter((g) => store.has(ok(s.org, 'blocks', g)))).toEqual([]);
+  expect(s.live.filter((b) => !store.has(ok(s.org, 'blocks', b)) && !store.has(ok(s.org, 'recipes', b)))).toEqual([]);
+};
+
+dbTest('format 2: a run stopped after the shards of its blocks resumes and keeps the packs they name', async () => {
+  const { sweepOrg } = await import('./gc');
+  const { SweepAbort } = await import('./sweep');
+  const s = await seedChunked('cdp');
+  let stop = false;
+  hook = async (method, key) => { if (method === 'LIST' && key === `it/vol/${s.org}/blocks/8`) stop = true; };
+  const first = await sweepOrg(s.org, { ...SHARDS, alive: () => { if (stop) throw new SweepAbort('the control plane is shutting down'); } });
+  hook = null;
+  expect(first.reason).toMatch(/aborted.*shutting down/);
+  // The blocks' shards are done; the packs' shard (f) is not.
+  const kept = (await progress(s.org))!.done;
+  expect(kept.slice(0, 8)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  expect(kept).not.toContain(15);
+  const second = await sweepOrg(s.org, SHARDS);
+  expect(second.reason).toBeUndefined();
+  expect(second.resumed).toBe(true);
+  reclaimedChunked(s);
+  expect(second.walk!.recipeReads).toBe(s.live.filter((b) => b[0]! < '8').length);
+  const got = await bills(s);
+  expect(got.every((b) => (b ?? 0) > 0)).toBe(true);
+  // An uninterrupted run over the same org measures what the two calls billed.
+  const again = await sweepOrg(s.org, SHARDS);
+  expect(again.reason).toBeUndefined();
+  expect(again.resumed).toBeUndefined();
+  reclaimedChunked(s);
+  expect(await bills(s)).toEqual(got);
+}, 60_000);

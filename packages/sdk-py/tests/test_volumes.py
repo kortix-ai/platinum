@@ -10,8 +10,9 @@ import pytest
 
 from platinum import (
     AsyncPlatinum, Sandbox, CommitFailedError, ConflictError, Platinum, VolumeBusyError,
-    VolumeExistsError, QuotaExceededError, VolumeNotFoundError, ValidationError,
+    VolumeExistsError, QuotaExceededError, VolumeNotFoundError, ValidationError, PlatinumTimeoutError,
 )
+from platinum.aio import AsyncSandbox
 
 MIB = 1_048_576
 VOL = {"id": "vol_01J0000000000000000000000A", "name": "data", "temporary": False, "head_commit_id": "vc_1"}
@@ -137,6 +138,50 @@ def test_commit_failed_is_retried_then_raised(monkeypatch):
         Sandbox(dn, "sbx_1").volumes.get("/data").commit()
     assert len(calls) == 4
     assert calls[0].url.raw_path == b"/v1/sandboxes/sbx_1/volumes/%2Fdata/commit"
+
+
+_COMMIT_RESULT = {"commit_id": "vc_2", "outcome": "fast", "head_commit_id": "vc_2", "overwritten": [],
+                  "skipped": [], "overwritten_count": 0, "duration_ms": 1}
+
+
+def _running_commit(running):
+    reqs = []
+
+    def h(r):
+        reqs.append((json.loads(r.content), r.headers.get("prefer")))
+        if len(reqs) <= running:
+            return httpx.Response(202, json={"command_id": "cmd_1", "state": "running"})
+        return httpx.Response(200, json=_COMMIT_RESULT)
+
+    return h, reqs
+
+
+def test_commit_202_is_polled_by_command_id():
+    h, reqs = _running_commit(2)
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    assert Sandbox(dn, "sbx_1").volumes.get("/data").commit() == _COMMIT_RESULT
+    assert [b for b, _ in reqs] == [{"wait": True}, {"wait": True, "command_id": "cmd_1"}, {"wait": True, "command_id": "cmd_1"}]
+    assert reqs[0][1] == "respond-async, wait=20"
+
+
+def test_commit_202_respects_the_callers_timeout():
+    h, reqs = _running_commit(10 ** 9)
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    with pytest.raises(PlatinumTimeoutError) as ei:
+        Sandbox(dn, "sbx_1").volumes.get("/data").commit(timeout=1.5)
+    assert ei.value.body == {"command_id": "cmd_1"}
+    assert reqs[0][1] == "respond-async, wait=1"
+
+
+def test_async_commit_202_is_polled_by_command_id():
+    h, reqs = _running_commit(1)
+
+    async def go():
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)) as dn:
+            return await AsyncSandbox(dn, "sbx_1").volumes.get("/data").commit()
+
+    assert asyncio.run(go()) == _COMMIT_RESULT
+    assert [b for b, _ in reqs] == [{"wait": True}, {"wait": True, "command_id": "cmd_1"}]
 
 
 class FlakyGateway(FakeGateway):
@@ -318,6 +363,20 @@ def test_share_fallback_is_sent_only_when_asked_for():
     assert "share_fallback" not in VolumeMountSpec("data").share("node").to_json()
     with pytest.raises(ValidationError):
         VolumeMountSpec("data").share("node", "maybe")
+
+
+def test_optional_sends_required_false_and_survives_the_other_builders():
+    from platinum._volumes import VolumeMountSpec, _attach_body, serialize_volume_mounts
+    spec = VolumeMountSpec("data").optional().subdir("/Company").share("node").read_only()
+    assert spec.to_json() == {"volume": "data", "read_only": True, "subdir": "/Company", "share": "node", "required": False}
+    assert "required" not in VolumeMountSpec("data").subdir("/u").to_json()
+    assert serialize_volume_mounts({"/drives/company": VolumeMountSpec("data").subdir("/Company").optional(), "/b": "data"}) == {
+        "/drives/company": {"volume": "data", "read_only": False, "subdir": "/Company", "required": False},
+        "/b": {"volume": "data", "read_only": False, "subdir": ""},
+    }
+    assert _attach_body("/drives/company", "data", required=False) == {
+        "volume": "data", "read_only": False, "subdir": "", "required": False, "mount_path": "/drives/company"}
+    assert "required" not in _attach_body("/d", "data")
 
 
 def test_attach_takes_share_fallback_and_reads_stale():

@@ -92,6 +92,15 @@ func (c *countLRU[V]) get(k string) (V, bool) {
 	return z, false
 }
 
+func (c *countLRU[V]) del(k string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.items[k]; ok {
+		c.ll.Remove(e)
+		delete(c.items, k)
+	}
+}
+
 func (c *countLRU[V]) put(k string, v V) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

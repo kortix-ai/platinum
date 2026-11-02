@@ -405,7 +405,8 @@ func TestEveryFreshBootArgvCarriesTheRateLimits(t *testing.T) {
 		}
 	}
 	// Hot-plugged volume disks get the same per-disk opts as a cold boot.
-	if !strings.Contains(funcBody(t, srcOf(t, "vol_attach.go"), "func volAddDisk("), "vmRateLimitsFromEnv().diskOpts()") {
+	if !strings.Contains(funcBody(t, srcOf(t, "vol_attach.go"), "func volAddDisk("), "vmRateLimitsFromEnv()") ||
+		!strings.Contains(funcBody(t, srcOf(t, "vol_attach.go"), "func volDiskConfig("), "diskRateLimiterJSON()") {
 		t.Error("volAddDisk hot-plugs a volume without the disk rate limit")
 	}
 }

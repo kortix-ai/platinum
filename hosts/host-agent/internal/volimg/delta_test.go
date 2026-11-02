@@ -302,6 +302,11 @@ func TestBuildDeltaMatchesFullIndex(t *testing.T) {
 				if st.FullRescan {
 					t.Errorf("commit %d fell back to a full rescan: %+v", i, st)
 				}
+				// Nor read the base for the owners of data written in
+				// place: every block these chains write is accounted for.
+				if st.DataBlocks > 0 || st.DataWalk {
+					t.Errorf("commit %d looked for data written in place: %+v", i, st)
+				}
 			}
 		})
 	}

@@ -61,6 +61,9 @@ type volShareAtt struct {
 	MountPath    string `json:"mountPath"`
 	SubPath      string `json:"subPath,omitempty"`
 	ReadOnly     bool   `json:"readOnly,omitempty"`
+	// Optional: a boot whose guest cannot mount it goes on without it
+	// (vold.VolMount.Optional).
+	Optional bool `json:"optional,omitempty"`
 }
 
 func (a volShareAtt) valid() error {

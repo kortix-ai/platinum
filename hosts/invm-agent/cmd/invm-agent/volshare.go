@@ -148,7 +148,8 @@ func doVolShareMount(r req) resp {
 	if st, err := os.Lstat(r.MountPath); err == nil && !st.IsDir() {
 		return volFail(volErrMountFailed, r.MountPath+" exists and is not a directory")
 	}
-	if err := os.MkdirAll(r.MountPath, 0o755); err != nil {
+	undo, err := volMkdirMountPoint(r.MountPath)
+	if err != nil {
 		return volFail(volErrMountFailed, "mkdir: "+err.Error())
 	}
 	// The mount point is sealed (immutable) for as long as the share is ours.
@@ -165,6 +166,7 @@ func doVolShareMount(r req) resp {
 		Dial: volShareDial, HandshakeTimeout: 10 * time.Second})
 	if err != nil {
 		_ = volShareSeal(r.MountPath, false)
+		undo()
 		return volFail(volErrMountFailed, err.Error())
 	}
 	volShares[r.MountPath] = &volShareMount{attachment: r.AttachmentID, readOnly: r.ReadOnly, relay: rl}

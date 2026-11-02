@@ -313,7 +313,9 @@ type Mount struct {
 
 	ra   readahead
 	meta metaState
-	wb   mountWB
+	// trace: the boot trace this mount records (boottrace.go).
+	trace bootTrace
+	wb    mountWB
 
 	// fdur: the dirty-since-flush set, made by the first flush under the
 	// node or peer level (flushdur.go). nil under commit.
@@ -646,13 +648,31 @@ func (m *Mount) readAt(ctx context.Context, p []byte, off int64) error {
 // "r/" (volimg.DemandLanePrefix): the store keeps slots for it that hedges,
 // commits and a lowered share cannot take.
 func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off int64) error {
-	miss, err := m.d.readBlock(m.d.format(m.d.lane(ctx, "r/"+m.key()), m.st.Policy.Format), m.org(), sha, p, off, m.st.Policy.L2)
+	return m.readBaseOf(ctx, sha, blk, p, off, true)
+}
+
+// readBaseOf is readBase; traced says the read is the guest's, which the
+// boot trace records (a commit's own reads of its image are not).
+func (m *Mount) readBaseOf(ctx context.Context, sha Sha, blk int64, p []byte, off int64, traced bool) error {
+	miss, err := m.d.readBlockAt(m.d.format(m.d.lane(ctx, "r/"+m.key()), m.st.Policy.Format), m.org(), m.ls.Load().base, blk, sha, p, off, m.st.Policy.L2, m.st.Policy.Format)
 	if miss {
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)
 	}
+	if traced {
+		m.noteTrace(blk)
+	}
 	m.noteBaseRead(blk)
 	return err
+}
+
+// commitReader reads the mount's image for the host's own work (a commit's
+// index, chunks and journal replay, a durable flush's copies): as the guest's
+// reads do, but outside the boot trace.
+type commitReader struct{ m *Mount }
+
+func (r commitReader) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off int64) error {
+	return r.m.readBaseOf(ctx, sha, blk, p, off, false)
 }
 
 func (m *Mount) stripe(blk int64) *sync.Mutex { return &m.stripes[blk%int64(len(m.stripes))] }
@@ -964,6 +984,10 @@ func (m *Mount) noteBaseRead(blk int64) {
 		if sha.IsZero() {
 			continue
 		}
+		if m.d.packed(m.st.Policy.Format) {
+			m.d.prefetchAt(m.org(), ls.base, b, sha)
+			continue
+		}
 		m.d.prefetch(m.org(), sha)
 	}
 }
@@ -1004,6 +1028,9 @@ func (m *Mount) adoptLocked(e AdoptEntry) {
 	switch {
 	case ok && sameAdopt(cur, e):
 		if e.PlacedAt > cur.PlacedAt {
+			if e.CtimeNs == 0 {
+				e.CtimeNs = cur.CtimeNs
+			}
 			m.adopt[e.Path] = e
 		}
 	case ok && cur.PlacedAt > 0 && e.PlacedAt == 0 && !e.Gone:
@@ -1253,17 +1280,20 @@ func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
 	m.saveAdoptLocked()
 }
 
-// sameAdopt reports whether two records are the same copy: PlacedAt aside,
-// which the host's report sets on the record a commit may have just sent.
+// sameAdopt reports whether two records are the same copy: PlacedAt and
+// CtimeNs aside, which the host's report sets on the record a commit may
+// have just sent.
 func sameAdopt(a, b AdoptEntry) bool {
 	a.PlacedAt, b.PlacedAt = 0, 0
+	a.CtimeNs, b.CtimeNs = 0, 0
 	return a == b
 }
 
 // Placed records that the copies of entries are in place in the guest (the
-// rename that put each at its path reported back). Only a record still
-// standing for exactly that copy is marked; one a newer sync replaced, or a
-// commit already settled, is left alone.
+// rename that put each at its path reported back), with the ctime each has
+// there when the report carries one (AdoptEntry.CtimeNs). Only a record
+// still standing for exactly that copy is marked; one a newer sync
+// replaced, or a commit already settled, is left alone.
 func (m *Mount) Placed(entries []AdoptEntry) {
 	now := time.Now().UnixNano()
 	m.adoptMu.Lock()
@@ -1272,11 +1302,17 @@ func (m *Mount) Placed(entries []AdoptEntry) {
 	for _, e := range entries {
 		if cur, ok := m.adopt[e.Path]; ok && cur.PlacedAt == 0 && sameAdopt(cur, e) {
 			cur.PlacedAt = now
+			if e.CtimeNs != 0 {
+				cur.CtimeNs = e.CtimeNs
+			}
 			m.adopt[e.Path] = cur
 			changed = true
 		} else if next, ok := m.adoptNext[e.Path]; ok && sameAdopt(next, e) {
 			// The waiting copy landed: it replaces the one it went over.
 			next.PlacedAt = now
+			if e.CtimeNs != 0 {
+				next.CtimeNs = e.CtimeNs
+			}
 			m.adopt[e.Path] = next
 			delete(m.adoptNext, e.Path)
 			changed = true

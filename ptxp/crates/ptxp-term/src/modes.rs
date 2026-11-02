@@ -219,6 +219,11 @@ impl Modes {
         self.state.focus
     }
 
+    /// The bytes seen so far end inside an escape sequence.
+    pub fn mid_sequence(&self) -> bool {
+        !self.carry.is_empty()
+    }
+
     /// Bytes the box sent to the terminal.
     pub fn observe(&mut self, out: &[u8]) {
         let mut buf = std::mem::take(&mut self.carry);

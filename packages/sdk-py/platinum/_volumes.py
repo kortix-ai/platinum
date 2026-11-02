@@ -70,6 +70,10 @@ _BLOCK_TIMEOUT_MIN_S = 60.0
 _BLOCK_TIMEOUT_MAX_S = 300.0
 _TEMP_HEARTBEAT_S = 30.0
 _LONG_CALL_S = 180.0
+#: How long ``SandboxVolume.commit()`` waits, in all, for a commit still running.
+_COMMIT_WAIT_BUDGET_S = 15 * 60.0
+#: Seconds one commit request asks the server to wait before it answers 202 (the server caps it).
+_COMMIT_POLL_WAIT_S = 20
 
 _VOLUME_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _VOLUME_ID = re.compile(r"^vol_[0-9A-HJKMNP-TV-Z]{26}$")
@@ -203,14 +207,16 @@ class VolumeMountSpec:
     share_mode: Optional[str] = None
     #: ``None`` = the server default (see :meth:`share`).
     share_fallback: Optional[str] = None
+    #: ``False``: the mount never fails its create or attach (see :meth:`optional`).
+    is_required: bool = True
 
     def subdir(self, path: str) -> "VolumeMountSpec":
         """Mount only this subdirectory (created on mount if missing)."""
-        return VolumeMountSpec(self.volume, _abs_path(path, "subdir"), self.is_read_only, self.share_mode, self.share_fallback)
+        return VolumeMountSpec(self.volume, _abs_path(path, "subdir"), self.is_read_only, self.share_mode, self.share_fallback, self.is_required)
 
     def read_only(self) -> "VolumeMountSpec":
         """Mount read-only. Writes fail with EROFS; ``pull()`` still works."""
-        return VolumeMountSpec(self.volume, self.subdir_path, True, self.share_mode, self.share_fallback)
+        return VolumeMountSpec(self.volume, self.subdir_path, True, self.share_mode, self.share_fallback, self.is_required)
 
     def share(self, mode: str, fallback: Optional[str] = None) -> "VolumeMountSpec":
         """Ask for a share mode (preview, off unless enabled for the
@@ -225,7 +231,15 @@ class VolumeMountSpec:
         node-shared anywhere now, else ``"private"`` (always ``"private"``
         while node share is switched off or draining)."""
         fb = self.share_fallback if fallback is None else _share_fallback(fallback)
-        return VolumeMountSpec(self.volume, self.subdir_path, self.is_read_only, _share_mode(mode), fb)
+        return VolumeMountSpec(self.volume, self.subdir_path, self.is_read_only, _share_mode(mode), fb, self.is_required)
+
+    def optional(self) -> "VolumeMountSpec":
+        """Never fail the create (or attach) for this mount (``required:
+        false``). When it cannot be mounted, the sandbox boots without it and
+        the mount is held: ``state`` ``"pending"`` (retried with backoff) or
+        ``"failed"`` (retried when the volume's head changes), with ``code``
+        and ``error``. Nothing is at the mount path until it is mounted."""
+        return VolumeMountSpec(self.volume, self.subdir_path, self.is_read_only, self.share_mode, self.share_fallback, False)
 
     def to_json(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"volume": self.volume, "read_only": self.is_read_only, "subdir": self.subdir_path}
@@ -233,6 +247,8 @@ class VolumeMountSpec:
             out["share"] = self.share_mode
         if self.share_fallback:
             out["share_fallback"] = self.share_fallback
+        if not self.is_required:
+            out["required"] = False
         return out
 
 
@@ -259,12 +275,15 @@ def _to_mount_spec(v: Any) -> VolumeMountSpec:
     raise _bad("a volume mount is a Volume, a vol.subdir()/read_only() spec, or a volume name", "volumes")
 
 
-def _attach_body(path: str, volume: Any, share: Optional[str] = None, share_fallback: Optional[str] = None) -> Dict[str, Any]:
+def _attach_body(path: str, volume: Any, share: Optional[str] = None, share_fallback: Optional[str] = None,
+                 required: Optional[bool] = None) -> Dict[str, Any]:
     spec = _to_mount_spec(volume)
     if share is not None:
         spec = spec.share(share, share_fallback)
     elif share_fallback is not None:
-        spec = VolumeMountSpec(spec.volume, spec.subdir_path, spec.is_read_only, spec.share_mode, _share_fallback(share_fallback))
+        spec = VolumeMountSpec(spec.volume, spec.subdir_path, spec.is_read_only, spec.share_mode, _share_fallback(share_fallback), spec.is_required)
+    if required is False:
+        spec = spec.optional()
     body = spec.to_json()
     body["mount_path"] = _abs_path(path, "mount path")
     return body
@@ -635,6 +654,10 @@ class _VolumeBase:
         """Ask for a share mode (preview; see :meth:`VolumeMountSpec.share`)."""
         return VolumeMountSpec(self.id).share(mode, fallback)
 
+    def optional(self) -> VolumeMountSpec:
+        """A mount of this volume that never fails its create or attach (see :meth:`VolumeMountSpec.optional`)."""
+        return VolumeMountSpec(self.id).optional()
+
     def __repr__(self) -> str:
         return f"{type(self).__name__}(id={self.id!r}, name={self.name!r})"
 
@@ -854,6 +877,12 @@ class _VolumeFiles:
 
     def stat(self, path: str, *, at: Optional[str] = None) -> Dict[str, Any]:
         return dict(self._c.request("GET", f"{self._v._base}/files/stat", query={"path": _abs_path(path), "at": at}))
+
+    def usage(self, path: str = "/", *, at: Optional[str] = None) -> Dict[str, Any]:
+        """A folder's size (its files' sizes summed, as a sub_path mount counts
+        it) and whether a sub_path mount of it fits: ``bytes``, ``complete``,
+        ``sub_path_max_bytes``, ``mountable``."""
+        return dict(self._c.request("GET", f"{self._v._base}/files/usage", query={"path": _abs_path(path), "at": at}))
 
     def read(self, path: str, *, at: Optional[str] = None, offset: Optional[int] = None,
              length: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
@@ -1091,6 +1120,24 @@ def _body_of(r: Any) -> Any:
         return r.text
 
 
+def _commit_poll(deadline: float, command_id: Optional[str], path: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """The next commit request: its body and its ``Prefer`` header. A 202 is
+    the commit still running, asked about again by its id; a retry after a
+    ``commit_failed`` starts over without one (the server joins any commit
+    still in flight on the mount, so a resend never doubles the work)."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise PlatinumTimeoutError(
+            {"command_id": command_id},
+            f"POST {path}: the commit is still running after the caller's timeout "
+            f"(command {command_id}); it continues on the host")
+    wait_s = max(1, min(_COMMIT_POLL_WAIT_S, int(left)))
+    body: Dict[str, Any] = {"wait": True}
+    if command_id:
+        body["command_id"] = command_id
+    return body, {"prefer": f"respond-async, wait={wait_s}"}
+
+
 def _sync_commit_retry(fn: Callable[[], Any]) -> Any:
     attempt = 0
     while True:
@@ -1202,12 +1249,30 @@ class SandboxVolume:
         """The mount's state, generation, dirty bytes and last commit."""
         return dict(self._c.request("GET", self._base))
 
-    def commit(self, *, wait: bool = True) -> Dict[str, Any]:
+    def commit(self, *, wait: bool = True, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Commit now and wait until durable in S3 (and merged, when another
-        writer got there first). ``commit_failed`` is retried a few times first.
-        A read-only mount raises :class:`ReadOnlyMountError`."""
-        return dict(_sync_commit_retry(lambda: self._c.request(
-            "POST", f"{self._base}/commit", json={"wait": wait}, timeout=_LONG_CALL_S)))
+        writer got there first). A commit still running is polled until it
+        lands, for up to ``timeout`` seconds (default 15 min) in all; past that
+        a :class:`PlatinumTimeoutError` names its ``command_id``, and the commit
+        carries on. ``commit_failed`` is retried a few times first. A read-only
+        mount raises :class:`ReadOnlyMountError`."""
+        path = f"{self._base}/commit"
+        if not wait:
+            return dict(_sync_commit_retry(lambda: self._c.request(
+                "POST", path, json={"wait": False}, timeout=_LONG_CALL_S)))
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        def attempt() -> Any:
+            command_id: Optional[str] = None
+            while True:
+                body, headers = _commit_poll(deadline, command_id, path)
+                r = self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_id = out.get("command_id") or command_id
+
+        return dict(_sync_commit_retry(attempt))
 
     def pull(self) -> Dict[str, Any]:
         """Commit pending changes, then switch the mount to the latest head.
@@ -1229,7 +1294,8 @@ class _SandboxVolumes:
         self._c = sbx._c
         self._id = sbx.id
 
-    def attach(self, path: str, volume: Any, *, share: Optional[str] = None, share_fallback: Optional[str] = None) -> Dict[str, Any]:
+    def attach(self, path: str, volume: Any, *, share: Optional[str] = None, share_fallback: Optional[str] = None,
+               required: Optional[bool] = None) -> Dict[str, Any]:
         """Mount a volume at ``path``. Waits up to 30 s; a slower mount comes
         back with ``state: "pending"``. The path travels in the body (the URL
         segment is a placeholder), since scoped keys are refused ``%`` in a path.
@@ -1238,8 +1304,12 @@ class _SandboxVolumes:
         an identical attach with the mount it already made.
 
         ``share`` (preview): ``"node"`` or ``"private"``; ``share_fallback``:
-        ``"refuse"`` or ``"private"``; see :meth:`VolumeMountSpec.share`."""
-        body = _attach_body(path, volume, share, share_fallback)
+        ``"refuse"`` or ``"private"``; see :meth:`VolumeMountSpec.share`.
+
+        ``required=False``: an attach that cannot be prepared answers with the
+        mount held (``state`` ``"pending"`` or ``"failed"`` with a ``code``)
+        instead of an error; the platform attaches it once it can."""
+        body = _attach_body(path, volume, share, share_fallback, required)
         return dict(_sync_while_refused(lambda: self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
             json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))
@@ -1481,6 +1551,10 @@ class _AsyncVolumeFiles:
 
     async def stat(self, path: str, *, at: Optional[str] = None) -> Dict[str, Any]:
         return dict(await self._c.request("GET", f"{self._v._base}/files/stat",
+                                          query={"path": _abs_path(path), "at": at}))
+
+    async def usage(self, path: str = "/", *, at: Optional[str] = None) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"{self._v._base}/files/usage",
                                           query={"path": _abs_path(path), "at": at}))
 
     async def read(self, path: str, *, at: Optional[str] = None, offset: Optional[int] = None,
@@ -1753,9 +1827,24 @@ class AsyncSandboxVolume(SandboxVolume):
     async def info(self) -> Dict[str, Any]:  # type: ignore[override]
         return dict(await self._c.request("GET", self._base))
 
-    async def commit(self, *, wait: bool = True) -> Dict[str, Any]:  # type: ignore[override]
-        return dict(await _async_commit_retry(lambda: self._c.request(
-            "POST", f"{self._base}/commit", json={"wait": wait}, timeout=_LONG_CALL_S)))
+    async def commit(self, *, wait: bool = True, timeout: Optional[float] = None) -> Dict[str, Any]:  # type: ignore[override]
+        path = f"{self._base}/commit"
+        if not wait:
+            return dict(await _async_commit_retry(lambda: self._c.request(
+                "POST", path, json={"wait": False}, timeout=_LONG_CALL_S)))
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        async def attempt() -> Any:
+            command_id: Optional[str] = None
+            while True:
+                body, headers = _commit_poll(deadline, command_id, path)
+                r = await self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_id = out.get("command_id") or command_id
+
+        return dict(await _async_commit_retry(attempt))
 
     async def pull(self) -> Dict[str, Any]:  # type: ignore[override]
         return dict(await _async_commit_retry(lambda: self._c.request(
@@ -1771,8 +1860,9 @@ class _AsyncSandboxVolumes:
         self._c = sbx._c
         self._id = sbx.id
 
-    async def attach(self, path: str, volume: Any, *, share: Optional[str] = None, share_fallback: Optional[str] = None) -> Dict[str, Any]:
-        body = _attach_body(path, volume, share, share_fallback)
+    async def attach(self, path: str, volume: Any, *, share: Optional[str] = None, share_fallback: Optional[str] = None,
+                     required: Optional[bool] = None) -> Dict[str, Any]:
+        body = _attach_body(path, volume, share, share_fallback, required)
         return dict(await _async_while_refused(lambda: self._c.request(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
             json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))

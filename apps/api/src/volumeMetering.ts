@@ -29,7 +29,7 @@ import { ledgerDedupReady } from './billingGuard';
 import { recordSettlementRows, shipKeys, type SettlementRow } from './billingSettlementShip';
 import { PT_REGION, PT_HOME_REGION } from './cpRegion';
 
-export type VolumeBillingKind = 'volume' | 'volume_snapshot' | 'scratch';
+export type VolumeBillingKind = 'volume' | 'volume_snapshot' | 'scratch' | 'worker_storage';
 type Settings = Record<string, unknown>;
 type Epoch = { id: string; effective_at: Date | string; settings: Settings };
 type Interval = {
@@ -38,6 +38,15 @@ type Interval = {
   settled_through: Date | string;
   /** The member the volume is attributed to (volumes.created_by); NULL bills the org alone. */
   created_by?: string | null;
+  /** The resource's name for the billing event (volumes.name, the worker's name). */
+  resource_name?: string | null;
+  /** The billing event being accumulated (migration 0165); event_from NULL = none. */
+  event_from?: Date | string | null;
+  event_to?: Date | string | null;
+  event_byte_ms?: string;
+  event_rate?: string | null;
+  event_micros?: string | number;
+  event_debited_micros?: string | number;
 };
 
 const ms = (v: Date | string) => new Date(v).getTime();
@@ -74,6 +83,10 @@ const RATE_KEY: Record<VolumeBillingKind, string> = {
   volume_snapshot: 'billing.volume_snapshot_gib_hour_micros',
   // A scratch disk's allocated bytes (sandbox_scratch_disks, migration 0159).
   scratch: 'pricing.scratch_gb_hour_micros',
+  // A Worker folder's listed bytes (worker_storage_usage, migration 0165): the
+  // object store bills Platinum for them like a volume's, so they bill at the
+  // volume rate.
+  worker_storage: 'billing.volume_gib_hour_micros',
 };
 
 /** The rate an epoch that never recorded a kind's key settles at. The volume
@@ -105,7 +118,10 @@ export function planVolumeBillingSlices(interval: Interval, epochs: Epoch[], end
     const to = Math.min(endMs, epochs[i + 1] ? ms(epochs[i + 1]!.effective_at) : endMs);
     const bytes = interval.billable_bytes;
     if (BigInt(bytes) <= 0n) continue;
-    const rate = numeric(e.settings, RATE_KEY[interval.resource_kind], rateFallback(interval.resource_kind));
+    // Worker storage is recorded in every epoch and charged only in one that
+    // turned billing.worker_storage_charge_enabled on (a new charge, shipped off).
+    const rate = interval.resource_kind === 'worker_storage' && value(e.settings, 'billing.worker_storage_charge_enabled', false) !== true
+      ? 0 : numeric(e.settings, RATE_KEY[interval.resource_kind], rateFallback(interval.resource_kind));
     if (!Number.isSafeInteger(rate)) throw new Error('Volume price must be integer microdollars');
     while (from < to) {
       const stop = Math.min(to, (Math.floor(from / DAY) + 1) * DAY);
@@ -132,6 +148,8 @@ async function enrollExisting(limit: number): Promise<void> {
       ['volumes', "r.driver = 'vold' AND r.state NOT IN ('pending','deleted','failed') AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL"],
       // A scratch disk bills while its host holds it (migration 0159).
       ['sandbox_scratch_disks', "r.state = 'present'"],
+      // A Worker folder bills while it holds anything (migration 0165).
+      ['worker_storage_usage', 'r.gone_at IS NULL'],
     ];
     for (const [source, filter] of sources) {
       const rows = await tx.execute(sql`
@@ -227,8 +245,11 @@ async function settleBatch(
   }
   const claimed = await tx.execute(sql`
     SELECT i.id::text,i.org_id,i.resource_id,i.resource_kind,i.billable_bytes::text,i.started_at,i.ended_at,i.settled_through,
+           i.event_from,i.event_to,i.event_byte_ms::text,i.event_rate::text,i.event_micros::text,i.event_debited_micros::text,
            COALESCE((SELECT v.created_by FROM volumes v WHERE i.source_kind = 'volumes' AND v.id = i.resource_id),
-                    (SELECT d.created_by FROM sandbox_scratch_disks d WHERE i.source_kind = 'sandbox_scratch_disks' AND d.id = i.resource_id)) AS created_by
+                    (SELECT d.created_by FROM sandbox_scratch_disks d WHERE i.source_kind = 'sandbox_scratch_disks' AND d.id = i.resource_id)) AS created_by,
+           COALESCE((SELECT v.name FROM volumes v WHERE i.source_kind = 'volumes' AND v.id = i.resource_id),
+                    (SELECT w.worker FROM worker_storage_usage w WHERE i.source_kind = 'worker_storage_usage' AND w.id = i.resource_id)) AS resource_name
     FROM volume_billing_intervals i WHERE i.settled_through < ${new Date(end).toISOString()}::timestamptz
       AND NOT (i.id = ANY(${`{${pass.claimed.join(',')}}`}::bigint[]))
     ORDER BY i.last_attempt_at,i.settled_through,i.id LIMIT ${take} FOR UPDATE OF i SKIP LOCKED
@@ -297,7 +318,13 @@ async function settleBatch(
     // cannot starve other orgs at the head of the queue.
     await tx.execute(sql`UPDATE volume_billing_intervals SET last_attempt_at=clock_timestamp() WHERE id=${row.id}::bigint`);
     if (mustDefer) { result.deferred++; continue; }
+    const acc = openEvent(row);
     for (const slice of slices) {
+      // A gap (a disabled epoch), a new rate or a new UTC day starts a new event.
+      if (acc.from !== null && (acc.to !== slice.from || acc.rate !== slice.rate || utcDayOf(acc.from) !== slice.day)) {
+        await flushEvent(tx, row, acc);
+      }
+      if (acc.from === null) { acc.from = slice.from; acc.rate = slice.rate; }
       const enforce = enforceCache.get(`${row.org_id}:${epochs[slice.epoch]!.id}`) === true;
       const byteMs = (BigInt(slice.bytes) * BigInt(slice.to - slice.from)).toString();
       const [delta] = await tx.execute(sql`
@@ -344,9 +371,23 @@ async function settleBatch(
         u.accrued += Number(delta.accrued);
         userAmounts.set(ukey, u);
       }
+      acc.to = slice.to;
+      acc.byteMs += BigInt(byteMs);
+      acc.micros += Number(delta.accrued);
+      acc.debited += Number(delta.debit);
+      if (slice.to % DAY === 0 || (row.ended_at && slice.to >= ms(row.ended_at))) await flushEvent(tx, row, acc);
     }
-    await tx.execute(sql`UPDATE volume_billing_intervals SET settled_through=${new Date(through).toISOString()}::timestamptz WHERE id=${row.id}::bigint`);
-    if (row.ended_at && through >= ms(row.ended_at)) {
+    const finished = !!row.ended_at && through >= ms(row.ended_at);
+    // An event whose day ended while nothing was billed (a disabled epoch) is
+    // complete too; so is every event of an interval that is done.
+    if (acc.from !== null && (finished || through >= (Math.floor(acc.from / DAY) + 1) * DAY)) await flushEvent(tx, row, acc);
+    await tx.execute(sql`UPDATE volume_billing_intervals SET settled_through=${new Date(through).toISOString()}::timestamptz,
+      event_from=${acc.from === null ? null : new Date(acc.from).toISOString()}::timestamptz,
+      event_to=${acc.to === null ? null : new Date(acc.to).toISOString()}::timestamptz,
+      event_byte_ms=${acc.byteMs.toString()}::numeric, event_rate=${acc.rate === null ? null : String(acc.rate)}::numeric,
+      event_micros=${acc.micros}, event_debited_micros=${acc.debited}
+      WHERE id=${row.id}::bigint`);
+    if (finished) {
       await tx.execute(sql`DELETE FROM volume_billing_intervals WHERE id=${row.id}::bigint`);
     }
     result.intervals++;
@@ -373,4 +414,48 @@ async function settleBatch(
   }
   pass.keys.push(...await recordSettlementRows(tx, owed));
   return claimed.length;
+}
+
+// ── billing events (GET /v1/billing/events) ──────────────────────────────
+//
+// The meter settles every interval each pass (every 60 s), so one event per
+// slice would put 1,440 rows a day per volume into the feed. An interval
+// instead accumulates its settled slices (the event_* columns, migration 0165)
+// and writes ONE immutable volume_billing_events row when the event is
+// complete: at a UTC day boundary, at a rate change or a gap, and at the
+// interval's end (a resize, a delete). The row commits in the transaction that
+// settles its last slice, beside the receipts and the outbox rows that pay for
+// it, so the feed and the money never disagree: the events of a closed
+// resource-day add up to its receipt exactly (each slice carries the receipt's
+// own floor delta).
+
+type OpenEvent = { from: number | null; to: number | null; byteMs: bigint; rate: number | null; micros: number; debited: number };
+
+const utcDayOf = (t: number) => new Date(t).toISOString().slice(0, 10);
+
+function openEvent(row: Interval): OpenEvent {
+  if (!row.event_from) return { from: null, to: null, byteMs: 0n, rate: null, micros: 0, debited: 0 };
+  return {
+    from: ms(row.event_from), to: row.event_to ? ms(row.event_to) : ms(row.event_from),
+    byteMs: BigInt(String(row.event_byte_ms ?? '0').split('.')[0]!),
+    rate: row.event_rate == null ? null : Number(row.event_rate),
+    micros: Number(row.event_micros ?? 0), debited: Number(row.event_debited_micros ?? 0),
+  };
+}
+
+/** Write the accumulated event (when it billed any byte-time) and clear it. The
+ *  id derives from the interval and the event's start, so it is stable. */
+async function flushEvent(tx: any, row: Interval, acc: OpenEvent): Promise<void> {
+  if (acc.from !== null && acc.to !== null && acc.byteMs > 0n) {
+    await tx.execute(sql`
+      INSERT INTO volume_billing_events (id, org_id, resource_kind, resource_id, resource_name, region, billable_bytes,
+                                         started_at, ended_at, gib_hours, unit_price_micros, amount_micros, debited_micros, ts)
+      VALUES (${`vbe_${row.id}_${acc.from}`}, ${row.org_id}, ${row.resource_kind}, ${row.resource_id}, ${row.resource_name ?? null},
+              ${PT_REGION || PT_HOME_REGION || null}, ${row.billable_bytes}::bigint,
+              ${new Date(acc.from).toISOString()}::timestamptz, ${new Date(acc.to).toISOString()}::timestamptz,
+              ${acc.byteMs.toString()}::numeric / ${sql.raw(GIB_HOUR_DIVISOR)}::numeric, ${String(acc.rate ?? 0)}::numeric,
+              ${acc.micros}, ${acc.debited}, clock_timestamp())
+      ON CONFLICT (id) DO NOTHING`);
+  }
+  acc.from = null; acc.to = null; acc.byteMs = 0n; acc.rate = null; acc.micros = 0; acc.debited = 0;
 }
