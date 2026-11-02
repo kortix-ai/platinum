@@ -11,7 +11,7 @@
 // refresh). Any list or read error aborts the org's sweep without deleting.
 
 import { reconcileDriveSync } from './driveSync';
-import { compactDriveLog } from './driveLog';
+import { compactDriveLog, drainDriveLog } from './driveLog';
 import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -1591,6 +1591,7 @@ export async function runReapers(): Promise<void> {
   await step('idle-node-replicas', async () => (await import('./nodeReplicas')).reapIdleReplicas());
   await step('merge-fifo', reapMergeJobs);
   await step('drive-sync', reconcileDriveSync);
+  await step('drive-log-drain', drainDriveLog);
   await step('drive-log-compact', compactDriveLog);
   await step('commit-json', () => flushPendingCommitJson());
   await step('late-index', async () => (await import('./lateIndex')).reconcilePendingIndexes());

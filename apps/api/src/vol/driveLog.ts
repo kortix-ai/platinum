@@ -987,6 +987,56 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
   }
 }
 
+/** A row older than this that a receiver was never handed means its cursor stalled. */
+export const DRIVE_LOG_DRAIN_AFTER_S = 30;
+
+/**
+ * The minute reconcile's catch-up of stalled receivers: every live drive
+ * mount that a log read has handed rows to (drive_log_read_seq set) but not
+ * the volume's rows past its mark, one at least DRIVE_LOG_DRAIN_AFTER_S old,
+ * with no volume.logapply of its own waiting or running, gets one. A
+ * receiver's runs are sent only by appends: a run that ended part way (its
+ * reads timed out past its retries, it failed, its host agent restarted)
+ * left its cursor where it stopped, and once the writers go quiet no append
+ * ever sends the next one. Whatever its run then applies, the host settles
+ * by syncing the mount once the log is quiet (host-agent vol_logsettle.go).
+ * `from` is the row after the mark: a host that has no cursor for the mount
+ * starts there, never at the start of the log. Never throws.
+ */
+export async function drainDriveLog(): Promise<number> {
+  try {
+    const rows = await db.execute(sql`
+      SELECT m.id, m.sandbox_id, m.host_id, m.drive_log_read_seq FROM volume_mounts m
+        JOIN volumes v ON v.id = m.volume_id
+        JOIN hosts h ON h.id = m.host_id
+        JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
+       WHERE m.unmounted_at IS NULL AND m.state = 'mounted' AND m.drive_log_read_seq IS NOT NULL
+         AND m.sub_path = '' AND m.mount_path <> '/'
+         AND m.share_effective IS DISTINCT FROM 'node'
+         AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+         AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
+         AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
+         AND EXISTS (
+           SELECT 1 FROM volume_drive_log d
+            WHERE d.volume_id = m.volume_id AND d.seq > m.drive_log_read_seq
+              AND d.created_at < now() - make_interval(secs => ${DRIVE_LOG_DRAIN_AFTER_S}))
+         AND NOT EXISTS (
+           SELECT 1 FROM host_commands c
+            WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status IN ('pending', 'in_progress')
+              AND c.payload->>'mountId' = m.id)
+       LIMIT 500
+    `) as any[];
+    await queueLogApplies(rows.map((r: any) => ({
+      hostId: r.host_id as string, sandboxId: r.sandbox_id as string,
+      payload: { sandboxId: r.sandbox_id, mountId: r.id, from: Number(r.drive_log_read_seq) + 1 },
+    })));
+    return rows.length;
+  } catch (e: any) {
+    console.warn(`[vol] drive log drain: ${e?.message ?? e}`);
+    return 0;
+  }
+}
+
 /** volume.logapply commands queued at once, at most: the pool has few connections. */
 export const LOG_APPLY_ENQUEUE_PARALLEL = 4;
 

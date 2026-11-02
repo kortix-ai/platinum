@@ -133,7 +133,13 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	}()
 	var res map[string]any
 	for pass := 1; ; pass++ {
+		start := time.Now()
 		res, err = volSync(ctx, p.SandboxID, p.MountID)
+		if err == nil && res["mountedCommitId"] != nil && res["behind"] == nil && res["partial"] == nil && res["headCommitId"] == nil {
+			// At head, with everything the change log did before start in
+			// the commit it diffed (vol_logsettle.go).
+			volSyncAtHead(p.MountID, start)
+		}
 		volSyncMu.Lock()
 		again := run.again && !run.ended && !run.cut && pass < volSyncMaxPasses
 		run.again = false
@@ -161,6 +167,7 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		// close committed what the mount held, and whatever serves the
 		// volume next mounts at head. Nothing is behind and nothing failed.
 		log.Printf("[host-agent] %s: volume.sync %s: mount ended under the sync (%v); nothing to sync", p.SandboxID, p.MountID, err)
+		volLogSettle(p.SandboxID, p.MountID, false)
 		return map[string]any{"skipped": "mount_ended"}, nil
 	}
 	behind = err == nil && res["behind"] != nil

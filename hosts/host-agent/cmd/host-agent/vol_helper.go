@@ -553,6 +553,9 @@ func volReconcileStartup(only map[string]bool) {
 			}
 			cancel()
 		}
+		// What the old process's change-log runs owed these mounts died
+		// with it (vol_logsettle.go).
+		volLogSettleStartup(remount)
 	}()
 }
 

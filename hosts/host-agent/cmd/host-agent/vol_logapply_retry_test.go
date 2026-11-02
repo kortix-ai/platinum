@@ -86,7 +86,7 @@ func newVolLogRig(t *testing.T, mount string, page func(after int64) volLogPage)
 		cp.Close()
 		_ = srv.Close()
 		cpURL, dataRoot, volLogRetryRun, volSyncRetryRun = prevCP, prevRoot, prevRun, prevSync
-		volLogMergeSync("", mount, false)
+		volLogSettle("", mount, false)
 		volClientMu.Lock()
 		volClientV = prevC
 		volClientMu.Unlock()
@@ -223,9 +223,9 @@ func TestVolLogApplyFailedRunRunsAgain(t *testing.T) {
 // else runs that sync when head does not move again. Each such run starts
 // the wait again, and one that applied everything arms nothing.
 func TestVolLogApplyLeftToTheMergeSyncs(t *testing.T) {
-	prevAfter := volLogMergeSyncAfter
-	volLogMergeSyncAfter = 150 * time.Millisecond
-	t.Cleanup(func() { volLogMergeSyncAfter = prevAfter })
+	prevAfter := volLogSettleAfter
+	volLogSettleAfter = 150 * time.Millisecond
+	t.Cleanup(func() { volLogSettleAfter = prevAfter })
 	const sbx, mount = "sbx_logmerge", "vm_logmerge"
 	var conflict atomic.Bool
 	newVolLogRig(t, mount, func(after int64) volLogPage {
@@ -238,7 +238,10 @@ func TestVolLogApplyLeftToTheMergeSyncs(t *testing.T) {
 		}, Last: after + 2}
 	})
 	synced := make(chan string, 4)
-	volSyncRetryRun = func(s, m string) { synced <- s + "/" + m }
+	volSyncRetryRun = func(s, m string) {
+		volSyncAtHead(m, time.Now())
+		synced <- s + "/" + m
+	}
 	payload, _ := json.Marshal(map[string]any{"sandboxId": sbx, "mountId": mount, "from": 1})
 	run := func() map[string]any {
 		res, err := volCmdLogApply(context.Background(), payload)
@@ -280,7 +283,7 @@ func TestVolLogApplyLeftToTheMergeSyncs(t *testing.T) {
 	}
 	// A mount that ended drops the wait.
 	run()
-	volLogMergeSync(sbx, mount, false)
+	volLogSettle(sbx, mount, false)
 	select {
 	case s := <-synced:
 		t.Fatalf("synced an ended mount: %s", s)
