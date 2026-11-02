@@ -2487,6 +2487,10 @@ func bootWithoutVolumesIfNotReady(sandboxID string, boot func() (string, error),
 	if !errors.Is(err, errGuestNotReadyDiskOnly) {
 		return ip, err
 	}
+	if left, ok := resumeTimeLeft(sandboxID); ok && left < guestReadyTimeout()+resumeRebootMargin {
+		log.Printf("[host-agent] sandbox %s: guest not ready with its volume disks attached; %s left of the start's deadline, too little to boot it again without them", sandboxID, left.Round(time.Second))
+		return ip, err
+	}
 	if !volLeaveOutOfBoot(sandboxID, "the guest did not come ready with its volume disks attached") {
 		return ip, err
 	}
@@ -2495,4 +2499,22 @@ func bootWithoutVolumesIfNotReady(sandboxID string, boot func() (string, error),
 		again()
 	}
 	return boot()
+}
+
+// resumeDeadlines holds, per sandbox, the control plane's deadline for the
+// start running loadAndResume (cmdExecDeadline): a step that would outlast it
+// is not begun.
+var resumeDeadlines sync.Map // sandboxID -> time.Time
+
+// resumeRebootMargin is what a boot takes besides its wait for the guest.
+var resumeRebootMargin = 20 * time.Second
+
+// resumeTimeLeft is how long the start resuming sandboxID has left, when its
+// deadline is known.
+func resumeTimeLeft(sandboxID string) (time.Duration, bool) {
+	v, ok := resumeDeadlines.Load(sandboxID)
+	if !ok {
+		return 0, false
+	}
+	return time.Until(v.(time.Time)), true
 }

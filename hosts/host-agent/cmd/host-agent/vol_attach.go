@@ -169,15 +169,15 @@ func volLeaveOutBeforeBoot(sandboxID string, m vold.VolMount, code string, err e
 
 // volHoldOutOfBoot reports a required mount a boot went on without: the
 // sandbox runs, the volume is not mounted in it, and the control plane keeps
-// the row with why (parked) for the next start to mount. A mount that still
-// holds writes here stays unflushed: a generation reopened with its overlays
-// (Reopen), or one whose device took writes before it was closed (dirty).
-// Those writes are this host's, and the daemon commits them.
+// the row with why (parked) for the next start to mount. One whose device
+// took writes before it was closed (dirty) is reported unflushed: those
+// writes are this host's, and the daemon commits them. Never an exclusive
+// mount or an unflushed reopen (volMayLeaveOut).
 func volHoldOutOfBoot(sandboxID string, m vold.VolMount, code string, dirty bool, why string) {
 	log.Printf("[host-agent] %s: volume mount %s at %s: %s; the sandbox starts without it", sandboxID, m.MountID, m.MountPath, why)
 	volNoteDropped(sandboxID, m.MountID)
 	state := "unmounted"
-	if m.Reopen || dirty {
+	if dirty {
 		state = "unflushed"
 	}
 	volReport(sandboxID, m.MountID, vold.MountReport{State: state, Code: code, Generation: m.Generation,
@@ -188,15 +188,14 @@ func volHoldOutOfBoot(sandboxID string, m vold.VolMount, code string, dirty bool
 // cold boot whose guest did not come ready with them attached (a device that
 // does not answer can hold up the guest's boot), so the next attempt boots the
 // sandbox without them. Each device is closed without a discard: whatever the
-// guest wrote, and the overlays of a reopened generation, are committed by
-// the closed mount. Each mount is reported as volLeaveOutBeforeBoot does. It
+// guest wrote is committed by the closed mount. Each mount is reported as volLeaveOutBeforeBoot does. It
 // reports false, leaving everything as it was, when the boot has no volume
-// disk or boots from one (a root disk cannot be left out).
+// disk, or one it must never run without (volMayLeaveOut).
 func volLeaveOutOfBoot(sandboxID, why string) bool {
 	volBootMu.Lock()
 	disks := volBootDisks[sandboxID]
 	for _, d := range disks {
-		if d.Mount.Root {
+		if d.Reopened || !volMayLeaveOut(d.Mount, true) {
 			volBootMu.Unlock()
 			return false
 		}
@@ -296,15 +295,24 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 // volPrepareBootDegrading is volPrepareBoot for a boot a volume must never
 // fail: a disk-only resume, which is also where a memory resume that cannot
 // reopen its volumes lands. A mount whose device cannot be opened (the daemon
-// is down, or the open failed) is left out whatever its policy, and the
-// sandbox starts without it (volLeaveOutBeforeBoot). Only a root disk, which
-// the guest boots from, still fails the boot.
+// is down, or the open failed) is left out, required or not, and the sandbox
+// starts without it (volLeaveOutBeforeBoot). Those it must never run without
+// still fail the boot (volMayLeaveOut).
 func volPrepareBootDegrading(ctx context.Context, sandboxID string, mounts []vold.VolMount) error {
 	return volPrepareBootMode(ctx, sandboxID, mounts, true)
 }
 
+// volMayLeaveOut: a boot may go on without m. An optional mount, always; in a
+// degrading boot a required one too, but never the root disk the guest boots
+// from, the box's exclusive mount (its one writer: an app would write into
+// the empty directory, hidden once the volume comes back), or an unflushed
+// reopen (writes that exist only on this host).
+func volMayLeaveOut(m vold.VolMount, degrade bool) bool {
+	return volOptional(m) || (degrade && !m.Root && !m.Exclusive && !m.Reopen)
+}
+
 func volPrepareBootMode(ctx context.Context, sandboxID string, mounts []vold.VolMount, degrade bool) error {
-	mayLeaveOut := func(m vold.VolMount) bool { return volOptional(m) || (degrade && !m.Root) }
+	mayLeaveOut := func(m vold.VolMount) bool { return volMayLeaveOut(m, degrade) }
 	// A new VM: no node share session of the old one can be resumed.
 	volShareColdBoot(sandboxID)
 	volBootMu.Lock()
@@ -2500,11 +2508,14 @@ func volReapStaleVM(sandboxID string) {
 // it gives up the memory image and cold-boots.
 var volResumeDaemonWait = 20 * time.Second
 
+// volReopenRetryDelay spaces a memory resume's second try at a reopen.
+var volReopenRetryDelay = 2 * time.Second
+
 // volPrepareForRestore reopens every mount vol-meta.json names at the same
 // node path before CH restores. It returns coldBoot=true, with why, when the
 // memory image cannot be resumed with its volumes here: a mount's final
 // commit failed on another host, the volume daemon is not up, or a reopen
-// failed. The caller then cold-boots the kept disk instead, with whatever
+// failed twice. The caller then cold-boots the kept disk instead, with whatever
 // volumes that boot can open (volPrepareBootDegrading): a volume never fails
 // the start.
 func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldBoot bool, why string) {
@@ -2563,10 +2574,26 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 			spec.Reopen = true
 		}
 		mi, err := volOpen(ctx, c, spec)
+		var ce *vold.CodedError
+		gone := errors.As(err, &ce) && (ce.Code == vold.ErrNotRestorable.Code || ce.Code == "generation_gone")
+		if err != nil && !gone && ctx.Err() == nil {
+			// Once more before the memory image is given up: an error of the
+			// moment (a daemon restart, an I/O error) must not cost the guest
+			// its memory.
+			log.Printf("[host-agent] %s: reopen volume mount %s: %v; trying once more", sandboxID, m.Mount.MountID, err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(volReopenRetryDelay):
+			}
+			if next := volClient(); next != nil {
+				c = next
+			}
+			mi, err = volOpen(ctx, c, spec)
+			gone = errors.As(err, &ce) && (ce.Code == vold.ErrNotRestorable.Code || ce.Code == "generation_gone")
+		}
 		if err != nil {
 			closeOpened()
-			var ce *vold.CodedError
-			if errors.As(err, &ce) && (ce.Code == vold.ErrNotRestorable.Code || ce.Code == "generation_gone") {
+			if gone {
 				return true, elsewhere
 			}
 			return true, fmt.Sprintf("reopen volume mount %s: %v", m.Mount.MountID, err)

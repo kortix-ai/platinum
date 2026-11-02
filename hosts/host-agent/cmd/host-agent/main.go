@@ -4779,6 +4779,10 @@ func handle(ctx context.Context, c hostCommand) {
 		// past it (a long transfer or stop of the same box), the start is refused
 		// as expired instead of resuming a box the CP already failed (start_deadline.go).
 		startDeadline, _ := cmdExecDeadline(c)
+		if !startDeadline.IsZero() {
+			resumeDeadlines.Store(p.SandboxID, startDeadline)
+			defer resumeDeadlines.Delete(p.SandboxID)
+		}
 		startLifecycle, err := runSnapshotStartLifecycleBy(startDeadline, p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
 			// After the source decision, so an authoritative fetch always wins
 			// over booting whatever disk was left behind.

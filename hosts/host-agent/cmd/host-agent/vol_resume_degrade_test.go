@@ -94,9 +94,13 @@ func TestResumeWithTheVolumeDaemonDownColdBoots(t *testing.T) {
 }
 
 // A reopen that fails for a reason of its own (not not_restorable or
-// generation_gone) cold-boots too, and a mount the resume already reopened is
-// closed without a discard (its overlays may still wait for S3).
+// generation_gone) is tried once more, then cold-boots too, and a mount the
+// resume already reopened is closed without a discard (its overlays may still
+// wait for S3).
 func TestResumeWithAFailedReopenColdBoots(t *testing.T) {
+	prev := volReopenRetryDelay
+	volReopenRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { volReopenRetryDelay = prev })
 	v := newResumeVold(t, map[string]bool{"vm_b": true}, nil)
 	snap := writeVolMetas(t, []volMeta{
 		{Mount: vold.VolMount{MountID: "vm_b", MountPath: "/b", Generation: 3}, Portable: true},
@@ -104,6 +108,12 @@ func TestResumeWithAFailedReopenColdBoots(t *testing.T) {
 	cold, why := volPrepareForRestore(context.Background(), "sbx_resume_err", snap)
 	if !cold || !strings.Contains(why, "vm_b") {
 		t.Fatalf("cold=%v why=%q; want a cold boot naming the mount", cold, why)
+	}
+	v.mu.Lock()
+	tries := len(v.opens)
+	v.mu.Unlock()
+	if tries != 2 {
+		t.Fatalf("reopen tried %d times; want once more before the memory image is given up", tries)
 	}
 	// An unreadable vol-meta.json cold-boots as well.
 	bad := t.TempDir()
@@ -122,19 +132,20 @@ func TestResumeWithAFailedReopenColdBoots(t *testing.T) {
 	}
 }
 
-// The cold boot a resume falls back to never fails on a volume: a mount whose
-// device cannot be opened, required or not, is left out and reported, and
-// the sandbox starts with the rest. A generation reopened with its overlays
-// stays unflushed; another required mount is parked with why; an optional one
-// is held for the retry loop. Only a root disk still fails the boot.
+// The cold boot a resume falls back to never fails on a volume it may run
+// without: a mount whose device cannot be opened, required or not, is left out
+// and reported, and the sandbox starts with the rest. A required one is parked
+// with why; an optional one is held for the retry loop. The root disk, an
+// exclusive mount and an unflushed reopen still fail the boot: the sandbox
+// must never run with an empty directory where one should be.
 func TestDegradingBootLeavesOutMountsItCannotOpen(t *testing.T) {
 	reports := recordResumeReports(t)
 	const sbx = "sbx_degrade_boot"
-	newResumeVold(t, map[string]bool{"vm_req": true, "vm_unfl": true, "vm_opt": true}, nil)
+	fail := map[string]bool{"vm_req": true, "vm_opt": true, "vm_unfl": true, "vm_excl": true, "vm_root": true}
+	newResumeVold(t, fail, nil)
 	mounts := []vold.VolMount{
 		{MountID: "vm_ok", MountPath: "/ok", Generation: 1},
 		{MountID: "vm_req", MountPath: "/req", Generation: 1},
-		{MountID: "vm_unfl", MountPath: "/unfl", Generation: 4, Reopen: true},
 		{MountID: "vm_opt", MountPath: "/opt", Generation: 1, Optional: true},
 	}
 	if err := volPrepareBootDegrading(context.Background(), sbx, mounts); err != nil {
@@ -151,26 +162,31 @@ func TestDegradingBootLeavesOutMountsItCannotOpen(t *testing.T) {
 	if r["vm_req"].State != "unmounted" || !strings.Contains(r["vm_req"].Error, "without this volume") {
 		t.Errorf("required mount reported %+v; want it parked with why", r["vm_req"])
 	}
-	if r["vm_unfl"].State != "unflushed" || r["vm_unfl"].Generation != 4 {
-		t.Errorf("unflushed reopen reported %+v; want it kept unflushed", r["vm_unfl"])
-	}
 	if r["vm_opt"].State != "failed" {
 		t.Errorf("optional mount reported %+v; want it held (failed)", r["vm_opt"])
 	}
-	for _, id := range []string{"vm_req", "vm_unfl", "vm_opt"} {
+	for _, id := range []string{"vm_req", "vm_opt"} {
 		if !volWasDropped(sbx, id) {
 			t.Errorf("%s is not noted as left out: the pull after the boot would try it", id)
 		}
 	}
+	for _, strict := range []vold.VolMount{
+		{MountID: "vm_unfl", MountPath: "/unfl", Generation: 4, Reopen: true},
+		{MountID: "vm_excl", MountPath: "/work", Generation: 2, Exclusive: true},
+		{MountID: "vm_root", MountPath: "/", Generation: 1, Root: true},
+	} {
+		if err := volPrepareBootDegrading(context.Background(), sbx, []vold.VolMount{mounts[0], strict}); err == nil {
+			t.Errorf("a boot went on without %s", strict.MountID)
+		}
+	}
 
-	// The volume daemon down: the same, every mount left out.
+	// The volume daemon down: the same, every mount it may run without left out.
 	setVoldClient(t, nil)
 	if err := volPrepareBootDegrading(context.Background(), sbx, mounts); err != nil {
 		t.Fatalf("degrading boot with no daemon: %v", err)
 	}
-	// A root disk cannot be left out.
-	if err := volPrepareBootDegrading(context.Background(), sbx, []vold.VolMount{{MountID: "vm_root", MountPath: "/", Generation: 1, Root: true}}); err == nil {
-		t.Fatal("a boot without its root disk went on")
+	if err := volPrepareBootDegrading(context.Background(), sbx, []vold.VolMount{{MountID: "vm_excl", MountPath: "/work", Generation: 2, Exclusive: true}}); err == nil {
+		t.Fatal("a boot went on without its exclusive mount and no daemon")
 	}
 	// The strict boot is unchanged.
 	if err := volPrepareBoot(context.Background(), sbx, mounts[:2]); err == nil {
@@ -238,11 +254,26 @@ func TestDiskOnlyResumeBootsWithoutVolumesWhenTheGuestIsNotReady(t *testing.T) {
 	if _, err := bootWithoutVolumesIfNotReady(sbx, func() (string, error) { boots++; return "", errGuestNotReadyDiskOnly }, nil); !errors.Is(err, errGuestNotReadyDiskOnly) || boots != 1 {
 		t.Fatalf("err=%v boots=%d; with no volume to leave out, one boot and its failure", err, boots)
 	}
-	// A root disk is never left out.
-	setBootDisks(volBootDisk{Mount: vold.VolMount{MountID: "vm_root", MountPath: "/", Generation: 1, Root: true}})
+	// Never without a root disk, an exclusive mount or an unflushed reopen.
+	for _, d := range []volBootDisk{
+		{Mount: vold.VolMount{MountID: "vm_root", MountPath: "/", Generation: 1, Root: true}},
+		{Mount: vold.VolMount{MountID: "vm_excl", MountPath: "/work", Generation: 1, Exclusive: true}},
+		{Mount: vold.VolMount{MountID: "vm_fb", MountPath: "/fb", Generation: 5}, Reopened: true},
+	} {
+		setBootDisks(d)
+		boots = 0
+		if _, err := bootWithoutVolumesIfNotReady(sbx, func() (string, error) { boots++; return "", errGuestNotReadyDiskOnly }, nil); !errors.Is(err, errGuestNotReadyDiskOnly) || boots != 1 {
+			t.Fatalf("%s: err=%v boots=%d; not retried without it", d.Mount.MountID, err, boots)
+		}
+	}
+
+	// Too little of the start's deadline left for another boot: none.
+	setBootDisks(volBootDisk{Mount: vold.VolMount{MountID: "vm_late", MountPath: "/l", Generation: 1}})
+	resumeDeadlines.Store(sbx, time.Now().Add(5*time.Second))
+	t.Cleanup(func() { resumeDeadlines.Delete(sbx) })
 	boots = 0
 	if _, err := bootWithoutVolumesIfNotReady(sbx, func() (string, error) { boots++; return "", errGuestNotReadyDiskOnly }, nil); !errors.Is(err, errGuestNotReadyDiskOnly) || boots != 1 {
-		t.Fatalf("err=%v boots=%d; a root-disk boot is not retried without it", err, boots)
+		t.Fatalf("err=%v boots=%d; a second boot past the start's deadline", err, boots)
 	}
 }
 
