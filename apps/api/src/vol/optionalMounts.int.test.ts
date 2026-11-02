@@ -394,13 +394,14 @@ dbTest('a required hot attach of the same folder still answers 503 as before', a
 // ── a stuck volume cannot hold a create ───────────────────────────────────
 
 /** Another transaction holds the volume's rootvol advisory lock, as a stuck create or delete would. */
-async function holdingLock<T>(volId: string, f: () => Promise<T>, kind: 'rootvol' | 'row' | 'replica' = 'rootvol'): Promise<T> {
+async function holdingLock<T>(volId: string, f: () => Promise<T>, kind: 'rootvol' | 'row' | 'commit' | 'replica' = 'rootvol'): Promise<T> {
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
   let locked!: () => void;
   const ready = new Promise<void>((r) => { locked = r; });
   const holder = pg.begin(async (t) => {
     if (kind === 'row') await t`SELECT 1 FROM volumes WHERE id = ${volId} FOR UPDATE`;
+    else if (kind === 'commit') await t`SELECT 1 FROM volumes WHERE id = ${volId} FOR NO KEY UPDATE`;
     else await t`SELECT pg_advisory_xact_lock(hashtext(${`${kind === 'replica' ? 'vol-replica' : 'rootvol'}:${volId}`}))`;
     locked();
     await gate;
@@ -498,9 +499,21 @@ dbTest('a volume row held FOR UPDATE: an optional mount is held at once, the cre
   expect(res.status, await res.clone().text()).toBe(201);
   expect(performance.now() - t0).toBeLessThan(5_000);
   const body = await res.json() as any;
-  // The volume row is locked, so the held row cannot be written either: reported, not stored.
+  // The volume row is locked, so the held row cannot be written yet: reported now, written once the lock clears.
   expect(body.volume_mount_failures).toMatchObject([{ mount_path: '/stuck', code: 'volume_locked' }]);
   expect((await bootMounts(body.id)).map((m) => m.mountPath)).toEqual(['/data']);
+  let held: any;
+  for (const end = Date.now() + 15_000; Date.now() < end && !held; await Bun.sleep(200)) held = await row(body.id, '/stuck');
+  expect(held).toMatchObject({ required: false, state: 'pending', error_code: 'volume_locked' });
+  // The retry loop owns it from here: it is attached once the sandbox runs.
+  const { retryHeldMounts } = await import('./optionalMounts');
+  await running(body.id);
+  await pg`UPDATE volume_mounts SET retry_at = now() - interval '1 second' WHERE id = ${held.id}`;
+  await quiet(() => retryHeldMounts());
+  const after = await row(body.id, '/stuck');
+  expect([after.retry_at, after.error_code, after.generation]).toEqual([null, null, 2]);
+  const listed = (await (await app.request(`/v1/sandboxes/${body.id}/volumes`)).json() as any).mounts;
+  expect(listed.find((m: any) => m.mount_path === '/stuck')).toBeTruthy();
 });
 
 dbTest('a node-share replica lock held: an optional node mount is held at once, the create is 201', async () => {
@@ -524,4 +537,20 @@ dbTest('a node-share replica lock held: an optional node mount is held at once, 
     await pg`UPDATE hosts SET vol_v = 3 WHERE id = ${HOST}`;
     await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP])} WHERE id = ${TPL}`;
   }
+});
+
+dbTest('a commit in flight on a required or healthy volume does not make the probe drop or fail anything', async () => {
+  const req = await volume(), ok = await volume(), stuck = await volume();
+  const res = await holdingLock(req.volId, () => holdingLock(ok.volId, () => holdingLock(stuck.volId, () => quiet(() => create({
+    '/req': { volume: req.name },
+    '/ok': { volume: ok.name, required: false },
+    '/stuck': { volume: stuck.name, required: false },
+  })), 'rootvol'), 'commit'), 'commit');
+  expect(res.status, await res.clone().text()).toBe(201);
+  const body = await res.json() as any;
+  const by = (p: string) => body.volume_mounts.find((m: any) => m.mount_path === p);
+  expect(by('/stuck')).toMatchObject({ code: 'volume_locked' });
+  expect(by('/ok')).toMatchObject({ code: null });
+  expect(by('/req')).toMatchObject({ code: null, required: true });
+  expect((await bootMounts(body.id)).map((m) => m.mountPath).sort()).toEqual(['/ok', '/req']);
 });

@@ -234,6 +234,8 @@ export type HeldMount = HoldDecision & {
   mayCreateSubdirs: boolean;
   /** The error itself, for a caller that cannot take a hold (prepareMounts). */
   cause: unknown;
+  /** The volume row was locked at the create: the row is written after the commit (vol/createMounts.ts writeDeferredHolds). */
+  rowDeferred?: boolean;
 };
 
 /** How long an optional mount waits for a departing writer before it is held pending (a required one waits DEPARTING_WAIT_MS). */
