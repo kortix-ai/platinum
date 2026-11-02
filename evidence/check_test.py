@@ -155,6 +155,16 @@ class GitAndCliTests(unittest.TestCase):
         self.assertTrue(any("not in HEAD's history" in e for e in errors(self.doc(self.side), git=True)))
         self.assertTrue(any("not in this repository" in e for e in errors(self.doc("0" * 40), git=True)))
 
+    def test_a_squash_merged_pr_is_in_history_through_its_squash_commit(self):
+        # The evidence names the PR branch commit; main holds only "subject (#2482)".
+        run = lambda *a: subprocess.run(["git", "-C", self.repo, *a], check=True, capture_output=True, text=True).stdout.strip()
+        self.assertTrue(any("not in HEAD's history" in e for e in errors(self.doc(self.side), git=True)))
+        put(os.path.join(self.repo, "c"), "c")
+        run("add", "c"); run("commit", "-qm", "fix(audit): a re-expose that changes nothing writes no audit row (#2482)")
+        self.assertEqual(errors(self.doc(self.side), git=True), [])
+        other = dict(self.doc(self.side), pr=2483)
+        self.assertTrue(any("not in HEAD's history" in e for e in errors(other, git=True)))  # another PR's squash proves nothing
+
     def test_cli_exit_codes_and_pr_lookup(self):
         good = os.path.join(self.repo, "2482-expose-noop-no-audit.json")
         put(good, json.dumps(self.doc(self.inside)))

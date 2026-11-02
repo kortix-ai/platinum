@@ -177,10 +177,21 @@ def _git(*args):
     return subprocess.run(["git", "-C", HERE, *args], capture_output=True, text=True)
 
 
+def _squashed_in_head(pr):
+    """HEAD's history holds this PR's squash merge (`... (#<pr>)`): its branch commits, the ones
+    the evidence was measured on, are no longer in HEAD's history, and may not be in the clone."""
+    if not isinstance(pr, int):
+        return False
+    out = _git("log", "--format=%s", "-F", f"--grep=(#{pr})", "HEAD").stdout
+    return any(line.rstrip().endswith(f"(#{pr})") for line in out.splitlines())
+
+
 def check_git(r, doc):
     sha = doc.get("commit")
     if not isinstance(sha, str) or not HEX.match(sha):
         return
+    if _git("merge-base", "--is-ancestor", sha, "HEAD").returncode != 0 and _squashed_in_head(doc.get("pr")):
+        return  # measured on the PR branch, merged by squash
     if _git("cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
         return r.err("commit", f"{sha} is not in this repository (fetch full history, or the SHA is wrong)")
     if _git("merge-base", "--is-ancestor", sha, "HEAD").returncode != 0:
