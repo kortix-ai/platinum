@@ -118,7 +118,7 @@ def computer_sandbox(a, name, key):
     assert code == 0, f"computer setup: {err[-300:]}"
     log(f"computer runs {out.strip()}")
     # A managed process: an exec's children end when it answers.
-    script = f"cd /root/wake && rm -f out.jsonl && PLATINUM_API_KEY=$(cat /root/.wake-key) exec /usr/bin/python3 -u driver.py {name} {a.windows} {a.scenarios} > out.jsonl 2>&1 < /dev/null"
+    script = f"cd /root/wake && rm -f out.jsonl && PLATINUM_API_KEY=$(cat /root/.wake-key) WAKE_PLAIN={os.environ.get('WAKE_PLAIN', '')} exec /usr/bin/python3 -u driver.py {name} {a.windows} {a.scenarios} > out.jsonl 2>&1 < /dev/null"
     st, v = api("POST", f"/v1/sandboxes/{pc}/processes", {"cmd": ["sh", "-c", script], "timeout_ms": 4 * 3600 * 1000})
     assert st in (200, 201), f"driver: {st} {v}"
     seen = 0
@@ -225,6 +225,9 @@ def main():
                 log(f"  {v['kind']}: prompt clean {v['prompt_clean']}  terminal mouse off {v['term_mouse_off']}")
                 for k, sc in (v.get("screens") or {}).items():
                     log(f"  window {k} prompt: {sc[0][-3:]!r}")
+                for k, ev in (v.get("mode_on") or {}).items():
+                    for e in ev[:3]:
+                        log(f"  window {k} got mode {e[1]} on at +{e[0]} s: {e[2]!r}")
             for k, s in list(v.get("boot_shown", {}).items())[:2]:
                 if s:
                     log(f"  window {k} showed: {s!r}")

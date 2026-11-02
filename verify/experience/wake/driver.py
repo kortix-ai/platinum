@@ -54,6 +54,7 @@ class Win:
         self.screen = pyte.Screen(COLS, ROWS)
         self.stream = pyte.ByteStream(self.screen)
         self.modes = {}
+        self.mode_on = []  # (t, mode, bytes around it): every report mode turned on
         self.lock = threading.Lock()
 
     def feed(self, data):
@@ -64,6 +65,9 @@ class Win:
                 for n in m.group(1).split(b";"):
                     if n:
                         self.modes[int(n)] = m.group(2) == b"h"
+                        if m.group(2) == b"h" and int(n) in (1000, 1002, 1003, 1004, 1005, 1006, 1015, 2031):
+                            ctx = data[max(0, m.start() - 120):m.end() + 40]
+                            self.mode_on.append((time.time(), int(n), ctx.decode("latin1")))
 
     def out_since(self, t0, t1=None):
         with self.lock:
@@ -323,6 +327,74 @@ def tui_ends(wins, tuis, shell, kind, secs):
     return res
 
 
+def plain_round(wins, kind, secs):
+    """Plain shells only (no TUI ever): an outage or a sleep while the mouse
+    moves, scrolls and clicks; after it, the prompt must be clean and no
+    reporting mode may ever have been turned on."""
+    t0 = time.time()
+    frozen = []
+    if kind in ("net", "sleep"):
+        cut()
+    if kind == "sleep":
+        frozen = ptxp_pids()
+        for p in frozen:
+            os.kill(p, signal.SIGSTOP)
+    ths = [threading.Thread(target=mouse_storm, args=(w, max(secs, 1), w.i % 2 == 1)) for w in wins]
+    [t.start() for t in ths]
+    [t.join() for t in ths]
+    if kind in ("net", "sleep"):
+        mend()
+    for p in frozen:
+        try:
+            os.kill(p, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+    t_back = time.time()
+    # Back: keep moving the mouse while every window reconnects.
+    ths = [threading.Thread(target=mouse_storm, args=(w, 15, w.i % 2 == 1)) for w in wins]
+    [t.start() for t in ths]
+    [t.join() for t in ths]
+    t_cmd = time.time()
+    for w in wins:
+        w.send(b"\x15echo CLEAN$((40+2))\r")
+    res = {"kind": kind, "secs": secs, "back_s": {}, "stray": {}, "modes_ok": {}, "screen_ok": {}, "prompt_clean": {}, "term_mouse_off": {}, "mode_on": {}}
+    for w in wins:
+        ok = False
+        for _ in range(300):
+            seen = ANSI.sub(b"", w.out_since(t_cmd)).decode("latin1")
+            if "CLEAN42" in seen.replace("CLEAN$((40+2))", ""):
+                ok = True
+                break
+            if _ % 50 == 49:
+                w.send(b"\x15echo CLEAN$((40+2))\r")
+            time.sleep(0.1)
+        lines = [l.rstrip() for l in w.text().split("\n") if l.strip()]
+        after = ANSI.sub(b"", w.out_since(t0)).decode("latin1")
+        garbage = [l for l in lines if PROMPT_GARBAGE.search(l)]
+        res["prompt_clean"][w.i] = ok and not garbage and not PROMPT_GARBAGE.search(after)
+        res["term_mouse_off"][w.i] = not any(w.modes.get(m) for m in (1000, 1002, 1003, 1004))
+        res["mode_on"][w.i] = [(round(t - t0, 2), n, c) for t, n, c in w.mode_on if t >= t0][:5]
+        res["back_s"][w.i] = round(t_cmd - t_back, 2)
+        res["stray"][w.i] = ""
+        res["modes_ok"][w.i] = True
+        res["screen_ok"][w.i] = True
+        if not res["prompt_clean"][w.i]:
+            res.setdefault("screens", {})[w.i] = (lines[-6:], after[-600:])
+    res["link_log"] = sh("tail -n 30 ~/.config/platinum/link-*.log 2>/dev/null").stdout[-3000:]
+    trace = []
+    lines = open("/root/wake/attach.trace", errors="replace").readlines() if os.path.exists("/root/wake/attach.trace") else []
+    for l in lines:
+        try:
+            t = float(l.split(" ", 1)[0])
+        except ValueError:
+            continue
+        if t0 - 2 <= t <= t_cmd + 30:
+            trace.append(f"{t - t_back:+.2f} {l.split(' ', 1)[1].strip()}")
+    res["trace"] = trace[-60:]
+    res["t_out"], res["t_back"] = t0, t_back
+    return res
+
+
 def main():
     box, n, scen = sys.argv[1], int(sys.argv[2]), sys.argv[3].split(",")
     wins = []
@@ -332,7 +404,8 @@ def main():
     threading.Thread(target=reader, args=(wins,), daemon=True).start()
     for w in wins:
         wait(f"window {w.i}'s prompt", lambda w=w: len(visible(w.out_since(0))) > 0 and time.time() - w.chunks[-1][0] > 1.0, 120)
-    tuis, shell = wins[:-1], wins[-1]
+    plain = os.environ.get("WAKE_PLAIN") == "1"
+    tuis, shell = ([] if plain else wins[:-1]), wins[-1]
     for w in tuis:
         w.send(f"python3 /tmp/tui.py {w.i}\r".encode())
     for w in tuis:
@@ -349,7 +422,9 @@ def main():
     time.sleep(20)
     for s in scen:
         kind, _, secs = s.partition(":")
-        if kind in ("kill", "exit", "killnet", "netkill"):
+        if plain:
+            r = plain_round(wins, kind, float(secs or 0))
+        elif kind in ("kill", "exit", "killnet", "netkill"):
             r = tui_ends(wins, tuis, shell, kind, float(secs or 0))
         else:
             r = scenario(wins, tuis, shell, kind, float(secs or 0))
