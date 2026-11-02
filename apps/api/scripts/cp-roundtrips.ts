@@ -251,7 +251,12 @@ const { isOrgTombstoned } = await import('../src/orgTombstone');
 const { tombstoneAllows, suspensionAllows } = await import('../src/writeGatePolicy');
 const { isOverLimit } = await import('../src/spendLimits');
 const { isUserOverLimit } = await import('../src/userSpendLimits');
-const { sandboxRegionRouter } = await import('../src/crossRegionProxy');
+const crossRegion = await import('../src/crossRegionProxy');
+const { sandboxRegionRouter } = crossRegion;
+// server.ts calls this at the top of the write gate when the tree has it (optional so the same
+// instrument measures trees from before it existed).
+const prefetchSandboxRegion = (crossRegion as Record<string, unknown>).prefetchSandboxRegion as
+  ((req: Request) => void) | undefined;
 const { sandboxesRoute } = await import('../src/api/sandboxes');
 const { hostsRoute } = await import('../src/api/hosts');
 const { sha256Hex } = await import('../src/crypto');
@@ -273,6 +278,7 @@ function v1Middleware(app: any) {
   app.use('/v1/*', async (c: any, next: any) => {
     const method = c.req.method;
     const auth = c.get('auth');
+    if (auth && prefetchSandboxRegion) prefetchSandboxRegion(c.req.raw);
     let tombstoneEarly: Promise<boolean> | null = null;
     if (method !== 'GET' && method !== 'HEAD' && auth && auth.role !== 'admin') {
       const p = new URL(c.req.url).pathname;

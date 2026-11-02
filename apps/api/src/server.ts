@@ -45,7 +45,7 @@ import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
-import { sandboxRegionRouter } from './crossRegionProxy';
+import { prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
 import { terminalPreflight } from './terminalPreflight';
 import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
 import { releaseResidencyCopies } from './templateResidency';
@@ -1702,6 +1702,10 @@ const VOL_UPLOAD_BLOCK_RE = /^\/v1\/volumes\/[^/]+\/files\/upload\/[^/]+\/blocks
 app.use('/v1/*', async (c: any, next: any) => {
   const method = c.req.method;
   const auth = c.get('auth') as AuthCtx | undefined;
+  // sandboxRegionRouter's host-region read starts now, beside the org gates
+  // below, instead of after them (one sequential DB round trip fewer per
+  // /v1/sandboxes/:id/* request on a multi-region control plane).
+  if (auth) prefetchSandboxRegion(c.req.raw);
   // Per-org mutation ceiling. The only layer here that constrains an
   // AUTHENTICATED flood (a leaked key, a runaway agent loop) — the org id is not
   // rotatable the way a forwarded IP is. Admins exempt, matching the spawn
