@@ -212,6 +212,10 @@ type Mount struct {
 	// logRecs: the adopted copies and removals the drive change log made, by
 	// path, kept past the commit that settles their adoption (see logRecFile).
 	logRecs map[string]AdoptEntry
+	// fromHead: blocks of head a sync or the change log is copying into the
+	// guest, by sha, with when each was named (see FromHead).
+	fromHeadMu sync.Mutex
+	fromHead   map[Sha]time.Time
 	// coldReopen: this Mount reopened a closed generation under a guest that
 	// booted cold (no memory image). Set by Open before the loop starts; the
 	// restored records lose their PlacedAt (see takeAdoptStash).
@@ -1287,6 +1291,65 @@ func sameAdopt(a, b AdoptEntry) bool {
 	a.PlacedAt, b.PlacedAt = 0, 0
 	a.CtimeNs, b.CtimeNs = 0, 0
 	return a == b
+}
+
+// FromHead names blocks of head that a sync or the change log is about to
+// copy into the guest (the blocks under a file it writes). A copy laid out
+// in the guest as on the mount that wrote it composes back to the same
+// blocks, which that mount's commit stored, but this daemon's store has not
+// seen them: PUT blind (PutFresh), every one went up again. A block named
+// here is checked in storage first (Put: HEAD, then PUT on a miss or an
+// object too old to claim by a copy), so it is never skipped unless storage
+// has it. A name is only ever a hint: it saves an upload, never stands in
+// for one.
+func (m *Mount) FromHead(shas []Sha) {
+	now := time.Now()
+	m.fromHeadMu.Lock()
+	defer m.fromHeadMu.Unlock()
+	if m.fromHead == nil {
+		m.fromHead = map[Sha]time.Time{}
+	}
+	for _, s := range shas {
+		if s.IsZero() {
+			continue
+		}
+		if len(m.fromHead) >= fromHeadMax {
+			// Names no commit took (a copy the guest laid out
+			// differently) go first; past that, the oldest half.
+			for k, at := range m.fromHead {
+				if now.Sub(at) > fromHeadKeep {
+					delete(m.fromHead, k)
+				}
+			}
+			if len(m.fromHead) >= fromHeadMax {
+				m.fromHead = map[Sha]time.Time{}
+			}
+		}
+		m.fromHead[s] = now
+	}
+}
+
+// fromHeadMax bounds the blocks a mount keeps named (32 GiB of copies, about
+// 2.5 MB); fromHeadKeep is how long a name no commit took is worth keeping.
+const (
+	fromHeadMax  = 1 << 15
+	fromHeadKeep = 10 * time.Minute
+)
+
+// isFromHead reports whether sha was named by FromHead.
+func (m *Mount) isFromHead(sha Sha) bool {
+	m.fromHeadMu.Lock()
+	defer m.fromHeadMu.Unlock()
+	_, ok := m.fromHead[sha]
+	return ok
+}
+
+// tookFromHead drops sha's name once a commit has it in storage: the store's
+// own known set covers it from then on.
+func (m *Mount) tookFromHead(sha Sha) {
+	m.fromHeadMu.Lock()
+	defer m.fromHeadMu.Unlock()
+	delete(m.fromHead, sha)
 }
 
 // Placed records that the copies of entries are in place in the guest (the

@@ -2307,11 +2307,16 @@ func (m *Mount) uploadBlock(ctx context.Context, e *epoch, base *ImageMap, blk i
 	} else if m.st.Policy.L2 {
 		m.d.l2.fill(org, h, buf) // fill-on-commit, queued; never waited for
 	}
-	if fs, ok := m.d.cfg.Store.(freshPutter); ok {
+	if fs, ok := m.d.cfg.Store.(freshPutter); ok && !m.isFromHead(sha) {
 		_, up, err := fs.PutFresh(ctx, org, buf)
 		return up, err
 	}
+	// A block a sync copied from head is most likely stored already: the
+	// dedup HEAD saves its upload (FromHead).
 	_, up, err := m.d.cfg.Store.Put(ctx, org, buf)
+	if err == nil {
+		m.tookFromHead(sha)
+	}
 	return up, err
 }
 
