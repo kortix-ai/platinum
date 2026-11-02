@@ -1969,11 +1969,13 @@ type ExposedPort = {
 // lock is cheaper here than the advisory lock the policy path needs
 // (`lockSandboxPolicy`, which spans a ~15s host round trip). `audit()` stays
 // outside, at the call sites.
+// `unchanged`: every port was already exposed exactly as asked and nothing was
+// written (the fast path below). The expose route audits only a real change.
 async function exposePorts(
   sbxId: string,
   reqs: ExposeReq[],
-): Promise<ExposedPort[]> {
-  if (reqs.length === 0) return [];
+): Promise<{ ports: ExposedPort[]; unchanged: boolean }> {
+  if (reqs.length === 0) return { ports: [], unchanged: true };
   const sbxDomain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
   const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
   const isStdPort = publicPort === 443 || publicPort === 80;
@@ -2063,11 +2065,11 @@ async function exposePorts(
         }
         out.push({ port: req.port, url, token, public: isPublic, protocol: 'http' });
       }
-      return out;
+      return { ports: out, unchanged: true };
     }
   }
 
-  return db.transaction(async (tx) => {
+  const written = await db.transaction(async (tx) => {
     // FOR NO KEY UPDATE: serialises concurrent exposes (and the revoke below)
     // on this row. Re-read inside the lock — the caller's snapshot is never
     // trusted.
@@ -2173,6 +2175,7 @@ async function exposePorts(
     }).where(eq(sandboxes.id, sbxId));
     return out;
   });
+  return { ports: written, unchanged: false };
 }
 
 // Server-side wait for `POST /v1/sandboxes?wait_for_state=running` (and
@@ -5119,7 +5122,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     let exposed: ExposedPort[] | undefined;
     if (body.expose && body.expose.length && finalState === 'running') {
-      try { exposed = await exposePorts(sbxId, body.expose); }
+      try { exposed = (await exposePorts(sbxId, body.expose)).ports; }
       catch (e) {
         // The sandbox exists; only its ports did not open. Say so and let the
         // caller retry POST /:id/expose rather than 500 a successful create.
@@ -9715,15 +9718,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
 
     let out: ExposedPort;
-    try { [out] = await exposePorts(id, [body]); }
+    let unchanged: boolean;
+    try { ({ ports: [out], unchanged } = await exposePorts(id, [body])); }
     catch (e) {
       if (e instanceof TcpPortsExhausted) return err(c, 503, 'tcp_ports_exhausted', e.message);
       if (e instanceof TcpExposureLimit) return err(c, 409, 'tcp_exposure_limit', e.message);
       throw e;
     }
-    // Recorded, but not waited for: /exec does the same. Clients re-expose every
-    // ~5 s, and an awaited insert put a second commit on every one of them.
-    fireForget('audit', audit(auth, 'sandbox.expose', id, c));
+    // A real change is recorded, but not waited for: /exec does the same.
+    //
+    // A re-expose that changed nothing is not recorded. Clients re-expose every
+    // ~5 s: on prod 2026-11-02 those no-ops were 84% of all audit rows (16,749 of
+    // ~20k in 20 min), and per-org retention (limits.audit_max_rows) trimmed the
+    // busiest org's whole audit log to its last hour, real events included. The
+    // grant itself (the first expose, a public flip, a new generation after a
+    // revoke) still takes the locked path and is recorded. Marked audited so
+    // the safety net never turns the skip into an unaudited_mutation row (#1712).
+    if (unchanged) c.set('audited' as any, true);
+    else fireForget('audit', audit(auth, 'sandbox.expose', id, c));
     if (out.protocol === 'tcp') refreshTcpIngress();
     return c.json({ ...out, sandbox_id: id });
   })
