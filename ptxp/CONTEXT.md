@@ -159,8 +159,11 @@ Each is a rule now; the PR that encodes it is the source of truth.
 - **A box's ptxp must keep up with the computer's**: main2 ran the
   2026-10-27 build for a week (`/usr/local/bin/ptxp` 0.1.0), so no holder fix
   reached it, and a window over it typed mouse reports into zsh
-  (`35;43;22M…`, 2026-11-02). Windows now fail closed over such a holder; the
-  box still has to be brought current.
+  (`35;43;22M…`, 2026-11-02). Only box setup ever sent a build, and it runs
+  when a box is made or resized. Now the link brings every box's ptxp up to
+  the newest of this computer's build and the newest release on each prepare
+  (its start, every box start) and on a new release: atomically, never a
+  downgrade, running sessions untouched; `ptxp status` warns while it lags.
 - **Tests never read the developer's real config**: CI runs with an empty
   `XDG_CONFIG_HOME`.
 - **The control plane's disk is production**: crashed sweep spill filled it
