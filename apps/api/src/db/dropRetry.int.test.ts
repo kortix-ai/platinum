@@ -42,11 +42,11 @@ dbTest('a dropped connection is logged with the connection age and idle time', a
   let wrapped0: postgres.Sql | null = null;
   const spy = spyOn(console, 'warn').mockImplementation(((...a: unknown[]) => { warns.push(a.join(' ')); }) as any);
   try {
-    await pg`SELECT 1`;
+    const [{ pid }] = await pg`SELECT pg_backend_pid() AS pid`;
     await Bun.sleep(1200);
     const running = pg`SELECT pg_sleep(30)`.then(() => null, (e) => e);
     await Bun.sleep(300);
-    await admin`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = ${app}`;
+    await admin`SELECT pg_terminate_backend(${pid}::int)`;
     const e: any = await running;
     expect(e?.code).toBe('CONNECTION_CLOSED');
     expect(e.connAgeMs).toBeGreaterThanOrEqual(1400);
@@ -57,13 +57,19 @@ dbTest('a dropped connection is logged with the connection age and idle time', a
     const wrapRaw = postgres(url, { max: 1, onnotice() {}, connection: { application_name: app } as any });
     wrapped0 = wrapRaw;
     const wrapped = withReadOnlyRetry(wrapRaw);
-    await wrapped.unsafe('SELECT 1');
+    const wpid = ((await wrapped.unsafe('SELECT pg_backend_pid() AS pid')) as any)[0].pid;
     await Bun.sleep(1200);
     const read = wrapped.unsafe("SELECT pg_sleep(1.5), 1 AS x");
     await Bun.sleep(300);
-    await admin`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = ${app}`;
+    await admin`SELECT pg_terminate_backend(${wpid}::int)`;
     expect(((await read) as any)[0].x).toBe(1);
-    const line = warns.find((w) => w.includes('[db.dropped] recovered'));
+    // Either recovery path is legitimate (the kill can land on the sent
+    // statement or race a pipelined one); both must carry the fields.
+    let line: string | undefined;
+    for (const end = Date.now() + 5000; !line && Date.now() < end; await Bun.sleep(50)) {
+      line = warns.find((w) => /\[db\.(dropped|unsent)\] recovered/.test(w));
+    }
+    expect(line, `no recovered line among: ${JSON.stringify(warns)}`).toBeDefined();
     expect(line).toMatch(/ age_s=\d+\.\d idle_s=\d+\.\d/);
   } finally {
     spy.mockRestore();
