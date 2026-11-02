@@ -6,9 +6,10 @@
 
 import { and, eq, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import { decodeTime } from 'ulid';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
-import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeNodeReplicas } from '../db/schema';
+import { hostCommands, hosts, sandboxes, volumes, volumeCommitIntents, volumeCommits, volumeMounts, volumeSubimages, volumeNodeReplicas } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
@@ -331,22 +332,45 @@ export async function hostReleaseIntent(hostId: string, intentId: string): Promi
  * image.json and index.bin of a commit sent without inline metadata are in S3
  * before it is recorded. Checked here, where a gap is still cheap to repair:
  * a mount that retried one frozen commit id for weeks can find them reaped or
- * lost, and its stored-index memory would not put them again. Not asked of a
- * commit that changes nothing (its image is its base's) or sends no index yet.
+ * lost, and its stored-index memory would not put them again.
+ *
+ * Asked only of a commit id old enough to have been reaped: ids are ULIDs
+ * carrying the time the host minted them, and the reaper touches files only
+ * after COMMIT_FILES_QUIET_DAYS without a write, so a younger id skips the
+ * check (every healthy save). Not asked of a commit that changes nothing (its
+ * image is its base's, or its sub_path base's derived image) or that sends no
+ * index yet. Only a definite absence counts as missing: a storage error here
+ * is logged and the file taken as present (the commit is not worse off than
+ * before the check).
  */
-async function missingCommitFiles(b: z.infer<typeof CommitBody>, noIndex: boolean, inline: boolean): Promise<string[]> {
+export const COMMIT_CHECK_AFTER_DAYS = 6;
+export async function missingCommitFiles(b: z.infer<typeof CommitBody>, noIndex: boolean, inline: boolean, subPath: string): Promise<string[]> {
   const s3 = volS3();
   if (!s3 || inline || b.unchanged) return [];
-  const [vol] = await db.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1);
-  if (!vol) return [];
-  if (await commitById(b.commitId)) return [];
-  if (b.baseCommitId) {
-    const base = await commitById(b.baseCommitId);
-    if (base && base.imageSha === b.imageSha) return [];
-  }
+  let mintedMs = NaN;
+  try { mintedMs = decodeTime(b.commitId.slice(3)); } catch { /* not a ULID: checked */ }
+  if (Date.now() - mintedMs < COMMIT_CHECK_AFTER_DAYS * 86_400_000) return [];
+  const [[vol], landed, base, sub] = await Promise.all([
+    db.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1),
+    commitById(b.commitId),
+    b.baseCommitId ? commitById(b.baseCommitId) : Promise.resolve(null),
+    b.baseCommitId && subPath
+      ? db.select({ imageSha: volumeSubimages.imageSha }).from(volumeSubimages)
+        .where(and(eq(volumeSubimages.volumeId, b.volumeId), eq(volumeSubimages.commitId, b.baseCommitId), eq(volumeSubimages.subPath, subPath))).limit(1)
+      : Promise.resolve([] as Array<{ imageSha: string }>),
+  ]);
+  if (!vol || landed) return [];
+  if (base && base.imageSha === b.imageSha) return [];
+  if (sub[0] && sub[0].imageSha === b.imageSha) return [];
   const dir = commitDir(s3.cfg, vol.orgId, b.volumeId, b.commitId);
   const names = noIndex ? ['image.json'] : ['image.json', 'index.bin'];
-  const found = await Promise.all(names.map((n) => statObject(s3, `${dir}${n}`)));
+  const found = await Promise.all(names.map(async (n) => {
+    try { return await statObject(s3, `${dir}${n}`); }
+    catch (e: any) {
+      console.warn(`[vol] commit ${b.commitId}: cannot tell whether ${n} is stored (${e?.message ?? e}); taken as present`);
+      return { mtimeMs: 0, size: 0 };
+    }
+  }));
   return names.filter((_, i) => !found[i]);
 }
 
@@ -369,7 +393,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       return { status: 409, body: { error: 'this commit must carry its file index', code: 'index_required' } };
     }
     const meta = verifyInlineMeta(b.meta, b);
-    const missing = await missingCommitFiles(b, noIndex, meta.length > 0);
+    const missing = await missingCommitFiles(b, noIndex, meta.length > 0, subPath);
     if (missing.length) {
       // The host's try stored these (or believed an earlier try had), and they
       // are gone: a commit recorded without them has no image to mount and

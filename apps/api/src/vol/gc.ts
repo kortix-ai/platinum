@@ -382,6 +382,15 @@ export const UNLANDED_HOLD_DAYS = 2 * ROW_EOL_DAYS;
 const UNLANDED_COMMIT_FILES = ['image.json', 'index.bin', BOOT_TRACE_FILE];
 const dayStamp = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
+/** No commit row and no intent that is active or finished since the cutoff. */
+async function unlandedAndIdle(commitId: string, cutoff: ReturnType<typeof sql>): Promise<boolean> {
+  const [r] = await db.execute(sql`SELECT
+      NOT EXISTS (SELECT 1 FROM volume_commits c WHERE c.id = ${commitId})
+      AND NOT EXISTS (SELECT 1 FROM volume_commit_intents o WHERE o.commit_id = ${commitId}
+                       AND (o.state = 'active' OR o.finished_at >= ${cutoff})) AS idle`) as Array<{ idle: boolean }>;
+  return r?.idle === true;
+}
+
 export async function dropUnlandedCommitFiles(cutoff: ReturnType<typeof sql>, now = Date.now()): Promise<boolean> {
   const s3 = volS3();
   if (!s3) return false;
@@ -409,9 +418,32 @@ export async function dropUnlandedCommitFiles(cutoff: ReturnType<typeof sql>, no
         if (!(st.mtimeMs < quietBefore)) return;
         present.push(f);
       }
+      const moved: string[] = [];
+      const putBack = async () => {
+        for (const f of moved) {
+          const tk = commitTrashKey(s3.cfg, day, r.org_id, r.volume_id, r.commit_id, f);
+          await copyObject(s3, tk, `${dir}${f}`);
+          await deleteObject(s3, tk);
+        }
+      };
       for (const f of present) {
-        await copyObject(s3, `${dir}${f}`, commitTrashKey(s3.cfg, day, r.org_id, r.volume_id, r.commit_id, f));
+        const tk = commitTrashKey(s3.cfg, day, r.org_id, r.volume_id, r.commit_id, f);
+        await copyObject(s3, `${dir}${f}`, tk);
+        // Just before the delete: a commit that landed or a try that began
+        // since the pick is alive. What was copied is dropped and what was
+        // moved already goes straight back.
+        if (!(await unlandedAndIdle(r.commit_id, cutoff))) {
+          await deleteObject(s3, tk);
+          await putBack();
+          return;
+        }
         await deleteObject(s3, `${dir}${f}`);
+        moved.push(f);
+      }
+      // A row can still appear after the deletes: put the files back at once.
+      if (moved.length && !(await unlandedAndIdle(r.commit_id, cutoff))) {
+        await putBack();
+        return;
       }
       cleared.push(r.commit_id);
     } catch (e: any) {
@@ -445,7 +477,8 @@ export async function purgeCommitTrash(now = Date.now()): Promise<number> {
   const due: Array<{ key: string; org: string; vol: string; commit: string; file: string }> = [];
   for await (const o of listObjects(s3, root)) {
     const [day, org, vol, commit, ...file] = o.key.slice(root.length).split('/');
-    if (!day || !org || !vol || !commit || !file.length || day > lastDay) continue;
+    if (day && day > lastDay) break; // keys sort by day: nothing after this is due
+    if (!day || !org || !vol || !commit || !file.length) continue;
     due.push({ key: o.key, org, vol, commit, file: file.join('/') });
     if (due.length >= 5000) break;
   }

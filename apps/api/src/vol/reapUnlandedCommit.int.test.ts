@@ -7,11 +7,13 @@
 // Real Postgres, the retention pass, an in-process S3.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { ulid } from 'ulid';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
 import { newCommitId, newVolumeId, newIntentId, newMountId } from './paths';
 
 const H = 3_600_000;
+let headStatus = 0; // when set, every HEAD answers it
 const store = new Map<string, { body: Uint8Array; mtime: number }>();
 const sec = (ms: number) => Math.floor(ms / 1000) * 1000;
 const server = Bun.serve({
@@ -29,6 +31,7 @@ const server = Bun.serve({
     const o = store.get(key);
     const lm = o ? new Date(o.mtime).toUTCString() : '';
     if (req.method === 'GET') return o ? new Response(o.body, { headers: { 'last-modified': lm } }) : nf();
+    if (req.method === 'HEAD' && headStatus) return new Response(null, { status: headStatus });
     if (req.method === 'HEAD') return o ? new Response(null, { headers: { 'last-modified': lm, 'content-length': String(o.body.length) } }) : new Response(null, { status: 404 });
     if (req.method === 'DELETE') { store.delete(key); return new Response(null, { status: 204 }); }
     if (req.method === 'PUT') {
@@ -167,6 +170,8 @@ dbTest('retention: an unlanded commit past its end of life has its own files mov
   for (const c of [landed, active, recent, retried, young]) expect(has(c)).toEqual([true, true, true]);
 }, 60_000);
 
+/** A commit id minted 10 days ago: old enough for the submit check to run. */
+const oldId = () => `vc_${ulid(Date.now() - 10 * DAY)}`;
 const hash = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
 const FP = 'f'.repeat(64);
 
@@ -191,7 +196,7 @@ async function mountedVolume() {
 dbTest('a submit without inline metadata is refused, retryable, until its image.json and index.bin are in storage', async () => {
   const { hostSubmitCommit } = await import('./hostApi');
   const v = await mountedVolume();
-  const c = newCommitId();
+  const c = oldId();
   const image = new TextEncoder().encode('{"v":1,"c":"a"}'), index = new TextEncoder().encode('index-a');
   const dir = `it/vol/${v.orgId}/${v.id}/commits/${c}/`;
   const body = { volumeId: v.id, mountId: v.mount, commitId: c, baseCommitId: v.head, imageSha: hash(image), indexSha: hash(index), sizeBytes: 1073741824 };
@@ -221,7 +226,7 @@ dbTest('a commit whose files the reaper moved to trash is refused, lands nothing
   const { hostSubmitCommit } = await import('./hostApi');
   const { runRetention } = await import('./gc');
   const v = await mountedVolume();
-  const c = newCommitId();
+  const c = oldId();
   const image = new TextEncoder().encode('{"v":1,"c":"stuck"}'), index = new TextEncoder().encode('index-stuck');
   const dir = `it/vol/${v.orgId}/${v.id}/commits/${c}/`;
   const old = Date.now() - 40 * DAY;
@@ -252,4 +257,61 @@ dbTest('a commit whose files the reaper moved to trash is refused, lands nothing
   // A later pass leaves a landed commit's files alone.
   await runRetention(Date.now(), (async () => 0) as any);
   expect(store.has(`${dir}image.json`) && store.has(`${dir}index.bin`)).toBe(true);
+}, 60_000);
+
+dbTest('a young commit id skips the file check; a storage error on the check is not a refusal', async () => {
+  const { hostSubmitCommit } = await import('./hostApi');
+  const v = await mountedVolume();
+  const image = new TextEncoder().encode('{"v":1,"c":"young"}'), index = new TextEncoder().encode('index-young');
+  const mk = (c: string) => ({ volumeId: v.id, mountId: v.mount, commitId: c, baseCommitId: v.head, imageSha: hash(image), indexSha: hash(index), sizeBytes: 1073741824 });
+  // Minted just now, no files in storage at all: nothing asks S3, it lands.
+  const young = newCommitId();
+  headStatus = 403; // any HEAD would fail the submit; none is made
+  try {
+    const r = await hostSubmitCommit(v.hostId, mk(young));
+    expect(r.status).toBe(200);
+    expect((await pg`SELECT count(*)::int AS n FROM volume_commits WHERE id = ${young}`)[0]!.n).toBe(1);
+  } finally { headStatus = 0; }
+
+  // An old id, and storage that answers 403 to every HEAD: taken as present, not a 500 or a 503.
+  const v2 = await mountedVolume();
+  const old = oldId();
+  headStatus = 403;
+  try {
+    const r = await hostSubmitCommit(v2.hostId, { ...mk(old), volumeId: v2.id, mountId: v2.mount, baseCommitId: v2.head });
+    expect(r.status).toBe(200);
+  } finally { headStatus = 0; }
+}, 60_000);
+
+dbTest('the reaper puts a commit\'s files straight back when it lands between the pick and the delete', async () => {
+  const { __setVolCopyImpl } = await import('./s3');
+  const { runRetention } = await import('./gc');
+  const v = await mountedVolume();
+  const c = oldId();
+  const dir = `it/vol/${v.orgId}/${v.id}/commits/${c}/`;
+  const old = Date.now() - 40 * DAY;
+  for (const f of ['image.json', 'index.bin']) store.set(`${dir}${f}`, { body: new TextEncoder().encode(`${c}/${f}`), mtime: old });
+  await pg`INSERT INTO volume_commit_intents (id, volume_id, org_id, host_id, commit_id, state, lease_expires_at, finished_at)
+           VALUES (${newIntentId()}, ${v.id}, ${v.orgId}, ${v.hostId}, ${c}, 'expired', ${new Date(Date.now() - 45 * DAY)}, ${new Date(Date.now() - 45 * DAY)})`;
+  // The commit lands as the reaper copies its first file to trash.
+  let landed = false;
+  __setVolCopyImpl(async (src, dst) => {
+    const o = store.get(src);
+    if (!o) throw new Error(`no ${src}`);
+    store.set(dst, { body: o.body, mtime: Date.now() });
+    if (!landed) {
+      landed = true;
+      await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, parent_id, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+               VALUES (${c}, ${v.id}, ${v.orgId}, 2, ${v.head}, true, 'fast', 'system', ${hash('a')}, ${hash('b')}, 1073741824, true)`;
+    }
+  });
+  try {
+    await runRetention(Date.now(), (async () => 0) as any);
+  } finally { __setVolCopyImpl(null); }
+  expect(landed).toBe(true);
+  // Nothing of the landed commit is gone or left in trash.
+  for (const f of ['image.json', 'index.bin']) {
+    expect(new TextDecoder().decode(store.get(`${dir}${f}`)!.body)).toBe(`${c}/${f}`);
+    expect([...store.keys()].some((k) => k.includes('/_trash/') && k.includes(`${c}/${f}`))).toBe(false);
+  }
 }, 60_000);
