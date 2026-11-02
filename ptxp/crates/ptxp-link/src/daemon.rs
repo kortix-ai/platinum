@@ -618,8 +618,19 @@ fn refused(label: &str, e: &str) {
     }
 }
 
-pub(crate) fn log(s: &str) {
+pub fn log(s: &str) {
     eprintln!("{} {s}", clock());
+}
+
+/// Called with the box each time the link is prepared on it (the daemon's
+/// start, and every box start or restart after): `ptxp` brings the box's
+/// own ptxp current from here ([`set_on_prepared`]).
+pub type OnPrepared = Arc<dyn Fn(DevBox) + Send + Sync>;
+static ON_PREPARED: OnceLock<OnPrepared> = OnceLock::new();
+
+/// [`OnPrepared`], set once before [`run`].
+pub fn set_on_prepared(f: OnPrepared) {
+    let _ = ON_PREPARED.set(f);
 }
 
 fn backoff(n: u32, base_ms: u64, cap: Duration) -> Duration {
@@ -2137,6 +2148,9 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                         log(&format!("prepared in {} ms", span.elapsed().as_millis()));
                         s.record(span, true, None);
                         s.set_transport(Some(t));
+                        if let Some(f) = ON_PREPARED.get() {
+                            f(b.clone());
+                        }
                         break;
                     }
                     Err(e) => {

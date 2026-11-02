@@ -42,6 +42,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
+import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal } from '../migration';
@@ -1307,7 +1308,8 @@ function bumpActivity(sandboxId: string): void {
   if (now - (lastBump.get(sandboxId) ?? 0) < 10_000) return;
   if (lastBump.size > 10_000) lastBump.clear();   // unbounded-growth backstop
   lastBump.set(sandboxId, now);
-  db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sandboxId}`)
+  // Setting a timestamp to now is safe to repeat after a dropped connection.
+  retryIdempotentWrite(() => db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sandboxId}`))
     .catch((e) => console.warn(`[bumpActivity] ${sandboxId} update failed:`, e?.message ?? e));
 }
 
@@ -7586,11 +7588,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // relocate through the S3 stop-snap only when it refuses and relocation is
       // provably lossless (startCapacityRelocation.ts).
       let capacityRefused = false;
-      // P7: node attachments do not pin (vol/nodeShareMove.ts); private mounts do.
+      // P7: node attachments do not pin (vol/nodeShareMove.ts). A private mount
+      // pins only while it may hold data its source host alone has: one parked
+      // clean after the stop's final commit remounts at head anywhere
+      // (privateMountsPinningSource).
       const nsm = volNeeds.minVolV ? await import('../vol/nodeShareMove') : null;
       // Independent reads: one round trip, not two.
       const [nodeAttachments, privateMounts] = nsm
-        ? await Promise.all([nsm.nodeAttachmentsOf(id).then((rows) => rows.length), nsm.privateMountCount(id)])
+        ? await Promise.all([nsm.nodeAttachmentsOf(id).then((rows) => rows.length), nsm.privateMountsPinningSource(id, sbx.hostId)])
         : [0, 0];
       if (nsm) timing.mark('vol_mounts');
       // Never book a wedged source: the box is leaving it regardless.

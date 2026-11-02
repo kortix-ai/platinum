@@ -80,21 +80,46 @@ class RenderTests(unittest.TestCase):
         return pr_report.render(pr, RUN, jobs, [("evidence/2487-db-econnreset-transient.json", DOC, [])] if evidence is None else evidence,
                                 generated="2026-11-02 17:00 UTC")
 
-    def test_all_green(self):
+    def test_all_green_fits_one_screen(self):
         md = self.render([job("api-int"), job("api-unit"), job("edge", "skipped", tests={})])
         self.assertTrue(md.startswith(pr_report.MARKER))
-        self.assertIn("## ✅ PR report · all 2 CI jobs pass · 20 tests", md)
-        self.assertIn("✅ 2/2 jobs pass (1 skipped) | 20 tests pass, 0 fail, 2 skipped", md)
-        self.assertIn("| **Pre-prod gate** | ✅ PASS | 213/214 dynamic tests, 0 not run · latency 1/1 steps steady", md)
-        self.assertIn("without the change: _500 instead of 503_", md)
-        self.assertIn("journalctl \\| grep x\\|y", md)  # a pipe in a cell is escaped, the table holds
+        self.assertIn("## ✅ 2/2 CI jobs · 20 tests · evidence valid · gate PASS", md)
+        self.assertIn("> A socket reset answers 503; 2 prod 500s in 24 h.", md)
+        self.assertIn("| ✅ 20 pass · 0 fail · 2 skip | ✅ 1 metric · 1 test fails without the change | ✅ PASS · 213/214 dynamic · latency 1/1 steady |", md)
+        visible = md.split("<details>")[0]
+        self.assertLessEqual(len([l for l in visible.splitlines() if l and not l.startswith(("%%", "  ", "x", "```"))]), 12)
+        self.assertIn("without the change, 500 instead of 503", md)   # folded, still there
 
-    def test_the_panel_draws_jobs_tiers_and_latency_like_the_benchmaxxer(self):
+    def test_a_failing_job_fails_the_report(self):
+        md = self.render([job("api-int", "failure", tests={"pass": 9, "fail": 1, "skip": 0, "notes": []}), job("go (hosts/host-agent)")])
+        self.assertIn("## ❌ 1 CI job failing: api-int · evidence valid · gate PASS", md)
+        self.assertIn("**1 fail**", md)
+
+    def test_running_jobs_say_so(self):
+        md = self.render([job("api-int"), job("go", None, "in_progress", tests={})])
+        self.assertIn("## ⏳ CI running: 1/2 jobs done", md)
+
+    def test_a_feature_pr_without_evidence_fails(self):
+        md = self.render([job("api-int")], evidence=[])
+        self.assertIn("## ❌ 1/1 CI jobs · 10 tests · evidence missing · no gate run", md)
+        self.assertIn("| ❌ missing (`feature` label) |", md)
+        plain = dict(PR, labels=[{"name": "ready-for-test"}])
+        self.assertIn("## ✅ 1/1 CI jobs · 10 tests · no evidence (not a feature PR) · no gate run", self.render([job("api-int")], evidence=[], pr=plain))
+
+    def test_invalid_evidence_and_a_review_gate_fail_with_the_problems_listed(self):
+        bad = copy.deepcopy(DOC)
+        bad["eval"][0]["verdict"] = "REVIEW"
+        md = self.render([job("api-int")], evidence=[("evidence/2487-x.json", bad, ["evidence/2487-x.json: claim: hedges ('should work')"])])
+        self.assertIn("evidence invalid · gate REVIEW", md)
+        self.assertIn("❌ 1 problem: claim: hedges ('should work')", md)
+        self.assertIn("- evidence/2487-x.json: claim: hedges ('should work')", md.split("<details>")[0])   # problems stay visible
+
+    def test_the_panel_draws_jobs_and_gate_latency_like_the_benchmaxxer(self):
         md = self.render([job("api-unit", tests={"pass": 5927, "fail": 0, "skip": 27, "notes": []}), job("go (hosts/host-agent)", tests={"pass": 4072, "fail": 0, "skip": 115, "notes": []})])
-        self.assertEqual(md.count("```mermaid"), 3)                        # jobs, gate tiers, gate latency
+        self.assertEqual(md.count("```mermaid"), 2)                        # tests per job, gate latency
         self.assertIn('x-axis ["api-unit", "go host-agent"]', md)          # most tests first, short names
         self.assertIn("  bar [5927, 4072]", md)
-        self.assertIn('title "Pre-prod gate latency p50 (bars = candidate, line = reference)"', md)
+        self.assertIn('x-axis ["start"]', md)                              # client.start, shortened
         self.assertIn("  bar [115]\n  line [113]", md)
         self.assertIn('"plotColorPalette":"#f4a261, #af8de8"', md)          # the Benchmaxxer theme
 
@@ -102,29 +127,8 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(pr_report.chart("t", [], []), "")
         self.assertEqual(pr_report.chart("t", ["a"], [None]), "")
         self.assertIn("title \"say 'hi'\"", pr_report.chart('say "hi"', ["a"], [1]))   # a quote cannot break the block
-
-    def test_a_failing_job_fails_the_report(self):
-        md = self.render([job("api-int", "failure", tests={"pass": 9, "fail": 1, "skip": 0, "notes": []}), job("edge")])
-        self.assertIn("## ❌ PR report · 1 CI job(s) failing", md)
-        self.assertIn("**1 fail**", md)
-
-    def test_running_jobs_say_so(self):
-        md = self.render([job("api-int"), job("go", None, "in_progress", tests={})])
-        self.assertIn("## ⏳ PR report · CI running · 1/2 jobs done", md)
-
-    def test_a_feature_pr_without_evidence_fails(self):
-        md = self.render([job("api-int")], evidence=[])
-        self.assertIn("evidence missing or invalid", md)
-        self.assertIn("| **Evidence** | ❌ missing |", md)
-        plain = dict(PR, labels=[{"name": "ready-for-test"}])
-        self.assertIn("## ✅", self.render([job("api-int")], evidence=[], pr=plain))
-
-    def test_invalid_evidence_and_a_review_gate_fail_with_the_problems_listed(self):
-        bad = copy.deepcopy(DOC)
-        bad["eval"][0]["verdict"] = "REVIEW"
-        md = self.render([job("api-int")], evidence=[("evidence/2487-x.json", bad, ["evidence/2487-x.json: claim: hedges ('should work')"])])
-        self.assertIn("evidence missing or invalid · pre-prod gate not PASS", md)
-        self.assertIn("- evidence/2487-x.json: claim: hedges ('should work')", md)
+        md = self.render([job("api-int")], evidence=[("evidence/2487-x.json", dict(DOC, metrics=[dict(DOC["metrics"][0], name="a|b")]), [])])
+        self.assertIn("| a\\|b |", md)                                    # a pipe cannot break the table
 
 
 class FakeGitHub(pr_report.GitHub):
@@ -174,7 +178,7 @@ class CommentTests(unittest.TestCase):
         self.assertIn("updated", self.run_main(gh))
         mine = [c for c in gh.comments if pr_report.MARKER in c["body"]]
         self.assertEqual(len(mine), 1)
-        self.assertIn("3 tests pass", mine[0]["body"])         # counted from the job's own log
+        self.assertIn("1/1 CI jobs · 3 tests", mine[0]["body"])   # counted from the job's own log
         self.assertEqual(gh.comments[0]["body"], "someone else's comment")
 
     def test_a_run_that_skipped_everything_leaves_the_comment_alone(self):

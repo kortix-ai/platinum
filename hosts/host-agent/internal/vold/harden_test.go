@@ -124,10 +124,10 @@ func (g *fakeGuest) Unmount(context.Context, string, string, string) ([]Holder, 
 }
 func (g *fakeGuest) Busy(context.Context, string, string) ([]Holder, error) { return nil, nil }
 
-// A running guest is never given a crash-consistent epoch: committing one
-// replays its journal into the base the guest keeps running on. A guest that
-// cannot freeze fails the commit (it retries) and leaves the epoch alone; a
-// pause that cannot freeze says so, so the stop is not resumed from memory.
+// A running guest that cannot freeze fails the commit (it retries) and
+// leaves the epoch alone, until the crash fallback's bound has passed (see
+// TestCrashFallbackSavesAWedgedGuest); a pause that cannot freeze says so,
+// so the stop is not resumed from memory.
 func TestNoCrashEpochUnderARunningGuest(t *testing.T) {
 	cases := []struct {
 		name       string

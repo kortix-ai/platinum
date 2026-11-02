@@ -51,6 +51,11 @@ func startCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) (*
 		}
 	}
 	cmd, err := startScoped(sandboxID, func() *exec.Cmd { return launchCHAs(sandboxID, cpu, ramMb, args, id) }, chLog)
+	if err == nil {
+		// startScoped returns once the launcher has become CH, so this pid is
+		// CH's own (ch_nofile.go: a CH born with the agent's 1024 runs out).
+		raiseCHNofile(sandboxID, cmd.Process.Pid)
+	}
 	if id != nil {
 		if err != nil {
 			chUIDs.launchFailed(id.UID)

@@ -472,8 +472,6 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 	case "thaw":
 		s.thaw(m.key(), !req.NoGuest)
 		writeJSON(w, 200, map[string]any{})
-	case "folders":
-		writeJSON(w, 200, m.AdoptedFolders())
 	case "adopt":
 		m.Adopt(req.Adopt)
 		writeJSON(w, 200, map[string]any{})
@@ -710,14 +708,6 @@ func (c *Client) Mount(ctx context.Context, id string, gen int) (MountInfo, erro
 	var mi MountInfo
 	err := c.do(ctx, http.MethodGet, fmt.Sprintf("mounts/%s?gen=%d", id, gen), nil, &mi)
 	return mi, err
-}
-
-// AdoptedFolders returns a mount's unsettled folder adoption records
-// (Mount.AdoptedFolders). A daemon that predates it answers an error.
-func (c *Client) AdoptedFolders(ctx context.Context, id string, gen int) ([]AdoptEntry, error) {
-	var out []AdoptEntry
-	err := c.do(ctx, http.MethodGet, fmt.Sprintf("mounts/%s/folders?gen=%d", id, gen), nil, &out)
-	return out, err
 }
 
 // Commit runs a commit.

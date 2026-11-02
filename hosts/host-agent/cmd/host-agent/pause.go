@@ -1268,6 +1268,12 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// Volume mounts first: freeze each one's filesystem and switch its epoch,
 	// held through the pause and snapshot, so the memory image and the final
 	// commit are the same point in time.
+	// A big guest takes a stop-snapshot slot first, with its VM still running
+	// and untouched (stopsnapslots.go); the slot is given back as soon as CH's
+	// snapshot returns.
+	timing.begin("snapshot_slot")
+	releaseSnapSlot := acquireStopSnapSlot(sandboxID, v.ramMb, stopSnapSlots, stopSnapBigMB, stopSnapSlotWaitMax)
+	defer releaseSnapSlot()
 	timing.begin("quiesce")
 	volPause := volQuiesceForPause(sandboxID)
 	defer volPause.release()
@@ -1317,13 +1323,17 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	}
 	timing.begin("hypervisor_snapshot")
 	timing.mode = "memory_snapshot"
-	if out, err := chRemote(180*time.Second, "snapshot", "file://"+snapDir); err != nil {
+	out, err := chRemote(180*time.Second, "snapshot", "file://"+snapDir)
+	releaseSnapSlot()
+	if err != nil {
 		// Snapshot failed but pause succeeded — try to resume (bounded) so the
 		// row returns to 'running' and the user can retry. If resume ALSO fails
 		// the VM is wedged in a paused state: force it down rather than strand it.
 		if _, rerr := resumeVM(); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: snapshot AND resume failed; force-tearing down (disk kept): snap=%v resume=%v", sandboxID, err, rerr)
 			stopWedgedDiskOnly(sandboxID, v, "the snapshot failed and the VM could not be resumed (VMM wedged)", token)
+			// What the stop kept is the disk: the [stop-timing] line says so.
+			timing.mode = "disk_only"
 			return nil
 		}
 		return fmt.Errorf("snapshot: %w: %s", err, out)

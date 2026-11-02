@@ -6,6 +6,10 @@
 // with a pushed, generation-bound S3 stop-snap now re-places through the same
 // stateful path a guest-IP conflict takes (startCapacityRelocation.ts).
 //
+// A private volume mount pins the box only while its source host may hold data
+// nowhere else (privateMountsPinningSource): one parked clean after the stop's
+// final commit, and reported so by the host, moves with it and remounts at head.
+//
 // Drives the real Hono route against real Postgres; a stand-in host agent
 // completes sandbox.fetch_snap. Every case also pins the bookkeeping: a refused
 // source books nothing, the target is booked exactly once, and an early source
@@ -306,12 +310,13 @@ describe('/start when the source host is full', () => {
     expect(await alloc(tgt)).toEqual(before[tgt]);
   });
 
-  dbTest('a box with a volume mount is never relocated (an unflushed generation can live on its host)', async () => {
-    const fam = family();
-    const fp = Bun.hash(fam).toString(16).padStart(16, '0').repeat(4).slice(0, 64);   // 64 hex
-    const src = await host(fam, { full: true, volFp: fp });
-    const tgt = await host(fam, { volFp: fp });
-    const id = await stopped(src);
+  // A private mount pins the box only while its data may live on the source
+  // alone (vol/nodeShareMove.ts privateMountsPinningSource). Prod 2026-11-02:
+  // 258 starts refused on full hosts in one day, 0 relocated, while every live
+  // private mount of every stopped box (1,176 on 816 boxes) was parked clean.
+  const volFp = (fam: string) => Bun.hash(fam).toString(16).padStart(16, '0').repeat(4).slice(0, 64);   // 64 hex
+  async function privateMount(src: string, id: string, fp: string,
+    o: { state?: string; dirty?: number; unsaved?: boolean; parkedJustNow?: boolean } = {}): Promise<string> {
     const v = newVolumeId();
     volIds.push(v);
     await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, commit_seq, storage_config_fingerprint)
@@ -319,10 +324,78 @@ describe('/start when the source host is full', () => {
     const c1 = newCommitId();
     await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, merged_from, author_kind, image_sha, index_sha, size_bytes, s3_written)
               VALUES (${c1}, ${v}, ${ORG}, 1, true, 'init', ${pg!.json([])}, 'system', ${'a'.repeat(64)}, ${'e'.repeat(64)}, 1, true)`;
-    await pg!`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, read_only, generation, mounted_commit_id, state)
-              VALUES (${newMountId()}, ${v}, ${ORG}, ${id}, ${src}, '/data', false, 1, ${c1}, 'parked')`;
+    await pg!`UPDATE volumes SET head_commit_id = ${c1} WHERE id = ${v}`;   // a real volume has a head to remount at
+    const mid = newMountId();
+    await pg!`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, read_only, generation, mounted_commit_id,
+                                         state, dirty_bytes, unsaved_since, updated_at)
+              VALUES (${mid}, ${v}, ${ORG}, ${id}, ${src}, '/data', false, 1, ${c1}, ${o.state ?? 'parked'}, ${o.dirty ?? 0},
+                      ${o.unsaved ? pg!`now() - interval '3 minutes'` : null},
+                      ${o.parkedJustNow ? pg!`now()` : pg!`now() - interval '2 minutes'`})`;
+    return mid;
+  }
+  /** The source host's newest heartbeat, with its list of unflushed mounts (null: an agent that sends none). */
+  const heartbeat = (hostId: string, unflushed: unknown[] | null) => unflushed === null
+    ? pg!`UPDATE hosts SET last_heartbeat = now(), metadata = metadata - 'volUnflushed' WHERE id = ${hostId}`
+    : pg!`UPDATE hosts SET last_heartbeat = now(), metadata = metadata || jsonb_build_object('volUnflushed', ${pg!.json(unflushed as any)}::jsonb) WHERE id = ${hostId}`;
+  const mountRow = async (mid: string) => (await pg!`SELECT state, host_id FROM volume_mounts WHERE id = ${mid}`)[0] as any;
+
+  dbTest('a private mount parked clean and reported saved relocates with its box; the mount follows to the target', async () => {
+    const fam = family();
+    const fp = volFp(fam);
+    const src = await host(fam, { full: true, volFp: fp });
+    const tgt = await host(fam, { volFp: fp });
+    const id = await stopped(src);
+    const mid = await privateMount(src, id, fp);
+    await heartbeat(src, []);
+    const finish = fakeFetch(tgt);
+    try {
+      const res = await start(id);
+      expect(res.status).toBe(200);
+      expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting' });
+      expect(await ops(tgt)).toEqual(expect.arrayContaining(['sandbox.fetch_snap', 'sandbox.start']));
+      expect(await ops(src)).not.toContain('sandbox.start');
+      expect(await alloc(tgt)).toMatchObject({ cpu: 2, ram: 1024, disk: 4 });
+      // The start on the target remounts it at head there (volMountsForCommand).
+      expect(await mountRow(mid)).toMatchObject({ host_id: tgt, state: 'pending' });
+      const [startCmd] = await pg!`SELECT payload->'volMounts' AS vm FROM host_commands WHERE host_id = ${tgt} AND op = 'sandbox.start'`;
+      expect((startCmd as any).vm.map((m: any) => m.mountId ?? m.mount_id ?? m.id)).toContain(mid);
+    } finally { await finish(); }
+  });
+
+  for (const [why, o, list] of [
+    ['an unflushed mount (its last commit failed: the data is on the source alone)', { state: 'unflushed', dirty: 4096 }, (m: string) => [{ mountId: m, dirtyBytes: 4096 }]],
+    ['a parked mount that still counts dirty bytes', { dirty: 4096 }, () => []],
+    ['a parked mount with an unsaved write', { unsaved: true }, () => []],
+    ['a mount the source host lists as unflushed, whatever its row says', {}, (m: string) => [{ mountId: m }]],
+    ['a mount on a host that sends no unflushed list (it cannot be proven saved)', {}, () => null],
+    ['a mount on a host whose unflushed list is full (it may have dropped entries)', {}, () => Array.from({ length: 256 }, (_, i) => ({ mountId: `vm_full_${i}` }))],
+  ] as const) {
+    dbTest(`pinned to a full source: ${why}`, async () => {
+      const fam = family();
+      const fp = volFp(fam);
+      const src = await host(fam, { full: true, volFp: fp });
+      const tgt = await host(fam, { volFp: fp });
+      const id = await stopped(src);
+      const mid = await privateMount(src, id, fp, o as any);
+      await heartbeat(src, (list as any)(mid));
+      const before = { [src]: await alloc(src), [tgt]: await alloc(tgt) };
+      await expectPlainCapacity503(await start(id), id, src, [tgt], before);
+      expect((await mountRow(mid)).host_id).toBe(src);
+    });
+  }
+
+  dbTest('pinned to a full source: a parked mount its host has not reported on since it parked', async () => {
+    const fam = family();
+    const fp = volFp(fam);
+    const src = await host(fam, { full: true, volFp: fp });
+    const tgt = await host(fam, { volFp: fp });
+    const id = await stopped(src);
+    await heartbeat(src, []);
+    // Parked after that heartbeat: a failed final commit would not be on any list yet.
+    const mid = await privateMount(src, id, fp, { parkedJustNow: true });
     const before = { [src]: await alloc(src), [tgt]: await alloc(tgt) };
     await expectPlainCapacity503(await start(id), id, src, [tgt], before);
+    expect((await mountRow(mid)).host_id).toBe(src);
   });
 
   dbTest('full here AND everywhere else: the capacity 503 clients already handle, nothing booked', async () => {

@@ -20,10 +20,11 @@ type epoch struct {
 	ovl      *os.File
 	bm       *epochBitmap
 	commitID string
-	crash    bool          // switched without a guest freeze: publish after journal replay
-	replay   *Scratch      // the journal replay of a crash epoch, once done
-	pause    time.Duration // how long the guest was frozen for it
-	sync     time.Duration // the guest sync before the freeze
+	crash    bool                    // switched without a guest freeze: publish after journal replay
+	replay   atomic.Pointer[Scratch] // the journal replay of a crash epoch, once done
+	live     atomic.Bool             // a crash epoch whose guest kept running: its replay stays off the device
+	pause    time.Duration           // how long the guest was frozen for it
+	sync     time.Duration           // the guest sync before the freeze
 	// cut (unix ns): every guest change that completed before it is in
 	// this epoch's image or an earlier one (the freeze or unmount wrote it
 	// back). 0: unknown (a crash epoch, or one from an earlier process).
@@ -108,7 +109,7 @@ func (e *epoch) close() {
 	j.close()
 	e.bm.close()
 	e.ovl.Close()
-	e.replay.Close()
+	e.rp().Close()
 }
 
 func replayPath(dir string, id int) string {
@@ -130,8 +131,8 @@ func (e *epoch) remove(dir string) {
 			}
 		}
 	}
-	if e.replay != nil {
-		e.replay.Remove()
+	if e.rp() != nil {
+		e.rp().Remove()
 	}
 	e.dropJournal(dir)
 	e.close()
@@ -145,6 +146,26 @@ type layerSet struct {
 	frozen []*epoch // newest first
 	base   *ImageMap
 	refs   atomic.Int64
+	// commit: a commit's own view of its epoch, which a live crash epoch's
+	// journal replay is part of. Every other reader (the guest's device)
+	// never sees that replay: the units it changed are shielded instead.
+	commit bool
+}
+
+// rp is the epoch's journal replay, nil until done.
+func (e *epoch) rp() *Scratch { return e.replay.Load() }
+
+// replayFor is the replay a reader of the epoch sees: none of a live crash
+// epoch's for the guest (commit=false), whose device must keep the bytes it
+// wrote (shieldReplay).
+func (e *epoch) replayFor(commit bool) *Scratch {
+	// The replay first: one stored was stored after live, so live reads
+	// true with it.
+	r := e.replay.Load()
+	if r != nil && !commit && e.live.Load() {
+		return nil
+	}
+	return r
 }
 
 // source of one unit in a layer set.
@@ -163,7 +184,7 @@ func (ls *layerSet) unitSource(u int64, skipActive bool) unitSrc {
 		}
 	}
 	for _, e := range ls.frozen {
-		if e.replay.Has(u) {
+		if e.replayFor(ls.commit).Has(u) {
 			return unitSrc{ep: e}
 		}
 		switch e.bm.state(u) {
@@ -214,7 +235,7 @@ func (ls *layerSet) dataEnd(u, lim int64) int64 {
 // set that has none never gains one.)
 func (ls *layerSet) replayPending() bool {
 	for _, e := range ls.frozen {
-		if e.crash && e.replay == nil {
+		if e.crash && e.rp() == nil {
 			return true
 		}
 	}
@@ -281,7 +302,7 @@ func (ls *layerSet) readAt(ctx context.Context, br blockReader, p []byte, off in
 		case src.zero:
 			clear(seg)
 		case src.ep != nil:
-			if err := src.ep.readUnits(seg, off); err != nil {
+			if err := src.ep.readUnitsAs(seg, off, ls.commit); err != nil {
 				return err
 			}
 		default:
@@ -303,9 +324,14 @@ func (ls *layerSet) readAt(ctx context.Context, br blockReader, p []byte, off in
 	return nil
 }
 
-// readUnits reads epoch data, honouring journal-replay overrides.
-func (e *epoch) readUnits(p []byte, off int64) error {
-	if e.replay == nil {
+// readUnits reads epoch data as the guest's device has it.
+func (e *epoch) readUnits(p []byte, off int64) error { return e.readUnitsAs(p, off, false) }
+
+// readUnitsAs reads epoch data, honouring the journal replay the reader sees
+// (replayFor).
+func (e *epoch) readUnitsAs(p []byte, off int64, commit bool) error {
+	r := e.replayFor(commit)
+	if r == nil {
 		_, err := e.ovl.ReadAt(p, off)
 		return err
 	}
@@ -313,8 +339,8 @@ func (e *epoch) readUnits(p []byte, off int64) error {
 		u := off / UnitSize
 		in := off % UnitSize
 		n := min(int64(len(p)), UnitSize-in)
-		if e.replay.Has(u) {
-			if err := e.replay.readUnit(u, in, p[:n]); err != nil {
+		if r.Has(u) {
+			if err := r.readUnit(u, in, p[:n]); err != nil {
 				return err
 			}
 		} else if _, err := e.ovl.ReadAt(p[:n], off); err != nil {

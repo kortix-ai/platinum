@@ -16,12 +16,15 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -125,25 +128,45 @@ func guestFreeTempSpace(sandboxID string) (int64, error) {
 //	host ← "OK <peer_port>\n" on success, otherwise the conn closes
 //
 // After the OK line, raw bytes flow as a normal duplex stream.
+//
+// Every try stays inside timeout: the connect and the wait for the OK line
+// are cut to what is left of it, so a caller's 3 s budget is 3 s and not a
+// 2 s CONNECT wait started at 2.9 s. A connect refused with EAGAIN is CH's
+// listen backlog full (its vsock thread is not accepting fast enough, or
+// the guest is not answering the CONNECTs ahead of it): a transient that
+// clears as that queue drains, so it is retried with a growing, jittered
+// backoff (vsockBackoff) instead of a 20 ms spin that only adds to the
+// queue of every caller dialling the same VM.
 func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, error) {
 	sockPath := filepath.Join(jailDir, "vsock.sock")
 	deadline := time.Now().Add(timeout)
 	var lastErr error
-	for time.Now().Before(deadline) {
+	tries, full := 0, 0
+	for {
+		left := time.Until(deadline)
+		if left <= 0 {
+			break
+		}
+		tries++
 		// Reset per-iteration error so a stale EOF from the previous attempt
 		// doesn't poison the success check on a later attempt — caught us once.
 		var iterErr error
-		conn, err := net.DialTimeout("unix", sockPath, 1*time.Second)
+		conn, err := net.DialTimeout("unix", sockPath, shorter(time.Second, left))
 		if err != nil {
 			lastErr = err
-			time.Sleep(20 * time.Millisecond)
+			pause := vsockRetryPause
+			if errors.Is(err, syscall.EAGAIN) {
+				full++
+				pause = vsockBackoff(full)
+			}
+			sleepUntil(deadline, pause)
 			continue
 		}
-		conn.SetDeadline(time.Now().Add(2 * time.Second))
+		conn.SetDeadline(time.Now().Add(shorter(2*time.Second, time.Until(deadline))))
 		if _, err := fmt.Fprintf(conn, "CONNECT %d\n", port); err != nil {
 			conn.Close()
 			lastErr = err
-			time.Sleep(20 * time.Millisecond)
+			sleepUntil(deadline, vsockRetryPause)
 			continue
 		}
 		hdr := make([]byte, 0, 32)
@@ -175,9 +198,44 @@ func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, 
 			iterErr = fmt.Errorf("vsock CONNECT got %q", string(hdr))
 		}
 		lastErr = iterErr
-		time.Sleep(20 * time.Millisecond)
+		sleepUntil(deadline, vsockRetryPause)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no time left to dial")
+	}
+	if full > 0 {
+		return nil, fmt.Errorf("guest vsock %s :%d unreachable after %s (%d tries, %d with the listen backlog full): %v", sockPath, port, timeout, tries, full, lastErr)
 	}
 	return nil, fmt.Errorf("guest vsock %s :%d unreachable after %s: %v", sockPath, port, timeout, lastErr)
+}
+
+// vsockRetryPause is the pause after a try that failed for any reason but a
+// full listen backlog.
+const vsockRetryPause = 20 * time.Millisecond
+
+// vsockBackoff is the pause after the n-th connect (from 1) refused with a
+// full listen backlog: 10 ms doubling to 320 ms, with up to half again of
+// jitter so the callers queued on one VM do not retry in step.
+func vsockBackoff(n int) time.Duration {
+	d := 320 * time.Millisecond
+	if n <= 5 {
+		d = 10 * time.Millisecond << (n - 1)
+	}
+	return d + time.Duration(rand.Int64N(int64(d/2)+1))
+}
+
+// sleepUntil sleeps d, or until deadline if that comes first.
+func sleepUntil(deadline time.Time, d time.Duration) {
+	if d = shorter(d, time.Until(deadline)); d > 0 {
+		time.Sleep(d)
+	}
+}
+
+func shorter(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // dialGuestForSandbox is the sandbox-scoped wrapper: looks up the jail dir

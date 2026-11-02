@@ -66,7 +66,7 @@ func (m *Mount) unsavedSince(v *stView) time.Time {
 	defer m.release(ls)
 	var oldest int64
 	consider := func(e *epoch) {
-		if e == nil || e.bm.empty() {
+		if e == nil || e.bm.empty() || m.onlyShield(e) {
 			return
 		}
 		fw := e.firstWrite.Load()
