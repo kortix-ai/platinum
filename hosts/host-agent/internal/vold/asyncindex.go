@@ -87,6 +87,8 @@ type indexQueue struct {
 	alerted map[string]time.Time
 	wake    chan struct{}
 	started sync.Once
+	// closed: the daemon is handing off (idxDrain); no job starts any more.
+	closed bool
 }
 
 func (d *Daemon) idxQ() *indexQueue {
@@ -235,6 +237,9 @@ func (d *Daemon) IndexBacklog() map[string]int {
 func (q *indexQueue) next(now time.Time) (*indexJob, []*indexJob) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.closed {
+		return nil, nil
+	}
 	var pick string
 	var at time.Time
 	for v, js := range q.jobs {
@@ -300,6 +305,23 @@ func (d *Daemon) indexWorker() {
 		case <-q.wake:
 		case <-tick.C:
 		}
+	}
+}
+
+// idxDrain stops the late-index workers taking jobs and waits until until
+// for the ones running to end. It returns how many are still running. Their
+// job files stay for the next daemon.
+func (d *Daemon) idxDrain(until time.Time) int {
+	q := d.idxQ()
+	for {
+		q.mu.Lock()
+		q.closed = true
+		n := len(q.busy)
+		q.mu.Unlock()
+		if n == 0 || !time.Now().Before(until) {
+			return n
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

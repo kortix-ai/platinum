@@ -242,15 +242,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the daemon keeps serving every other mount.
 	defer faultsAsPanics()()
 	p := strings.TrimPrefix(r.URL.Path, "/v1/")
-	recovering := s.recovering.Load()
-	if recovering && p != "version" && p != "config" && p != "handoff" {
-		writeErr(w, ErrRecovering)
+	recovering, handingOff := s.recovering.Load(), s.d.handoff.Load()
+	// A pause's thaw is still served while handing off: it only ends a
+	// freeze, and the handoff waits for every freeze to end (Shutdown).
+	thaw := handingOff && strings.HasPrefix(p, "mounts/") && strings.HasSuffix(p, "/thaw") && r.Method == http.MethodPost
+	if (recovering || handingOff) && !thaw && p != "version" && p != "config" && p != "handoff" {
+		if handingOff {
+			writeErr(w, ErrHandingOff)
+		} else {
+			writeErr(w, ErrRecovering)
+		}
 		return
 	}
 	switch {
 	case p == "version":
 		// Takes no lock: the supervisor's liveness check.
-		writeJSON(w, 200, map[string]any{"version": s.hooks.Version, "pid": os.Getpid(), "bootId": s.d.bootID, "recovering": recovering})
+		writeJSON(w, 200, map[string]any{"version": s.hooks.Version, "pid": os.Getpid(), "bootId": s.d.bootID, "recovering": recovering,
+			"handingOff": handingOff})
 	case p == "config" && r.Method == http.MethodPost:
 		var raw json.RawMessage
 		if err := decode(r, &raw); err != nil {
@@ -265,6 +273,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]any{})
 	case p == "handoff" && r.Method == http.MethodPost:
+		// Set before the reply: a version probe after it says so, and no
+		// mount call is served from here on.
+		s.d.handoff.Store(true)
 		writeJSON(w, 200, map[string]any{})
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
@@ -673,6 +684,10 @@ type DaemonStatus struct {
 	// Recovering: alive, but still bringing back its mounts; it serves no
 	// mount call yet.
 	Recovering bool `json:"recovering"`
+	// HandingOff: asked to hand off, it is settling its commits in flight
+	// and exits within vold.HandoffWait. It must be neither adopted nor
+	// joined by another daemon.
+	HandingOff bool `json:"handingOff"`
 }
 
 // Status probes the daemon: its build, pid, and whether it is still
@@ -688,7 +703,8 @@ func (c *Client) Configure(ctx context.Context, v any) error {
 	return c.do(ctx, http.MethodPost, "config", v, nil)
 }
 
-// Handoff asks the daemon to exit, leaving its devices to be recovered.
+// Handoff asks the daemon to settle its commits in flight and exit, leaving
+// its devices to be recovered (Daemon.Handoff).
 func (c *Client) Handoff(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, "handoff", nil, nil)
 }

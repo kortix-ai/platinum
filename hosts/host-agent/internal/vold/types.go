@@ -915,4 +915,7 @@ var (
 	// bringing back the mounts an earlier daemon served (Server.SetRecovering):
 	// a mount not back yet must not read as absent.
 	ErrRecovering = &CodedError{Code: "unavailable", Msg: "the volume daemon is recovering its mounts; retry shortly", Retryable: true}
+	// ErrHandingOff answers every mount call while the daemon hands its
+	// mounts to the next one (Daemon.Handoff).
+	ErrHandingOff = &CodedError{Code: "unavailable", Msg: "the volume daemon is handing off to a new one; retry shortly", Retryable: true}
 )

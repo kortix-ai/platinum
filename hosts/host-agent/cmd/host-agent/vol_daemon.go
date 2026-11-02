@@ -8,7 +8,9 @@ package main
 // keeps serving. A new agent reconnects to the running daemon over its unix
 // socket; if the daemon's build differs, the agent asks it to hand off and
 // starts the new build, which recovers every device (~100 ms of stalled IO,
-// once per deploy).
+// once per deploy). The old daemon first finishes the commits it has in
+// flight (vold.Daemon.Handoff), and holds its lock until it exits: exactly one
+// daemon serves the mounts at any time, and no commit is split between two.
 
 import (
 	"context"
@@ -222,31 +224,59 @@ func volLegacyLockPath() string   { return filepath.Join(volDataDir(), "vold.loc
 // volLockDaemon takes the daemon's locks: the runtime one, created if needed,
 // and the legacy one when it exists (never created, so a full disk cannot
 // fail it). Holding both keeps a daemon of either layout from starting next to
-// this one. The files stay open for the life of the process.
+// this one. The files stay open for the life of the process. It runs before
+// Recover: a daemon that finds a lock held exits without touching a mount, as
+// the one holding it may be mid-commit on them (Daemon.Handoff).
 func volLockDaemon() error {
 	if err := os.MkdirAll(volRunDir(), 0o700); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(volLockPath(), os.O_RDWR|os.O_CREATE, 0o600)
+	lock, err := volFlock(volLockPath(), true)
 	if err != nil {
-		return fmt.Errorf("lock: %w", err)
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fmt.Errorf("another daemon holds %s: %w", lock.Name(), err)
+		return err
 	}
 	volDaemonLocks = append(volDaemonLocks, lock)
-	legacy, err := os.OpenFile(volLegacyLockPath(), os.O_RDWR, 0)
+	// The holder's pid, for the refusal of the next daemon and for operators.
+	if err := lock.Truncate(0); err == nil {
+		_, _ = lock.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
+	}
+	legacy, err := volFlock(volLegacyLockPath(), false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("legacy lock: %w", err)
-	}
-	if err := syscall.Flock(int(legacy.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fmt.Errorf("another daemon holds %s: %w", legacy.Name(), err)
+		return err
 	}
 	volDaemonLocks = append(volDaemonLocks, legacy)
 	return nil
+}
+
+// volFlock opens path (creating it when create) and takes its exclusive
+// flock without waiting. Refused, it names the holder's pid when the file
+// has one (volLockDaemon writes it).
+func volFlock(path string, create bool) (*os.File, error) {
+	flags := os.O_RDWR
+	if create {
+		flags |= os.O_CREATE
+	}
+	f, err := os.OpenFile(path, flags, 0o600)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock %s: %w", path, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		holder := ""
+		if b, rerr := os.ReadFile(path); rerr == nil {
+			if pid := strings.TrimSpace(string(b)); pid != "" {
+				holder = " (pid " + pid + ")"
+			}
+		}
+		return nil, fmt.Errorf("another daemon%s holds %s: %w", holder, path, err)
+	}
+	return f, nil
 }
 
 // volDaemonLocks keeps the daemon's lock files open, and so locked, for the
@@ -408,8 +438,8 @@ func runVoldChild() {
 			return nil
 		},
 		Handoff: func() {
-			log.Printf("[vold] handing off to a new build; devices stay quiesced until it recovers them")
-			d.Shutdown()
+			log.Printf("[vold] handing off to a new build: settling the commits in flight; devices stay quiesced from exit until it recovers them")
+			d.Handoff()
 			cancel()
 			os.Exit(0)
 		},
@@ -422,8 +452,8 @@ func runVoldChild() {
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
 		s := <-sig
-		log.Printf("[vold] %v: exiting; devices stay quiesced until the next daemon recovers them", s)
-		d.Shutdown()
+		log.Printf("[vold] %v: settling the commits in flight, then exiting; devices stay quiesced until the next daemon recovers them", s)
+		d.Handoff()
 		os.Exit(0)
 	}()
 	// The legacy socket is best effort: it is how an older agent finds this
@@ -623,7 +653,7 @@ func startVolSupervisor(ctx context.Context) {
 				hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 				_ = c.Handoff(hctx)
 				cancel()
-				waitPidGone(pid, 30*time.Second)
+				waitPidGone(pid, vold.HandoffWait())
 				volSetClient(nil)
 				volDaemonPid.Store(0)
 				continue
@@ -725,7 +755,7 @@ func volEnsureDaemon(ctx context.Context) error {
 			hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			_ = lc.Handoff(hctx)
 			cancel()
-			waitPidGone(lpid, 30*time.Second)
+			waitPidGone(lpid, vold.HandoffWait())
 		} else if pids := voldPids(); len(pids) > 0 {
 			// A daemon runs but did not answer: one more, longer chance
 			// before it counts as wedged.
@@ -747,6 +777,15 @@ func volEnsureDaemon(ctx context.Context) error {
 		volLive.heard()
 	}
 	ver, pid := st.Version, st.Pid
+	if err == nil && st.HandingOff {
+		// Asked to hand off already (by the agent before this one, or the
+		// faulted-mount path): it is settling its commits in flight. Adopted,
+		// it would exit under this agent; joined by a new daemon, the two
+		// would serve the same mounts. It is waited out like any handoff.
+		log.Printf("[host-agent] volumes: daemon pid=%d is handing off; waiting for it to exit", pid)
+		waitPidGone(pid, vold.HandoffWait())
+		err = errVoldHandedOff
+	}
 	if err == nil && ver == want && !voldBinaryReplaced(pid) && st.Recovering {
 		// Alive, still bringing back its mounts: adopted once it is done.
 		volDaemonRecovering.Store(true)
@@ -767,7 +806,10 @@ func volEnsureDaemon(ctx context.Context) error {
 		hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		_ = c.Handoff(hctx)
 		cancel()
-		waitPidGone(pid, 30*time.Second)
+		// It finishes the commits it has in flight before it exits (up to
+		// vold.HandoffDrain). Nothing starts beside it meanwhile, and it is
+		// killed (volKillStrayDaemons) only once past vold.HandoffWait.
+		waitPidGone(pid, vold.HandoffWait())
 	}
 	if len(voldPids()) > 0 {
 		// Until another daemon answers, volume calls get the retryable
@@ -834,6 +876,9 @@ func volRestartDaemon(ctx context.Context) error {
 	volLive.answered() // a new daemon: nothing is known against it
 	return volEnsureDaemon(ctx)
 }
+
+// errVoldHandedOff: the daemon found was handing off, and was waited out.
+var errVoldHandedOff = errors.New("the volume daemon was handing off")
 
 // errVoldRecovering: the daemon answers but is still recovering the mounts
 // of the one before it. Until it is done it serves no mount call, and the

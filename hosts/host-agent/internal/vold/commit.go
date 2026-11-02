@@ -3624,6 +3624,14 @@ func (m *Mount) loop() {
 			flushWake = nil
 		case <-tick.C:
 		}
+		if m.d.handoff.Load() {
+			// The daemon is handing off (Daemon.Handoff): no commit starts
+			// any more. The next daemon commits what is left.
+			for _, w := range waiters {
+				w.done <- commitOutcome{err: ErrHandingOff}
+			}
+			return
+		}
 		now := time.Now()
 		ls := m.ls.Load()
 		pending := len(ls.frozen) > 0
