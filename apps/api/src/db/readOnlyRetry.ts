@@ -137,16 +137,20 @@ const connectBackoff = () =>
 export const HEDGE_MS = 5_000;
 export const HEDGE_MAX_IN_FLIGHT = 4;
 export const HEDGE_PER_MINUTE = 30;
+export const SILENT_CHECK_MS = 2_000;   // see recycleSilent
 export const hedgeStats = { fired: 0, won: 0, skipped: 0 };
-let hedge = { ms: HEDGE_MS, maxInFlight: HEDGE_MAX_IN_FLIGHT, perMinute: HEDGE_PER_MINUTE };
+export const silentStats = { checked: 0, recycled: 0, busy: 0, answered: 0, inconclusive: 0 };
+const HEDGE_DEFAULTS = { ms: HEDGE_MS, maxInFlight: HEDGE_MAX_IN_FLIGHT, perMinute: HEDGE_PER_MINUTE, checkMs: SILENT_CHECK_MS };
+let hedge = { ...HEDGE_DEFAULTS };
 let hedgesInFlight = 0;
 let hedgeWindow = { start: 0, count: 0 };
 /** Tests only: shorter waits and smaller caps. */
 export function _setHedgeForTests(o: Partial<typeof hedge> | null): void {
-  hedge = o ? { ...hedge, ...o } : { ms: HEDGE_MS, maxInFlight: HEDGE_MAX_IN_FLIGHT, perMinute: HEDGE_PER_MINUTE };
+  hedge = o ? { ...hedge, ...o } : { ...HEDGE_DEFAULTS };
   hedgesInFlight = 0;
   hedgeWindow = { start: 0, count: 0 };
   hedgeStats.fired = hedgeStats.won = hedgeStats.skipped = 0;
+  silentStats.checked = silentStats.recycled = silentStats.busy = silentStats.answered = silentStats.inconclusive = 0;
 }
 
 function hedgeAllowed(now: number): boolean {
@@ -156,9 +160,11 @@ function hedgeAllowed(now: number): boolean {
 
 // `pure` is asked only when the timer fires: rendering the statement's text on
 // the happy path is the cost the lazy label above exists to avoid.
-function hedged<T>(attempt: () => Promise<T>, what: StatementLabel, pure: () => boolean): Promise<T> {
+function hedged<T>(attempt: () => Promise<T>, what: StatementLabel, pure: () => boolean,
+  onStuck?: (since: number) => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const t0 = Date.now();
+    const since = performance.now();
     let settled = false;
     let second: Promise<T> | null = null;
     let firstError: unknown = undefined;
@@ -172,6 +178,8 @@ function hedged<T>(attempt: () => Promise<T>, what: StatementLabel, pure: () => 
         hedgeStats.won++;
         console.warn(`[db.hedge] ${label(what)} had no answer in ${hedge.ms}ms; the re-sent read answered after ` +
           `${Date.now() - t0}ms (fired=${hedgeStats.fired}, won=${hedgeStats.won}, skipped=${hedgeStats.skipped})`);
+        // The first send is still unanswered: its connection may be silent.
+        onStuck?.(since);
       }
       resolve(v);
     };
@@ -197,6 +205,53 @@ function hedged<T>(attempt: () => Promise<T>, what: StatementLabel, pure: () => 
       reject(e);
     });
   });
+}
+
+// SILENT CONNECTION: a hedge that wins says the first send's connection gave
+// no answer for HEDGE_MS while another answered at once. postgres.js pipelines
+// new statements onto a busy connection, so a silent one keeps collecting them,
+// more than the hedge budget can re-send (lane, 2026-11-02: 5 of 28 connections
+// silenced under 16 clients; 14 requests answered at ~5 s, 16 waited ~100 s,
+// until the packets flowed again). So the connection itself is ended, the way a
+// reset would end it: its pure reads re-run elsewhere (DROP_ATTEMPTS), what never
+// left the process re-runs (UNSENT_ATTEMPTS), and a write that may have run
+// fails now instead of after the kernel's retransmits.
+//
+// Only when it is provably not working: no byte received on it since the first
+// send, and the server reports that backend `idle` or gone. `active` is a slow
+// statement ahead of ours, never ended. No answer from the server within
+// SILENT_CHECK_MS, any other state, or a byte arriving meanwhile: left alone.
+const recycling = new WeakSet<object>();
+
+export async function recycleSilent(client: any, q: any, since: number): Promise<void> {
+  const conn = q?.ptConnection;
+  const pid = q?.state?.pid;
+  if (!conn || typeof conn.destroySilent !== 'function' || typeof pid !== 'number') return;
+  if (conn.lastData >= since || recycling.has(conn)) return;
+  recycling.add(conn);
+  silentStats.checked++;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const rows: any = await Promise.race([
+      client.unsafe('select state from pg_stat_activity where pid = $1', [pid]),
+      new Promise((r) => { timer = setTimeout(() => r(null), hedge.checkMs); (timer as any).unref?.(); }),
+    ]);
+    if (rows === null) { silentStats.inconclusive++; return; }
+    const state = rows[0]?.state;   // no row: the backend is gone
+    if (state !== undefined && state !== 'idle') { silentStats.busy++; return; }
+    if (conn.lastData >= since) { silentStats.answered++; return; }
+    if (conn.destroySilent()) {
+      silentStats.recycled++;
+      console.warn(`[db.silent] backend ${pid} is ${state ?? 'gone'} on the server, and its connection here received ` +
+        `nothing for ${Math.round(performance.now() - since)}ms: closed, its statements re-run or failed ` +
+        `(checked=${silentStats.checked}, recycled=${silentStats.recycled})`);
+    }
+  } catch {
+    silentStats.inconclusive++;
+  } finally {
+    clearTimeout(timer);
+    recycling.delete(conn);
+  }
 }
 
 // A statement whose re-run changes nothing. Locking reads, sequence calls,
@@ -386,7 +441,8 @@ class RetryingQuery extends Promise<any> {
   finally(...a: any[]) { this.start?.(); return super.finally(...(a as [any])); }
 }
 
-function retryingQuery(make: () => any, what: StatementLabel, text?: () => string): any {
+function retryingQuery(make: () => any, what: StatementLabel, text?: () => string,
+  recycle?: (q: any, since: number) => void): any {
   const chain: string[] = [];
   const build = () => chain.reduce((q: any, m) => q[m](), make());
   let live: any;
@@ -399,8 +455,16 @@ function retryingQuery(make: () => any, what: StatementLabel, text?: () => strin
     if (started) return;
     started = true;
     const pure = text && (() => isPureRead(text()));
-    const attempt = () => retrying(() => build(), what, pure);
-    (pure ? hedged(attempt, what, pure) : attempt()).then(resolve, reject);
+    // The first send's query object: its connection is the suspect when a
+    // hedge wins (recycleSilent).
+    let first: any;
+    let sends = 0;
+    const attempt = () => {
+      const mine = sends++;
+      return retrying(() => { const x = build(); if (mine === 0) first = x; return x; }, what, pure);
+    };
+    const onStuck = recycle && ((since: number) => recycle(first, since));
+    (pure ? hedged(attempt, what, pure, onStuck) : attempt()).then(resolve, reject);
   };
   for (const m of REPLAYABLE) q[m] = () => (chain.push(m), q);
   for (const m of STREAMING) q[m] = (...a: any[]) => (live ??= build())[m](...a);
@@ -465,6 +529,7 @@ function watchFirstStatement(tx: any, onReadOnly: () => void): any {
  * does that today.
  */
 export function withReadOnlyRetry<T extends Sql<any>>(client: T): T {
+  const recycle = (q: any, since: number) => { void recycleSilent(client, q, since); };
   return new Proxy(client, {
     // sql`...` — tagged template only. sql('ident') and sql({...}) build
     // Identifier/Builder FRAGMENTS that get embedded into a parent query and are
@@ -479,12 +544,13 @@ export function withReadOnlyRetry<T extends Sql<any>>(client: T): T {
         () => Reflect.apply(target as any, thisArg, args),
         () => brief((strings as any).raw.join('?')),
         () => (strings as any).raw.join(' '),
+        recycle,
       );
     },
     get(target, prop, recv) {
       if (prop === 'unsafe') {
         return (...args: any[]) =>
-          retryingQuery(() => (target as any).unsafe(...args), () => brief(String(args[0] ?? '')), () => String(args[0] ?? ''));
+          retryingQuery(() => (target as any).unsafe(...args), () => brief(String(args[0] ?? '')), () => String(args[0] ?? ''), recycle);
       }
       if (prop === 'begin') {
         return (...args: any[]) => {
