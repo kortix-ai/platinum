@@ -251,7 +251,7 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	_, lfErr := fs.Stat(volimg.LostFound)
 	res = vold.IndexResult{Adopted: adopted, Removed: removed, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
-	if base != nil && len(r.Adopt) > 0 {
+	if base != nil && (len(r.Adopt) > 0 || r.Drive) {
 		res.ForeignOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt)
 	}
 	res.Unchanged = base != nil && len(ops) == 0 && len(removed) == 0
@@ -476,13 +476,15 @@ func volAdoptMatches(e *volimg.Entry, a vold.AdoptEntry) bool {
 // link count (its children moved). Anything else, or no changes, is false.
 //
 // A delta of directories alone qualifies too: a sync or a change-log batch
-// stages its copies beside their paths before it renames them in, so a
-// commit taken in between holds only the folders those temp files moved
-// (the temp files themselves are never indexed), or only the folders a batch
-// made ahead of its files. Merged, such a commit changes nothing at head (a
-// drive merge skips a folder whose times alone moved and every adopted
-// one), yet as a queued job it held up the mount's next foreign-only commit
-// behind it, and so on for every copy the mount received.
+// stages its copies beside their paths before it records and renames them,
+// so a commit taken in between holds only the folders those temp files
+// moved (the temp files themselves are never indexed), or only the folders
+// a batch made ahead of its files. Merged, such a commit changes nothing at
+// head (a drive merge skips a folder whose times alone moved and every
+// adopted one), yet as a queued job it held up the mount's next foreign-only
+// commit behind it, and so on for every copy the mount received. With no
+// copy recorded yet the caller asks only for a drive mount (IndexReq.Drive):
+// a git-mode merge can still bring such a folder back where head removed it.
 func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, adopt []vold.AdoptEntry) bool {
 	own := volimg.VidOf(commitID)
 	gone := map[string]bool{}

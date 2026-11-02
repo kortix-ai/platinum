@@ -1851,7 +1851,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 				var berr error
 				idx, berr = m.d.cfg.Index.Build(hctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
 					Base: st.BaseRef, Image: view{ls: pin, br: commitReader{m}}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
-					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked && !packed})
+					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked && !packed, Drive: st.Drive})
 				return berr
 			})
 			if err != nil {

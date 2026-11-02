@@ -620,6 +620,12 @@ type IndexReq struct {
 	DriveLog bool
 	// Files asks for IndexResult.Files (a format 2 commit).
 	Files bool
+	// Drive: the mount is a read/write mount of a drive-mode volume
+	// (Mount.Drive), whose merge never applies a folder whose times alone
+	// moved: IndexResult.ForeignOnly is decided for it even with no copy
+	// recorded (a sync or a change-log batch stages its copies before it
+	// records them).
+	Drive bool
 }
 
 // AdoptEntry is a file a drive-mode sync wrote into the guest as a copy of

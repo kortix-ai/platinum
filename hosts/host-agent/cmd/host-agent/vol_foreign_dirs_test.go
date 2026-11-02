@@ -14,13 +14,15 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
-// A commit taken while a sync or a change-log batch has its copies staged
-// beside their paths (the temp files are never indexed) or has made only the
-// folders so far holds nothing but folders: their times moved, or they are
-// the batch's own adopted folders. It is foreign-only, so the control plane
-// settles it instead of queueing a merge, and the mount's next foreign-only
-// commit is not held behind that merge. A file, a folder or a removal of the
-// guest's own in the same commit still makes it the mount's change.
+// A drive mount's commit taken while a sync or a change-log batch has its
+// copies staged beside their paths (the temp files are never indexed, and
+// may not be recorded yet) or has made only the folders so far holds nothing
+// but folders: their times moved, or they are the batch's own adopted
+// folders. It is foreign-only, so the control plane settles it instead of
+// queueing a merge, and the mount's next foreign-only commit is not held
+// behind that merge. A file, a folder, a removal or a chmod of the guest's
+// own in the same commit still makes it the mount's change, and a git-mode
+// mount's folder times are left to its merge as before.
 func TestVolForeignOnlyFoldersAlone(t *testing.T) {
 	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
 	if helper == "" {
@@ -37,9 +39,13 @@ func TestVolForeignOnlyFoldersAlone(t *testing.T) {
 		// guest is what the guest itself changes besides the staged copy.
 		guest       func(fs *volimg.Volfs, f *os.File) error
 		madeFolder  bool // a sync made folder n (adopted by its inode)
+		unrecorded  bool // the copy is staged, not recorded yet
+		git         bool // a git-mode mount (IndexReq.Drive false)
 		wantForeign bool
 	}{
 		{name: "staged copy only", wantForeign: true},
+		{name: "staged copy not recorded yet", unrecorded: true, wantForeign: true},
+		{name: "git mode, a folder's times alone", unrecorded: true, git: true},
 		{name: "staged copy and a folder the sync made", madeFolder: true, wantForeign: true},
 		{name: "guest file beside it", guest: func(fs *volimg.Volfs, f *os.File) error {
 			return volTestCreate(fs, f, "d/mine", 'm', t0+5e9)
@@ -137,7 +143,10 @@ func TestVolForeignOnlyFoldersAlone(t *testing.T) {
 					dirty = append(dirty, vold.Extent{Off: int64(off), Len: 4096})
 				}
 			}
-			r2, err := x.Build(ctx, vold.IndexReq{Org: org, VolumeID: vol, CommitID: c2, Base: ref1, Image: cmView{f}, Dirty: dirty, Helper: helper, Adopt: adopt})
+			if tc.unrecorded {
+				adopt = nil
+			}
+			r2, err := x.Build(ctx, vold.IndexReq{Org: org, VolumeID: vol, CommitID: c2, Base: ref1, Image: cmView{f}, Dirty: dirty, Helper: helper, Adopt: adopt, Drive: !tc.git})
 			if err != nil {
 				t.Fatal(err)
 			}
