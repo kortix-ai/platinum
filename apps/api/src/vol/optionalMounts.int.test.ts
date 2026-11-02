@@ -419,19 +419,22 @@ dbTest('a locked volume: an optional mount is held within seconds, the create is
   expect(res.status, await res.clone().text()).toBe(201);
   expect(performance.now() - t0).toBeLessThan(5_000);
   const body = await res.json() as any;
-  expect(body.volume_mounts.find((m: any) => m.mount_path === '/stuck')).toMatchObject({ required: false, state: 'pending' });
+  expect(body.volume_mounts.find((m: any) => m.mount_path === '/stuck')).toMatchObject({ required: false, state: 'pending', code: 'volume_locked' });
   expect(body.volume_mounts.find((m: any) => m.mount_path === '/data')).toBeTruthy();
   expect((await bootMounts(body.id)).map((m) => m.mountPath)).toEqual(['/data']);
 });
 
-dbTest('a locked volume: a required mount fails fast with 503 volume_busy and creates nothing', async () => {
+dbTest('a locked volume: a required mount fails fast with 503 volume_locked and creates nothing', async () => {
   const stuck = await volume();
   const before = await sandboxCount();
   const t0 = performance.now();
   const res = await holdingLock(stuck.volId, () => quiet(() => create({ '/stuck': { volume: stuck.name } })));
   expect(performance.now() - t0).toBeLessThan(5_000);
   expect(res.status, await res.clone().text()).toBe(503);
-  expect((await res.json() as any).code).toBe('volume_busy');
+  const lockedBody = await res.json() as any;
+  expect(lockedBody.code).toBe('volume_locked');
+  expect(res.headers.get('retry-after')).toBe('2');
+  expect(JSON.stringify(lockedBody)).not.toMatch(/pid|canceling statement/);
   expect(await sandboxCount()).toBe(before);
 });
 
@@ -444,4 +447,41 @@ dbTest('a failed volume read after the create commits is not a 500', async () =>
     expect(res.status, await res.clone().text()).toBe(201);
     expect((await res.json() as any).mounts_unavailable).toBe(true);
   } finally { spy.mockRestore(); }
+});
+
+dbTest('three optional mounts of one locked volume cost one timeout, not three', async () => {
+  const stuck = await volume();
+  const t0 = performance.now();
+  const res = await holdingLock(stuck.volId, () => quiet(() => create({
+    '/a': { volume: stuck.name, required: false }, '/b': { volume: stuck.name, required: false }, '/c': { volume: stuck.name, required: false },
+  })));
+  expect(res.status, await res.clone().text()).toBe(201);
+  expect(performance.now() - t0).toBeLessThan(3_500);
+  const body = await res.json() as any;
+  expect(body.volume_mounts.map((m: any) => m.code)).toEqual(['volume_locked', 'volume_locked', 'volume_locked']);
+});
+
+dbTest('the private-mount cap is decided over the whole set: a node request that falls back is parked, never a required mount', async () => {
+  await pg`UPDATE sandboxes SET state = 'running', host_id = ${HOST} WHERE org_id = ${ORG} AND state IN ('provisioning', 'starting')`;
+  const vols = [] as Array<{ name: string }>;
+  for (let i = 0; i < 9; i++) vols.push(await volume());
+  const spec: Record<string, unknown> = { '/opt': { volume: vols[0]!.name, share: 'node', required: false } };
+  for (let i = 0; i < 8; i++) spec[`/r${i}`] = { volume: vols[i + 1]!.name };
+  const res = await create(spec);
+  expect(res.status, await res.clone().text()).toBe(201);
+  const body = await res.json() as any;
+  const by = (p: string) => body.volume_mounts.find((m: any) => m.mount_path === p);
+  expect(by('/opt').state).toBe('parked');
+  for (let i = 0; i < 8; i++) expect(by(`/r${i}`).state).not.toBe('parked');
+});
+
+dbTest('two creates taking the same volumes in opposite order do not deadlock', async () => {
+  await pg`UPDATE sandboxes SET state = 'running', host_id = ${HOST} WHERE org_id = ${ORG} AND state IN ('provisioning', 'starting')`;
+  const a = await volume(), b = await volume();
+  const rs = await Promise.all([
+    create({ '/a': { volume: a.name }, '/b': { volume: b.name, required: false } }),
+    create({ '/b': { volume: b.name }, '/a': { volume: a.name, required: false } }),
+  ].map((p) => quiet(() => p)));
+  for (const r of rs) expect([201, 409]).toContain(r.status);
+  for (const r of rs) expect((await r.clone().json() as any).code).not.toBe('volume_locked');
 });
