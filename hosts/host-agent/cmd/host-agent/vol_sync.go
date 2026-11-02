@@ -203,6 +203,11 @@ func volSyncDeferred(err error) (deferred string, again bool) {
 		// shows next. A mount that is still live afterwards (a refused
 		// detach) is behind, so this host tries again itself.
 		return "yielded", true
+	case errors.Is(err, errVolHeadDerivingQueued):
+		// Nothing newer than the mount to apply until the head's sub_path
+		// image is derived, and the CP sends a sync once it is (and the
+		// minute reconcile backs that up): no retry of this host's own.
+		return "deriving", false
 	case errors.Is(err, errVolHeadDeriving):
 		// The CP was still deriving the sub_path image of head past the head
 		// read's own wait. Head will not move for it, so the host tries again
@@ -622,11 +627,18 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if try == volSyncSettleTries {
 			wait = volSyncHeldWait
 		}
-		hr, err = (volCP{}).AwaitSettledHead(wctx, mountID, wait)
+		// From M: a sub_path mount's head read is never held while the
+		// head's image is derived. It is answered with the head's image, an
+		// earlier head's that contains M, or, when the folder has no image
+		// newer than M yet, after waiting a few seconds at most for the
+		// derivation in flight (a delta: it lands well within that). The
+		// commits stay held meanwhile; a writer's sync waits for that one
+		// derivation instead of ending empty and committing again.
+		hr, err = (volCP{}).AwaitSettledHead(wctx, mountID, m.CommitID, wait)
 		if yielded() {
 			return nil, errVolSyncYielded
 		}
-		if err == nil && hr.Head.ImageSha == "" {
+		if err == nil && hr.Head.ImageSha == "" && !hr.Deriving {
 			err = errors.New("no head image")
 		}
 		if serr := volSyncStalled(err); serr != nil {
@@ -636,6 +648,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, fmt.Errorf("sync: head: %w", err)
 		}
 		if !hr.Unsettled {
+			if hr.Deriving {
+				return nil, errVolHeadDerivingQueued
+			}
 			break
 		}
 		if try == volSyncSettleTries {
@@ -643,7 +658,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, errVolSyncUnsettled
 		}
 		unhold()
-		if _, err := (volCP{}).AwaitSettledHead(wctx, mountID, 20*time.Second); err != nil {
+		if _, err := (volCP{}).AwaitSettledHead(wctx, mountID, m.CommitID, 20*time.Second); err != nil {
 			if yielded() {
 				return nil, errVolSyncYielded
 			}
@@ -668,6 +683,13 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	defer sh.release()
 	h := hr.Head
 	out := map[string]any{"mountedCommitId": h.CommitID, "applied": 0, "conflicts": 0}
+	if hr.Behind {
+		// The head's own image is still being derived: this sync catches the
+		// mount up to an earlier head's, and the control plane sends the next
+		// one once the head's is there.
+		out["headCommitId"] = hr.HeadCommitID
+		log.Printf("[host-agent] %s: volume.sync %s: head %s is still being derived; syncing to %s meanwhile", sandboxID, mountID, hr.HeadCommitID, h.CommitID)
+	}
 	if h.CommitID == m.CommitID || h.IndexSha == m.IndexSha {
 		return out, nil
 	}
@@ -690,7 +712,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	steps.mark("diff")
 	// Paths the drive change log brought further than head has yet.
-	changes, logHeld := volLogHoldBack(mountID, changes, time.Now())
+	changes, logHeld := volLogHoldBack(mountID, changes, volLogHoldClock(time.Now(), hr.Behind))
 	changes = volDropDirTimes(changes)
 	changes = volSyncIgnored(ctx, sandboxID, mi, gw, hIdx, h, changes)
 	if len(changes) == 0 && logHeld == 0 {
@@ -1267,17 +1289,26 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	} else {
 		mi = cur
 	}
-	hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
-	if err == nil && hr.Head.ImageSha == "" {
+	shown := mi.Mounted
+	if shown.ImageSha == "" {
+		shown = mi.BaseRef
+	}
+	// A view with no catch-up part way names what it shows (volSync's M):
+	// its head read is never held while the folder's image is derived.
+	from := ""
+	if len(mi.Toward) == 0 {
+		from = shown.CommitID
+	}
+	hr, err := (volCP{}).AwaitHeadFrom(ctx, mountID, from, 0)
+	if err == nil && hr.Deriving {
+		err = errVolHeadDerivingQueued
+	} else if err == nil && hr.Head.ImageSha == "" {
 		err = errors.New("no head image")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("sync: head: %w", err)
 	}
-	h, shown := hr.Head, mi.Mounted
-	if shown.ImageSha == "" {
-		shown = mi.BaseRef
-	}
+	h := hr.Head
 	steps.mark("head")
 	report := func() {
 		volReport(sandboxID, mountID, vold.MountReport{State: "mounted", Generation: mi.Generation, MountedCommitID: shown.CommitID,
@@ -1327,7 +1358,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	// (volLogHoldBack); the paths it holds back, and every other one the log
 	// recorded, are brought to head once head has them (volViewOwed).
 	defer volFileGate(mountID)()
-	now := time.Now()
+	now := volLogHoldClock(time.Now(), hr.Behind)
 	owed, settled, waiting, err := volViewOwed(ctx, mountID, hIdx, changes, now)
 	if err != nil {
 		return nil, fmt.Errorf("sync: log records: %w", err)

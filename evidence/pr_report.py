@@ -254,6 +254,50 @@ def chart(title, labels, bars, line=None, y="", colors="#f4a261, #af8de8"):
     return "\n".join(out)
 
 
+# Units that name a state, not an amount: 503 -> 200 is a table row, not a bar.
+NOT_AMOUNTS = {"http status", "status", "state", "bool", "boolean", "verdict"}
+
+
+def effect_chart(doc):
+    """The feature's own effect: its metrics measured before AND after, in their most common
+    unit (bars after, line before, as the gate panel draws candidate against reference)."""
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    by = {}
+    for m in doc.get("metrics") or []:
+        if isinstance(m, dict) and num(m.get("before")) and num(m.get("after")) and str(m.get("unit", "")).lower() not in NOT_AMOUNTS:
+            by.setdefault(str(m.get("unit") or ""), []).append(m)
+    if not by:
+        return ""
+    unit, group = max(by.items(), key=lambda kv: len(kv[1]))   # a tie keeps the first unit seen
+    feature = doc.get("feature") or "this change"
+    # One metric per unit: one bar says little. Every pair then draws as after relative to its
+    # own before (the line is 100 %), so different units share one axis.
+    rel = [m for g in by.values() for m in g if m["before"] != 0]
+    if len(group) < 2 and len(rel) >= 2:
+        rel = rel[:6]
+        pct = [round(100 * m["after"] / m["before"], 1) for m in rel]
+        top = max(pct)
+        capped = top > RELATIVE_CAP
+        return chart(f"Effect: {feature}, after as % of before (line 100 %{f', bars capped at {RELATIVE_CAP} %' if capped else ''})",
+                     [_words(m.get("name"), 24) for m in rel], [min(v, RELATIVE_CAP) for v in pct], [100] * len(rel), y="% of before")
+    group = group[:6]
+    return chart(f"Effect: {feature} in {unit} (bars after, line before)",
+                 [_words(m.get("name"), 24) for m in group], [m["after"] for m in group], [m["before"] for m in group], y=unit)
+
+
+# A 30x change would flatten every other bar; the table below the panel keeps the exact numbers.
+RELATIVE_CAP = 400
+
+
+def _words(s, limit):
+    """An axis label: whole words up to `limit` characters."""
+    s = " ".join(str(s).split())
+    if len(s) <= limit:
+        return s
+    cut = s[:limit].rsplit(" ", 1)[0] if " " in s[:limit] else s[: limit - 1]
+    return cut.rstrip(",;:") + "…"
+
+
 def _short(job_name):
     return re.sub(r"^go \(hosts/(.*)\)$", r"go \1", job_name)
 
@@ -350,6 +394,7 @@ def render(pr, run, jobs, evidence, generated=None):
     counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
     charts = [chart(f"Tests per CI job ({_n(tt['pass'])} pass, {_n(tt['fail'])} fail)", [_short(j["name"]) for j in counted],
                     [(j["tests"] or {}).get("pass", 0) for j in counted], y="tests")]
+    charts += [effect_chart(d) for _, d, _ in docs]
     for g in gates:
         lat = g.get("latency_p50_ms") or {}
         charts.append(chart("Pre-prod gate latency p50 ms (bars candidate, line reference)", [k.replace("client.", "").replace("boot.", "") for k in lat],

@@ -477,6 +477,14 @@ type HeadResp struct {
 	// Unsettled (settled heads only): a merge of the mount's own commits was
 	// still waiting when the wait ran out, so head may not contain them.
 	Unsettled bool `json:"unsettled,omitempty"`
+	// A sub_path mount's sync that named the commit its mount shows (from):
+	// Behind, Head is the folder's image at an earlier head (HeadCommitID is
+	// the head) that already contains the mount's commits; Deriving, there is
+	// no newer image of the folder yet (Head is empty). Either way the control
+	// plane sends the mount another sync once the head's image is derived.
+	Behind       bool   `json:"behind,omitempty"`
+	Deriving     bool   `json:"deriving,omitempty"`
+	HeadCommitID string `json:"headCommitId,omitempty"`
 }
 
 type MountReport struct {

@@ -169,6 +169,21 @@ export async function scheduleMountSync(mountId: string): Promise<number> {
   }
 }
 
+/**
+ * The drive mounts of one folder, once an image of it was derived: those
+ * that caught up to an earlier image while it was derived, or were told it
+ * still was (mounts.ts syncSubimage), are synced again now rather than
+ * retrying on their own. Never throws.
+ */
+export async function scheduleFolderSync(volumeId: string, subPath: string): Promise<number> {
+  try {
+    return await enqueueStale(sql`m.volume_id = ${volumeId} AND m.sub_path = ${subPath}`);
+  } catch (e: any) {
+    console.warn(`[vol] drive sync for ${volumeId} /${subPath}: ${e?.message ?? e}`);
+    return 0;
+  }
+}
+
 /** A sandbox's drive mounts, once it is running. Never throws. */
 export async function scheduleSandboxSync(sandboxId: string): Promise<number> {
   try {
