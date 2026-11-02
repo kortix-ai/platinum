@@ -42,6 +42,25 @@
       "n": 1,
       "where": "local",
       "source": "bun test src/api/sandboxes.start-capacity-relocate.int.test.ts on the old guard (privateMountCount) and on this commit"
+    },
+    {
+      "name": "lane e2e: /start of a stopped box with a parked drive mount whose host is full",
+      "unit": "HTTP status",
+      "before": 503,
+      "after": 200,
+      "n": 1,
+      "where": "lane",
+      "window": "2026-11-02T17:29Z/2026-11-02T17:37Z",
+      "source": "research_notes/autoeng-loop/preprod/relocate_e2e.py under lane-run on the bench CP: lane at e5419d1af (before) and at ada105eba (after); hosts.cpu_total=1 on the box's host"
+    },
+    {
+      "name": "lane e2e: relocated start time (802 ms) with drive file, 64 MiB RAM file and process all intact",
+      "unit": "ms",
+      "after": 802,
+      "n": 1,
+      "where": "lane",
+      "window": "2026-11-02T17:37Z",
+      "source": "relocate_e2e.py: sha256 of /data/proof.bin and /dev/shm/proof before the stop and after the start, kill -0 on the setsid'd pid"
     }
   ],
   "tests": [
@@ -137,13 +156,16 @@
       },
       "detail": "213/214 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against 813eb6c16093-20261102T142631Z",
       "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh b7232701623642eac11e1a4675d27f4bc48b1402 (bench CP: /var/lib/giga/preprod/b72327016236-20261102T160430Z/metrics.json)"
+    },
+    {
+      "kind": "bench",
+      "commit": "ada105ebaae2f25994ce70386e3f7344bb5e9a02",
+      "result": "pass",
+      "detail": "lane e2e: relocated host 4FQB9F to RVZ63W in 802 ms; drive file sha 6f6610af, 64 MiB RAM sha 4de71b76 and pid 238 intact; the same lane on e5419d1af answered 503 capacity",
+      "source": "bench CP /root/relocate-after.json and /root/relocate-before.json (relocate_e2e.py)"
     }
   ],
   "not_measured": [
-    {
-      "what": "a lane run that fills a host and starts a box with a parked private mount",
-      "why": "the gate proves no regression across 214 checks; the full-host case itself is only covered by the integration test"
-    },
     {
       "what": "prod start-capacity 503s after the change",
       "why": "needs review by the vold owner, merge and promotion; then count 'has no room' against 'source host full' per day"
