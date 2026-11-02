@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/binary"
 	"math/bits"
+	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -280,17 +283,88 @@ func TestChunkedClaimGateRegisterResumes(t *testing.T) {
 }
 
 // A catalog too slow to keep up with the registrations never slows the
-// planner: what the queue cannot hold is dropped.
+// planner: what the queue cannot hold is dropped. The registrar's claims
+// are held until every batch is planned, so a register that waited on the
+// queue would never return; the planner's own claims answer at once.
 func TestChunkedClaimGateRegisterNeverBlocks(t *testing.T) {
-	cat := &fakeCatalog{delay: 20 * time.Millisecond}
+	cat := &heldRegistrar{release: make(chan struct{})}
 	s := newSynthWrite(cat, 4<<30, synthAvgChunk, nil)
-	t0 := time.Now()
-	s.run(t)
-	full := (claimGateWindow+s.perBat-1)/s.perBat*claimsPerBatch(s.perBat) + s.batches/claimGapMin + 1
-	// The planner's claims, and at most the queue's registrations drained
-	// at the end, each 20 ms; far less than a claim of every batch.
-	limit := time.Duration(full+(registerQueue+1)*claimsPerBatch(s.perBat)) * 20 * time.Millisecond * 3
-	if d := time.Since(t0); d > limit || cat.asked >= s.n {
-		t.Fatalf("write took %s (limit %s), asked about %d of %d chunks", d, limit, cat.asked, s.n)
+	planned := make(chan struct{})
+	go func() {
+		defer close(planned)
+		for idx := 0; idx < s.n; {
+			for k := 0; k < s.perBat && idx < s.n; k++ {
+				raw := make([]byte, 8)
+				binary.LittleEndian.PutUint64(raw, uint64(idx))
+				s.cw.batch = append(s.cw.batch, batchChunk{idx: idx, sha: Sum(raw), raw: raw})
+				idx++
+			}
+			if err := s.cw.flushBatch(); err != nil {
+				t.Error(err)
+				return
+			}
+			s.batches++
+		}
+	}()
+	select {
+	case <-planned:
+	case <-time.After(2 * time.Minute):
+		close(cat.release)
+		t.Fatal("the planner waited on registrations the catalog held")
 	}
+	// Held: the registrar is in at most one claim, and its queue is full.
+	held, regs := cat.counts()
+	if held > 1 || regs > 0 {
+		t.Fatalf("%d registrar claims entered, %d answered, while held", held, regs)
+	}
+	if s.cw.regCh == nil || len(s.cw.regCh) > registerQueue {
+		t.Fatalf("register queue: %v", s.cw.regCh)
+	}
+	close(cat.release)
+	s.cw.stopRegister()
+	s.cw.finishPack()
+	s.cw.uploads.Wait()
+	s.cw.closeReports()
+	s.cw.reporters.Wait()
+	if err := s.cw.upErrNow(); err != nil {
+		t.Fatal(err)
+	}
+	// Only what the queue held, and the claim in flight, were registered.
+	_, regs = cat.counts()
+	if max := (registerQueue + 1) * claimsPerBatch(s.perBat); regs > max {
+		t.Fatalf("%d registrar claims after the release, want <= %d (the rest dropped)", regs, max)
+	}
+	if cat.asked >= s.n {
+		t.Fatalf("asked about %d of %d chunks: nothing was dropped", cat.asked, s.n)
+	}
+}
+
+// heldRegistrar answers the planner's claims at once and holds every claim
+// the registrar goroutine makes until release is closed.
+type heldRegistrar struct {
+	fakeCatalog
+	release chan struct{}
+
+	hmu           sync.Mutex
+	entered, regs int
+}
+
+func (c *heldRegistrar) Claim(ctx context.Context, org, vol, upload string, chunks []CatalogChunk, gone []SHA) ([]CatalogEntry, error) {
+	buf := make([]byte, 64<<10)
+	if strings.Contains(string(buf[:runtime.Stack(buf, false)]), ").registrar(") {
+		c.hmu.Lock()
+		c.entered++
+		c.hmu.Unlock()
+		<-c.release
+		c.hmu.Lock()
+		c.regs++
+		c.hmu.Unlock()
+	}
+	return c.fakeCatalog.Claim(ctx, org, vol, upload, chunks, gone)
+}
+
+func (c *heldRegistrar) counts() (entered, regs int) {
+	c.hmu.Lock()
+	defer c.hmu.Unlock()
+	return c.entered, c.regs
 }
