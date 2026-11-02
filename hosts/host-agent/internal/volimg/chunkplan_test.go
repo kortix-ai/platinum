@@ -263,7 +263,7 @@ func (c *synthCommit) commit(s *synthImage, dirty map[int64]bool, changed []*syn
 	base := c.shas
 	res, err := WriteChunked(ctx, ChunkedWrite{
 		Org: c.org, VolumeID: "vol", Upload: fmt.Sprintf("vc_%d_%p", c.n, c), Store: c.st, Catalog: c.cat, Shas: newShas,
-		PendingWait: 2 * time.Second, Logf: c.t.Logf, Reported: c.reported,
+		PendingWait: 2 * time.Second, Logf: testLogf(c.t), Reported: c.reported,
 		Plan: ChunkPlanIn{
 			Blocks: plan, CDC: c.cdc,
 			Read:  func(off int64, p []byte) error { copy(p, s.img[off:]); return nil },
