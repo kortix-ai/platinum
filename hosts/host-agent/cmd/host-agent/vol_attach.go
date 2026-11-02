@@ -1006,7 +1006,7 @@ func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg st
 	if h == nil {
 		return nil, "", false
 	}
-	res, err := h(ctx, c.Payload)
+	res, err := h(context.WithValue(ctx, volCommandIDKey{}, c.ID), c.Payload)
 	if err != nil {
 		var ce *vold.CodedError
 		if errors.As(err, &ce) {
@@ -1455,6 +1455,14 @@ func volCmdStatus(ctx context.Context, payload json.RawMessage) (any, error) {
 	return out, nil
 }
 
+// volCommandIDKey carries the id of the volume.* command a handler runs.
+type volCommandIDKey struct{}
+
+func volCommandID(ctx context.Context) string {
+	id, _ := ctx.Value(volCommandIDKey{}).(string)
+	return id
+}
+
 func volCmdCommit(ctx context.Context, payload json.RawMessage) (any, error) {
 	var p struct {
 		SandboxID string `json:"sandboxId"`
@@ -1481,11 +1489,14 @@ func volCmdCommit(ctx context.Context, payload json.RawMessage) (any, error) {
 	if p.Reason == "" {
 		p.Reason = "api"
 	}
-	res, err := c.Commit(ctx, p.MountID, mi.Generation, vold.CommitOpts{Reason: p.Reason, WaitMerge: true})
+	// The command id goes with the commit: one that lands on the head is
+	// finished by the control plane at its head CAS, with this result, and
+	// the completion that follows is a duplicate it acknowledges.
+	res, err := c.Commit(ctx, p.MountID, mi.Generation, vold.CommitOpts{Reason: p.Reason, WaitMerge: true, CommandID: volCommandID(ctx)})
 	if err != nil {
 		return nil, err
 	}
-	res.Ref, res.HeadRef = nil, nil
+	res.Ref, res.HeadRef, res.Finished = nil, nil, nil
 	return res, nil
 }
 

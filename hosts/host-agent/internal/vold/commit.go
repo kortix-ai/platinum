@@ -35,6 +35,24 @@ type CommitOpts struct {
 	// Unmounted takes the epoch without the guest: its filesystem is
 	// cleanly unmounted, so the image needs neither a freeze nor a replay.
 	Unmounted bool
+	// CommandID is the volume.commit host command this commit answers. A
+	// commit that lands on the head has the control plane finish it with
+	// the result returned here (CommitReq.Command, CommitResult.Finished).
+	CommandID string
+	// commandIDs: the CommandIDs of the waiters one try answers (commitLoop).
+	commandIDs []string
+}
+
+// commandIDsMax is the most commands one submit names (the control plane
+// takes up to 16).
+const commandIDsMax = 16
+
+// commitFinish is what the fresh epoch of a try sends for the commands it
+// answers (CommitReq.Command): their ids, and when the try began (the
+// result's DurationMs, as runCommit measures it).
+type commitFinish struct {
+	ids []string
+	t0  time.Time
 }
 
 // CloseOpts controls Close.
@@ -96,6 +114,12 @@ func (m *Mount) Commit(ctx context.Context, g Guest, o CommitOpts) (CommitResult
 		return CommitResult{}, ctx.Err()
 	}
 	release()
+	if r.err == nil && o.CommandID != "" && slices.Contains(r.res.Finished, o.CommandID) {
+		// The control plane recorded this result as the command's at the
+		// head CAS: a fast-forward, so nothing of this mount's was queued
+		// up to it, and that is the answer.
+		return r.res, nil
+	}
 	if r.err != nil || !o.WaitMerge || (r.res.Outcome != "queued" && len(m.pendingJobs()) == 0) {
 		return r.res, r.err
 	}
@@ -753,9 +777,15 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		e.pause = pause
 		return m.drainFrozen(ctx)
 	}
+	// The epoch taken now is this try's answer to its waiters: its commit
+	// can end their commands at the head CAS (commitFinish).
+	var fin *commitFinish
+	if len(o.commandIDs) > 0 {
+		fin = &commitFinish{ids: o.commandIDs, t0: t0}
+	}
 	if e != nil {
 		e.pause = pause
-		if res, err = m.commitEpoch(ctx, e); err != nil {
+		if res, err = m.commitEpochFinish(ctx, e, fin); err != nil {
 			return res, err
 		}
 	} else if cut := m.cleanCut.Load(); m.carrierWanted(cut) {
@@ -763,7 +793,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		// synced is still unsettled: a commit of the base alone carries
 		// its removal (or settles it, when the guest still has it).
 		e = &epoch{id: -1, bm: &epochBitmap{}, commitID: NewID("vc"), cut: cut, carrier: true}
-		if res, err = m.commitEpoch(ctx, e); err != nil {
+		if res, err = m.commitEpochFinish(ctx, e, fin); err != nil {
 			return res, err
 		}
 	}
@@ -772,7 +802,8 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	// may have queued one moments ago (or before a daemon restart), and a
 	// pull that opened head before that merge landed would hide the mount's
 	// own writes. It waits outside commitMu.
-	if err == nil && e != nil {
+	if err == nil && e != nil && len(res.Finished) == 0 {
+		// A finished result keeps the duration the control plane recorded.
 		res.DurationMs = time.Since(t0).Milliseconds()
 	}
 	return res, err
@@ -1244,6 +1275,14 @@ func commitCause(ctx context.Context, err error) error {
 // commitEpoch uploads one frozen epoch and swaps the head. Retrying it after
 // a failure repeats the same work under the same commit id.
 func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error) {
+	return m.commitEpochFinish(ctx, e, nil)
+}
+
+// commitEpochFinish is commitEpoch sending fin's commands with the submit
+// (CommitReq.Command). The result each is finished with is the one this
+// returns when the commit lands on the head: fast, this commit as head, the
+// duration up to the submit.
+func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFinish) (CommitResult, error) {
 	t0 := time.Now()
 	st := m.snapshotState()
 	res := CommitResult{CommitID: e.commitID, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}
@@ -1813,6 +1852,12 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	stats.DurationMs = time.Since(t0).Milliseconds()
 	stats.RemovedCopies = idx.Removed
 	req.Stats = stats
+	var planned CommitResult
+	if fin != nil {
+		planned = CommitResult{CommitID: e.commitID, Outcome: "fast", HeadCommitID: e.commitID,
+			Overwritten: []Overwrite{}, Skipped: []Overwrite{}, DurationMs: time.Since(fin.t0).Milliseconds()}
+		req.Command = &CommitCommand{IDs: fin.ids, Result: planned}
+	}
 	tCAS0 := time.Now()
 	intent.submitting.Store(true)
 	resp, err := cp.SubmitCommit(ctx, req)
@@ -1915,6 +1960,12 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	res.HeadCommitID = resp.HeadCommitID
 	res.MergeJobID = resp.MergeJobID
 	res.DurationMs = time.Since(t0).Milliseconds()
+	if done := finishedOf(fin, resp); len(done) > 0 {
+		// The control plane finished these commands with the planned result
+		// in the head CAS's transaction: it is the answer, as recorded.
+		res.Outcome, res.HeadCommitID, res.MergeJobID, res.DurationMs = planned.Outcome, planned.HeadCommitID, "", planned.DurationMs
+		res.Finished = done
+	}
 	if chunked {
 		log.Printf("[vold] %s commit %s chunked: recipes=%d whole=%d packs=%d new=%d (%d B) dedup=%d waited=%d uploaded=%d B catalogErrors=%d plan=%dms wait=%dms chunks=%s",
 			m.key(), e.commitID, chunkRes.Recipes, chunkRes.RawBlocks, chunkRes.Packs, chunkRes.NewChunks, chunkRes.NewBytes, chunkRes.DedupChunks,
@@ -1943,6 +1994,21 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		}
 	}
 	return res, nil
+}
+
+// finishedOf is what of fin's commands the control plane finished with this
+// commit: only a fast-forward, and only ids that were sent.
+func finishedOf(fin *commitFinish, resp CommitResp) []string {
+	if fin == nil || resp.Outcome != "fast" {
+		return nil
+	}
+	var out []string
+	for _, id := range resp.CommandsFinished {
+		if slices.Contains(fin.ids, id) && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // unchangedIndex reports whether a commit's file index is its base's: built
@@ -3455,6 +3521,12 @@ func (m *Mount) loop() {
 		flushAt = time.Time{}
 		batch := waiters
 		waiters = nil
+		for _, w := range batch {
+			// At most commandIDsMax: the rest are completed by host-agent.
+			if w.opts.CommandID != "" && len(o.commandIDs) < commandIDsMax && !slices.Contains(o.commandIDs, w.opts.CommandID) {
+				o.commandIDs = append(o.commandIDs, w.opts.CommandID)
+			}
+		}
 		scope := retryScope{stop: stop, waited: len(batch) > 0, yield: len(batch) == 0}
 		ctx, cancel := m.d.commitCtx(withRetryScope(m.d.lane(m.d.ctx, "c/"+m.key()), scope))
 		unwatch := m.watchTry(now)
@@ -3495,6 +3567,11 @@ func (m *Mount) loop() {
 			// found nothing newer): that commit is the answer, not noop.
 			if err == nil && res.Outcome == "noop" && lastResAt.After(w.at) {
 				r = lastRes
+			}
+			// Each waiter hears only of its own command finished.
+			r.Finished = nil
+			if err == nil && w.opts.CommandID != "" && slices.Contains(res.Finished, w.opts.CommandID) {
+				r.Finished = []string{w.opts.CommandID}
 			}
 			w.done <- commitOutcome{res: r, err: err}
 		}
