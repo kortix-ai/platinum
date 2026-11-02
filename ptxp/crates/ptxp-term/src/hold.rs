@@ -495,11 +495,11 @@ struct Server {
     /// The terminal modes at the ring's first byte, and at its last.
     ring_modes: crate::modes::Modes,
     cur: crate::modes::Modes,
-    /// Who turned the reports (mouse, focus, theme) and the key encodings
-    /// (kitty, modifyOtherKeys) on: the shell itself (left alone), or a
-    /// program in front of it (turned off once the shell is back in front).
-    reports_by_shell: bool,
-    keys_by_shell: bool,
+    /// The foreground process group that turned the key encodings (kitty,
+    /// modifyOtherKeys) on: its own while it is in front, turned off once a
+    /// shell other than it is. (Reports are off under any shell at its
+    /// prompt, see `guard_shell`.)
+    keys_pg: Option<libc::pid_t>,
     /// The shell's binary (a shell that `exec`ed a program is that program).
     shell_exe: Option<PathBuf>,
     /// When the foreground was last looked at.
@@ -552,6 +552,27 @@ fn restored_base(old_total: u64) -> u64 {
     ((old_total >> 40) + 1) << 40
 }
 
+/// Process group leader `pg` has a child in its own group: something runs
+/// in front under it.
+fn runs_in_group(pg: libc::pid_t) -> bool {
+    let in_group = |pid: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|st| st.rsplit_once(')').map(|(_, r)| r.split_whitespace().nth(2).and_then(|g| g.parse::<libc::pid_t>().ok()) == Some(pg))).unwrap_or(false)
+    };
+    match std::fs::read_to_string(format!("/proc/{pg}/task/{pg}/children")) {
+        Ok(kids) => kids.split_whitespace().any(in_group),
+        Err(_) => std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n.bytes().all(|b| b.is_ascii_digit()) && n != pg.to_string().as_str() && in_group(&n)
+        }),
+    }
+}
+
+/// An interactive shell's binary name.
+fn is_shell(name: &str) -> bool {
+    matches!(name, "zsh" | "bash" | "sh" | "dash" | "fish" | "ksh" | "mksh" | "tcsh" | "csh" | "nu" | "xonsh" | "elvish")
+}
+
 /// The line between the old screen and the new shell.
 fn restart_note(r: &record::Record, machine: Option<&str>, same_boot: bool, cwd: &str) -> Vec<u8> {
     let who = machine.unwrap_or("this machine");
@@ -592,8 +613,7 @@ impl Server {
             killed: false,
             ring_modes: Default::default(),
             cur: Default::default(),
-            reports_by_shell: false,
-            keys_by_shell: false,
+            keys_pg: None,
             shell_exe: None,
             fg_checked: Instant::now(),
             in_filter: Default::default(),
@@ -604,22 +624,51 @@ impl Server {
         }
     }
 
-    /// The shell itself is in front on its terminal (no program it started
-    /// runs there now, and it did not `exec` one).
-    fn shell_in_front(&self) -> bool {
+    /// The terminal's foreground process group (0: none).
+    fn fg(&self) -> libc::pid_t {
         #[cfg(test)]
         if let Some(f) = self.front {
-            return f;
+            // Tests: 1 is a shell, 2 a program.
+            return if f { 1 } else { 2 };
         }
         // SAFETY: tcgetpgrp on our PTY master.
-        let pg = unsafe { libc::tcgetpgrp(self.master) };
-        if pg <= 0 || pg != self.pid {
+        unsafe { libc::tcgetpgrp(self.master) }.max(0)
+    }
+
+    /// Process group `pg` is a shell: the session's own (unless it `exec`ed
+    /// a program), or one started from it (`bash`, `zsh`, a `nix develop`)
+    /// at its own prompt.
+    fn fg_is_shell(&self, pg: libc::pid_t) -> bool {
+        #[cfg(test)]
+        if self.front.is_some() {
+            return pg == 1;
+        }
+        if pg <= 0 {
             return false;
         }
-        match (&self.shell_exe, std::fs::read_link(format!("/proc/{}/exe", self.pid))) {
-            (Some(want), Ok(is)) => *want == is,
-            _ => true,
-        }
+        let shell = if pg == self.pid {
+            match (&self.shell_exe, std::fs::read_link(format!("/proc/{}/exe", self.pid))) {
+                (Some(want), Ok(is)) => *want == is,
+                _ => true,
+            }
+        } else {
+            std::fs::read_link(format!("/proc/{pg}/exe")).ok().and_then(|e| e.file_name().map(|n| n.to_string_lossy().into_owned())).is_some_and(|n| is_shell(&n))
+        };
+        // At its prompt, not running something in its own group (a wrapper
+        // script, a shell without job control).
+        shell && !runs_in_group(pg)
+    }
+
+    /// A shell is in front.
+    fn shell_in_front(&self) -> bool {
+        self.fg_is_shell(self.fg())
+    }
+
+    /// A mode turned on by `pg`, with a shell other than `pg` in front now:
+    /// whoever asked for it is gone.
+    fn left_behind(&self, on: bool, pg: Option<libc::pid_t>) -> bool {
+        let fg = self.fg();
+        on && pg != Some(fg) && self.fg_is_shell(fg)
     }
 
     /// The program in front repaints (it was sent SIGWINCH): a window that
@@ -642,14 +691,19 @@ impl Server {
     /// from the input.
     fn guard_shell(&mut self) {
         let st = &self.cur.state;
-        let (reports, keys) = (st.reports() && !self.reports_by_shell, st.keys() && !self.keys_by_shell);
-        if !(reports || keys) || self.fg_checked.elapsed() < SHELL_CHECK {
+        if !(st.reports() || st.keys()) || self.fg_checked.elapsed() < SHELL_CHECK {
             return;
         }
         self.fg_checked = Instant::now();
-        if !self.shell_in_front() {
+        // Reports never stay on under a shell at its prompt, whoever asked
+        // (a program can turn them on and die before its output is read, so
+        // who asked is not always known); key encodings are the asker's (a
+        // shell may use kitty keys itself).
+        let (reports, keys) = (st.reports() && self.shell_in_front(), self.left_behind(st.keys(), self.keys_pg));
+        if !(reports || keys) {
             return;
         }
+        let st = self.cur.state.clone();
         let off = st.to(&st.without(reports, keys));
         self.broadcast(&off);
     }
@@ -710,13 +764,12 @@ impl Server {
         }
     }
 
-    /// What goes to the PTY of what a window typed. A shell in front reads
-    /// mouse, focus and theme reports only when it asked for them itself:
-    /// any other (a terminal still in a dead program's mode, an older
-    /// attach) is dropped, a report cut across two frames included.
+    /// What goes to the PTY of what a window typed. A shell at its prompt
+    /// never reads a mouse, focus or theme report (a terminal still in a
+    /// dead program's mode, an older attach): dropped, a report cut across
+    /// two frames included.
     fn typed(&mut self, p: Vec<u8>) -> Vec<u8> {
-        let shell_asked = self.cur.state.reports() && self.reports_by_shell;
-        if !shell_asked && (p.contains(&0x1b) || self.in_filter.waiting()) && self.shell_in_front() {
+        if (p.contains(&0x1b) || self.in_filter.waiting()) && self.shell_in_front() {
             let keys = self.in_filter.keys(&crate::modes::State::default(), &p);
             self.in_filter_at = self.in_filter.waiting().then(|| Instant::now() + crate::modes::Filter::WAIT);
             return keys;
@@ -986,14 +1039,9 @@ impl Server {
     fn broadcast(&mut self, data: &[u8]) {
         let (had_reports, had_keys) = (self.cur.state.reports(), self.cur.state.keys());
         self.cur.observe(data);
-        if (!had_reports && self.cur.state.reports()) || (!had_keys && self.cur.state.keys()) {
-            let shell = self.shell_in_front();
-            if !had_reports && self.cur.state.reports() {
-                self.reports_by_shell = shell;
-            }
-            if !had_keys && self.cur.state.keys() {
-                self.keys_by_shell = shell;
-            }
+        let _ = had_reports;
+        if !had_keys && self.cur.state.keys() {
+            self.keys_pg = Some(self.fg());
         }
         self.ring.extend(data.iter().copied());
         self.total += data.len() as u64;
@@ -1033,7 +1081,7 @@ impl Server {
                 fds.push(libc::pollfd { fd: c.s.as_raw_fd(), events: ev, revents: 0 });
             }
             // SAFETY: fds is a valid array of pollfd.
-            let guarding = (self.cur.state.reports() && !self.reports_by_shell) || (self.cur.state.keys() && !self.keys_by_shell);
+            let guarding = self.cur.state.reports() || self.cur.state.keys();
             let wait = if self.in_filter_at.is_some() {
                 crate::modes::Filter::WAIT.as_millis() as i32
             } else if shell_done {
@@ -1575,10 +1623,8 @@ mod tests {
         // A program in front gets everything as typed.
         sv.front = Some(false);
         assert_eq!(sv.typed(b"\x1b[<35;1;1M".to_vec()), b"\x1b[<35;1;1M");
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
+        // Not closed here: the fds are left to the process (closing them while
+        // other tests run in parallel can close one of theirs).
     }
 
     /// A ring trimmed past its limit starts at the next sequence (or
@@ -1645,10 +1691,8 @@ mod tests {
         // SAFETY: a valid buffer.
         let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), buf.len()) };
         assert_eq!(&buf[..n as usize], b"abc");
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
+        // Not closed here: the fds are left to the process (closing them while
+        // other tests run in parallel can close one of theirs).
     }
 
     /// START names the stream's end and the modes where the window resumes.

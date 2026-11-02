@@ -27,6 +27,10 @@ enum Mode {
     /// A holder that knows the protocol of PTXP_HOLD_PROTO=2: offset,
     /// total, the modes token, then the replay (no `drawn<n>`).
     Proto(u64, u64, &'static str, &'static [u8]),
+    /// A holder over [`Server::stream`] (the program's whole output): it
+    /// resumes at the init line's `--from`, names the modes there when it
+    /// vouches for them (`PTXP_HOLD_PROTO=2`), then replays the rest.
+    Holder(bool),
 }
 
 enum Ctl {
@@ -36,6 +40,8 @@ enum Ctl {
     Cut,
     /// Stop reading (and so stop answering pings).
     Freeze,
+    /// The program's output (already in [`Server::stream`]).
+    Prog(Vec<u8>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -49,6 +55,8 @@ struct Server {
     conns: AtomicU32,
     modes: Mutex<VecDeque<Mode>>,
     ctls: Mutex<Vec<mpsc::UnboundedSender<Ctl>>>,
+    /// Everything the box program wrote, as a holder keeps it.
+    stream: Mutex<Vec<u8>>,
 }
 
 async fn serve(listener: TcpListener, st: Arc<Server>, log: mpsc::UnboundedSender<Ev>) {
@@ -89,6 +97,22 @@ async fn serve(listener: TcpListener, st: Arc<Server>, log: mpsc::UnboundedSende
                     m.extend_from_slice(format!("/dev/pts/{};{off}\x1b\\drawn{n}", 9 + n).as_bytes());
                     ws.send(Message::Binary(m.into())).await.unwrap();
                 }
+                Mode::Holder(vouch) => {
+                    let all = st.stream.lock().unwrap().clone();
+                    let from = init.split("--from ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0).min(all.len());
+                    let mut at = crate::modes::Modes::default();
+                    at.observe(&all[..from]);
+                    let token = at.state.encode();
+                    let token = if token.is_empty() { "-".to_string() } else { token };
+                    let mut m = READY.to_vec();
+                    if vouch {
+                        m.extend_from_slice(format!("/dev/pts/{};{from};{};{token}\x1b\\", 9 + n, all.len()).as_bytes());
+                    } else {
+                        m.extend_from_slice(format!("/dev/pts/{};{from}\x1b\\", 9 + n).as_bytes());
+                    }
+                    m.extend_from_slice(&all[from..]);
+                    ws.send(Message::Binary(m.into())).await.unwrap();
+                }
                 Mode::Silent => ws.send(Message::Binary(format!("plain{n}").into_bytes().into())).await.unwrap(),
                 Mode::Exit => {
                     let _ = ws.close(Some(CloseFrame { code: CloseCode::Normal, reason: "remote closed".into() })).await;
@@ -113,6 +137,7 @@ async fn serve(listener: TcpListener, st: Arc<Server>, log: mpsc::UnboundedSende
                         }
                         Some(Ctl::Cut) | None => return,
                         Some(Ctl::Freeze) => frozen = true,
+                        Some(Ctl::Prog(b)) => { let _ = ws.send(Message::Binary(Bytes::from(b))).await; }
                     },
                 }
             }
@@ -194,6 +219,9 @@ impl Out for Captured {
 impl Captured {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+    fn bytes(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
     }
 }
 
@@ -322,6 +350,14 @@ impl Rig {
     }
     fn execs(&self) -> Vec<String> {
         self.fake.execs.lock().unwrap().clone()
+    }
+    /// The box program writes `b`: kept like a holder keeps it, and sent on
+    /// the newest connection (lost on one that is down: replayed later).
+    fn prog(&self, b: &[u8]) {
+        self.st.stream.lock().unwrap().extend_from_slice(b);
+        if let Some(tx) = self.st.ctls.lock().unwrap().last() {
+            let _ = tx.send(Ctl::Prog(b.to_vec()));
+        }
     }
     async fn key(&self, b: &'static [u8]) {
         self.keys.send(Input::Data(Bytes::from_static(b))).await.unwrap();
@@ -1145,7 +1181,7 @@ impl Rig {
 #[tokio::test]
 async fn an_outage_types_nothing_into_the_box_and_the_modes_come_back() {
     let mut r = rig(true).await;
-    r.st.modes.lock().unwrap().extend([Mode::Held(0), Mode::Proto(100, 100, "m1003,e1006,f,p,a1049", b"")]);
+    r.st.modes.lock().unwrap().extend([Mode::Proto(0, 0, "-", b"drawn0"), Mode::Proto(100, 100, "m1003,e1006,f,p,a1049", b"")]);
     let h = r.start(AttachOpts::default());
     let Ev::Init(0, init) = r.next().await else { panic!() };
     assert!(init.contains("PTXP_HOLD_PROTO=2"), "{init}");
@@ -1167,7 +1203,12 @@ async fn an_outage_types_nothing_into_the_box_and_the_modes_come_back() {
     let quiet_at = r.out.text().rfind("\x1b[?1003l").expect("the terminal stopped sending moves");
     r.key(b"8M\x1b[<64;108;44Mtyped blind\r").await;
     let Ev::Init(1, _) = r.next().await else { panic!() };
-    r.until_out("\x1b[?1003h\x1b[?1004h").await;
+    for _ in 0..500 {
+        if r.out.text().rfind("\x1b[?1003h").is_some_and(|i| i > quiet_at) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let t = r.out.text();
     assert!(t.rfind("\x1b[?1003h").unwrap() > quiet_at, "the program's mouse mode back after the outage: {t:?}");
     assert!(!t.contains("35;81") && !t.contains("typed blind"), "nothing echoed here: {t:?}");
@@ -1310,6 +1351,7 @@ async fn a_wake_redials_at_once() {
 #[tokio::test]
 async fn a_report_cut_across_reads_is_whole_or_nothing() {
     let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Proto(0, 0, "-", b"drawn0"));
     let h = r.start(AttachOpts::default());
     r.next().await;
     r.until_out("drawn0").await;
@@ -1324,6 +1366,63 @@ async fn a_report_cut_across_reads_is_whole_or_nothing() {
     // A lone Escape goes after a moment.
     r.key(b"\x1b").await;
     assert_eq!(r.next().await, Ev::Key(0, b"\x1b".to_vec()));
+    r.ctl(0, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
+/// Prod 2026-11-02 (main2, its holder from 2026-10-27): a TUI turned the
+/// mouse on and died without turning it off. The holder said nothing (an
+/// older one cannot), this window still thought the program wanted the
+/// mouse, and every move and scroll was typed at the zsh prompt:
+/// `35;43;22M35;43;21M…64;43;17M…0;43;17m`. Without a holder that vouches
+/// for the modes, this terminal never reports and nothing it sends anyway
+/// reaches the box.
+#[tokio::test]
+async fn with_an_older_holder_a_dead_tuis_mouse_never_types_into_the_shell() {
+    let mut r = rig(true).await;
+    // An older holder: a marker with an offset, no modes.
+    r.st.modes.lock().unwrap().push_back(Mode::Held(0));
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    // The TUI turns any-motion SGR mouse and focus on, then is killed: the
+    // shell's prompt comes back with nothing turning them off.
+    r.ctl(0, Ctl::Send(b"\x1b[?1003h\x1b[?1006h\x1b[?1004hREADME\r\nmain2 /work/Projects/kortix/suna-harness-platform-copy harness-platform-copy > ")).await;
+    r.until_out("copy > ").await;
+    let out = r.out.text();
+    let mut term = crate::modes::Modes::default();
+    term.observe(out.as_bytes());
+    assert!(!term.state.reports(), "this terminal was left reporting: {out:?}");
+    // What a terminal still in that mode sends: moves, wheel, a click.
+    for k in [&b"\x1b[<35;43;22M\x1b[<35;43;21M"[..], b"\x1b[<64;43;17M\x1b[<65;43;17M", b"\x1b[<0;43;17M\x1b[<0;43;17m", b"\x1b[I"] {
+        r.key(k).await;
+    }
+    r.key(b"ls\r").await;
+    assert_eq!(r.next().await, Ev::Key(0, b"ls\r".to_vec()), "only the key reaches the box");
+    r.ctl(0, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
+/// A holder that vouches for the modes (`PTXP_HOLD_PROTO=2`): the program's
+/// mouse works, and when the holder turns it off (the program is gone and
+/// the shell in front) the terminal stops and nothing more is passed.
+#[tokio::test]
+async fn with_a_vouching_holder_the_mouse_works_until_the_holder_turns_it_off() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Proto(0, 0, "-", b"drawn0"));
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Send(b"\x1b[?1003h\x1b[?1006h")).await;
+    r.until_out("1006h").await;
+    r.key(b"\x1b[<35;43;22M").await;
+    assert_eq!(r.next().await, Ev::Key(0, b"\x1b[<35;43;22M".to_vec()), "the program asked for the mouse");
+    // The holder: the program is gone, the shell in front.
+    r.ctl(0, Ctl::Send(b"\x1b[?1003l\x1b[?1006l> ")).await;
+    r.until_out("> ").await;
+    r.key(b"\x1b[<35;43;21M").await;
+    r.key(b"k").await;
+    assert_eq!(r.next().await, Ev::Key(0, b"k".to_vec()));
     r.ctl(0, Ctl::Close(1000)).await;
     let _ = done(h).await;
 }
@@ -1348,5 +1447,206 @@ async fn a_mouse_move_never_wakes_a_sleeping_box() {
     r.key(b"k").await;
     let Ev::Init(1, _) = r.next().await else { panic!() };
     r.ctl(1, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
+// ── a window is indistinguishable from a local tab ──────────────────────────
+//
+// The oracle (ptxp/CONTEXT.md): the same program output, once as a local tab
+// sees it (straight into a terminal) and once through a window (holder,
+// reconnects, sleeps, ptxp's own writes). The screens, the cursor and every
+// terminal mode must match after each step; the one difference allowed is
+// that a window never keeps a dead program's reporting modes (a local tab
+// does, and types the mouse into its shell). And the mouse: the terminal
+// reports only what its modes say, and a report reaches the box only while
+// the program in front asked for it.
+
+/// A terminal fed `bytes`: its screen, cursor and modes.
+fn terminal(bytes: &[u8]) -> (String, (u16, u16), crate::modes::State) {
+    let n = |v: u16| std::num::NonZeroU16::new(v).unwrap();
+    let mut p = vt100::Parser::new(n(24), n(80), 0);
+    p.process(bytes);
+    let mut m = crate::modes::Modes::default();
+    m.observe(bytes);
+    let s = p.screen();
+    let rows: Vec<String> = s.contents().lines().map(|l| l.trim_end().to_string()).collect();
+    (rows.join("\n").trim_end().to_string(), s.cursor_position(), m.state)
+}
+
+impl Rig {
+    /// The window's terminal against a local tab fed `local`.
+    #[track_caller]
+    fn same_as_local(&self, step: &str, local: &[u8], dead_reports: bool) {
+        let (ls, lc, lm) = terminal(local);
+        let (ws, wc, wm) = terminal(&self.out.bytes());
+        assert_eq!(ws, ls, "{step}: the window's screen is not the local tab's");
+        assert_eq!(wc, lc, "{step}: the cursor");
+        if dead_reports {
+            assert!(lm.reports() && !wm.reports(), "{step}: a dead program's reports: on locally, never in a window");
+            assert_eq!(wm, lm.quiet(), "{step}: the modes");
+        } else {
+            assert_eq!(wm, lm, "{step}: the modes");
+        }
+    }
+
+    /// The mouse moves, scrolls and clicks: the window's terminal sends what
+    /// its modes ask for; a report reaches the box only if `wanted`.
+    async fn mouse(&mut self, step: &str, wanted: bool) {
+        let (_, _, wm) = terminal(&self.out.bytes());
+        assert_eq!(wm.mouse != 0, wanted, "{step}: the window's terminal reports the mouse: {}", wm.mouse != 0);
+        // Sent even when the terminal would not (one left reporting by
+        // something else): it must still never reach a shell.
+        self.key(MOVE).await;
+        self.key(b"\x1b[<64;43;17M").await;
+        if wanted {
+            let Ev::Key(_, k) = self.next().await else { panic!("{step}") };
+            let more = if k.len() < MOVE.len() + 12 { let Ev::Key(_, k2) = self.next().await else { panic!() }; [k, k2].concat() } else { k };
+            assert_eq!(more, [MOVE, b"\x1b[<64;43;17M"].concat(), "{step}");
+        } else {
+            self.no_key_within(Duration::from_millis(120)).await;
+        }
+    }
+}
+
+async fn wait_for_out(r: &Rig, bytes: &[u8]) {
+    for _ in 0..1000 {
+        if r.out.bytes().windows(bytes.len()).any(|w| w == bytes) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("never shown: {:?}", String::from_utf8_lossy(bytes));
+}
+
+const PROMPT: &[u8] = b"\r\ndev@box ~ $ ";
+const TUI_OFF: &[u8] = b"\x1b[?2004l\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?1049l";
+
+/// The whole life of a window over a holder that vouches for the modes.
+#[tokio::test]
+async fn a_window_is_a_local_tab_through_outages_sleeps_and_dead_programs() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend((0..8).map(|_| Mode::Holder(true)));
+    let mut local: Vec<u8> = Vec::new();
+    macro_rules! prog {
+        ($b:expr) => {{
+            let b: &[u8] = $b;
+            local.extend_from_slice(b);
+            r.prog(b);
+        }};
+    }
+    prog!(b"dev@box ~ $ ");
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    wait_for_out(&r, b"dev@box ~ $ ").await;
+    r.same_as_local("a plain shell", &local, false);
+    r.mouse("a plain shell", false).await;
+
+    // A TUI with the mouse, a title, colours, its own screen.
+    prog!(&[TUI_ON, b"\x1b]0;tui\x07\x1b[H\x1b[2J\x1b[31mTUI one\x1b[0m\x1b[3;5H"].concat());
+    wait_for_out(&r, b"TUI one").await;
+    r.same_as_local("a mouse TUI", &local, false);
+    r.mouse("a mouse TUI", true).await;
+
+    // A long outage while it draws.
+    *r.fake.connect_delay.lock().unwrap() = Duration::from_millis(1600);
+    r.ctl(0, Ctl::Cut).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    prog!(b"\x1b[5;1Hdrawn in the outage\x1b[3;5H");
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    wait_for_out(&r, b"drawn in the outage").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.same_as_local("after a long outage", &local, false);
+    r.mouse("after a long outage", true).await;
+
+    // This computer sleeps.
+    *r.fake.connect_delay.lock().unwrap() = Duration::ZERO;
+    r.wakes.bump();
+    let Ev::Init(2, _) = r.next().await else { panic!() };
+    prog!(b"\x1b[6;1Hafter the sleep\x1b[3;5H");
+    wait_for_out(&r, b"after the sleep").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.same_as_local("after a sleep", &local, false);
+    r.mouse("after a sleep", true).await;
+
+    // It exits normally: back to the shell.
+    prog!(&[TUI_OFF, PROMPT].concat());
+    wait_for_out(&r, TUI_OFF).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    r.same_as_local("a TUI that exited", &local, false);
+    r.mouse("a TUI that exited", false).await;
+
+    // Another, killed with everything on: its shell comes back. The holder
+    // turns its reports off in the stream (a local tab gets no such thing).
+    prog!(&[TUI_ON, b"\x1b[H\x1b[2JTUI two"].concat());
+    wait_for_out(&r, b"TUI two").await;
+    prog!(PROMPT);
+    r.prog(b"\x1b[?1003l\x1b[?1006l\x1b[?1004l");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.same_as_local("a TUI that was killed", &local, true);
+    r.mouse("a TUI that was killed", false).await;
+
+    // And across another outage and a sleep: still the shell, still quiet.
+    *r.fake.connect_delay.lock().unwrap() = Duration::from_millis(1600);
+    r.ctl(2, Ctl::Cut).await;
+    let Ev::Init(3, _) = r.next().await else { panic!() };
+    prog!(b"ls\r\nREADME.md\r\n");
+    prog!(&PROMPT[2..]);
+    wait_for_out(&r, b"README.md").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.same_as_local("the shell after an outage", &local, true);
+    r.mouse("the shell after an outage", false).await;
+    *r.fake.connect_delay.lock().unwrap() = Duration::ZERO;
+    r.wakes.bump();
+    let Ev::Init(4, _) = r.next().await else { panic!() };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.same_as_local("the shell after a sleep", &local, true);
+    r.mouse("the shell after a sleep", false).await;
+    r.ctl(4, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
+/// The same over an older holder (main2's, 2026-11-02): no modes vouched
+/// for. The screen is the local tab's; reporting is never turned on in the
+/// window (a TUI gets no mouse until the box's ptxp is updated), and nothing
+/// ever reaches the shell.
+#[tokio::test]
+async fn over_an_older_holder_a_window_never_reports_and_never_types() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().extend((0..6).map(|_| Mode::Holder(false)));
+    let mut local: Vec<u8> = Vec::new();
+    macro_rules! prog {
+        ($b:expr) => {{
+            let b: &[u8] = $b;
+            local.extend_from_slice(b);
+            r.prog(b);
+        }};
+    }
+    prog!(b"dev@box ~ $ ");
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    wait_for_out(&r, b"dev@box ~ $ ").await;
+    r.same_as_local("a plain shell", &local, false);
+    r.mouse("a plain shell", false).await;
+    prog!(&[TUI_ON, b"\x1b[H\x1b[2JTUI one"].concat());
+    wait_for_out(&r, b"TUI one").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    r.same_as_local("a mouse TUI", &local, true);
+    r.mouse("a mouse TUI", false).await;
+    prog!(PROMPT);
+    *r.fake.connect_delay.lock().unwrap() = Duration::from_millis(1600);
+    r.ctl(0, Ctl::Cut).await;
+    let Ev::Init(1, _) = r.next().await else { panic!() };
+    prog!(b"ls\r\nREADME.md");
+    wait_for_out(&r, b"README.md").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.same_as_local("a killed TUI's shell after an outage", &local, true);
+    r.mouse("a killed TUI's shell after an outage", false).await;
+    *r.fake.connect_delay.lock().unwrap() = Duration::ZERO;
+    r.wakes.bump();
+    let Ev::Init(2, _) = r.next().await else { panic!() };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.same_as_local("after a sleep", &local, true);
+    r.mouse("after a sleep", false).await;
+    r.ctl(2, Ctl::Close(1000)).await;
     let _ = done(h).await;
 }
