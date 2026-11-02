@@ -34,6 +34,13 @@ type epochRec struct {
 	State    string `json:"state"`
 	CommitID string `json:"commitId,omitempty"`
 	Crash    bool   `json:"crash,omitempty"`
+	// LiveCrash: a crash epoch of a guest that kept running (freezeSwitch's
+	// fallback), whose journal replay must be kept off the device
+	// (shieldReplay). Crash stays false for it: a build that does not know
+	// this field commits the image as the guest wrote it, unreplayed (the
+	// kernel replays its journal at the next mount), rather than replay it
+	// into the base under the running guest.
+	LiveCrash bool `json:"liveCrash,omitempty"`
 	// FirstWrite (unix ns) is the epoch's first write, recorded when it is
 	// frozen: the age of the oldest unsaved write survives a restart.
 	FirstWrite int64 `json:"firstWrite,omitempty"`
@@ -284,6 +291,20 @@ type Mount struct {
 	// deferSince: when cadence commits started being put off for a guest
 	// writing hard (Policy.SyncBudgetMs). Under commitMu.
 	deferSince time.Time
+	// noFreezeSince / noFreezeLast / noFreezeTries: the run of commits
+	// whose guest did not freeze, from its first failure to its last (crash
+	// fallback); noFreezeStall: the run was told the host is stalled. Under
+	// freezeMu.
+	noFreezeSince time.Time
+	noFreezeLast  time.Time
+	noFreezeTries int
+	noFreezeStall bool
+	// shieldEp / shieldUnits: the epoch the last shieldReplay copied units
+	// into, and how many. Such an epoch holds no guest write until its
+	// firstWrite is set (onlyShield). shieldEp holds the epoch's id+1 (0:
+	// none).
+	shieldEp    atomic.Int64
+	shieldUnits atomic.Int64
 	// freezing: a commit's freeze holds the guest filesystem. The FLUSH the
 	// freeze itself sends is the commit's own write-back, already in the
 	// epoch it takes; it must not schedule the next commit.
@@ -405,7 +426,7 @@ func (m *Mount) restorable() bool {
 		return false
 	}
 	for _, r := range m.st.Epochs {
-		if r.Crash {
+		if r.Crash || r.LiveCrash {
 			return false
 		}
 	}
@@ -849,7 +870,11 @@ func (m *Mount) punch(u0, u1 int64) error {
 
 // switchEpoch freezes the active epoch and opens a new one, with writes
 // excluded. It returns the frozen epoch, or nil when nothing was written.
-func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
+func (m *Mount) switchEpoch(crash bool) (*epoch, error) { return m.switchEpochAs(crash, false) }
+
+// switchEpochAs is switchEpoch; live marks a crash epoch of a guest that is
+// still running (see epoch.live).
+func (m *Mount) switchEpochAs(crash, live bool) (*epoch, error) {
 	t0 := time.Now()
 	// The records the image can hold copies of. Every caller has the guest
 	// frozen or not writing here, and a record goes in before its copy is
@@ -878,13 +903,15 @@ func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
 	frozen := cur.active
 	frozen.commitID = NewID("vc")
 	frozen.crash = crash
+	frozen.live.Store(crash && live)
 	frozen.adopt, frozen.adoptTaken = adopt, true
 	m.stMu.Lock()
 	for i := range m.st.Epochs {
 		if m.st.Epochs[i].E == frozen.id {
 			m.st.Epochs[i].State = epFrozen
 			m.st.Epochs[i].CommitID = frozen.commitID
-			m.st.Epochs[i].Crash = crash
+			m.st.Epochs[i].Crash = crash && !frozen.live.Load()
+			m.st.Epochs[i].LiveCrash = frozen.live.Load()
 			m.st.Epochs[i].FirstWrite = frozen.firstWrite.Load()
 		}
 	}
@@ -1137,22 +1164,6 @@ func (m *Mount) loadLogRecs() {
 	}
 	m.pruneLogRecsLocked(time.Now())
 	m.saveLogRecsLocked()
-}
-
-// AdoptedFolders returns the folder records no commit has settled yet:
-// folders a sync or the drive change log made, as the version they were
-// made as (matched by inode once known). Unlike LogApplied they last until
-// a commit indexes the folder, however long that takes.
-func (m *Mount) AdoptedFolders() []AdoptEntry {
-	m.adoptMu.Lock()
-	defer m.adoptMu.Unlock()
-	var out []AdoptEntry
-	for _, e := range m.adopt {
-		if e.Dir && !e.Gone {
-			out = append(out, e)
-		}
-	}
-	return out
 }
 
 // LogApplied returns the live log-applied records.

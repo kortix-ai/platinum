@@ -120,6 +120,23 @@ function isDroppedConnectionLink(err: unknown): boolean {
 }
 
 /**
+ * How old the dropped connection was and how long since the server last spoke
+ * on it, as ` age_s=N idle_s=N` (empty when the error carries none). The patched
+ * driver stamps connAgeMs/connIdleMs on a connection-level error; logged with a
+ * drop, they show whether the proxy ends connections at a max age or an idle
+ * timeout.
+ */
+export function connectionAgeFields(err: unknown): string {
+  for (const link of causeChain(err)) {
+    const e = link as { connAgeMs?: unknown; connIdleMs?: unknown } | null | undefined;
+    if (typeof e?.connAgeMs === 'number' && typeof e?.connIdleMs === 'number') {
+      return ` age_s=${(e.connAgeMs / 1000).toFixed(1)} idle_s=${(e.connIdleMs / 1000).toFixed(1)}`;
+    }
+  }
+  return '';
+}
+
+/**
  * The connection was never established: postgres.js gave up opening it after
  * connect_timeout. Its connect timer runs only until the server's first
  * ReadyForQuery, and on expiry it fails just the query that triggered the

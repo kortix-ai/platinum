@@ -31,6 +31,22 @@ const (
 	// up after 15 s and runs on as if the volume were never frozen, so one
 	// that lands later would be held by nobody.
 	PauseFreezeTimeout = 12 * time.Second
+	// CrashFallbackAfter bounds how long a running guest whose agent does
+	// not freeze (unreachable, wedged, starved) keeps a mount from saving.
+	// Past it, and after crashFallbackTries failed freezes in a row, each
+	// commit takes the device as it stands (crash-consistent: what a power
+	// loss would leave) instead of failing; the first freeze that answers
+	// ends it. It stays well under the default RPO throttle (15 minutes),
+	// and over a host-wide stall that passes in a few minutes.
+	CrashFallbackAfter = 5 * time.Minute
+	// crashFallbackCeiling: while hostStallMounts or more mounts of the host
+	// fail their freezes within hostStallWindow, the fallback waits for the
+	// host to recover, up to this long.
+	crashFallbackCeiling = 10 * time.Minute
+	hostStallMounts      = 4
+	hostStallWindow      = time.Minute
+
+	crashFallbackTries = 3
 
 	GuestCap = "vol1"
 )

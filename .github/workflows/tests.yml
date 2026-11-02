@@ -565,7 +565,11 @@ jobs:
               done
             done 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
           ) &
-          trap "kill $! 2>/dev/null" EXIT
+          # `|| true`: past 1200 s the watchdog has already printed and exited,
+          # and a failed kill in the EXIT trap became the step's exit status, so
+          # a run whose every package passed failed (prod deploy 41508264391,
+          # attempt 2: volimg ok at 697 s, the step at 20m13s, exit code 1).
+          trap "kill $! 2>/dev/null || true" EXIT
           # Bound each package below the 25-minute job limit. Timeouts are failures;
           # a stalled guest /proc inventory must be fixed, not given more time.
           GOMAXPROCS=$p go test -json -race -timeout 18m -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
