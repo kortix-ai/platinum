@@ -8,6 +8,7 @@
 
 import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { inOrder } from '../db/pipeline';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { cfgNumber, K } from '../config';
 import { enqueueHostCommand, mergeVisibilityTimeoutS } from '../hostCommandPolicy';
@@ -158,6 +159,13 @@ export type SubmitArgs = {
   hostId?: string | null;
   /** The mount generation the writing host holds (root volumes are fenced on it). */
   generation?: number | null;
+  /**
+   * The caller's authority check, sent as the first statement of the commit's
+   * first batch instead of a round trip ahead of the transaction. `decide`
+   * gets its rows and returns the rest of these arguments, or throws to
+   * refuse (the transaction then rolls back having written nothing).
+   */
+  authorize?: { read: (tx: Tx) => any; decide: (rows: any[]) => Partial<Omit<SubmitArgs, 'authorize'>> };
 };
 
 /**
@@ -185,10 +193,14 @@ export async function assertRootWriter(tx: Tx, vol: { id: string; headCommitId: 
 export type SoleWriter = { id: string; hostId: string; generation: number; mountPath: string; exclusive: boolean };
 
 async function rootMountOf(tx: Tx, volumeId: string): Promise<SoleWriter | null> {
-  const [root] = await tx.select({ id: volumeMounts.id, hostId: volumeMounts.hostId, generation: volumeMounts.generation, mountPath: volumeMounts.mountPath, exclusive: volumeMounts.exclusive })
+  const [root] = await rootMountQuery(tx, volumeId);
+  return root ?? null;
+}
+
+function rootMountQuery(tx: Tx, volumeId: string) {
+  return tx.select({ id: volumeMounts.id, hostId: volumeMounts.hostId, generation: volumeMounts.generation, mountPath: volumeMounts.mountPath, exclusive: volumeMounts.exclusive })
     .from(volumeMounts)
     .where(and(eq(volumeMounts.volumeId, volumeId), or(eq(volumeMounts.mountPath, '/'), eq(volumeMounts.exclusive, true)), isNull(volumeMounts.unmountedAt))).limit(1);
-  return root ?? null;
 }
 
 function checkRootWriter(root: SoleWriter | null, vol: { headCommitId: string | null },
@@ -244,7 +256,12 @@ type GivenRow = {
 };
 
 async function givenRowOf(tx: Tx, volumeId: string, mountId: string): Promise<GivenRow | null> {
-  const [row] = await tx.select({
+  const [row] = await givenRowQuery(tx, volumeId, mountId);
+  return row ?? null;
+}
+
+function givenRowQuery(tx: Tx, volumeId: string, mountId: string) {
+  return tx.select({
     mountPath: volumeMounts.mountPath, generation: volumeMounts.generation, state: volumeMounts.state,
     mounted: volumeMounts.mountedCommitId, base: volumeMounts.baseCommitId, last: volumeMounts.lastCommitId,
     subCurrent: volumeMounts.subCurrentCommitId, prevGeneration: volumeMounts.prevGeneration,
@@ -252,7 +269,6 @@ async function givenRowOf(tx: Tx, volumeId: string, mountId: string): Promise<Gi
     syncedHeadSeq: volumeMounts.syncedHeadSeq, driveLogReadSeq: volumeMounts.driveLogReadSeq,
     prevSyncedHeadSeq: volumeMounts.prevSyncedHeadSeq, prevDriveLogReadSeq: volumeMounts.prevDriveLogReadSeq,
   }).from(volumeMounts).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
-  return row ?? null;
 }
 
 /** Whether the row (not its stash) describes the committing generation (givenNames). */
@@ -531,14 +547,15 @@ export async function givenRemovedCopies(tx: Tx, volumeId: string, mountId: stri
  * Then the intent is marked done and the mount's base advances. commit.json is
  * written after the transaction and the merge actor is dispatched on `queued`.
  */
-export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
-  const subPath = args.subPath ?? '';
+export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
+  // With `authorize`, completed inside the transaction (its decide).
+  let args: SubmitArgs = argsIn;
+  let subPath = '';
   let written: CommitRecord | null = null;
   let clamped: { declared: string; used: string } | null = null;
   let droppedCopies = 0;
-  let foreignOnly = args.foreignOnly === true && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
-  // A commit that carries removed copies has a change its image cannot show.
-  const unchanged = args.unchanged === true && removedCopiesOf(args.stats).length === 0;
+  let foreignOnly = false;
+  let unchanged = false;
   let queuedUnsettled = false; // the side commit's job was queued to run
   const result: SubmitResult = await db.transaction(async (tx: Tx) => {
     clamped = null; droppedCopies = 0; queuedUnsettled = false; // a retried transaction decides again
@@ -550,23 +567,40 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     // (rootVolume.ts assertSingleWriter), so a commit still waits for it.
     // The lock, and every read the decision below needs, in one round trip:
     // the volume is serialized on this lock, so each round trip spent here is
-    // spent by every writer queued behind it. The lock is sent first (.then
-    // starts it now) and the reads are pipelined behind it on the
-    // transaction's connection: the server runs them in order, each with a
-    // snapshot taken once the lock is held, exactly as if each had waited for
-    // the one before it. The mount's given row (givenOf) goes along on the
-    // chance it is needed; a sole writer's commit ignores it.
-    const locked = tx.select().from(volumes).where(eq(volumes.id, args.volumeId)).limit(1).for('no key update').then((r: VolumeRecord[]) => r);
-    const givenRead = args.mountId && !isReplica(args.mountId) ? givenRowOf(tx, args.volumeId, args.mountId) : undefined;
-    const [[vol], prior, root, base, [busy]] = await Promise.all([
-      locked,
-      commitById(args.commitId, tx),
-      rootMountOf(tx, args.volumeId),
-      args.baseCommitId ? commitById(args.baseCommitId, tx) : Promise.resolve(null),
+    // spent by every writer queued behind it. The reads are pipelined behind
+    // the lock on the transaction's connection, in the order inOrder gives
+    // them: the server runs them in order, each with a snapshot taken once the
+    // lock is held, exactly as if each had waited for the one before it. The
+    // caller's authority read (args.authorize) goes ahead of the lock, as it
+    // did when it was a round trip of its own. The mount's given row (givenOf)
+    // goes along on the chance it is needed; a sole writer's commit ignores it.
+    const authorize = argsIn.authorize;
+    const wantGiven = !!args.mountId && !isReplica(args.mountId);
+    const one = (p: Promise<any[]>) => p.then((r) => r[0] ?? null);
+    const sent = inOrder(tx, [
+      ...(authorize ? [authorize.read(tx)] : []),
+      tx.select().from(volumes).where(eq(volumes.id, args.volumeId)).limit(1).for('no key update'),
+      tx.select().from(volumeCommits).where(eq(volumeCommits.id, args.commitId)).limit(1),
+      rootMountQuery(tx, args.volumeId),
+      ...(args.baseCommitId ? [tx.select().from(volumeCommits).where(eq(volumeCommits.id, args.baseCommitId)).limit(1)] : []),
       tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
         .where(and(eq(volumeMergeJobs.volumeId, args.volumeId), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1),
-      givenRead,
+      ...(wantGiven ? [givenRowQuery(tx, args.volumeId, args.mountId!)] : []),
     ]);
+    const authRows = authorize ? sent.shift()! : null;
+    const [lockedP, priorP, rootP] = sent.splice(0, 3);
+    const baseP = args.baseCommitId ? sent.shift()! : Promise.resolve([]);
+    const [busyP, givenP] = sent;
+    const givenRead: Promise<GivenRow | null> | undefined = wantGiven ? one(givenP!) : undefined;
+    const [auth, vol, prior, root, base, busy] = await Promise.all([
+      authRows, one(lockedP) as Promise<VolumeRecord | null>, one(priorP) as Promise<CommitRecord | null>,
+      one(rootP) as Promise<SoleWriter | null>, one(baseP) as Promise<CommitRecord | null>, one(busyP), givenRead,
+    ]);
+    if (authorize) args = { ...argsIn, ...authorize.decide(auth as any[]), authorize: undefined };
+    subPath = args.subPath ?? '';
+    foreignOnly = args.foreignOnly === true && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
+    // A commit that carries removed copies has a change its image cannot show.
+    unchanged = args.unchanged === true && removedCopiesOf(args.stats).length === 0;
     if (!vol || vol.driver !== 'vold') throw new VolConflict(404, 'volume_not_found', 'volume not found');
     if (prior) {
       if (prior.volumeId !== vol.id) throw new VolConflict(409, 'conflict', 'commit id belongs to another volume');

@@ -18,7 +18,8 @@ import { audit } from '../audit';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { volLimits, volV1Enabled, cfgNumber, K, rootVolumeEnabled, volNodeShareEnabled, volNodeShareDraining } from '../config';
-import { enqueueHostCommand } from '../hostCommandPolicy';
+import { enqueueHostCommand, enqueueHostCommandUnless } from '../hostCommandPolicy';
+import { inOrder } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { orgScope, waitForCommand } from './_helpers';
@@ -883,19 +884,20 @@ async function handoffWait(c: any, volumeId: string, mountId: string | null) {
  */
 async function apiCommitCommand(sbx: { id: string; hostId: string }, commitMountId: string): Promise<{ cmdId: string; joined: boolean }> {
   const out = await db.transaction(async (tx: any) => {
-    // The lock is started first (.then) and the read pipelined behind it: the
-    // server runs the read once the lock is held, with its own snapshot, in
-    // the same round trip.
-    const locked = tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`volume.commit:${commitMountId}`}, 0))`).then(() => undefined);
-    const [, [row]] = await Promise.all([locked, tx.execute(sql`
-      SELECT id FROM host_commands
-       WHERE sandbox_id = ${sbx.id} AND host_id = ${sbx.hostId} AND op = 'volume.commit'
-         AND status = 'pending' AND picked_at IS NULL
-         AND payload->>'mountId' = ${commitMountId} AND payload->>'reason' = 'api'
-       ORDER BY created_at DESC LIMIT 1`) as Promise<Array<{ id: string }>>]);
-    if (row) return { cmdId: row.id, joined: true };
-    const id = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: commitMountId, reason: 'api' } }, tx);
-    return { cmdId: id, joined: false };
+    // The lock, then one statement that joins a pending commit or enqueues a
+    // new one, both in one round trip. inOrder puts the lock first on the
+    // transaction's connection, so the enqueue runs once the lock is held,
+    // and its check and insert share one snapshot.
+    const [locked] = inOrder(tx, [sql`SELECT pg_advisory_xact_lock(hashtextextended(${`volume.commit:${commitMountId}`}, 0))`]);
+    const [, enq] = await Promise.all([locked, enqueueHostCommandUnless(
+      { hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: commitMountId, reason: 'api' } }, tx,
+      sql`SELECT id FROM host_commands
+           WHERE sandbox_id = ${sbx.id} AND host_id = ${sbx.hostId} AND op = 'volume.commit'
+             AND status = 'pending' AND picked_at IS NULL
+             AND payload->>'mountId' = ${commitMountId} AND payload->>'reason' = 'api'
+           ORDER BY created_at DESC LIMIT 1`,
+    )]);
+    return { cmdId: enq.id, joined: enq.joined };
   });
   if (!out.joined) wakeHost(sbx.hostId);
   return out;
