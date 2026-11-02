@@ -126,7 +126,7 @@ import { withHoldCode as withCode } from '../vol/mountHolds';
 import { rootDiskFor, withRootDisks, workDiskFor } from '../vol/rootDisk';
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
-import { writeCreateMounts, writeDeferredHolds, type CreateMounts } from '../vol/createMounts';
+import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
 import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
@@ -408,7 +408,7 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
  * optional mounts whose volume did not resolve (no row), only when there are
  * any. Announces the holds (vol/optionalMounts.ts).
  */
-async function createdMounts(orgId: string, sandboxId: string, hostId: string, held: HeldMount[]) {
+async function createdMounts(orgId: string, sandboxId: string, held: HeldMount[]) {
   // The sandbox is committed: a failed volume read must not turn that into a
   // 500 (a retry without an idempotency key would create a second sandbox).
   // The holds are still announced and the unresolved ones still reported.
@@ -416,8 +416,7 @@ async function createdMounts(orgId: string, sandboxId: string, hostId: string, h
   try { mounts = await sandboxMounts(sandboxId); } catch (e) {
     console.warn('[volume_mounts] lookup failed after create', (e as Error)?.message);
   }
-  const failures = held.filter((h) => !h.vol || h.rowDeferred).map(serializeUnresolvedHold);
-  writeDeferredHolds(sandboxId, orgId, hostId, held);
+  const failures = held.filter((h) => !h.vol).map(serializeUnresolvedHold);
   if (held.length) {
     const rows = mounts
       ? [...mounts, ...failures.map((f) => ({ id: null, mount_path: f.mount_path, required: false, code: f.code, state: f.state }))]
@@ -5180,7 +5179,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Host pool: what was asked for and where it landed (pool 'fast' +
       // placed_pool 'general' = spilled to the general fleet).
       pool: reqPool, pool_fallback: reqPoolFallback, placed_pool: placedPool,
-      ...(preparedMounts.length || heldMounts.length ? await createdMounts(auth.orgId, sbxId, placement.hostId, heldMounts) : {}),
+      ...(preparedMounts.length || heldMounts.length ? await createdMounts(auth.orgId, sbxId, heldMounts) : {}),
     };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
     // preview tokens are not persisted a second time, so a replay never returns

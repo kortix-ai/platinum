@@ -488,32 +488,21 @@ dbTest('two creates taking the same volumes in opposite order do not deadlock', 
   for (const r of rs) expect((await r.clone().json() as any).code).not.toBe('volume_locked');
 });
 
-dbTest('a volume row held FOR UPDATE: an optional mount is held at once, the create is 201', async () => {
+dbTest('a volume row held FOR UPDATE: the optional mount cannot be held, so the create is the retryable 503 volume_locked and nothing is left', async () => {
   const stuck = await volume();
   const data = await volume();
+  const before = await sandboxCount();
   const t0 = performance.now();
   const res = await holdingLock(stuck.volId, () => quiet(() => create({
     '/stuck': { volume: stuck.name, required: false },
     '/data': { volume: data.name },
   })), 'row');
-  expect(res.status, await res.clone().text()).toBe(201);
   expect(performance.now() - t0).toBeLessThan(5_000);
-  const body = await res.json() as any;
-  // The volume row is locked, so the held row cannot be written yet: reported now, written once the lock clears.
-  expect(body.volume_mount_failures).toMatchObject([{ mount_path: '/stuck', code: 'volume_locked' }]);
-  expect((await bootMounts(body.id)).map((m) => m.mountPath)).toEqual(['/data']);
-  let held: any;
-  for (const end = Date.now() + 15_000; Date.now() < end && !held; await Bun.sleep(200)) held = await row(body.id, '/stuck');
-  expect(held).toMatchObject({ required: false, state: 'pending', error_code: 'volume_locked' });
-  // The retry loop owns it from here: it is attached once the sandbox runs.
-  const { retryHeldMounts } = await import('./optionalMounts');
-  await running(body.id);
-  await pg`UPDATE volume_mounts SET retry_at = now() - interval '1 second' WHERE id = ${held.id}`;
-  await quiet(() => retryHeldMounts());
-  const after = await row(body.id, '/stuck');
-  expect([after.retry_at, after.error_code, after.generation]).toEqual([null, null, 2]);
-  const listed = (await (await app.request(`/v1/sandboxes/${body.id}/volumes`)).json() as any).mounts;
-  expect(listed.find((m: any) => m.mount_path === '/stuck')).toBeTruthy();
+  expect(res.status, await res.clone().text()).toBe(503);
+  expect((await res.json() as any).code).toBe('volume_locked');
+  expect(res.headers.get('retry-after')).toBe('2');
+  expect(await sandboxCount()).toBe(before);
+  expect(Number((await pg`SELECT count(*)::int AS n FROM volume_mounts WHERE volume_id IN (${stuck.volId}, ${data.volId})`)[0]!.n)).toBe(0);
 });
 
 dbTest('a node-share replica lock held: an optional node mount is held at once, the create is 201', async () => {

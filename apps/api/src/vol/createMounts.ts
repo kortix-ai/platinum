@@ -16,7 +16,6 @@
 // pass runs again without them. A required mount, or any other error, fails the
 // create as it always did. A deadlock (40P01) is left for the spawn retry.
 import { sql } from 'drizzle-orm';
-import { db } from '../db/client';
 import { startQuery } from '../db/startQuery';
 import { VolConflict } from './commits';
 import { holdFor, insertMountRows, specOfPrepared, type HeldMount, type PreparedMount } from './mounts';
@@ -109,44 +108,19 @@ export async function writeCreateMounts(
     holds.push(await holdFor(orgId, specOfPrepared(p), volumeLocked(), mayCreateSubdirs));
   }
   try { await pass(keep, held, tx); } catch (e) { throw isLockTimeout(e) ? volumeLocked() : e; }
-  // A hold needs its row; one that cannot be written now (the volume row is locked) is written after
-  // the commit (writeDeferredHolds). Short wait: the volume is known to be stuck.
+  // A hold needs its row. When the volume row itself is locked it cannot be written, so the create
+  // fails like a required mount's (503 volume_locked, the client retries); short wait, the volume is known to be stuck.
   await tx.execute(sql`SELECT set_config('lock_timeout', ${`${PROBE_LOCK_TIMEOUT_MS}ms`}, true)`);
   const rowed: HeldMount[] = [];
   for (const h of holds) {
     if (!h.vol) { rowed.push(h); continue; }
     try { await tx.transaction((sp: Tx) => insertMountRows(sp, sandboxId, orgId, hostId, [], templateId, [h])); rowed.push(h); }
-    catch { rowed.push({ ...h, rowDeferred: true }); }
+    catch (e) {
+      if (isLockTimeout(e)) throw volumeLocked();
+      rowed.push({ ...h, vol: null });
+    }
   }
   restore();
   return { prepared: keep, held: [...held, ...rowed] };
 }
 
-/**
- * Write, after the create committed, the rows of holds whose volume row was
- * locked at the create, so the retry loop (optionalMounts.ts) owns them like any
- * other held mount. Retried in the background while the lock lasts; a sandbox
- * deleted meanwhile, or any other error, ends it.
- */
-export function writeDeferredHolds(sandboxId: string, orgId: string, hostId: string | null, holds: HeldMount[]): void {
-  const todo = holds.filter((h) => h.rowDeferred && h.vol);
-  if (!todo.length) return;
-  void (async () => {
-    for (let attempt = 0; todo.length && attempt < 60; attempt++) {
-      await Bun.sleep(attempt ? 5_000 : 500);
-      for (const h of [...todo]) {
-        try {
-          await db.transaction(async (tx: Tx) => {
-            await tx.execute(sql`SELECT set_config('lock_timeout', '1000ms', true)`);
-            await insertMountRows(tx, sandboxId, orgId, hostId as string, [], null, [h]);
-          });
-          todo.splice(todo.indexOf(h), 1);
-        } catch (e) {
-          if (isLockTimeout(e)) continue;
-          console.warn(`[spawn] deferred hold of ${h.spec.mountPath} on ${sandboxId} dropped: ${(e as Error)?.message}`);
-          todo.splice(todo.indexOf(h), 1);
-        }
-      }
-    }
-  })().catch(() => {});
-}
