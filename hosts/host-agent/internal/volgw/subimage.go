@@ -517,20 +517,24 @@ func (g *Gateway) deltaSub(ctx context.Context, r SubImageReq, sub string, maxBy
 		}
 		s.touch(rel, e.Vid)
 	}
-	co, err := s.finish(dir, true)
-	if err != nil {
-		return nil, err
-	}
 	if g.sampleDeltaCheck(r.Commit.CommitID) {
 		// A delta trusts the earlier image to be its commit's folder, and
 		// whatever an earlier image got wrong every later delta inherits. A
-		// sample of them is compared with the commit itself; one that
-		// differs is built whole instead (the build overwrites it).
-		got := volimg.CommitRef{CommitID: r.Commit.CommitID, ImageSha: co.Commit.ImageSha, IndexSha: co.Commit.IndexSha, SizeBytes: co.Commit.SizeBytes, SubPath: sub}
-		if err := g.checkDerived(ctx, r, got, srcIdx, sub); err != nil {
-			g.cfg.Logf("[volgw] %s subimage %s delta from=%s diverged from its commit: %v", r.VolumeID, r.Commit.CommitID, f.Commit.CommitID, err)
-			return nil, fmt.Errorf("delta diverged: %w", err)
+		// sample of them is compared with the commit itself before it is
+		// published; one that differs is never at the commit's key (a
+		// later request would find it cached there, should the whole build
+		// that replaces it fail) and is built whole instead.
+		s.verify = func(idx *volimg.Index) error {
+			if err := checkDerived(ctx, idx, srcIdx, sub); err != nil {
+				g.cfg.Logf("[volgw] %s subimage %s delta from=%s diverged from its commit: %v", r.VolumeID, r.Commit.CommitID, f.Commit.CommitID, err)
+				return fmt.Errorf("delta diverged: %w", err)
+			}
+			return nil
 		}
+	}
+	co, err := s.finish(dir, true)
+	if err != nil {
+		return nil, err
 	}
 	g.cfg.Logf("[perf] volgw subimage %s %s delta from=%s paths=%d dels=%d compare=%dms total=%dms",
 		r.VolumeID, r.Commit.CommitID, f.Commit.CommitID, len(changes), len(dels), compare.Milliseconds(), time.Since(t0).Milliseconds())
@@ -556,18 +560,14 @@ func (g *Gateway) sampleDeltaCheck(commitID string) bool {
 // vid, type, permissions, owner, mtime, link target, xattrs and, for a file,
 // size. Inode numbers, block placement, link counts and a directory's size
 // are the image's own.
-func (g *Gateway) checkDerived(ctx context.Context, r SubImageReq, got volimg.CommitRef, src *volimg.Index, sub string) error {
-	idx, err := volimg.LoadIndex(ctx, g.cfg.Store, r.OrgID, r.VolumeID, got)
-	if err != nil {
-		return err
-	}
+func checkDerived(ctx context.Context, idx, src *volimg.Index, sub string) error {
 	var mine []volimg.Entry
 	if err := idx.Walk(ctx, "", func(e *volimg.Entry) bool { mine = append(mine, *e); return true }); err != nil {
 		return err
 	}
 	i := 0
 	var bad error
-	err = src.Walk(ctx, sub, func(e *volimg.Entry) bool {
+	err := src.Walk(ctx, sub, func(e *volimg.Entry) bool {
 		rel := trimSub(e.Path, sub)
 		if i >= len(mine) || mine[i].Path != rel {
 			bad = fmt.Errorf("path %q missing from the derived image", rel)

@@ -219,3 +219,41 @@ func TestSubImageDeltaCatchesAWrongEarlierImage(t *testing.T) {
 		t.Fatalf("differs from a build:\n%s", lineDiff(want, gotDesc))
 	}
 }
+
+// A delta the check refuses is never published at the commit's key: when the
+// whole build that replaces it fails too (here the cap: the delta, missing a
+// file, fits; the commit's folder does not), the next request finds nothing
+// cached there and builds the folder, instead of serving the diverged image.
+func TestSubImageDivergedDeltaIsNeverCached(t *testing.T) {
+	r := newSubRig(t, 0)
+	r.g.subDeltaCheckEvery = 1
+	q := subGenesis(r.mergeRig, true)
+	qSub := r.derive(r.g, q, nil)
+	p := r.side(q, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r.mergeRig, fs, img, "a/only-in-p", benchBytes(31, 2000))
+	})
+	h := r.side(p, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r.mergeRig, fs, img, "a/f006", benchBytes(32, 3000))
+	})
+	plain := r.derive(r.g, h, nil)
+	want := describeTree(r.mergeRig, h, plain)
+	r.forget(h)
+	bad := *qSub // q's image presented as p's
+	req := subReq(r.mergeRig, h, fromOf(p, &bad))
+	req.MaxBytes = plain.ContentBytes - 1000
+	mark := r.mark()
+	if _, err := r.g.SubImage(r.ctx, req); err == nil {
+		t.Fatal("the whole build over the cap succeeded")
+	}
+	if !r.logged(mark, "diverged from its commit") {
+		t.Fatalf("the wrong earlier image went unnoticed: %v", r.logs[mark:])
+	}
+	if res, err := r.g.cachedSub(r.ctx, volimg.SubDir(r.org, r.vol, h.CommitID, "a"), r.org); err == nil {
+		t.Fatalf("the diverged delta is cached at the commit's key: %+v", res)
+	}
+	res, err := r.g.SubImage(r.ctx, subReq(r.mergeRig, h, nil))
+	r.must(err)
+	if got := describeTree(r.mergeRig, h, res); got != want {
+		t.Fatalf("the retry served a diverged image:\n%s", lineDiff(want, got))
+	}
+}
