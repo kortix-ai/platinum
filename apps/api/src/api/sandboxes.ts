@@ -125,7 +125,7 @@ import { withHoldCode as withCode } from '../vol/mountHolds';
 import { rootDiskFor, withRootDisks, workDiskFor } from '../vol/rootDisk';
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
-import { writeCreateMounts } from '../vol/createMounts';
+import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
 import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
@@ -431,6 +431,12 @@ async function safeSandboxMounts(sandboxId: string) {
     console.warn('[volume_mounts] lookup failed', (e as Error)?.message);
     return false as const;
   }
+}
+
+/** A mount refusal from inside the create transaction; a lock timeout says when to retry. */
+function volReply(c: any, e: VolConflict) {
+  if (e.status === 503 && typeof e.extra.retry_after === 'number') c.header('Retry-After', String(e.extra.retry_after));
+  return err(c, e.status, e.code, e.message, e.extra);
 }
 
 async function safeRootDisk(sandboxId: string) {
@@ -3262,10 +3268,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (raw.volume_ids.length > 0) return err(c, 400, 'bad_request', 'volume_ids is not supported; use volumes: {"/mount/path": {"volume": "name"}}');
       try { mountSpecs = parseSandboxVolumes(raw.volumes); }
       catch (e: any) {
-        if (e instanceof VolConflict) {
-        if (e.status === 503 && typeof e.extra.retry_after === 'number') c.header('Retry-After', String(e.extra.retry_after));
-        return err(c, e.status, e.code, e.message, e.extra);
-      }
+        if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         return err(c, 400, 'bad_request', String(e?.message ?? e));
       }
       // The volumes a fork or clone of a root-volume sandbox just copied for
@@ -4014,7 +4017,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // from here (serializeUnresolvedHold).
     let heldMounts: HeldMount[] = [];
     // The mounts of the attempt that committed (writeCreateMounts may hold optional ones).
-    let committedMounts: { prepared: PreparedMount[]; held: HeldMount[] } | null = null;
+    let cm = null as CreateMounts | null;
     let mountNeeds: { minVolV: number; volFingerprint: string | null; minVolChunkV?: number; preferHostIds?: string[] | null; preferYieldsAtRamLine?: boolean } = { minVolV: 0, volFingerprint: null };
     if (mountSpecs.length) {
       try {
@@ -4249,8 +4252,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     await withSpawnSlot(() => withRetry(() => db.transaction(async (tx) => {
       timing.mark('slot_begin');
       spawnTxBegan = true;
-      let txMounts = { prepared: preparedMounts, held: heldMounts };
-      committedMounts = txMounts;
+      let tm = { prepared: preparedMounts, held: heldMounts };
+      cm = tm;
       // Per-org, PER-REGION spawn serialization. Released automatically on
       // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
       // collisions cost one extra tx of wait — harmless.
@@ -4769,12 +4772,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
       if (preparedMounts.length || heldMounts.some((h) => h.vol)) {
-        // Under a short lock_timeout (vol/createMounts.ts), so a stuck volume
-        // cannot hold this create. Recomputed on every attempt from the
-        // prepared set; the outer variables are not touched here.
-        txMounts = await writeCreateMounts(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts, mayWriteVolumes(auth));
-        committedMounts = txMounts;
+        // Short lock_timeout, optional mounts isolated (vol/createMounts.ts); per attempt.
+        tm = await writeCreateMounts(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts, mayWriteVolumes(auth));
+        cm = tm;
         timing.mark('w_mount_rows');
+        timing.mark('w_single_writer');
       }
       // The scratch disk's row, on this host. enqueueHostCommand reads it back
       // (same transaction) into the boot payload's `scratch`.
@@ -4849,7 +4851,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // holds it, and starts empty otherwise.
               ...(scratchReq?.from ? { scratch: { sizeGb: scratchReq.sizeGb, from: scratchReq.from } } : {}) },
         replayKnown: { metadata: sbxMetadata, hasLiveSecrets: attachSet.length > 0,
-          hasVolMounts: txMounts.prepared.length > 0, secretPolicyV: hostRow?.secretPolicyV ?? null },
+          hasVolMounts: tm.prepared.length > 0, secretPolicyV: hostRow?.secretPolicyV ?? null },
       }, tx);
       timing.mark('w_policy');
       // On the collapsed plain path the sandbox INSERT + watermark were deferred
@@ -4950,10 +4952,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       // A mount refusal from inside the transaction (insertMountRows'
       // private cap, assertSingleWriter): nothing was created.
-      if (e instanceof VolConflict) {
-        if (e.status === 503 && typeof e.extra.retry_after === "number") c.header('Retry-After', String(e.extra.retry_after));
-        return err(c, e.status, e.code, e.message, e.extra);
-      }
+      if (e instanceof VolConflict) return volReply(c, e);
       throw e;
     } finally {
       // Every exit that did not commit a sandbox gives its in-flight slot back
@@ -4971,9 +4970,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       else if (early && !earlyKept) console.warn(`[spawn] reservation on ${early.id} kept after a spawn transaction threw; the reconciler's recompute settles it`);
     }
 
-    const committed = committedMounts as { prepared: PreparedMount[]; held: HeldMount[] } | null;
-    if (committed) { preparedMounts = committed.prepared; heldMounts = committed.held; }
-
+    if (cm) [preparedMounts, heldMounts] = [cm.prepared, cm.held];
     // POST-COMMIT WAKE. The sandbox.create/restore_clone enqueue above runs INSIDE the
     // transaction, so enqueueHostCommand deliberately does not signal (the row is
     // invisible until COMMIT and the wakeup would be consumed against an empty claim —
