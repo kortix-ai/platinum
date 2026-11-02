@@ -407,14 +407,19 @@ pub async fn ensure_current(ctx: &Ctx, b: &DevBox) -> anyhow::Result<BoxUpdate> 
     let mut best: Option<(Build, Vec<u8>)> = None;
     let t = target.to_string();
     if let Ok(Ok(Some((bytes, _)))) = tokio::task::spawn_blocking(move || local_binary(&t)).await {
-        let bld = Build::of_binary(&bytes).unwrap_or_else(Build::this);
-        best = Some((bld, bytes));
+        // Only a build that says what it is: one without a stamp could be
+        // anything, older than the box's included.
+        if let Some(bld) = Build::of_binary(&bytes) {
+            best = Some((bld, bytes));
+        }
     }
     if let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(20), crate::update::latest(ctx.client.token())).await {
         if let Some(rel) = Build::parse_version_line(&format!("ptxp {v}")) {
             if best.as_ref().is_none_or(|(b, _)| rel.newer_than(b)) && wants_update(&rel, have.as_ref()) {
                 if let Ok(bytes) = fetch_release(&v, target, Some(ctx.client.token())).await {
-                    best = Some((Build::of_binary(&bytes).unwrap_or(rel), bytes));
+                    if let Some(bld) = Build::of_binary(&bytes).filter(|b| b.version == rel.version) {
+                        best = Some((bld, bytes));
+                    }
                 }
             }
         }
