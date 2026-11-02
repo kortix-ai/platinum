@@ -406,6 +406,7 @@ export async function dropUnlandedCommitFiles(cutoff: ReturnType<typeof sql>, no
      LIMIT 5000`) as Array<{ org_id: string; volume_id: string; commit_id: string }>;
   const quietBefore = now - COMMIT_FILES_QUIET_DAYS * DAY;
   const day = dayStamp(now);
+  const pass = crypto.randomUUID();
   const cleared: string[] = [];
   await eachLimit(rows, 16, async (r) => {
     const dir = commitDir(s3.cfg, r.org_id, r.volume_id, r.commit_id);
@@ -421,13 +422,13 @@ export async function dropUnlandedCommitFiles(cutoff: ReturnType<typeof sql>, no
       const moved: string[] = [];
       const putBack = async () => {
         for (const f of moved) {
-          const tk = commitTrashKey(s3.cfg, day, r.org_id, r.volume_id, r.commit_id, f);
+          const tk = commitTrashKey(s3.cfg, day, r.org_id, r.volume_id, r.commit_id, pass, f);
           await copyObject(s3, tk, `${dir}${f}`);
           await deleteObject(s3, tk);
         }
       };
       for (const f of present) {
-        const tk = commitTrashKey(s3.cfg, day, r.org_id, r.volume_id, r.commit_id, f);
+        const tk = commitTrashKey(s3.cfg, day, r.org_id, r.volume_id, r.commit_id, pass, f);
         await copyObject(s3, `${dir}${f}`, tk);
         // Just before the delete: a commit that landed or a try that began
         // since the pick is alive. What was copied is dropped and what was
@@ -476,8 +477,10 @@ export async function purgeCommitTrash(now = Date.now()): Promise<number> {
   const lastDay = dayStamp(now - COMMIT_TRASH_DAYS * DAY);
   const due: Array<{ key: string; org: string; vol: string; commit: string; file: string }> = [];
   for await (const o of listObjects(s3, root)) {
-    const [day, org, vol, commit, ...file] = o.key.slice(root.length).split('/');
+    const [day, org, vol, commit, ...rest] = o.key.slice(root.length).split('/');
     if (day && day > lastDay) break; // keys sort by day: nothing after this is due
+    // <commit>/<pass>/<file>; an entry from before passes had an id is <commit>/<file>.
+    const file = rest.length > 1 ? rest.slice(1) : rest;
     if (!day || !org || !vol || !commit || !file.length) continue;
     due.push({ key: o.key, org, vol, commit, file: file.join('/') });
     if (due.length >= 5000) break;
@@ -505,27 +508,29 @@ export async function purgeCommitTrash(now = Date.now()): Promise<number> {
   return n;
 }
 
-/** Longest a cleanup pass may hold the in-flight guard before a new one may start. */
-const COMMIT_CLEANUP_MAX_MS = 30 * 60_000;
-let commitCleanup: { p: Promise<void>; startedAt: number } | null = null;
+let commitCleanup: Promise<void> | null = null;
 
 /**
  * Fire-and-forget dropUnlandedCommitFiles then purgeCommitTrash (in that
- * order, as before), one pass at a time. A pass stuck past
- * COMMIT_CLEANUP_MAX_MS no longer blocks the next one.
+ * order, as before), one pass at a time: while one is in flight, a new one is
+ * skipped, never run beside it.
  */
 function startCommitFilesCleanup(cutoff: ReturnType<typeof sql>): void {
-  if (commitCleanup && Date.now() - commitCleanup.startedAt < COMMIT_CLEANUP_MAX_MS) return;
-  const p = (async () => {
+  if (commitCleanup) { console.warn('[vol-gc] commit file cleanup still running; skipped this pass'); return; }
+  const p: Promise<void> = (async () => {
     await dropUnlandedCommitFiles(cutoff).catch((e) => console.warn(`[vol-gc] unlanded commit files: ${e?.message ?? e}`));
     await purgeCommitTrash().catch((e) => console.warn(`[vol-gc] commit trash: ${e?.message ?? e}`));
-  })().finally(() => { if (commitCleanup?.p === p) commitCleanup = null; });
-  commitCleanup = { p, startedAt: Date.now() };
+  })().finally(() => { if (commitCleanup === p) commitCleanup = null; });
+  commitCleanup = p;
 }
 
-/** Resolves when the commit-file cleanup pass in flight (if any) has finished. For tests. */
-export async function settleCommitFilesCleanup(): Promise<void> {
-  while (commitCleanup) await commitCleanup.p;
+/** Resolves when the commit-file cleanup pass in flight (if any) has finished, or after timeoutMs. For tests. */
+export async function settleCommitFilesCleanup(timeoutMs = 30_000): Promise<void> {
+  const p = commitCleanup;
+  if (!p) return;
+  let t: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([p, new Promise<void>((r) => { t = setTimeout(r, timeoutMs); })]);
+  clearTimeout(t);
 }
 
 async function reapEndedRows(): Promise<number> {

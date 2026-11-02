@@ -110,6 +110,8 @@ dbTest('retention: an unlanded commit past its end of life has its own files mov
            VALUES (${vol}, ${orgId}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 2, 1, ${at})`;
   const dir = (c: string) => `it/vol/${orgId}/${vol}/commits/${c}/`;
   const trash = (day: string, c: string, f: string) => `it/vol/_trash/commits/${day}/${orgId}/${vol}/${c}/${f}`;
+  // A pass's own copy sits under <commit>/<pass>/<file>.
+  const passTrash = (day: string, c: string, f: string) => [...store.keys()].find((k) => k.startsWith(`it/vol/_trash/commits/${day}/${orgId}/${vol}/${c}/`) && k.endsWith(`/${f}`));
   const seed = (c: string, ageDays = 20) => { for (const f of FILES) store.set(`${dir(c)}${f}`, { body: new TextEncoder().encode(`${c}/${f}`), mtime: Date.now() - ageDays * DAY }); };
   const has = (c: string) => FILES.map((f) => store.has(`${dir(c)}${f}`));
   const intent = (c: string, state: string, finishedDaysAgo: number | null) => pg`
@@ -152,11 +154,11 @@ dbTest('retention: an unlanded commit past its end of life has its own files mov
   // Moved, not deleted: the bytes are in today's trash.
   for (const c of [dead, deadTwice]) {
     expect(has(c)).toEqual([false, false, false]);
-    for (const f of FILES) expect(new TextDecoder().decode(store.get(trash(today, c, f))!.body)).toBe(`${c}/${f}`);
+    for (const f of FILES) expect(new TextDecoder().decode(store.get(passTrash(today, c, f)!)!.body)).toBe(`${c}/${f}`);
   }
   // Untouched: landed, active, recent, re-begun, files re-put lately (a live retry).
   for (const c of [landed, active, recent, retried, young]) expect(has(c)).toEqual([true, true, true]);
-  for (const c of [landed, active, recent, retried, young]) for (const f of FILES) expect(store.has(trash(today, c, f))).toBe(false);
+  for (const c of [landed, active, recent, retried, young]) for (const f of FILES) expect(passTrash(today, c, f)).toBeUndefined();
   for (const k of shared) expect(store.has(k)).toBe(true);
   const left = (await pg`SELECT commit_id FROM volume_commit_intents WHERE org_id = ${orgId}` as any[]).map((r) => r.commit_id);
   expect(left.sort()).toEqual([active, recent, retried, retried, young].sort());
@@ -317,6 +319,6 @@ dbTest('the reaper puts a commit\'s files straight back when it lands between th
   // Nothing of the landed commit is gone or left in trash.
   for (const f of ['image.json', 'index.bin']) {
     expect(new TextDecoder().decode(store.get(`${dir}${f}`)!.body)).toBe(`${c}/${f}`);
-    expect([...store.keys()].some((k) => k.includes('/_trash/') && k.includes(`${c}/${f}`))).toBe(false);
+    expect([...store.keys()].some((k) => k.includes('/_trash/') && (k.includes(`${c}/`) && k.endsWith(`/${f}`)))).toBe(false);
   }
 }, 60_000);
