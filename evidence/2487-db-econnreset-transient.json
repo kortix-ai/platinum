@@ -41,7 +41,7 @@
       "command": "cd apps/api && bun test src/db/readOnlyRetry.test.ts (33/33)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on the old dbErrors the SELECT was not retried and surfaced ECONNRESET after 1 attempt"
+      "without_change": "failed on the old dbErrors: the pure read on a reset socket was not re-run"
     },
     {
       "id": "apps/api/src/dbErrors.test.ts: a socket reset is transient and a dropped connection; a quoted phrase is not",
