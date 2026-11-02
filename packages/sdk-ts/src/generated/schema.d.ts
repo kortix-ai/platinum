@@ -1744,9 +1744,9 @@ export interface components {
             placed_pool?: string | null;
             exposed?: components["schemas"]["ExposedPort"][];
             volume_mounts?: components["schemas"]["VolumeMount"][];
-            /** @description Present only when an optional mount (required: false) has no mount because its volume did not resolve. */
             /** @description Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them. */
             mounts_unavailable?: boolean;
+            /** @description Present only when an optional mount (required: false) has no mount because its volume did not resolve. */
             volume_mount_failures?: components["schemas"]["VolumeMountFailure"][];
         };
         ExecResponse: {
