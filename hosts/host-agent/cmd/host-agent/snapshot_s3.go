@@ -590,20 +590,21 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 				// Runs inside this goroutine so it overlaps with the rootfs
 				// materialize alongside it.
 				prefaultAt := time.Now()
-				if background {
-					warmOneSnapshot(snapDir)
-				} else {
+				if !background && fetchedHotPlan(snapDir) {
 					// A foreground fetch is followed at once by the resume, and
 					// this warm is on its critical path: the memory side
-					// (materialize + warm, ~357 + ~377 ms on the bench twin)
-					// outlasted the rootfs materialize (~540 ms) it runs beside.
-					// The resume's own sync warm reads less and faster — only
-					// the pages memory-hot names when the sidecar carries it
-					// (PT_RESUME_SYNC_WARM_HOT), else every data extent with
-					// parallel readers instead of this one sequential reader —
-					// so run that one here, still beside the rootfs; the resume
-					// then finds the image resident and skips its own pass.
+					// (materialize + full warm, ~357 + ~390 ms on the bench
+					// twin) outlasted the rootfs materialize (~550 ms) beside
+					// it. With the guest's wake-up pages in hand (memory-hot,
+					// PT_RESUME_SYNC_WARM_HOT) the resume's own sync warm reads
+					// only those (≤256 MiB instead of every data byte), so run
+					// that one here; the resume then finds them resident.
+					// Without memory-hot keep the full sequential read: the
+					// parallel data warm only moved the time into the rootfs
+					// materialize it shares the disk with (twin ABBA, 2026-11-02).
 					warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
+				} else {
+					warmOneSnapshot(snapDir)
 				}
 				prefaultMS = time.Since(prefaultAt).Milliseconds()
 			}
