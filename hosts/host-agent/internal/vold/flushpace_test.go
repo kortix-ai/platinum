@@ -158,6 +158,11 @@ func TestExplicitCommitIsNotFlushPaced(t *testing.T) {
 			t.Fatal("the flush commit never ran")
 		}
 	}
+	// The slow commit ends after its head CAS returns: what follows it (the
+	// state fsync) holds commitMu, and on a slow disk that alone took 360ms.
+	// The pacing is measured from the end of the commit, not of its CAS.
+	m.commitMu.Lock()
+	m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
 	if err := m.writeAt(ctx, []byte("second"), 5*UnitSize); err != nil {
 		t.Fatal(err)
 	}

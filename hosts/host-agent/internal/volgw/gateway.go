@@ -65,6 +65,9 @@ type Gateway struct {
 	// subNoReadAhead turns a sub_path build's read-ahead off (tests compare
 	// the two).
 	subNoReadAhead bool
+	// subDeltaCheckEvery overrides subDeltaCheckEvery (tests: 1 checks
+	// every delta derivation).
+	subDeltaCheckEvery int
 }
 
 // New builds a gateway.
@@ -228,6 +231,9 @@ type session struct {
 	// image (a sampled drive merge, indexcheck.go).
 	checkIndex bool
 	diverged   int // indexes the check found diverged (not inherited)
+	// verify, when set, checks the built index before the result's root
+	// objects are published (a sampled delta derivation, subimage.go).
+	verify func(idx *volimg.Index) error
 	// Paths an overwrite removed (a write, copy, move or upload), reported
 	// with the commit; the list is capped, the count is not.
 	overwritten      []volimg.Report
@@ -478,6 +484,26 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 	}
 	ups = append(ups, iups...)
 	ups = append(ups, volimg.Upload{File: dir + "/index.bin", Raw: idx.Raw})
+	if s.verify != nil {
+		// Everything but the two root objects first, then the check, then
+		// the roots: a result the check refuses is never at dir, where a
+		// later request would find it cached.
+		var roots, rest []volimg.Upload
+		for _, u := range ups {
+			if u.File == dir+"/image.json" || u.File == dir+"/index.bin" {
+				roots = append(roots, u)
+			} else {
+				rest = append(rest, u)
+			}
+		}
+		if _, err := volimg.UploadAll(s.ctx, s.g.cfg.Store, s.org, rest, s.g.cfg.Parallelism); err != nil {
+			return out, fmt.Errorf("volgw: upload: %w", err)
+		}
+		if err := s.verify(idx); err != nil {
+			return out, err
+		}
+		ups = roots
+	}
 	res, err := volimg.UploadAll(s.ctx, s.g.cfg.Store, s.org, ups, s.g.cfg.Parallelism)
 	if err != nil {
 		return out, fmt.Errorf("volgw: upload: %w", err)

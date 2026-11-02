@@ -237,6 +237,10 @@ func (s *Server) mount(id string, gen int) (*Mount, error) {
 
 // ServeHTTP implements the RPC.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// A call that reads a mount's epoch files (stats, a commit run inline)
+	// and faults panics: net/http recovers it and drops the connection, and
+	// the daemon keeps serving every other mount.
+	defer faultsAsPanics()()
 	p := strings.TrimPrefix(r.URL.Path, "/v1/")
 	recovering := s.recovering.Load()
 	if recovering && p != "version" && p != "config" && p != "handoff" {

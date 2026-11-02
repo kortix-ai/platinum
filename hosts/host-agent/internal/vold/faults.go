@@ -1,0 +1,108 @@
+//go:build linux
+
+package vold
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"runtime"
+	"runtime/debug"
+)
+
+// faultsAsPanics makes a memory fault in the calling goroutine (a read of a
+// mapping already unmapped, SIGBUS past the end of a truncated file) a panic
+// its recover catches. Without it the runtime ends the process on the fault,
+// and one mount's bug stalls every mount on the host until the next daemon
+// recovers them. It returns the restore, for a defer.
+func faultsAsPanics() func() {
+	old := debug.SetPanicOnFault(true)
+	return func() { debug.SetPanicOnFault(old) }
+}
+
+// errMountFaulted is what a faulted mount answers every commit with.
+var errMountFaulted = errors.New("vold: a memory fault hit this mount's live overlay files; it serves nothing until the daemon is replaced and reopens it")
+
+// memFault is the faulting address when p is a memory fault turned panic.
+func memFault(p any) (uintptr, bool) {
+	re, ok := p.(runtime.Error)
+	if !ok {
+		return 0, false
+	}
+	a, ok := re.(interface{ Addr() uintptr })
+	if !ok {
+		return 0, false
+	}
+	return a.Addr(), true
+}
+
+// liveEpochAt reports whether addr lies where one of the mount's live epochs
+// (active or frozen) had its file mapped.
+func (m *Mount) liveEpochAt(addr uintptr) bool {
+	ls := m.ls.Load()
+	if ls == nil {
+		return false
+	}
+	in := func(e *epoch) bool {
+		return e != nil && e.bm != nil && e.bm.size > 0 && addr >= e.bm.addr && addr < e.bm.addr+e.bm.size
+	}
+	if in(ls.active) {
+		return true
+	}
+	for _, e := range ls.frozen {
+		if in(e) {
+			return true
+		}
+	}
+	return false
+}
+
+// notePanic is told of every panic the mount's request, commit and
+// background paths recover. A memory fault inside a live epoch's mapping
+// means a file the mount still serves from was unmapped under it: the next
+// mapping there (another epoch's, typically) would answer later reads with
+// its own bytes and no fault at all. So the mount is fenced: every request
+// fails with EIO and nothing commits (a commit would publish those bytes),
+// until the host agent replaces the daemon (MountStats.Faulted) and the next
+// one reopens the mount from its files. A fault anywhere else (a stale
+// reader of a retired epoch) fails only its own work.
+func (m *Mount) notePanic(where string, p any) {
+	addr, ok := memFault(p)
+	if !ok || !m.liveEpochAt(addr) {
+		return
+	}
+	if !m.faulted.CompareAndSwap(false, true) {
+		return
+	}
+	err := fmt.Errorf("%s: %s faulted at %#x in a live epoch's mapping: %v", m.key(), where, addr, p)
+	s := errMountFaulted.Error()
+	m.lastErr.Store(&s)
+	log.Printf("[vold] %v; the mount is fenced until the daemon reopens it", err)
+	if m.d != nil {
+		m.d.alert("vold.mount_faulted", err, map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID})
+	}
+}
+
+// notePanicErr is notePanic for a panic another package's recover already
+// turned into an error carrying it (volimg.PanicError, from the chunk
+// planner's goroutines): a fault there is as much this mount's as one in
+// its own goroutines.
+func (m *Mount) notePanicErr(where string, err error) {
+	var pe interface {
+		error
+		PanicValue() any
+	}
+	if err != nil && errors.As(err, &pe) {
+		m.notePanic(where, pe.PanicValue())
+	}
+}
+
+// recoverFault is deferred, after faultsAsPanics, by a background goroutine
+// that reads the mount's epoch files: a panic there is logged (and fences
+// the mount when it hit a live epoch) instead of ending the daemon.
+func (m *Mount) recoverFault(where string) {
+	if p := recover(); p != nil {
+		log.Printf("[vold] %s %s: panic: %v", m.key(), where, p)
+		m.notePanic(where, p)
+	}
+}

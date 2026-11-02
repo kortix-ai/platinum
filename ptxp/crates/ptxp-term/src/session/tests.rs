@@ -1370,38 +1370,6 @@ async fn a_report_cut_across_reads_is_whole_or_nothing() {
     let _ = done(h).await;
 }
 
-/// Prod 2026-11-02 (main2, its holder from 2026-10-27): a TUI turned the
-/// mouse on and died without turning it off. The holder said nothing (an
-/// older one cannot), this window still thought the program wanted the
-/// mouse, and every move and scroll was typed at the zsh prompt:
-/// `35;43;22M35;43;21M…64;43;17M…0;43;17m`. Without a holder that vouches
-/// for the modes, this terminal never reports and nothing it sends anyway
-/// reaches the box.
-#[tokio::test]
-async fn with_an_older_holder_a_dead_tuis_mouse_never_types_into_the_shell() {
-    let mut r = rig(true).await;
-    // An older holder: a marker with an offset, no modes.
-    r.st.modes.lock().unwrap().push_back(Mode::Held(0));
-    let h = r.start(AttachOpts::default());
-    r.next().await;
-    r.until_out("drawn0").await;
-    // The TUI turns any-motion SGR mouse and focus on, then is killed: the
-    // shell's prompt comes back with nothing turning them off.
-    r.ctl(0, Ctl::Send(b"\x1b[?1003h\x1b[?1006h\x1b[?1004hREADME\r\nmain2 /work/Projects/kortix/suna-harness-platform-copy harness-platform-copy > ")).await;
-    r.until_out("copy > ").await;
-    let out = r.out.text();
-    let mut term = crate::modes::Modes::default();
-    term.observe(out.as_bytes());
-    assert!(!term.state.reports(), "this terminal was left reporting: {out:?}");
-    // What a terminal still in that mode sends: moves, wheel, a click.
-    for k in [&b"\x1b[<35;43;22M\x1b[<35;43;21M"[..], b"\x1b[<64;43;17M\x1b[<65;43;17M", b"\x1b[<0;43;17M\x1b[<0;43;17m", b"\x1b[I"] {
-        r.key(k).await;
-    }
-    r.key(b"ls\r").await;
-    assert_eq!(r.next().await, Ev::Key(0, b"ls\r".to_vec()), "only the key reaches the box");
-    r.ctl(0, Ctl::Close(1000)).await;
-    let _ = done(h).await;
-}
 
 /// A holder that vouches for the modes (`PTXP_HOLD_PROTO=2`): the program's
 /// mouse works, and when the holder turns it off (the program is gone and
@@ -1605,14 +1573,15 @@ async fn a_window_is_a_local_tab_through_outages_sleeps_and_dead_programs() {
     let _ = done(h).await;
 }
 
-/// The same over an older holder (main2's, 2026-11-02): no modes vouched
-/// for. The screen is the local tab's; reporting is never turned on in the
-/// window (a TUI gets no mouse until the box's ptxp is updated), and nothing
-/// ever reaches the shell.
-#[tokio::test]
-async fn over_an_older_holder_a_window_never_reports_and_never_types() {
+/// Claude Code over a holder of any version: it takes the alternate screen,
+/// turns the mouse on (button and drag tracking, SGR) and alternate scroll.
+/// A local tab hands it every wheel turn as a mouse report, and so must a
+/// window (#2485 stripped its mouse over an older holder: the terminal then
+/// turned the wheel into arrow keys, and Claude Code moved through its input
+/// history instead of scrolling, 2026-11-02).
+async fn claude_like_tui_scrolls_with_the_wheel(vouch: bool) {
     let mut r = rig(true).await;
-    r.st.modes.lock().unwrap().extend((0..6).map(|_| Mode::Holder(false)));
+    r.st.modes.lock().unwrap().extend((0..4).map(|_| Mode::Holder(vouch)));
     let mut local: Vec<u8> = Vec::new();
     macro_rules! prog {
         ($b:expr) => {{
@@ -1621,32 +1590,35 @@ async fn over_an_older_holder_a_window_never_reports_and_never_types() {
             r.prog(b);
         }};
     }
-    prog!(b"dev@box ~ $ ");
+    prog!(b"dev@box ~ $ claude\r\n");
     let h = r.start(AttachOpts::default());
     r.next().await;
-    wait_for_out(&r, b"dev@box ~ $ ").await;
-    r.same_as_local("a plain shell", &local, false);
-    r.mouse("a plain shell", false).await;
-    prog!(&[TUI_ON, b"\x1b[H\x1b[2JTUI one"].concat());
-    wait_for_out(&r, b"TUI one").await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    r.same_as_local("a mouse TUI", &local, true);
-    r.mouse("a mouse TUI", false).await;
-    prog!(PROMPT);
+    wait_for_out(&r, b"claude").await;
+    const CLAUDE_ON: &[u8] = b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1007h\x1b[?2004h\x1b[?25l";
+    prog!(&[CLAUDE_ON, b"\x1b[H\x1b[2J> the session\x1b[24;1H> input"].concat());
+    wait_for_out(&r, b"> input").await;
+    r.same_as_local("Claude Code", &local, false);
+    assert!(r.out.text().contains("\x1b[?1007h"), "alternate scroll passed on as asked");
+    r.mouse("Claude Code: the wheel", true).await;
+    // And after a long outage, the same.
     *r.fake.connect_delay.lock().unwrap() = Duration::from_millis(1600);
     r.ctl(0, Ctl::Cut).await;
+    prog!(b"\x1b[2;1Hmore of the session");
     let Ev::Init(1, _) = r.next().await else { panic!() };
-    prog!(b"ls\r\nREADME.md");
-    wait_for_out(&r, b"README.md").await;
+    wait_for_out(&r, b"more of the session").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    r.same_as_local("a killed TUI's shell after an outage", &local, true);
-    r.mouse("a killed TUI's shell after an outage", false).await;
-    *r.fake.connect_delay.lock().unwrap() = Duration::ZERO;
-    r.wakes.bump();
-    let Ev::Init(2, _) = r.next().await else { panic!() };
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    r.same_as_local("after a sleep", &local, true);
-    r.mouse("after a sleep", false).await;
-    r.ctl(2, Ctl::Close(1000)).await;
+    r.same_as_local("Claude Code after an outage", &local, false);
+    r.mouse("Claude Code after an outage: the wheel", true).await;
+    r.ctl(1, Ctl::Close(1000)).await;
     let _ = done(h).await;
+}
+
+#[tokio::test]
+async fn a_claude_like_tui_scrolls_with_the_wheel_over_a_vouching_holder() {
+    claude_like_tui_scrolls_with_the_wheel(true).await;
+}
+
+#[tokio::test]
+async fn a_claude_like_tui_scrolls_with_the_wheel_over_an_older_holder() {
+    claude_like_tui_scrolls_with_the_wheel(false).await;
 }
