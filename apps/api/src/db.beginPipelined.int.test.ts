@@ -386,3 +386,76 @@ run('a failure inside the group fails the rest of it and rolls back whole', asyn
   const rows = await sql!`select id from begin_pipelined_probe`;
   expect(rows.length).toBe(0);
 });
+
+// A grouped statement is not retried, but a plan a migration made stale
+// (0A000 "cached plan must not change result type") is still dropped, so the
+// next transaction prepares it afresh instead of failing until the
+// connection is recycled.
+run('a stale prepared plan as the first statement recovers after a migration', async () => {
+  const one = postgres(url!, { max: 1, prepare: true, ssl: false, onnotice: () => {} });
+  try {
+    await one`drop table if exists begin_pipelined_stale`;
+    await one`create table begin_pipelined_stale (id int primary key, a int)`;
+    await one`insert into begin_pipelined_stale values (1, 1)`;
+    await one.begin((tx) => tx`select * from begin_pipelined_stale where id = ${1}`); // prepared on this connection
+    await sql!`alter table begin_pipelined_stale add column b int`; // another connection migrates
+    let fails = 0;
+    for (let i = 0; i < 5; i++) await one.begin((tx) => tx`select * from begin_pipelined_stale where id = ${1}`).catch(() => fails++);
+    expect(fails).toBeLessThanOrEqual(1); // the stale plan costs one failure, as without the group
+    const [row] = await one.begin((tx) => tx`select * from begin_pipelined_stale where id = ${1}`);
+    expect(Object.keys(row).sort()).toEqual(['a', 'b', 'id']);
+  } finally {
+    await one`drop table if exists begin_pipelined_stale`;
+    await one.end({ timeout: 2 });
+  }
+});
+
+// COPY FROM STDIN as a grouped statement: the server ignores the group's
+// Sync while in copy-in mode, so the copy's end carries one of its own.
+run('a COPY FROM STDIN right behind BEGIN completes and the transaction commits', async () => {
+  const one = postgres(url!, { max: 1, ssl: false, onnotice: () => {} });
+  try {
+    await one`create table if not exists begin_pipelined_copy (id int primary key, v text)`;
+    await one`truncate begin_pipelined_copy`;
+    const done = one.begin(async (tx) => {
+      const w = await tx`copy begin_pipelined_copy (id, v) from stdin`.writable();
+      w.write('1\tcopied\n');
+      w.end();
+      await new Promise((res, rej) => { w.on('finish', res); w.on('error', rej); });
+      const [{ n }] = await tx`select count(*)::int as n from begin_pipelined_copy`;
+      return n;
+    });
+    const n = await Promise.race([done, new Promise((_, rej) => setTimeout(() => rej(new Error('copy wedged the connection')), 3000))]);
+    expect(n).toBe(1);
+    const rows = await one`select id, v from begin_pipelined_copy`;
+    expect(rows.map((r) => [r.id, r.v])).toEqual([[1, 'copied']]);
+  } finally {
+    await one`drop table if exists begin_pipelined_copy`;
+    await one.end({ timeout: 2 });
+  }
+});
+
+// The transaction's backend dies mid-body: the body's next statement must
+// fail, not run in autocommit on the connection the pool reconnects.
+run('after its connection is killed, the body runs nothing more', async () => {
+  const one = postgres(url!, { max: 1, ssl: false, onnotice: () => {} });
+  try {
+    await one`create table if not exists begin_pipelined_killed (id int primary key)`;
+    await one`truncate begin_pipelined_killed`;
+    let body: Promise<unknown> | undefined;
+    let late: unknown = 'not run';
+    await one.begin((tx) => (body = (async () => {
+      const [{ pid }] = await tx`select pg_backend_pid() as pid`;
+      await sql!`select pg_terminate_backend(${pid})`;
+      await new Promise((r) => setTimeout(r, 200 + DELAY_MS)); // the close reaches the driver
+      late = await tx`insert into begin_pipelined_killed (id) values (1)`.then(() => 'ran', (e) => e);
+    })())).catch(() => {});
+    await body?.catch(() => {});
+    expect(late).toBeInstanceOf(Error);
+    const rows = await one`select id from begin_pipelined_killed`;
+    expect(rows.length).toBe(0);
+  } finally {
+    await one`drop table if exists begin_pipelined_killed`;
+    await one.end({ timeout: 2 });
+  }
+});
