@@ -341,3 +341,28 @@ func TestUploadAnsweredWithAnotherShaFailsTheCommit(t *testing.T) {
 		t.Fatalf("%d submits after a mismatched upload", len(cp.reqs))
 	}
 }
+
+// freshFailStore is a failStore that also takes PutFresh (as the S3 store
+// does), answering it like Put.
+type freshFailStore struct{ *failStore }
+
+func (s freshFailStore) PutFresh(ctx context.Context, org string, raw []byte) (string, bool, error) {
+	return s.Put(ctx, org, raw)
+}
+
+// The sha check covers the PutFresh path too.
+func TestFreshUploadAnsweredWithAnotherShaFailsTheCommit(t *testing.T) {
+	ctx := context.Background()
+	st := freshFailStore{&failStore{memStore: memStore{m: map[string][]byte{}}, wrong: true}}
+	m, cp, _ := newFastMount(t, 4*BlockSize, true)
+	m.d.cfg.Store = st
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{5}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err == nil || !strings.Contains(err.Error(), "stored as") {
+		t.Fatalf("commit: %v, want the sha mismatch", err)
+	}
+	if len(cp.reqs) != 0 || st.puts.Load() == 0 {
+		t.Fatalf("%d submits, %d PUTs", len(cp.reqs), st.puts.Load())
+	}
+}
