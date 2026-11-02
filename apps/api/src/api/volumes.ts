@@ -987,6 +987,19 @@ async function isSameAttach(orgId: string, row: MountRow, req: { volume: string;
   return sameMountSpec(row, { volumeId: vol.id, mountPath: row.mountPath, subPath: req.subdir, readOnly: req.readOnly, pinnedCommitId: pinned, share: req.share });
 }
 
+/**
+ * The command a replayed attach waits on: the mount's own, while it is still
+ * pending. A mounted row is the answer as it stands, whatever its commandId
+ * names. That is not always the attach: a detach keeps its command on the row
+ * after it gives up (gc.ts settleStuckMountCommands), and waiting on that
+ * failed detach answered every attach of the same volume at the same path 503
+ * "could not be attached; retry" while the mount sat there attached (rig
+ * 2026-11-02, a host agent restarted mid-detach).
+ */
+function attachCommandOf(row: Pick<MountRow, 'state' | 'commandId'>): string | null {
+  return row.state === 'mounted' ? null : (row.commandId ?? null);
+}
+
 /** Waits on the mount's command and answers: 201 a new mount, 200 a replayed one, 202 either still pending. */
 async function answerAttach(c: any, mountId: string, cmdId: string | null, replayed: boolean, clock?: PhaseClock) {
   const cmd = cmdId ? await waitForCommand(cmdId, MOUNT_WAIT_MS) : null;
@@ -1143,7 +1156,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const live = await liveP;
     clock.mark('replay');
     if (live && await isSameAttach(auth.orgId, live, { volume: body.volume, subdir, readOnly, ref, share, required })) {
-      return answerAttach(c, live.id, live.commandId, true);
+      return answerAttach(c, live.id, attachCommandOf(live), true);
     }
     const set = await prepareMountSet(auth.orgId, [spec], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
     clock.mark('prepare');
@@ -1194,7 +1207,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // flight): the sandbox row lock serialized them, so this one sees the
       // first one's row and answers with it rather than a 409.
       if (clash && !isHeld(clash) && sameMountSpec(clash, { volumeId: prepared!.vol.id, mountPath, subPath: prepared!.subPath, readOnly: prepared!.readOnly, pinnedCommitId: prepared!.pinnedCommitId ?? null, share })) {
-        return { row: clash, cmd: clash.commandId as string | null, replayed: true };
+        return { row: clash, cmd: attachCommandOf(clash), replayed: true };
       }
       if (clash) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clash.mountPath}`, { path: clash.mountPath });
       // A volume some sandbox boots from, or mounts exclusively, has one
