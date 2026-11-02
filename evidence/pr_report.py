@@ -299,124 +299,98 @@ def summarize_jobs(jobs):
     }
 
 
+def _pl(n, word, plural=None):
+    return f"{_n(n)} {word if n == 1 else (plural or word + 's')}"
+
+
 def render(pr, run, jobs, evidence, generated=None):
-    """The comment, Markdown. `evidence` is [(path, doc, problems)]."""
+    """The comment, Markdown: one screen (headline, claim, one table, the panel), the rest folded.
+    `evidence` is [(path, doc, problems)]."""
     s = summarize_jobs(jobs)
-    docs = [(p, d, probs) for p, d, probs in evidence]
+    tt = s["tests"]
+    docs = list(evidence)
     gates = [e for _, d, _ in docs for e in (d.get("eval") or []) if isinstance(e, dict) and e.get("kind") == "preprod-gate"]
     feature = any(l["name"] == "feature" for l in pr.get("labels") or [])
     ev_ok = all(not probs for _, _, probs in docs) and (bool(docs) or not feature)
     gate_ok = all(g.get("verdict") == "PASS" for g in gates)
+    ci = (f"{s['ok']}/{s['ran']} CI jobs · {_pl(tt['pass'], 'test')}" if not s["failed"] else
+          f"{_pl(len(s['failed']), 'CI job')} failing: {', '.join(_short(n) for n in s['failed'][:3])}")
+    ev = "evidence valid" if docs and ev_ok else ("evidence invalid" if docs else ("evidence missing" if feature else "no evidence (not a feature PR)"))
+    gt = (f"gate {gates[0].get('verdict')}" if gates else "no gate run")
     if s["pending"]:
-        head, icon = f"CI running · {s['ok']}/{s['ran']} jobs done", "⏳"
-    elif s["failed"] or not ev_ok or not gate_ok:
-        bits = ([f"{len(s['failed'])} CI job(s) failing"] if s["failed"] else []) + \
-               (["evidence missing or invalid"] if not ev_ok else []) + (["pre-prod gate not PASS"] if not gate_ok else [])
-        head, icon = " · ".join(bits), "❌"
+        icon, head = "⏳", f"CI running: {s['ok']}/{s['ran']} jobs done · {ev} · {gt}"
     else:
-        head, icon = f"all {s['ran']} CI jobs pass · {_n(s['tests']['pass'])} tests", "✅"
+        icon = "✅" if not s["failed"] and ev_ok and gate_ok else "❌"
+        head = f"{ci} · {ev} · {gt}"
     sha = (run or {}).get("head_sha") or pr["head"]["sha"]
-    L = [MARKER, f"## {icon} PR report · {head}", ""]
-    run_link = f"[Tests run {run['id']}]({run['html_url']})" if run else "no Tests run yet"
-    L.append(f"`{sha[:9]}` · {run_link} · updated {generated or time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}")
-    L.append("")
-    # Verdict table.
-    tt = s["tests"]
-    L += ["| | Verdict | |", "|---|---|---|"]
-    L.append(f"| **CI** | {'✅' if not s['failed'] and not s['pending'] else ('⏳' if s['pending'] else '❌')} {s['ok']}/{s['ran']} jobs pass"
-             f"{f' ({s['total'] - s['ran']} skipped)' if s['total'] > s['ran'] else ''} | {_n(tt['pass'])} tests pass, {_n(tt['fail'])} fail, {_n(tt['skip'])} skipped |")
-    if docs:
-        for p, d, probs in docs:
-            tests = d.get("tests") or []
-            disc = sum(1 for t in tests if isinstance(t, dict) and t.get("fails_without_change"))
-            L.append(f"| **Evidence** | {'✅ valid' if not probs else f'❌ {len(probs)} problem(s)'} | `{p}`: {len(d.get('metrics') or [])} metric(s),"
-                     f" {len(tests)} test(s) ({disc} fail without the change), {len(d.get('eval') or [])} eval(s) |")
-    else:
-        L.append(f"| **Evidence** | {'❌ missing' if feature else '— not a feature PR'} | {'label `feature` requires evidence/<pr>-<feature>.json' if feature else 'no `feature` label'} |")
-    for g in gates:
-        t = g.get("tests") or {}
-        lat = g.get("latency_p50_ms") or {}
-        steady = sum(1 for r in lat.values() if isinstance(r, dict) and r.get("state") in ("steady", "improved"))
-        L.append(f"| **Pre-prod gate** | {'✅' if g.get('verdict') == 'PASS' else '❌'} {g.get('verdict')} | {_n(t.get('pass'))}/{_n(t.get('total'))} dynamic tests,"
-                 f" {_n(t.get('not_run'))} not run · latency {steady}/{len(lat)} steps steady · run `{g.get('run_id')}` |")
-    if not gates:
-        L.append("| **Pre-prod gate** | — not run | runtime changes: `research_notes/autoeng-loop/preprod/preprod-gate.sh <sha>` (bench/main) |")
-    L.append("")
-    # Claim.
-    for p, d, probs in docs:
+    run_link = f"[Tests run]({run['html_url']})" if run else "no Tests run yet"
+    L = [MARKER, f"## {icon} {head}", "",
+         f"`{sha[:9]}` · {run_link} · {generated or time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}", ""]
+    for p, d, _ in docs:
         if d.get("claim"):
-            L += [f"> **{_cell(d.get('feature', ''), 64)}**: {_cell(d['claim'], 240)}", ""]
-        if probs:
-            L += ["**Evidence problems** (`python3 evidence/check.py --pr {} --git`):".format(pr["number"]), ""]
-            L += [f"- {_cell(x, 220)}" for x in probs[:10]] + [""]
-    # The panel: what ran, drawn like the Benchmaxxer's.
+            L += [f"> {_cell(d['claim'], 240)}", ""]
+    # One table: the three verdicts.
+    ci_cell = (f"{'✅' if not s['failed'] and not s['pending'] else ('⏳' if s['pending'] else '❌')} "
+               f"{_n(tt['pass'])} pass · {_n(tt['fail'])} fail · {_n(tt['skip'])} skip")
+    if docs:
+        p, d, probs = docs[0]
+        disc = sum(1 for t in d.get("tests") or [] if isinstance(t, dict) and t.get("fails_without_change"))
+        ev_cell = (f"✅ {_pl(len(d.get('metrics') or []), 'metric')} · {_pl(disc, 'test')} {'fails' if disc == 1 else 'fail'} without the change" if not probs
+                   else f"❌ {_pl(len(probs), 'problem')}: {_cell(probs[0].split(': ', 1)[-1], 90)}")
+    else:
+        ev_cell = "❌ missing (`feature` label)" if feature else "—"
+    if gates:
+        g = gates[0]; t = g.get("tests") or {}; lat = g.get("latency_p50_ms") or {}
+        steady = sum(1 for r in lat.values() if isinstance(r, dict) and r.get("state") in ("steady", "improved"))
+        gate_cell = f"{'✅' if g.get('verdict') == 'PASS' else '❌'} {g.get('verdict')} · {_n(t.get('pass'))}/{_n(t.get('total'))} dynamic · latency {steady}/{len(lat)} steady"
+    else:
+        gate_cell = "— not run"
+    L += ["| CI | Evidence | Pre-prod gate |", "|---|---|---|", f"| {ci_cell} | {ev_cell} | {gate_cell} |", ""]
+    # The panel.
     counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
-    charts = [chart(f"Tests each CI job ran: {_n(tt['pass'])} pass, {_n(tt['fail'])} fail", [_short(j["name"]) for j in counted],
+    charts = [chart(f"Tests per CI job ({_n(tt['pass'])} pass, {_n(tt['fail'])} fail)", [_short(j["name"]) for j in counted],
                     [(j["tests"] or {}).get("pass", 0) for j in counted], y="tests")]
     for g in gates:
-        tiers = (g.get("tests") or {}).get("tiers") or {}
-        charts.append(chart(f"Pre-prod gate: {_n((g.get('tests') or {}).get('pass'))}/{_n((g.get('tests') or {}).get('total'))} dynamic tests by tier (line = checks)",
-                            list(tiers), [v.get("pass", 0) for v in tiers.values()], [v.get("checks", 0) for v in tiers.values()], y="checks"))
         lat = g.get("latency_p50_ms") or {}
-        charts.append(chart("Pre-prod gate latency p50 (bars = candidate, line = reference)", list(lat),
+        charts.append(chart("Pre-prod gate latency p50 ms (bars candidate, line reference)", [k.replace("client.", "").replace("boot.", "") for k in lat],
                             [r.get("candidate") or 0 for r in lat.values()], [r.get("reference") or 0 for r in lat.values()], y="ms"))
-    charts = [c for c in charts if c]
-    if charts:
-        L += ["### Panel", ""] + [x for c in charts for x in (c, "")]
-    # CI jobs.
-    L += [f"<details><summary><b>CI jobs</b>: {s['ok']}/{s['ran']} pass · {_n(tt['pass'])} tests</summary>", "",
-          "| Job | Result | Tests | Time |", "|---|---|---|---:|"]
+    L += [x for c in charts if c for x in (c, "")]
+    # Problems stay visible; everything else folds.
+    for p, d, probs in docs:
+        if probs:
+            L += [f"**Evidence problems** (`python3 evidence/check.py --pr {pr['number']} --git`):", ""] + [f"- {_cell(x, 220)}" for x in probs[:10]] + [""]
+    for p, d, _ in docs:
+        D = []
+        ms = [m for m in d.get("metrics") or [] if isinstance(m, dict)]
+        if ms:
+            D += ["| Metric | Before | After | Unit | n | Where |", "|---|---:|---:|---|---:|---|"]
+            for m in ms:
+                n = m.get("n", f"{m.get('n_before', '—')} / {m.get('n_after', '—')}")
+                where = m.get("where") or " → ".join(x for x in [m.get("where_before"), m.get("where_after")] if x)
+                D.append(f"| {_cell(m.get('name'), 90)} | {_n(m.get('before'))} | {_n(m.get('after'))} | {_cell(m.get('unit', ''), 16)} | {_n(n) if isinstance(n, int) else n} | {where} |")
+            D.append("")
+        for t in [t for t in d.get("tests") or [] if isinstance(t, dict) and t.get("fails_without_change")]:
+            D.append(f"- ✅ `{_cell(t.get('id'), 120)}`: without the change, {_cell(t.get('without_change'), 160)}")
+        for g in [e for e in d.get("eval") or [] if isinstance(e, dict) and e.get("kind") == "preprod-gate"]:
+            tiers = (g.get("tests") or {}).get("tiers") or {}
+            D.append(f"- ✅ gate `{g.get('run_id')}` vs `{g.get('reference')}`: " + ", ".join(f"{k} {v.get('pass')}/{v.get('checks')}" for k, v in tiers.items()))
+        for e in [e for e in d.get("eval") or [] if isinstance(e, dict) and e.get("kind") != "preprod-gate"]:
+            D.append(f"- ✅ {e.get('kind')} `{str(e.get('commit'))[:9]}`: {_cell(e.get('detail'), 180)}")
+        for gp in [g for g in d.get("not_measured") or [] if isinstance(g, dict)]:
+            D.append(f"- ⏳ not measured: {_cell(gp.get('what'), 100)} ({_cell(gp.get('why'), 140)})")
+        if d.get("rollback"):
+            D.append(f"- ↩︎ rollback: {_cell(d['rollback'], 200)}")
+        if D:
+            L += [f"<details><summary><b>Evidence</b> <code>{p}</code></summary>", ""] + D + ["", "</details>", ""]
+    L += [f"<details><summary><b>CI jobs</b> ({s['ok']}/{s['ran']} pass)</summary>", "", "| Job | Result | Tests | Time |", "|---|---|---|---:|"]
     for j in sorted(jobs, key=lambda j: (j.get("conclusion") == "skipped", j["name"])):
         t = j.get("tests") or {}
         counts = ", ".join(x for x in [f"{_n(t.get('pass'))} pass" if t.get("pass") else "",
                                        f"**{_n(t.get('fail'))} fail**" if t.get("fail") else "",
                                        f"{_n(t.get('skip'))} skip" if t.get("skip") else ""] if x)
-        notes = "; ".join(t.get("notes") or [])
-        cell = " · ".join(x for x in [counts, notes] if x) or ("—" if j.get("conclusion") == "skipped" else "")
-        L.append(f"| [{_cell(j['name'], 60)}]({j.get('html_url', '')}) | {ICON.get(j.get('conclusion'), '⏳')} {j.get('conclusion') or j.get('status')}"
-                 f" | {_cell(cell, 200)} | {_dur(j.get('started_at'), j.get('completed_at'))} |")
+        cell = " · ".join(x for x in [counts, "; ".join(t.get("notes") or [])] if x) or ("—" if j.get("conclusion") == "skipped" else "")
+        L.append(f"| [{_cell(_short(j['name']), 40)}]({j.get('html_url', '')}) | {ICON.get(j.get('conclusion'), '⏳')} | {_cell(cell, 120)} | {_dur(j.get('started_at'), j.get('completed_at'))} |")
     L += ["", "</details>", ""]
-    # Evidence detail.
-    for p, d, _ in docs:
-        ms = [m for m in d.get("metrics") or [] if isinstance(m, dict)]
-        if ms:
-            L += ["### Metrics", "", "| Metric | Before | After | Unit | n | Where | Source |", "|---|---:|---:|---|---:|---|---|"]
-            for m in ms:
-                n = m.get("n", f"{m.get('n_before', '—')} / {m.get('n_after', '—')}")
-                where = m.get("where") or " → ".join(x for x in [m.get("where_before"), m.get("where_after")] if x)
-                L.append(f"| {_cell(m.get('name'), 90)} | {_n(m.get('before'))} | {_n(m.get('after'))} | {_cell(m.get('unit', ''), 16)} | {_n(n) if isinstance(n, int) else n}"
-                         f" | {where} | <sub>{_cell(m.get('source'), 140)}</sub> |")
-            L.append("")
-        ts = [t for t in d.get("tests") or [] if isinstance(t, dict)]
-        if ts:
-            L += ["### Tests that prove it", ""]
-            for t in ts:
-                if t.get("fails_without_change"):
-                    L.append(f"- ✅ `{_cell(t.get('id'), 140)}`  \n  without the change: _{_cell(t.get('without_change'), 200)}_")
-            rest = [t for t in ts if not t.get("fails_without_change")]
-            if rest:
-                L.append(f"- ✅ also passing: " + "; ".join(f"`{_cell(t.get('id'), 90)}`" for t in rest))
-            L.append("")
-        for g in [e for e in d.get("eval") or [] if isinstance(e, dict) and e.get("kind") == "preprod-gate"]:
-            t = g.get("tests") or {}
-            L += [f"### Pre-prod gate (load lane): {g.get('verdict')}", "",
-                  f"run `{g.get('run_id')}` against `{g.get('reference')}` · giga `{g.get('giga')}` · commit `{str(g.get('commit'))[:12]}`", "",
-                  "| Tier | Checks | Pass | Fail | Skip |", "|---|---:|---:|---:|---:|"]
-            for tier, v in (t.get("tiers") or {}).items():
-                L.append(f"| {tier} | {_n(v.get('checks'))} | {_n(v.get('pass'))} | {_n(v.get('fail'))} | {_n(v.get('skip'))} |")
-            L += ["", "| Step (p50) | Candidate | Reference | State |", "|---|---:|---:|---|"]
-            for k, r in (g.get("latency_p50_ms") or {}).items():
-                L.append(f"| {k} | {_n(r.get('candidate'))} ms | {_n(r.get('reference'))} ms | {r.get('state')} |")
-            L.append("")
-        other = [e for e in d.get("eval") or [] if isinstance(e, dict) and e.get("kind") != "preprod-gate"]
-        if other:
-            L += ["### Evals", ""] + [f"- {ICON.get('success' if e.get('result') == 'pass' else 'failure')} **{e.get('kind')}** `{str(e.get('commit'))[:12]}`: {_cell(e.get('detail'), 200)}" for e in other] + [""]
-        gaps = [g for g in d.get("not_measured") or [] if isinstance(g, dict)]
-        if gaps:
-            L += ["### Not measured yet", ""] + [f"- **{_cell(g.get('what'), 120)}**: {_cell(g.get('why'), 200)}" for g in gaps] + [""]
-        if d.get("rollback"):
-            L += [f"**Rollback:** {_cell(d['rollback'], 240)}", ""]
-    L.append(f"<sub>evidence/pr_report.py · rules: AGENTS.md \"Feature evidence\", evidence/README.md · refreshed after every Tests run</sub>")
     return "\n".join(L) + "\n"
 
 
