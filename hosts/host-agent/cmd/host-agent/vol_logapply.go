@@ -162,7 +162,21 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		pending := volLogPending[p.MountID]
 		delete(volLogPending, p.MountID)
 		volLogMu.Unlock()
-		entries, last, more, err := volReadDriveLog(ctx, p.MountID, after)
+		// The first round takes the rows the command carries, when they
+		// follow on from the cursor; every other round reads the log, so
+		// what was appended since (its command coalesced into this run, or
+		// stripped of its rows by the control plane) is never left out.
+		var entries []volLogEntry
+		var last int64
+		var more bool
+		var err error
+		inl := false
+		if round == 0 {
+			entries, last, inl = p.inline(after)
+		}
+		if !inl {
+			entries, last, more, err = volReadDriveLog(ctx, p.MountID, after)
+		}
 		if err != nil {
 			if volLogReadBusy(err) {
 				volLogDefer(p.MountID, pending)

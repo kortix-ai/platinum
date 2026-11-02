@@ -158,7 +158,10 @@ const (
 // commit may arrive with indexPending and no index; the host reports the
 // index later through POST vol/commits/:id/index), the RPO policy
 // (rpoAlertS, backpressureS, backpressureBytes) and the heartbeat's volSave.
-const VolCapability = 12
+// 13: a volume.logapply may carry its append's rows (prev, last, entries:
+// cmd/host-agent vol_logapply.go); a run whose cursor is at or past prev
+// applies them without reading the log first.
+const VolCapability = 13
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).

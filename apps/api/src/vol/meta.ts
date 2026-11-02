@@ -80,6 +80,13 @@ export const VOL_V_SHARE_MOVE = 11;
  */
 export const VOL_V_ASYNC_INDEX = 12;
 /**
+ * Hosts from this vol_v on take a volume.logapply that carries its append's
+ * rows (prev, last, entries: vol/driveLog.ts fanOutFresh). A run whose cursor
+ * is at or past prev applies them without reading the log first; any other
+ * run, and every later round, reads the log as before.
+ */
+export const VOL_V_DRIVE_LOG_INLINE = 13;
+/**
  * Most metadata bytes one commit may carry inline (decoded). A map segment is
  * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or
  * three of them (the journal and the data), so this leaves room for those
