@@ -542,7 +542,24 @@ var (
 	volLogRuns    = map[string]*volLogRun{}
 )
 
-type volLogRun struct{ again bool }
+// volLogRun is a mount's running volume.logapply. again: another command
+// arrived while it ran; carried: the rows its own command and those others
+// carried (vol_logapply.go volLogRun.keep), which a round applies instead of
+// reading the log when they follow on from its cursor. Under volLogMu.
+type volLogRun struct {
+	again    bool
+	carried  []volLogCarried
+	carriedN int // entries held in carried
+	carriedB int // inline bytes held in carried
+}
+
+// volLogCarried is one command's rows: every entry the log serves this mount
+// after prev, up to last.
+type volLogCarried struct {
+	prev, last int64
+	entries    []volLogEntry
+	bytes      int
+}
 
 var volLogHolds atomic.Uint64
 
