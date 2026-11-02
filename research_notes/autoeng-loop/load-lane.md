@@ -14,19 +14,27 @@ rating queue. Target `lane` is in `/opt/giga/targets.json` and in `verify/giga/d
 
 ## Code and setup
 
-- **CP:** runs prod's code (`GET /` → `git:c48504921870` since 2026-10-18 16:55 UTC). Unit
-  `platinum-lane-cp` (Bun 1.4.2 at `/opt/bun-1.4.2/bun`), env `/etc/platinum/control-plane.env`.
+- **CP:** observed at 2026-10-25 21:15:25 UTC on main
+  `git:cd8e1ffdca34e0e358c2a1489f68918a9a3cd662`, with `/health` HTTP 200 and
+  zero invalid indexes after both migration lanes (146 Drizzle / 37 dated SQL).
+  Unit `platinum-lane-cp` uses Bun 1.4.2 at `/opt/bun-1.4.2/bun` and
+  `/etc/platinum/control-plane.env`. This is an observation, not continued
+  deployment or live-correctness certification.
   - `PT_SBX_DOMAIN=78.232.61.154.sslip.io`, with Caddy terminating preview TLS.
   - `PT_SPAWN_BURST` and `PT_SPAWN_RATE_PER_S` copied from the bench CP, so the eval
     runner's single IP is not throttled.
-- **Hosts:** at prod parity:
-  - kernel 6.8.0-88;
-  - host-agent `git:c48504921870` (invm-agent, pt-ka and pt-volfs from the same build);
+- **Hosts:** both passed the rollout health gate in that observation:
+  - host-agent `git:cd8e1ffdca34` (invm-agent, pt-ka and pt-volfs from the same build);
   - CH `34667cc23b8a`, prod's patched build (patches 0001–0006, incl. the CVE-2026-99999 guard),
     copied off prod host 51.158.248.121; the old `f3bd0ce07581` is kept as `cloud-hypervisor.prev`;
   - `PT_GUEST_KVER=6.8.0-88-generic`, `PT_GUEST_KMOD=1`, `PT_CAS_COMPRESS=zstd`.
-- **To move the lane to a new prod head:** `research_notes/autoeng-loop/lane-roll.sh <sha> --proof`
-  (see "Rolling the lane" below). Never hand-roll pieces of it.
+- **To move the lane to an exact candidate:** `research_notes/autoeng-loop/lane-roll.sh <sha> --proof`
+  (see "Rolling the lane" below). The CP records the full SHA; host binary stamps
+  retain the verified 12-character form. Both optional proof commands must
+  succeed: failed or unproven Giga correctness and failed resume checks return
+  nonzero, never a `PASS roll` banner. Each SHA reserves its own evidence
+  directory; an earlier attempt is not deleted or replayed. SSH trust remains
+  strict and production configuration reads keep database credentials off argv.
 - **Access from the bench CP:**
   - hosts: `/root/.ssh/lane_hosts_ed25519` as ubuntu;
   - CP: `/root/.ssh/lane_cp_ed25519` as root.
@@ -35,6 +43,25 @@ rating queue. Target `lane` is in `/opt/giga/targets.json` and in `verify/giga/d
   - `/etc/giga/lane-user.key`, `lane-orgb.key`, `lane-org-01..10.key`;
   - `/etc/giga/lane-admin.token` (operator);
   - all mode 600.
+- **E2B SDK fixture:** `PT_E2B_DOMAIN=e2b.78.232.61.154.sslip.io`, separate from
+  preview routing. The owned `99-pr-benchmark-domain.conf` systemd drop-in reads
+  `/etc/platinum/pr-benchmark-domain.env`; its fresh lane-only signing secret was
+  generated on the CP and never exported. The rendered base environment and
+  encrypted Development/Staging/Production profiles were not edited.
+  - Caddy retains both preview wildcards and adds `*.e2b.78.232.61.154.sslip.io`
+    over the existing proxy, using the same internal CA already trusted by the
+    benchmark machine. Verification is not disabled.
+  - Under the lane lock, `api.e2b.78.232.61.154.sslip.io` resolved to the lane CP,
+    passed hostname/chain validation, returned 401 without a key and 200 for the
+    resident lane key's sandbox listing. No sandbox was created by that probe;
+    full SDK journeys remain a separate live correctness requirement.
+  - Verify the pinned Python SDK/HTTPX as well as Bun: system CA trust alone did
+    not cover the private SDK's `certifi` bundle. Its first TLS probe failed and
+    remains retained. Only the owned private SDK trust bundle was aligned with
+    the benchmark machine's already-trusted public CA bundle; package pins and
+    canonical SDK fixtures were unchanged. The subsequent pinned HTTPX probe
+    returned 401 with certificate verification enabled and created no sandbox.
+    Before/after bundle SHA256 values are retained with the fixture evidence.
 - **Lock:** `/usr/local/bin/lane-run <label> [--wait S] -- cmd` (`/run/giga-lane.lock`, owner in
   `/run/giga-lane.owner`).
 - **Plans using it:**

@@ -1,0 +1,17 @@
+[Unit]
+Description=Platinum source-bound PR benchmark API on a private loopback listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/bench-suite.env
+EnvironmentFile=/etc/giga/pr-benchmark-api.env
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+ExecStart=/usr/bin/python3 -u ${PR_BENCH_SOURCE_ROOT}/verify/giga/loadlab.py --bind 127.0.0.1 --port ${PR_BENCH_API_PORT}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -17,10 +17,25 @@ let manyPublished = false;
 const manifests: Record<string, string[]> = { 'm/live.json': [LIVE], 'm/late.json': [RELIVE] };
 // Six more manifests, each naming real SHAs, for the concurrent-revalidation case.
 for (let i = 0; i < 6; i++) manifests[`m/late-${i}.json`] = Array.from({ length: 50 }, (_, j) => (i * 100 + j).toString(16).padStart(64, '0'));
-let slowManifests = false;
+type Barrier = { reached: Promise<void>; release: () => void };
+function barrier(): Barrier {
+  let release!: () => void;
+  const reached = new Promise<void>((resolve) => { release = resolve; });
+  return { reached, release };
+}
+let purgeOverlap: {
+  manifestRequested: Barrier;
+  listingConsumed: Barrier;
+  resumeManifest: Barrier;
+} | null = null;
 const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
   const key = decodeURIComponent(new URL(req.url).pathname.slice(1));
-  if (slowManifests && key.startsWith('m/late-')) await Bun.sleep(15);
+  const overlap = purgeOverlap;
+  if (overlap && key === 'm/late-1.json') {
+    // Reaching the next manifest proves the first one's body was consumed.
+    overlap.manifestRequested.release();
+    await overlap.resumeManifest.reached;
+  }
   const body = Buffer.from(JSON.stringify({ chunks: manifests[key] ?? [] }));
   return new Response(body, { status: 206, headers: {
     'content-length': String(body.length), 'content-range': `bytes 0-${body.length - 1}/${body.length}`,
@@ -54,13 +69,11 @@ const trash = [
   { key: `t/chunks-trash/ee/${'e'.repeat(63)}f`, size: 320, lastModified: new Date(now - 15 * DAY) },
   { key: `t/chunks-trash/ee/${'e'.repeat(62)}ff`, size: 640, lastModified: new Date(now - 15 * DAY) },
 ];
-// 256 shards x 3 old, unreferenced trash objects: every worker is listing and
-// looking up while revalidations run.
+// Shard 00 reaches revalidation first; the other 255 shards retain all 30
+// objects and two-object pages. Hold one worker's first page until the second
+// manifest is requested, then keep that manifest held until the worker asks
+// for its next page: its intervening live-set lookups must have completed.
 const manyTrash = (() => {
-  // Shard 00 holds ONE object, so its worker reaches its purge (and the
-  // revalidation) almost at once; every other shard holds 30, paged two at a
-  // time, so fifteen workers are still listing and looking SHAs up meanwhile —
-  // the shape of prod, where a shard is ~76 k objects.
   const out: Array<{ key: string; size: number; lastModified: Date }> = [];
   for (let sh = 0; sh < 256; sh++) {
     const shard = sh.toString(16).padStart(2, '0');
@@ -91,12 +104,21 @@ mock.module('./s3', () => ({
           ? { contents: [{ key: `t/chunks/99/${'9'.repeat(64)}`, size: 1, lastModified: new Date(now - 30 * DAY) }], isTruncated: false }
           : { contents: [], isTruncated: false };
       }
-      // Honour the prefix (the purge lists one two-hex shard at a time) and
-      // page by two, so the purge has to follow startAfter.
-      if (manyPublished) await Bun.sleep(2); // a real LIST takes time; workers interleave with revalidation
+      const overlap = purgeOverlap;
+      if (overlap && o.startAfter === 't/chunks-trash/01') await overlap.manifestRequested.reached;
+      if (overlap && o.startAfter?.startsWith('t/chunks-trash/01/')) overlap.listingConsumed.release();
+      // The fake bucket, like S3, seeks its sorted key index instead of
+      // filtering the entire fixture and sleeping for every two-object page.
       const pool = manyPublished ? manyTrash : trash;
-      const rest = pool.filter((t) => t.key.startsWith(o.prefix) && (!o.startAfter || t.key > o.startAfter));
-      return { contents: rest.slice(0, 2), isTruncated: rest.length > 2 };
+      let lo = 0, hi = pool.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const key = pool[mid]!.key;
+        if (key < o.prefix || (o.startAfter !== undefined && key <= o.startAfter)) lo = mid + 1;
+        else hi = mid;
+      }
+      const page = pool.slice(lo, lo + 3).filter((t) => t.key.startsWith(o.prefix));
+      return { contents: page.slice(0, 2), isTruncated: page.length > 2 };
     },
   }),
 }));
@@ -172,9 +194,29 @@ test('SEVERAL MANIFESTS PUBLISHED MID-PURGE: concurrent workers never see a half
   // between manifests while adding their SHAs, another worker's lookup hit the
   // unsealed set and ShaPrefixSet.has() threw — fail-closed, but the purge
   // stopped. The fix applies a revalidation's SHAs in one synchronous block.
-  manyPublished = true; slowManifests = true;
-  const r = await runCasChunkGc({ dryRun: false });
-  slowManifests = false;
-  expect(r.trashStop).toBeUndefined();
-  expect(r.trashPurged).toBeGreaterThan(0);
+  manyPublished = true;
+  const overlap = purgeOverlap = {
+    manifestRequested: barrier(),
+    listingConsumed: barrier(),
+    resumeManifest: barrier(),
+  };
+  const running = runCasChunkGc({ dryRun: false });
+  try {
+    // An early fail-closed result also releases the HTTP handler, so a
+    // regression fails the consumer assertions rather than stranding work.
+    await Promise.race([overlap.listingConsumed.reached, running]);
+    overlap.resumeManifest.release();
+    const r = await running;
+    expect(r.trashStop).toBeUndefined();
+    expect(r.trashPurged).toBeGreaterThan(0);
+    expect(r.trashScanned).toBe(manyTrash.length);
+    const lateRefs = new Set(Array.from({ length: 6 }, (_, i) => manifests[`m/late-${i}.json`]!).flat());
+    expect(deleted.sort()).toEqual(manyTrash
+      .filter((o) => !lateRefs.has(o.key.slice(o.key.lastIndexOf('/') + 1)))
+      .map((o) => o.key).sort());
+  } finally {
+    overlap.resumeManifest.release();
+    overlap.manifestRequested.release();
+    purgeOverlap = null;
+  }
 });

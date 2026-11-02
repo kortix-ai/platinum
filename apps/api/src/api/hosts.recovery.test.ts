@@ -377,7 +377,7 @@ describe('egress-policies: ANTI-DRIFT — the payload is egressPayload() verbati
     // Pinned explicitly so a change to toHostPayload has to be made here too,
     // rather than the anti-drift test above tracking both sides into a hole.
     expect(Object.keys(body.policies[0].egress)).toEqual([
-      'sandboxId', 'mode', 'cidrs', 'v', 'allow', 'deny', 'domains', 'allowDns', 'rules', 'proxy',
+      'sandboxId', 'mode', 'cidrs', 'v', 'allow', 'deny', 'domains', 'allowDns', 'rules', 'proxy', 'upstream', 'bypass',
     ]);
     expect(body.policies[0].egress).toMatchObject({
       sandboxId: 'sbx_shape', mode: 'deny', cidrs: ['10.0.0.0/8'],

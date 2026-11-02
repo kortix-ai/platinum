@@ -31,7 +31,7 @@ async function isolate(): Promise<void> {
   const rows = await pg!`UPDATE hosts SET state = 'draining' WHERE region = ${REGION} AND state = 'ready' RETURNING id`;
   for (const r of rows as any[]) if (!hostIds.includes(r.id)) parked.add(r.id);
 }
-async function build(hostId: string, opts: { status?: string; ageS?: number; name?: string; orgId?: string | null; finished?: boolean } = {}) {
+async function build(hostId: string, opts: { status?: string; ageS?: number; name?: string; orgId?: string | null; finished?: boolean; error?: string } = {}) {
   const tpl = await makeTemplate(pg!, { state: opts.finished ? 'ready' : 'building', hostId, region: REGION });
   tplIds.push(tpl);
   if (opts.name || opts.orgId) await pg!`UPDATE templates SET name = ${opts.name ?? tpl}, org_id = ${opts.orgId ?? null} WHERE id = ${tpl}`;
@@ -42,6 +42,7 @@ async function build(hostId: string, opts: { status?: string; ageS?: number; nam
                     now() - (${opts.ageS ?? 600} || ' seconds')::interval,
                     ${status === 'in_progress' ? new Date() : null}, ${status === 'in_progress' ? new Date() : null},
                     ${opts.finished ? new Date() : null})`;
+  if (opts.error) await pg!`UPDATE host_commands SET error_message = ${opts.error} WHERE id = ${id}`;
   return { cmd: id, tpl };
 }
 const hostOf = async (cmd: string) => (await pg!`SELECT host_id FROM host_commands WHERE id = ${cmd}`)[0]!.host_id as string;
@@ -142,6 +143,36 @@ dbTest('a lineage that fails on one host but builds on another avoids the failin
     if (events === 0) await new Promise((r) => setTimeout(r, 20));
   }
   expect(events).toBeGreaterThan(0);
+});
+
+dbTest('a roll kill, a reaped build or an input that cannot build says nothing about the host', async () => {
+  await isolate();
+  const rolled = await host();
+  const good = await host();
+  const fail = (lineage: string, error: string, i: number) =>
+    build(rolled, { status: 'failed', finished: true, name: `${lineage}-${(0xd0000000 + i).toString(16)}`, orgId: ORG, error });
+  const ok = (lineage: string) =>
+    build(good, { status: 'done', finished: true, name: `${lineage}-e0000001`, orgId: ORG });
+
+  await fail('roll-image', 'host-agent restarted mid-op — the build/archive/backup process was killed by the roll; marked failed on startup so it terminalizes immediately (retryable) instead of zombying until the visibility timeout', 0);
+  await fail('roll-image', 'podman build: exit status 1 [reconcile: in_progress past visibility_timeout, host-agent crash?]', 1);
+  await ok('roll-image');
+  expect(await lineageAvoidHosts(ORG, 'roll-image-f0000002')).toEqual([]);
+
+  // Their broken revision failed here; their fixed one built elsewhere.
+  await fail('input-image', 'extract build context: exit status 2: gzip: stdin: invalid compressed data--format violated', 0);
+  await fail('input-image', 'podman build: exit status 125\nError: dockerfile parse error line 3: unknown instruction: RUNN', 1);
+  await ok('input-image');
+  expect(await lineageAvoidHosts(ORG, 'input-image-f0000002')).toEqual([]);
+
+  // A RUN step exiting 1 is how broken egress looks: still the host's.
+  await fail('egress-image', "podman build: exit status 1\nError: building at STEP \"RUN curl -fsSL https://x\": while running runtime: exit status 1", 0);
+  await ok('egress-image');
+  expect(await lineageAvoidHosts(ORG, 'egress-image-f0000002')).toEqual([rolled]);
+  // So is a full disk.
+  await fail('disk-image', 'podman build: exit status 1\nwrite /var/lib/containers: no space left on device', 0);
+  await ok('disk-image');
+  expect(await lineageAvoidHosts(ORG, 'disk-image-f0000002')).toEqual([rolled]);
 });
 
 dbTest('END TO END: 8 builds over 2 hosts — placed by load, claimed by slot, drained when a slot frees', async () => {

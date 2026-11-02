@@ -17,6 +17,7 @@ let hostId = '';
 const vols: string[] = [];
 const templatesMade: string[] = [];
 const sandboxesMade: string[] = [];
+const hostsMade: string[] = [];
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'a'.repeat(64);
 
@@ -42,17 +43,20 @@ afterAll(async () => {
     await pg`DELETE FROM sandboxes WHERE id = ${s}`;
   }
   for (const t of templatesMade) await pg`DELETE FROM templates WHERE id = ${t}`;
+  for (const h of hostsMade) await pg`DELETE FROM hosts WHERE id = ${h}`;
   await pg`DELETE FROM hosts WHERE id = ${hostId}`;
   await cleanupOrg(pg, orgId);
   await pg.end();
 });
 
-type C = { id: string; onHead?: boolean; seq?: number | null; baseId?: string | null; mountId?: string | null; subPath?: string; kind?: string };
+type C = { id: string; onHead?: boolean; seq?: number | null; baseId?: string | null; mountId?: string | null; subPath?: string; kind?: string;
+  stats?: Record<string, unknown> };
 async function commit(volumeId: string, c: C) {
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, base_id, author_kind, mount_id, sub_path,
-             image_sha, index_sha, size_bytes, s3_written)
+             image_sha, index_sha, size_bytes, s3_written, stats)
            VALUES (${c.id}, ${volumeId}, ${orgId}, ${c.seq ?? null}, ${c.onHead ?? false}, ${c.kind ?? (c.onHead ? 'init' : 'side')},
-             ${c.baseId ?? null}, 'system', ${c.mountId ?? null}, ${c.subPath ?? ''}, ${sha(c.id.slice(-1))}, ${sha('e')}, 1073741824, true)`;
+             ${c.baseId ?? null}, 'system', ${c.mountId ?? null}, ${c.subPath ?? ''}, ${sha(c.id.slice(-1))}, ${sha('e')}, 1073741824, true,
+             ${pg.json((c.stats ?? {}) as any)})`;
 }
 /** A volume whose head is one init commit. */
 async function volume(): Promise<{ id: string; head: string }> {
@@ -150,7 +154,7 @@ dbTest('an unflushed mount reopens at the base it last made durable, never the c
   const sub: any = { ...row, subPath: 'data', baseCommitId: side, lastCommitId: side };
   const ref = await unflushedReopenRef(sub);
   const c = await commitById(side);
-  expect(ref).toEqual({ commitId: side, imageSha: c!.imageSha, indexSha: c!.indexSha, sizeBytes: Number(c!.sizeBytes), subPath: 'data' });
+  expect(ref).toEqual({ commitId: side, imageSha: c!.imageSha, indexSha: c!.indexSha!, sizeBytes: Number(c!.sizeBytes), subPath: 'data' });
 });
 
 dbTest('a sub_path side commit is never restored as the whole volume, even with its merge job gone', async () => {
@@ -182,6 +186,66 @@ dbTest('a merge job whose base is the same mount\'s side commit is sent with bas
   expect(flag.get(s1)).toBe(false);  // base is the head
   expect(flag.get(s2)).toBe(true);   // base is its own earlier side commit
   expect(flag.get(other)).toBe(false); // base is ANOTHER writer's side commit
+});
+
+dbTest('a resubmitted side commit is sent with its origin and the unmerged commits of its mount, never merged ones', async () => {
+  const { dispatchMerge } = await import('./commits');
+  const { mergeVisibilityTimeoutS } = await import('../hostCommandPolicy');
+  const v = await volume();
+  const mount = newMountId();
+  // The mount's side commit A parked (scratch over budget). The mount went
+  // on committing: B (based on A) merged done, C (based on B) parked too.
+  // Then it resubmitted its image under R, naming A. Another mount's commit
+  // in between is not R's own; B's versions are on head already and stay
+  // copies (re-applied against R's old base they would overwrite newer writes).
+  const a = newCommitId(), other = newCommitId(), b = newCommitId(), c = newCommitId(), r = newCommitId();
+  await commit(v.id, { id: a, baseId: v.head, mountId: mount, stats: { dirty_blocks: 12100, changed_paths: 2780000 } });
+  await commit(v.id, { id: other, baseId: v.head, mountId: newMountId() });
+  await commit(v.id, { id: b, baseId: a, mountId: mount, stats: { dirty_blocks: 40, changed_paths: 10 } });
+  await commit(v.id, { id: c, baseId: b, mountId: mount, stats: { dirty_blocks: 7, changed_paths: 3 } });
+  await commit(v.id, { id: r, baseId: v.head, mountId: mount, stats: { resubmit_of: a } });
+  // A side of another mount that is no resubmission: its base clamped back
+  // past that mount's merged commit m1. m1 is not its own either.
+  const m2 = newMountId(), m1 = newCommitId(), s2 = newCommitId();
+  await commit(v.id, { id: m1, baseId: v.head, mountId: m2 });
+  await commit(v.id, { id: s2, baseId: v.head, mountId: m2 });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, attempts, error, finished_at, superseded_at)
+           VALUES (${newMergeJobId()}, ${v.id}, ${a}, 'failed', 5, 'put x: volimg: scratch image over budget', now(), now()),
+                  (${newMergeJobId()}, ${v.id}, ${c}, 'failed', 5, 'put y: volimg: scratch image over budget', now(), null)`;
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, result_commit_id, finished_at)
+           VALUES (${newMergeJobId()}, ${v.id}, ${b}, 'done', ${v.head}, now()), (${newMergeJobId()}, ${v.id}, ${m1}, 'done', ${v.head}, now())`;
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id)
+           VALUES (${newMergeJobId()}, ${v.id}, ${r}), (${newMergeJobId()}, ${v.id}, ${s2})`;
+  const cmd = await dispatchMerge(v.id);
+  expect(cmd).toBeTruthy();
+  const [row] = await pg`SELECT payload, visibility_timeout_s FROM host_commands WHERE id = ${cmd}`;
+  const jobs = (row!.payload as any).jobs as Array<{ side: { commitId: string }; ownCommits?: string[]; resubmitOf?: string }>;
+  const by = new Map(jobs.map((j) => [j.side.commitId, j]));
+  expect(by.get(r)?.ownCommits).toEqual([a, c]);
+  expect(by.get(r)?.resubmitOf).toBe(a);
+  expect(by.get(s2)?.ownCommits).toBeUndefined();
+  expect(by.get(s2)?.resubmitOf).toBeUndefined();
+  // Sized from what R carries (A and C), not R's own empty stats.
+  expect(Number(row!.visibility_timeout_s)).toBe(mergeVisibilityTimeoutS(12107, 2780003));
+  expect(Number(row!.visibility_timeout_s)).toBeGreaterThan(600);
+});
+
+dbTest('a resubmission whose origin already merged names no origin', async () => {
+  const { dispatchMerge } = await import('./commits');
+  const v = await volume();
+  const mount = newMountId();
+  const a = newCommitId(), r = newCommitId();
+  await commit(v.id, { id: a, baseId: v.head, mountId: mount });
+  await commit(v.id, { id: r, baseId: v.head, mountId: mount, stats: { resubmit_of: a } });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, result_commit_id, finished_at)
+           VALUES (${newMergeJobId()}, ${v.id}, ${a}, 'done', ${v.head}, now())`;
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id) VALUES (${newMergeJobId()}, ${v.id}, ${r})`;
+  const cmd = await dispatchMerge(v.id);
+  const [row] = await pg`SELECT payload, visibility_timeout_s FROM host_commands WHERE id = ${cmd}`;
+  const [job] = (row!.payload as any).jobs;
+  expect(job.ownCommits).toBeUndefined();
+  expect(job.resubmitOf).toBeUndefined();
+  expect(Number(row!.visibility_timeout_s)).toBe(600);
 });
 
 dbTest('guest caps: only a template\'s own boot counts, and a negative expires', async () => {
@@ -277,6 +341,144 @@ dbTest('a new mount waits only for the departures in flight when it asked, and o
   expect(await waitForDepartingWriters({ id: v.id, name: v.id }, 5_000)).toBe(true);
   expect(Date.now() - t0).toBeLessThan(2_000);
 });
+
+// Rig 2026-10-28: a sandbox was deleted while its 3.2M-file final commit was
+// still uploading on its host; a new sandbox on the other host mounted the
+// volume 15 s later at the head from before it (418,935 files), and the
+// final commit landed minutes later as an orphan. A head mount waits for such
+// a writer however long it takes and is refused at the bound, unless the
+// writer's host has gone silent or been marked lost.
+dbTest('a head mount is refused while another host still saves a departed writer\'s last writes, never for a lost host', async () => {
+  const { prepareMounts, waitForDepartingWriters, departingWaits } = await import('./mounts');
+  const v = await volume();
+  const saving = await makeHost(pg, { state: 'ready' });
+  hostsMade.push(saving);
+  const tpl = await makeTemplate(pg);
+  templatesMade.push(tpl);
+  const leaving = async (state: string, deletedAgoS: number) => {
+    const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId: saving });
+    sandboxesMade.push(sbx);
+    const mount = newMountId();
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, dirty_bytes, updated_at)
+             VALUES (${mount}, ${v.id}, ${orgId}, ${sbx}, ${saving}, '/data', 1, ${v.head}, ${v.head}, ${state}, 4096, now() - make_interval(secs => ${deletedAgoS}))`;
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() - make_interval(secs => ${deletedAgoS}) WHERE id = ${sbx}`;
+    return mount;
+  };
+  const refusal = (p: Promise<unknown>) => p.then(() => null, (e: any) => ({ status: e.status, code: e.code, mounts: e.extra?.mount_ids }));
+  const head = (d = '') => waitForDepartingWriters({ id: v.id, name: v.id }, 300, d, { refuse: true });
+
+  // An unflushed final commit retrying for minutes on a live host: the create
+  // or attach is refused at the bound, not opened at the old head.
+  const unflushed = await leaving('unflushed', 7 * 60);
+  const refused = departingWaits.refused;
+  expect(await refusal(prepareMounts(orgId, [{ mountPath: '/data', volume: v.id, readOnly: false, subdir: '' }], { subimageWaitMs: 0, mayCreateSubdirs: false })))
+    .toEqual({ status: 409, code: 'volume_flushing', mounts: [unflushed] });
+  expect(departingWaits.refused).toBe(refused + 1);
+  // So is a mount still open on a sandbox deleted minutes ago whose host is
+  // still running the delete.
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${unflushed}`;
+  const open = await leaving('mounted', 3 * 60);
+  const [{ sandbox_id: openSbx }] = await pg`SELECT sandbox_id FROM volume_mounts WHERE id = ${open}`;
+  await makeHostCommand(pg, { hostId: saving, sandboxId: openSbx }, { op: 'sandbox.delete', status: 'in_progress' });
+  expect(await refusal(head())).toEqual({ status: 409, code: 'volume_flushing', mounts: [open] });
+  // A read-only head mount is not a writer and holds nothing up.
+  await pg`UPDATE volume_mounts SET read_only = true WHERE id = ${open}`;
+  expect(await head()).toBe(false);
+  await pg`UPDATE volume_mounts SET read_only = false WHERE id = ${open}`;
+
+  // A silent host saves nothing: the mount goes ahead (vol_unflushed pages).
+  await pg`UPDATE hosts SET last_heartbeat = now() - interval '6 minutes' WHERE id = ${saving}`;
+  expect(await head()).toBe(false);
+  await pg`UPDATE hosts SET last_heartbeat = now(), state = 'lost' WHERE id = ${saving}`;
+  expect(await head()).toBe(false);
+  await pg`UPDATE hosts SET state = 'ready' WHERE id = ${saving}`;
+  expect(await refusal(head())).toMatchObject({ code: 'volume_flushing' });
+
+  // The final commit landed as a side commit whose merge is still queued:
+  // refused until the merge lands, however old the job.
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${open}`;
+  const side = newCommitId(), job = newMergeJobId();
+  await commit(v.id, { id: side, baseId: v.head, mountId: open, kind: 'orphan' });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, created_at) VALUES (${job}, ${v.id}, ${side}, 'pending', now() - interval '10 minutes')`;
+  expect(await refusal(head())).toMatchObject({ status: 409, code: 'volume_flushing', mounts: [] });
+  await pg`UPDATE volume_merge_jobs SET state = 'done', finished_at = now() WHERE id = ${job}`;
+  expect(await head()).toBe(false);
+}, 30_000);
+
+// A departing writer whose save can never land on its own (a tree too large
+// to index, a mutation over the scratch budget) is not waited on: refused, a
+// head mount of a shared volume would be held until an operator fenced the
+// writer's whole host. Nor is a mount of a sandbox whose stop wedged with no
+// live stop command left: only a teardown the host is still running saves.
+dbTest('a head mount goes ahead past a departing writer whose save is stuck, and past a wedged stop', async () => {
+  const { prepareMounts, waitForDepartingWriters, departingWaits } = await import('./mounts');
+  const v = await volume();
+  const host = await makeHost(pg, { state: 'ready' });
+  hostsMade.push(host);
+  const tpl = await makeTemplate(pg);
+  templatesMade.push(tpl);
+  const head = () => waitForDepartingWriters({ id: v.id, name: v.id }, 300, '', { refuse: true });
+  const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId: host });
+  sandboxesMade.push(sbx);
+  await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() - interval '10 minutes' WHERE id = ${sbx}`;
+  const stuck = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, dirty_bytes, error)
+           VALUES (${stuck}, ${v.id}, ${orgId}, ${sbx}, ${host}, '/data', 1, ${v.head}, ${v.head}, 'unflushed', 3000000000,
+             'tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover): 3200000 entries')`;
+  const before = departingWaits.stuck;
+  expect(await prepareMounts(orgId, [{ mountPath: '/data', volume: v.id, readOnly: false, subdir: '' }], { subimageWaitMs: 0, mayCreateSubdirs: false })).toHaveLength(1);
+  expect(departingWaits.stuck).toBe(before + 1);
+  await pg`UPDATE volume_mounts SET error = 'final commit failed; retrying: index: delta: volimg: scratch image over budget' WHERE id = ${stuck}`;
+  expect(await head()).toBe(false);
+  // A transient failure is still in flight: refused.
+  await pg`UPDATE volume_mounts SET error = 'final commit failed; retrying: s3: 503 SlowDown' WHERE id = ${stuck}`;
+  expect(await head().then(() => null, (e: any) => e.code)).toBe('volume_flushing');
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${stuck}`;
+
+  // A stop wedged for hours: the row is still 'mounted', its stop command
+  // long finished. Nothing is saving, so nothing is waited on.
+  const wedged = await makeSandbox(pg, { orgId, templateId: tpl, hostId: host }, { state: 'stopping' });
+  sandboxesMade.push(wedged);
+  const open = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, updated_at)
+           VALUES (${open}, ${v.id}, ${orgId}, ${wedged}, ${host}, '/data', 1, ${v.head}, ${v.head}, 'mounted', now() - interval '3 hours')`;
+  const stop = await makeHostCommand(pg, { hostId: host, sandboxId: wedged }, { op: 'sandbox.stop', status: 'done', finishedAt: new Date(Date.now() - 3 * 3600_000) });
+  expect(await head()).toBe(false);
+  // While the stop is live it is saving that mount: refused.
+  await pg`UPDATE host_commands SET status = 'in_progress', finished_at = NULL, picked_at = now() WHERE id = ${stop}`;
+  expect(await head().then(() => null, (e: any) => e.code)).toBe('volume_flushing');
+  // Past its visibility window the reaper would fail it: not saving any more.
+  await pg`UPDATE host_commands SET picked_at = now() - make_interval(secs => visibility_timeout_s + 1) WHERE id = ${stop}`;
+  expect(await head()).toBe(false);
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${open}`;
+}, 30_000);
+
+// A departing mount whose final commit lands off the head (another writer
+// moved it) becomes a merge job of its side commit, and its row ends, while
+// a new mount waits on it. The wait follows it into that merge.
+dbTest('a departing mount that turns into a merge job during the wait is still waited on', async () => {
+  const { waitForDepartingWriters } = await import('./mounts');
+  const v = await volume();
+  const host = await makeHost(pg, { state: 'ready' });
+  hostsMade.push(host);
+  const tpl = await makeTemplate(pg);
+  templatesMade.push(tpl);
+  const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId: host });
+  sandboxesMade.push(sbx);
+  await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${sbx}`;
+  const leaving = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, dirty_bytes)
+           VALUES (${leaving}, ${v.id}, ${orgId}, ${sbx}, ${host}, '/data', 1, ${v.head}, ${v.head}, 'unflushed', 4096)`;
+  const side = newCommitId(), job = newMergeJobId();
+  const wait = waitForDepartingWriters({ id: v.id, name: v.id }, 1_500, '', { refuse: true })
+    .then(() => null, (e: any) => ({ code: e.code, merges: e.extra?.merge_job_ids }));
+  await new Promise((r) => setTimeout(r, 400));
+  await commit(v.id, { id: side, baseId: v.head, mountId: leaving, kind: 'orphan' });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state) VALUES (${job}, ${v.id}, ${side}, 'pending')`;
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${leaving}`;
+  expect(await wait).toEqual({ code: 'volume_flushing', merges: [job] });
+  await pg`UPDATE volume_merge_jobs SET state = 'done', finished_at = now() WHERE id = ${job}`;
+}, 30_000);
 
 dbTest('a lost host ends its live mounts but keeps the unflushed ones', async () => {
   const { markHostMountsLost } = await import('./mounts');
@@ -405,7 +607,11 @@ dbTest('a commit carrying removed copies is merged even with the base\'s image, 
   const { submitCommit } = await import('./commits');
   const v = await volume();
   await pg`UPDATE volumes SET sync_mode = 'drive' WHERE id = ${v.id}`;
+  // Its row at '/': dispatch reads the given through it, and a root mount
+  // is given nothing removed copies are checked against.
   const mount = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, generation, base_commit_id, mounted_commit_id, state, unmounted_at)
+           VALUES (${mount}, ${v.id}, ${orgId}, ${'sbx_' + mount.slice(3)}, '/', 1, ${v.head}, NULL, 'unmounted', now())`;
   const base = newCommitId();
   await commit(v.id, { id: base, baseId: v.head, mountId: mount });
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state) VALUES (${newMergeJobId()}, ${v.id}, ${base}, '', 'done')`;
@@ -526,5 +732,43 @@ dbTest('two conditional writes from the same head: exactly one lands, the other 
     // The loser left no side commit and no merge job: nothing can replay it over the winner.
     expect(await pg`SELECT 1 FROM volume_commits WHERE id IN (${a}, ${b}) AND NOT on_head`).toHaveLength(0);
     expect(await pg`SELECT 1 FROM volume_merge_jobs WHERE volume_id = ${v.id}`).toHaveLength(0);
+  }
+});
+
+// A batch about to run past its deadline lands its first jobs and names only
+// those: the rest go straight back to the FIFO, uncharged, and head the next
+// batch. Left running, they waited for the reaper and were charged a failure.
+dbTest('a partial merge hand-off requeues the jobs it left out', async () => {
+  const { submitCommit, completeMerge, dispatchMerge } = await import('./commits');
+  const v = await volume();
+  const mounts = [newMountId(), newMountId(), newMountId(), newMountId()];
+  for (const m of mounts) {
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+             VALUES (${m}, ${v.id}, ${orgId}, ${'sbx_' + m.slice(3)}, ${hostId}, '/data', 1, ${v.head}, ${v.head}, 'mounted')`;
+  }
+  // The first commit is fast-forwarded; the three behind it queue.
+  for (const [i, m] of mounts.entries()) {
+    await submitCommit({ volumeId: v.id, commitId: newCommitId(), baseCommitId: v.head, mountId: m, hostId, imageSha: sha(String(i + 1)),
+      indexSha: sha('f'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' });
+  }
+  // Each queued commit dispatched what was there; send the three as one batch.
+  await pg`UPDATE volume_merge_jobs SET state = 'pending', command_id = NULL WHERE volume_id = ${v.id} AND state = 'running'`;
+  await dispatchMerge(v.id);
+  const running = await pg`SELECT id, command_id FROM volume_merge_jobs WHERE volume_id = ${v.id} AND state = 'running' ORDER BY seq`;
+  expect(running.length).toBe(3);
+  const [cmd] = await pg`SELECT payload FROM host_commands WHERE id = ${running[0]!.command_id}`;
+  expect(cmd!.payload.allowPartial).toBe(true);
+  const [{ head }] = await pg`SELECT head_commit_id AS head FROM volumes WHERE id = ${v.id}`;
+  await completeMerge(hostId, { commandId: running[0]!.command_id, headCommitId: head, commitId: newCommitId(),
+    imageSha: sha('c'), indexSha: sha('d'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, jobs: [{ jobId: running[0]!.id }] });
+  const after = await pg`SELECT id, state, command_id, failures, attempts FROM volume_merge_jobs WHERE volume_id = ${v.id} ORDER BY seq`;
+  const byId = new Map(after.map((j: any) => [j.id, j]));
+  expect(byId.get(running[0]!.id)!.state).toBe('done');
+  for (const j of running.slice(1)) {
+    const row = byId.get(j.id)! as any;
+    // Back in the FIFO (or already in the next batch the hand-off sent), never charged.
+    expect(['pending', 'running']).toContain(row.state);
+    expect(row.command_id === null || row.command_id !== running[0]!.command_id).toBe(true);
+    expect([Number(row.failures), Number(row.attempts)]).toEqual([0, 0]);
   }
 });

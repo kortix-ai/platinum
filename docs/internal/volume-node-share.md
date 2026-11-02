@@ -394,6 +394,23 @@ under its replica id with its epoch as the generation, and are authorized by
 `volume_node_replicas` (host, epoch, live). A stale epoch, another host or a
 closed replica gets `409 mount_fenced`.
 
+**A replica commit is judged by what its epoch was given** (`vol/commits.ts`
+`givenOf`, `givenBase`, `givenRemovedCopies`, migration 0156), as a private
+mount's is by its row. A merge applies Diff(base, side) to head, so a base
+newer than anything the replica held deletes every file it never saw. The
+control plane records, for the current epoch only (a reopen resets all of
+it): the commit the open was dispatched at (`open_commit_id`, written with
+the epoch), the head its syncs moved it to (`mounted_commit_id`), the newest
+head a head read handed its host (`synced_head_seq`), the newest change-log
+row a log read or a sequencer push handed it (`drive_log_read_seq`), and its
+own commits of this epoch (`volume_commits.generation`). A named base that is
+none of those and newer than all of them (another replica's commit, a head
+it never synced to, its own commit of an earlier epoch) is merged against the
+newest one it was given, never fast-forwarded; with nothing recorded the
+commit is `409 base_not_given` (retryable). A removed copy is kept only for a
+version it made at this epoch, that reached head by what it was given, or
+that the log handed it; the rest are dropped and the files stay.
+
 Command and payload contracts:
 
 | Command | Payload | Result |
@@ -410,6 +427,17 @@ Command and payload contracts:
 time. A node request on another host runs private
 (`share_fallback_reason: replica_elsewhere`), and so does one next to a
 replica that is closing (`replica_closing`).
+
+**No silent fallback at attach or create.** The request's `share_fallback`
+(`refuse` | `private`) decides whether a node request that would run private
+mounts at all. `refuse` answers 409 `share_unavailable` with `reason` and
+rolls the transaction back (no mount row, no command, no replica). Without
+the field, a volume with a live replica refuses and any other volume falls
+back (`nodeShare.ts` `enforceShareFallback`); `flag_off`, `draining` and
+`not_implemented` never refuse by default, so the kill switch and a drain
+never turn into failed attaches or creates. The policy is not stored on
+the row: a later boot or move that converts the row (below) still falls back
+silently, and drain converts every attachment regardless.
 
 **Moves.** A boot on the replica's host lists the attachment as a share and
 never re-points it. A boot anywhere else places the attachment again: it
@@ -1033,3 +1061,30 @@ on the runner):
 - `TestVolShareWriterSurvivesAnAgentRestart`: a guest process keeps one file open on a share and appends numbered lines. The test drops all of the agent's in-memory share state and its daemon client, and cuts the guest's connection while no agent runs. Then it starts the agent again (`volShareStartup`). Result: no write error and every line on the host once, in order. The relay reconnected once and resumed, and the new agent's remount left it in place.
 - `TestVolShareNewDaemonGetsTheRegistryAndRemounts`: the daemon is replaced, the agent resyncs, and the guest is mounted again and writes.
 - `internal/vold/shares_test.go`: grant validation; a socket is served only while it has a grant; a second listen keeps the socket; a socket whose file went is served anew. The observe stream delivers each change once a listener is in place, and a newer listener ends the older stream.
+
+## The drive index check (October 2026)
+
+A drive merge trusts each side commit's index for what the mount changed,
+and the head's index for what the next sync sends. `BuildDelta` keys index
+objects by `(inode, i_generation)` so a path deleted and recreated on a
+reused inode stays in the index (`TestMergeFoldDeleteThenRecreate`).
+
+As a signal that an index lost a path anyway, the gateway checks a sample
+of drive merges (`hosts/host-agent/internal/volgw/indexcheck.go`). It
+compares each side index and the merged index with a full walk of the image.
+
+| Host env | Default | Effect |
+| --- | --- | --- |
+| `PT_VOL_INDEX_CHECK_EVERY` | `0` (= 1 in 32) | One drive merge in N is checked, chosen by its new commit id; `-1` turns the check off. |
+| `PT_VOL_INDEX_CHECK_MAX_ENTRIES` | `0` (= 200,000) | Heads with more entries are never checked. |
+| `PT_VOL_INDEX_CHECK_ENFORCE` | off | `1` fails a diverged merge with `index_diverged` (the job blamed). |
+
+By default the check only reports and never blocks. A difference is logged
+(`[volgw] <vol> index_diverged: …`) and counted in the merge's stats
+(`index_checked`, `index_diverged`), and the merge publishes as it would
+have unchecked. A walk that cannot run is logged and skipped. A difference
+the head already had is logged as `inherited`. Enforcing is opt-in for a
+reason: the CP mints a new commit id for each dispatch, so the retry of a
+refused merge is sampled afresh and most likely publishes anyway. The only
+lasting effect of a refusal would be a parked drive. The walk adds latency
+to a sampled merge, and that latency has not been measured on a real host.

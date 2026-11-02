@@ -53,6 +53,8 @@ const edge = Bun.serve({
   hostname: '127.0.0.1', port: 0, idleTimeout: 60,
   async fetch(req) {
     const path = new URL(req.url).pathname;
+    // Exercise response startup longer than the stalled observation interval.
+    if (greedyNegativeControl && path === '/') await Bun.sleep(2_200);
     const response = await forwardViaRawSocket({
       method: req.method, hostname: '127.0.0.1', port: guest.port, pathAndQs: path,
       headers: new Headers({ host: 'guest' }), body: null, signal: req.signal, sandboxKey: 'sbx-stall',
@@ -71,8 +73,12 @@ await once(client, 'connect');
 const receiveBufferBytes = constrainClientReceiveBuffer(client);
 let clientBytes = 0;
 client.on('data', (d) => { clientBytes += d.length; client.pause(); });
+const firstData = once(client, 'data');
 client.write('GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
 
+// Observe an actually stalled reader, not response startup. The unchanged
+// subprocess watchdog bounds readiness if the response never arrives.
+await firstData;
 await Bun.sleep(2_000);
 const stalled = {
   producedBytes: produced,

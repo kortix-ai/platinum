@@ -65,11 +65,12 @@ func fixLoginEnv() {
 }
 
 // bootEnvFiles are the KEY=VALUE files pt-init exports before starting the
-// agent: the image's Config.Env, then the create-time env.
+// agent: the image's Config.Env, then the create-time env. A volume root's
+// create-time env is in /run/pt/env instead (runenv.go), read first.
 var bootEnvFiles = []string{"/etc/pt-image-env", "/etc/environment"}
 
 func envFilesSet(key string) bool {
-	for _, p := range bootEnvFiles {
+	for _, p := range append([]string{runEnvFile()}, bootEnvFiles...) {
 		if envFileSets(p, key) {
 			return true
 		}

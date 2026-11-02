@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { S3Transient, withS3Retry, volStorageFingerprint } from './s3';
+import { S3Transient, listObjects, withS3Retry, volStorageFingerprint, type VolS3 } from './s3';
 
 test('storage identity agrees with host-agent and distinguishes every placement dimension', () => {
   const cfg = { endpoint: 's3.fr-par.scw.cloud', region: 'fr-par', bucket: 'daytonah', prefix: 'prod', access: 'test', secret: 'test' };
@@ -29,4 +29,31 @@ test('withS3Retry retries throttling and network failures, not refusals', async 
   n = 0;
   await expect(withS3Retry(async () => { n++; throw new Error("You're being rate limited! Please try again later."); }, { baseMs: 1 })).rejects.toThrow('rate limited');
   expect(n).toBe(8);
+  // An error answer without an XML body, as the client reports it.
+  n = 0;
+  const bare = () => Object.assign(new Error('an unexpected error has occurred'), { name: 'S3Error', code: 'UnknownError' });
+  expect(await withS3Retry(async () => { if (++n < 3) throw bare(); return 'ok'; }, { baseMs: 1 })).toBe('ok');
+  expect(n).toBe(3);
+  n = 0;
+  await expect(withS3Retry(async () => { n++; throw Object.assign(new Error('Access Denied'), { code: 'AccessDenied' }); }, { baseMs: 1 })).rejects.toThrow('Access Denied');
+  expect(n).toBe(1);
+});
+
+test('a listing passes each object\'s etag through, unquoted, and none when the store lists none', async () => {
+  const contents = [
+    { key: 'a', size: 3, lastModified: '2026-10-31T00:00:00Z', eTag: '"0cc175b9c0f1b6a831c399e269772661"' },
+    { key: 'b', size: 4, lastModified: '2026-10-31T00:00:00Z', eTag: '"d41d8cd98f00b204e9800998ecf8427e-2"' },
+    { key: 'c', size: 5, lastModified: '2026-10-31T00:00:00Z' },
+  ];
+  const s3 = { cfg: {} as any, client: { list: async () => ({ contents, isTruncated: false }) } } as VolS3;
+  const got = [];
+  for await (const o of listObjects(s3, '')) got.push(o);
+  expect(got.map((o) => o.etag)).toEqual(['0cc175b9c0f1b6a831c399e269772661', 'd41d8cd98f00b204e9800998ecf8427e-2', undefined]);
+  expect('etag' in got[2]!).toBe(false);
+});
+
+test('a listing truncated without a continuation token throws rather than ending early', async () => {
+  const s3 = { cfg: {} as any, client: { list: async () => ({ contents: [{ key: 'a', size: 1 }], isTruncated: true }) } } as VolS3;
+  const got: string[] = [];
+  await expect((async () => { for await (const o of listObjects(s3, 'o/recipes/ab')) got.push(o.key); })()).rejects.toThrow('no continuation token');
 });

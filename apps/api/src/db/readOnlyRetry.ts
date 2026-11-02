@@ -29,7 +29,7 @@
 // on the client every query already goes through, and no call site opts in.
 
 import type { Sql } from 'postgres';
-import { isDroppedConnectionError, isReadOnlyDbError } from '../dbErrors';
+import { isConnectTimeoutError, isDroppedConnectionError, isReadOnlyDbError, isUnsentStatementError } from '../dbErrors';
 
 // Hardcoded on purpose (no new env knobs). 4 attempts over ~230ms: long enough
 // for the pooler to route us somewhere else several times, short enough that the
@@ -64,10 +64,58 @@ export const readOnlyRetryStats = { retries: 0, recovered: 0, exhausted: 0 };
 // hour, almost all under GET /v1/sandboxes and GET /v1/sandboxes/:id. Each was a
 // 503 to a customer for a read the next connection answers at once. A write
 // stays unretried: the server may have committed it before the socket died, and
-// the caller cannot tell. So does a transaction, which can die inside COMMIT.
+// the caller cannot tell. So does a transaction, which can die inside COMMIT —
+// unless it cannot have written anything:
+//
+//   - its BEGIN died, so its body never ran;
+//   - it is READ ONLY: declared in begin()'s options, or (drizzle's
+//     db.transaction(fn, { accessMode: 'read only' })) as the body's first
+//     statement. PostgreSQL then refuses every write inside it, so a re-run
+//     can only re-read.
+//
+// Prod, 2026-10-31: GET /v1/sandboxes?paginated=true (the CLI's and the Python
+// SDK's list) reads its page and count in one read-only snapshot, and each of
+// its drops answered the customer 503 in 7-30 ms.
 export const DROP_ATTEMPTS = 3;
 const DROP_BACKOFF_MS = [25, 100];
 export const droppedReadRetryStats = { retries: 0, recovered: 0 };
+
+// A CONNECT TIMEOUT is retried for ANY statement, writes included, twice.
+//
+// Prod, 2026-10-30, on the direct endpoint: `write CONNECT_TIMEOUT
+// ...:5432` rose to ~800 an hour in bursts, under volume saves, reapers, merge
+// dispatch and user requests that answered 503. The database had connections to
+// spare and no long queries; some NEW connections simply took longer than
+// connect_timeout to establish. postgres.js fails only the query that triggered
+// the connect, before it was sent (dbErrors.isConnectTimeoutError), so nothing
+// ran and a re-run cannot double-apply. Two retries, 100-500 ms jittered: the
+// retry usually lands on an already-open pool connection, and the worst case
+// (three full connect timeouts) stays under twenty seconds.
+//
+// A transaction is retried only when its BEGIN never got a connection, i.e. the
+// callback was never entered. Once the body runs, a CONNECT_TIMEOUT it rethrows
+// may come from another client and other statements may already have committed.
+export const CONNECT_ATTEMPTS = 3;
+const CONNECT_BACKOFF_MS: [number, number] = [100, 500];
+export const connectTimeoutRetryStats = { retries: 0, recovered: 0, exhausted: 0 };
+
+// A dropped connection under a statement that NEVER RAN is retried for any
+// statement, writes included, twice — the same rule as a connect timeout.
+//
+// Prod, 2026-10-30: after the connect stall was fixed, CONNECTION_CLOSED on
+// writes (heartbeats, command completion, sandbox creates) answered 503 several
+// times an hour. Reproduced against a server ending sessions: every failed
+// write had not run. The server's FATAL races the next statement onto the
+// socket, a statement pipelined behind the one it ended was never started, and
+// one queued for the next flush never left the process. The driver marks
+// exactly those (dbErrors.isUnsentStatementError); the statement the session
+// died under stays unretried. A transaction, as with a connect timeout, only
+// when its BEGIN never ran.
+export const UNSENT_ATTEMPTS = 3;
+const UNSENT_BACKOFF_MS = [25, 100];
+export const unsentRetryStats = { retries: 0, recovered: 0, exhausted: 0 };
+const connectBackoff = () =>
+  CONNECT_BACKOFF_MS[0] + Math.random() * (CONNECT_BACKOFF_MS[1] - CONNECT_BACKOFF_MS[0]);
 
 // A statement whose re-run changes nothing. Locking reads, sequence calls,
 // advisory locks, NOTIFY and SELECT INTO are excluded.
@@ -131,15 +179,23 @@ function exhausted(last: unknown, what: StatementLabel): Error {
 /**
  * Run one attempt-producing thunk until it stops hitting a read-only backend.
  *
- * SQLSTATE 25006 is retried, and a dropped connection when pureRead() says the
- * statement is a plain SELECT (DROP_ATTEMPTS). Everything else — a constraint
- * violation, a dropped write, a bug — rethrows on the first attempt, because
- * retrying those hides real problems and doubles the damage of a
- * non-idempotent write.
+ * SQLSTATE 25006 is retried; a dropped connection when pureRead() says the
+ * statement is a plain SELECT (DROP_ATTEMPTS); a connect timeout or a drop
+ * before the statement ran when connectRetryable() allows it (CONNECT_ATTEMPTS,
+ * UNSENT_ATTEMPTS; always, for a single statement). Everything else — a
+ * constraint violation, a write that may have run, a bug
+ * — rethrows on the first attempt, because retrying those hides real problems
+ * and doubles the damage of a non-idempotent write.
  */
-async function retrying<T>(run: () => PromiseLike<T>, what: StatementLabel, pureRead?: () => boolean): Promise<T> {
+async function retrying<T>(
+  run: () => PromiseLike<T>, what: StatementLabel, pureRead?: () => boolean,
+  connectRetryable: () => boolean = () => true,
+): Promise<T> {
   let drops = 0;
-  for (let attempt = 1; ; attempt++) {
+  let connects = 0;
+  let unsent = 0;
+  let readOnly = 0;
+  for (;;) {
     try {
       const out = await run();
       if (drops > 0) {
@@ -148,19 +204,53 @@ async function retrying<T>(run: () => PromiseLike<T>, what: StatementLabel, pure
           `[db.dropped] recovered after ${drops} dropped connection(s) under ${label(what)} ` +
           `(total retries=${droppedReadRetryStats.retries}, recovered=${droppedReadRetryStats.recovered})`,
         );
-      } else if (attempt > 1) {
+      }
+      if (unsent > 0) {
+        unsentRetryStats.recovered++;
+        console.warn(
+          `[db.unsent] recovered after ${unsent} statement(s) lost before they ran under ${label(what)} ` +
+          `(total retries=${unsentRetryStats.retries}, recovered=${unsentRetryStats.recovered})`,
+        );
+      }
+      if (connects > 0) {
+        connectTimeoutRetryStats.recovered++;
+        console.warn(
+          `[db.connect] recovered after ${connects} CONNECT_TIMEOUT(s) under ${label(what)} ` +
+          `(total retries=${connectTimeoutRetryStats.retries}, recovered=${connectTimeoutRetryStats.recovered})`,
+        );
+      }
+      if (readOnly > 0) {
         readOnlyRetryStats.recovered++;
         // The success line is the point of the whole exercise: before this, a
         // misrouted transaction was either a 503 or nothing at all, so the true
         // rate of pooler misrouting was invisible.
         console.warn(
-          `[db.readonly] recovered on attempt ${attempt}/${ATTEMPTS} — the pooler had handed us a ` +
+          `[db.readonly] recovered on attempt ${readOnly + 1}/${ATTEMPTS} — the pooler had handed us a ` +
           `read-only backend for ${label(what)} (total retries=${readOnlyRetryStats.retries}, ` +
           `recovered=${readOnlyRetryStats.recovered})`,
         );
       }
       return out;
     } catch (e) {
+      if (isConnectTimeoutError(e) && connectRetryable()) {
+        if (connects + 1 < CONNECT_ATTEMPTS) {
+          connects++;
+          connectTimeoutRetryStats.retries++;
+          await new Promise((r) => setTimeout(r, connectBackoff()));
+          continue;
+        }
+        connectTimeoutRetryStats.exhausted++;
+        throw e;
+      }
+      if (isUnsentStatementError(e) && connectRetryable()) {
+        if (unsent + 1 < UNSENT_ATTEMPTS) {
+          unsentRetryStats.retries++;
+          await new Promise((r) => setTimeout(r, UNSENT_BACKOFF_MS[unsent++]));
+          continue;
+        }
+        unsentRetryStats.exhausted++;
+        throw e;
+      }
       if (!isReadOnlyDbError(e)) {
         if (drops + 1 < DROP_ATTEMPTS && isDroppedConnectionError(e) && pureRead?.()) {
           droppedReadRetryStats.retries++;
@@ -169,14 +259,14 @@ async function retrying<T>(run: () => PromiseLike<T>, what: StatementLabel, pure
         }
         throw e;
       }
-      if (attempt >= ATTEMPTS) {
+      if (readOnly + 1 >= ATTEMPTS) {
         readOnlyRetryStats.exhausted++;
         const err = exhausted(e, what);
         console.error(err.message);
         throw err;
       }
       readOnlyRetryStats.retries++;
-      await new Promise((r) => setTimeout(r, BACKOFF_MS[attempt - 1]));
+      await new Promise((r) => setTimeout(r, BACKOFF_MS[readOnly++]));
     }
   }
 }
@@ -237,6 +327,34 @@ function retryingQuery(make: () => any, what: StatementLabel, text?: () => strin
   return q;
 }
 
+const READ_ONLY_TX = /\bread\s+only\b/i;
+
+/**
+ * The transaction's client, watched for its FIRST statement only: when that is
+ * `set transaction ... read only` (how drizzle applies accessMode), every
+ * statement after it runs read-only. Anything else first, and the transaction
+ * stays write-capable. The watch never touches the statements themselves.
+ */
+function watchFirstStatement(tx: any, onReadOnly: () => void): any {
+  let seen = false;
+  const look = (text: string) => {
+    if (seen) return;
+    seen = true;
+    if (/^\s*set\s+transaction\b/i.test(text) && READ_ONLY_TX.test(text)) onReadOnly();
+  };
+  return new Proxy(tx, {
+    apply(target, thisArg, args) {
+      const [strings] = args;
+      if (strings && Array.isArray((strings as any).raw)) look((strings as any).raw.join(' '));
+      return Reflect.apply(target, thisArg, args);
+    },
+    get(target, prop, recv) {
+      if (prop === 'unsafe') return (...a: any[]) => { look(String(a[0] ?? '')); return target.unsafe(...a); };
+      return Reflect.get(target, prop, recv);
+    },
+  });
+}
+
 /**
  * Wrap a postgres.js client so every statement it issues survives a read-only
  * backend. Returns a proxy; the original is untouched, so postgres.js internals
@@ -286,11 +404,28 @@ export function withReadOnlyRetry<T extends Sql<any>>(client: T): T {
       }
       if (prop === 'begin') {
         return (...args: any[]) => {
-          const call = () => (target as any).begin(...args);
           // begin(fn) / begin(options, fn). Anything else isn't a transaction.
-          return typeof args[args.length - 1] === 'function'
-            ? retrying(call, 'transaction')
-            : call();
+          if (typeof args[args.length - 1] !== 'function') return (target as any).begin(...args);
+          const fn = args[args.length - 1];
+          // postgres.js reserves a connection and sends BEGIN before it calls
+          // the callback, so "not entered" is exactly "BEGIN failed": the
+          // only point at which a connect timeout, or a drop before the
+          // statement ran, is safe to retry here. A drop is retried when the
+          // body never ran or the transaction is READ ONLY (DROP_ATTEMPTS).
+          let entered = false;
+          const declared = args.length > 1 && READ_ONLY_TX.test(String(args[0]));
+          let readOnly = declared;
+          const body = (tx: any, ...a: any[]) => {
+            entered = true;
+            return fn(declared ? tx : watchFirstStatement(tx, () => { readOnly = true; }), ...a);
+          };
+          const call = () => {
+            entered = false;
+            readOnly = declared;
+            return (target as any).begin(...args.slice(0, -1), body);
+          };
+          return retrying(call, () => (readOnly ? 'read-only transaction' : 'transaction'),
+            () => readOnly || !entered, () => !entered);
         };
       }
       return Reflect.get(target, prop, recv);

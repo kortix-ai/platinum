@@ -11,10 +11,14 @@ import { AuthOverloadedError, AuthUnavailableError } from './authSemaphore';
 import { brakeShed, shedRetryAfterSeconds } from './sheddingBrake';
 import { captureException } from './observability';
 import { isReadOnlyDbError, isDatabaseUnavailableError } from './dbErrors';
+import { maybeLogDbBlockers } from './dbBlockers';
 
 // ASYNC. The overload branch below awaits the shed brake; Hono resolves a
 // promise returned from onError exactly as it does from a handler.
 export async function apiOnError(err: any, c: any): Promise<Response> {
+  // Statement timeout / lock timeout: snapshot what was blocking (background,
+  // rate-limited, never throws).
+  maybeLogDbBlockers(err);
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();
   if (err?.name === 'ZodError') {
     // All 400-class responses now share the same shape: {error, code, ...}.
@@ -86,7 +90,11 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
   // `write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432` — same transient
   // class (fresh connection succeeds on retry), same correct answer: 503.
   if (['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'].includes(err?.code)
-      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED|CONNECT_TIMEOUT)\b/.test(m)) {
+      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED|CONNECT_TIMEOUT)\b/.test(m)
+      // Bun's socket layer rejects a write on a connection the pooler already
+      // closed with a bare 'Socket is closed' and no code: prod 2026-10-29 sent
+      // these to hosts as 500 internal, which they do not retry.
+      || /\bSocket is closed\b/.test(m)) {
     console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
     return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
   }
@@ -140,6 +148,19 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
     } catch { /* enrichment must never mask the original error */ }
     c.header('Retry-After', String(shedRetryAfterSeconds()));
     return c.json({ error: 'database unavailable, retry', code: 'unavailable' }, 503);
+  }
+  // A deadlock (40P01) that outlived its retries (db/retry.ts withRetry): the
+  // transaction rolled back whole and the same request can succeed, so the
+  // caller retries it rather than reading a server bug. Still reported: a
+  // deadlock that escapes is a lock order to fix.
+  if (err?.code === '40P01') {
+    console.warn(`[server] ${c.req.method} ${path} deadlock detected → 503`);
+    try {
+      const auth = c.get('auth') as AuthCtx | undefined;
+      captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbDeadlock: true });
+    } catch { /* enrichment must never mask the original error */ }
+    c.header('Retry-After', '1');
+    return c.json({ error: 'deadlock detected, retry', code: 'unavailable' }, 503);
   }
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything

@@ -225,3 +225,44 @@ func TestResumeTimingOmitsTiersWhenNoneRecorded(t *testing.T) {
 		t.Fatalf(`setTierStats("sidecar", ...) was accepted — only rootfs/memory are valid object names, got %v`, r.tiers)
 	}
 }
+
+func TestStopTimingIsItsOwnEventAndStartsDiskOnly(t *testing.T) {
+	var out bytes.Buffer
+	oldWriter := log.Writer()
+	oldFlags := log.Flags()
+	log.SetOutput(&out)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(oldWriter)
+		log.SetFlags(oldFlags)
+	}()
+
+	r := newStopPhaseRecorder("sbx_opaque", "upload_lock")
+	r.begin("quiesce")
+	r.emit(nil)
+	got := out.String()
+	if !strings.HasPrefix(got, "[stop-timing] ") {
+		t.Fatalf("stop event not tagged [stop-timing]: %s", got)
+	}
+	for _, want := range []string{`"event":"platinum.host_stop_timing"`, `"operation":"stop_snapshot"`, `"mode":"disk_only"`, `"upload_lock":`, `"quiesce":`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("stop event lacks %s: %s", want, got)
+		}
+	}
+
+	out.Reset()
+	r = newStopPhaseRecorder("sbx_opaque", "upload_lock")
+	r.begin("hypervisor_snapshot")
+	r.mode = "memory_snapshot"
+	r.emit(errors.New("secret tenant payload must never be logged"))
+	got = out.String()
+	if strings.Contains(got, "secret tenant payload") || !strings.Contains(got, `"failure_phase":"hypervisor_snapshot"`) || !strings.Contains(got, `"mode":"memory_snapshot"`) {
+		t.Fatalf("failed stop event wrong: %s", got)
+	}
+
+	out.Reset()
+	newResumePhaseRecorder("stop_snapshot_resume", "sbx_opaque", "guest_ready").emit(nil)
+	if got := out.String(); !strings.HasPrefix(got, "[resume-timing] ") || !strings.Contains(got, `"event":"platinum.host_resume_timing"`) {
+		t.Fatalf("resume event changed: %s", got)
+	}
+}

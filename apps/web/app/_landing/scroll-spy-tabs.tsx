@@ -23,6 +23,7 @@ export interface Tab {
   label: string;
   short?: string;      // compact label shown on phones, where the full nav overflows
   href?: string;       // external — opens in same tab as a hard nav
+  wide?: boolean;      // only where the bar has room (≥ 640px); phones reach it elsewhere
 }
 
 interface Props {
@@ -126,7 +127,7 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
           key={t.id}
           onClick={() => jump(t)}
           data-active={active === t.id}
-          className="pt-tab pt-frame-r"
+          className={`pt-tab pt-frame-r${t.wide ? ' pt-tab-wide' : ''}`}
           style={{ borderRightColor: 'var(--pt-800)', flex: '0 0 auto', padding: '0 28px' }}
         >
           {t.short ? (

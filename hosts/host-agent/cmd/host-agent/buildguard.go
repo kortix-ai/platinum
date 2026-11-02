@@ -27,11 +27,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
@@ -51,8 +54,8 @@ var (
 	buildGuardLogged  string
 )
 
-// buildCgroupRoot is the cgroup v2 mount the `socket cgroupv2 level 1` match
-// resolves its slice under; overridden in tests.
+// buildCgroupRoot is the cgroup v2 mount the `socket cgroupv2` match resolves
+// its slice under; overridden in tests.
 var buildCgroupRoot = "/sys/fs/cgroup"
 
 func buildGuardSnapshot() buildGuardStatus {
@@ -72,19 +75,32 @@ func buildGuardConfig() (l2iso.BuildGuard, []string) {
 	return l2iso.BuildGuard{Mode: mode, Slice: l2iso.BuildSlice}, skipped
 }
 
-// ensureBuildGuard installs and verifies pt_build_out. Best-effort: it returns
-// an error for a genuine nft failure so the caller can log it, but the caller
-// does NOT gate scheduling on it.
+// ensureBuildGuard installs and verifies pt_build_out, pt_build_in and the peer
+// set they share. Best-effort: it returns an error for a genuine nft failure so
+// the caller can log it, but the caller does NOT gate scheduling on it.
 func ensureBuildGuard() error {
 	// No slice → no cgroup for the match, and no co-resident tenants to protect.
-	// Record it and tear down any stale chain a previous (sliced) incarnation of
+	// Record it and tear down any stale chains a previous (sliced) incarnation of
 	// this host left behind, so a host that lost its slice does not keep a chain
 	// whose cgroup id no longer resolves.
 	if !useBuildSlice() {
 		st := buildGuardStatus{Mode: "n/a", Active: false, Skipped: "pt-builds.slice not loaded"}
-		if doc := listTable("inet", l2iso.FilterTable); doc != nil && doc.HasChain(l2iso.BuildGuardChain) {
-			if out, err := runNft("delete", "chain", "inet", l2iso.FilterTable, l2iso.BuildGuardChain); err != nil {
-				st.Error = fmt.Sprintf("remove stale %s: %v: %s", l2iso.BuildGuardChain, err, bytes.TrimSpace(out))
+		if doc := listTable("inet", l2iso.FilterTable); doc != nil {
+			// The marking half first: pt_build_in alone is inert, pt_build_out
+			// alone would let host-local connections through.
+			for _, c := range []string{l2iso.BuildGuardChain, l2iso.BuildGuardInChain} {
+				if !doc.HasChain(c) {
+					continue
+				}
+				if out, err := runNft("delete", "chain", "inet", l2iso.FilterTable, c); err != nil {
+					st.Error = fmt.Sprintf("remove stale %s: %v: %s", c, err, bytes.TrimSpace(out))
+				}
+			}
+			// The peer set last: nft refuses to delete a set a rule still names.
+			if doc.HasSet(l2iso.BuildGuardPeerSet) && st.Error == "" {
+				if out, err := runNft("delete", "set", "inet", l2iso.FilterTable, l2iso.BuildGuardPeerSet); err != nil {
+					st.Error = fmt.Sprintf("remove stale %s: %v: %s", l2iso.BuildGuardPeerSet, err, bytes.TrimSpace(out))
+				}
 			}
 		}
 		setBuildGuardStatus(st)
@@ -92,7 +108,7 @@ func ensureBuildGuard() error {
 	}
 
 	g, skipped := buildGuardConfig()
-	tag := l2iso.BuildGuardTag(l2iso.BuildGuardRules(g))
+	tag := l2iso.BuildGuardTag(g)
 	st := buildGuardStatus{Mode: string(g.Mode), Tag: tag}
 	err := applyBuildGuard(g)
 	if err != nil {
@@ -118,14 +134,51 @@ func ensureBuildGuard() error {
 			log.Printf("[host-agent] WARN build egress: ignored unparseable setting(s) %v", skipped)
 		}
 		if err == nil {
-			log.Printf("[host-agent] build egress: chain inet %s %s live (mode=%s tag=%q)",
-				l2iso.FilterTable, l2iso.BuildGuardChain, g.Mode, tag)
+			log.Printf("[host-agent] build egress: chains inet %s %s + %s live (mode=%s tag=%q)",
+				l2iso.FilterTable, l2iso.BuildGuardChain, l2iso.BuildGuardInChain, g.Mode, tag)
 		} else {
-			log.Printf("[host-agent] WARN build egress: chain inet %s %s NOT installed: %v",
-				l2iso.FilterTable, l2iso.BuildGuardChain, err)
+			log.Printf("[host-agent] WARN build egress: chains inet %s %s + %s NOT installed: %v",
+				l2iso.FilterTable, l2iso.BuildGuardChain, l2iso.BuildGuardInChain, err)
 		}
 	}
 	return err
+}
+
+// startBuildSlice asks systemd to start pt-builds.slice, which creates its
+// cgroup with the slice's CPU and IO limits. The unit has no [Install]: after a
+// reboot nothing starts it until the first build's systemd-run. Idempotent on
+// an active slice. A seam for tests.
+var startBuildSlice = func() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "systemctl", "start", "pt-builds.slice").CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl start pt-builds.slice: %w: %s", err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+// ensureBuildSliceCgroup makes the cgroup the guard matches exist before nft
+// loads a rule naming it. systemd's own slice first, so the cgroup carries the
+// slice's limits from the start; a bare mkdir only if systemd did not make it
+// (systemd adopts an existing directory when it does start the slice). The
+// guard's 30 s re-verify also covers a slice that is ever stopped and started
+// again: the rule would then name a dead cgroup id, which nft lists as a number
+// rather than the path, so verification fails and the chains are rewritten.
+func ensureBuildSliceCgroup(slice string) error {
+	dir := filepath.Join(buildCgroupRoot, slice)
+	if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+		return nil
+	}
+	if err := startBuildSlice(); err != nil {
+		log.Printf("[host-agent] build egress: %v; creating %s directly", err, dir)
+	}
+	if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create build cgroup %s: %w", slice, err)
+	}
+	return nil
 }
 
 func setBuildGuardStatus(st buildGuardStatus) {
@@ -139,18 +192,17 @@ func applyBuildGuard(g l2iso.BuildGuard) error {
 	if l2iso.VerifyBuildGuard(doc, g) == nil {
 		return nil
 	}
-	if l2iso.BuildGuardChainNeedsRebuild(doc) {
-		log.Printf("[host-agent] build egress: chain inet %s %s has the wrong spec, recreating", l2iso.FilterTable, l2iso.BuildGuardChain)
-		if out, err := runNft("delete", "chain", "inet", l2iso.FilterTable, l2iso.BuildGuardChain); err != nil {
-			return fmt.Errorf("delete stale %s chain: %w: %s", l2iso.BuildGuardChain, err, bytes.TrimSpace(out))
+	for _, c := range l2iso.BuildGuardChainsNeedingRebuild(doc) {
+		log.Printf("[host-agent] build egress: chain inet %s %s has the wrong spec, recreating", l2iso.FilterTable, c)
+		if out, err := runNft("delete", "chain", "inet", l2iso.FilterTable, c); err != nil {
+			return fmt.Errorf("delete stale %s chain: %w: %s", c, err, bytes.TrimSpace(out))
 		}
 	}
-	// After a reboot the cgroup the rule names does not exist until the first
-	// build's crun mkdirs it, and nft cannot load a `socket cgroupv2` match on a
-	// missing path — so the chain stayed absent and the first build ran with
-	// host-netns egress (prod node-4, 2026-10-23). Create it empty, as crun would.
-	if err := os.MkdirAll(filepath.Join(buildCgroupRoot, g.Slice), 0o755); err != nil {
-		return fmt.Errorf("create build cgroup %s: %w", g.Slice, err)
+	// nft cannot load a `socket cgroupv2` match on a missing path, and the chain
+	// then stays absent, so the first build runs with host-netns egress (prod
+	// node-4, 2026-10-23, when the match was a cgroup only crun made).
+	if err := ensureBuildSliceCgroup(g.Slice); err != nil {
+		return err
 	}
 	if out, err := runNftScript(l2iso.BuildGuardRuleset(g)); err != nil {
 		return fmt.Errorf("apply build egress chain: %w: %s", err, bytes.TrimSpace(out))

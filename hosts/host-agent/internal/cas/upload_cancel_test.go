@@ -68,7 +68,7 @@ func (u *cancelUploader) Bucket() string    { return u.bucket }
 func (u *cancelUploader) KeyPrefix() string { return "test-prefix" }
 func (u *cancelUploader) Mc() *minio.Client { return u.mc }
 
-func newCancelRig(t *testing.T, s3 *slowS3, chunks int) (*cancelUploader, string) {
+func newCancelRig(t *testing.T, s3 http.Handler, chunks int) (*cancelUploader, string) {
 	t.Helper()
 	srv := httptest.NewServer(s3)
 	t.Cleanup(srv.Close)
@@ -100,22 +100,9 @@ func newCancelRig(t *testing.T, s3 *slowS3, chunks int) (*cancelUploader, string
 
 // unwind measures how long ChunkAndUpload takes to return after its context is
 // cancelled mid-upload.
-func unwind(t *testing.T, s3 *slowS3, chunks, parallel int, slowPrime time.Duration) time.Duration {
+func unwind(t *testing.T, s3 *slowS3, chunks, parallel int) time.Duration {
 	t.Helper()
 	up, path := newCancelRig(t, s3, chunks)
-	if slowPrime > 0 {
-		// One disk: cache writes share its bandwidth, so they drain one at a time
-		// (slowPrime per 1 MiB chunk) while the producer queues them much faster.
-		var disk sync.Mutex
-		orig := primeLocal
-		primeLocal = func(sha string, data []byte) {
-			disk.Lock()
-			time.Sleep(slowPrime)
-			disk.Unlock()
-			orig(sha, data)
-		}
-		t.Cleanup(func() { primeLocal = orig })
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan time.Time, 1)
 	go func() {
@@ -135,7 +122,7 @@ func unwind(t *testing.T, s3 *slowS3, chunks, parallel int, slowPrime time.Durat
 }
 
 func TestChunkAndUpload_CancelReturnsPromptly_NewChunks(t *testing.T) {
-	d := unwind(t, &slowS3{delay: 40 * time.Millisecond}, 256, 16, 0)
+	d := unwind(t, &slowS3{delay: 40 * time.Millisecond}, 256, 16)
 	t.Logf("unwind after cancel (new chunks, 40 ms S3): %s", d)
 	// The bug was 2.4-3.0 s. 1 s still catches it three times over, and a
 	// loaded CI box measured 377 ms (2026-10-20) against the old 250 ms line.
@@ -144,15 +131,140 @@ func TestChunkAndUpload_CancelReturnsPromptly_NewChunks(t *testing.T) {
 	}
 }
 
-// The stop-snap rootfs is mostly chunks S3 already has (HEAD 200): each one queues
-// a local-cache primer, and the producer queues them far faster than one disk
-// writes them. A cancelled upload must not sit draining that backlog — the bytes
-// are only a cache warm-up, and the next stop is waiting.
+// Hold every cache-write slot and wait for the last of sixteen sequential HEADs.
+// The preceding fifteen workers have queued their primers before releasing their
+// upload slots, so cancellation has a known backlog to discard. Actual cache I/O
+// is not part of this assertion: the old 1 GiB input and real cache writes also
+// put synchronous filesystem calls inside the cancellation clock, rather than
+// isolating whether queued primers honor cancellation.
 func TestChunkAndUpload_CancelDoesNotWaitForQueuedCachePrimers(t *testing.T) {
-	d := unwind(t, &slowS3{delay: 5 * time.Millisecond, exists: true}, 1024, 16, 3*time.Millisecond)
-	t.Logf("unwind after cancel (dedup hits, cache disk 3 ms/MiB): %s", d)
-	if d > time.Second {
-		t.Fatalf("cancelled upload took %s to return, waiting on cache primers", d)
+	const chunks = 16
+	queued := make(chan struct{})
+	var heads, manifestPuts, primed atomic.Int64
+	s3 := &slowS3{exists: true}
+	up, path := newCancelRig(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && heads.Add(1) == chunks {
+			close(queued)
+			<-r.Context().Done()
+			return
+		}
+		if r.Method == http.MethodPut && r.URL.Path == "/cas-test/m" {
+			manifestPuts.Add(1)
+		}
+		s3.ServeHTTP(w, r)
+	}), chunks)
+
+	if len(primeSlots) != 0 {
+		t.Fatal("a previous upload left cache-write slots occupied")
+	}
+	for range cap(primeSlots) {
+		primeSlots <- struct{}{}
+	}
+	orig := primeLocal
+	primeLocal = func(string, []byte) { primed.Add(1) }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var m *Manifest
+	var err error
+	var returnedAt time.Time
+	go func() {
+		m, err = ChunkAndUpload(ctx, up, path, "sbx_cancel", UploadOptions{Parallelism: 1, ManifestKey: "m"})
+		returnedAt = time.Now()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		for range cap(primeSlots) {
+			<-primeSlots
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("upload did not finish after releasing fixture cache-write slots")
+		}
+		primeLocal = orig
+	})
+
+	select {
+	case <-queued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upload did not queue the cache-primer backlog")
+	}
+	t0 := time.Now()
+	cancel()
+	select {
+	case <-done:
+		d := returnedAt.Sub(t0)
+		t.Logf("unwind after cancel (15 queued primers, all cache-write slots held): %s", d)
+		if d > time.Second {
+			t.Fatalf("cancelled upload took %s to return, waiting on queued cache primers", d)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled upload took over 1s to return, waiting on queued cache primers")
+	}
+	if m != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("want no manifest and a context.Canceled error, got m=%v err=%v", m != nil, err)
+	}
+	if n := manifestPuts.Load(); n != 0 {
+		t.Fatalf("cancelled upload published %d manifest(s)", n)
+	}
+	if n := primed.Load(); n != 0 {
+		t.Fatalf("cancelled upload ran %d queued cache primer(s)", n)
+	}
+}
+
+// Cancellation discards queued primers, but must still join a writer that
+// already holds a slot. Returning early would let that writer outlive the
+// staging clone and local-cache fixture owned by the caller.
+func TestChunkAndUpload_CancelWaitsForActiveCachePrimer(t *testing.T) {
+	up, path := newCancelRig(t, &slowS3{exists: true}, 1)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releasePrimer := func() { releaseOnce.Do(func() { close(release) }) }
+	orig := primeLocal
+	primeLocal = func(string, []byte) {
+		close(started)
+		<-release
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var m *Manifest
+	var err error
+	go func() {
+		m, err = ChunkAndUpload(ctx, up, path, "sbx_cancel", UploadOptions{Parallelism: 1, ManifestKey: "m"})
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		releasePrimer()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("upload did not finish after releasing fixture cache writer")
+		}
+		primeLocal = orig
+	})
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cache primer did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("cancelled upload returned while its cache writer was still active")
+	case <-time.After(100 * time.Millisecond):
+	}
+	releasePrimer()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("cancelled upload did not return after its active cache writer finished")
+	}
+	if m != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("want no manifest and a context.Canceled error, got m=%v err=%v", m != nil, err)
 	}
 }
 

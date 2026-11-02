@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -100,7 +101,9 @@ func (o *memObjects) put(k string, b []byte) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.m[k] = append([]byte(nil), b...)
-	o.puts++
+	if !strings.HasSuffix(k, "/"+traceFile) { // puts counts metadata; a boot trace is a hint
+		o.puts++
+	}
 }
 
 func (o *memObjects) get(k string) ([]byte, error) {

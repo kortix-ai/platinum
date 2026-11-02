@@ -91,14 +91,21 @@ inside **one transaction** for the whole pending batch. Two consequences:
 - `CREATE INDEX CONCURRENTLY` is illegal inside a transaction block (25001), so
   it cannot be the fix *in that dir*.
 
-So an index on a hot table (`billing_events`, `status_samples`, `host_events`,
-`host_commands`, `audit_events`, `sandboxes`, `webhook_deliveries`,
-`credit_ledger`, `bauth_session`) goes in the hand-applied dir,
+So an index on any table that already exists goes in the hand-applied dir,
 `apps/api/migrations/<YYYY-MM-DD>-<name>.sql`, as
-`CREATE INDEX CONCURRENTLY IF NOT EXISTS`. CI enforces this
-(`apps/api/src/db/lint-migrations.ts`, run by the db-migrations lint job). An
-index on a table CREATEd in the same file is exempt: it has no rows and no other
-session can see it.
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS`, preceded by a cleanup that drops an
+INVALID copy of that index (a cancelled concurrent build leaves one, and
+IF NOT EXISTS would skip it forever; see
+`2026-10-28-volume-commits-index-pending-rebuild.sql`). CI enforces this
+(`apps/api/src/db/lint-migrations.ts`, run by the db-migrations lint job) for
+every table, not a list of hot ones. An index on a table CREATEd in the same
+file is exempt: it has no rows and no other session can see it.
+
+Both lanes run with `statement_timeout = 0` for their own session (the 30 s cap
+lives on the database role), the hand lane through
+`infra/scripts/apply-hand-migrations.sh`, which also fails the deploy, before
+the swap, if any index is left invalid. A deploy migrates every region's
+database before any region swaps.
 
 `drizzle-kit generate` will emit the `CREATE INDEX` into the drizzle dir anyway.
 Delete that one statement from the generated file **before the PR merges** (the

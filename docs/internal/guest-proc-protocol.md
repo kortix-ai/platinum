@@ -266,11 +266,44 @@ calls the way a global `wait4(-1)` reaper would.
 
 Cheap, side-effect free, and the capability probe described at the top.
 
+## Run environment of a volume root
+
+A sandbox whose root disk is a volume never gets `/etc/pt-env` or the egress CA
+files on that disk: every commit and fork of the volume would carry them. The
+host sends them after the boot's first good `ping`, before it reports the
+sandbox ready (`hosts/host-agent/cmd/host-agent/bootenv.go`). Cap: `run_env`.
+
+### `run_env`
+
+    req:  {"op":"run_env","run_env_set":true,"env":["KEY=VALUE",...],
+           "ca_cert":"-----BEGIN CERTIFICATE-----..."}
+    resp: {"ok":true,"rejected":["BAD-KEY"]}
+
+| Field | Effect |
+| --- | --- |
+| `run_env_set` + `env` | `/run/pt/env` (0600) becomes exactly `env`; an empty list clears it |
+| `ca_cert` | writes `/run/pt/egress-ca.crt`, `/run/pt/egress-ca-bundle.crt` (image roots + the CA) and `/run/pt/trust.env` |
+| `clear_ca` | removes the CA and `trust.env`; the bundle path stays, image roots only |
+
+`/run/pt` is a tmpfs; the agent mounts one when `/run` is not. Every `exec`,
+`proc_start` and terminal reads `env`, then `trust.env`, at spawn. The trust
+variables are `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and
+`CURL_CA_BUNDLE`. A key that is not a POSIX name is refused and listed in
+`rejected`, never dropped silently.
+
+Processes the image starts at boot, before the call, do not see the env. A guest
+answering `unknown op: run_env` boots without it, and the host logs a warning.
+
+Volumes committed before this change may still hold `/etc/pt-env`. List them from
+a local copy of the store's `P/vol/` prefix (no network, prints no values):
+
+    go run ./hosts/host-agent/cmd/ptvol-audit-secrets -root ./vol
+
 ## Reserved response fields
 
 `handle`, `pid`, `procs`, `stdout_offset`, `stderr_offset`, `stdout_dropped`,
 `stderr_dropped`, `running`, `drained`, `signal`, `written`, `agent_version`, `image_sha256`, `caps`,
-`image_sha256`, `uptime_sec`, `proc_count`. None of them appears in a reply to one of the older
+`image_sha256`, `uptime_sec`, `proc_count`, `rejected`. None of them appears in a reply to one of the older
 verbs, so no existing reply changes shape.
 
 `running` (and `timed_out`, which the older `exec` verb shares) is a tri-state on

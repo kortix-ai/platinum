@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""pt-postgres: a repo's loopback dev Postgres, in Docker, on this box.
+
+On the Mac a Homebrew postgres under launchd serves e.g. platinum's dev
+DATABASE_URL (postgres://platinum_admin:…@127.0.0.1:5432/platinum). A box
+has no launchd: this runs postgres in Docker with that role, password and
+database, data on /work/.data/pg-<port> (forks with /work), restarting with
+dockerd.
+
+  pt-postgres up     [--env-file FILE] [--image IMG]   start (idempotent), wait until it answers
+  pt-postgres status [--env-file FILE]                  running / stopped / absent
+  pt-postgres down   [--env-file FILE] [--purge]        stop (and remove; --purge deletes the data)
+
+DATABASE_URL comes from the environment, else from FILE (a dotenv file such as
+platinum's apps/api/.env.local). Credentials reach docker through its
+environment (`-e NAME`), never argv; nothing here prints them.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+
+IMAGE = os.environ.get("PT_POSTGRES_IMAGE", "postgres:16")  # platinum's CI runs postgres:16
+DATA = os.environ.get("PT_POSTGRES_DATA", "/work/.data")
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
+def die(msg, code=1):
+    print(f"pt-postgres: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def url_from(env_file):
+    u = os.environ.get("DATABASE_URL", "")
+    if not u and env_file:
+        try:
+            for line in open(env_file, encoding="utf-8"):
+                m = re.match(r"^\s*(?:export\s+)?DATABASE_URL\s*=\s*(.*)$", line)
+                if m:
+                    u = m.group(1).strip().strip("'\"")
+                    break
+        except OSError as e:
+            die(f"cannot read {env_file}: {e.strerror}")
+    if not u:
+        die("no DATABASE_URL (set it, or --env-file apps/api/.env.local)", 2)
+    p = urllib.parse.urlparse(u)
+    if p.scheme not in ("postgres", "postgresql"):
+        die("DATABASE_URL is not a postgres:// URL", 2)
+    if (p.hostname or "") not in LOOPBACK:
+        die("DATABASE_URL is not loopback: nothing to run here", 3)
+    return {
+        "port": p.port or 5432,
+        "user": urllib.parse.unquote(p.username or "postgres"),
+        "password": urllib.parse.unquote(p.password or ""),
+        "db": urllib.parse.unquote((p.path or "/").lstrip("/") or (p.username or "postgres")),
+    }
+
+
+def docker(*args, env=None, quiet=True):
+    try:
+        r = subprocess.run(["docker", *args], env=env, capture_output=True, text=True)
+    except FileNotFoundError:
+        die("docker is not installed on this box")
+    if not quiet and r.returncode != 0:
+        sys.stderr.write(r.stderr[-800:])
+    return r
+
+
+def state(name):
+    r = docker("inspect", "-f", "{{.State.Status}}", name)
+    return r.stdout.strip() if r.returncode == 0 else "absent"
+
+
+def ready(c):
+    try:
+        return subprocess.run(["pg_isready", "-q", "-h", "127.0.0.1", "-p", str(c["port"])]).returncode == 0
+    except FileNotFoundError:
+        die("pg_isready is missing (postgresql-client)")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = args[0], args[1:]
+    env_file = image = None
+    purge = False
+    while rest:
+        a = rest.pop(0)
+        if a == "--env-file" and rest:
+            env_file = rest.pop(0)
+        elif a == "--image" and rest:
+            image = rest.pop(0)
+        elif a == "--purge":
+            purge = True
+        else:
+            die(f"unknown argument {a}", 2)
+    c = url_from(env_file)
+    name = f"pt-postgres-{c['port']}"
+    if docker("info").returncode != 0:
+        die("docker is not reachable (box setup starts dockerd; `ptxp doctor`)")
+    st = state(name)
+    if cmd == "status":
+        print(f"{name} {st} :{c['port']}{' (answering)' if ready(c) else ''}")
+        return 0 if st == "running" else 1
+    if cmd == "down":
+        if st != "absent":
+            docker("rm", "-f", name)
+        if purge:
+            subprocess.run(["sudo", "rm", "-rf", f"{DATA}/pg-{c['port']}"])
+        print(f"{name} removed{' with its data' if purge else ''}")
+        return 0
+    if cmd != "up":
+        die(f"unknown command {cmd} (up, status, down)", 2)
+    if st == "running":
+        pass
+    elif st != "absent":
+        if docker("start", name, quiet=False).returncode != 0:
+            die(f"could not start {name}")
+    else:
+        if ready(c):
+            print(f"pt-postgres: something already answers on :{c['port']}; leaving it")
+            return 0
+        os.makedirs(DATA, exist_ok=True)
+        env = dict(os.environ, POSTGRES_USER=c["user"], POSTGRES_PASSWORD=c["password"], POSTGRES_DB=c["db"])
+        if not c["password"]:
+            env["POSTGRES_HOST_AUTH_METHOD"] = "trust"
+        r = docker(
+            "run", "-d", "--name", name, "--restart", "unless-stopped",
+            "-p", f"127.0.0.1:{c['port']}:5432",
+            "-e", "POSTGRES_USER", "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_DB",
+            *(["-e", "POSTGRES_HOST_AUTH_METHOD"] if not c["password"] else []),
+            "-v", f"{DATA}/pg-{c['port']}:/var/lib/postgresql/data",
+            "--label", "pt.postgres=1", image or IMAGE,
+            env=env, quiet=False,
+        )
+        if r.returncode != 0:
+            die(f"could not run {image or IMAGE}")
+    for _ in range(90):
+        if ready(c):
+            print(f"{name} running on 127.0.0.1:{c['port']} (db {c['db']}, data {DATA}/pg-{c['port']})")
+            return 0
+        time.sleep(1)
+    die(f"{name} did not answer on :{c['port']} within 90 s (docker logs {name})")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

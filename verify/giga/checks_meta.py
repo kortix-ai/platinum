@@ -70,12 +70,15 @@ def _http(ctx, method, path, key=None, data=None, headers=None, timeout=60, stre
         hdrs = {k.lower(): v for k, v in resp.headers.items()}
         hdrs["set-cookie"] = "; ".join(resp.headers.get_all("Set-Cookie") or [])
         if code == 429 and attempt < 5:
-            resp.read()
+            with resp:
+                resp.read()
             pause = min(10.0, 1.5 * (attempt + 1))
-            core._tls.backoff = getattr(core._tls, "backoff", 0.0) + pause + (time.perf_counter() - t0)
-            ctx.rate_limited[0] += 1
-            ctx.rate_limited[1] += pause * 1000.0
-            time.sleep(pause)
+            response_ms = (time.perf_counter() - t0) * 1000.0
+            wait_started = time.perf_counter()
+            try:
+                time.sleep(pause)
+            finally:
+                core._record_rate_limit(ctx, response_ms + (time.perf_counter() - wait_started) * 1000.0)
             continue
         ctx.calls.append((method.upper(), path.split("?")[0], code))
         if stream:

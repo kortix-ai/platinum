@@ -33,11 +33,11 @@ def raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True, absol
             return code, body
         pause = min(10.0, 1.5 * (attempt + 1))
         ms = (time.perf_counter() - t0) * 1000.0
-        core._tls.backoff = getattr(core._tls, "backoff", 0.0) + pause + ms / 1000.0
-        if hasattr(ctx, "rate_limited"):
-            ctx.rate_limited[0] += 1
-            ctx.rate_limited[1] += pause * 1000.0 + ms
-        time.sleep(pause)
+        wait_started = time.perf_counter()
+        try:
+            core.request_pause(ctx, pause)
+        finally:
+            core._record_rate_limit(ctx, ms + (time.perf_counter() - wait_started) * 1000.0)
     return code, body
 
 
@@ -47,11 +47,13 @@ def _raw_once(ctx, method, path, data, headers, timeout, auth, absolute):
     if auth:
         h["Authorization"] = f"Bearer {ctx.t.key}"
     req = urllib.request.Request(url, data=data, method=method, headers=h)
+    timeout = core.request_timeout(ctx, method, timeout)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        with e:
+            return e.code, e.read()
     except Exception as e:  # noqa: BLE001
         return 0, str(e).encode()[:300]
 
@@ -172,9 +174,15 @@ def state_of(ctx, sid):
     return (b or {}).get("state") if code == 200 and isinstance(b, dict) else None
 
 
+# Journey steps (W1) are timed around these waits, so their poll interval is the
+# timing's resolution: a 0.5 s poll rounded every ~340 ms stop up to 512 ms and hid
+# any stop change smaller than a poll. 50 ms keeps the steps honest to a few ms.
+JOURNEY_POLL_S = 0.05
+
+
 def stop(ctx, sid, timeout=180):
     ctx.req("POST", f"/v1/sandboxes/{sid}/stop", {}, timeout=120)
-    return ctx.wait_state(sid, {"stopped"}, timeout=timeout, step=0.5)
+    return ctx.wait_state(sid, {"stopped"}, timeout=timeout, step=JOURNEY_POLL_S)
 
 
 def start(ctx, sid, timeout=300):
@@ -186,7 +194,7 @@ def start(ctx, sid, timeout=300):
         if code != 409:
             raise Fail(f"start -> HTTP {code}: {str(b)[:160]}")
         time.sleep(2)
-    return ctx.wait_state(sid, {"running"}, timeout=timeout, step=0.2)
+    return ctx.wait_state(sid, {"running"}, timeout=timeout, step=JOURNEY_POLL_S)
 
 
 HOLD_STOPPED_S = 3.0
@@ -283,18 +291,23 @@ def need(ctx, sid, binary):
 
 def serve_http(ctx, sid, port, root="/root"):
     """Start a detached HTTP server in the guest (python3, else busybox httpd). exec
-    kills its process group on return, so setsid + a short sleep (giga/suite lesson)."""
+    kills its process group on return, so the server runs under setsid. The python3
+    path waits for the port to accept rather than a fixed second: that second was a
+    third of every W1 journey sample. busybox has no python3 to probe with, so it
+    keeps the short sleep; the readiness poll below covers both."""
     cmd = (f"cd {root} && if command -v python3 >/dev/null 2>&1; then "
            f"setsid python3 -m http.server {port} --bind 0.0.0.0 </dev/null >/tmp/giga-http.log 2>&1 & "
+           f"{sh_wait_port(port)}; "
            f"elif command -v busybox >/dev/null 2>&1; then setsid busybox httpd -p {port} -f -h {root} </dev/null >/tmp/giga-http.log 2>&1 & "
-           f"else echo NO_SERVER; exit 0; fi; sleep 1; echo READY")
+           f"sleep 1; "
+           f"else echo NO_SERVER; exit 0; fi; echo READY")
     out, _, _ = ctx.exec(sid, cmd, check_rc=False)
     if "NO_SERVER" in out:
         raise Skip("no python3 or busybox in the guest to serve HTTP")
     until(lambda: ctx.exec(sid, f"(command -v wget >/dev/null && wget -qO- http://127.0.0.1:{port}/ >/dev/null && echo up) || "
                                 f"(command -v curl >/dev/null && curl -sf http://127.0.0.1:{port}/ >/dev/null && echo up) || "
                                 f"(python3 -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:{port}/',timeout=2);print('up')\" 2>/dev/null)",
-                                check_rc=False)[0].strip().endswith("up"), 20, 0.5, f"guest HTTP server on {port}")
+                                check_rc=False)[0].strip().endswith("up"), 20, 0.1, f"guest HTTP server on {port}")
 
 
 def url_with_path(url, path):

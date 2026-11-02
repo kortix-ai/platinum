@@ -22,7 +22,7 @@ import { billingCustomers } from '../db/schema';
 import { sql } from 'drizzle-orm';
 import { billingMode, cfgBool, cfgJson, cfgNumber } from '../config';
 import { K } from '../config';
-import { billingEnforcedFor } from '../billingGate';
+import { billingEnforcedFor, orgIsPostpaid } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
 import { getAccount, getLedger, isAutoTopupHold, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
@@ -125,10 +125,39 @@ function upstreamFail(c: any, where: string, e: any) {
     { reference: ref });
 }
 
-// Find-or-create the org's Stripe customer, persisting the mapping.
+// Where Stripe sends receipts and invoices: the person buying, else the org's
+// owner (an API-key call made without a user). Both callers used to create the
+// customer with no email at all, so no purchase or auto top-up ever produced a
+// receipt anyone received.
+async function billingEmail(orgId: string, userId?: string): Promise<string | undefined> {
+  try {
+    const rows = await db.execute(sql`
+      SELECT email, 0 AS pref FROM bauth_user WHERE id = ${userId ?? ''}
+      UNION ALL
+      SELECT u.email, 1 AS pref FROM bauth_member m JOIN bauth_user u ON u.id = m.user_id
+       WHERE m.organization_id = ${orgId} AND m.role = 'owner'
+      ORDER BY pref LIMIT 1`) as any[];
+    return typeof rows[0]?.email === 'string' && rows[0].email.includes('@') ? rows[0].email : undefined;
+  } catch {
+    return undefined;   // a receipt address is never a reason to refuse a payment
+  }
+}
+
+// Find-or-create the org's Stripe customer, persisting the mapping. A customer
+// made before it had an email gets one the next time its org pays or adds a card.
 async function getOrCreateStripeCustomer(orgId: string, email?: string): Promise<string> {
   const [row] = await db.select().from(billingCustomers).where(sql`${billingCustomers.orgId} = ${orgId}`).limit(1);
-  if (row) return row.stripeCustomerId;
+  if (row) {
+    if (email && !row.email) {
+      try {
+        await getStripe().customers.update(row.stripeCustomerId, { email });
+        await db.execute(sql`UPDATE billing_customers SET email = ${email} WHERE org_id = ${orgId} AND email IS NULL`);
+      } catch (e: any) {
+        console.warn(`[billing] customer email backfill failed org=${orgId}: ${e?.message ?? e}`);
+      }
+    }
+    return row.stripeCustomerId;
+  }
   const customer = await getStripe().customers.create({ metadata: { org_id: orgId }, email });
   await db.execute(sql`
     INSERT INTO billing_customers (org_id, stripe_customer_id, email, created_at)
@@ -240,16 +269,38 @@ async function statusFields(orgId: string) {
     return {};
   }
 }
+// The signup trial still owed to a personal org: it is granted when the
+// owner's email verifies, once per mailbox (grantTrialCredits). A mailbox that
+// already had its trial on another account still reads as owed here; verifying
+// then grants nothing, which the ledger decides, not this hint.
+export async function pendingTrialUsd(orgId: string): Promise<number> {
+  try {
+    const usd = cfgNumber(K.TRIAL_CREDIT_USD);
+    if (!(usd > 0)) return 0;
+    const rows = await db.execute(sql`
+      SELECT (o.metadata->>'personal') = 'true' AS personal,
+             EXISTS (SELECT 1 FROM credit_ledger l WHERE l.stripe_event_id = ${`trial:${orgId}`}) AS granted
+        FROM bauth_organization o WHERE o.id = ${orgId}`) as any[];
+    return rows[0]?.personal === true && rows[0]?.granted === false ? usd : 0;
+  } catch {
+    return 0;   // a hint, never a reason for /account to fail
+  }
+}
+
 export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/account', async (c) => {
     const auth = c.get('auth');
     const acct = await getAccount(auth.orgId);
+    const trialOnVerifyUsd = await pendingTrialUsd(auth.orgId);
     const [cust] = await db.select().from(billingCustomers).where(sql`${billingCustomers.orgId} = ${auth.orgId}`).limit(1);
     // enforced + low_balance_warn_usd drive the dashboard's low-credit banner.
     // enforced is PER-ORG truth (flag + allowlist scope + internal bypass) so
     // the banner never threatens consequences that don't apply to this org.
-    const enforced = await billingEnforcedFor(auth.orgId);
+    // A postpaid org is debited but never blocked or stopped, so it is not
+    // "enforced" here: its negative balance is an amount due, not a countdown.
+    const [enforcedFor, postpaid] = await Promise.all([billingEnforcedFor(auth.orgId), orgIsPostpaid(auth.orgId)]);
+    const enforced = enforcedFor && !postpaid;
     const cards = await listPaymentMethods(auth.orgId);
     const bounds = topupBoundsUsd();
     const status = await statusFields(auth.orgId);
@@ -288,6 +339,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       negative_since: acct.negativeSince ? new Date(acct.negativeSince).toISOString() : null,
       grace_minutes: cfgNumber(K.NEGATIVE_GRACE_MINUTES),
       enforced,
+      // Debited like any customer, but a negative balance is money owed: no
+      // 402 at $0 and no stop after the grace window (billingGate.ts).
+      postpaid,
       low_balance_warn_usd: cfgNumber(K.LOW_BALANCE_WARN_USD),
       // Deployment-level: false means usage is metered but no wallet is debited,
       // so the dashboard must not present the 30-day figure as money spent.
@@ -295,6 +349,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Same gate as POST /promotions/redeem, so the redeem link only shows
       // where a code can actually be redeemed.
       promotions_available: cfgBool(K.PROMOTIONS),
+      // What verifying the owner's email still grants this org: the signup trial,
+      // while it waits (auth/index.ts). 0 once granted, or for a non-personal org.
+      trial_on_verify_usd: trialOnVerifyUsd,
     });
   })
 
@@ -340,7 +397,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return err(c, 429, 'rate_limited', 'too many card attempts — try again shortly');
     }
     try {
-      const customerId = await getOrCreateStripeCustomer(auth.orgId);
+      const customerId = await getOrCreateStripeCustomer(auth.orgId, await billingEmail(auth.orgId, auth.userId));
       const origin = appOrigin(c);
       const session = await getStripe().checkout.sessions.create({
         mode: 'setup',
@@ -665,7 +722,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let url: string | null;
     let orderId: string;
     try {
-      const customerId = await getOrCreateStripeCustomer(auth.orgId);
+      const customerId = await getOrCreateStripeCustomer(auth.orgId, await billingEmail(auth.orgId, auth.userId));
       // FREEZE THE QUOTE FIRST. The webhook grants `quoted_credit_micros` from
       // this row, never a number re-derived from config at delivery time: an admin
       // editing bonus_pct between the redirect and the webhook would otherwise
@@ -1088,11 +1145,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // metered spend so the dashboard can render the gauge against the limit.
   .get('/limits', async (c) => {
     const auth = c.get('auth');
-    const l = await getUsageLimits(auth.orgId);
     // Also surface the CALLER's own per-user cap + spend so the Billing tab can
     // show a member their personal usage read-only. Only when we know the user
-    // (sessions / user-minted keys); null otherwise.
-    const mine = auth.userId ? await getUserLimit(auth.orgId, auth.userId) : null;
+    // (sessions / user-minted keys); null otherwise. Both read at once.
+    const [l, mine] = await Promise.all([
+      getUsageLimits(auth.orgId),
+      auth.userId ? getUserLimit(auth.orgId, auth.userId) : Promise.resolve(null),
+    ]);
     return c.json({
       usage_limit_usd: l.usageLimitMicros == null ? null : l.usageLimitMicros / 1_000_000,
       usage_alert_usd: l.usageAlertMicros == null ? null : l.usageAlertMicros / 1_000_000,
@@ -1414,6 +1473,29 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       usage.total_usd = usage.total_micros / 1_000_000;
     }
     return c.json(usage);
+  })
+
+  // GET /v1/billing/events?event_type=&limit=&cursor=
+  //
+  // This org's charges, oldest first, one row per settlement, so a consumer
+  // that re-bills its own customers (an org fronting many users) reads every
+  // charge exactly once: it stores the `cursor` of the last event it processed
+  // and resumes from it. `next_cursor` is null at the end of what is available.
+  // Events younger than two minutes are held back: a settlement stamps `ts`
+  // inside its transaction, so a later-committing one could otherwise appear
+  // behind a cursor that has already passed it.
+  .get('/events', async (c) => {
+    const auth = c.get('auth');
+    const eventType = c.req.query('event_type');
+    if (eventType !== undefined && !/^[a-z_.]{1,64}$/.test(eventType)) {
+      return err(c, 400, 'invalid_event_type', 'event_type must be an event type such as sandbox.residential_proxy');
+    }
+    const limit = finiteInt(c.req.query('limit'), { min: 1, max: 500, fallback: 100 })!;
+    const { decodeEventCursor, listBillingEvents } = await import('../billingEvents');
+    const raw = c.req.query('cursor');
+    const after = raw ? decodeEventCursor(raw) : null;
+    if (raw && !after) return err(c, 400, 'invalid_cursor', 'cursor is not one this endpoint returned');
+    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after }));
   })
 
   // ── Automatic tier upgrades ─────────────────────────────────────────────

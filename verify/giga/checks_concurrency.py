@@ -47,6 +47,7 @@ def parallel_create(ctx):
 @check("concurrency.burst_20_admitted_or_refused_cleanly", "concurrency", cost="heavy")
 def burst_20(ctx):
     """20 simultaneous creates: each gets an id or a 429/503 with a machine code; nothing else (e2e-deep 22)."""
+    ctx.reserve(20)
     body = {"template": ctx.t.template, "cpu": ctx.t.shape[0], "ram_mb": ctx.t.shape[1], "disk_gb": ctx.t.shape[2],
             "metadata": {"giga_run": ctx.run_id, "giga_burst": "1"}}
     res = g.parallel(20, lambda i: ctx.req("POST", "/v1/sandboxes", body, timeout=180, retry_503=False, retry_429=False))
@@ -54,8 +55,7 @@ def burst_20(ctx):
     for code, b, _ in res:
         if isinstance(b, dict) and b.get("id"):
             ok += 1
-            ctx.sandboxes.append(b["id"])
-            ctx.created += 1
+            ctx.adopt(b["id"])
         elif code in (429, 503) and isinstance(b, dict) and (b.get("code") or b.get("error")):
             refused += 1
         else:

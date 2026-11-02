@@ -11,14 +11,14 @@ from core import Fail, Skip, check, clock
 @check("lifecycle.create_wait_running", "lifecycle")
 def create_wait_running(ctx):
     """create {"wait":true} blocks until running, and GET agrees (feature-matrix)."""
+    ctx.reserve()
     t0 = clock()
     code, b, ms = ctx.req("POST", "/v1/sandboxes", {"template": ctx.t.template, "cpu": ctx.t.shape[0],
                                                     "ram_mb": ctx.t.shape[1], "disk_gb": ctx.t.shape[2],
                                                     "metadata": {"giga_run": ctx.run_id}, "wait": True}, timeout=180)
     if code not in (200, 201) or not isinstance(b, dict) or not b.get("id"):
         raise Fail(f"create wait -> HTTP {code}: {str(b)[:200]}")
-    ctx.sandboxes.append(b["id"])
-    ctx.created += 1
+    ctx.adopt(b["id"])
     ctx.time("create_wait_api", ms)
     ctx.metric("via", b.get("via"))
     if b.get("state") != "running":

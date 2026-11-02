@@ -9,6 +9,7 @@ import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout 
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
+import { applyWarmCap } from './db/warmOnOpen';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
@@ -43,7 +44,7 @@ import {
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
-import { startVolumeLoops } from './vol/gc';
+import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { sandboxRegionRouter } from './crossRegionProxy';
 import { terminalPreflight } from './terminalPreflight';
 import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
@@ -54,11 +55,13 @@ import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
+import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
+import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { secretsRoute } from './api/secrets';
-import { inferenceRoute } from './api/inference';
+import { inferenceRoute, refreshBoxModels } from './api/inference';
 import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
@@ -106,6 +109,7 @@ import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed, readHeap } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
+import { startResidentialRefill } from './residentialRefill';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
@@ -1642,6 +1646,11 @@ app.get('/v1/apps/github/callback', handleGithubCallback);
 // endpoints above. Abuse-bounded by its own per-IP token bucket in the route.
 app.route('/v1/contact', contactRoute);
 
+// PTXP agent links — the check is PUBLIC (the web gate holds only the link,
+// verified by its HMAC and the org's PTXP flag), so it sits before the /v1/*
+// authMiddleware. Minting a link is authenticated (mounted below).
+app.post(`${PTXP_LINK_PATH}/check`, ptxpAgentLinkCheck);
+
 // Worker storage — an S3 endpoint over one worker's folder, so stock `celld
 // deploy` (and `celld r2`, `celld cell list`) work against Platinum. PUBLIC in
 // the sense the Stripe webhook is: registered BEFORE the bearer middleware,
@@ -1737,8 +1746,20 @@ app.use('/v1/*', async (c: any, next: any) => {
   //
   // Runs before the GET/HEAD/DELETE early-return below, so the two gates
   // deliberately diverge here rather than sharing one predicate.
+  // The tombstone lookup below needs nothing from the suspension lookup, and a
+  // write that takes both took them one after the other: each caches "no" for
+  // only 3 s, so a client calling less often than that paid two ~17 ms round
+  // trips to the database before its handler ran ([start-timing] mw p50 33 ms
+  // on prod 2026-11-01, 1-7 ms on Dev, whose DB is local). They go out together
+  // now; the verdicts are read in the same order (403 suspended, then 410).
+  // A refusal above the tombstone check leaves its answer unread, never unhandled.
+  let tombstoneEarly: Promise<boolean> | null = null;
   if (method !== 'GET' && method !== 'HEAD' && auth && auth.role !== 'admin') {
     const p = new URL(c.req.url).pathname;
+    if (method !== 'DELETE' && !tombstoneAllows(p)) {
+      tombstoneEarly = isOrgTombstoned(auth.orgId);
+      tombstoneEarly.catch(() => {});
+    }
     if (!suspensionAllows(p)) {
       const susp = await getOrgSuspension(auth.orgId);
       if (susp) {
@@ -1760,7 +1781,7 @@ app.use('/v1/*', async (c: any, next: any) => {
   // which is to say deletion revoked nothing. Reads (GET/HEAD) and DELETE stay
   // open above so the tenant can still export and shed resources, /v1/billing
   // reads still settle, and the two escape hatches below let them move on.
-  if (!tombstoneAllows(path) && await isOrgTombstoned(auth.orgId)) {
+  if (!tombstoneAllows(path) && await (tombstoneEarly ?? isOrgTombstoned(auth.orgId))) {
     return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
   }
   // (Suspension was already resolved above, before the DELETE early-return.)
@@ -2864,6 +2885,8 @@ app.route('/internal/admin', providersRoute);
 app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
+app.route(PTXP_ADMIN_PATH, ptxpAdminRoute);
+app.route(PTXP_LINK_PATH, ptxpAgentLinkRoute);
 // Payments + operator-issued refunds. Mounted at the same prefix as adminRoute
 // (Hono falls through to the next router when the first does not match), so the
 // org-scoped levers here read as /internal/admin/orgs/:id/… alongside the
@@ -2912,6 +2935,15 @@ const hiddenApiPrefixes = (): string[] => [
   // Volumes: per-org gated at runtime; the spec hides the namespace unless the
   // switch and the v1 implementation are on globally.
   ...(cfgBool(K.VOLUMES_ENABLED) && cfgBool(K.VOL_V1_ENABLED) ? [] : ['/v1/volumes']),
+  // PTXP-only operations (flags.ptxp_enabled; per org at runtime, where they
+  // answer 404): out of the public spec, the docs and the SDKs unless PTXP is
+  // on for everyone.
+  ...(cfgBool(K.PTXP) ? [] : ['/v1/sandboxes/{id}/layout']),
+  // The PTXP internal-beta switch (api/ptxpAdmin.ts): an operator surface that
+  // names PTXP, so never in the public spec, whatever the flag says.
+  PTXP_ADMIN_PATH,
+  // PTXP agent links (api/ptxpAgentLink.ts): private beta, never in the public spec.
+  '/v1/ptxp',
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',
@@ -3045,6 +3077,11 @@ initSnapshotSig();
 // in sync.
 if (import.meta.main) await loadConfig();
 startConfigRefresh();
+// Warm on open (db/warmOnOpen.ts): the request pool starts cold and follows
+// app_config on the config refresh beat, so limits.db_warm_on_open=0 stops it
+// without a deploy, and a process that never runs this never warms.
+applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN));
+setInterval(() => applyWarmCap(cfgNumber(K.DB_WARM_ON_OPEN)), 20_000).unref();
 // A key revoked or a member removed on ANOTHER control-plane process (the other
 // blue-green colour, the other region) leaves this process's auth cache within
 // about a second rather than at its 30 s TTL. Runs on every process, leader or
@@ -3053,6 +3090,8 @@ if (import.meta.main) startAuthInvalidationPoller();
 startRequestMeter();
 // Keeps a warm TLS connection to each inference upstream (inferenceWarm.ts).
 if (import.meta.main) startInferenceWarmer();
+// Fills the GPU box's model list so the first GET /v1/inference/models has it.
+if (import.meta.main) void refreshBoxModels();
 // THE SHADOW BACKLOG SAMPLER, DELIBERATELY OUTSIDE THE LEADER BLOCK.
 //
 // It feeds the ceiling that decides whether shadow capture adds a statement to
@@ -3116,6 +3155,9 @@ startSeqPump(() => regionLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
+  // Ends this region's control-plane backends stuck mid-statement or idle in a
+  // transaction (db/zombieBackends.ts, the 2026-10-31 hosts-lock incident).
+  void import('./db/zombieBackends').then(({ startZombieBackendReaper }) => startZombieBackendReaper(dbControl));
   startHostReachabilityProbe();
   // Metering is regional: the sampler reads this region's sandboxes and
   // hosts, the status sampler this region's components, CAS GC this region's
@@ -3168,6 +3210,9 @@ startSpendLimitRefresher(() => false, dbControl);
 // fall through to object storage) and therefore tells nobody, which is how a
 // node stays down for days. See cacheNodeStaleWatch.ts.
 startCacheNodeStaleWatch(() => globalLeader.isLeader());
+// Leader-only: keeps the residential proxy sub-user of this deployment topped up
+// from the provider account pool, and pages when it cannot. See residentialRefill.ts.
+startResidentialRefill(() => globalLeader.isLeader());
 // Volume GC, retention and reapers: region-local data, one CP per region.
 startVolumeLoops(() => regionLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
@@ -3824,6 +3869,10 @@ async function gracefulShutdown(signal: string) {
   try { stopTcpIngress(); } catch {}
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
+  // The block sweep stops at its next progress check, alongside the drain:
+  // it saves what it finished and lets its lease go, so the next control
+  // plane resumes it at once instead of after the lease and an hour's retry.
+  const sweepStopped = stopBlockSweep().catch(() => false);
   // Release held-open command polls immediately, or the swap sits behind up to
   // MAX_POLL_WAIT_MS of long-polling requests per host. Agents fall back to their own
   // poll interval for the few seconds the drain takes.
@@ -3861,6 +3910,7 @@ async function gracefulShutdown(signal: string) {
   // Flush buffered error events before the pool/process goes away, same reason
   // as the audit flush above — don't drop the tail on a blue-green swap.
   try { await flushSentry(); } catch {}
+  await sweepStopped;
   // Hand off leadership before closing the pool so a standby CP takes over the
   // singleton loops in ~one renew tick instead of waiting out the lease TTL.
   try { await releaseLeadership(); } catch {}

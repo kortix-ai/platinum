@@ -1,7 +1,7 @@
 // Node share: the `share` attach option and the effective-mode rule
 // (docs/internal/volume-node-share-plan.md, P1c). Pure: no database.
 import { describe, expect, test } from 'bun:test';
-import { decideShare, nodefsFromCaps, parseShare, requestedShare, shareRule, NODE_SHARE_RUNTIME, type ShareInputs } from './nodeShare';
+import { decideShare, defaultShareFallback, nodefsFromCaps, parseShare, parseShareFallback, requestedShare, shareRule, shareUnavailable, NODE_SHARE_RUNTIME, type ShareInputs } from './nodeShare';
 import { parseSandboxVolumes, GUEST_NODEFS_CAP, GUEST_VOL_CAP } from './mounts';
 import { VOL_V_NODE_REPLICA } from './meta';
 import { sameMountSpec } from '../api/volumes';
@@ -21,6 +21,41 @@ describe('parseShare', () => {
     expect(requestedShare(undefined)).toBe('private');
     expect(requestedShare('private')).toBe('private');
     expect(requestedShare('node')).toBe('node');
+  });
+});
+
+describe('share_fallback', () => {
+  test('absent is undefined, the two policies pass, anything else is refused', () => {
+    expect(parseShareFallback(undefined)).toBeUndefined();
+    expect(parseShareFallback(null)).toBeUndefined();
+    expect(parseShareFallback('refuse')).toBe('refuse');
+    expect(parseShareFallback('private')).toBe('private');
+    for (const bad of ['', 'node', 'REFUSE', 'fail', 1, true, {}, []]) {
+      expect(() => parseShareFallback(bad)).toThrow(/share_fallback must be "refuse" or "private"/);
+    }
+  });
+  test('the default refuses on a volume node-shared now, else falls back private', () => {
+    expect(defaultShareFallback({ nodeShared: true })).toBe('refuse');
+    expect(defaultShareFallback({ nodeShared: false })).toBe('private');
+    expect(defaultShareFallback({ nodeShared: true }, 'replica_elsewhere')).toBe('refuse');
+  });
+  test('node share switched off platform-wide never refuses by default, even on a node-shared volume', () => {
+    for (const r of ['flag_off', 'draining', 'not_implemented'] as const) expect(defaultShareFallback({ nodeShared: true }, r)).toBe('private');
+  });
+  test('the refusal is a 409 share_unavailable that names the reason and the policy', () => {
+    const e = shareUnavailable('replica_elsewhere', { id: 'vol_1', name: 'work' }, true);
+    expect([e.status, e.code, e.extra.reason, e.extra.share_fallback, e.extra.volume_id]).toEqual([409, 'share_unavailable', 'replica_elsewhere', 'refuse', 'vol_1']);
+    expect(e.message).toContain('replica_elsewhere');
+    expect(e.message).toContain('share_fallback is "refuse"');
+    expect(shareUnavailable('flag_off', { id: 'vol_1', name: 'work' }, false).message).toContain('volume work is node-shared elsewhere');
+  });
+  test('parseSandboxVolumes carries it in both forms, and a bad one names its field', () => {
+    const specs = parseSandboxVolumes({ '/a': { volume: 'v', share: 'node', share_fallback: 'refuse' }, '/b': { volume: 'v', share: 'node' } });
+    expect(specs.map((s) => s.shareFallback)).toEqual(['refuse', undefined]);
+    expect('shareFallback' in specs[1]!).toBe(false);
+    expect(parseSandboxVolumes([{ volume_id: 'v', mount_path: '/a', share: 'node', share_fallback: 'private' }])[0]!.shareFallback).toBe('private');
+    expect(() => parseSandboxVolumes({ '/a': { volume: 'v', share: 'node', share_fallback: 'x' } })).toThrow(/volumes\["\/a"\]\.share_fallback/);
+    expect(() => parseSandboxVolumes([{ volume_id: 'v', mount_path: '/a', share_fallback: 3 }])).toThrow(/volumes\[\]\.share_fallback/);
   });
 });
 

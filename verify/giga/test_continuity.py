@@ -512,6 +512,8 @@ class PreviewOracle(unittest.TestCase):
             v.ws[k].append((11.6, True, 5, None))
         measured = v.slice(10, 11.8)
         self.assertEqual(measured["ws_max_gap_ms"], 1500)
+        self.assertEqual(measured["ws_max_gap_socket"], 3)
+        self.assertEqual(measured["ws_max_gap_at"], 10.3)
         self.assertEqual(cc.grade_rep("W6", rep(measured), {})[0], BROKE)
         v = preview()
         v.ws[0].append((10.25, False, None, "closed by the server (1012)"))
@@ -520,6 +522,22 @@ class PreviewOracle(unittest.TestCase):
         self.assertEqual(measured["cont"]["wrong"], [])
         base = cc.baseline([measured] * 3, row="W6")
         self.assertEqual(cc.grade_rep("W6", measured, base)[0], OK)
+
+    def test_worst_websocket_gap_attribution_ignores_other_sockets_and_outside_window(self):
+        v = preview()
+        v.ws = {k: [(9.9, True, 5, None), (10.2, True, 5, None),
+                    (10.8, True, 5, None), (11.5, True, 5, None),
+                    (12.5, True, 5, None)] for k in range(4)}
+        v.ws[0] = [(9.9, True, 5, None), (10.2, True, 5, None),
+                   (10.5, False, None, "transport drop"),
+                   (11.5, True, 5, None), (12.5, True, 5, None)]
+        measured = v.slice(10, 12)
+        self.assertEqual(measured["ws_max_gap_ms"], 1300)
+        self.assertEqual(measured["ws_max_gap_socket"], 0)
+        self.assertEqual(measured["ws_max_gap_at"], 10.2)
+        self.assertNotEqual(measured["ws_max_gap_at"], measured["max_gap_at"])
+        self.assertEqual(measured["ws_samples"][0], 2)
+        self.assertEqual(cc.grade_rep("W6", rep(measured), {})[0], BROKE)
 
 
 class MatrixEvidence(unittest.TestCase):

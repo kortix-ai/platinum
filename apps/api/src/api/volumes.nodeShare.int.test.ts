@@ -165,9 +165,15 @@ dbTest('a node attach opens one replica per host, shares it, falls back elsewher
   expect((await liveMount(s2)).replica_id).toBe(rep.id);
   expect(await cmdsOf('volume.replica.open', (p) => p.replica.volumeId === v.id)).toHaveLength(1);
 
-  // On another host: the volume's node share lives on host A, so this runs private.
+  // On another host: the volume's node share lives on host A. By default that
+  // refuses (the volume is node-shared, a private copy would diverge) and
+  // writes nothing; asked to fall back, it runs private.
   const s3 = await sandbox(hostB);
-  const r3 = await attach(s3, { mount_path: '/shared', volume: v.name, share: 'node' });
+  const refused = await attach(s3, { mount_path: '/shared', volume: v.name, share: 'node' });
+  expect(refused.status).toBe(409);
+  expect(await refused.json()).toMatchObject({ code: 'share_unavailable', reason: 'replica_elsewhere' });
+  expect(await liveMount(s3)).toBeUndefined();
+  const r3 = await attach(s3, { mount_path: '/shared', volume: v.name, share: 'node', share_fallback: 'private' });
   const b3 = await r3.json() as any;
   expect([b3.share, b3.share_effective, b3.share_fallback_reason]).toEqual(['node', 'private', 'replica_elsewhere']);
   expect((await liveMount(s3)).replica_id).toBeNull();
@@ -394,7 +400,7 @@ dbTest('a replica host at its cap stops attracting placements, and a spilled nod
     expect(await volumeAffinityHosts([{ vol: { id: v.id } }])).toEqual({ preferHostIds: [], fullReplicaHostIds: [hostA] });
     // The spill lands on hostB and runs private, with the reason recorded.
     const s3 = await sandbox(hostB);
-    const r3 = await attach(s3, { mount_path: '/shared', volume: v.name, share: 'node' });
+    const r3 = await attach(s3, { mount_path: '/shared', volume: v.name, share: 'node', share_fallback: 'private' });
     expect([201, 202]).toContain(r3.status);
     const b3 = await r3.json() as any;
     expect([b3.share, b3.share_effective, b3.share_fallback_reason]).toEqual(['node', 'private', 'replica_host_full']);
@@ -467,7 +473,7 @@ dbTest('node attachments do not count toward the private mount cap; private ones
   // private, so with 8 disks already there it is refused, reason named.
   const sb = await sandbox(hostB);
   for (let i = 0; i < 8; i++) await attach(sb, { mount_path: `/p${i}`, volume: diskVol.name, read_only: true });
-  const fallback = await attach(sb, { mount_path: '/n0', volume: nodeVol.name, share: 'node' });
+  const fallback = await attach(sb, { mount_path: '/n0', volume: nodeVol.name, share: 'node', share_fallback: 'private' });
   expect(fallback.status).toBe(403);
   const fb = await fallback.json() as any;
   expect(fb).toMatchObject({ code: 'quota_exceeded', limit: 'mounts', max: 8 });

@@ -656,7 +656,12 @@ export type SegmentInvariant = {
  * on the leader's 60s tick: segmentInvariants below is what runs there.
  */
 export async function reconcileSegments(
-  ex: Executor, opts: { limit?: number; sincePeriods?: number; orgId?: string } = {},
+  ex: Executor,
+  opts: {
+    limit?: number; sincePeriods?: number; orgId?: string;
+    /** segmentInvariants' recentHours. Unset reads every segment (pre-flights). */
+    invariantRecentHours?: number;
+  } = {},
 ): Promise<{
   checked: number; findings: SegmentFinding[]; invariants: SegmentInvariant[];
   /** Accrual months examined, and the instant they start at — so a caller can
@@ -712,25 +717,30 @@ export async function reconcileSegments(
     -- segment are exactly what uncoveredMeteredRows exists to find, and folding
     -- them in here would report one defect as two, under a name (drift) that
     -- points at the fold rather than at the process that wrote them.
-    WITH first_seg AS (
-      SELECT sandbox_id, min(started_at) AS t0 FROM billing_usage_segments GROUP BY 1
-    ),
-    -- The UTC month start N-1 months back, computed the same way period_start
-    -- was (billingAccumulator.periodStartMs uses Date.UTC), so the bound lands
-    -- ON a period boundary on any server whatever its TimeZone is. A bound in
-    -- the middle of a month would split one (org, period) pair across the
-    -- filter and manufacture drift out of the window itself.
-    win AS (
+    --
+    -- READ ONLY FOR THE SANDBOXES AND (org, period) PAIRS THE RAW SIDE HAS.
+    -- The output is an inner join of the two sides, so a segment group with no
+    -- raw twin and a sandbox with no raw row in the window can never reach it.
+    -- Aggregating them anyway was a GROUP BY over every segment ever written
+    -- plus a scan of every segment in the window (period_start alone has no
+    -- index): 6.4M rows / 6 GB on prod 2026-10-30, past the statement timeout
+    -- on every summary. Now each sandbox's first segment is one probe of
+    -- (sandbox_id, started_at) and each pair one range of (org_id, period_start).
+    WITH win AS (
       SELECT (date_trunc('month', now() AT TIME ZONE 'UTC')
               - ${sql.raw(String(periods - 1))} * interval '1 month') AT TIME ZONE 'UTC' AS t
     ),
-    seg AS (
-      SELECT org_id, period_start,
-             sum(cpu_secs)::numeric cpu, sum(ram_gib_secs)::numeric ram,
-             sum(storage_gib_secs)::numeric sto, sum(accrued_micros)::numeric micros
-        FROM billing_usage_segments, win w
-       WHERE period_start >= w.t${orgScope}
-       GROUP BY 1, 2
+    raw_sbx AS (
+      SELECT DISTINCT be.sandbox_id
+        FROM billing_events be CROSS JOIN win w
+       WHERE be.event_type = 'sandbox.uptime' AND be.ts >= w.t${orgScopeBe}
+    ),
+    first_seg AS (
+      SELECT r.sandbox_id, f.t0
+        FROM raw_sbx r
+        CROSS JOIN LATERAL (SELECT min(g.started_at) AS t0 FROM billing_usage_segments g
+                             WHERE g.sandbox_id = r.sandbox_id) f
+       WHERE f.t0 IS NOT NULL
     ),
     raw AS (
       -- date_trunc('month', ts) truncates in the SESSION timezone, and the
@@ -752,6 +762,20 @@ export async function reconcileSegments(
          -- this sandbox's dual-write era, and inside the scanned months
          AND be.ts > f.t0
          AND be.ts >= w.t${orgScopeBe}
+       GROUP BY 1, 2
+    ),
+    -- win (above) is the UTC month start N-1 months back, computed the same way
+    -- period_start was (billingAccumulator.periodStartMs uses Date.UTC), so the
+    -- bound lands ON a period boundary on any server whatever its TimeZone is.
+    -- A bound in the middle of a month would split one (org, period) pair
+    -- across the filter and manufacture drift out of the window itself.
+    seg AS (
+      SELECT org_id, period_start,
+             sum(cpu_secs)::numeric cpu, sum(ram_gib_secs)::numeric ram,
+             sum(storage_gib_secs)::numeric sto, sum(accrued_micros)::numeric micros
+        FROM billing_usage_segments, win w
+       WHERE period_start >= w.t${orgScope}
+         AND (org_id, period_start) IN (SELECT org_id, period_start FROM raw)
        GROUP BY 1, 2
     )
     SELECT seg.org_id, seg.period_start::text AS period_start,
@@ -782,7 +806,8 @@ export async function reconcileSegments(
     }
   }
 
-  const inv = await segmentInvariants(ex, periods);
+  const inv = await segmentInvariants(ex, periods,
+    opts.invariantRecentHours === undefined ? {} : { recentHours: opts.invariantRecentHours });
 
   return {
     checked: rows.length, findings, invariants: inv.invariants,
@@ -823,8 +848,10 @@ export async function segmentInvariants(
   // ended_at = settled_through, which leaves all four invariants with the value
   // they had while it was open. So a breach is born in an open segment, and an
   // open segment, or one closed within the window, is where a new one can be.
-  // Both arms are served by the ended_at index. The unwindowed form still runs,
-  // on the sentinel's slow summary cadence, so a breach anywhere is still found.
+  // Both arms are served by the ended_at index. The sentinel's summary cadence
+  // uses a 24 h window too (SENTINEL_SUMMARY_INVARIANT_HOURS): the unwindowed form
+  // reads the whole table and never finished inside prod's statement_timeout. It
+  // remains for operator pre-flights, which run it with their own budget.
   const scope = opts.recentHours === undefined
     ? sql``
     : sql` WHERE ended_at IS NULL OR ended_at >= now() - make_interval(hours => ${opts.recentHours})`;
@@ -875,10 +902,31 @@ export type ReconcileSummary = {
   segmentInvariantBreaches: number;
 };
 
-export async function reconcileSummary(ex: Executor): Promise<ReconcileSummary> {
+/**
+ * `parity`: run the rows-vs-segments parity (reconcileSegments). The caller
+ * passes billing.write_mode === 'dual'. That is the only mode with two records
+ * to compare; in any other mode the raw side is frozen at the cutover, and the
+ * check re-reads the two largest tables for an answer fixed long ago. Prod
+ * 2026-10-31, in 'accumulators' since 09-10: a min(started_at) GROUP BY over
+ * 8.0M segments (7.7 GB), the uptime rows, and an unbounded invariant scan of
+ * all segments. That hit the 30 s statement_timeout on most 30-minute passes.
+ * Skipped, it reports 0 periods checked: "not covered", per the metric's HELP,
+ * which is the truth.
+ *
+ * `invariantHours`: the window for the invariant count. It is the same bounded
+ * scan the sentinel's summary pass runs (525 ms on that table). When parity is
+ * skipped it defaults to 24; when parity runs it bounds reconcileSegments'
+ * invariants too, and unset there reads every segment (the admin endpoint).
+ */
+export async function reconcileSummary(
+  ex: Executor, opts: { parity?: boolean; invariantHours?: number } = {},
+): Promise<ReconcileSummary> {
   const wallets = await reconcileWallets(ex, { limit: 1000 });
   const accruals = await reconcileAccruals(ex, { limit: 1000 });
-  const segments = await reconcileSegments(ex, { limit: 1000 });
+  const segments = opts.parity === false ? null
+    : await reconcileSegments(ex, { limit: 1000, invariantRecentHours: opts.invariantHours });
+  const invariants = segments?.invariants
+    ?? (await segmentInvariants(ex, SEGMENT_PARITY_PERIODS, { recentHours: opts.invariantHours ?? 24 })).invariants;
   return {
     walletsChecked: wallets.checked,
     walletsUnbacked: wallets.findings.filter((f) => f.kind === 'unbacked').length,
@@ -887,9 +935,9 @@ export async function reconcileSummary(ex: Executor): Promise<ReconcileSummary> 
     accrualPeriodsChecked: accruals.checked,
     accrualLedgerMismatches: accruals.findings.filter((f) => f.kind === 'ledger_mismatch').length,
     accrualOverDebited: accruals.findings.filter((f) => f.kind === 'over_debited').length,
-    segmentPeriodsChecked: segments.checked,
-    segmentDrift: segments.findings.length,
-    segmentInvariantBreaches: segments.invariants.reduce((a, i) => a + i.count, 0),
+    segmentPeriodsChecked: segments?.checked ?? 0,
+    segmentDrift: segments?.findings.length ?? 0,
+    segmentInvariantBreaches: invariants.reduce((a, i) => a + i.count, 0),
   };
 }
 

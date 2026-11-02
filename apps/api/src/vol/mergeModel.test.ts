@@ -92,6 +92,23 @@ describe('merge rules (contract 8.2)', () => {
     expect(r.skipped).toEqual([]);
   });
 
+  test('a mount that never pulled keeps every file the API added after its base (2026-10-25 incident)', () => {
+    // B: what the mount opened at. H: B plus N files the files API uploaded
+    // (some in folders the mount also has). M: the mount's commit, B plus one
+    // small edit and one new file, never pulled. The merge must apply only
+    // M's change against B: every upload stays, and nothing B lacked is
+    // deleted however much smaller M is than H.
+    const N = 1200;
+    const base: Record<string, string> = { '.config': 'dir:b', '.config/a.json': 'file:b', 'notes.md': 'file:b', src: 'dir:b', 'src/x.ts': 'file:b' };
+    const head: Record<string, string> = { ...base, uploads: 'dir:api' };
+    for (let i = 0; i < N; i++) head[i % 2 ? `uploads/f${i}` : `src/up${i}.ts`] = 'file:api';
+    const side = { ...base, 'notes.md': 'file:m', 'src/new.ts': 'file:m' };
+    const r = mergeOne(tree(base), tree(side), tree(head));
+    expect(treeSpec(r.head)).toEqual(treeSpec(tree({ ...head, 'notes.md': 'file:m', 'src/new.ts': 'file:m' })));
+    expect(r.skipped).toEqual([]);
+    expect(r.overwrittenCount).toBe(0);
+  });
+
   test('the overwritten list is capped; the count is not', () => {
     const H = tree({ d: 'dir:h' });
     for (let i = 0; i < OVERWRITTEN_CAP + 500; i++) H.set(`d/f${String(i).padStart(5, '0')}`, { type: 'file', vid: 'h' });
