@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -353,4 +354,151 @@ func ext4MetaBlocks(read func(off int64, p []byte) error, size int64) ([]int64, 
 		return []int64{0}, err
 	}
 	return g.metaBlocks(), nil
+}
+
+// jbd2 on-disk format (include/linux/jbd2.h): big-endian, one journal block
+// per 4 KiB unit on a volume's 4 KiB ext4.
+const (
+	jbd2Magic        = 0xC03B3998
+	jbd2Descriptor   = 1
+	jbd2Commit       = 2
+	jbd2SuperV1      = 3
+	jbd2SuperV2      = 4
+	jbd2Incompat64   = 0x2
+	jbd2IncompatCsV3 = 0x10
+	jbd2TagEscape    = 0x1
+	jbd2TagSameUUID  = 0x2
+	jbd2TagLast      = 0x8
+	jbd2SuperSize    = 1024 // sizeof(journal_superblock_t), what its checksum covers
+)
+
+var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+
+// jbd2Csum is the kernel's jbd2_chksum: crc32c from seed, with no inversion
+// on either side.
+func jbd2Csum(seed uint32, p []byte) uint32 { return ^crc32.Update(^seed, crc32cTable, p) }
+
+func be32(b []byte, off int) uint32 { return binary.BigEndian.Uint32(b[off:]) }
+
+// isJbd2Super reports whether b starts with a jbd2 journal superblock header.
+func isJbd2Super(b []byte) bool {
+	return len(b) >= 8 && be32(b, 0) == jbd2Magic && (be32(b, 4) == jbd2SuperV1 || be32(b, 4) == jbd2SuperV2)
+}
+
+// journalLogsOnlySuper reports whether units (unit index to its 4 KiB
+// contents; never unit 0, the primary superblock's home) are all journal
+// bookkeeping of an ext4 that changed no file: its journal superblock and
+// jbd2 transactions that log nothing but filesystem block 0, the superblock.
+//
+// That is what a mount leaves: the first open of a file after it records the
+// mount point in the superblock (ext4_sample_last_mounted) through the
+// journal, so a read-only use of a writable mount wrote the journal
+// superblock, a descriptor, a copy of the superblock and a commit block. A
+// guest's real change (a file, a directory, an inode, a bitmap, a label)
+// logs or writes some other block and is never this.
+//
+// Everything is checked, not guessed from a header: the journal superblock,
+// every descriptor and commit block and every logged copy must carry the
+// journal's own crc32c (journal_checksum_v3, which every metadata_csum ext4
+// has), every block must sit inside that journal, at the place its
+// descriptor gives, and each commit must close a transaction one of the
+// descriptors opened. A journal without v3 checksums, a journal that wraps
+// within a transaction, or anything left over reads as a real change.
+func journalLogsOnlySuper(units map[int64][]byte) bool {
+	jsb := int64(-1)
+	descs, commits, rest := map[int64][]byte{}, map[int64][]byte{}, map[int64][]byte{}
+	for u, b := range units {
+		if u <= 0 || len(b) != UnitSize {
+			return false
+		}
+		if be32(b, 0) != jbd2Magic {
+			rest[u] = b
+			continue
+		}
+		switch be32(b, 4) {
+		case jbd2SuperV1, jbd2SuperV2:
+			if jsb >= 0 {
+				return false
+			}
+			jsb = u
+		case jbd2Descriptor:
+			descs[u] = b
+		case jbd2Commit:
+			commits[u] = b
+		default: // a revoke block, or a type this does not know
+			return false
+		}
+	}
+	if len(descs) == 0 && len(commits) == 0 && len(rest) == 0 {
+		return true // the superblock, the journal superblock, or both
+	}
+	if jsb < 0 {
+		return false
+	}
+	sb := units[jsb]
+	incompat := be32(sb, 0x28)
+	maxlen := int64(be32(sb, 0x10))
+	if be32(sb, 0x0C) != UnitSize || incompat&jbd2IncompatCsV3 == 0 || maxlen <= 1 {
+		return false
+	}
+	sum := append([]byte(nil), sb[:jbd2SuperSize]...)
+	binary.BigEndian.PutUint32(sum[0xFC:], 0)
+	if jbd2Csum(^uint32(0), sum) != be32(sb, 0xFC) {
+		return false
+	}
+	seed := jbd2Csum(^uint32(0), sb[0x30:0x40])
+	inJournal := func(u int64) bool { return u > jsb && u < jsb+maxlen }
+	// blockSum is the checksum of a descriptor or commit block, computed
+	// with its own checksum field (at off) zeroed.
+	blockSum := func(b []byte, off int) uint32 {
+		c := append([]byte(nil), b...)
+		binary.BigEndian.PutUint32(c[off:], 0)
+		return jbd2Csum(seed, c)
+	}
+	opened := map[uint32]bool{}
+	for d, b := range descs {
+		if !inJournal(d) || blockSum(b, UnitSize-4) != be32(b, UnitSize-4) {
+			return false
+		}
+		seq := be32(b, 8)
+		opened[seq] = true
+		var seqb [4]byte
+		binary.BigEndian.PutUint32(seqb[:], seq)
+		tagSeed := jbd2Csum(seed, seqb[:])
+		last := false
+		for off, k := 12, int64(0); !last; k++ {
+			if off+16 > UnitSize-4 {
+				return false // no last tag: not a descriptor this reads
+			}
+			nr := uint64(be32(b, off))
+			if incompat&jbd2Incompat64 != 0 {
+				nr |= uint64(be32(b, off+8)) << 32
+			}
+			flags := be32(b, off+4)
+			if nr != 0 || flags&jbd2TagEscape != 0 {
+				return false
+			}
+			data := d + 1 + k
+			if !inJournal(data) {
+				return false
+			}
+			if p, ok := rest[data]; ok {
+				if jbd2Csum(tagSeed, p) != be32(b, off+12) {
+					return false
+				}
+				delete(rest, data)
+			}
+			last = flags&jbd2TagLast != 0
+			off += 16
+			if flags&jbd2TagSameUUID == 0 {
+				off += 16
+			}
+		}
+	}
+	for c, b := range commits {
+		if !inJournal(c) || !opened[be32(b, 8)] || blockSum(b, 16) != be32(b, 16) {
+			return false
+		}
+	}
+	return len(rest) == 0
 }

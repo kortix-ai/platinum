@@ -4013,37 +4013,40 @@ func (m *Mount) activeClean(noise bool) bool {
 
 // onlyThawNoise reports whether an epoch holds nothing but the bookkeeping
 // ext4 writes with no file changing: the superblock (unit 0), rewritten by
-// every freeze, thaw and mount, and the journal superblock, which a mount
-// rewrites too. Committing that alone would make a commit, and on a volume
-// whose head moved a merge, out of every mount and every thaw.
+// every freeze, thaw, mount and unmount, the journal superblock, and the
+// journal transactions that log only the superblock, which a writable mount
+// makes the first time anything opens a file on it (journalLogsOnlySuper).
+// Committing that alone would make a commit out of every mount and every
+// thaw, and a detach that commits nothing would wait for it. The epoch is
+// kept, not dropped: the next real write commits it along with that write.
 func onlyThawNoise(e *epoch) bool {
 	n := e.bm.setUnits.Load()
-	if n == 0 || n > 2 {
+	if n == 0 || n > bookkeepingMaxUnits {
 		return false
 	}
+	units := map[int64][]byte{}
 	for _, blk := range e.bm.dirtyBlocks() {
 		for u := blk * unitsPerBlock; u < (blk+1)*unitsPerBlock; u++ {
 			switch st := e.bm.state(u); {
 			case st == unitNone || u == 0:
-			case st != unitWritten || !isJournalSuper(e, u):
+			case st != unitWritten:
 				return false
+			default:
+				b := make([]byte, UnitSize)
+				if _, err := e.ovl.ReadAt(b, u*UnitSize); err != nil {
+					return false
+				}
+				units[u] = b
 			}
 		}
 	}
-	return true
+	return journalLogsOnlySuper(units)
 }
 
-// isJournalSuper reports whether unit u of the epoch holds a jbd2 journal
-// superblock (magic c03b3998, block type 3 or 4, big-endian).
-func isJournalSuper(e *epoch, u int64) bool {
-	var h [8]byte
-	if _, err := e.ovl.ReadAt(h[:], u*UnitSize); err != nil {
-		return false
-	}
-	magic := uint32(h[0])<<24 | uint32(h[1])<<16 | uint32(h[2])<<8 | uint32(h[3])
-	typ := uint32(h[4])<<24 | uint32(h[5])<<16 | uint32(h[6])<<8 | uint32(h[7])
-	return magic == 0xC03B3998 && (typ == 3 || typ == 4)
-}
+// bookkeepingMaxUnits bounds the units onlyThawNoise reads: a mount's
+// bookkeeping is about five (superblock, journal superblock, descriptor, the
+// superblock's copy, commit).
+const bookkeepingMaxUnits = 16
 
 // isClean reports whether nothing is left to commit. The superblock write of
 // the last thaw alone does not count: the committed image is the frozen one.
