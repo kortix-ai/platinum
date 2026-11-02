@@ -931,6 +931,43 @@ func volAwaitHandoff(pid int) bool {
 	return time.Now().Before(volHandoff.until)
 }
 
+// volAwaitingDaemon reports a window in which a daemon is on its way: one
+// handing off is being waited out, or the next one is still recovering the
+// mounts. The agent serves meanwhile (heartbeat, proxy, commands without
+// volumes); volume work waits for the daemon (volClientWait).
+func volAwaitingDaemon() bool { return volDaemonRecovering.Load() || volHandoffPid() > 0 }
+
+// volClientWaitMax bounds volClientWait: a handoff's whole wait, after which
+// the old daemon is killed as wedged and the next one starts (a variable for
+// tests).
+var volClientWaitMax = vold.HandoffWait() + time.Minute
+
+// volClientWait is volClient for volume work of a sandbox: through a
+// handoff or a recovery it waits for the daemon (within volClientWaitMax and
+// ctx) instead of failing a start that only needed to be late, or skipping
+// a stop's freeze and flush. Outside such a window it never waits. Nil:
+// still no daemon, and the caller fails as for an unavailable one.
+func volClientWait(ctx context.Context) *vold.Client {
+	c := volClient()
+	if c != nil || !volAwaitingDaemon() {
+		return c
+	}
+	ctx, cancel := context.WithTimeout(ctx, volClientWaitMax)
+	defer cancel()
+	t := time.NewTicker(50 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return volClient()
+		case <-t.C:
+		}
+		if c := volClient(); c != nil || !volAwaitingDaemon() {
+			return c
+		}
+	}
+}
+
 // volHandingOff is volEnsureDaemon's answer while it waits a handoff out.
 func volHandingOff(pid int) error {
 	if volClient() != nil {

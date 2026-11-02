@@ -213,7 +213,7 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 	if len(mounts) == 0 {
 		return nil
 	}
-	c := volClient()
+	c := volClientWait(ctx)
 	if c == nil {
 		for _, m := range mounts {
 			if !volOptional(m) {
@@ -1047,7 +1047,7 @@ func volCmdFlushL2(ctx context.Context, payload json.RawMessage) (any, error) {
 		}
 		shas = append(shas, b.Sha)
 	}
-	c := volClient()
+	c := volClientWait(ctx)
 	if c == nil {
 		return nil, errVolUnavailable
 	}
@@ -1162,7 +1162,7 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil {
 		return nil, fmt.Errorf("volume.mount: invalid payload")
 	}
-	c := volClient()
+	c := volClientWait(ctx)
 	if c == nil {
 		return nil, errVolUnavailable
 	}
@@ -1276,7 +1276,7 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 	lk, _ := volPullLocks.LoadOrStore(p.SandboxID, &sync.Mutex{})
 	lk.(*sync.Mutex).Lock()
 	defer lk.(*sync.Mutex).Unlock()
-	c := volClient()
+	c := volClientWait(ctx)
 	if c == nil {
 		return nil, errVolUnavailable
 	}
@@ -1478,7 +1478,7 @@ func volCmdStatus(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err := json.Unmarshal(payload, &p); err != nil || !volStatusIDRe.MatchString(p.MountID) {
 		return nil, fmt.Errorf("volume.status: invalid payload")
 	}
-	c := volClient()
+	c := volClientWait(ctx)
 	if c == nil {
 		return nil, errVolUnavailable
 	}
@@ -1530,7 +1530,7 @@ func volCmdCommit(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return nil, fmt.Errorf("volume.commit: invalid payload")
 	}
-	c := volClient()
+	c := volClientWait(ctx)
 	if c == nil {
 		return nil, errVolUnavailable
 	}
@@ -1596,7 +1596,7 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	defer pg.Unlock()
 	steps := newVolSteps()
 	defer func() { log.Printf("[perf] %s volume.pull %s%s", sandboxID, mountID, steps) }()
-	c := volClient()
+	c := volClientWait(ctx)
 	if c == nil {
 		return nil, errVolUnavailable
 	}
@@ -1855,6 +1855,27 @@ func volSandboxMounts(sandboxID string) []vold.MountInfo {
 	return ms
 }
 
+// volMountsOnDisk lists the open mounts of a sandbox from the daemon's
+// durable state (data/vol/mounts/<mount>/<gen>/state.json), for a stop that
+// finds no daemon to ask: it reads files only.
+func volMountsOnDisk(sandboxID string) []vold.MountInfo {
+	paths, _ := filepath.Glob(filepath.Join(volDataDir(), "mounts", "*", "*", "state.json"))
+	var out []vold.MountInfo
+	for _, p := range paths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var mi vold.MountInfo
+		if json.Unmarshal(b, &mi) != nil || mi.SandboxID != sandboxID || mi.Closed || mi.MountID == "" {
+			continue
+		}
+		out = append(out, mi)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].MountPath < out[j].MountPath })
+	return out
+}
+
 // volSandboxMountsErr is volSandboxMounts that tells a sandbox with no mounts
 // (nil, nil) from a daemon that could not be asked (errVolUnavailable, or the
 // listing's error).
@@ -1863,7 +1884,7 @@ func volSandboxMountsErr(sandboxID string) ([]vold.MountInfo, error) {
 	if !known {
 		return nil, nil
 	}
-	c := volClient()
+	c := volClientWait(context.Background())
 	if c == nil {
 		return nil, errVolUnavailable
 	}
@@ -1899,7 +1920,14 @@ func volSandboxMountsErr(sandboxID string) ([]vold.MountInfo, error) {
 // volStopGateWait per gate), a mount could thaw before the CH pause, and the
 // writes it took after that were in the memory image and in no commit.
 func volQuiesceForPause(sandboxID string) *volPauseState {
-	s := &volPauseState{sandboxID: sandboxID, mounts: volSandboxMounts(sandboxID), notFrozen: map[string]bool{}}
+	ms, err := volSandboxMountsErr(sandboxID)
+	if errors.Is(err, errVolUnavailable) {
+		// No daemon to freeze them: the memory image cannot be paired with
+		// any commit of them (notFrozen, below), and they are reported
+		// unflushed, never left out as if the sandbox had none.
+		ms = volMountsOnDisk(sandboxID)
+	}
+	s := &volPauseState{sandboxID: sandboxID, mounts: ms, notFrozen: map[string]bool{}}
 	c := volClient()
 	var ready []int
 	for i := range s.mounts {
@@ -2028,6 +2056,10 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		flushed := true
 		late := false
 		ref := m.BaseRef
+		if !m.ReadOnly && c == nil {
+			// No daemon to flush it: its writes wait on disk for the next one.
+			portable, flushed = false, false
+		}
 		if !m.ReadOnly && c != nil {
 			res, err := c.Flush(flushCtx, m.MountID, m.Generation)
 			if err != nil {
@@ -2214,8 +2246,18 @@ func volEachMount(ms []vold.MountInfo, fn func(i int, m vold.MountInfo)) {
 // failed or did not land in time: they keep their overlays and keep retrying.
 func volFinalCommit(sandboxID string, guestAlive bool) map[string]bool {
 	failed := map[string]bool{}
-	c := volClient()
+	if !volMayHaveMounts(sandboxID) {
+		return failed
+	}
+	c := volClientWait(context.Background())
 	if c == nil {
+		// No daemon to commit them: every read/write mount it holds on disk
+		// keeps its overlay and is failed, never read as committed.
+		for _, m := range volMountsOnDisk(sandboxID) {
+			if !m.ReadOnly {
+				failed[m.MountID] = true
+			}
+		}
 		return failed
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), volTeardownBudget)
@@ -2247,7 +2289,10 @@ func volFinalCommit(sandboxID string, guestAlive bool) map[string]bool {
 // never held), so nothing is lost. A hold outlives a teardown that stops
 // short by at most vold.MaxHold.
 func volHoldForTeardown(sandboxID string) {
-	c := volClient()
+	if !volMayHaveMounts(sandboxID) {
+		return
+	}
+	c := volClientWait(context.Background())
 	if c == nil {
 		return
 	}
@@ -2278,10 +2323,26 @@ func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
 	} else {
 		volShareStopListener(sandboxID)
 	}
-	c := volClient()
-	if c == nil || !volMayHaveMounts(sandboxID) {
+	if !volMayHaveMounts(sandboxID) {
 		volStopHelperListener(sandboxID)
 		return nil
+	}
+	c := volClientWait(context.Background())
+	if c == nil {
+		// No daemon to close them: what it holds on disk is reported
+		// unflushed (the next daemon commits it), never "nothing to do".
+		volStopHelperListener(sandboxID)
+		var unflushed []volUnflushedMount
+		for _, m := range volMountsOnDisk(sandboxID) {
+			if m.ReadOnly {
+				continue
+			}
+			u := volUnflushedMount{MountID: m.MountID, Generation: m.Generation, SandboxID: sandboxID,
+				Error: "volume daemon unavailable at the close; its writes wait on disk"}
+			unflushed = append(unflushed, u)
+			volReport(sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, Error: u.Error})
+		}
+		return unflushed
 	}
 	var (
 		mu        sync.Mutex
@@ -2416,7 +2477,7 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 	if len(metas) == 0 {
 		return false, nil
 	}
-	c := volClient()
+	c := volClientWait(ctx)
 	if c == nil {
 		return false, errVolUnavailable
 	}
