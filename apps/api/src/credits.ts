@@ -31,9 +31,11 @@
 //   - amount_micros is SIGNED. Positive credits, negative debits. Zero is refused.
 
 import { db } from './db/client';
+import { dbGlobal } from './db/global';
 import { creditAccounts } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
+import { createHash } from 'node:crypto';
 import { cfgNumber, K } from './config';
 
 // 'dispute' and 'admin_adjustment' are new. Both are debits in practice but the
@@ -368,25 +370,48 @@ export async function getLedger(
   }));
 }
 
+// The mailbox behind an address, as the trial counts it: lowercase, no +tag,
+// and for Gmail no dots (Gmail ignores both). Hashed so the ledger's key never
+// holds the address itself. Without the folding, one inbox is endless trials:
+// a+1@, a+2@, a.b@ all verify into the same mailbox.
+export function trialEmailKey(email: string): string {
+  const e = email.trim().toLowerCase();
+  const at = e.lastIndexOf('@');
+  let local = e.slice(0, at).split('+')[0];
+  let domain = e.slice(at + 1);
+  if (domain === 'googlemail.com') domain = 'gmail.com';
+  if (domain === 'gmail.com') local = local.replace(/\./g, '');
+  return 'trial-email:' + createHash('sha256').update(`${local}@${domain}`).digest('hex');
+}
+
 // One-time trial credit for a freshly created org. Idempotent per org via the
 // synthetic `trial:<orgId>` key. That exact key string is LOAD-BEARING: rows in
 // production were written with it under stripe_event_id, and the targetless
 // ON CONFLICT above dedups against both columns, so re-calling this for an org
 // that was granted by the old code path is still a no-op.
+//
+// With `email`, it is also once per MAILBOX (trialEmailKey as the idempotency
+// key): delete the account, sign up again with the same address, and the new
+// org gets nothing. The caller grants only to a verified address (auth/index.ts).
 // Never throws — org creation must not fail because the grant hiccuped.
-export async function grantTrialCredits(orgId: string): Promise<void> {
+export async function grantTrialCredits(orgId: string, email?: string | null): Promise<void> {
   try {
     const usd = cfgNumber(K.TRIAL_CREDIT_USD);
     if (!(usd > 0)) return;
-    const res = await addCredits({
+    // Through dbGlobal: credit_ledger is a GLOBAL table (db/ownership.ts), and
+    // every control plane serves /api/auth/*. On us-east `db` is the regional
+    // database, whose replicated credit_ledger the app cannot write, so a
+    // signup there got its org and never its trial.
+    const res = await dbGlobal.transaction((tx) => applyCreditAdjustment({
       orgId,
       amountMicros: Math.round(usd * 1_000_000),
       type: 'grant',
       description: 'Trial credits',
       stripeEventId: `trial:${orgId}`,
-      idempotencyKey: `trial:${orgId}`,
+      idempotencyKey: email ? trialEmailKey(email) : `trial:${orgId}`,
       metadata: { trial: true },
-    });
+      tx,
+    }));
     if (res.applied) console.log(`[credits] trial grant org=${orgId} $${usd}`);
   } catch (e: any) {
     console.warn(`[credits] trial grant failed org=${orgId}: ${e?.message ?? e}`);

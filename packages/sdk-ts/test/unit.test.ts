@@ -1133,3 +1133,14 @@ test('sandboxes.create({ runtime }) sends runtime in the body, and omits it when
   await dn.sandboxes.create({ template: 'pt-base' });
   expect('runtime' in JSON.parse(String(calls[1].body))).toBe(false);
 });
+
+describe('residential proxy', () => {
+  test('serializeNetwork sends residential_proxy as given and leaves it out when unset', async () => {
+    const { serializeNetwork } = await import('../src/index.js');
+    expect(serializeNetwork({ residentialProxy: true })).toEqual({ residential_proxy: true });
+    expect(serializeNetwork({ residentialProxy: { country: 'us', bypass: ['api.example.com'] } }))
+      .toEqual({ residential_proxy: { country: 'us', bypass: ['api.example.com'] } });
+    expect(serializeNetwork({ residentialProxy: false })).toEqual({ residential_proxy: false });
+    expect(serializeNetwork({ allowOut: ['1.1.1.1'] })).toEqual({ allow_out: ['1.1.1.1'] });
+  });
+});

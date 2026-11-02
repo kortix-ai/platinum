@@ -47,9 +47,9 @@ func TestTreeTooLargeBackoff(t *testing.T) {
 
 // A tree too large to index alerts once (not per retry) and reads degraded;
 // a commit after the guest shrank it clears that; and a close of a mount
-// still too large drops its unsaveable writes instead of keeping the volume
-// busy for good.
-func TestTreeTooLargeAlertsOnceRecoversAndNeverJamsAClose(t *testing.T) {
+// still too large keeps its writes (the only copy) and saves them once the
+// index can take the tree, never dropping them.
+func TestTreeTooLargeAlertsOnceRecoversAndKeepsAClosedMountsWrites(t *testing.T) {
 	ctx := context.Background()
 	m, _, _ := newFastMount(t, 8*BlockSize, false)
 	idx := &bigIndex{fakeIndex: fakeIndex{pageBytes: 64}}
@@ -100,6 +100,13 @@ func TestTreeTooLargeAlertsOnceRecoversAndNeverJamsAClose(t *testing.T) {
 	if _, err := m.commitEpoch(ctx, e); !treeTooLarge(err) {
 		t.Fatal(err)
 	}
+	old := tooLargeBackoffMin
+	tooLargeBackoffMin = 20 * time.Millisecond
+	t.Cleanup(func() { tooLargeBackoffMin = old })
+	// Registered as the daemon registers a mount, so a retire shows.
+	m.d.mu.Lock()
+	m.d.mounts[m.key()] = m
+	m.d.mu.Unlock()
 	m.startLoop()
 	done := make(chan error, 1)
 	go func() { done <- m.Close(ctx, CloseOpts{}) }()
@@ -111,11 +118,32 @@ func TestTreeTooLargeAlertsOnceRecoversAndNeverJamsAClose(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the close of a mount too large to save hangs")
 	}
-	if m.Dropped() == "" {
-		t.Fatal("the close kept the unsaveable writes and said nothing")
+	if m.Dropped() != "" {
+		t.Fatalf("the close dropped the only copy of the guest's writes: %s", m.Dropped())
 	}
-	if _, ok := m.d.Get(m.st.MountID); ok {
-		t.Fatal("the mount outlived its close: the volume stays busy")
+	if _, ok := m.d.Get(m.st.MountID); !ok {
+		t.Fatal("the close of a mount too large to save forgot its writes")
+	}
+	if !m.Stats().Unflushed {
+		t.Fatal("a stranded mount does not read unflushed")
+	}
+	// The index can take the tree again (an operator raised the walk
+	// budget, a new build): the closed mount's retry saves the writes and
+	// only then does the mount go.
+	before = m.ls.Load().base.Clone()
+	idx.big.Store(false)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, ok := m.d.Get(m.st.MountID); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the stranded mount never saved its writes")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if after := m.ls.Load().base; after.Blocks[3] == before.Blocks[3] {
+		t.Fatal("the stranded writes were not committed")
 	}
 	if alerts.Load() != 2 {
 		t.Fatalf("alerts=%d: one per episode", alerts.Load())

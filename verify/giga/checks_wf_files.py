@@ -47,7 +47,7 @@ ATOMIC_COUNTERS = (
     "atomic_mixed_reads", "atomic_unexpected_reads", "atomic_stale_reads",
     "atomic_read_failures", "atomic_write_failures", "atomic_http_failures",
     "atomic_timeouts", "atomic_transport_failures", "atomic_response_failures",
-    "atomic_concurrency_failures", "atomic_worker_failures",
+    "atomic_concurrency_failures", "atomic_worker_failures", "atomic_worker_cancellations",
     "atomic_workers_joined", "atomic_final_checkpoints",
 )
 
@@ -482,23 +482,24 @@ def _resources(ctx, boxes):
     finally:
         primary = sys.exc_info()[1]
         errors = []
-        for sid, snap in reversed(snapshots):
-            try:
-                code, body, _ = ctx.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}")
-                if code not in (200, 202, 204, 404):
-                    raise Fail(f"HTTP {code}: {str(body)[:100]}")
-                g.until(lambda: _snapshot_list(ctx, sid, snap, present=False), 60, 0.5, f"snapshot {snap} removed")
-            except Exception as e:  # noqa: BLE001 — attempt every owned resource
-                errors.append(f"snapshot {snap}: {e}")
-        for sid in reversed(ctx.sandboxes[start:]):
-            try:
-                code = ctx.delete(sid)
-                if code not in (200, 202, 204, 404):
-                    raise Fail(f"DELETE HTTP {code}")
-                g.until(lambda: ctx.req("GET", f"/v1/sandboxes/{sid}")[0] == 404, 60, 0.5, f"sandbox {sid} API-deleted")
-                ctx.sandboxes.remove(sid)
-            except Exception as e:  # noqa: BLE001
-                errors.append(f"sandbox {sid}: {e}")
+        with ctx.cleanup_phase():
+            for sid, snap in reversed(snapshots):
+                try:
+                    code, body, _ = ctx.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}")
+                    if code not in (200, 202, 204, 404):
+                        raise Fail(f"HTTP {code}: {str(body)[:100]}")
+                    g.until(lambda: _snapshot_list(ctx, sid, snap, present=False), 60, 0.5, f"snapshot {snap} removed")
+                except Exception as e:  # noqa: BLE001 — attempt every owned resource
+                    errors.append(f"snapshot {snap}: {e}")
+            for sid in reversed(ctx.sandboxes[start:]):
+                try:
+                    code = ctx.delete(sid)
+                    if code not in (200, 202, 204, 404):
+                        raise Fail(f"DELETE HTTP {code}")
+                    g.until(lambda: ctx.req("GET", f"/v1/sandboxes/{sid}")[0] == 404, 60, 0.5, f"sandbox {sid} API-deleted")
+                    ctx.sandboxes.remove(sid)
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"sandbox {sid}: {e}")
         ctx.metric("cleanup_api_verified", int(not errors))
         if errors:
             raise Fail((f"{primary}; " if primary else "") + "cleanup failed: " + "; ".join(errors)) from primary
@@ -531,9 +532,9 @@ def _atomic_read_kind(data, patterns):
     return "unexpected", None
 
 
-def _atomic_put(ctx, sid, path, data, timeout=8):
+def _atomic_put(ctx, sid, path, data, timeout=8, *, _observe=None, _guard=None, _on_dispatch=None):
     body, _ = _put(ctx, sid, path, data, mode="0640", atomic=True, timeout=timeout,
-                   attempts=1, raise_transport=True)
+                   attempts=1, raise_transport=True, _observe=_observe, _guard=_guard, _on_dispatch=_on_dispatch)
     if (not isinstance(body, dict) or body.get("ok") is not True or body.get("atomic") is not True
             or type(body.get("size")) is not int or body["size"] != len(data) or body.get("mode") != "640"):
         raise FileRequestFailure(f"atomic PUT acknowledgement is not exact: {str(body)[:160]}",
@@ -547,23 +548,45 @@ def _atomic_workers(ctx, sid, path, patterns, *, write_limit=24, reads_per_reade
     Socket timeouts bound idle I/O waits; the shared deadline stops scheduling.
     Every started worker is joined before returning or propagating an exception.
     Bodies are compared immediately and discarded, not retained as an oracle.
+    Reader offers follow actual admitted write dispatches, four per reader/write
+    with the default limits. Writers never wait for reader progress or acknowledgements.
     """
+    from dynamic_cases import Guard, Incomplete
     if not (1 <= write_limit <= 24 and 1 <= reads_per_reader <= 96
             and 0 < duration <= 30 and 0 < request_timeout <= 8):
         raise ValueError("atomic worker limits exceed the bounded fixture")
     gate, stop = threading.Event(), threading.Event()
     deadline = time.monotonic() + duration
+    case_guard = getattr(ctx, "_case_guard", None)
+
+    def cancelled():
+        if case_guard is not None:
+            case_guard.check()
+        return stop.is_set()
+
+    guard = Guard(min(deadline, case_guard.deadline) if case_guard is not None else deadline,
+                  cancelled, request_timeout)
     writes, reads, errors = [], [[], []], []
+    dispatch = threading.Condition()
+    dispatched_writes, writer_done = 0, False
+
+    def write_dispatched():
+        nonlocal dispatched_writes
+        with dispatch:
+            dispatched_writes += 1
+            dispatch.notify_all()
 
     def request(trace, operation, pattern=None):
-        row = {"start": time.monotonic(), "pattern": pattern, "kind": "worker_failure"}
+        wall_started = time.monotonic()
+        row = {"pattern": pattern, "kind": "worker_failure"}
         try:
             if operation == "write":
-                _atomic_put(ctx, sid, path, patterns[pattern], request_timeout)
+                _atomic_put(ctx, sid, path, patterns[pattern], request_timeout,
+                            _observe=row.update, _guard=guard, _on_dispatch=write_dispatched)
                 row.update(kind="valid", status=200)
             else:
                 code, data, _, _ = _get(ctx, sid, path, expect=None, timeout=request_timeout,
-                                        attempts=1, raise_transport=True)
+                                        attempts=1, raise_transport=True, _observe=row.update, _guard=guard)
                 row["status"] = code
                 if code != 200:
                     raise FileRequestFailure(f"atomic reader -> HTTP {code}: {data[:120]!r}",
@@ -579,20 +602,45 @@ def _atomic_workers(ctx, sid, path, patterns, *, write_limit=24, reads_per_reade
                        error_kind=e.request_error_kind, error_type=e.request_error_type, detail=str(e))
             stop.set()
         finally:
-            row["end"] = time.monotonic()
-            trace.append(row)
+            row["wall_ms"] = (time.monotonic() - wall_started) * 1000
+            # Only actual HTTP I/O supplies start/end. Queued or cancelled work
+            # is neither an attempt nor evidence of reader/writer overlap.
+            if "start" in row:
+                trace.append(row)
 
     def worker(trace, operation, limit):
+        nonlocal writer_done
         try:
             gate.wait()
             for index in range(limit):
                 if stop.is_set() or time.monotonic() >= deadline:
                     break
+                if operation == "read":
+                    # Spread the unchanged read budget over admitted writes,
+                    # rather than exhausting it while the writer is queued.
+                    required = index * write_limit // limit + 1
+                    with dispatch:
+                        while dispatched_writes < required and not writer_done and not stop.is_set():
+                            dispatch.wait(timeout=min(0.1, guard.timeout()))
+                        if dispatched_writes < required or stop.is_set():
+                            break
                 # Seed is A, so the first replacement must be B.
                 request(trace, operation, (index + 1) % 2 if operation == "write" else None)
         except Exception as e:  # noqa: BLE001 — surface worker faults, never lose them in a thread
-            errors.append(f"{operation} worker: {type(e).__name__}: {e}")
+            run_stop = getattr(ctx, "stop", None)
+            if (isinstance(e, Incomplete) and e.category == "cancelled"
+                    and run_stop is not None and run_stop.is_set()):
+                # Only the coordinator's stop is incomplete. Local worker faults
+                # and exhausted request/admission budgets remain failures.
+                errors.append(e)
+            else:
+                errors.append(f"{operation} worker: {type(e).__name__}: {e}")
             stop.set()
+        finally:
+            if operation == "write":
+                with dispatch:
+                    writer_done = True
+                    dispatch.notify_all()
 
     nonce = secrets.token_hex(4)
     workers = [threading.Thread(target=worker, args=(writes, "write", write_limit),
@@ -611,6 +659,8 @@ def _atomic_workers(ctx, sid, path, patterns, *, write_limit=24, reads_per_reade
     finally:
         stop.set()
         gate.set()
+        with dispatch:
+            dispatch.notify_all()
         for thread in started:
             thread.join()
         ctx.metric("atomic_workers_joined", len(started))
@@ -623,16 +673,19 @@ def _atomic_evaluate(ctx, sid, writes, reads, worker_errors=()):
     An old inode opened during replacement is legal. A body is stale only when
     its pattern is impossible throughout that read's request interval.
     """
+    from dynamic_cases import Incomplete
+    cancellations = [e for e in worker_errors if isinstance(e, Incomplete) and e.category == "cancelled"]
+    details = [e for e in worker_errors if not (isinstance(e, Incomplete) and e.category == "cancelled")]
     ctx.metric("atomic_write_attempts", len(writes))
     ctx.metric("atomic_read_attempts", len(reads))
-    ctx.metric("atomic_worker_failures", len(worker_errors))
+    ctx.metric("atomic_worker_failures", len(details))
+    ctx.metric("atomic_worker_cancellations", len(cancellations))
     successful_writes = [row for row in writes if row["kind"] == "valid"]
     ctx.metric("atomic_write_successes", len(successful_writes))
     ctx.metric("atomic_read_successes", sum(row.get("status") == 200 for row in reads))
-    details = list(worker_errors)
     for operation, rows in (("write", writes), ("read", reads)):
         for row in rows:
-            elapsed = (row["end"] - row["start"]) * 1000
+            elapsed = row.get("wall_ms", (row["end"] - row["start"]) * 1000)
             ctx.time("atomic_" + operation, elapsed)
             if row["kind"] == "request_failure":
                 _increment(ctx, f"atomic_{operation}_failures")
@@ -682,9 +735,11 @@ def _atomic_evaluate(ctx, sid, writes, reads, worker_errors=()):
     ctx.metric("atomic_overlap_reads", len(overlapping_reads))
     ctx.metric("atomic_overlap_writes", len(overlapping_writes))
     ctx.metric("atomic_overlap_ms", overlap * 1000)
+    run_stop = getattr(ctx, "stop", None)
+    cancelled = bool(cancellations) or (run_stop is not None and run_stop.is_set())
     enough = (len(valid) >= 8 and len(overlapping_reads) >= 8 and len(overlapping_writes) >= 4
               and ctx.metrics["atomic_pattern_a_reads"] >= 2 and ctx.metrics["atomic_pattern_b_reads"] >= 2)
-    if not enough:
+    if not enough and not cancelled:
         ctx.metric("atomic_concurrency_failures", 1)
         details.append(f"insufficient real overlap: {len(valid)} valid reads, "
                        f"{len(overlapping_reads)} overlapping reads/{len(overlapping_writes)} writes, "
@@ -696,6 +751,10 @@ def _atomic_evaluate(ctx, sid, writes, reads, worker_errors=()):
         _increment(ctx, "verification_failures")
         _increment(ctx, "read_failures", ctx.metrics["atomic_read_failures"])
         raise Fail("atomic visibility not proved: " + "; ".join(details[:6]))
+    if cancelled:
+        # Every observed byte/request/worker failure above wins over cancellation.
+        # An interrupted oracle cannot reach its durability checkpoints or pass.
+        raise cancellations[0] if cancellations else Incomplete("cancelled")
 
 
 def _atomic_finish(ctx, sid, root, manifest, final):

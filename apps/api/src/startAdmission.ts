@@ -74,14 +74,24 @@ const admits = new Map<string, { orgId: string; at: number }[]>();
 let seqNo = 0;
 const POLL_MS = 250;
 const LOAD_TTL_MS = 200;
-const loadCache = new Map<string, { at: number; p: Promise<HostStartLoad> }>();
+// Queue budgets, cache age and admission overlays share one monotonic clock.
+const monotonicNow = () => Math.floor(performance.now());
+const loadCache = new Map<string, { at: number; exclude: string[]; p: Promise<HostStartLoad> }>();
+
+function sameExclusions(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 /** A Postgres text[] literal as ONE bound parameter (billingArchive.ts does the same). */
 const pgTextArray = (xs: string[]): string =>
   '{' + xs.map((x) => '"' + x.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"').join(',') + '}';
 
 async function dbLoad(hostId: string, exclude: string[]): Promise<HostStartLoad> {
-  const at = Date.now(); // BEFORE the read: an admission racing it is counted twice (safe), never zero times
+  const at = monotonicNow(); // BEFORE the read: an admission racing it is counted twice (safe), never zero times
   const rows = await db.execute(sql`
     SELECT s.org_id AS org, count(*)::int AS n
       FROM sandboxes s
@@ -103,16 +113,18 @@ async function dbLoad(hostId: string, exclude: string[]): Promise<HostStartLoad>
 
 export const defaultAdmissionDeps: AdmissionDeps = {
   load(hostId, exclude) {
-    // One read per host per poll, shared by every waiter on that host.
+    // Share a read only while its waiter exclusions still match. A new waiter
+    // must not be counted as an active start by an earlier snapshot.
     const hit = loadCache.get(hostId);
-    const t = Date.now();
-    if (hit && t - hit.at < LOAD_TTL_MS) return hit.p;
-    const p = dbLoad(hostId, exclude);
-    loadCache.set(hostId, { at: t, p });
+    const t = monotonicNow();
+    if (hit && t - hit.at < LOAD_TTL_MS && sameExclusions(hit.exclude, exclude)) return hit.p;
+    const excluded = exclude.slice();
+    const p = dbLoad(hostId, excluded);
+    loadCache.set(hostId, { at: t, exclude: excluded, p });
     p.catch(() => loadCache.delete(hostId));
     return p;
   },
-  now: () => Date.now(),
+  now: monotonicNow,
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   slots: () => cfgNumber(K.START_ADMISSION_SLOTS),
   slotsSaturated: () => cfgNumber(K.START_ADMISSION_SLOTS_SATURATED),

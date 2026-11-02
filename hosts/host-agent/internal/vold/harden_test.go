@@ -673,3 +673,55 @@ func TestCommitOnPurgedBaseCarriesVolumeGone(t *testing.T) {
 		}
 	}
 }
+
+// givenMissingCP parks every job on a live volume: its mount's given (or its
+// base) was purged by retention, not by a delete.
+type givenMissingCP struct {
+	lostCP
+	intents int
+}
+
+func (c *givenMissingCP) AwaitHead(context.Context, string, string, time.Duration) (HeadResp, error) {
+	return HeadResp{JobState: "failed", JobError: "the commit its mount was given is missing"}, nil
+}
+
+func (c *givenMissingCP) BeginIntent(context.Context, IntentReq) (Intent, error) {
+	c.intents++
+	return Intent{}, errors.New("unexpected intent")
+}
+
+// A live volume's mount whose own base image is gone cannot resend its side
+// commit, as for a deleted volume, but nothing says the volume is gone: the
+// side commit's data will not reach head, and the host must page instead of
+// giving it up quietly. A deleted volume's still gives up quietly.
+func TestAMissingBaseImageOfALiveVolumePages(t *testing.T) {
+	for _, deleted := range []bool{false, true} {
+		m := newTestMount(t, 4*BlockSize)
+		var cp CPClient
+		if deleted {
+			cp = &goneCP{}
+		} else {
+			cp = &givenMissingCP{}
+		}
+		m.d.cfg.CP = cp
+		m.d.cfg.Objects = goneObjects{}
+		var paged []string
+		m.d.cfg.Alert = func(_ error, tags map[string]string) { paged = append(paged, tags["where"]) }
+		m.st.OrgID, m.st.VolumeID = "org", "vol_live"
+		m.st.BaseRef = CommitRef{CommitID: "vc_side", ImageSha: sum([]byte("i")).String(), IndexSha: sum([]byte("x")).String(), SizeBytes: 4 * BlockSize}
+		m.st.PendingJobs = []pendingJob{{JobID: "vj_1", CommitID: "vc_1", BaseID: "vc_0"}}
+		if _, err := m.settleJobs(context.Background(), CommitResult{}, false); err == nil {
+			t.Fatalf("deleted=%v: settleJobs reported nothing for a job it could not land", deleted)
+		}
+		if n := len(m.pendingJobs()); n != 0 {
+			t.Fatalf("deleted=%v: %d job(s) left to retry for ever", deleted, n)
+		}
+		abandoned := false
+		for _, w := range paged {
+			abandoned = abandoned || w == "vold.merge_abandoned"
+		}
+		if abandoned == deleted {
+			t.Fatalf("deleted=%v: paged %v; a live volume's lost side commit must page, a deleted one's must not", deleted, paged)
+		}
+	}
+}

@@ -158,7 +158,7 @@ describe('alert-cron fleetSlots counts only the general pool', () => {
     // Earlier cases' fast hosts would count too: take them out of the fleet.
     if (hostIds.length) await pg!`UPDATE hosts SET state = 'draining' WHERE id = ANY(${hostIds})`;
     freshFleet();
-    const cfg = { ...readConfig({}), ramTightFreeMb: 1024 };
+    const cfg = { ...readConfig({}), boxRamMb: 1024, boxCpu: 1, boxDiskGb: 1 };
     const before = (await gather(pg!, cfg)).metrics.fleetSlots as number;
     await host({ pool: FAST });
     expect((await gather(pg!, cfg)).metrics.fleetSlots).toBe(before);
@@ -173,7 +173,7 @@ describe('alert-cron fleetSlots counts only the general pool', () => {
   dbTest('a general host counts at the global ratio, whatever the per-pool map says', async () => {
     if (hostIds.length) await pg!`UPDATE hosts SET state = 'draining' WHERE id = ANY(${hostIds})`;
     freshFleet();
-    const cfg = { ...readConfig({}), ramTightFreeMb: 1024 };
+    const cfg = { ...readConfig({}), boxRamMb: 1024, boxCpu: 1, boxDiskGb: 1 };
     const before = (await gather(pg!, cfg)).metrics.fleetSlots as number;
     await host({});
     await setPoolRatio();

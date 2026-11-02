@@ -1,0 +1,309 @@
+// Exclusive mounts through the real create, start and fork handlers
+// (docs/internal/ptxp-v2.md, the work volume): the create is off unless the
+// org has the flag and asks for a root volume; a start of the box re-points
+// its work volume at head (or waits for its last session's writes); a fork
+// mounts a COPY of the work volume, never the source's.
+//
+// The only stubs are the two S3 copies a fork makes (forkRootVolume and
+// forkVolume), which hand back volumes made here.
+//
+// mock.module is process-global in bun; CI runs this file on its own.
+
+import { afterAll, beforeAll, expect, mock } from 'bun:test';
+import { Hono } from 'hono';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { newCommitId, newMountId, newVolumeId } from './paths';
+
+const pg = intPg();
+const sha = (c: string) => c.repeat(64).slice(0, 64);
+const FP = 'd'.repeat(64);
+let ORG = '', HOST = '', TPL = '';
+const vols: string[] = [];
+
+let forkResult: { id: string } | null = null;
+const actualService = { ...(await import('./service')) };
+mock.module('./service', () => ({
+  ...actualService,
+  // A fork of `src` at `at`: metadata only, as the real one makes it, minus S3.
+  forkVolume: async (src: any, at: any, name: string) => {
+    const v = await volume(false, name);
+    await pg`UPDATE volumes SET forked_from_volume_id = ${src.id}, forked_from_commit_id = ${at.id} WHERE id = ${v.id}`;
+    const { db } = await import('../db/client');
+    const { volumes } = await import('../db/schema');
+    const { eq } = await import('drizzle-orm');
+    const [row] = await db.select().from(volumes).where(eq(volumes.id, v.id)).limit(1);
+    return row;
+  },
+}));
+const actualRootVolume = { ...(await import('./rootVolume')) };
+mock.module('./rootVolume', () => ({
+  ...actualRootVolume,
+  forkRootVolume: async () => {
+    if (!forkResult) throw new Error('forkRootVolume stub: no volume prepared');
+    return forkResult;
+  },
+}));
+
+const { sandboxesRoute } = await import('../api/sandboxes');
+const { sandboxVolumesRoute } = await import('../api/volumes');
+const { K, setConfig, resetConfig } = await import('../config');
+
+let auth: any = null;
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', auth); await next(); });
+app.route('/v1/sandboxes', sandboxVolumesRoute);
+app.route('/v1/sandboxes', sandboxesRoute);
+const keyAuth = (scopes: string[] | null) => ({ role: 'org', orgId: ORG, orgRole: 'owner', apiKeyId: 'key_exclmounts', userId: null, scopes });
+
+async function volume(root: boolean, name?: string): Promise<{ id: string; name: string; head: string }> {
+  const id = newVolumeId();
+  const head = newCommitId();
+  vols.push(id);
+  const n = name ?? id.toLowerCase();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+             gateway_host_id, vol_format, commit_seq, mount_path, sync_mode)
+           VALUES (${id}, ${ORG}, ${n}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${HOST}, 1, 1,
+             ${root ? '/' : null}, ${root ? 'git' : 'drive'})`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${head}, ${id}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('2')}, 1073741824, true)`;
+  await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
+  return { id, name: n, head };
+}
+
+async function mount(sandbox: string, v: { id: string; head: string }, path: string, o: { exclusive?: boolean; state?: string; error?: string | null } = {}) {
+  const id = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation,
+             base_commit_id, mounted_commit_id, state, exclusive, error)
+           VALUES (${id}, ${v.id}, ${ORG}, ${sandbox}, ${HOST}, ${path}, '', false, 1, ${v.head}, ${v.head},
+             ${o.state ?? 'parked'}, ${o.exclusive ?? false}, ${o.error ?? null})`;
+  return id;
+}
+
+/** A stopped box: a root volume, an exclusive work volume at /work, a shared home. */
+async function box() {
+  const root = await volume(true);
+  const work = await volume(false);
+  const home = await volume(false);
+  const R = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'stopped' });
+  await mount(R, root, '/');
+  const workMount = await mount(R, work, '/work', { exclusive: true });
+  await mount(R, home, '/home/dev');
+  return { R, root, work, home, workMount };
+}
+
+const post = async (path: string, body?: unknown) => {
+  const res = await app.request(path, {
+    method: 'POST',
+    ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  });
+  return { status: res.status, body: (await res.json().catch(() => null)) as any };
+};
+
+const liveMounts = (sandbox: string) => pg`
+  SELECT id, volume_id, mount_path, exclusive, generation, state, host_id, mounted_commit_id
+    FROM volume_mounts WHERE sandbox_id = ${sandbox} AND unmounted_at IS NULL ORDER BY mount_path`;
+
+const overrides = (o: Record<string, unknown>) => setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true, ...o } }, 'int-test');
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  ORG = await makeOrg(pg);
+  HOST = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 131072, disk_total_gb = 2048, last_heartbeat = now(),
+                            metadata = ${pg.json({ cpu_used_pct: 1 })},
+                            vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true
+           WHERE id = ${HOST}`;
+  TPL = await makeTemplate(pg);
+  await setConfig(K.VOLUMES_ENABLED, true, 'int-test');
+  await overrides({ exclusiveMounts: true });
+});
+
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  try {
+    await resetConfig(K.ORG_OVERRIDES, 'int-test');
+    await resetConfig(K.VOLUMES_ENABLED, 'int-test');
+    const sbx = (await pg`SELECT id FROM sandboxes WHERE org_id = ${ORG}`).map((r: any) => r.id);
+    for (const v of vols) {
+      await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
+      await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${v}`;
+      await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
+    }
+    for (const s of sbx) {
+      await pg`DELETE FROM volume_mounts WHERE sandbox_id = ${s}`;
+      await pg`DELETE FROM host_commands WHERE sandbox_id = ${s}`;
+      await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${s}`;
+    }
+    await pg`UPDATE volumes SET attached_to = null WHERE org_id = ${ORG}`;
+    await pg`DELETE FROM sandboxes WHERE org_id = ${ORG} AND parent_id IS NOT NULL`;
+    await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`;
+    for (const v of vols) {
+      await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
+      await pg`DELETE FROM volumes WHERE id = ${v}`;
+    }
+    await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+    await pg`DELETE FROM hosts WHERE id = ${HOST}`;
+    await pg`DELETE FROM templates WHERE id = ${TPL}`;
+    await cleanupOrg(pg, ORG);
+  } finally {
+    await pg.end();
+  }
+});
+
+dbTest('a create mounts a volume exclusively only with the flag and a root volume', async () => {
+  auth = keyAuth(null);
+  const work = await volume(false);
+  const root = await volume(true);
+  const body = (extra: Record<string, unknown> = {}) => ({ template: TPL, volumes: { '/work': { volume: work.name, exclusive: true, delete_with_sandbox: true } }, ...extra });
+  const count = async () => Number((await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG}`)[0]!.n);
+  const before = await count();
+
+  // Flag off for the org: as if the option did not exist, nothing made.
+  await overrides({ exclusiveMounts: false });
+  try {
+    const off = await post('/v1/sandboxes', body({ root_volume: { volume: root.id } }));
+    expect([off.status, off.body?.code]).toEqual([404, 'not_found']);
+  } finally {
+    await overrides({ exclusiveMounts: true });
+  }
+  // A sandbox that does not boot from a volume.
+  const noRoot = await post('/v1/sandboxes', body());
+  expect([noRoot.status, noRoot.body?.code]).toEqual([400, 'bad_request']);
+  expect(await count()).toBe(before);
+
+  const r = await post('/v1/sandboxes', body({ root_volume: { volume: root.id } }));
+  expect(r.status, JSON.stringify(r.body)).toBeLessThan(300);
+  const mounts = await liveMounts(r.body.id);
+  expect(mounts.map((m: any) => [m.mount_path, m.exclusive])).toEqual([['/', false], ['/work', true]]);
+  const [v] = await pg`SELECT attached_to, delete_with_sandbox FROM volumes WHERE id = ${work.id}`;
+  expect([v!.attached_to, v!.delete_with_sandbox]).toEqual([r.body.id, true]);
+  // The create's boot payload carries the exclusive bit.
+  const [cmd] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${r.body.id} AND op = 'sandbox.create'`;
+  const vm = (cmd!.payload.volMounts as any[]).find((m) => m.mountPath === '/work');
+  expect(vm).toMatchObject({ exclusive: true });
+  expect(vm.drive).toBeUndefined();
+
+  // A second create mounting the same volume (plainly or exclusively) is refused while it lives.
+  const root2 = await volume(true);
+  for (const spec of [{ volume: work.name }, { volume: work.name, exclusive: true }]) {
+    const again = await post('/v1/sandboxes', { template: TPL, root_volume: { volume: root2.id }, volumes: { '/w': spec } });
+    expect([again.status, again.body?.code], JSON.stringify(spec)).toEqual([409, 'volume_in_use']);
+  }
+});
+
+dbTest('a start re-points the work volume at head on the new boot, or waits for its last session\'s writes', async () => {
+  auth = keyAuth(null);
+  const { R, work, workMount } = await box();
+  // Unsaved on its old host (the save is failing): refused with what and where.
+  await pg`UPDATE volume_mounts SET state = 'unflushed', error = 'tree_too_large: walk budget', dirty_bytes = 3000000000, updated_at = now() WHERE id = ${workMount}`;
+  const refused = await post(`/v1/sandboxes/${R}/start`);
+  expect([refused.status, refused.body?.code], JSON.stringify(refused.body)).toEqual([409, 'exclusive_volume_unsaved']);
+  expect(refused.body.mount_id).toBe(workMount);
+  const [still] = await pg`SELECT state FROM sandboxes WHERE id = ${R}`;
+  expect(still!.state).toBe('stopped');
+  // The root disk was not re-pointed either (one transaction).
+  const [rootRow] = await pg`SELECT generation FROM volume_mounts WHERE sandbox_id = ${R} AND mount_path = '/'`;
+  expect(rootRow!.generation).toBe(1);
+
+  // Saved: the start goes, both disks on the next generation at head.
+  await pg`UPDATE volume_mounts SET state = 'parked', error = null, dirty_bytes = 0 WHERE id = ${workMount}`;
+  const ok = await post(`/v1/sandboxes/${R}/start`);
+  expect(ok.status, JSON.stringify(ok.body)).toBeLessThan(300);
+  const mounts = await liveMounts(R);
+  const w = mounts.find((m: any) => m.mount_path === '/work');
+  expect(w).toMatchObject({ exclusive: true, generation: 2, state: 'pending', mounted_commit_id: work.head });
+  const [cmd] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${R} AND op = 'sandbox.create' ORDER BY created_at DESC LIMIT 1`;
+  const vm = (cmd!.payload.volMounts as any[]).find((m) => m.mountPath === '/work');
+  expect(vm).toMatchObject({ exclusive: true, generation: 2, commit: { commitId: work.head } });
+});
+
+dbTest('a fork mounts a copy of the work volume the copy owns; the source keeps its own', async () => {
+  auth = keyAuth(null);
+  const { R, work, home } = await box();
+  const forkRoot = await volume(true);
+  forkResult = { id: forkRoot.id };
+  try {
+    const r = await post(`/v1/sandboxes/${R}/fork`, { name: 'box-fork-excl' });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    const mounts = await liveMounts(r.body.id);
+    expect(mounts.map((m: any) => m.mount_path)).toEqual(['/', '/home/dev', '/work']);
+    const w = mounts.find((m: any) => m.mount_path === '/work') as any;
+    expect(w.exclusive).toBe(true);
+    expect(w.volume_id).not.toBe(work.id);
+    expect(r.body.exclusive_volume_ids).toEqual({ '/work': w.volume_id });
+    // The copy: a fork of the source's head, owned by the new box.
+    const [copy] = await pg`SELECT name, forked_from_volume_id, forked_from_commit_id, attached_to, delete_with_sandbox FROM volumes WHERE id = ${w.volume_id}`;
+    expect(copy).toMatchObject({ forked_from_volume_id: work.id, forked_from_commit_id: work.head, attached_to: r.body.id, delete_with_sandbox: true });
+    expect(copy!.name.startsWith('work-')).toBe(true);
+    // The shared home is still shared by reference.
+    expect((mounts.find((m: any) => m.mount_path === '/home/dev') as any).volume_id).toBe(home.id);
+    // The source still holds its own work volume, exclusively.
+    const src = (await liveMounts(R)).find((m: any) => m.mount_path === '/work') as any;
+    expect([src.volume_id, src.exclusive]).toEqual([work.id, true]);
+  } finally {
+    forkResult = null;
+  }
+});
+
+dbTest('a key scoped to the sandbox may fork it: the work volume copy is the box\'s own disk', async () => {
+  const { R } = await box();
+  const forkRoot = await volume(true);
+  forkResult = { id: forkRoot.id };
+  try {
+    auth = keyAuth([`sandbox:${R}`]);
+    // Without the shared home (it needs volumes:write as before); the copied work volume does not.
+    const r = await post(`/v1/sandboxes/${R}/fork`);
+    expect(r.status).toBe(403);
+    expect(r.body.mounts).toEqual(['/home/dev']);
+  } finally {
+    forkResult = null;
+  }
+});
+
+dbTest('a running sandbox cannot attach a volume mounted exclusively, nor attach one exclusively', async () => {
+  auth = keyAuth(null);
+  const { work } = await box();
+  const S = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'running' });
+  const asked = await post(`/v1/sandboxes/${S}/volumes/%2Fw`, { volume: (await volume(false)).name, exclusive: true });
+  expect([asked.status, asked.body?.code], JSON.stringify(asked.body)).toEqual([400, 'bad_request']);
+  for (const read_only of [false, true]) {
+    const r = await post(`/v1/sandboxes/${S}/volumes/%2Fw`, { volume: work.name, read_only });
+    expect([r.status, r.body?.code], JSON.stringify(r.body)).toEqual([409, 'volume_in_use']);
+  }
+  expect((await liveMounts(S)).length).toBe(0);
+});
+
+dbTest('an exclusive mount is never detached or pulled', async () => {
+  auth = keyAuth(null);
+  const { R, workMount } = await box();
+  await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${R}`;
+  await pg`UPDATE volume_mounts SET state = 'mounted' WHERE id = ${workMount}`;
+  const pull = await post(`/v1/sandboxes/${R}/volumes/%2Fwork/pull`);
+  expect([pull.status, pull.body?.code], JSON.stringify(pull.body)).toEqual([409, 'exclusive_volume']);
+  const res = await app.request(`/v1/sandboxes/${R}/volumes/%2Fwork`, { method: 'DELETE' });
+  const body = await res.json() as any;
+  expect([res.status, body?.code], JSON.stringify(body)).toEqual([409, 'exclusive_volume']);
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${R}`;
+});
+
+dbTest('with the flag turned off, a fork still carries a copy of the box\'s existing work volume; a new exclusive mount is refused', async () => {
+  auth = keyAuth(null);
+  const { R, work } = await box();
+  const forkRoot = await volume(true);
+  forkResult = { id: forkRoot.id };
+  await overrides({ exclusiveMounts: false });
+  try {
+    const r = await post(`/v1/sandboxes/${R}/fork`);
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    const w = (await liveMounts(r.body.id)).find((m: any) => m.mount_path === '/work') as any;
+    expect([w.exclusive, w.volume_id === work.id]).toEqual([true, false]);
+    // Naming the copy (or any volume) as a new exclusive mount is still gated.
+    const root2 = await volume(true);
+    const fresh = await post('/v1/sandboxes', { template: TPL, root_volume: { volume: root2.id }, volumes: { '/w': { volume: (await volume(false)).name, exclusive: true } } });
+    expect([fresh.status, fresh.body?.code]).toEqual([404, 'not_found']);
+  } finally {
+    forkResult = null;
+    await overrides({ exclusiveMounts: true });
+  }
+});

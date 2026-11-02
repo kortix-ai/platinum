@@ -306,6 +306,10 @@ type vmEntry struct {
 	// that ever came up — including one later paused/snapshotted, which then
 	// stops answering — is never a watchdog reap candidate. Guarded by vmsMu.
 	bootReady bool
+	// liveRange is what this boot can be resized to live (live_resize.go):
+	// set by startVMAt from its plan, read from `ch-remote info` once for a
+	// restored or adopted VM. nil until known. Guarded by vmsMu.
+	liveRange *liveResizeRange
 }
 
 // bootEpochCounter hands each startVM a unique, monotonic boot id. See vmEntry.epoch.
@@ -639,7 +643,7 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 	// directory we are about to write into went missing. This does not fix the
 	// race — the concurrent RemoveAll is still wrong and worth hunting — it
 	// stops that race from costing a customer their sandbox.
-	if err := os.MkdirAll(jailDir, 0o755); err != nil {
+	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return fmt.Errorf("stage env file: recreate jail dir: %w", err)
 	}
 	if err := os.WriteFile(stagedPath, []byte(b.String()), 0644); err != nil {
@@ -791,7 +795,9 @@ func main() {
 	// that cannot run systemctl records the host as having no VM slice.
 	ensureCoreCharNodes()
 	tuneKSM()
+	tuneGuestRAMHugePages()
 	initLaunchMode()
+	go chScopeIndexLoop()
 	var err error
 	// Unconditional: this used to be nil unless PT_REGIONAL_CACHE_ENABLED=1,
 	// which froze the decision at boot and meant flipping the control-plane
@@ -1095,6 +1101,7 @@ func main() {
 	// 1.57. Deletes reaped jaildirs off the heartbeat goroutine (see jail_trash.go).
 	// vms-trash is the queue; the loop's boot kick clears what a crash left behind.
 	go func() { defer guard("jailTrash"); jailTrashLoop(ctx) }()
+	go func() { defer guard("scratchTrash"); scratchTrashLoop() }()
 	// Built whether or not PT_PLATFORM_AGENT is on: a VM booted with it on
 	// another host restores here with the path in its saved config.
 	go func() {
@@ -1592,6 +1599,15 @@ func register() (string, error) {
 			// once (hostCommandClaim.ts) and keeps the rest pending, where
 			// they can still move to an idle host.
 			"buildSlots": cap(buildGate),
+			// sandbox.resize_live (live_resize.go). A merged key is fine here,
+			// unlike secretsV: a rolled-back agent answers the op with "unknown
+			// op" and the control plane falls back to the stopped-box path.
+			"liveResizeV":    liveResizeWireVersion,
+			"liveResizeBoot": liveResizeMode(),
+			// sandbox.grow_disk of a root-volume sandbox (disk_grow.go
+			// growRootDisk). Without it the control plane does not ask: an
+			// older agent refuses the op for a root disk outright.
+			"rootDiskGrowV": rootDiskGrowWireVersion,
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -2038,6 +2054,9 @@ func heartbeatLoop(ctx context.Context) {
 				// its absence as "unknown limit" — so host and CP can roll
 				// in either order.
 				MemLimitBytes int64 `json:"memLimitBytes,omitempty"`
+				// What this VM can be resized to live (live_resize.go).
+				// omitempty for the same reason: either side may be older.
+				LiveResize *liveResizeRange `json:"liveResize,omitempty"`
 			}
 			res := make([]sbxResEntry, 0, len(owned))
 			for _, sid := range owned {
@@ -2045,7 +2064,7 @@ func heartbeatLoop(ctx context.Context) {
 				if !ok {
 					continue
 				}
-				res = append(res, sbxResEntry{SandboxID: sid, CPUUsageUsec: cpu, MemCurrentBytes: mem, MemLimitBytes: memMax})
+				res = append(res, sbxResEntry{SandboxID: sid, CPUUsageUsec: cpu, MemCurrentBytes: mem, MemLimitBytes: memMax, LiveResize: liveRangeFor(sid)})
 			}
 			if len(res) > 0 {
 				body["sandboxResStats"] = res
@@ -2070,7 +2089,10 @@ func heartbeatLoop(ctx context.Context) {
 			Stale         []string `json:"stale"`
 			ReapDisk      []string `json:"reapDisk"`
 			ReapTemplates []string `json:"reapTemplates"`
-			Warm          []struct {
+			// Scratch files this host should delete (scratch_disk.go); absent
+			// from a control plane that predates them, or when it had no opinion.
+			ScratchDrop []string `json:"scratchDrop"`
+			Warm        []struct {
 				TemplateID    string `json:"templateId"`
 				ManifestS3Key string `json:"manifestS3Key"`
 				TotalSize     int64  `json:"totalSizeBytes"`
@@ -2127,6 +2149,11 @@ func heartbeatLoop(ctx context.Context) {
 		if tick%6 == 0 {
 			if dirs := jailDirsNotInVMs(sendInMap); len(dirs) > 0 {
 				body["diskJailDirs"] = dirs
+			}
+			// Every scratch disk here, running or not (scratch_disk.go). Not
+			// sent when the directory is unreadable: [] means "none here".
+			if files, ok := scratchReport(); ok {
+				body["scratchDisks"] = files
 			}
 		}
 		buildMs := time.Since(buildStart).Milliseconds()
@@ -2194,10 +2221,7 @@ func heartbeatLoop(ctx context.Context) {
 			}
 			casWarm.Enqueue(targets)
 		}
-		for _, sid := range resp.Stale {
-			log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
-			volReapStaleVM(sid)
-		}
+		applyStaleList(resp.Stale)
 		reaped := 0
 		for _, sid := range resp.ReapDisk {
 			// NEVER delete a jail dir we are actively working in.
@@ -2230,6 +2254,11 @@ func heartbeatLoop(ctx context.Context) {
 		}
 		if reaped > 0 {
 			log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs (moved to vms-trash, deleting in background)", reaped)
+		}
+		// Off the beat: freeing a large file is not free (scratch_disk.go).
+		if len(resp.ScratchDrop) > 0 {
+			drops := append([]string(nil), resp.ScratchDrop...)
+			go scratchApplyDrops(drops)
 		}
 		for _, name := range resp.ReapTemplates {
 			if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
@@ -2720,6 +2749,12 @@ func handle(ctx context.Context, c hostCommand) {
 	if sbxLabel != "" {
 		markSandboxBusy(sbxLabel)
 		defer clearSandboxBusy(sbxLabel)
+		// And against the heartbeat's stale reap while this command builds
+		// the VM or tears it down (applyStaleList), up to the control plane's
+		// deadline for it.
+		if vmLifecycleOps[c.Op] || vmTeardownOps[c.Op] {
+			defer holdBootAgainstStaleReap(sbxLabel, bootHoldUntil(c))()
+		}
 	}
 	// Record a disk marker for long-running reconcilable ops (template.build*,
 	// sandbox.archive/backup) so that if THIS agent is killed mid-op by a restart,
@@ -2783,8 +2818,16 @@ func handle(ctx context.Context, c hostCommand) {
 			// Volume mounts: opened before the boot, attached as disks, and
 			// mounted in the guest once it answers (vol_attach.go).
 			VolMounts json.RawMessage `json:"volMounts,omitempty"`
+			// false: boot with no live-resize headroom (live_resize.go). Sent
+			// for warm-pool builders, whose snapshot every clone inherits.
+			// Absent means this host's PT_LIVE_RESIZE decides.
+			LiveResize *bool `json:"liveResize,omitempty"`
+			// Scratch disk (scratch_disk.go): made or kept before the boot,
+			// attached by startVMAt, mounted at /scratch once the guest answers.
+			Scratch *scratchSpec `json:"scratch,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		noteLiveResizeOptOut(p.SandboxID, p.LiveResize != nil && !*p.LiveResize)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
 		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
 		// phases hold off so the booting guest's virtio-blk reads aren't starved off
@@ -2856,6 +2899,13 @@ func handle(ctx context.Context, c hostCommand) {
 			clearPendingEnv(p.SandboxID)
 			break
 		}
+		// The scratch disk is rebuildable: one that cannot be made leaves the
+		// box without /scratch, never without its boot.
+		scratchFresh, scratchErr := scratchPrepare(p.SandboxID, p.Scratch)
+		if scratchErr != nil {
+			log.Printf("[scratch] %s: prepare FAILED: %v (booting without a new scratch disk)", p.SandboxID, scratchErr)
+			captureErr(scratchErr, "scratch.prepare", map[string]string{"sandbox": p.SandboxID})
+		}
 		// Cold-boot the guest, retrying the WHOLE VM bring-up if it doesn't reach
 		// vsock-ready in time. The retry is a backstop for a transient cause of
 		// "in-VM agent didn't respond": an intermittent CH-v52 virtio/vsock device-activation MISS where the guest
@@ -2887,6 +2937,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// have a retry left; the handler publishes the authoritative final state.
 		setBootRetrying(p.SandboxID, true)
 		for attempt := 1; attempt <= guestBootAttempts; attempt++ {
+			chLogOff := chLogSize(jailDirFor(p.SandboxID))
 			ip, err = startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, p.Egress)
 			log.Printf("[perf] %s startVM=%dms (attempt %d/%d)", p.SandboxID, time.Since(t0).Milliseconds(), attempt, guestBootAttempts)
 			if err != nil {
@@ -2894,6 +2945,9 @@ func handle(ctx context.Context, c hostCommand) {
 				// These aren't helped by a relaunch on the same inputs; fail now.
 				break
 			}
+			// The root disk is the guest's from the launch: its report goes
+			// out now, beside the boot, not after it.
+			volReportRootWhileBooting(p.SandboxID)
 			// Templates already present across an agent upgrade never pass through
 			// post-materialize compaction. The first create is the demand signal:
 			// enqueue after its clone so the measured ~4.9 s rewrite never delays
@@ -2919,6 +2973,14 @@ func handle(ctx context.Context, c hostCommand) {
 				}
 				vmsMu.Unlock()
 			}
+			// CH refused a host file (a disk's owner or mode): every relaunch on
+			// the same inputs dies the same way, so stop here and say why.
+			if denied := chLaunchDenied(jailDirFor(p.SandboxID), chLogOff); denied != "" {
+				bootDiag = denied
+				stopVM(p.SandboxID)
+				log.Printf("[host-agent] %s %s — not relaunching (attempt %d/%d)", p.SandboxID, denied, attempt, guestBootAttempts)
+				break
+			}
 			// Not ready: tear the whole VM down (frees CH+TAP+IP) so the
 			// next attempt starts from a clean slate. On the last attempt this is
 			// the same teardown the failed-start path always did.
@@ -2938,6 +3000,13 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if ready {
 			markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
+			// The RX-stall keepalive from the moment the guest answers, not from
+			// the next 30 s ensureNetKeepalives sweep. Kortix's first download
+			// after a cold boot (a ~40 MB project snapshot from S3) gets its
+			// headers and then no body bytes for 12 s on 3-11% of boots, before
+			// the sweep reaches the new guest; see startGuestNetKeepalive. Off
+			// the critical path, as on the restore paths.
+			go startGuestNetKeepalive(p.SandboxID)
 			if refused := volAfterBoot(ctx, p.SandboxID, volBootFailCreate); refused != nil {
 				// A volume could not be mounted (or the template's agent cannot
 				// mount volumes at all): a sandbox created with volumes must not
@@ -2962,6 +3031,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// entirely in force. A no-op for every policy without a transform,
 			// which is all of them unless the caller asked for one.
 			syncGuestCA(p.SandboxID)
+			// /scratch before the box is reported running, so nothing that
+			// routes caches there starts against an empty directory.
+			scratchAfterBoot(p.SandboxID, scratchFresh)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			volAbortBoot(p.SandboxID)
@@ -3010,6 +3082,7 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "sandbox.delete invalid target identity"
 			break
 		}
+		noteLiveResizeOptOut(p.SandboxID, false)
 		// Refuse before *any* destructive side effect. stopVM tears down a live
 		// VM and can remove its jaildir, so checking only before the final
 		// RemoveAll still lets delete interrupt a concurrent backup/create.
@@ -3055,8 +3128,11 @@ func handle(ctx context.Context, c hostCommand) {
 		_, volGuestAlive := vms[p.SandboxID]
 		vmsMu.Unlock()
 		volFinalCommit(p.SandboxID, volGuestAlive)
+		volHoldForTeardown(p.SandboxID)
 		stopVM(p.SandboxID)
-		volCloseAll(p.SandboxID, true)
+		if unflushed := volCloseAll(p.SandboxID, true); len(unflushed) > 0 {
+			result = map[string]any{"volUnflushed": unflushed}
+		}
 		// stopVM → teardownVM(keepDisk=false) removes vms/<id> ONLY when the VM
 		// is still in the in-memory `vms` map. A STOPPED sandbox isn't in the map
 		// (its VCPU is gone; only disk remains), so teardownVM early-returns and
@@ -3085,6 +3161,12 @@ func handle(ctx context.Context, c hostCommand) {
 		//
 		if p.SandboxID != "" && !strings.ContainsAny(p.SandboxID, "/\\") {
 			if err := removeSandboxLocalArtifacts(p.SandboxID); err != nil {
+				errMsg = fmt.Sprintf("sandbox.delete deferred: %v", err)
+				break
+			}
+			// Its scratch disk goes with it. Only here: a root-volume STOP
+			// also runs removeSandboxLocalArtifacts and must keep it.
+			if err := scratchDelete(p.SandboxID, true); err != nil {
 				errMsg = fmt.Sprintf("sandbox.delete deferred: %v", err)
 				break
 			}
@@ -3294,7 +3376,7 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 		archDir := filepath.Join(dataRoot, "archive")
-		_ = os.MkdirAll(archDir, 0755)
+		_ = os.MkdirAll(archDir, chPerVMPrivateDirPerm())
 		archPath := filepath.Join(archDir, p.SandboxID+".tar.zst")
 		// Cap concurrent archive+backup so a burst can't saturate the host NIC and
 		// stall every S3 upload past its deadline (the 2026-07-21 archive-storm).
@@ -3360,6 +3442,9 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("archive s3 upload: %v", err)
 			break
 		}
+		// A per-VM CH uid (ch_pervm_uid.go) this host no longer runs is root's
+		// again before the jail leaves: its number may be a live VM's elsewhere.
+		chUIDNormalizeTree(filepath.Join(dataRoot, "vms", p.SandboxID))
 		// nice + idle-ionice + bounded zstd threads so archiving a stopped box can't
 		// CPU-starve serving VMs co-resident on the host (see backup path / RC-4).
 		out, err := exec.Command("nice", archiveTarArgs(archPath, filepath.Join(dataRoot, "vms"), p.SandboxID, archiveExcludes)...).CombinedOutput()
@@ -3522,6 +3607,9 @@ func handle(ctx context.Context, c hostCommand) {
 			if err != nil {
 				return fmt.Errorf("unarchive tar: %v: %s", err, string(out))
 			}
+			// tar kept the archiving host's uid numbers. One that is a per-VM CH
+			// uid (ch_pervm_uid.go) may be a live VM's here: root's until launch.
+			chUIDNormalizeTree(jailDir)
 			return nil
 		})
 		if err != nil {
@@ -3600,7 +3688,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// whoever reads it to check mkfs options on a host whose filesystem is fine,
 		// when the actual fault is a full disk, a read-only remount, or a permissions
 		// change under dataRoot. Name the directory and the real errno instead.
-		if mkErr := os.MkdirAll(bkDir, 0o755); mkErr != nil {
+		if mkErr := os.MkdirAll(bkDir, chPerVMPrivateDirPerm()); mkErr != nil {
 			errMsg = fmt.Sprintf("backup staging dir %s: %v", bkDir, mkErr)
 			break
 		}
@@ -3744,6 +3832,9 @@ func handle(ctx context.Context, c hostCommand) {
 		t0 := time.Now()
 		var tFreeze time.Time
 		froze := false
+		// The answer timed out: the guest may still have frozen after that,
+		// and nobody would thaw it before its watchdog.
+		mayBeFrozen := false
 		cpOut, _, _, cpErr := runReflinkAdmitted("backup "+p.SandboxID, true, func() {
 			// Measured from BEFORE the request goes out: the guest's own deadline
 			// starts later than this, so held < freezeHoldMs proves the watchdog
@@ -3765,6 +3856,7 @@ func handle(ctx context.Context, c hostCommand) {
 				log.Printf("[backup] %s: fs_freeze FAILED (%v) — cloning without a freeze; this image "+
 					"is only as consistent as the moment it happens to be taken at, and may need an "+
 					"fsck repair on restore", p.SandboxID, ferr)
+				mayBeFrozen = errors.Is(ferr, os.ErrDeadlineExceeded)
 			} else {
 				froze = true
 			}
@@ -3783,6 +3875,13 @@ func handle(ctx context.Context, c hostCommand) {
 			if freezeExpired {
 				log.Printf("[backup] %s: the clone outran the %dms freeze (held %dms) — the guest thawed "+
 					"itself part-way through, so this image is NOT known-consistent", p.SandboxID, freezeHoldMs, freezeHeldMs)
+			}
+		} else if mayBeFrozen {
+			// The guest serialises freeze and thaw, so this waits for a
+			// freeze still in progress there and then ends it.
+			if terr := guestFsFreezeOp(p.SandboxID, map[string]any{"op": "fs_thaw"}, freezeHoldMs*time.Millisecond); terr != nil {
+				log.Printf("[backup] %s: fs_thaw after the timed-out fs_freeze FAILED (%v) — the guest's own "+
+					"%dms watchdog thaws it", p.SandboxID, terr, freezeHoldMs)
 			}
 		}
 		var ferr error
@@ -4005,7 +4104,7 @@ func handle(ctx context.Context, c hostCommand) {
 		acquireHeavyOp()
 		defer releaseHeavyOp()
 		bkDir := filepath.Join(dataRoot, "backups")
-		_ = os.MkdirAll(bkDir, 0o755)
+		_ = os.MkdirAll(bkDir, chPerVMPrivateDirPerm())
 		bkPath := filepath.Join(bkDir, p.SandboxID+".tar.zst")
 		t0 := time.Now()
 		s3Ctx, s3Cancel := s3RestoreCtx(ctx)
@@ -4170,6 +4269,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// Same as sandbox.restore: a copy that ran here committed after the
 			// control plane read the head these devices opened at.
 			go volPullToHead(p.SandboxID, volParseMounts(p.VolMounts))
+			go startGuestNetKeepalive(p.SandboxID) // a cold boot, as in sandbox.create
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			result = map[string]any{"ok": true, "ip": ip, "took_ms": time.Since(t0).Milliseconds()}
 		}
@@ -4194,6 +4294,9 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("transfer: %v", prepErr)
 			break
 		}
+		// cp -a and rsync -a keep uid numbers: a per-VM CH uid (ch_pervm_uid.go)
+		// this host no longer runs is root's again before the copy.
+		chUIDNormalizeTree(src)
 		var out []byte
 		var err error
 		if p.TargetHost == "" || p.TargetHost == publicIP {
@@ -4391,6 +4494,22 @@ func handle(ctx context.Context, c hostCommand) {
 			result = r
 		}
 
+	case "sandbox.resize_live":
+		// Live CPU/RAM resize of a running VM (live_resize.go). The control
+		// plane reserved the delta before sending this and settles from the
+		// result (apps/api/src/liveResize.ts).
+		var p struct {
+			SandboxID string `json:"sandboxId"`
+			CPU       int    `json:"cpu"`
+			RamMb     int    `json:"ramMb"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if r, err := resizeSandboxLive(p.SandboxID, p.CPU, p.RamMb); err != nil {
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
 	case "sandbox.stop":
 		var p struct {
 			SandboxID string `json:"sandboxId"`
@@ -4449,6 +4568,11 @@ func handle(ctx context.Context, c hostCommand) {
 			if rootVol {
 				// No memory image: nothing for a capture token to name.
 				delete(stateUpdate, "snapCaptureToken")
+			}
+			// Whether this stop saved memory or downgraded to disk-only, so the
+			// stop's own answer says it rather than the next start (stop_memory.go).
+			if r := stopCompletionResult(p.SandboxID, rootVol); r != nil {
+				result = r
 			}
 		}
 
@@ -4696,16 +4820,18 @@ func handle(ctx context.Context, c hostCommand) {
 			_ = os.RemoveAll(filepath.Join(jailDir, "stop-snap"))
 			releaseStoppedIPHold(p.SandboxID) // the stop-meta that named the old address is gone
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ipR}
-			if len(resizeMounts) > 0 {
-				// This op reports running without waiting for the guest; the
-				// guest mounts follow once its agent answers.
-				go func(id string) {
-					defer guard("volResizeMounts")
-					if waitForGuestReady(id, guestReadyTimeout()) {
+			// This op reports running without waiting for the guest; the guest
+			// mounts, and the keepalive of a cold boot (as in sandbox.create),
+			// follow once its agent answers.
+			go func(id string, mounts bool) {
+				defer guard("volResizeMounts")
+				if waitForGuestReady(id, guestReadyTimeout()) {
+					go startGuestNetKeepalive(id)
+					if mounts {
 						volAfterBoot(context.Background(), id, volBootGoesOn)
 					}
-				}(p.SandboxID)
-			}
+				}
+			}(p.SandboxID, len(resizeMounts) > 0)
 		}
 
 	case "sandbox.warm_chunks":
@@ -5228,7 +5354,7 @@ func handle(ctx context.Context, c hostCommand) {
 			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) &&
 			!isGuestIPConflictRefusal(errMsg) && !isDataDiskHeadroomDeferral(c.Op, errMsg) &&
 			!isTransientCasGcAbort(c.Op, errMsg) && !isTemplateVolumeRefusal(result) && !isVolumeBusyRefusal(result) &&
-			!isVolumeSubjectGone(c.Op, result) && !isVolumeCallerRefusal(c.Op, result) {
+			!isVolumeSubjectGone(c.Op, result) && !isVolumeCallerRefusal(c.Op, result) && !isOptionalVolumeAttach(c.Op, c.Payload) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
 				kv := map[string]string{"op": c.Op, "commandId": c.ID}
 				if suppressed > 0 {
@@ -5376,8 +5502,20 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 
 	tSV := time.Now()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
-	if err := os.MkdirAll(jailDir, 0755); err != nil {
+	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return "", err
+	}
+	// CH's launcher starts now, behind a gate (chprelaunch.go), so systemd builds
+	// its scope while the rootfs is cloned and the TAP is set up: ~25 ms of every
+	// create. A launch with GPUs keeps the classic path, because its capabilities
+	// depend on the devices it is handed.
+	chLog := openLogShared(jailDir, "ch.log")
+	var pre *chPrelaunch
+	if gpus == 0 {
+		pre = prelaunchCH(sandboxID, cpu, ramMb, nil, chLog)
+	}
+	if pre != nil {
+		defer pre.abort() // every exit before the release; a no-op after it
 	}
 	apiSock := filepath.Join(jailDir, "api.sock")
 	overlayPath := filepath.Join(jailDir, "rootfs.ext4")
@@ -5577,40 +5715,12 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// rather than being grown from the file it is about to replace.
 		schedulePregrow(rootfsPath, diskGb) // template_pregrow.go: the next create at this size skips the grow
 	}
-	// Inject user env and, for a transform policy, the PUBLIC per-sandbox CA
-	// trust into the freshly-cloned overlay BEFORE CH boots. This ordering is
-	// load-bearing: Node reads NODE_EXTRA_CA_CERTS only at process startup, and
-	// a pre-boot vsock call cannot succeed because CH does not exist yet.
-	// Everything here is offline debugfs work (normally a few milliseconds);
-	// the CA private key and real credentials never enter the image.
-	// PEEK (non-draining): the boot retry re-clones a fresh overlay each attempt,
-	// so every attempt must re-write /etc/pt-env. Cleared once after the boot loop.
+	// User env and, for a transform policy, the per-sandbox CA trust: written
+	// into a template clone offline, staged for vsock delivery on a volume
+	// root, which must never hold them (bootenv.go).
 	tEnv := time.Now()
-	bootEnv := map[string]string{}
-	for k, v := range peekPendingEnv(sandboxID) {
-		bootEnv[k] = v
-	}
-	if egress != nil {
-		if pol, parseErr := egresspolicy.Parse(*egress); parseErr != nil {
-			return "", fmt.Errorf("invalid create-time egress policy: %w", parseErr)
-		} else if pol.NeedsCA() {
-			ca, caErr := loadOrCreateSandboxCA(sandboxID, jailDir)
-			if caErr != nil {
-				return "", fmt.Errorf("prepare create-time egress CA: %w", caErr)
-			}
-			caEnv, prepErr := prepareCAInOverlay(overlayPath, jailDir, ca)
-			if prepErr != nil {
-				return "", fmt.Errorf("prepare create-time guest trust: %w", prepErr)
-			}
-			for k, v := range caEnv {
-				bootEnv[k] = v // platform trust settings override caller values
-			}
-		}
-	}
-	if len(bootEnv) > 0 {
-		if err := writeEnvIntoOverlay(overlayPath, bootEnv, jailDir); err != nil {
-			return "", fmt.Errorf("inject boot environment: %w", err)
-		}
+	if err := prepareBootEnv(sandboxID, overlayPath, jailDir, rootVol, egress); err != nil {
+		return "", err
 	}
 	// ONE NUMBER FOR NINE OPERATIONS is why this stage resisted diagnosis for two
 	// days. tSV spans MkdirAll, two socket unlinks, the cp, truncate, e2fsck,
@@ -5653,10 +5763,24 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// change: loadAndResume reads the STORED meta.Tap and entryFromDisk reads the
 	// live CH config's tap, so already-running boxes keep their old masked names.
 	tapName := fmt.Sprintf("pt-tap-%d", vsockCid)
-	if err := setupTAP(tapName, mac, ip); err != nil {
+	// The TAP and the create-time network policy, both BEFORE cloud-hypervisor is
+	// launched, set up side by side (prepareTapNetwork). The policy before the
+	// launch is the whole point: a policy installed once the guest is running has
+	// already lost, because the guest had unfiltered egress for the width of its
+	// own boot. A sandbox created with `allowInternetAccess:false` must never have
+	// had a route out.
+	//
+	// Fail the START, don't downgrade to open: a caller who asked for a locked
+	// sandbox and got an open one is strictly worse off than one who got an
+	// error.
+	if linkErr, policyErr := prepareTapNetwork(sandboxID, tapName, mac, ip, egress, false); linkErr != nil || policyErr != nil {
 		freeIP()
-		return "", fmt.Errorf("setupTAP: %w", err)
+		if linkErr != nil {
+			return "", fmt.Errorf("setupTAP: %w", linkErr)
+		}
+		return "", fmt.Errorf("apply create-time network policy: %w", policyErr)
 	}
+	// setupTAP= includes the network policy since prepareTapNetwork (2026-10-31).
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
 	// Egress meter: a fresh counter for this lifecycle, before CH launches.
 	meterBindTap(sandboxID, tapName, ip)
@@ -5666,22 +5790,6 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// running guest. A no-op for every sandbox that has no cell identity, which
 	// is all of them today.
 	bindCellS3IdentityIP(sandboxID, ip)
-	// Create-time network policy, applied to the TAP BEFORE cloud-hypervisor is
-	// launched. Doing it here rather than after the boot is the whole point: a
-	// policy installed once the guest is running has already lost, because the
-	// guest had unfiltered egress for the width of its own boot. A sandbox
-	// created with `allowInternetAccess:false` must never have had a route out.
-	//
-	// Fail the START, don't downgrade to open: a caller who asked for a locked
-	// sandbox and got an open one is strictly worse off than one who got an
-	// error.
-	if egress != nil {
-		if err := applyEgressPolicyToTap(sandboxID, tapName, ip, *egress); err != nil {
-			teardownTAP(tapName)
-			freeIP()
-			return "", fmt.Errorf("apply create-time network policy: %w", err)
-		}
-	}
 	tTap := time.Now()
 
 	// Network config passed via custom kernel cmdline tokens — pt-init parses these.
@@ -5691,8 +5799,8 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	netCmdline += guestIP6Cmdline(ip, egressRefusesIP6(egress))
 
 	// User env is injected via overlay file (above, just after rootfs clone),
-	// NOT via kernel cmdline — see writeEnvIntoOverlay. No env-related cmdline
-	// token needed here anymore.
+	// or over vsock for a volume root (bootenv.go), NOT via kernel cmdline —
+	// see writeEnvIntoOverlay. No env-related cmdline token needed here.
 
 	args := []string{
 		"--api-socket", apiSock,
@@ -5736,6 +5844,20 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// Volume disks follow the rootfs (and the guest finds them by serial, not
 	// by vd letter). Only a cold boot that opened them carries any.
 	diskArgs = append(diskArgs, volDiskSpecs(sandboxID, blkQueues)...)
+	// The scratch disk (scratch_disk.go), when this host holds one for it:
+	// after the volume disks, never vda; the guest finds it by serial.
+	if spec := scratchDiskSpec(sandboxID, blkQueues); spec != "" {
+		diskArgs = append(diskArgs, spec)
+	}
+	// Per-sandbox speed limits (vm_ratelimit.go, PT_VM_*): on the guest disks
+	// above and the NIC below, never on the module disk or the vsock. All off
+	// leaves every spec exactly as built.
+	rateLimits := vmRateLimitsFromEnv()
+	if rateLimits.enabled() {
+		log.Printf("[host-agent] %s boot with rate limits: net=%d Mb/s each way, disk=%d MB/s %d IOPS each (0 = unlimited)",
+			sandboxID, rateLimits.NetMbps, rateLimits.DiskMBps, rateLimits.DiskIOPS)
+	}
+	diskArgs = withDiskRateLimits(diskArgs, rateLimits)
 	if spec := guestKmodDiskSpec(); spec != "" {
 		diskArgs = append(diskArgs, spec) // guestkmod_disk.go
 	}
@@ -5753,6 +5875,12 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	serialArg := "null"
 	if os.Getenv("PT_SERIAL_LOG") == "1" {
 		serialArg = "file=" + filepath.Join(jailDir, "console.log")
+	}
+	// Live-resize headroom for this cold boot, or nil (live_resize.go).
+	liveBoot := liveResizeBootFor(sandboxID, gpus, cpu, ramMb, rootVol)
+	if liveBoot != nil {
+		log.Printf("[host-agent] %s boot with live-resize headroom: max %d vCPU, %d..%d MB (%d MB plugged at boot)",
+			sandboxID, liveBoot.MaxCPU, liveBoot.BootRamMb, liveBoot.maxRamMb(), liveBoot.PluggedMb)
 	}
 	args = append(args,
 		// clocksource=kvm-clock: force the guest onto the paravirt clock instead
@@ -5784,7 +5912,9 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// PT_SERIAL_LOG=1 (the debug path that tees the console to a file) keeps
 		// full verbosity, so nothing is lost when you actually want the log.
 		// no-kvmapf (guestAsyncPFArg): see guestKernelCmdline.
-		"--cmdline", guestKernelCmdline(netCmdline),
+		// liveResizeCmdline: memory hotplug onlining, only on a boot that has
+		// a virtio-mem region (live_resize.go).
+		"--cmdline", guestKernelCmdline(netCmdline)+liveResizeCmdline(liveBoot),
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -5795,14 +5925,23 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// This is the address-space half of "EVC" (the TSC half is the CH
 		// set_tsc_khz patch + kvm-clock). Pin BELOW a host's native width is
 		// always safe; new hosts must have >=39 phys bits (every modern x86 does).
-		"--cpus", fmt.Sprintf("boot=%d,max_phys_bits=39", cpu),
+		//
+		// chCPUsArg/chMemoryArg add max= and a virtio-mem region when this boot
+		// gets live-resize headroom (live_resize.go, PT_LIVE_RESIZE); otherwise
+		// they are byte-for-byte the historical flags.
+		"--cpus", chCPUsArg(cpu, liveBoot),
 		// shared=on required for snapshot/restore. mergeable=on (KSM) was
 		// silently accepted in v51 but v52 rejects with InvalidSharedMemoryWithMergeable.
-		"--memory", fmt.Sprintf("size=%dM,thp=on,shared=on", ramMb),
-		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),
+		"--memory", chMemoryArg(ramMb, liveBoot),
+		"--net", chNetSpec(tapName, mac, rateLimits),
 		"--serial", serialArg, "--console", "off",
 		"--seccomp", "true",
 	)
+	// Free page reporting (live_resize.go freePageReportingArgs): a balloon
+	// that never inflates, through which the guest hands pages it has freed
+	// back to the host. Off unless PT_GUEST_FREE_PAGE_REPORTING is on, and
+	// only for a boot that never becomes a memory snapshot.
+	args = append(args, freePageReportingArgs(sandboxID, gpus, rootVol)...)
 	// Vsock for the control RPC. The host-side unix socket sits next to the
 	// CH api.sock; the control plane dials it and speaks the CONNECT <port>\n
 	// handshake to reach the in-VM agent on vsock port 18047. This replaces
@@ -5830,11 +5969,15 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		vmGpuAssignments[sandboxID] = assigned
 		vmGpuAssignmentsMu.Unlock()
 	}
-	cmd := launchCH(sandboxID, cpu, ramMb, args)
-	chLog := openLogShared(jailDir, "ch.log")
-	cmd.Stdout, cmd.Stderr = chLog, chLog
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	var cmd *exec.Cmd
+	var err error
+	if pre != nil {
+		cmd, err = pre.release(args)
+	}
+	if pre == nil || errors.Is(err, errPrelaunchArgs) {
+		cmd, err = startCH(sandboxID, cpu, ramMb, args, chLog)
+	}
+	if err != nil {
 		// The vmEntry isn't tracked until below, so watchCHExit() won't run to
 		// reap these — release everything startVM acquired above, or a failed CH
 		// start leaks the GPU BDF forever.
@@ -5871,6 +6014,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
+		liveRange: liveResizeRangeOfBoot(cpu, ramMb, liveBoot),
 	}
 	vmsMu.Unlock()
 	wakePeerReconcileIfMember(sandboxID)
@@ -6073,6 +6217,10 @@ func scrubDataLostMarker(err error) string {
 // releaseDeadVM — shared cleanup when a CH dies unexpectedly (child OR recovered).
 // Idempotent: only the first caller that finds the entry still tracked acts.
 func releaseDeadVM(sandboxID, who string, epoch uint64) {
+	// Its CH exited: a per-VM uid's jail is root's again, and the uid goes back
+	// once nothing runs as it (ch_pervm_uid.go).
+	chUIDJailReleased(sandboxID)
+	chUIDKick()
 	vmsMu.Lock()
 	v, stillTracked := vms[sandboxID]
 	// The vms map is keyed by sandbox id, which a stop→start reuses for a BRAND
@@ -6265,6 +6413,9 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 			} `json:"cpus"`
 			Memory struct {
 				Size int64 `json:"size"`
+				// A live resize (live_resize.go) leaves size at the boot value
+				// and records what virtio-mem added here.
+				HotpluggedSize *int64 `json:"hotplugged_size"`
 			} `json:"memory"`
 			Vsock *struct {
 				Cid uint32 `json:"cid"`
@@ -6303,13 +6454,21 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 	if info.Config.Vsock != nil {
 		cid = info.Config.Vsock.Cid
 	}
+	// boot_vcpus is the CURRENT count: vm.resize rewrites it. Memory is not:
+	// size stays the boot size and a live grow lands in hotplugged_size, so a
+	// recovered VM that grew must not be recorded (and next cold-booted, and
+	// capped) at the size it started with.
+	ramBytes := info.Config.Memory.Size
+	if h := info.Config.Memory.HotpluggedSize; h != nil && *h > 0 {
+		ramBytes += *h
+	}
 	return &vmEntry{
 		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac, vsockCid: cid,
 		ip:              fmt.Sprintf("10.42.%d.%d", hi, lo),
 		resumedOndemand: oerr == nil,
 		chState:         info.State,
 		cpu:             info.Config.Cpus.BootVcpus,
-		ramMb:           int(info.Config.Memory.Size / (1024 * 1024)),
+		ramMb:           int(ramBytes / (1024 * 1024)),
 	}, nil
 }
 
@@ -7080,6 +7239,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	// exactly the one a stopped-then-deleted box takes.
 	zeroizeSandbox(sandboxID, "vm teardown")
 	forgetPlatformAgentState(sandboxID)
+	dropStagedRunEnv(sandboxID) // bootenv.go: it holds the boot's credentials
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	delete(vms, sandboxID)
@@ -7087,7 +7247,30 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	if !ok {
 		return
 	}
+	// A tracked child's TAP goes while the kernel tears the killed VM down.
+	// That teardown (unmapping guest RAM, destroying the KVM VM) took 124-270
+	// ms after SIGTERM on prod, and the TAP's ip/nft work (~230 ms) used to
+	// wait behind it (2026-10-29). For a tracked child the Wait inside
+	// killCHAndWait is proof of death, and the only survivor it can report is
+	// one wedged in its own exit with no vCPU left, so taking its TAP early
+	// cannot cut off a running guest. A recovery-rebuilt entry (cmd == nil)
+	// has no such proof and keeps the old order below.
+	var tapGone chan struct{}
+	if v.tapName != "" && v.cmd != nil && v.cmd.Process != nil {
+		tapGone = make(chan struct{})
+		go func() {
+			defer close(tapGone)
+			teardownTAP(v.tapName)
+		}()
+	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
+	if len(survivors) == 0 {
+		chUIDJailReleased(sandboxID) // ch_pervm_uid.go: a per-VM uid's jail is root's again
+	}
+	chUIDKick() // ch_pervm_uid.go: the uid itself goes back once nothing runs as it
+	if tapGone != nil {
+		<-tapGone
+	}
 	if len(survivors) > 0 {
 		// A hypervisor on this jail outlived SIGKILL, so the VM is still
 		// running. For a tracked child the Wait inside killCHAndWait is proof of
@@ -7102,7 +7285,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "teardown")
 		return
 	}
-	if v.tapName != "" {
+	if v.tapName != "" && tapGone == nil {
 		teardownTAP(v.tapName)
 	}
 	if v.ip != "" {
@@ -7152,6 +7335,7 @@ func removeSandboxLocalArtifacts(sandboxID string) error {
 	if sandboxID == "" || strings.ContainsAny(sandboxID, "/\\") {
 		return nil
 	}
+	forgetVolRootBoot(sandboxID) // bootenv.go
 	// snap-upload: the reflink clone a stop-snapshot upload reads from. It lives
 	// outside the jaildir on purpose (see snapUploadStagingDir), so reaping vms/
 	// cannot reach it. Unlinking it under an upload that is still running is safe
@@ -7264,12 +7448,18 @@ func bearerToken() string {
 type httpStatusError struct {
 	status int
 	body   string
+	// retryAfter is the wait the answer asked for (Retry-After, or the
+	// body's retry_after), when it asked for one.
+	retryAfter time.Duration
 }
 
 func (e *httpStatusError) Error() string { return fmt.Sprintf("status=%d body=%s", e.status, e.body) }
 
 // HTTPStatus lets packages that cannot name this type read the status.
 func (e *httpStatusError) HTTPStatus() int { return e.status }
+
+// RetryAfter is the wait the answer asked for, or 0.
+func (e *httpStatusError) RetryAfter() time.Duration { return e.retryAfter }
 
 func isHTTPStatus(err error, want int) bool {
 	var statusErr *httpStatusError
@@ -7492,9 +7682,24 @@ func guestCmdlineExtra() string {
 // startVM for why each token is there.
 func guestKernelCmdline(netCmdline string) string {
 	return "console=ttyS0 " + guestQuietArg() + "root=/dev/vda rw " + guestPanicArg() +
-		" clocksource=kvm-clock" + guestAsyncPFArg() + " init=/sbin/pt-init " + netCmdline +
+		" clocksource=kvm-clock" + guestAsyncPFArg() + guestInitcallBlacklist + " init=/sbin/pt-init " + netCmdline +
 		guestSysctlArgs() + guestCmdlineExtra()
 }
+
+// guestInitcallBlacklist skips two built-in initcalls that cost every cold
+// boot time and serve nothing a sandbox has. Measured with initcall_debug on
+// the rig (EPYC 4245P, 2 vCPU / 2 GB, Ubuntu 6.8.0-88): together 8 ms, and
+// jent_mod_init alone 9.7 ms at 4 vCPU / 8 GB.
+//
+//   - jent_mod_init registers jitterentropy_rng after a ~6.5 ms self-test. Its
+//     only user is the crypto API's DRBG seed, and outside FIPS mode the DRBG
+//     seeds without it ("DRBG: Continuing without Jitter RNG"). The kernel
+//     CRNG behind getrandom and /dev/random does not use it.
+//   - hid_bpf_init sets up HID-BPF (~1.5 ms). A guest has no HID devices.
+//
+// A name the booted kernel lacks is ignored. Only cold boots read this: a VM
+// restored from a memory snapshot keeps the kernel state it was saved with.
+const guestInitcallBlacklist = " initcall_blacklist=jent_mod_init,hid_bpf_init"
 
 // guestAsyncPFArg turns off KVM asynchronous page faults inside the guest
 // (" no-kvmapf"). PT_GUEST_KVMAPF=1 leaves them on.

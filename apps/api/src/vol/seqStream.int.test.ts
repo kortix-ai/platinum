@@ -319,3 +319,22 @@ dbTest('two pumps at once (a leader handing over), real sequencer: every acknowl
   if (process.env.SEQ_DEBUG) console.log({ missing });
   expect(missing).toBeLessThanOrEqual(5);
 }, 60_000);
+
+dbTest('a hand-over records its receivers\' hand-over mark with its rows, at their epoch, and batches of every size dedupe', async () => {
+  const { sequenceStream } = await import('./seqStream');
+  const { id, ra, rb } = await volume();
+  const mark = async (r: string) => (await pg`SELECT drive_log_read_seq::int AS s FROM volume_node_replicas WHERE id = ${r}`)[0].s;
+  const to = [{ id: rb, volumeId: id, epoch: 1 }, { id: ra, volumeId: id, epoch: 1 }];
+  const ops = Array.from({ length: 7 }, (_, i) => put(i + 1, `m/f${i}`, `x${i}`));
+  for (const n of [1, 3, 7]) {
+    const r = await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'mk', ops: ops.slice(0, n) }, to);
+    if (r.kind !== 'ok') throw new Error(JSON.stringify(r));
+    expect(r.acks.map((a) => a.seq)).toEqual(Array.from({ length: n }, (_, i) => i + 1));
+  }
+  expect((await rows(id)).length).toBe(7);
+  expect(await mark(rb)).toBe(7);
+  expect(await mark(ra)).toBeNull(); // the writer is never handed its own rows
+  // A receiver at another epoch is not marked.
+  await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'mk', ops: [put(8, 'm/g', 'g')] }, [{ id: rb, volumeId: id, epoch: 2 }]);
+  expect(await mark(rb)).toBe(7);
+}, 30_000);

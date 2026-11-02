@@ -194,10 +194,11 @@ test('the unauthenticated contact 429 is braked', () => {
   expect(s).toContain("await brakeShed('ratelimit')");
 });
 
-test('the verification-email 429s are braked', () => {
-  const s = site(VERIFY, 'const d = rateCheck(`vemail:addr:', 0, 900);
+test('the verification-email and password-reset 429s are braked', () => {
+  // One gate serves both paths (verifyEmailGate.ts GATED); the buckets differ.
+  const s = site(VERIFY, 'const d = rateCheck(`${gate.bucket}:addr:', 0, 900);
   expect(s).toContain("await brakeShed('ratelimit')");
-  expect(s).toContain("denied(req, d.retryAfterS, 'verify_email_ip')");
+  expect(s).toContain("denied(req, d.retryAfterS, `${gate.reason}_ip`, gate.what)");
   const both = (s.match(/await brakeShed\('ratelimit'\)/g) ?? []).length;
   expect(both, 'both the address bucket and the IP bucket').toBe(2);
 });

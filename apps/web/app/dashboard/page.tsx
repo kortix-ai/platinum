@@ -29,6 +29,12 @@ import LaunchPane from './_launch/launch-pane';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
 const h = React.createElement as any;
+// Where an email-verification link returns: absolute and fragment-free (the
+// relative-callback allowlist has no '#'; see sendVerification below).
+const verifyReturnUrl = () => `${location.origin}/dashboard?verified=1&tab=billing`;
+// Fired on window when the org's balance changes in this tab (a redeemed promo),
+// so the out-of-credits banner re-reads it instead of waiting for its poll.
+const BALANCE_CHANGED = 'pt:balance-changed';
 
 // ── skeleton loading blocks — dimension-matched placeholders so screens SETTLE
 // instead of "load and jump". CSS primitives live in globals.css (.skeleton /
@@ -1491,6 +1497,29 @@ function apiErrorSummary(body) {
   return body?.error || body?.message || '';
 }
 
+// A 401 alone does not prove the session is gone. A request that left just
+// before a password change carries the cookie that change revoked: on prod
+// (2026-10-30) a Billing poll landed inside a 2 s change-password and the
+// dashboard dropped a signed-in user to the login gate. Sign out only after any
+// credential change in flight has landed AND /v1/auth/me, sent with the cookie
+// the browser holds now, refuses too. A probe that fails (network, 5xx) is not
+// a sign-out. Concurrent 401s share one probe.
+let credentialChange = null;
+let signedOutProbe = null;
+function trackCredentialChange(p) {
+  credentialChange = p;
+  p.finally(() => { if (credentialChange === p) credentialChange = null; }).catch(() => {});
+  return p;
+}
+function sessionGone(fetchFn = fetch) {
+  signedOutProbe ??= (async () => {
+    try { await credentialChange; } catch {}
+    try { return (await fetchFn(API + '/v1/auth/me', { credentials: 'include' })).status === 401; }
+    catch { return false; }
+  })().finally(() => { signedOutProbe = null; });
+  return signedOutProbe;
+}
+
 // ── API wrapper — cookie-only credentials, no client-stored token. ─
 function useApi(onAuthFail) {
   return useMemo(() => {
@@ -1498,7 +1527,7 @@ function useApi(onAuthFail) {
       const { quiet, ...fetchOpts } = opts;
       const headers = { ...(fetchOpts.headers || {}) };
       const r = await fetch(API + path, { ...fetchOpts, headers, credentials: 'include' });
-      // 401 = not authenticated → session is gone, drop to the login gate.
+      // 401 = not authenticated → the login gate, once sessionGone() confirms it.
       // 403 = authenticated but NOT authorized (e.g. owner/admin-only action on a
       // stale role) → must surface as a normal error/toast, NOT a surprise logout.
       // Falls through to the !r.ok handler below so the server message reaches the caller.
@@ -1565,8 +1594,19 @@ const takeLiftoff = () => {
 // ── login / signup ────────────────────────────────────────────────
 // `launching`: signed in, the dashboard is mounting underneath and this
 // screen is the overlay flying the liftoff (`cold`: back from OAuth, no form).
+// `?next=/ptxp/app`: where a page that sent the user here to sign in wants
+// them back. Same-origin paths only (`/x`, never `//host` or a URL).
+function safeNext() {
+  try {
+    const n = new URLSearchParams(window.location.search).get('next');
+    return n && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/\\') ? n : null;
+  } catch { return null; }
+}
+
 function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const initialMode = (() => {
+    // Back from a password-reset email: straight to choosing the new password.
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('reset') === '1') return 'forgot';
     const hash = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#/, '').toLowerCase();
     if (hash === 'signup' || hash === 'login') return hash;
     return 'login';
@@ -1637,7 +1677,11 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
     try {
       // Name is optional in the form but required by the sign-up endpoint (a
       // missing one is a 400), so a blank one falls back to the email's local part.
-      const body = mode === 'signup' ? { email, password, name: name.trim() || email.split('@')[0] } : { email, password };
+      // The API mails the verification link with the sign-up; callbackURL is
+      // where that link returns, the same place the Billing strip's resend uses.
+      const body = mode === 'signup'
+        ? { email, password, name: name.trim() || email.split('@')[0], callbackURL: verifyReturnUrl() }
+        : { email, password };
       const r = await fetch(API + '/api/auth/' + path, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1672,7 +1716,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
           // Carry the invite through the redirect, or the auto-accept on the
           // dashboard never sees it and the invitee lands in their personal
           // workspace with the invite still pending.
-          callbackURL: window.location.origin + '/dashboard' + (inviteCode ? '?invite=' + encodeURIComponent(inviteCode) : ''),
+          callbackURL: window.location.origin + (safeNext() ?? ('/dashboard' + (inviteCode ? '?invite=' + encodeURIComponent(inviteCode) : ''))),
         }),
       });
       const j = await r.json();
@@ -1750,14 +1794,16 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
               ' as ',
               h('span', { className: 'text-zinc-200 font-mono text-[12px]' }, invitePreview.email),
               mode === 'signup' ? '. Create your account to join.' : '. Sign in with that address to join.')
-          : (mode === 'login' ? 'Sign in to your account.' : 'Create your account.')),
+          : ({ login: 'Sign in to your account.', signup: 'Create your account.', forgot: 'Reset your password.' }[mode])),
 
-      h('div', { className: 'flex items-center gap-1 border-b border-zinc-900 mb-4' },
+      // The reset screen is its own form below: the sign-in fields stay out of
+      // it, or it shows two email boxes and a password with no button.
+      mode !== 'forgot' && h('div', { className: 'flex items-center gap-1 border-b border-zinc-900 mb-4' },
         tab('login', 'Sign in'),
         (signupsOpen || invitePreview) && tab('signup', 'Sign up'),
       ),
 
-      fld('Email', 'email', email, setEmail, {
+      mode !== 'forgot' && fld('Email', 'email', email, setEmail, {
         placeholder: 'you@example.com', autoFocus: !(invitePreview && mode === 'signup'),
         // Signing up under any other address would be refused by the signup
         // gate, and the invite can only be accepted by the address it names.
@@ -1770,7 +1816,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       mode === 'signup' && fld('Name', 'text', name, setName, {
         placeholder: 'optional', autoComplete: 'name',
       }),
-      fld('Password', 'password', password, setPassword, {
+      mode !== 'forgot' && fld('Password', 'password', password, setPassword, {
         placeholder: mode === 'signup' ? '≥ 8 characters' : '',
         onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
         autoComplete: mode === 'signup' ? 'new-password' : 'current-password',
@@ -1852,52 +1898,58 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   );
 }
 
-// Forgot-password — two-step. (1) request reset code via email, (2) submit
-// code + new password. Server returns the code in dev (no email infra yet).
+// Forgot-password, by emailed link. (1) POST /api/auth/request-password-reset
+// mails a link; (2) the link lands back here as /dashboard?reset=1&token=…
+// (or &error=INVALID_TOKEN once it is used or expired), and the token plus the
+// new password go to POST /api/auth/reset-password. Every session of the
+// account ends with the reset.
+const RESET_RETURN = '/dashboard?reset=1';
+function resetLinkParams() {
+  if (typeof window === 'undefined') return { token: '', linkError: '' };
+  const q = new URLSearchParams(window.location.search);
+  if (q.get('reset') !== '1') return { token: '', linkError: '' };
+  return { token: q.get('token') || '', linkError: q.get('error') || '' };
+}
 function ForgotPassword({ email: initialEmail, onBack }) {
-  const [step, setStep] = useState('request');     // 'request' | 'reset'
+  const [{ token, linkError }] = useState(resetLinkParams);
+  const [step, setStep] = useState(token ? 'reset' : 'request');     // 'request' | 'sent' | 'reset' | 'done'
   const [email, setEmail] = useState(initialEmail || '');
-  const [code, setCode] = useState('');
   const [newPw, setNewPw] = useState('');
-  const [msg, setMsg] = useState('');
+  const [msg, setMsg] = useState(linkError ? 'This reset link has expired or was already used. Request a new one.' : '');
   const [busy, setBusy] = useState(false);
+  // The token must not outlive this screen in the address bar or history.
+  const clearLink = () => { try { window.history.replaceState(null, '', '/dashboard#login'); } catch {} };
+  const back = () => { clearLink(); onBack(); };
 
-  const requestCode = async () => {
+  const requestLink = async () => {
     if (!email) return;
     setBusy(true); setMsg('');
     try {
-      // Wired to Better Auth's forgot-password route. Body shape matches
-      // Better Auth's expected { email, redirectTo }.
-      const r = await fetch(API + '/api/auth/forget-password', {
+      const r = await fetch(API + '/api/auth/request-password-reset', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ email }),
+        body: JSON.stringify({ email, redirectTo: RESET_RETURN }),
       });
-      const j = await r.json();
-      if (!r.ok) { setMsg(j.error || 'failed'); return; }
-      // Dev-expose mode (PT_SIGNUP_MODE_DEV_EXPOSE_PW_CODE=1) returns the
-      // code in the response so a fresh self-hoster can test the flow before
-      // wiring an email provider. In prod the user just sees the boring line.
-      if (j.code) {
-        setCode(j.code);
-        setMsg('Dev-expose mode is on for this cluster: the code below is pre-filled. In production this arrives via the configured email provider only.');
-      } else {
-        setMsg('If an account exists for that email, a reset code is on its way.');
-      }
-      setStep('reset');
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setMsg(j.message || j.error || 'Could not send the link. Try again.'); return; }
+      setStep('sent');
     } catch (e) { setMsg(String(e?.message || e)); }
     finally { setBusy(false); }
   };
   const submitReset = async () => {
-    if (!code || newPw.length < 8) return;
+    if (!token || newPw.length < 8) return;
     setBusy(true); setMsg('');
     try {
       const r = await fetch(API + '/api/auth/reset-password', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code, newPassword: newPw }),
+        body: JSON.stringify({ token, newPassword: newPw }),
       });
-      const j = await r.json();
-      if (!r.ok) { setMsg(j.error || 'failed'); return; }
-      setMsg('Password reset. Sign in with the new password.');
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setMsg(j.code === 'INVALID_TOKEN' ? 'This reset link has expired or was already used. Request a new one.' : (j.message || j.error || 'Could not reset the password.'));
+        if (j.code === 'INVALID_TOKEN') { clearLink(); setStep('request'); }
+        return;
+      }
+      clearLink();
       setStep('done');
     } catch (e) { setMsg(String(e?.message || e)); }
     finally { setBusy(false); }
@@ -1905,41 +1957,41 @@ function ForgotPassword({ email: initialEmail, onBack }) {
 
   return h('div', { className: 'mt-2' },
     step === 'request' && h('div', null,
-      h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Enter your email — we\'ll send a reset code.'),
+      h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Enter your email. We send a link to reset your password.'),
       h('input', {
         type: 'email', value: email, onChange: e => setEmail(e.target.value),
-        onKeyDown: e => { if (e.key === 'Enter') requestCode(); },
+        onKeyDown: e => { if (e.key === 'Enter') requestLink(); },
         placeholder: 'you@example.com', autoFocus: true,
         className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
       }),
-      msg && h('div', { className: 'text-[12px] text-zinc-400 mb-2' }, msg),
+      msg && h('div', { className: 'text-[12px] text-amber-400 mb-2' }, msg),
       h('div', { className: 'flex gap-2' },
-        h('button', { disabled: !email || busy, onClick: requestCode, className: 'flex-1 btn-primary' }, busy ? 'sending…' : 'send code'),
-        h('button', { onClick: onBack, className: 'btn-ghost' }, 'back'),
+        h('button', { disabled: !email || busy, onClick: requestLink, className: 'flex-1 btn-primary' }, busy ? 'sending…' : 'send link'),
+        h('button', { onClick: back, className: 'btn-ghost' }, 'back'),
       ),
     ),
+    step === 'sent' && h('div', null,
+      h('div', { className: 'text-[13px] text-zinc-300 mb-3' }, 'If an account exists for that email, a reset link is on its way. The link works for 1 hour.'),
+      h('button', { onClick: back, className: 'w-full btn-primary' }, 'back to sign in'),
+    ),
     step === 'reset' && h('div', null,
-      msg && h('div', { className: 'text-[12px] text-zinc-400 mb-3' }, msg),
-      h('label', { className: 'block text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'Reset code'),
-      h('input', {
-        type: 'text', value: code, onChange: e => setCode(e.target.value),
-        className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3 font-mono',
-      }),
+      h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Choose a new password. Every session of this account signs out.'),
+      msg && h('div', { className: 'text-[12px] text-amber-400 mb-2' }, msg),
       h('label', { className: 'block text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'New password'),
       h('input', {
         type: 'password', value: newPw, onChange: e => setNewPw(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter') submitReset(); },
-        placeholder: '≥ 8 characters',
+        placeholder: '≥ 8 characters', autoFocus: true, autoComplete: 'new-password',
         className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
       }),
       h('div', { className: 'flex gap-2' },
-        h('button', { disabled: !code || newPw.length < 8 || busy, onClick: submitReset, className: 'flex-1 btn-primary' }, busy ? 'resetting…' : 'reset password'),
-        h('button', { onClick: onBack, className: 'btn-ghost' }, 'back'),
+        h('button', { disabled: newPw.length < 8 || busy, onClick: submitReset, className: 'flex-1 btn-primary' }, busy ? 'resetting…' : 'reset password'),
+        h('button', { onClick: back, className: 'btn-ghost' }, 'back'),
       ),
     ),
     step === 'done' && h('div', null,
-      h('div', { className: 'text-[13px] text-zinc-300 mb-3' }, msg),
-      h('button', { onClick: onBack, className: 'w-full btn-primary' }, 'back to sign in'),
+      h('div', { className: 'text-[13px] text-zinc-300 mb-3' }, 'Password changed. Sign in with the new password.'),
+      h('button', { onClick: back, className: 'w-full btn-primary' }, 'back to sign in'),
     ),
   );
 }
@@ -2177,6 +2229,16 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
         ),
       ),
     ),
+    // PTXP — the cloud-first dev surface (app/ptxp/app); a page, not a tab.
+    // Only for an org with PTXP (me.features.ptxpEnabled, flags.ptxp_enabled);
+    // for every other org it does not exist (the page answers 404).
+    me?.features?.ptxpEnabled && h('a', {
+      href: '/ptxp/app',
+      className: 'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 text-zinc-400 hover:text-zinc-100 flex-shrink-0',
+    },
+      h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico.shell?.()),
+      h('span', { className: 'truncate' }, 'PTXP'),
+    ),
     // Docs — a nav-item-styled external link pinned below the scrollable
     // list (it's a page link, not a tab, so it lives outside `groups`)
     h('a', {
@@ -2261,17 +2323,17 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [err, setErr]         = useState('');
   // Spawn modal is shared with /_admin (apps/web/shared/spawn-sandbox-modal.js).
   // Caller (this view) owns: visibility, the data the modal selects from
-  // (templates / regions / secrets), and what to do post-create (refresh +
+  // (templates / secrets), and what to do post-create (refresh +
   // toast). The form state, lifecycle knobs, and submit wiring live inside
   // the shared module so the two panels can't drift.
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [tpls,     setTpls]       = useState([]);
   const [tplsLoaded, setTplsLoaded] = useState(false);   // false while /v1/templates is in flight → modal shows "loading" vs "no templates"
-  const [regions,  setRegions]    = useState([]);
   const [secrets,  setSecrets]    = useState([]);
   const [volumes,  setVolumes]    = useState([]);
   const gpuEnabled = !!me?.features?.gpuEnabled;
   const volumesEnabled = !!me?.features?.volV1Enabled;
+  const residentialProxyEnabled = !!me?.features?.residentialProxyEnabled;
 
   const [query, setQuery]     = useState('');
   const debouncedQuery        = useDebounced(query, 300);
@@ -2284,12 +2346,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const { sorted, sort, onSort } = useSorted(data.rows);
   if (!loading) remRows('sbx', sorted.length);   // so next load's skeleton matches this row count
 
-  // Load templates + regions + secrets once + on org switch. Independent GETs
+  // Load templates + secrets once + on org switch. Independent GETs
   // run in parallel — none blocks the others.
   useEffect(() => {
     setTplsLoaded(false);
     api.get('/v1/templates').then(rows => setTpls((rows || []).filter(t => t.state === 'ready'))).catch(() => {}).finally(() => setTplsLoaded(true));
-    api.get('/v1/regions').then(rows => setRegions(rows || [])).catch(() => {});
     // Org secrets, for the Secrets block in the New-sandbox drawer. `quiet`
     // because a control plane with no keyring 503s every route here — that is a
     // deployment state, not a page failure, and the block simply doesn't render.
@@ -2496,9 +2557,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     templates: tpls,
     templatesLoaded: tplsLoaded,
     runtimes,
-    regions,
     secrets,
     gpuEnabled,
+    residentialProxyEnabled,
     volumes: volumesEnabled ? volumes : [],
     volumesEnabled,
   });
@@ -2518,13 +2579,14 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         STATES.map(s => h('option', { key: s, value: s }, s)),
       ),
       // Only shown once a second runtime exists: a filter with one choice is noise.
-      runtimes.length > 1 ? h(PlatinumSelect, {
+      // Planned runtimes have no sandboxes to filter for.
+      runtimes.filter(r => r.status !== 'planned').length > 1 ? h(PlatinumSelect, {
         value: runtimeFilter, onChange: e => setRuntimeFilter(e.target.value),
         className: 'input', style: { width: 'auto', minWidth: 130 },
         title: 'filter by runtime',
       },
         h('option', { value: 'all' }, 'all runtimes (cells are under Workers)'),
-        runtimes.map(r => h('option', { key: r.key, value: r.key }, r.label || r.key)),
+        runtimes.filter(r => r.status !== 'planned').map(r => h('option', { key: r.key, value: r.key }, (r.label || r.key) + (r.stage ? ` (${r.stage})` : ''))),
       ) : null,
       h('button', {
         onClick: () => setSpawnOpen(true), className: 'btn-primary whitespace-nowrap',
@@ -3431,6 +3493,7 @@ const netOwnedView = (v) => v?.owned ?? {
   allow_out: v?.allow_out || [],
   deny_out:  v?.deny_out  || [],
   rules:     netFilterRules(v?.rules, x => x !== ORG_SECRET_MARKER),
+  residential_proxy: v?.residential_proxy,
 };
 
 // The other half: what the control plane derived. Only rules and domains are
@@ -3472,6 +3535,9 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   const [allow, setAllow]     = useState([]);
   const [deny, setDeny]       = useState([]);
   const [rules, setRules]     = useState([]);     // [{host, name, value}]
+  // Residential proxy: false, or {country, bypass}. Sent on EVERY apply: the
+  // POST replaces the whole policy, so leaving it out would switch it off.
+  const [resi, setResi]       = useState(false);
   const [busy, setBusy]       = useState(false);
   const [err, setErr]         = useState('');
   const [warn, setWarn]       = useState('');
@@ -3484,6 +3550,7 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     setAllow(own.allow_out || []);
     setDeny(own.deny_out || []);
     setRules(netRuleRows(own.rules));
+    setResi(own.residential_proxy || false);
     setLoaded(v);
   };
   useEffect(() => {
@@ -3524,7 +3591,9 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     if (denyAll) return `Only ${list(reachable)} reachable. Everything else is blocked.`;
     if (deny.length) return `Everything reachable except ${list(deny)}.`;
     return 'Full outbound internet access.';
-  })();
+  })() + (resi && !(denyAll && !reachable.length)
+    ? ` Web traffic exits through a residential IP${resi.country ? ` in ${resi.country.toUpperCase()}` : ''}.`
+    : '');
 
   const problems = [];
   for (const a of allow) { const c = classifyEntry(a); if (c.kind === 'bad') problems.push(`${a}: ${c.error}`); }
@@ -3543,7 +3612,8 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   const dirty = loaded && (
     JSON.stringify([...allow].sort()) !== JSON.stringify([...(owned.allow_out || [])].sort()) ||
     JSON.stringify([...deny].sort())  !== JSON.stringify([...(owned.deny_out || [])].sort()) ||
-    JSON.stringify(liveRules) !== JSON.stringify(netRuleRows(owned.rules))
+    JSON.stringify(liveRules) !== JSON.stringify(netRuleRows(owned.rules)) ||
+    JSON.stringify(resi || false) !== JSON.stringify(owned.residential_proxy || false)
   );
 
   const apply = async (over) => {
@@ -3554,6 +3624,7 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     const body = {
       allow_out: a, deny_out: d,
       rules: Object.fromEntries(Object.entries(byHost).map(([hst, hdrs]) => [hst, [{ transform: { headers: hdrs } }]])),
+      residential_proxy: over?.resi !== undefined ? over.resi : resi,
     };
     try {
       const res = await api.post(`/v1/sandboxes/${sandboxId}/network`, body);
@@ -3568,10 +3639,10 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   const statusTone = !loaded ? 'text-zinc-600'
     : (denyAll && !reachable.length) ? 'text-red-400'
     : (denyAll || deny.length) ? 'text-amber-300' : 'text-zinc-500';
-  const statusText = !loaded ? 'loading…'
+  const statusText = (!loaded ? 'loading…'
     : (denyAll && !reachable.length) ? 'no egress'
     : denyAll ? `allow-list · ${reachable.length}`
-    : deny.length ? `block-list · ${deny.length}` : 'open';
+    : deny.length ? `block-list · ${deny.length}` : 'open') + (loaded && resi ? ' · residential IP' : '');
 
   const rowLabel = (t, hint) => h('div', { className: 'flex items-baseline gap-2 mb-1.5' },
     h('div', { className: 'label' }, t),
@@ -3598,6 +3669,12 @@ function NetworkSection({ api, sandboxId, onApplied }) {
           }
         }),
         quick('allow all', 'hover:text-zinc-100', () => { setAllow([]); setDeny([]); apply({ allow: [], deny: [] }); }),
+        quick(resi ? 'residential IP: on' : 'residential IP: off', resi ? 'text-emerald-300 hover:text-emerald-200' : 'hover:text-zinc-100', async () => {
+          const next = resi ? false : { country: null, bypass: [] };
+          if (next && !(await confirm({ title: 'Exit through a residential IP?', body: 'Web traffic (ports 80 and 443) leaves through a residential IP address instead of the datacenter address. UDP other than DNS is blocked while it is on. Traffic through it is billed per GiB.', confirmLabel: 'Turn on' }))) return;
+          setResi(next);
+          apply({ resi: next });
+        }),
       ),
     ),
     // The effect sentence gets its own full-width line. It is the most useful
@@ -3606,6 +3683,14 @@ function NetworkSection({ api, sandboxId, onApplied }) {
     err  && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
     warn && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' }, warn),
 
+    resi && h('div', { className: 'flex items-center gap-2 mb-3' },
+      rowLabel('Exit country', 'ISO code such as us or de · empty = any country'),
+      h('input', {
+        value: resi.country || '', placeholder: 'any', spellCheck: false, maxLength: 2, disabled: busy,
+        className: 'input font-mono text-[12px] w-16',
+        onChange: e => setResi({ ...resi, country: e.target.value.trim().toLowerCase() || null }),
+      }),
+    ),
     rowLabel('Reachable', 'addresses, hostnames or *.wildcards'),
     h(EntryChips, { items: allow, onChange: setAllow, disabled: busy, placeholder: 'api.example.com, *.github.com, 8.8.8.8' }),
     // Exact credential destinations derived from bound secrets. They are in
@@ -5457,6 +5542,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       toast.success(`$${fmtUsd(res?.credit_usd)} in credits added.`);
       setPromoCode('');
       refresh();   // pulls the new balance
+      window.dispatchEvent(new Event(BALANCE_CHANGED));   // and clears the out-of-credits banner now
       setLedgerKey(k => k + 1);   // and the new row into Activity
     } catch (e) {
       const status = e?.status;
@@ -5797,6 +5883,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   // this org. Most orgs sit at $0 with enforcement off; painting them red was a
   // false alarm on every Billing open.
   const alarm = enforced && out;
+  // Postpaid (an arrangement, set by Platinum): usage is debited but never
+  // blocked or stopped, so a negative balance is simply what the org owes.
+  const due = !!account?.postpaid && balanceUsd != null && balanceUsd < 0;
 
   // The two fields keep themselves legal instead of explaining the rule in prose.
   // Typing a threshold defaults the target to threshold + the minimum gap, and
@@ -5858,13 +5947,17 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
         className: 'ea pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 hidden sm:block',
         style: alarm ? WALLET_TONES.alarm : WALLET_TONES.ok,
       }, EaArt.wallet()),
-      cellLabel(h(React.Fragment, null, h('span', { className: alarm ? 'text-red-300' : 'text-violet-300' }, Ico.wallet()), h('span', { className: alarm ? 'text-red-200/80' : 'text-violet-200/80' }, 'Credit balance')), alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits')),
+      cellLabel(h(React.Fragment, null, h('span', { className: alarm ? 'text-red-300' : 'text-violet-300' }, Ico.wallet()), h('span', { className: alarm ? 'text-red-200/80' : 'text-violet-200/80' }, 'Credit balance')),
+        alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits'),
+        due && h('span', { className: 'badge b-stop text-[10px] normal-case tracking-normal' }, 'amount due')),
       h('div', { className: 'relative text-3xl tabular-nums leading-none ' + (alarm ? 'text-red-300' : 'text-white') },
         balanceUsd == null
           ? (acctErr ? '—' : skel('160px'))
           : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
       // A failed read is worth saying, because the number above is then a lie.
       acctErr && h('button', { type: 'button', onClick: loadAccount, className: 'text-[12px] text-amber-400/90 underline mt-2' }, 'Unavailable, retry'),
+      due && h('div', { className: 'relative text-[12px] text-zinc-400 mt-2 max-w-[22rem]' },
+        'Your sandboxes keep running. Pay with Buy credits, or add a card and turn on auto top-up to be charged automatically.'),
     ),
     h('div', { className: 'px-5 py-4 min-w-0' },
       cellLabel(notCharged ? 'Usage, last 30 days' : 'Spent, last 30 days',
@@ -6600,7 +6693,7 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           email,
-          callbackURL: `${location.origin}/dashboard?verified=1&tab=billing`,
+          callbackURL: verifyReturnUrl(),
         }),
       });
       if (r.ok) {
@@ -6649,19 +6742,22 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
   );
 
   return h('div', { className: 'mb-3' },
-    // No promise of a credit amount here. The milestone grants are config-driven
-    // (default 0) and never reach the browser, so "get $X" would be a number this
-    // page cannot know.
+    // The only amount promised is the one the server says verifying still grants
+    // (trial_on_verify_usd: the signup trial waits for a verified email). The
+    // milestone grants are config-driven and never reach the browser.
     showCard && strip('card', 'No card on file.',
       'Add one to turn on automatic top-ups. Nothing is charged when you add it.',
       h('button', {
         type: 'button', onClick: addCard, disabled: addBusy,
         className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
       }, addBusy ? 'opening Stripe…' : 'Add card')),
-    showEmail && strip('email', 'Verify your email address.',
+    showEmail && strip('email',
+      acct?.trial_on_verify_usd > 0 ? `Verify your email to get $${acct.trial_on_verify_usd} of free credit.` : 'Verify your email address.',
       // Kept short on purpose: the strip is one flex row that wraps, and a longer
       // sentence pushes the button onto its own line at ordinary widths.
-      'We’ll send a link to ' + (me?.user?.email || 'your address') + '. One click confirms it.',
+      // Sign-up mails the first link; accounts older than that have none yet,
+      // so the copy does not claim one was sent.
+      'One click on the emailed link confirms ' + (me?.user?.email || 'your address') + '.',
       // No mail provider on this deployment means the button would return 200 and
       // deliver nothing, which is exactly the CTA-you-cannot-complete this
       // component refuses to render. State the reason instead of offering it.
@@ -6958,6 +7054,7 @@ const USAGE_RESOURCES = [
   { match: k => k === 'sandbox.snapshot/storage', label: 'Snapshots',       unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k.endsWith('/storage'),         label: 'Disk',              unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k === 'sandbox.egress/egress_bytes', label: 'Network egress', unit: 'GiB',     qty: u => u / 1024 ** 3 },
+  { match: k => k === 'sandbox.residential_proxy/residential_bytes', label: 'Residential proxy', unit: 'GiB', qty: u => u / 1024 ** 3 },
   { match: k => k === 'template.build/build_seconds', label: 'Template builds', unit: 'minutes', qty: u => u / 60 },
   { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
   { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },
@@ -9184,11 +9281,13 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
       // Better Auth: POST /api/auth/change-password expects camelCase
       // {newPassword, currentPassword, revokeOtherSessions?}. Direct fetch
       // (not via useApi) so we can attach Origin for the CSRF check.
-      const r = await fetch(API + '/api/auth/change-password', {
+      // Revokes this session too and sets a new cookie: 401s from requests
+      // already in flight wait for it (sessionGone) instead of signing out.
+      const r = await trackCredentialChange(fetch(API + '/api/auth/change-password', {
         method: 'POST', credentials: 'include',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ newPassword: pwNew, currentPassword: pwCur, revokeOtherSessions: true }),
-      });
+      }));
       if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.message || ('HTTP ' + r.status)); }
       setPwCur(''); setPwNew(''); setPwMsg('Password updated. Other sessions signed out.');
     } catch (e) { setPwMsg('Failed: ' + String(e?.message || e)); }
@@ -9605,7 +9704,10 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
       .catch(() => {});
     load();
     const iv = setInterval(load, 60_000);   // re-check as usage drains / top-ups land
-    return () => { dead = true; clearInterval(iv); };
+    // A promo redeemed in Billing changes the balance now; without this the
+    // banner said "New sandboxes are blocked" over the new credit for a minute.
+    window.addEventListener(BALANCE_CHANGED, load);
+    return () => { dead = true; clearInterval(iv); window.removeEventListener(BALANCE_CHANGED, load); };
   }, [api, authedAt]);
 
   if (!acct || !acct.enforced) return null;
@@ -9626,12 +9728,18 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
   // Grace elapsed ⇒ the stop has already run. Nothing in the product used to say
   // this, so a stopped sandbox looked like a platform failure.
   const fired = clock && leftMin <= 0;
+  // $0 that never went negative is a new org: users pay, nothing is free, and
+  // its first screen should say how to start, not warn about stopped sandboxes.
+  const fresh = out && !negative && !acct.negative_since;
 
   const headline = fired ? 'Sandboxes stopped: out of credits.'
     : negative ? `Out of credits: $${fmtUsd(Math.abs(bal))} overdrawn.`
+    : fresh ? 'Add credits to start.'
     : out ? 'Out of credits.'
     : `Low credits: $${fmtUsd(bal)} left.`;
-  const detail = fired
+  const detail = fresh
+    ? 'Sandboxes run on prepaid credit, billed per second while they run.'
+    : fired
     ? 'Running sandboxes were stopped after the grace period. Nothing was deleted: add credits, then start them again.'
     : clock && leftMin > 0
       ? `New sandboxes are blocked. Running ones stop in about ${fmtMinutes(leftMin)}.`
@@ -9641,19 +9749,24 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
             : 'New sandboxes are blocked. Running ones stop once the balance goes negative.')
         : 'Your sandboxes stop once the balance runs out. Top up to avoid interruption.';
 
-  return h('div', { className: 'frame border-red-900/60 bg-red-950/15 px-3 py-2 mb-5 flex items-center justify-between gap-3' },
-    h('span', { className: 'text-[12px] text-red-300' },
+  // Red for consequences that landed or are coming; the neutral frame for a
+  // new org that simply has not added credit yet.
+  const tone = fresh
+    ? { box: 'border-zinc-800 bg-zinc-900/40', text: 'text-zinc-200', sub: 'text-zinc-400', btn: 'text-zinc-100 hover:text-white', ask: 'text-zinc-400' }
+    : { box: 'border-red-900/60 bg-red-950/15', text: 'text-red-300', sub: 'text-red-400', btn: 'text-red-200 hover:text-red-100', ask: 'text-red-400/80' };
+  return h('div', { className: `frame ${tone.box} px-3 py-2 mb-5 flex items-center justify-between gap-3` },
+    h('span', { className: `text-[12px] ${tone.text}` },
       h('strong', { className: 'font-medium' }, headline),
-      h('span', { className: 'text-red-400 ml-2' }, detail),
+      h('span', { className: `${tone.sub} ml-2` }, detail),
     ),
     // Members can't buy (server 403s POST /checkout; CreditsPanel shows the
     // same wall) — don't dead-end them on a CTA they can't complete.
     canManage
       ? h('button', {
           onClick: onGoBilling,
-          className: 'text-[12px] px-2.5 py-1 frame frame-hover text-red-200 hover:text-red-100 whitespace-nowrap',
+          className: `text-[12px] px-2.5 py-1 frame frame-hover ${tone.btn} whitespace-nowrap`,
         }, 'Add credits')
-      : h('span', { className: 'text-[11px] text-red-400/80 whitespace-nowrap' },
+      : h('span', { className: `text-[11px] ${tone.ask} whitespace-nowrap` },
           'Ask an org owner or admin to add credits'),
   );
 }
@@ -9729,7 +9842,7 @@ function App() {
     return () => { cancelled = true; };
   }, [authedAt]);
 
-  const onAuthFail = useCallback(() => { setSessionAuthed(false); }, []);
+  const onAuthFail = useCallback(() => { sessionGone().then((gone) => { if (gone) setSessionAuthed(false); }); }, []);
   const api = useApi(onAuthFail);
 
   useEffect(() => {
@@ -9906,12 +10019,19 @@ function App() {
     key: 'login',
     launching, cold: launchCold,
     onAuthed: (o) => {
+      // Sent here to sign in (/ptxp/app): back there, not into the dashboard.
+      const next = safeNext();
+      if (next) { window.location.replace(next); return; }
       if (o?.launch) { setLaunchCold(false); setLaunching(true); }
       setSessionAuthed(true); setAuthedAt(Date.now());
     },
     onLaunchDone: () => { setLaunching(false); setLaunchCold(false); },
   }) : null;
 
+  // Already signed in, and asked to go back: go.
+  if (sessionAuthed && !launching && safeNext()) {
+    window.location.replace(safeNext());
+  }
   if (sessionAuthed === null) {
     return h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
   }

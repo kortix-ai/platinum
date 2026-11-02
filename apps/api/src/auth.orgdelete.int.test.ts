@@ -8,9 +8,9 @@
 // already gate on.
 //
 // Two orgs, matching the two states the task called out:
-//   - the SIGNUP org      → gets the $10 trial grant automatically (databaseHooks
-//                           .user.create.after → grantTrialCredits), so it has a
-//                           real credit_ledger + credit_accounts row. This is the
+//   - the SIGNUP org      → gets the $10 trial grant once its address verifies
+//                           (afterEmailVerification → grantTrialCredits), so it has
+//                           a real credit_ledger + credit_accounts row. This is the
 //                           "org WITH billing rows" case that used to 23503.
 //   - a SECOND created org → POST /organization/create never grants trial credits
 //                           (that only happens at signup), so it has none. This is
@@ -18,8 +18,10 @@
 //
 // Run: `bun test src/auth.orgdelete.int.test.ts`
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { createEmailVerificationToken } from 'better-auth/api';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { cleanupOrg, makeOrg } from './test/factories';
+import { K, loadConfig, setConfig, resetConfig } from './config';
 
 const pg = intPg(2);
 const email = `org-delete-agent-${crypto.randomUUID()}@example.com`;
@@ -66,6 +68,10 @@ let cookie = '';
 
 beforeAll(async () => {
   if (!DB_READY) return;
+  // The trial ships OFF ($0; users pay, promo codes give credit). This file
+  // proves the grant itself, which an operator can switch on.
+  await loadConfig();
+  await setConfig(K.TRIAL_CREDIT_USD, 10, 'auth.orgdelete.int.test.ts');
   const reservation = Bun.serve({ port: 0, fetch: () => new Response('reserved') });
   const port = reservation.port;
   reservation.stop(true);
@@ -89,6 +95,16 @@ beforeAll(async () => {
   userId = u.id;
   const [m] = await pg`SELECT organization_id FROM bauth_member WHERE user_id = ${userId} LIMIT 1`;
   orgWithBilling = m.organization_id;
+  // The trial waits for a verified mailbox (auth.signuptrial.int.test.ts).
+  // Follow the emailed link so this org gets its billing rows.
+  const token = await createEmailVerificationToken(process.env.PT_BAUTH_SECRET!, email);
+  const verified = await request(`/verify-email?token=${token}&callbackURL=/dashboard`);
+  if (verified.status !== 302) throw new Error(`verify failed: ${verified.status} ${await verified.text()}`);
+  for (let i = 0; i < 60; i++) {
+    const [row] = await pg`SELECT count(*)::int AS n FROM credit_ledger WHERE org_id = ${orgWithBilling}`;
+    if (row.n > 0) break;
+    await Bun.sleep(50);
+  }
 
   const create = await request('/organization/create', {
     method: 'POST',
@@ -102,6 +118,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await resetConfig(K.TRIAL_CREDIT_USD, 'auth.orgdelete.int.test.ts').catch(() => {});
   server?.stop(true);
   if (DB_READY) {
     await pg`DELETE FROM audit_events WHERE org_id IN (${orgWithBilling}, ${orgNoBilling}, ${orgForeign})`;

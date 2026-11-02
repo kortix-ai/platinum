@@ -249,7 +249,25 @@ export async function authenticate(token: string | undefined, laneHint: AuthLane
   if (!token) return null;
   const lane: AuthLane = (token.startsWith('htok_') || token.startsWith('ctok_'))
     ? 'internal' : laneHint;
-  return withAuthSlot(lane, () => authenticateInner(token));
+  return authenticateInner(token, lane);
+}
+
+// THE SLOT WRAPS THE DATABASE READ, NOT THE WHOLE CHECK.
+//
+// The lane bounds how many auth lookups touch Postgres at once. It used to wrap
+// all of authenticateInner, so a request answered from the credential cache —
+// no database work at all — still queued for a slot. When a burst of dropped
+// connections stalled a few refreshes, those held every 'internal' slot, and
+// host agents whose keys were already cached waited out the 300 ms grace and
+// were shed as `503 overloaded` (prod, 2026-10-30). Only a loader that actually
+// reads takes a slot now; a cache hit takes none.
+function underSlot<T>(lane: AuthLane, fn: () => Promise<T>): () => Promise<T> {
+  return () => withAuthSlot(lane, fn);
+}
+
+/** The admin org id, taking a slot only when it has to be read. */
+function adminOrgIdIn(lane: AuthLane): Promise<string> {
+  return cachedAdminOrgId ? Promise.resolve(cachedAdminOrgId) : withAuthSlot(lane, getAdminOrgId);
 }
 
 /**
@@ -307,19 +325,21 @@ export async function classifyBootstrapToken(token: string): Promise<BootstrapRe
   });
 }
 
-async function authenticateInner(token: string): Promise<AuthCtx | null> {
+async function authenticateInner(token: string, lane: AuthLane): Promise<AuthCtx | null> {
   // Host bootstrap tokens (`htok_…`). Single-use, short-lived, minted by an
   // admin so a new sandbox host can self-register without the operator
   // SSHing in to paste ADMIN_TOKEN into systemd.
   if (token.startsWith('htok_')) {
     const tokenHash = await sha256Hex(token);
-    const [row] = await db.select().from(hostBootstrapTokens).where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
-    if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
-    // role 'host', NOT 'admin': a bootstrap token only ever needs /register and
-    // /vsock-cert. It used to be a full super-admin for its TTL, so a token
-    // captured off the install command line (it rides in a curl|bash URL) was
-    // an operator credential. Confined by requireHostConfinement like any host.
-    return { orgId: await getAdminOrgId(), apiKeyId: `bootstrap:${row.id}`, role: 'host' };
+    return withAuthSlot(lane, async () => {
+      const [row] = await db.select().from(hostBootstrapTokens).where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
+      if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
+      // role 'host', NOT 'admin': a bootstrap token only ever needs /register and
+      // /vsock-cert. It used to be a full super-admin for its TTL, so a token
+      // captured off the install command line (it rides in a curl|bash URL) was
+      // an operator credential. Confined by requireHostConfinement like any host.
+      return { orgId: await getAdminOrgId(), apiKeyId: `bootstrap:${row.id}`, role: 'host' } as AuthCtx;
+    });
   }
   // Cache-node enrollment credentials are distinct from host bootstrap
   // credentials. They can call only the cache registration route (enforced by
@@ -329,19 +349,21 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // malformed/oversized attacker input before hashing or touching Postgres.
     if (!/^ctok_[0-9a-hjkmnp-tv-z]{39}$/i.test(token)) return null;
     const tokenHash = await sha256Hex(token);
-    const [row] = await db.select().from(cacheNodeBootstrapTokens)
-      .where(eq(cacheNodeBootstrapTokens.tokenHash, tokenHash)).limit(1);
-    if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
-    return {
-      orgId: await getAdminOrgId(),
-      apiKeyId: `bootstrap-cache:${row.id}`,
-      role: 'cache',
-      scopes: ['cache:*'],
-      cacheNodeId: row.nodeId,
-    };
+    return withAuthSlot(lane, async () => {
+      const [row] = await db.select().from(cacheNodeBootstrapTokens)
+        .where(eq(cacheNodeBootstrapTokens.tokenHash, tokenHash)).limit(1);
+      if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
+      return {
+        orgId: await getAdminOrgId(),
+        apiKeyId: `bootstrap-cache:${row.id}`,
+        role: 'cache',
+        scopes: ['cache:*'],
+        cacheNodeId: row.nodeId,
+      } as AuthCtx;
+    });
   }
   if (ctEq(token, ADMIN_TOKEN)) {
-    return { orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' };
+    return { orgId: await adminOrgIdIn(lane), apiKeyId: null, role: 'admin' };
   }
   // Token shape: `pt_live_<base32-public>_<base32-secret>`. Prefix is the
   // public part — split on the SECOND underscore to handle variable widths.
@@ -354,11 +376,11 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // still runs on every request, so a hit is a full credential check. See
     // authCache.ts note 1. Revocation evicts this key directly, so the TTL only
     // ever covers a change made by a DIFFERENT process.
-    const key = await cached(authCacheKey.apiKey(prefix), async () => {
+    const key = await cached(authCacheKey.apiKey(prefix), underSlot(lane, async () => {
       const [row] = await db.select().from(apiKeys)
         .where(and(eq(apiKeys.prefix, prefix), isNull(apiKeys.revokedAt))).limit(1);
       return row ?? null;
-    });
+    }));
     if (!key) return null;
     const hash = await sha256Hex(token);
     if (!ctEq(hash, key.hash)) return null;
@@ -370,13 +392,13 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // usable indefinitely; the optional orgRole below then failed open.
     let orgRole: AuthCtx['orgRole'];
     if (key.userId) {
-      const m = await cached(authCacheKey.member(key.orgId, key.userId), async () => {
+      const m = await cached(authCacheKey.member(key.orgId, key.userId), underSlot(lane, async () => {
         const [row] = await db.select().from(bauthMember).where(and(
           eq(bauthMember.organizationId, key.orgId!),
           eq(bauthMember.userId, key.userId!),
         )).limit(1);
         return row ?? null;
-      });
+      }));
       if (!m) return null;
       orgRole = m.role as AuthCtx['orgRole'];
     }

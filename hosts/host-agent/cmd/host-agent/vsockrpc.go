@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -521,9 +522,31 @@ func relayWriteFileUploadFrame(conn net.Conn, frame []byte, request writeFileUpl
 	if err := writeAll(conn, frame); err != nil {
 		return nil, fmt.Errorf("write guest header: %w", err)
 	}
-	if copied, err := io.CopyN(conn, body, request.Size); err != nil {
-		return nil, fmt.Errorf("copy write_file payload (%d/%d): %w", copied, request.Size, err)
+	copied, copyErr := io.CopyN(conn, body, request.Size)
+	if copyErr == nil {
+		return readWriteFileUploadReply(conn)
 	}
+	// A guest can reject the destination and close before our payload write.
+	// Its queued refusal is more useful than EPIPE, but cannot turn an unsent
+	// payload into success. Body-read failures still return immediately.
+	var writeErr *net.OpError
+	if errors.As(copyErr, &writeErr) && writeErr.Op == "write" &&
+		(errors.Is(copyErr, syscall.EPIPE) || errors.Is(copyErr, syscall.ECONNRESET)) {
+		reply, err := readWriteFileUploadReply(conn)
+		ack := struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}{OK: true} // Missing/null ok must not rescue a failed upload.
+		if err == nil && json.Unmarshal(reply[4:], &ack) == nil && !ack.OK && ack.Error != "" {
+			return reply, nil
+		}
+	}
+	return nil, fmt.Errorf("copy write_file payload (%d/%d): %w", copied, request.Size, copyErr)
+}
+
+// Uses the connection's existing deadline and the same bounded frame on both
+// the successful upload and early-refusal paths.
+func readWriteFileUploadReply(conn net.Conn) ([]byte, error) {
 	var replyPrefix [4]byte
 	if _, err := io.ReadFull(conn, replyPrefix[:]); err != nil {
 		return nil, fmt.Errorf("read guest acknowledgement length: %w", err)

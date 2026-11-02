@@ -77,7 +77,7 @@ func TestVolLogChangesFromARealImage(t *testing.T) {
 	must(err)
 
 	fs, f = open(false)
-	baseOps, err := volimg.FullIndex(fs, volimg.VidOf("vc_01M3WFYCJCNZN6Z7P83HT1FEPW"))
+	baseOps, err := volimg.FullIndex(context.Background(), fs, volimg.VidOf("vc_01M3WFYCJCNZN6Z7P83HT1FEPW"))
 	must(err)
 	fs.Kill()
 	f.Close()

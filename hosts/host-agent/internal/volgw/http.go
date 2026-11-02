@@ -139,6 +139,7 @@ func (v *GrantVerifier) Verify(token string) (GrantClaims, error) {
 // grant for exactly the org and volume it names.
 //
 //	GET  ls|stat|read ?commit&image&index&size&path[&recursive&limit&cursor]
+//	GET  health                      Health (the volume's lock and upload plans)
 //	GET  diff ?from&fromImage&fromIndex&fromSize&to&toImage&toIndex&toSize[&path&limit&cursor]
 //	PUT  write?base&baseImage&baseIndex&baseSize&commitId&path&overwrite&mode
 //	POST mutate                      MutateReq
@@ -282,6 +283,14 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	case r.Method == http.MethodGet && rest == "health":
+		// The volume's lock and its upload plans here, for GET
+		// /v1/volumes/:v/health. Takes no lock: a stuck volume still answers.
+		if org, vol, err = g.authorize(r, org, vol, "read"); err != nil {
+			break
+		}
+		writeJSON(w, 200, g.Health(org, vol))
+		return
 	case r.Method == http.MethodGet && rest == "diff":
 		if org, vol, err = g.authorize(r, org, vol, "read"); err != nil {
 			break

@@ -50,7 +50,7 @@ import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBac
 import { reapArchiveTarballs } from '../archiveTarballReap';
 import { reapArchivedBackups } from '../storageReclaim';
 import { proveBackupObject } from '../s3';
-import { POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
+import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
 // billing.trial_credit_usd) plus the egress, template build and snapshot
@@ -67,7 +67,7 @@ function notOperatorKey(key: string): string {
 // The event types of the egress, template build, snapshot and inference
 // meters: priced at the rate each settlement stamped, so the P&L sums them as
 // they are. Inference was missing: its revenue never reached the P&L.
-const meterEventTypes = () => sql.raw(`'sandbox.egress','template.build','sandbox.snapshot','inference.tokens'`);
+const meterEventTypes = () => sql.raw(`'sandbox.egress','sandbox.residential_proxy','template.build','sandbox.snapshot','inference.tokens'`);
 
 // How long an admin analytics aggregate stays servable. These endpoints read
 // billing_events (999 MB on prod, 72% of the database) and audit_events, and
@@ -75,6 +75,9 @@ const meterEventTypes = () => sql.raw(`'sandbox.egress','template.build','sandbo
 // old is correct for every decision anyone makes from this panel, and the
 // alternative is recomputing a multi-hundred-thousand-row aggregate per poll.
 const ANALYTICS_TTL_MS = 60_000;
+// Display-only fleet counts/history may lag by ten seconds. Live host health,
+// placement limits and regional authentication are always evaluated per request.
+const CAPACITY_HISTORY_TTL_MS = 10_000;
 
 // Upper bound on rows a pagination total is allowed to touch.
 //
@@ -184,6 +187,25 @@ const HOST_COMMAND_COLS = Object.values(getTableColumns(hostCommands))
 const HOST_COMMAND_LIST_COLS   = HOST_COMMAND_COLS.join(', ');
 const HOST_COMMAND_LIST_COLS_C = HOST_COMMAND_COLS.map((n) => `c.${n}`).join(', ');
 
+// templates.build_spec is NOT served by the list endpoints; its stored size is.
+//
+// Measured on prod (2026-10-26): overview.json had grown to 4.88 MB, 3.51 MB of
+// it the 50-row templates list, and answered in 2.5-10 s while the panel polls
+// it every 5000 ms. Nearly all of it was build_spec: image-builder templates
+// that inline copied files into their steps carry ~790 KB of spec each.
+// `buildSpec` appears ZERO times in apps/web/app/admin/admin-app.tsx — the
+// panel never rendered a byte of it.
+//
+// pg_column_size() is the stored (possibly compressed, TOASTed) size and is
+// read from the TOAST pointer, so the summary costs no detoast; a step count
+// would have to decompress every spec on every poll, which is the work this
+// removes. An operator who needs the full spec reads
+// GET /internal/admin/templates/:id/build-spec.json, which is not polled.
+//
+// Kept a plain string and wrapped in sql.raw() at the call sites for the same
+// reason as SANDBOX_LIST_COLS.
+export const TEMPLATE_SPEC_SUMMARY = 'pg_column_size(build_spec) AS build_spec_bytes';
+
 /**
  * One page of rows, plus an EXACT `has_more`.
  *
@@ -288,6 +310,36 @@ const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:_.\-]{1,200}$/;
 // One heap walk at a time per colour: two concurrent walks double an
 // event-loop pause that is already the expensive part of this endpoint.
 let heapSnapshotInFlight = false;
+let cpuProfileInFlight = false;
+
+type ProfileFrame = { name?: string; sourceURL?: string; line?: number };
+type ProfileTraces = { traces?: Array<{ frames?: ProfileFrame[] }> };
+
+/** JSC's raw traces (one per sample, leaf frame first) ranked three ways:
+ *  `self` by leaf frame, `ours` by the innermost frame in this repository's
+ *  source (what our code was doing, whatever it had called into), `stacks` by
+ *  the innermost six frames. The raw form is megabytes for a 30 s window. */
+export function summarizeCpuProfile(raw: unknown, top = 40) {
+  const traces = (raw as ProfileTraces)?.traces ?? [];
+  const where = (f: ProfileFrame) => {
+    const url = f.sourceURL ?? '';
+    const i = url.lastIndexOf('/src/');
+    const file = url ? (i >= 0 ? url.slice(i + 1) : url.split('/').slice(-2).join('/')) : 'native';
+    return `${f.name || '(anonymous)'} ${file}${url && f.line != null && f.line < 4294967295 ? `:${f.line}` : ''}`;
+  };
+  const self = new Map<string, number>(), ours = new Map<string, number>(), stacks = new Map<string, number>();
+  const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
+  for (const t of traces) {
+    const frames = t.frames ?? [];
+    if (!frames.length) { bump(self, '(idle)'); continue; }
+    bump(self, where(frames[0]));
+    const own = frames.find((f) => (f.sourceURL ?? '').includes('/src/') && !(f.sourceURL ?? '').includes('node_modules'));
+    bump(ours, own ? where(own) : '(no frame of ours)');
+    bump(stacks, frames.slice(0, 6).map(where).join(' < '));
+  }
+  const rank = (m: Map<string, number>) => [...m].sort((a, b) => b[1] - a[1]).slice(0, top).map(([frame, samples]) => ({ samples, frame }));
+  return { samples: traces.length, self: rank(self), ours: rank(ours), stacks: rank(stacks) };
+}
 
 export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -389,17 +441,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
     const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(base_image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
-    // Excludes build_logs (multi-KB blob, list view doesn't render it).
+    // Excludes build_logs and build_spec (see TEMPLATE_SPEC_SUMMARY).
     const { rows, hasMore } = await pageRows(
       sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
                  default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
-                 image, entrypoint, ready_cmd, build_spec, created_at
+                 image, entrypoint, ready_cmd, ${sql.raw(TEMPLATE_SPEC_SUMMARY)}, created_at
             FROM templates WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
     const { total, exact } = await boundedCount(
       q ? null : sql`SELECT 1 FROM templates`,
       offset + rows.length + (hasMore ? 1 : 0),
     );
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
+  })
+
+  // One template's full build_spec — the list endpoints serve only its size.
+  .get('/templates/:id/build-spec.json', async (c) => {
+    const id = c.req.param('id');
+    const [row] = await db.execute(sql`SELECT id, build_spec FROM templates WHERE id = ${id}`) as any[];
+    if (!row) return c.json({ error: 'template not found' }, 404);
+    return c.json({ id: row.id, buildSpec: row.build_spec ?? null });
   })
 
   .get('/audit.json', async (c) => {
@@ -421,6 +481,40 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       offset + rows.length + (hasMore ? 1 : 0),
     );
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
+  })
+
+  // GET /internal/admin/cpu-profile?ms=&interval_us= — what is burning THIS
+  // colour's JS thread right now. JavaScriptCore's sampling profiler runs over
+  // the whole thread while the request sleeps for `ms` (1-30 s), so every
+  // request, sweep and timer in that window is sampled. perf cannot answer
+  // this: on prod 2026-10-30 the main thread sat at 99.9% CPU with 84% of its
+  // samples in anonymous JIT code, and the create transaction's round trips
+  // queued behind it (in-transaction phase p90s 80-180 ms against a 14 ms
+  // database round trip). Unlike /heap-snapshot it does not stop the loop;
+  // the sampler costs a few percent while it runs. One at a time.
+  .get('/cpu-profile', async (c) => {
+    if (cpuProfileInFlight) {
+      return c.json({ error: 'a CPU profile is already running on this colour', code: 'conflict' }, 409);
+    }
+    const ms = Math.min(Math.max(parseInt(c.req.query('ms') ?? '5000') || 5000, 1000), 30_000);
+    const intervalUs = Math.min(Math.max(parseInt(c.req.query('interval_us') ?? '1000') || 1000, 100), 10_000);
+    cpuProfileInFlight = true;
+    try {
+      const { profile } = await import('bun:jsc');
+      const p = await profile(() => Bun.sleep(ms), intervalUs);
+      return c.json({ pid: process.pid, ms, interval_us: intervalUs, ...summarizeCpuProfile(p.stackTraces as unknown) });
+    } finally {
+      cpuProfileInFlight = false;
+    }
+  })
+
+  // GET /internal/admin/create-timing?org=&since=&limit= — the [create-timing]
+  // lines of this colour's recent cold creates, newest first (createTimingLog.ts).
+  .get('/create-timing', async (c) => {
+    const { recentCreateTimings, CREATE_TIMING_KEEP } = await import('../createTimingLog');
+    const limit = parseInt(c.req.query('limit') ?? '500') || 500;
+    const rows = recentCreateTimings({ orgId: c.req.query('org') || undefined, since: c.req.query('since') || undefined, limit });
+    return c.json({ pid: process.pid, keep: CREATE_TIMING_KEEP, rows });
   })
 
   .get('/commands.json', async (c) => {
@@ -514,10 +608,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const orgId = c.req.param('id');
     const [org] = (await db.execute(sql`
-      SELECT id, name, COALESCE(metadata->>'internal', '') = 'true' AS internal
+      SELECT id, name, COALESCE(metadata->>'internal', '') = 'true' AS internal,
+             COALESCE(metadata->>'postpaid', '') = 'true' AS postpaid
         FROM bauth_organization WHERE id = ${orgId} LIMIT 1
     `)) as any[];
     if (!org) return c.json({ error: 'org not found', org_id: orgId }, 404);
+    const postpaid = org.postpaid === true;
     const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50'), 1), 500);
     const [acct, ledger, enforcedForOrg] = await Promise.all([
       getAccount(orgId),
@@ -527,14 +623,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const graceMinutes = cfgNumber(K.NEGATIVE_GRACE_MINUTES);
     const negSince = acct.negativeSince ? new Date(acct.negativeSince) : null;
     return c.json({
-      org: { id: org.id, name: org.name ?? null, internal: org.internal === true },
+      org: { id: org.id, name: org.name ?? null, internal: org.internal === true, postpaid },
       balance_micros: acct.balanceMicros,
       balance_usd: acct.balanceMicros / 1_000_000,
       negative_since: negSince ? negSince.toISOString() : null,
       negative_for_seconds: negSince ? Math.floor((Date.now() - negSince.getTime()) / 1000) : null,
       // When the reaper would STOP (never delete) this org's running sandboxes.
+      // Never, for a postpaid org: its negative balance is money owed.
       grace_minutes: graceMinutes,
-      grace_deadline: negSince ? new Date(negSince.getTime() + graceMinutes * 60_000).toISOString() : null,
+      grace_deadline: negSince && !postpaid ? new Date(negSince.getTime() + graceMinutes * 60_000).toISOString() : null,
       enforcement: {
         flag_on: cfgBool(K.BILLING_ENFORCED),
         live_for_org: enforcedForOrg,   // flag AND allowlist scope AND not internal
@@ -911,6 +1008,22 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // Work Platinum does and absorbs, per org (internalCosts.ts): derivations,
+  // merges, node-share replicas, boots, their failures and retries, and the
+  // block sweep. Never billed. Heaviest first, so a runaway (a derivation
+  // re-enqueued every 45 s for hours) is the first row.
+  //   ?days=1..30 (default 7)  ?org_id=<org>  ?limit=1..1000 (default 200)
+  .get('/billing/internal-costs', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const days = Math.min(30, Math.max(1, Math.trunc(Number(c.req.query('days') ?? 7)) || 7));
+    const limit = Math.min(1000, Math.max(1, Math.trunc(Number(c.req.query('limit') ?? 200)) || 200));
+    const orgId = c.req.query('org_id') || undefined;
+    const sinceDay = new Date(Date.now() - (days - 1) * 86_400_000).toISOString().slice(0, 10);
+    const { listInternalCosts } = await import('../internalCosts');
+    return c.json({ since_day: sinceDay, billed: false, rows: await listInternalCosts({ sinceDay, orgId, limit }) });
+  })
+
   .get('/billing/blast-radius', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
@@ -930,6 +1043,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const eligible = sql`
       o.id <> 'org_pool_warm_internal'
       AND COALESCE(o.metadata->>'internal', '') <> 'true'
+      AND COALESCE(o.metadata->>'postpaid', '') <> 'true'
       AND NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = o.id)
       ${scoped ? sql`AND o.id = ANY(${'{' + allow.join(',') + '}'}::text[])` : sql``}`;
     const from = sql`
@@ -1400,34 +1514,35 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE h.state != 'lost'
          ORDER BY h.ram_allocated_mb::float / NULLIF(h.ram_total_mb, 0) DESC NULLS LAST
       `),
-      db.execute(sql`
+      cachedAnalytics('admin:capacity:states', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
         SELECT state, count(*)::int AS n
           FROM sandboxes
          WHERE deleted_at IS NULL
            AND org_id != 'org_pool_warm_internal'
          GROUP BY state
-      `),
+      `)),
       // No-capacity rejections in the last hour — emitted by /v1/sandboxes
       // when the scheduler returns no placement.
-      db.execute(sql`
+      cachedAnalytics('admin:capacity:rejections', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
         SELECT created_at, org_id, resource_id, ip,
-               metadata->'excluded_hosts' AS excluded_hosts
+               metadata->'excluded_hosts' AS excluded_hosts,
+               metadata->>'pool' AS pool, metadata->>'pool_fallback' AS pool_fallback
           FROM audit_events
          WHERE action = 'sandbox.create.no_capacity'
            AND created_at > NOW() - INTERVAL '1 hour'
          ORDER BY created_at DESC, id DESC
          LIMIT 51
-      `),
+      `)),
       // Hourly histogram of created sandboxes — last 24 h, includes the
       // current bucket. Excludes pool VMs (which would dwarf real activity).
-      db.execute(sql`
+      cachedAnalytics('admin:capacity:hourly', CAPACITY_HISTORY_TTL_MS, () => db.execute(sql`
         SELECT date_trunc('hour', created_at) AS hour, count(*)::int AS n
           FROM sandboxes
          WHERE org_id != 'org_pool_warm_internal'
            AND created_at > NOW() - INTERVAL '24 hours'
          GROUP BY 1
          ORDER BY 1
-      `),
+      `)),
       // Warm-pool fill rate.
       db.execute(sql`
         SELECT count(*)::int AS n
@@ -1468,7 +1583,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // signal that distinguishes "sold a lot of tickets" (cpu_pct above) from
     // "passengers are actually flying". Without it, the recommendation logic
     // below can't fire on real-CPU saturation, only on declared-vCPU.
-    const realCpuVals = hosts.map(h => h.cpu_used_pct).filter(v => typeof v === 'number');
+    //
+    // General-pool hosts only. A dedicated pool's host runs one tenant at its
+    // own limits (the `fast` host sits at ~95% CPU from VULCAN's CI runners all
+    // day) and says nothing about room for anyone else; its own bars still
+    // show it under the pool's tab.
+    const fleetHosts = hosts.filter(h => !h.pool || h.pool === GENERAL_POOL);
+    const realCpuVals = fleetHosts.map(h => h.cpu_used_pct).filter(v => typeof v === 'number');
     const cpu_used_pct_avg = realCpuVals.length
       ? Math.round(realCpuVals.reduce((a, v) => a + v, 0) / realCpuVals.length)
       : null;
@@ -1479,7 +1600,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is already unplaceable. Both thresholds ride along so the UI can colour
     // against the live knob instead of a hardcoded copy that drifts the first
     // time an operator retunes it.
-    const realMemVals = hosts.map(h => h.mem_used_pct).filter(v => typeof v === 'number');
+    const realMemVals = fleetHosts.map(h => h.mem_used_pct).filter(v => typeof v === 'number');
     const mem_used_pct_avg = realMemVals.length
       ? Math.round(realMemVals.reduce((a, v) => a + v, 0) / realMemVals.length)
       : null;
@@ -1508,6 +1629,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // current. Empty (older CP) → the UI falls back to sourceVersion.
       hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '')
         .split(',').map((x) => x.trim()).filter(Boolean),
+      stats,
       cluster: {
         hosts_total:        hosts.length,
         hosts_ready,
@@ -1757,7 +1879,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Cluster overview — one fetch returns everything the dashboard needs.
   // Sandbox list excludes warm-pool VMs (they're not actionable from the panel).
   // Cluster-wide stats DO include pool VMs so the dashboard tiles tell the truth.
+  // ?view=hosts or templates reads only that panel's data; the default retains
+  // the full response for older clients. Templates are a global catalogue.
   .get('/overview.json', async (c) => {
+    const view = c.req.query('view');
+    const hostsOnly = view === 'hosts';
+    const templatesOnly = view === 'templates';
+    const full = !hostsOnly && !templatesOnly;
     const [hostRows, sbxRows, statsRows, tplRows, cmdRows, peers] = await Promise.all([
       // Hide lost hosts (no heartbeat for >5 min, marked by the reconciler)
       // that own nothing: the dashboard should show the live cluster, not
@@ -1774,37 +1902,38 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // recently sorted first and the row order ping-ponged in the
       // dashboard every poll. last_heartbeat freshness is still visible
       // in each row's hb_age field; row position now stays put.
-      (c.req.query('include_lost') === 'true'
+      templatesOnly ? Promise.resolve([]) : (c.req.query('include_lost') === 'true'
         ? db.execute(sql`SELECT * FROM hosts ORDER BY region, zone, id`)
         : db.execute(sql`SELECT * FROM hosts h
                           WHERE h.state != 'lost'
                              OR EXISTS (SELECT 1 FROM sandboxes s
                                          WHERE s.host_id = h.id AND s.deleted_at IS NULL)
                           ORDER BY region, zone, id`)),
-      db.execute(sql`
+      full ? db.execute(sql`
         SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes
          WHERE deleted_at IS NULL
            AND org_id != 'org_pool_warm_internal'
-         ORDER BY created_at DESC LIMIT 200`),
-      db.execute(sql`
+         ORDER BY created_at DESC LIMIT 200`) : Promise.resolve([]),
+      full ? db.execute(sql`
         SELECT state, count(*)::int AS n FROM sandboxes
          WHERE deleted_at IS NULL
-         GROUP BY state`),
+         GROUP BY state`) : Promise.resolve([]),
       // Exclude build_logs — multi-KB blob each, ~60 KiB total wasted on a
       // 50-row list view that doesn't render it. /v1/templates does the same.
-      db.execute(sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
+      // build_spec is replaced by its stored size; see TEMPLATE_SPEC_SUMMARY.
+      hostsOnly ? Promise.resolve([]) : db.execute(sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
                             default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
-                            image, entrypoint, ready_cmd, build_spec, created_at
+                            image, entrypoint, ready_cmd, ${sql.raw(TEMPLATE_SPEC_SUMMARY)}, created_at
                        FROM templates ORDER BY created_at DESC LIMIT 50`),
       // Excludes payload + result — tenant env and build logs, never rendered.
       // See HOST_COMMAND_COLS.
-      db.execute(sql`SELECT ${sql.raw(HOST_COMMAND_LIST_COLS)} FROM host_commands ORDER BY created_at DESC LIMIT 50`),
-      wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
+      full ? db.execute(sql`SELECT ${sql.raw(HOST_COMMAND_LIST_COLS)} FROM host_commands ORDER BY created_at DESC LIMIT 50`) : Promise.resolve([]),
+      !templatesOnly && wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
         ? fanOut(c, pickRegionalOverview) : Promise.resolve([]),
     ]);
     const stats: Record<string, number> = {};
     for (const r of statsRows as any[]) stats[r.state] = r.n;
-    return c.json(mergeRegionalOverview({
+    const overview = mergeRegionalOverview({
       hosts:     camelizeAll(hostRows as any[]).map(h => ({
         ...h,
         publicRegion: publicRegionForDatacenter(h.region),
@@ -1833,7 +1962,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '')
         .split(',').map((x) => x.trim()).filter(Boolean),
       now: new Date().toISOString(),
-    }, peers));
+    }, peers);
+    // A peer on the previous revision may return the full response to a view.
+    if (!full) {
+      overview.sandboxes = [];
+      overview.commands = [];
+      overview.stats = {};
+      if (hostsOnly) overview.templates = [];
+    }
+    return c.json(overview);
   })
 
   // Operator catalogue includes quarantined regions. Customer availability is
@@ -1950,6 +2087,40 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await auditRaw({
       orgId: id, apiKeyId: auth?.apiKeyId ?? null,
       action: 'org.internal_set', resourceType: 'org', resourceId: id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ ok: true, org: camelize(row) });
+  })
+
+  // Mark an org POSTPAID: it is billed like any customer (every meter debits its
+  // balance), but a negative balance is money it owes rather than a reason to
+  // refuse or stop it — see billingGate.ts. For a customer on an arrangement,
+  // never for self-serve signups, which stay prepaid and stop at $0. Stored in
+  // bauth_organization.metadata.postpaid (jsonb merge, beside internal).
+  //   POST /internal/admin/orgs/:id/postpaid  {"enabled": true|false}
+  .post('/orgs/:id/postpaid', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const id = c.req.param('id');
+    let body: any;
+    try { body = await c.req.json(); }
+    catch { return c.json({ error: 'invalid JSON body' }, 400); }
+    if (typeof body?.enabled !== 'boolean') {
+      return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
+    }
+    const r = await db.execute(sql`
+      UPDATE bauth_organization
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('postpaid', ${body.enabled}::boolean)
+       WHERE id = ${id}
+   RETURNING id, name,
+             COALESCE((metadata->>'postpaid')::boolean, false) AS postpaid
+    `);
+    const row = (r as any[])[0];
+    if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
+    await auditRaw({
+      orgId: id, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'org.postpaid_set', resourceType: 'org', resourceId: id,
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
@@ -2298,30 +2469,53 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // GET every key with its effective value, default, source (db|default), bounds.
   .get('/config.json', (c) => c.json({ config: effectiveConfig() }))
 
-  // POST /internal/admin/vol/gc/run  {org_id?, retention?, dry_run?, now_ms?}
+  // POST /internal/admin/vol/gc/run  {org_id?, retention?, dry_run?, now_ms?, wait?}
   // Volumes v1 GC on demand: the retention pass (hourly on the region leader)
   // then the block sweep (daily) for one org, or every org under the sweep
-  // lease. now_ms runs this pass at another clock (a rig proving the 48 h
+  // lease. A big org's sweep takes minutes, so this answers 202 with a run id
+  // at once; poll GET /vol/gc/run/:id (state running|done|failed, the sweeps
+  // when done, shards_done while one org runs). 409 while another sweep holds
+  // the lease. wait: true holds the request for the result (200), as before.
+  // now_ms runs this pass at another clock (a rig proving the 48 h
   // trash cycle); the sweep still keeps anything an active intent or the live
-  // set holds, so it can only reclaim what is unreachable.
+  // set holds, so it can only reclaim what is unreachable. One org at now_ms
+  // records no progress, bill or reach (gc.ts sweepOrgHoldingLease).
   .post('/vol/gc/run', async (c) => {
     const body = z.object({
       org_id: z.string().min(1).max(128).optional(), retention: z.boolean().default(true),
-      dry_run: z.boolean().default(false), now_ms: z.number().int().positive().optional(),
+      dry_run: z.boolean().default(false), now_ms: z.number().int().positive().optional(), wait: z.boolean().default(false),
     }).safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
-    const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs } = body.data;
+    const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs, wait } = body.data;
     const gc = await import('../vol/gc');
-    const retained = retention && !dryRun ? await gc.runRetention(nowMs ?? Date.now()) : null;
-    const sweeps = orgId ? [await gc.sweepOrg(orgId, { dryRun, now: nowMs })] : await gc.runBlockSweep({ dryRun });
+    // One org: under the sweep lease, never beside the real run (gc.ts acquireOrgSweep).
+    const run = await gc.startAdminGc({ org: orgId, retention, dryRun, now: nowMs });
+    if (!run) return c.json({ error: 'block sweep running: try again when it ends', code: 'conflict' }, 409);
     const auth = c.get('auth');
     await auditRaw({
       orgId: orgId ?? null, apiKeyId: auth?.apiKeyId ?? null,
       action: 'volume.gc.run', resourceType: 'volume', resourceId: orgId ?? '*',
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { dry_run: dryRun, retention, now_ms: nowMs ?? null, actor_role: auth?.role ?? 'unknown' },
+      metadata: { dry_run: dryRun, retention, now_ms: nowMs ?? null, run_id: run.id, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
-    return c.json({ retention: retained, sweeps });
+    if (wait) {
+      for (;;) {
+        const st = await gc.adminGcStatus(run.id);
+        if (st && st.state !== 'running') {
+          if (st.state === 'failed') return c.json({ error: st.error ?? 'failed', code: 'internal', run_id: run.id }, 500);
+          return c.json({ retention: st.retained ?? null, sweeps: st.sweeps ?? [] });
+        }
+        await Bun.sleep(500);
+      }
+    }
+    return c.json({ run_id: run.id, state: 'running', status_url: `/internal/admin/vol/gc/run/${run.id}` }, 202);
+  })
+
+  // GET /internal/admin/vol/gc/run/:id: a gc/run's state, result and progress.
+  .get('/vol/gc/run/:id', async (c) => {
+    const st = await (await import('../vol/gc')).adminGcStatus(c.req.param('id'));
+    if (!st) return c.json({ error: 'run not found', code: 'not_found' }, 404);
+    return c.json(st, st.state === 'running' ? 202 : 200);
   })
 
   // POST /internal/admin/vol/storage {volumes, org_id?, sweep?}
@@ -2341,7 +2535,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const orgId = body.data.org_id ?? auth?.orgId;
     if (!orgId) return c.json({ error: 'org_id required', code: 'bad_request' }, 400);
     const { resolveVolume, volumeFormat } = await import('../vol/service');
-    const sweep = body.data.sweep ? await (await import('../vol/gc')).sweepOrg(orgId) : null;
+    const sweep = body.data.sweep ? await (await import('../vol/gc')).sweepOrgHoldingLease(orgId) : null;
+    if (body.data.sweep && !sweep) return c.json({ error: 'block sweep running: try again when it ends', code: 'conflict' }, 409);
     const out: Array<Record<string, unknown>> = [];
     for (const name of body.data.volumes) {
       const v = await resolveVolume(orgId, name);
@@ -2523,6 +2718,35 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id: c.req.param('id'), guest_caps: null });
   })
 
+  // GET /internal/admin/vol/volumes/:id/merge-queue: where a volume's writes
+  // are stuck. API writes and mount commits queue behind the merge FIFO, and a
+  // detach waits for its final commit's merge: this names the job at the
+  // FIFO's head, its failures and backoff, the command and host running it,
+  // the open intents and the mounts in a transition (vol/commits.ts).
+  .get('/vol/volumes/:id/merge-queue', async (c) => {
+    const { mergeQueueReport } = await import('../vol/commits');
+    const r = await mergeQueueReport(c.req.param('id'));
+    if (!r) return c.json({ error: 'no such volume', code: 'not_found' }, 404);
+    return c.json(r);
+  })
+
+  // POST /internal/admin/vol/volumes/:id/merge-queue/kick: lift the backoff
+  // of every pending merge job and dispatch the next batch now. Attempts and
+  // failures are kept, so a job at fault still parks; a running batch is left
+  // to end (or time out) on its own.
+  .post('/vol/volumes/:id/merge-queue/kick', async (c) => {
+    const { kickMergeQueue } = await import('../vol/commits');
+    const res = await kickMergeQueue(c.req.param('id'));
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'volume.merge.kick', resourceType: 'volume', resourceId: c.req.param('id'),
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { actor_role: auth?.role ?? 'unknown', lifted: res.lifted, command_id: res.commandId },
+    }, { sync: true });
+    return c.json({ volume_id: c.req.param('id'), lifted: res.lifted, command_id: res.commandId });
+  })
+
   // POST /internal/admin/vol/merge-jobs/:id/retry: requeue a merge job the
   // FIFO parked as failed (aec_vol_merge_failed). Its attempts start over and
   // it keeps its place (seq): it merges ahead of the jobs still pending, onto
@@ -2535,6 +2759,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (res === 'superseded') {
       return c.json({ error: 'the writing mount already committed these changes again; retrying would re-apply stale data', code: 'conflict' }, 409);
     }
+    if (res === 'exclusive') {
+      return c.json({ error: 'the volume is mounted exclusively; its one writer only fast-forwards the head, so a merge cannot land until that mount ends', code: 'volume_in_use' }, 409);
+    }
+    if (res === 'purged') {
+      return c.json({ error: 'a commit its merge reads (the side commit, its base or the commit its mount was given) was already purged or is gone; the merge cannot run. Abandon it (POST .../abandon)', code: 'conflict' }, 409);
+    }
     const auth = c.get('auth');
     await auditRaw({
       orgId: null, apiKeyId: auth?.apiKeyId ?? null,
@@ -2543,6 +2773,32 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: { actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
     return c.json({ id: c.req.param('id'), state: 'pending' });
+  })
+
+  // POST /internal/admin/vol/merge-jobs/:id/abandon  {"reason": "..."}: give
+  // up a parked merge job that will never land (one that fails the same way
+  // on every retry). It is marked superseded: it stops paging, stops blocking
+  // an exclusive mount of its volume, and can no longer be retried. Its side
+  // commit stays pinned for ROW_EOL_DAYS more; restore, fork or tag it in that
+  // time to keep its data.
+  .post('/vol/merge-jobs/:id/abandon', async (c) => {
+    const body = await c.req.json().catch(() => ({})) as { reason?: unknown };
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+    if (!reason) return c.json({ error: 'reason is required', code: 'bad_request' }, 400);
+    const { abandonFailedMergeJob } = await import('../vol/commits');
+    const { ROW_EOL_DAYS } = await import('../vol/gc');
+    const res = await abandonFailedMergeJob(c.req.param('id'), reason);
+    if (res === 'not_found') return c.json({ error: 'no failed merge job with that id', code: 'not_found' }, 404);
+    if (res === 'superseded') return c.json({ error: 'the job is already superseded', code: 'conflict' }, 409);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'volume.merge.abandon', resourceType: 'volume', resourceId: res.volumeId,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { actor_role: auth?.role ?? 'unknown', job_id: c.req.param('id'), side_commit_id: res.sideCommitId, reason },
+    }, { sync: true });
+    return c.json({ id: c.req.param('id'), state: 'abandoned', volume_id: res.volumeId, side_commit_id: res.sideCommitId,
+      note: `the side commit stays pinned for ${ROW_EOL_DAYS} days; restore, fork or tag it to keep its data` });
   })
 
   // PUT /internal/admin/config/:key  {"value": <number|boolean|string>}

@@ -487,7 +487,7 @@ type volLogPage struct {
 func volGetDriveLog(ctx context.Context, mountID string, after int64) (volLogPage, error) {
 	var out volLogPage
 	p := volPath("mounts/%s/log", url.PathEscape(mountID)) + fmt.Sprintf("?after=%d&limit=%d", after, volLogPageSize)
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, volLogReadTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, http.MethodGet, cpURL+p, nil)
 	if err != nil {
@@ -499,14 +499,22 @@ func volGetDriveLog(ctx context.Context, mountID string, after int64) (volLogPag
 		return out, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if resp.StatusCode >= 300 {
 		return out, &httpStatusError{status: resp.StatusCode, body: string(b)}
+	}
+	if err != nil {
+		// A body cut off by the read's deadline is a read that timed out,
+		// not a malformed page.
+		return out, fmt.Errorf("read log page: %w", err)
 	}
 	return out, json.Unmarshal(b, &out)
 }
 
 const volLogPageSize = 500
+
+// volLogReadTimeout bounds one page read of the log (a variable for tests).
+var volLogReadTimeout = 15 * time.Second
 
 // volLogRunFor: a log-apply run starts no new round after this.
 const volLogRunFor = 30 * time.Second

@@ -44,12 +44,22 @@ function fakeClient(plan: unknown[]) {
   const client: any = (strings: any, ..._a: any[]) =>
     strings && Array.isArray(strings.raw) ? makeQuery() : { fragment: strings };
   client.unsafe = () => makeQuery();
-  client.begin = async (fn: any) => {
+  // begin(fn) / begin(options, fn). An Error plan entry is BEGIN failing, before
+  // the body; afterBody(err) is the session dying once the body has run, which
+  // is where a real drop inside the body or inside COMMIT surfaces. The body
+  // gets a callable client whose statements resolve and are recorded.
+  const statements: string[] = [];
+  const tx: any = (strings: any) => (statements.push(strings.raw.join('?')), Promise.resolve([]));
+  tx.unsafe = (text: string) => (statements.push(text), Promise.resolve([]));
+  client.begin = async (...a: any[]) => {
     calls.begins++;
     const next = plan.shift();
     if (next instanceof Error) throw next;
-    return fn({ tx: true });
+    const out = await a[a.length - 1](tx);
+    if (next && (next as any).afterBody) throw (next as any).afterBody;
+    return out;
   };
+  (calls as any).statements = statements;
   client.options = { parsers: {}, serializers: {} };
   client.end = () => Promise.resolve();
   return { client, calls };
@@ -318,10 +328,13 @@ describe('a dropped connection under a pure read', () => {
     }
   });
 
-  test('neither is a transaction, which can die inside COMMIT', async () => {
-    const { sql, calls } = wrap([closed(), undefined]);
-    expect((await rejection(sql.begin(async () => 'x'))).code).toBe('CONNECTION_CLOSED');
+  test('neither is a transaction that ran its body, which can die inside COMMIT', async () => {
+    const { sql, calls } = wrap([{ afterBody: closed() }, undefined]);
+    let bodies = 0;
+    const run = sql.begin(async (tx: any) => { bodies++; await tx.unsafe('update t set n = 1', []); return 'x'; });
+    expect((await rejection(run)).code).toBe('CONNECTION_CLOSED');
     expect(calls.begins).toBe(1);
+    expect(bodies).toBe(1);
   });
 
   test('reads with side effects are not pure', () => {
@@ -333,4 +346,84 @@ describe('a dropped connection under a pure read', () => {
       expect(isPureRead(t)).toBe(false);
     }
   });
+
+  test('a transaction whose BEGIN died never ran its body, so it is re-run', async () => {
+    const { sql, calls } = wrap([closed(), undefined]);
+    let bodies = 0;
+    expect(await quiet(() => sql.begin(async () => { bodies++; return 'x'; }))).toBe('x');
+    expect(calls.begins).toBe(2);
+    expect(bodies).toBe(1);
+  });
+});
+
+// Prod 2026-10-31: GET /v1/sandboxes?paginated=true reads its page and count in
+// one drizzle read-only transaction, and every drop there was a customer 503.
+describe('a dropped connection under a READ ONLY transaction', () => {
+  const closed = () => Object.assign(new Error('write CONNECTION_CLOSED eu-central-1.pg.psdb.cloud:5432'), { code: 'CONNECTION_CLOSED' });
+  const quiet = async (f: () => any): Promise<any> => {
+    const warn = console.warn; console.warn = () => {};
+    try { return await f(); } finally { console.warn = warn; }
+  };
+  // Exactly what drizzle's setTransaction sends for { isolationLevel, accessMode }.
+  const SET_RO = 'set transaction isolation level repeatable read read only';
+
+  test("drizzle's read-only transaction is re-run as a whole", async () => {
+    const { sql, calls } = wrap([{ afterBody: closed() }, undefined]);
+    let bodies = 0;
+    const out = await quiet(() => sql.begin(async (tx: any) => {
+      bodies++;
+      await tx.unsafe(SET_RO, []);
+      await tx.unsafe('select "id" from "sandboxes" where "org_id" = $1', ['org_1']);
+      return 'page';
+    }));
+    expect(out).toBe('page');
+    expect(calls.begins).toBe(2);
+    expect(bodies).toBe(2);
+    expect(droppedReadRetryStats.recovered).toBeGreaterThan(0);
+  });
+
+  test("so is one declared in begin()'s options", async () => {
+    const { sql, calls } = wrap([{ afterBody: closed() }, undefined]);
+    expect(await quiet(() => sql.begin('isolation level repeatable read read only', async () => 'page'))).toBe('page');
+    expect(calls.begins).toBe(2);
+  });
+
+  test('a read-only SET that is not the first statement does not count', async () => {
+    const { sql, calls } = wrap([{ afterBody: closed() }, undefined]);
+    const run = sql.begin(async (tx: any) => {
+      await tx.unsafe('update t set n = 1', []);
+      await tx.unsafe('set transaction read only', []);
+      return 'x';
+    });
+    expect((await rejection(run)).code).toBe('CONNECTION_CLOSED');
+    expect(calls.begins).toBe(1);
+  });
+
+  test('a first statement that merely quotes "read only" does not count', async () => {
+    const { sql, calls } = wrap([{ afterBody: closed() }, undefined]);
+    const run = sql.begin(async (tx: any) => { await tx.unsafe("insert into notes values ('read only')", []); return 'x'; });
+    expect((await rejection(run)).code).toBe('CONNECTION_CLOSED');
+    expect(calls.begins).toBe(1);
+  });
+
+  test('a read-write SET first does not count either', async () => {
+    const { sql, calls } = wrap([{ afterBody: closed() }, undefined]);
+    const run = sql.begin(async (tx: any) => { await tx.unsafe('set transaction isolation level serializable', []); return 'x'; });
+    expect((await rejection(run)).code).toBe('CONNECTION_CLOSED');
+    expect(calls.begins).toBe(1);
+  });
+
+  test('it gives up after DROP_ATTEMPTS', async () => {
+    const { sql, calls } = wrap(Array.from({ length: DROP_ATTEMPTS + 1 }, () => ({ afterBody: closed() })));
+    const run = sql.begin('read only', async () => 'x');
+    expect((await rejection(run)).code).toBe('CONNECTION_CLOSED');
+    expect(calls.begins).toBe(DROP_ATTEMPTS);
+  });
+
+  test('the watch passes statements through untouched', async () => {
+    const { sql, calls } = wrap([undefined]);
+    await sql.begin(async (tx: any) => { await tx.unsafe(SET_RO, []); await tx`select ${1}`; });
+    expect((calls as any).statements).toEqual([SET_RO, 'select ?']);
+  });
+
 });

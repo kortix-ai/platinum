@@ -159,6 +159,19 @@ class NativeBankEvidenceTests(unittest.TestCase):
         self.assertEqual(result["observed_failures"], 1)
         self.assertEqual(result["passed"], result["defined"] - 1)
 
+    def test_clean_final_sweep_cannot_erase_an_explicit_per_case_cleanup_failure(self):
+        import benchmark_inventory
+        spec, recorded = bank_fixture()
+        recorded["results"][0]["cleanup"]["failure_categories"] = ["delete_failed"]
+        result = metrics.dynamic_case_evidence(spec, recorded, START, END)
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["cleanup_verified"])
+        self.assertEqual(result["passed"], result["defined"] - 1)
+        self.assertEqual(result["unproven"], 1)
+        self.assertEqual(result["failed"], 0)
+        _, passed, _, _ = benchmark_inventory._sets(spec, recorded, {"running_window": [START, END]})
+        self.assertEqual(passed, set())
+
 
 class NativeLoadEvidenceTests(unittest.TestCase):
     def evidence(self, spec, points, generators):

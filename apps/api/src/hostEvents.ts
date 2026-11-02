@@ -51,6 +51,7 @@ export type HostEventKind =
   | 'vm_disk_pressure'        // in-VM rootfs %used crossed the warning threshold (default 85)
   | 'vm_disk_freed'           // self-heal RPC ran inside the guest and freed N bytes
   | 'vm_disk_grown'           // a running sandbox's disk grew live (diskGrow.ts), or could not
+  | 'vm_resized_live'         // a running sandbox's cpu/ram changed in place (liveResize.ts), or a live resize failed
   | 'proxy_unreachable'       // CP cannot reach host's vsock-rpc proxy (:18048) → host excluded from scheduling
   | 'proxy_reachable'         // CP->host:18048 reachable again → host returns to scheduling
   | 'boot_retry'              // cold-boot failed-start (in-VM agent never came up) → retrying on a different host

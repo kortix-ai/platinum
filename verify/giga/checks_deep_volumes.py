@@ -46,17 +46,19 @@ class Vols:
         return name, b
 
     def cleanup(self):
-        for sid in list(self.ctx.sandboxes):
-            self.ctx.delete(sid)
+        with self.ctx.cleanup_phase():
+            for sid in list(self.ctx.sandboxes):
+                self.ctx.delete(sid)
         for v in self.names:
-            end = time.time() + 120
-            while time.time() < end:  # a deleted sandbox's mounts end a moment after it does
-                code, _, _ = self.ctx.req("DELETE", f"/v1/volumes/{v}?missing_ok=true", timeout=30)
-                if code in (204, 404):
-                    break
-                time.sleep(3)
-            else:
-                self.ctx.note(f"volume {v} could not be deleted (left behind)")
+            with self.ctx.cleanup_phase(timeout=150):
+                end = time.time() + 120
+                while time.time() < end:  # a deleted sandbox's mounts end a moment after it does
+                    code, _, _ = self.ctx.req("DELETE", f"/v1/volumes/{v}?missing_ok=true", timeout=30)
+                    if code in (204, 404):
+                        break
+                    time.sleep(3)
+                else:
+                    self.ctx.note(f"volume {v} could not be deleted (left behind)")
 
 
 def put(ctx, v, path, data, if_match=None, **q):

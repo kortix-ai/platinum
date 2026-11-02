@@ -1,0 +1,210 @@
+{
+  "schema_version": 1,
+  "scope": "First-draw failed benchmark/live experiments and ownership cleanup; no full live pass or performance qualification",
+  "abandoned_bootstrap": {
+    "run_id": 40187378520,
+    "url": "https://github.com/kortix-ai/platinum/actions/runs/40187378520",
+    "head_sha": "317e777d3a80a482e9a6707552d318b5d7b462d9",
+    "attempt": 1,
+    "conclusion": "failure",
+    "first_failure": "RuntimeError: unified cgroupv2 and native systemd required",
+    "native_measurement_windows_completed": 0,
+    "native_measurement_windows_required": 16,
+    "no_retry_or_rescore": true,
+    "resumed": false
+  },
+  "first_live_cohort": {
+    "pr": 1968,
+    "candidate_sha": "06582a35aa2b0dec1c5d9f9bba5d90b7bfd23d39",
+    "producer_commit": "e0393b38c3807f5fbc7c3b41ba9998fa8ed3e86e",
+    "source_archive_sha256": "201aa9435f6f4a84fc35985a5656a0ec11bf3855c84643c54c0dea92bca1acda",
+    "label_workflow": "https://github.com/kortix-ai/platinum/actions/runs/40220319421",
+    "comment": "https://github.com/kortix-ai/platinum/pull/1968#issuecomment-6401329891",
+    "first_native_bank": {
+      "required": 549,
+      "completed": 38,
+      "pass": 25,
+      "fail": 9,
+      "error": 4,
+      "cleanup_errors_do_not_prove_HTTP_status": true
+    },
+    "owned_runs": 65,
+    "terminal_states": {
+      "done": 2,
+      "stopped": 63
+    },
+    "all65_post_exit_recovered": true,
+    "all_recorded_sandbox_leaks_zero": true,
+    "coordinator_retired_only_after_clean_recovery": true,
+    "verdict": "FAIL",
+    "rerun_or_rescore": false,
+    "score": null
+  },
+  "second_live_cohort": {
+    "pr": 1972,
+    "candidate_sha": "cd8e1ffdca34e0e358c2a1489f68918a9a3cd662",
+    "producer_commit": "cd8e1ffdca34e0e358c2a1489f68918a9a3cd662",
+    "source_archive_sha256": "4c8acf6be8dc060099b0c17dc3790d096be1a750fedbdec7817e5847baa942eb",
+    "instrument_sha256": "dab6271b06c30d918fb7a16b7da92bbbeefc3eefe5799983a600d2205f4ada9f",
+    "label_workflow": "https://github.com/kortix-ai/platinum/actions/runs/40234740726",
+    "comment": "https://github.com/kortix-ai/platinum/pull/1972#issuecomment-6403408855",
+    "first_native_bank": {
+      "observed_at": "2026-10-25T21:36:44.785742+00:00",
+      "run_id": "ll-20261025T211706-9974",
+      "state": "running",
+      "coverage": {
+        "selected": 549,
+        "completed": 300,
+        "family_concurrency": 5,
+        "shared_create_budget": 83,
+        "creates_reserved": 81
+      },
+      "outcomes": {
+        "pass": 287,
+        "fail": 10,
+        "error": 3
+      },
+      "nonpassing": [
+        {
+          "case_id": "dynamic.snapshots.180d4709cc337d940612",
+          "status": "fail",
+          "failure_category": "exec_contract",
+          "detail": "{\"expected\":{\"http\":200,\"zero_exit_required\":false},\"observed\":{\"code\":\"rate_limited\",\"http\":429,\"response_sha256\":\"sha256:69c812e6e4fd740f2c7a43232753aa3281be4e9fa3b5ca1b5921bcadc9216870\"},\"operation\":\"exec\"}"
+        },
+        {
+          "case_id": "dynamic.execution.539eb493363a4fd59a31",
+          "status": "error",
+          "failure_category": "cleanup",
+          "detail": "client oracle verified; cleanup unproven; no passing credit"
+        },
+        {
+          "case_id": "dynamic.mutations.f8ee3effebae877331da",
+          "status": "fail",
+          "failure_category": "exec_contract",
+          "detail": "{\"expected\":{\"http\":200,\"zero_exit_required\":false},\"observed\":{\"code\":\"rate_limited\",\"http\":429,\"response_sha256\":\"sha256:69c812e6e4fd740f2c7a43232753aa3281be4e9fa3b5ca1b5921bcadc9216870\"},\"operation\":\"exec\"}"
+        },
+        {
+          "case_id": "dynamic.metadata.94d837d47523c7b63d67",
+          "status": "fail",
+          "failure_category": "exec_contract",
+          "detail": "{\"expected\":{\"http\":200,\"zero_exit_required\":false},\"observed\":{\"code\":\"rate_limited\",\"http\":429,\"response_sha256\":\"sha256:69c812e6e4fd740f2c7a43232753aa3281be4e9fa3b5ca1b5921bcadc9216870\"},\"operation\":\"exec\"}"
+        },
+        {
+          "case_id": "dynamic.metadata.0ddcd90e437735491c68",
+          "status": "error",
+          "failure_category": "cleanup",
+          "detail": "client oracle verified; cleanup unproven; no passing credit"
+        },
+        {
+          "case_id": "dynamic.mutations.5277ce843ba877069414",
+          "status": "error",
+          "failure_category": "cleanup",
+          "detail": "client oracle verified; cleanup unproven; no passing credit"
+        },
+        {
+          "case_id": "dynamic.snapshots.b30060e0c9d280e060c9",
+          "status": "fail",
+          "failure_category": "exec_contract",
+          "detail": "{\"expected\":{\"http\":200,\"zero_exit_required\":false},\"observed\":{\"code\":\"rate_limited\",\"http\":429,\"response_sha256\":\"sha256:69c812e6e4fd740f2c7a43232753aa3281be4e9fa3b5ca1b5921bcadc9216870\"},\"operation\":\"exec\"}"
+        },
+        {
+          "case_id": "dynamic.snapshots.3ef1eb264c8329656742",
+          "status": "fail",
+          "failure_category": "exec_contract",
+          "detail": "{\"expected\":{\"http\":200,\"zero_exit_required\":false},\"observed\":{\"code\":\"rate_limited\",\"http\":429,\"response_sha256\":\"sha256:69c812e6e4fd740f2c7a43232753aa3281be4e9fa3b5ca1b5921bcadc9216870\"},\"operation\":\"exec\"}"
+        },
+        {
+          "case_id": "dynamic.ranges.2690a2d9bf30fb61e395",
+          "status": "fail",
+          "failure_category": "exec_contract",
+          "detail": "{\"expected\":{\"http\":200,\"zero_exit_required\":false},\"observed\":{\"code\":\"rate_limited\",\"http\":429,\"response_sha256\":\"sha256:69c812e6e4fd740f2c7a43232753aa3281be4e9fa3b5ca1b5921bcadc9216870\"},\"operation\":\"exec\"}"
+        },
+        {
+          "case_id": "dynamic.ranges.b00d9a29f523640e3327",
+          "status": "fail",
+          "failure_category": "file_write_contract",
+          "detail": "{\"expected\":{\"bytes\":4095,\"http\":200,\"mode\":416},\"observed\":{\"code\":\"rate_limited\",\"http\":429,\"response\":{\"bytes\":129,\"sha256\":\"f1a6362fd2a2681740fcc7b38f7276e955f612f8a65eb60cabd9b72b8eef0aeb\"}},\"operation\":\"write\"}"
+        },
+        {
+          "case_id": "dynamic.snapshots.e953868190382923a186",
+          "status": "fail",
+          "failure_category": "exec_contract",
+          "detail": "{\"expected\":{\"http\":200,\"zero_exit_required\":false},\"observed\":{\"code\":\"rate_limited\",\"http\":429,\"response_sha256\":\"sha256:69c812e6e4fd740f2c7a43232753aa3281be4e9fa3b5ca1b5921bcadc9216870\"},\"operation\":\"exec\"}"
+        },
+        {
+          "case_id": "dynamic.ranges.b803251d7fccd10b8e3d",
+          "status": "fail",
+          "failure_category": "file_write_contract",
+          "detail": "{\"expected\":{\"bytes\":4097,\"http\":200,\"mode\":416},\"observed\":{\"code\":\"rate_limited\",\"http\":429,\"response\":{\"bytes\":129,\"sha256\":\"f1a6362fd2a2681740fcc7b38f7276e955f612f8a65eb60cabd9b72b8eef0aeb\"}},\"operation\":\"write\"}"
+        },
+        {
+          "case_id": "dynamic.ranges.fb0776a4e194005d825a",
+          "status": "fail",
+          "failure_category": "exec_contract",
+          "detail": "{\"expected\":{\"http\":200,\"zero_exit_required\":false},\"observed\":{\"code\":\"rate_limited\",\"http\":429,\"response_sha256\":\"sha256:69c812e6e4fd740f2c7a43232753aa3281be4e9fa3b5ca1b5921bcadc9216870\"},\"operation\":\"exec\"}"
+        }
+      ],
+      "cleanup": {
+        "status": "pass",
+        "failure_categories": [],
+        "remaining_sandboxes": 0,
+        "remaining_snapshots": 0,
+        "quarantined": false
+      },
+      "first_failure_event_at": 1792963135.48,
+      "first_coordinator_capture_at": 1792963673.0085866,
+      "final_bank_written_at": 1792963653.9685647,
+      "last_submission_started_at": 1792963662.76478,
+      "coordinator_report": "FAIL",
+      "all_65_run_ids_submitted": true,
+      "full_cohort_pass": false,
+      "score": null
+    },
+    "quota_response_attribution": {
+      "static_source": "apps/api/src/server.ts:1715-1719",
+      "rate_per_second": 20,
+      "bucket": "org_mutation",
+      "normalized_json_sha256": "sha256:69c812e6e4fd740f2c7a43232753aa3281be4e9fa3b5ca1b5921bcadc9216870",
+      "matches_actual_exec_refusals": true,
+      "raw_body_bytes": 129,
+      "raw_body_sha256": "f1a6362fd2a2681740fcc7b38f7276e955f612f8a65eb60cabd9b72b8eef0aeb",
+      "matches_actual_file_write_refusals": true
+    },
+    "owned_runs": 65,
+    "terminal_states": {
+      "done": 1,
+      "stopped": 64
+    },
+    "all65_post_exit_recovered": true,
+    "all_recorded_sandbox_leaks_zero": true,
+    "coordinator_finished_naturally": true,
+    "operator_stop_receipt": {
+      "action": "queue_drain_complete",
+      "all_cleanup_verified": false,
+      "ambiguous_or_failed_stops": 0,
+      "at": "2026-10-25T21:42:41.623573+00:00",
+      "first_window_left_running": true,
+      "score": null,
+      "tail_runs": 64,
+      "workloads_replayed": false
+    },
+    "verdict": "FAIL",
+    "rerun_or_rescore": false,
+    "score": null
+  },
+  "qualification": {
+    "full_live_correctness_passed": false,
+    "native_reference_qualified": false,
+    "statistical_win": false,
+    "performance_win": false,
+    "production_effect_measured": false,
+    "score": null
+  },
+  "visibility": {
+    "actual_posted_comment_body_sha256": "2bbe8a67d94c272fbf9a78845052499a33a5de1b9faed4e1541f266365131fff",
+    "actual_posted_image": "native_GitHub_Mermaid_gate_diagram",
+    "actual_posted_body_visually_rendered_locally": true,
+    "authenticated_GitHub_UI_verified": false,
+    "partial_scope_is_not_a_pass": true
+  }
+}

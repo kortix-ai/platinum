@@ -22,6 +22,10 @@ type nftRecorder struct {
 	// tables maps "<family> <name>" to the JSON `nft -j list table` returns.
 	tables  map[string]string
 	nextErr map[string]error
+	// deleteBatchErr fails a `nft -f -` batch of element deletes.
+	deleteBatchErr error
+	// addBatchErr fails a `nft -f -` batch of element adds.
+	addBatchErr error
 }
 
 func newRecorder() *nftRecorder {
@@ -51,6 +55,12 @@ func (r *nftRecorder) install(t *testing.T) {
 	}
 	runNftScript = func(script string) ([]byte, error) {
 		r.scripts = append(r.scripts, script)
+		if r.deleteBatchErr != nil && strings.HasPrefix(script, "delete element") {
+			return nil, r.deleteBatchErr
+		}
+		if r.addBatchErr != nil && strings.HasPrefix(script, "add element") {
+			return nil, r.addBatchErr
+		}
 		return nil, nil
 	}
 	t.Cleanup(func() {
@@ -65,6 +75,9 @@ func (r *nftRecorder) install(t *testing.T) {
 }
 
 func (r *nftRecorder) allScripts() string { return strings.Join(r.scripts, "\n") }
+
+// everything is every command the recorder saw, single ones and batches.
+func (r *nftRecorder) everything() string { return strings.Join(r.cmds, "|") + "|" + r.allScripts() }
 
 // setBrif points brifDir at a temp dir holding one empty file per bridge port.
 func setBrif(t *testing.T, ports ...string) {
@@ -498,7 +511,7 @@ func TestAuditModeKeepsCrossTenantDrops(t *testing.T) {
 	}
 }
 
-func TestDelTapElemsRemovesEveryElementForThatTap(t *testing.T) {
+func TestReleaseRemovesEveryElementForThatTap(t *testing.T) {
 	r := newRecorder()
 	r.install(t)
 	r.tables["bridge pt_l2_v1"] = `{"nftables":[
@@ -507,8 +520,8 @@ func TestDelTapElemsRemovesEveryElementForThatTap(t *testing.T) {
 	 {"set":{"family":"bridge","name":"tap_mac","table":"pt_l2_v1","type":["ifname","ether_addr"],
 	   "elem":[{"concat":["pt-tap-1","02:42:00:00:00:05"]}]}}
 	]}`
-	delTapElems("pt-tap-1")
-	joined := strings.Join(r.cmds, "|")
+	releaseTapBindings("pt-tap-1")
+	joined := r.everything()
 	for _, want := range []string{
 		`delete element bridge pt_l2_v1 tap_ip { "pt-tap-1" . 10.42.0.5 }`,
 		`delete element bridge pt_l2_v1 tap_ip { "pt-tap-1" . 10.42.0.9 }`,
@@ -569,19 +582,27 @@ func TestAntispoofArmedOnlyAfterRecovery(t *testing.T) {
 // EBUSY note in network.go's header).
 func TestSetupTAPBindsBeforeBridgeJoin(t *testing.T) {
 	src := srcOf(t, "network.go")
-	fn := src[strings.Index(src, "func setupTAP("):]
-	fn = fn[:strings.Index(fn, "\n}\n")]
-	bind := strings.Index(fn, "stageTapBindings(")
-	master := strings.Index(fn, `"master", bridgeName`)
-	up := strings.Index(fn, `"up"`)
-	if bind < 0 || master < 0 || up < 0 {
-		t.Fatalf("setupTAP shape changed (bind=%d master=%d up=%d)", bind, master, up)
+	body := func(decl string) string {
+		fn := src[strings.Index(src, decl):]
+		return fn[:strings.Index(fn, "\n}\n")]
 	}
-	if bind > master {
+	setup, join, prep := body("func setupTAP("), body("func joinTapBridge("), body("func prepareTapNetwork(")
+	bind, joined := strings.Index(setup, "stageTapBindings("), strings.Index(setup, "joinTapBridge(")
+	master := strings.Index(join, `"link set dev %s master %s"`)
+	up := strings.Index(join, `"link set dev %s up"`)
+	if bind < 0 || joined < 0 || master < 0 || up < 0 {
+		t.Fatalf("setupTAP shape changed (bind=%d join=%d master=%d up=%d)", bind, joined, master, up)
+	}
+	if bind > joined {
 		t.Fatal("setupTAP must register the TAP's addresses BEFORE it joins the bridge")
 	}
 	if master > up {
-		t.Fatal("setupTAP must keep the master-before-up order (EBUSY history on the burst spawn path)")
+		t.Fatal("joinTapBridge must keep the master-before-up order (EBUSY history on the burst spawn path)")
+	}
+	// The concurrent path keeps the same order (proven by timing in
+	// TestPrepareTapNetworkResumeKeepsEveryOrderingAndOverlapsTheRest).
+	if s, j := strings.Index(prep, "tapNet.stageBindings("), strings.Index(prep, "tapNet.joinBridge("); s < 0 || j < 0 || s > j {
+		t.Fatal("prepareTapNetwork must stage the TAP's bindings before it joins the bridge")
 	}
 	if !strings.Contains(src, "releaseTapBindings(tapName)") {
 		t.Fatal("teardownTAP must release the TAP registry entry and nft bindings")
@@ -850,7 +871,7 @@ func TestReleaseTapBindingsRevokesPeersOnBothLayers(t *testing.T) {
 		[][2]string{{"pt-tap-11", "10.42.0.11"}, {"pt-tap-12", "10.42.0.12"}})
 
 	releaseTapBindings("pt-tap-11")
-	got := strings.Join(r.cmds, "|")
+	got := r.everything()
 	for _, want := range []string{
 		`delete element bridge pt_l2_v1 peer_pairs { "pt-tap-11" . "pt-tap-12" }`,
 		`delete element bridge pt_l2_v1 peer_pairs { "pt-tap-12" . "pt-tap-11" }`,
@@ -870,6 +891,35 @@ func TestReleaseTapBindingsRevokesPeersOnBothLayers(t *testing.T) {
 	bindIdx := strings.Index(got, `delete element bridge pt_l2_v1 tap_ip`)
 	if peerIdx < 0 || bindIdx < 0 || peerIdx > bindIdx {
 		t.Fatalf("peer_ips withdrawal must run BEFORE tap_ip is dropped (peer=%d bind=%d): %v", peerIdx, bindIdx, r.cmds)
+	}
+}
+
+// A teardown removes everything in one nft transaction (one process, one
+// commit), peers first, and deletes nothing one element at a time.
+func TestReleaseTapBindingsIsOneTransaction(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	peerTables(r,
+		[][2]string{{"pt-tap-11", "pt-tap-12"}, {"pt-tap-12", "pt-tap-11"}},
+		[][2]string{{"10.42.0.11", "10.42.0.12"}, {"10.42.0.12", "10.42.0.11"}},
+		[][2]string{{"pt-tap-11", "10.42.0.11"}, {"pt-tap-12", "10.42.0.12"}})
+
+	releaseTapBindings("pt-tap-11")
+	if len(r.scripts) != 1 {
+		t.Fatalf("%d nft transactions, want 1: %q", len(r.scripts), r.scripts)
+	}
+	for _, c := range r.cmds {
+		if strings.HasPrefix(c, "delete") {
+			t.Fatalf("an element went on its own: %v", r.cmds)
+		}
+	}
+	s := r.scripts[0]
+	pairs, ips, bind := strings.Index(s, "peer_pairs"), strings.Index(s, "peer_ips"), strings.Index(s, "tap_ip {")
+	if pairs < 0 || ips < 0 || bind < 0 || pairs > bind || ips > bind {
+		t.Fatalf("peers must go before the binding (pairs=%d ips=%d bind=%d):\n%s", pairs, ips, bind, s)
+	}
+	if strings.Contains(s, "pt-tap-12\" . 10.42.0.12") {
+		t.Fatalf("another TAP's binding was removed:\n%s", s)
 	}
 }
 
@@ -992,4 +1042,37 @@ func TestPeerBudgetBoundsWhatOneHostWillSpend(t *testing.T) {
 			t.Fatalf("a group whose members are mostly elsewhere was mis-costed: %+v", got)
 		}
 	})
+}
+
+// A create or resume binds its TAP's three addresses in ONE nft transaction,
+// and a batch that fails is retried element by element, so one bad element
+// cannot cost the TAP the bindings that would have worked.
+func TestStageBindsInOneTransactionAndRetriesEachOnFailure(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	stageTapBindings("pt-tap-7", l2iso.Binding{IP: "10.42.3.7", MAC: "02:42:00:00:03:07"})
+	if len(r.scripts) != 1 || len(r.cmds) != 0 {
+		t.Fatalf("want one batch and no single commands, got scripts=%q cmds=%q", r.scripts, r.cmds)
+	}
+	for _, want := range []string{
+		`add element bridge pt_l2_v1 tap_ip { "pt-tap-7" . 10.42.3.7 }`,
+		`add element bridge pt_l2_v1 tap_mac { "pt-tap-7" . 02:42:00:00:03:07 }`,
+		`add element bridge pt_l2_v1 tap_ip6 { "pt-tap-7" . fd11:17ec:184c::a2a:307 }`,
+	} {
+		if !strings.Contains(r.scripts[0], want+"\n") {
+			t.Fatalf("batch is missing %q:\n%s", want, r.scripts[0])
+		}
+	}
+
+	r2 := newRecorder()
+	r2.install(t)
+	r2.addBatchErr = fmt.Errorf("exit status 1")
+	r2.nextErr[`add element bridge pt_l2_v1 tap_mac { "pt-tap-7" . 02:42:00:00:03:07 }`] = fmt.Errorf("exit status 1")
+	stageTapBindings("pt-tap-7", l2iso.Binding{IP: "10.42.3.7", MAC: "02:42:00:00:03:07"})
+	if len(r2.cmds) != 3 {
+		t.Fatalf("a failed batch must retry all three elements on their own, got %q", r2.cmds)
+	}
+	if !strings.Contains(r2.cmds[0], "tap_ip {") || !strings.Contains(r2.cmds[2], "tap_ip6 {") {
+		t.Fatalf("the IPv4 and IPv6 bindings must still be tried around the failing MAC: %q", r2.cmds)
+	}
 }

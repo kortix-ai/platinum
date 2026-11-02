@@ -5,5 +5,8 @@ After=giga-loadlab.service
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/giga
+# A PR benchmark cohort owns the lane while its platinum-pr-bench-* coordinator runs: the 2026-10-26
+# nightly put 16 runs, cp-deploy-under-load among them, into the middle of the #1977 cohort.
+ExecCondition=/bin/sh -c '! systemctl list-units --state=active,activating --no-legend "platinum-pr-bench-*" | grep -q .'
 ExecStart=/usr/bin/python3 -u /opt/giga/deploy/loadlab_nightly.py
 TimeoutStartSec=12h

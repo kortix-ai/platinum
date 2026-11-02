@@ -4,7 +4,7 @@
 // clicking a compute unit's terminal replaced the whole panel with
 // "This page couldn't load. Reload to try again, or go back."
 //
-// admin-app.tsx does `import { FitAddon } from 'xterm-addon-fit'` — which binds
+// The lazy admin-terminal.tsx does `import { FitAddon } from 'xterm-addon-fit'` — which binds
 // the CLASS — and TerminalModal then called `new FitAddon.FitAddon()`. That
 // spelling is correct only for the CDN UMD global, where the script assigns
 // `window.FitAddon = {FitAddon: class}`; components/tabs/terminal-tab.tsx still
@@ -30,7 +30,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const ADMIN = readFileSync(join(import.meta.dir, '../app/admin/admin-app.tsx'), 'utf8');
+const ADMIN = readFileSync(join(import.meta.dir, '../app/admin/admin-terminal.tsx'), 'utf8');
 const TAB = readFileSync(join(import.meta.dir, '../components/tabs/terminal-tab.tsx'), 'utf8');
 
 /** Source with comments stripped — the call has to be fixed, not just described. */
@@ -40,7 +40,7 @@ const code = (s) =>
 describe('xterm-addon-fit exports the class directly', () => {
   test('the package has a single named export that IS the constructor', async () => {
     // xterm-addon-fit@0.8.0's UMD touches `self` at evaluation time, which is
-    // also why app/admin/page.tsx has to load the admin app with ssr:false.
+    // also why the terminal is loaded only inside the client-only admin app.
     if (typeof globalThis.self === 'undefined') globalThis.self = globalThis;
     const mod = await import('xterm-addon-fit');
     expect(typeof mod.FitAddon).toBe('function');
@@ -49,7 +49,7 @@ describe('xterm-addon-fit exports the class directly', () => {
   });
 });
 
-describe('admin-app constructs the fit addon from its import', () => {
+describe('admin terminal constructs the fit addon from its import', () => {
   test('it does NOT use the shadowed FitAddon.FitAddon spelling', () => {
     const c = code(ADMIN);
     // Any `FitAddon.FitAddon` here must be reached through an explicit global
@@ -73,7 +73,7 @@ describe('admin-app constructs the fit addon from its import', () => {
 });
 
 describe('the window shim and its CDN consumers are left alone', () => {
-  test('admin-app still publishes the UMD-shaped global', () => {
+  test('admin terminal still publishes the UMD-shaped global', () => {
     // dashboard/page.tsx and components/tabs/terminal-tab.tsx read
     // window.Terminal / window.FitAddon.FitAddon, and apps/web/AGENTS.md
     // documents that contract: "Don't remove the global re-publish unless you

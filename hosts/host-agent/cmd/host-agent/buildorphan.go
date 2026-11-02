@@ -154,7 +154,7 @@ func reapOrphanedBuilds(reason string) int {
 		log.Printf("[build-orphan] scan failed (%s): %v", reason, err)
 		return 0
 	}
-	pids := orphanedBuildPids(ps)
+	pids := spareRootlessPause(orphanedBuildPids(ps), ps, rootlessPausePID())
 	if len(pids) == 0 {
 		return 0
 	}

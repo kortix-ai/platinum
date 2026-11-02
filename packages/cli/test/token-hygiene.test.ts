@@ -140,14 +140,22 @@ describe('pt api data reaches the wire unchanged', () => {
     });
   }
 
-  test('JSON strings, null, zero and false stay JSON in every data mode', async () => {
-    for (const body of ['"Živjo 世界 🦄"', 'null', '0', 'false']) {
-      writeFileSync(bodyFile, body);
-      for (const [data, stdin] of [['-', body], [`@${bodyFile}`, ''], [body, '']]) {
+  for (const body of ['"Živjo 世界 🦄"', 'null', '0', 'false']) {
+    for (const mode of ['stdin', 'file', 'literal']) {
+      test(`JSON ${body} stays JSON through ${mode}`, async () => {
+        let data = body;
+        let stdin = '';
+        if (mode === 'stdin') {
+          data = '-';
+          stdin = body;
+        } else if (mode === 'file') {
+          writeFileSync(bodyFile, body);
+          data = `@${bodyFile}`;
+        }
         await expectBody(['api', 'POST', endpoint, '--data', data], body, stdin);
-      }
+      });
     }
-  });
+  }
 
   test('data still defaults to POST without a positional method', async () => {
     await expectBody(['api', endpoint, '-d', '-'], 'false', 'false');

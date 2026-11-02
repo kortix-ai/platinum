@@ -15,6 +15,15 @@ def product_fixture(build="git:aaaaaaaaaaaa", at=50):
 
 
 class RuntimeIdentityTests(unittest.TestCase):
+    def test_a_served_version_names_one_exact_commit(self):
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        for version in ("git:" + sha, "git:" + sha[:12]):
+            self.assertTrue(identity.names_source(version, sha), version)
+        for version in ("git:" + sha[:11], "git:" + sha[:13], "git:" + "f" * 12, "git:" + "f" * 40,
+                        sha, "git:" + sha.upper(), "", None):
+            self.assertFalse(identity.names_source(version, sha), version)
+        self.assertFalse(identity.names_source("git:" + sha[:12], sha[:12]))
+
     def test_collection_times_and_host_enumeration_order_are_not_product_changes(self):
         before = product_fixture()
         before["hosts"]["host-b"] = copy.deepcopy(before["hosts"]["host-a"])

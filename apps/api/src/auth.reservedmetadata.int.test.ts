@@ -115,7 +115,7 @@ afterAll(async () => {
 });
 
 describe('beforeCreateOrganization refuses every authoritative metadata key', () => {
-  for (const [key, value] of [['internal', 'true'], ['internal', true], ['gpuEnabled', true], ['system', 'admin']] as const) {
+  for (const [key, value] of [['internal', 'true'], ['internal', true], ['gpuEnabled', true], ['system', 'admin'], ['postpaid', true]] as const) {
     dbTest(`create with metadata.${key}=${JSON.stringify(value)} → 400, no org row`, async () => {
       const slug = `rsv-${key.toLowerCase()}-${crypto.randomUUID().slice(0, 8)}`;
       const res = await request('/organization/create', { name: 'squat', slug, metadata: { [key]: value } });
@@ -137,7 +137,7 @@ describe('beforeCreateOrganization refuses every authoritative metadata key', ()
 });
 
 describe('beforeUpdateOrganization refuses setting an authoritative key', () => {
-  for (const [key, value] of [['internal', 'true'], ['gpuEnabled', true], ['system', 'admin']] as const) {
+  for (const [key, value] of [['internal', 'true'], ['gpuEnabled', true], ['system', 'admin'], ['postpaid', 'true']] as const) {
     dbTest(`update with metadata.${key} → 400, stored metadata untouched`, async () => {
       const before = await authoritative(personalOrg);
       const res = await request('/organization/update', { organizationId: personalOrg, data: { metadata: { [key]: value } } });

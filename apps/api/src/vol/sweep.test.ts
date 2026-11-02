@@ -4,12 +4,12 @@
 // shard layout, plus the memory bound that is the point of sharding.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { attributeUniqueBytes, sweepCandidates, type Listed } from './gc';
-import { MapCache, sweepSharded, trashAction, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
-import type { ObjKind } from './s3';
+import { MapCache, MAX_RUN_AGE_MS, reapDeadSpills, sweepSharded, trashAction, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
+import { listObjects, type ObjKind, type VolS3 } from './s3';
 
 const H = 3_600_000;
 const NOW = Date.UTC(2026, 8, 24, 12, 0, 0);
@@ -93,9 +93,28 @@ const clone = (w: World): World => ({ ...w, store: new Map([...w.store].map(([k,
 
 function fakeIO(w: World, progress: { p: SweepProgress | null }, opts: { pageSize?: number; failAfterMapReads?: number; failAfterLists?: number } = {}): SweepIO & { mapReads: number } {
   let lists = 0;
-  const list = async function* (prefix: string) {
+  // The bucket's prefix index is fixture work, not the sweep's live set. Do
+  // not copy and scan the whole org for each of its 1,536 shard listings.
+  const byPrefix = new Map<string, Set<string>>();
+  const bucketOf = (key: string) => key.startsWith('o/trash/')
+    ? key.slice(0, key.lastIndexOf('/') + 3)
+    : key.slice(0, key.lastIndexOf('/'));
+  const index = (key: string) => {
+    const prefix = bucketOf(key);
+    let keys = byPrefix.get(prefix);
+    if (!keys) byPrefix.set(prefix, keys = new Set());
+    keys.add(key);
+  };
+  for (const key of w.store.keys()) index(key);
+  const list = async function* (kind: ObjKind, shard: string, trash = false) {
     if (opts.failAfterLists !== undefined && ++lists > opts.failAfterLists) throw new Error('list page 503');
-    for (const k of [...w.store.keys()].filter((k) => k.startsWith(prefix)).sort()) {
+    const prefix = `o/${trash ? 'trash/' : ''}${kind}/${shard}`;
+    const keys = shard.length === 2
+      ? [...(byPrefix.get(prefix) ?? [])]
+      : [...byPrefix].filter(([p]) => p.startsWith(prefix)).flatMap(([, keys]) => [...keys]);
+    // Snapshot sorted keys at LIST entry, but still observe deletion before
+    // each yield, as the original fixture did.
+    for (const k of keys.sort()) {
       const o = w.store.get(k);
       if (o) yield { key: k, size: o.size, mtimeMs: o.mtimeMs };
     }
@@ -118,16 +137,19 @@ function fakeIO(w: World, progress: { p: SweepProgress | null }, opts: { pageSiz
     },
     async held() { return w.held; },
     async oldestIntentMs() { return w.oldestIntentMs; },
-    listObjects: (kind: ObjKind, shard: string) => list(`o/${kind}/${shard}`),
-    listTrash: (kind: ObjKind, shard: string) => list(`o/trash/${kind}/${shard}`),
+    listObjects: (kind: ObjKind, shard: string) => list(kind, shard),
+    listTrash: (kind: ObjKind, shard: string) => list(kind, shard, true),
     objKey: okey,
     trashKey: tkey,
     async stat(k: string) {
       const o = w.store.get(k);
       return o ? { mtimeMs: w.claimed.has(k) ? o.mtimeMs + 1 : o.mtimeMs } : null;
     },
-    async copy(src: string, dst: string) { const o = w.store.get(src); if (o) w.store.set(dst, { ...o, mtimeMs: NOW }); },
-    async del(k: string) { w.store.delete(k); },
+    async copy(src: string, dst: string) {
+      const o = w.store.get(src);
+      if (o) { w.store.set(dst, { ...o, mtimeMs: NOW }); index(dst); }
+    },
+    async del(k: string) { w.store.delete(k); byPrefix.get(bucketOf(k))?.delete(k); },
     async loadProgress() { return progress.p; },
     async saveProgress(p: SweepProgress) { progress.p = structuredClone(p); },
   };
@@ -209,7 +231,7 @@ describe('sharded sweep equals the whole-org sweep', () => {
         const got = clone(base);
         const out = await sweepSharded(fakeIO(got, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: l.shards, shardsPerPass: l.perPass, mapCacheShas: l.cache, parallel: 4 });
         expect(keys(got)).toEqual(keys(want));
-        const { bill, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, ...counters } = out;
+        const { bill, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...counters } = out;
         expect(counters).toEqual(ref.res);
         expect(complete).toBe(true);
         expect(new Map([...bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
@@ -233,8 +255,6 @@ describe('memory bound', () => {
     expect(out.peakMapCache).toBeLessThanOrEqual(5_000);
     const whole = await sweepSharded(fakeIO(world(3, 40, 200), { p: null }), { now: NOW, trashMs: TRASH_MS, shards: 1, parallel: 8, dryRun: true });
     expect(whole.peakLive).toBe(whole.live);
-  // This exercises the full synthetic object set twice; the invariant is
-  // retained memory, not laptop-speed completion on a shared CI CPU.
   }, 30_000);
 
   test('the reach phase holds a bounded number of bytes for 8 volumes of ~140k objects each, and records and merges lose no sha', async () => {
@@ -383,6 +403,16 @@ describe('fail closed, resume', () => {
     expect(out.quarantined).toBe(ref.res.quarantined);
   });
 
+  test('a listing truncated without a token aborts the sweep and deletes nothing', async () => {
+    const base = world(5, 6, 10);
+    const got = clone(base);
+    const io = fakeIO(got, { p: null });
+    const s3 = { cfg: {} as any, client: { list: async () => ({ contents: [], isTruncated: true }) } } as VolS3;
+    io.listObjects = (_kind, shard) => listObjects(s3, `o/${shard}`);
+    await expect(sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, mapCacheShas: 0, parallel: 1 })).rejects.toThrow('no continuation token');
+    expect(keys(got)).toEqual(keys(base));
+  });
+
   test('a missing map of a live volume aborts before any shard deletes', async () => {
     const base = world(5, 6, 10);
     base.maps.delete(base.vols[0]!.roots[1]!.segments[0]!);
@@ -391,10 +421,55 @@ describe('fail closed, resume', () => {
     expect(keys(got)).toEqual(keys(base));
   });
 
-  test('stale progress from an older run is not resumed', async () => {
-    const progress = { p: { now: NOW - 30 * H, shards: 16, done: [0, 1, 2], bill: { vol000: 999 }, counters: { live: 1, listed: 1, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } } as SweepProgress };
+  test('a progress save that fails does not stop the saves after it', async () => {
+    const base = world(9, 12, 20);
+    const got = clone(base);
+    const progress = { p: null as SweepProgress | null };
+    const io = fakeIO(got, progress, { failAfterLists: 8 * 6 });
+    let saves = 0;
+    const save = io.saveProgress.bind(io);
+    // The second shard's save meets a dropped connection; the rest land.
+    io.saveProgress = async (p) => { if (++saves === 3) throw new Error('write CONNECTION_ENDED'); await save(p); };
+    const opts = { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, mapCacheShas: 0, parallel: 1, shardParallel: 1 };
+    await expect(sweepSharded(io, opts)).rejects.toThrow('503');
+    expect(progress.p!.done).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  });
+
+  test('progress of a run older than MAX_RUN_AGE_MS is not resumed', async () => {
+    const progress = { p: { now: NOW - MAX_RUN_AGE_MS - H, shards: 16, done: [0, 1, 2], bill: { vol000: 999 }, counters: { live: 1, listed: 1, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } } as SweepProgress };
     const out = await sweepSharded(fakeIO(world(2, 6, 10), progress), { now: NOW, trashMs: TRASH_MS, shards: 16 });
     expect(out.resumed).toBe(false);
     expect(out.now).toBe(NOW);
+  });
+});
+
+describe('a spill left by a sweep that died mid-run is removed by the next sweep', () => {
+  test('dead owners and pre-pid spills older than this process go; live ones stay', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'reap-'));
+    try {
+      const dead = 2 ** 22 + 12345; // above any default pid_max on the test hosts
+      const mk = async (name: string, ageMs = 0) => {
+        await mkdir(join(base, name));
+        await writeFile(join(base, name, 'pass-0'), 'x');
+        if (ageMs) { const t = new Date(Date.now() - ageMs); await utimes(join(base, name), t, t); }
+      };
+      await mk(`pt-vol-sweep-${dead}-abc123`);
+      await mk(`pt-vol-sweep-${process.pid}-mine01`);
+      await mk(`pt-vol-sweep-${process.ppid}-parent`);
+      await mk('pt-vol-sweep-gikO9n', 3600_000);   // legacy, older than this process
+      await mk('pt-vol-sweep-fresh1');             // legacy, newer than this process
+      await mk('unrelated-dir', 3600_000);
+      const bootMs = Date.now() - 60_000;
+      const reaped = await reapDeadSpills(base, process.pid, bootMs);
+      expect(reaped.sort()).toEqual([`pt-vol-sweep-${dead}-abc123`, 'pt-vol-sweep-gikO9n'].sort());
+      expect((await readdir(base)).sort()).toEqual(
+        [`pt-vol-sweep-${process.pid}-mine01`, `pt-vol-sweep-${process.ppid}-parent`, 'pt-vol-sweep-fresh1', 'unrelated-dir'].sort());
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  test('a missing base is not an error', async () => {
+    expect(await reapDeadSpills(join(tmpdir(), 'does-not-exist-' + process.pid))).toEqual([]);
   });
 });

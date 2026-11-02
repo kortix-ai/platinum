@@ -1583,6 +1583,14 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	// is merely slow to fetch must not be served from quarantine while the live
 	// object is fine. Logged loudly because reaching here means the sweep took
 	// something that was still referenced, which an operator wants to know.
+	//
+	// Either way the live copy just failed every fetch (a 404 or not: forgetting
+	// costs one HEAD), so this host stops
+	// believing it is there: its next upload of this chunk HEADs it (and PUTs or
+	// refreshes it) instead of skipping on a knownChunks entry.
+	if kid, ok := knownChunkID(m.mc, bucket, key, sha); ok {
+		knownChunks.forget(kid)
+	}
 	trashKey := TrashChunkKey(chunkPrefix, sha)
 	if blob, terr := m.s3GetChunkBlob(ctx, bucket, trashKey, chunkGetTimeout(chunkFetchTries-1)); terr == nil {
 		if data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath); derr == nil {
