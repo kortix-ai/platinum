@@ -174,9 +174,8 @@ type Mount struct {
 	dev    *ublk.Device
 	device Device
 
-	ls      atomic.Pointer[layerSet]
-	lsMu    sync.Mutex
-	retired []*layerSet
+	ls   atomic.Pointer[layerSet]
+	lsMu sync.Mutex
 
 	wmu      sync.RWMutex // writes vs the epoch switch
 	stripes  [512]sync.Mutex
@@ -951,6 +950,8 @@ func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
 			fz = append(fz, f)
 		}
 	}
+	// Not in the stack: a retire already released it with the rest.
+	held := len(fz) < len(cur.frozen)
 	m.publish(&layerSet{active: cur.active, frozen: fz, base: newBase})
 	m.lsMu.Unlock()
 	m.stMu.Lock()
@@ -962,11 +963,16 @@ func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
 	}
 	m.st.Epochs = recs
 	m.stMu.Unlock()
+	if !held {
+		return
+	}
 	dir := m.dir
-	m.drainRetired(func() {
-		if !m.superseded.Load() { // the files belong to the reopen's Mount now
-			e.remove(dir)
+	e.release(func() {
+		if m.superseded.Load() { // the paths belong to the reopen's Mount now
+			e.close()
+			return
 		}
+		e.remove(dir)
 	})
 }
 

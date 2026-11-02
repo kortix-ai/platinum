@@ -233,14 +233,22 @@ func (m *Mount) drainFrozen(ctx context.Context) (CommitResult, error) {
 				return res, err
 			}
 		}
-		e := m.oldestFrozen()
+		// The try reads the epoch's files outside any reader's pin: pinned
+		// here, a retire racing it (a Close) cannot close them under it.
+		ls := m.acquire()
+		var e *epoch
+		if n := len(ls.frozen); n > 0 {
+			e = ls.frozen[n-1]
+		}
 		if e == nil {
+			m.release(ls)
 			if res.Ref == nil {
 				res.Ref = ptr(m.BaseRef())
 			}
 			return res, nil
 		}
 		r, err := m.commitEpoch(ctx, e)
+		m.release(ls)
 		if err != nil {
 			return r, err
 		}
@@ -3598,7 +3606,7 @@ func (m *Mount) loop() {
 		activeDirty := ls.active != nil && !ls.active.bm.empty()
 		// A thaw rewrites the superblock, so every commit leaves that unit
 		// behind in the new epoch. Only more than that is worth a commit.
-		realDirty := activeDirty && !onlyThawNoise(ls.active)
+		realDirty := activeDirty && !m.activeClean(true)
 		if !realDirty {
 			dirtySince = time.Time{}
 		} else if dirtySince.IsZero() {
@@ -4007,7 +4015,9 @@ func (o CommitOpts) syncsGuest() bool {
 // activeClean reports whether the active epoch holds nothing to commit. With
 // noise set, a lone superblock write (a freeze or thaw) does not count.
 func (m *Mount) activeClean(noise bool) bool {
-	a := m.ls.Load().active
+	ls := m.acquire()
+	defer m.release(ls)
+	a := ls.active
 	return a == nil || a.bm.empty() || (noise && onlyThawNoise(a))
 }
 
@@ -4048,7 +4058,8 @@ func isJournalSuper(e *epoch, u int64) bool {
 // isClean reports whether nothing is left to commit. The superblock write of
 // the last thaw alone does not count: the committed image is the frozen one.
 func (m *Mount) isClean() bool {
-	ls := m.ls.Load()
+	ls := m.acquire()
+	defer m.release(ls)
 	return len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active))
 }
 
@@ -4246,13 +4257,7 @@ func (d *Daemon) retireOnce(m *Mount) {
 	if err := os.Rename(dir, gone); err != nil {
 		gone = ""
 	}
-	m.drainRetired(func() {
-		if cur.active != nil {
-			cur.active.close()
-		}
-		for _, e := range cur.frozen {
-			e.close()
-		}
+	releaseEpochs(cur.epochs(), (*epoch).close, func() {
 		if gone != "" {
 			_ = os.RemoveAll(gone)
 		}
