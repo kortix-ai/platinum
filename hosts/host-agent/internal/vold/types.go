@@ -424,6 +424,13 @@ type CommitReq struct {
 	// another mount's change brought in, and merging each of those (one per
 	// receiver per change) is merge work that changes nothing.
 	ForeignOnly bool `json:"foreignOnly,omitempty"`
+	// FoldersOnly (IndexResult.FoldersOnly): a foreign-only commit that holds
+	// no copy, only its own folders' times. The control plane still settles
+	// it as a side commit, but takes it onto head when its base is head and
+	// nothing is queued (a lone writer's temp file made and removed between
+	// two commits looks the same, and a side commit there would leave the
+	// mount's base behind head for good).
+	FoldersOnly bool `json:"foldersOnly,omitempty"`
 	// Unchanged: the commit's file index is its base's (IndexResult.Unchanged),
 	// so a merge of it would change nothing on head. The image still moved
 	// (the mount and unmount rewrite ext4's own metadata), so the commit is
@@ -645,6 +652,12 @@ type IndexReq struct {
 	DriveLog bool
 	// Files asks for IndexResult.Files (a format 2 commit).
 	Files bool
+	// Drive: the mount is a read/write mount of a drive-mode volume
+	// (Mount.Drive), whose merge never applies a folder whose times alone
+	// moved: IndexResult.ForeignOnly is decided for it even with no copy
+	// recorded (a sync or a change-log batch stages its copies before it
+	// records them).
+	Drive bool
 }
 
 // AdoptEntry is a file a drive-mode sync wrote into the guest as a copy of
@@ -726,6 +739,9 @@ type IndexResult struct {
 	// moving with its children. Nothing in it is this mount's own, so there
 	// is nothing for a merge to fold in (see CommitReq.ForeignOnly).
 	ForeignOnly bool
+	// FoldersOnly: ForeignOnly from a drive mount's own folders' times alone,
+	// no copy (see CommitReq.FoldersOnly).
+	FoldersOnly bool
 	// Unchanged: the delta against the base index is empty and no placed
 	// copy went missing. Every path is as the base's index has it, so a merge
 	// (which works from the index alone) has nothing to fold in; what moved

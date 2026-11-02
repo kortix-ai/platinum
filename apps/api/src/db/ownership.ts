@@ -120,6 +120,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'billing_usage_export_rollup', 'billing_usage_export_gaps',
   // per-region scratch state (the sampler cursor)
   'region_state',
+  // this region's allocation per org and host pool, every 5 minutes: the
+  // demand side of the capacity plan (capacitySampler.ts)
+  'capacity_samples',
   'billing_request_watermarks', 'billing_request_journal', 'billing_writer_fence_hits', 'status_samples',
   // one row per named-model inference request, written by the serving region
   'inference_requests',

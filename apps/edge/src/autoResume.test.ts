@@ -34,8 +34,8 @@ test('a REFUSED resume (403) ends the wake at once — no state polls, no 30 s w
   expect(h.logs.some((l) => l.includes('refused (403)'))).toBe(true);
 });
 
-test('402 (out of credits) and 404 are refusals too; 409 and 500 are not — the poll still runs for them', async () => {
-  for (const status of [402, 404]) {
+test('402 (out of credits), 404 and 429 (org pool full) are refusals too; 409 and 500 are not — the poll still runs for them', async () => {
+  for (const status of [402, 404, 429]) {
     const h = harness({ resume: status, poll: [200] });
     await h.ar.wakeIfNeeded('a', stopped);
     expect(h.calls, String(status)).toEqual(['POST resume']);

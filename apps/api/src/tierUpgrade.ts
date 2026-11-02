@@ -34,7 +34,7 @@ import { ulid } from 'ulid';
 import {
   cfgBool, cfgNumber, cfgString, cfgJson, K,
   refreshAutoTierOrg, orgIsAutoManaged,
-  orgLimits, orgSpecLimits, orgPoolLimits, rootDiskCapGb,
+  orgLimits, orgSpecLimits, orgPoolLimits, rootDiskCapGb, tierPoolCap,
 } from './config';
 import { applyCreditAdjustment, type CreditExecutor } from './credits';
 
@@ -598,9 +598,8 @@ function limitsOf(orgId: string): TierStatus['limits'] {
 // answers "what does rung X unlock", not "what does org Y currently have".
 //
 // Per-field fallback MIRRORS those resolvers exactly:
-//   - POOL fields (poolCpu/poolRamMb/poolDiskGb): a finite value >= 0 on the tier
-//     bundle is authoritative — 0 means explicitly UNLIMITED, so it must survive
-//     and never be replaced by the default. Only an absent/NaN field falls through.
+//   - POOL fields (poolCpu/poolRamMb/poolDiskGb): config.ts tierPoolCap, the one
+//     resolver orgPoolLimits uses too. Always finite: there is no unlimited tier.
 //   - spec + count fields (maxCpu/maxRamMb/maxDiskGb/inflight/templates): only a
 //     finite value > 0 counts; 0/absent/NaN falls through to the default.
 // A tier with no entry in limits.tiers (or a malformed tiers map) degrades to the
@@ -616,10 +615,9 @@ export function limitsForTier(tier: string): TierStatus['limits'] {
   try {
     const tiers = cfgJson<Record<string, any>>(K.TIERS) || {};
     const base = (tier && tiers[tier] && typeof tiers[tier] === 'object') ? tiers[tier] : {};
-    const pool = (k: string, d: number): number => { const v = Number(base[k]); return (Number.isFinite(v) && v >= 0) ? v : d; };
     const spec = (k: string, d: number): number => { const v = Number(base[k]); return (Number.isFinite(v) && v > 0) ? v : d; };
     return {
-      poolCpu: pool('maxTotalCpu', def.poolCpu), poolRamMb: pool('maxTotalRamMb', def.poolRamMb), poolDiskGb: pool('maxTotalDiskGb', def.poolDiskGb),
+      poolCpu: tierPoolCap(tier, 'maxTotalCpu'), poolRamMb: tierPoolCap(tier, 'maxTotalRamMb'), poolDiskGb: tierPoolCap(tier, 'maxTotalDiskGb'),
       maxCpu: spec('maxCpu', def.maxCpu), maxRamMb: spec('maxRamMb', def.maxRamMb), maxDiskGb: spec('maxDiskGb', def.maxDiskGb),
       inflight: spec('inflight', def.inflight), templates: spec('templates', def.templates),
     };

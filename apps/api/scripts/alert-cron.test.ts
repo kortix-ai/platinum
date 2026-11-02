@@ -481,6 +481,8 @@ const CHECK_KEYS = [
   'volSweepPausedSec', 'volSweepPausedDetail',
   // Why the last sweep run's aborted orgs aborted.
   'volSweepAbortedDetail',
+  // The capacity plan the region leader stores (capacitySampler.ts, 2026-11-02).
+  'capacityHostsToBuy', 'capacityCriticalPools', 'capacityPlanAgeSec', 'capacityDetail',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -1466,5 +1468,40 @@ describe('cp_root_disk — the control-plane node watches its own root filesyste
   test('thresholds are tunable and an unreadable disk raises nothing', () => {
     expect(cpRootDiskAlerts(disk(100, 20), 'n', { PT_ALERT_CP_DISK_WARN_FREE_PCT: '25' })).toHaveLength(1);
     expect(cpRootDiskAlerts(null, 'n', {})).toHaveLength(0);
+  });
+});
+
+// The capacity plan (capacityPlan.ts). Prod 2026-11-02: the fleet's 7-day peak
+// passed what it could place and nothing said "buy a host".
+describe('capacity plan alerts', () => {
+  const m = (over: Partial<Metrics>) => ({ ...zero, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, ...over }) as Metrics;
+  const detail = 'eu-west: 3 × 240 vCPU / 377 GB RAM / 3500 GB disk for eu-west/general (capped 7-day RAM peak 2402 GB)';
+  const run = (mm: Metrics, c = cfg) => evaluate(mm, c, 0, '', '', '', '', '', '', '', detail);
+
+  test('hosts to buy → a warning that names the order', () => {
+    const a = run(m({ capacityHostsToBuy: 3 })).find((x) => x.key === 'capacity_buy');
+    expect(a).toMatchObject({ severity: 'warning', count: 3 });
+    expect(a!.message).toContain('buy 3 host(s)');
+    expect(a!.message).toContain('3 × 240 vCPU / 377 GB RAM');
+  });
+
+  test('a critical pool → critical, and it replaces the buy warning', () => {
+    const alerts = run(m({ capacityHostsToBuy: 3, capacityCriticalPools: 1 }));
+    expect(alerts.find((x) => x.key === 'capacity_critical')).toMatchObject({ severity: 'critical', count: 1 });
+    expect(alerts.find((x) => x.key === 'capacity_buy')).toBeUndefined();
+  });
+
+  test('dev and staging fleets never page on the plan', () => {
+    const alerts = run(m({ capacityHostsToBuy: 3, capacityCriticalPools: 1 }), { ...cfg, fleetCheckEnabled: false });
+    expect(alerts.filter((x) => x.key.startsWith('capacity_'))).toEqual([]);
+  });
+
+  test('a plan older than 30 minutes → the planner is not running', () => {
+    expect(run(m({ capacityPlanAgeSec: 1700 })).find((x) => x.key === 'capacity_plan_stale')).toBeUndefined();
+    expect(run(m({ capacityPlanAgeSec: 3600 })).find((x) => x.key === 'capacity_plan_stale')).toMatchObject({ severity: 'warning', count: 60 });
+  });
+
+  test('nothing to buy, nothing critical, fresh plan → no capacity alert', () => {
+    expect(run(m({})).filter((x) => x.key.startsWith('capacity_'))).toEqual([]);
   });
 });

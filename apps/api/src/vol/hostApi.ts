@@ -107,6 +107,9 @@ const CommitBody = IntentBody.extend({
   // Every change is a copy another mount made (vold IndexResult.ForeignOnly):
   // a side commit needs no merge.
   foreignOnly: z.boolean().optional(),
+  // With foreignOnly: no copy, only the mount's own folders' times (vold
+  // IndexResult.FoldersOnly); taken onto the head when its base is the head.
+  foldersOnly: z.boolean().optional(),
   // The commit's file index is its base's (vold IndexResult.Unchanged): only
   // filesystem metadata moved, and a merge of it would change nothing.
   unchanged: z.boolean().optional(),
@@ -230,7 +233,7 @@ async function replicaSubmitCommit(hostId: string, b: z.infer<typeof CommitBody>
     authorKind: 'system', authorId: a.replica.id, sideKind: 'side',
     meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
     pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
-    generation: b.generation ?? null, foreignOnly: b.foreignOnly === true, finish: commandOf(b.command),
+    generation: b.generation ?? null, foreignOnly: b.foreignOnly === true, foldersOnly: b.foldersOnly === true, finish: commandOf(b.command),
   }), SUBMIT_RETRY);
   await db.update(volumeNodeReplicas).set({ lastCommitId: b.commitId, hbAt: new Date(), updatedAt: new Date() })
     .where(and(eq(volumeNodeReplicas.id, a.replica.id), eq(volumeNodeReplicas.epoch, a.replica.epoch)));
@@ -439,6 +442,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       authorId: auth.kind === 'mount' ? auth.mount.sandboxId : null,
       sideKind: auth.kind === 'mount' && auth.sandboxDeleted ? 'orphan' as const : 'side' as const,
       foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
+      foldersOnly: b.foldersOnly === true,
       unchanged: b.unchanged === true && auth.kind === 'mount',
     });
     // A late retry of an old commit checks its files are still stored, and
