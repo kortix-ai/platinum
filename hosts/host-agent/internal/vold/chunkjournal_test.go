@@ -131,9 +131,19 @@ func TestEpochKnownBeyondCap(t *testing.T) {
 	if missing != 0 {
 		t.Fatalf("the retry missed %d of the %d chunks the first try stored", missing, n)
 	}
-	if _, err := os.Stat(journalPath(m.dir, e.id)); !os.IsNotExist(err) {
-		t.Fatalf("the landed commit left its journal: %v", err)
-	}
+	waitJournalGone(t, journalPath(m.dir, e.id))
+}
+
+// waitJournalGone waits for a landed commit's journal to be removed. The
+// merge into the base retires the epoch in the background, and that removal
+// can have taken the journal off the epoch (so the commit's own drop finds
+// nothing to do) without having deleted the file yet when commitEpoch returns.
+func waitJournalGone(t *testing.T, path string) {
+	t.Helper()
+	waitUntil(t, "the landed commit's journal to be removed", func() bool {
+		_, err := os.Stat(path)
+		return os.IsNotExist(err)
+	})
 }
 
 type chunkerFunc func(context.Context, ChunkedReq) (ChunkedResult, error)
@@ -323,9 +333,7 @@ func runRestart(t *testing.T, c restartCase) {
 	if err := got.readAt(ctx, buf, 4*BlockSize); err != nil || !bytes.Equal(buf, data) {
 		t.Fatalf("read back: %v", err)
 	}
-	if _, err := os.Stat(jp); !os.IsNotExist(err) {
-		t.Fatalf("the landed commit left its journal: %v", err)
-	}
+	waitJournalGone(t, jp)
 	t.Logf("%d chunks; first try journaled %d records, %d chunks kept; retry stored %d, claimed %d packs",
 		total, len(ends), reused, res.NewChunks, len(second.claims))
 }
