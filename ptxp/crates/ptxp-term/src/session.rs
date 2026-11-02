@@ -421,6 +421,7 @@ pub(crate) async fn run_timed_gated<R: Remote>(
         filter: crate::modes::Filter::default(),
         filter_at: None,
         local_quiet: false,
+        trusted: false,
         catchup: None,
         stdin_ended: false,
         slow_at: Some(tokio::time::Instant::from_std(t0) + SLOW),
@@ -507,6 +508,15 @@ struct Session<'a, R: Remote> {
     filter_at: Option<tokio::time::Instant>,
     /// This terminal's reports are off for an outage (`modes.state.quiet()`).
     local_quiet: bool,
+    /// The holder vouches for the program's modes (it names them where the
+    /// stream resumes, `PTXP_HOLD_PROTO=2`, and it turns them off itself
+    /// when a program that set them is gone and the shell is in front). An
+    /// older holder does neither: a TUI killed with the mouse on left this
+    /// terminal reporting into the shell (`35;43;22M…` on main2's prompt,
+    /// 2026-11-02, a holder from 2026-10-27). Without that, this window never
+    /// lets its terminal report mouse, focus or theme, and drops what it
+    /// sends anyway: fail closed.
+    trusted: bool,
     /// A reconnect's replay: what it asked the terminal is stripped, for this
     /// many more bytes of the stream.
     catchup: Option<(crate::modes::Queries, u64)>,
@@ -689,6 +699,33 @@ impl<R: Remote> Session<'_, R> {
             self.term.out.write(&b);
         }
         self.local_quiet = true;
+    }
+
+    /// The modes the input filter lets reports through for: none when the
+    /// terminal's reports are off or the holder cannot vouch for them.
+    fn input_state(&self) -> crate::modes::State {
+        if self.local_quiet || !self.trusted {
+            self.modes.state.quiet()
+        } else {
+            self.modes.state.clone()
+        }
+    }
+
+    /// Without a holder that vouches for the modes: this terminal's mouse,
+    /// focus and theme reports are turned off again right after the
+    /// program's output turned them on (`chunk`: what was just written).
+    fn keep_untrusted_quiet(&mut self, chunk: &[u8], changed: bool) {
+        if self.trusted || !self.term.tty || !self.modes.state.reports() {
+            return;
+        }
+        if changed || !self.local_quiet || chunk.windows(3).any(|w| w == b"\x1b[?") {
+            let st = self.modes.state.clone();
+            let b = st.to(&st.quiet());
+            if !b.is_empty() {
+                self.term.out.write(&b);
+            }
+            self.local_quiet = true;
+        }
     }
 
     /// The window says it is reconnecting (its title) and its terminal stops
@@ -1194,6 +1231,7 @@ impl<R: Remote> Session<'_, R> {
                 // from an older holder, at least its reports back on.
                 $self.filter.clear();
                 $self.filter_at = None;
+                $self.trusted = reveal.modes().is_some();
                 match reveal.modes() {
                     Some(st) => $self.sync_local(st),
                     None if $self.local_quiet => {
@@ -1202,6 +1240,7 @@ impl<R: Remote> Session<'_, R> {
                     }
                     None => {}
                 }
+                $self.keep_untrusted_quiet(b"", true);
                 $self.catchup = match (reveal.offset(), reveal.total()) {
                     (Some(from), Some(total)) if total > from => Some((crate::modes::Queries::default(), total - from)),
                     _ => None,
@@ -1276,8 +1315,11 @@ impl<R: Remote> Session<'_, R> {
                                     self.term.out.write(b"\r\x1b[K");
                                 }
                             }
+                            let was = self.modes.state.clone();
                             self.modes.observe(&o);
                             self.term.out.write(&o);
+                            let changed = was.reports() != self.modes.state.reports() || was.mouse != self.modes.state.mouse;
+                            self.keep_untrusted_quiet(&o, changed);
                             tail.extend_from_slice(&o);
                             if tail.len() > 512 {
                                 tail.drain(..tail.len() - 256);
@@ -1309,7 +1351,7 @@ impl<R: Remote> Session<'_, R> {
                     Some(Input::Data(d)) => {
                         // Mouse/focus reports the box never asked for (a local terminal left in
                         // tracking mode) would be typed into whatever reads the box's terminal.
-                        let d = Bytes::from(self.filter.keys(&self.modes.state, &d));
+                        let d = Bytes::from(self.filter.keys(&self.input_state(), &d));
                         self.filter_at = self.filter.waiting().then(|| tokio::time::Instant::now() + crate::modes::Filter::WAIT);
                         if d.is_empty() {
                             continue;
@@ -1358,7 +1400,7 @@ impl<R: Remote> Session<'_, R> {
                 _ = sleep_until(self.slow_at) => self.slow(),
                 _ = sleep_until(self.filter_at) => {
                     self.filter_at = None;
-                    let d = self.filter.flush(&self.modes.state);
+                    let d = self.filter.flush(&self.input_state());
                     if !d.is_empty() && reveal.is_open() && !send(&mut ws, Message::Binary(Bytes::from(d)), self.tune.dead).await {
                         return End::Dropped;
                     }

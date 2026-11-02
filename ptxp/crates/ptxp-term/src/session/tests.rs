@@ -1145,7 +1145,7 @@ impl Rig {
 #[tokio::test]
 async fn an_outage_types_nothing_into_the_box_and_the_modes_come_back() {
     let mut r = rig(true).await;
-    r.st.modes.lock().unwrap().extend([Mode::Held(0), Mode::Proto(100, 100, "m1003,e1006,f,p,a1049", b"")]);
+    r.st.modes.lock().unwrap().extend([Mode::Proto(0, 0, "-", b"drawn0"), Mode::Proto(100, 100, "m1003,e1006,f,p,a1049", b"")]);
     let h = r.start(AttachOpts::default());
     let Ev::Init(0, init) = r.next().await else { panic!() };
     assert!(init.contains("PTXP_HOLD_PROTO=2"), "{init}");
@@ -1310,6 +1310,7 @@ async fn a_wake_redials_at_once() {
 #[tokio::test]
 async fn a_report_cut_across_reads_is_whole_or_nothing() {
     let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Proto(0, 0, "-", b"drawn0"));
     let h = r.start(AttachOpts::default());
     r.next().await;
     r.until_out("drawn0").await;
@@ -1324,6 +1325,62 @@ async fn a_report_cut_across_reads_is_whole_or_nothing() {
     // A lone Escape goes after a moment.
     r.key(b"\x1b").await;
     assert_eq!(r.next().await, Ev::Key(0, b"\x1b".to_vec()));
+    r.ctl(0, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
+/// Prod 2026-11-02 (main2, its holder from 2026-10-27): a TUI turned the
+/// mouse on and died without turning it off. The holder said nothing (an
+/// older one cannot), this window still thought the program wanted the
+/// mouse, and every move and scroll was typed at the zsh prompt:
+/// `35;43;22M35;43;21M…64;43;17M…0;43;17m`. Without a holder that vouches
+/// for the modes, this terminal never reports and nothing it sends anyway
+/// reaches the box.
+#[tokio::test]
+async fn with_an_older_holder_a_dead_tuis_mouse_never_types_into_the_shell() {
+    let mut r = rig(true).await;
+    // An older holder: a marker with an offset, no modes.
+    r.st.modes.lock().unwrap().push_back(Mode::Held(0));
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    // The TUI turns any-motion SGR mouse and focus on, then is killed: the
+    // shell's prompt comes back with nothing turning them off.
+    r.ctl(0, Ctl::Send(b"\x1b[?1003h\x1b[?1006h\x1b[?1004hREADME\r\nmain2 /work/Projects/kortix/suna-harness-platform-copy harness-platform-copy > ")).await;
+    r.until_out("copy > ").await;
+    let out = r.out.text();
+    let on = out.rfind("\x1b[?1003h").unwrap();
+    assert!(out[on..].contains("\x1b[?1003l") && out[on..].contains("\x1b[?1004l"), "this terminal was left reporting: {out:?}");
+    // What a terminal still in that mode sends: moves, wheel, a click.
+    for k in [&b"\x1b[<35;43;22M\x1b[<35;43;21M"[..], b"\x1b[<64;43;17M\x1b[<65;43;17M", b"\x1b[<0;43;17M\x1b[<0;43;17m", b"\x1b[I"] {
+        r.key(k).await;
+    }
+    r.key(b"ls\r").await;
+    assert_eq!(r.next().await, Ev::Key(0, b"ls\r".to_vec()), "only the key reaches the box");
+    r.ctl(0, Ctl::Close(1000)).await;
+    let _ = done(h).await;
+}
+
+/// A holder that vouches for the modes (`PTXP_HOLD_PROTO=2`): the program's
+/// mouse works, and when the holder turns it off (the program is gone and
+/// the shell in front) the terminal stops and nothing more is passed.
+#[tokio::test]
+async fn with_a_vouching_holder_the_mouse_works_until_the_holder_turns_it_off() {
+    let mut r = rig(true).await;
+    r.st.modes.lock().unwrap().push_back(Mode::Proto(0, 0, "-", b"drawn0"));
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    r.ctl(0, Ctl::Send(b"\x1b[?1003h\x1b[?1006h")).await;
+    r.until_out("1006h").await;
+    r.key(b"\x1b[<35;43;22M").await;
+    assert_eq!(r.next().await, Ev::Key(0, b"\x1b[<35;43;22M".to_vec()), "the program asked for the mouse");
+    // The holder: the program is gone, the shell in front.
+    r.ctl(0, Ctl::Send(b"\x1b[?1003l\x1b[?1006l> ")).await;
+    r.until_out("> ").await;
+    r.key(b"\x1b[<35;43;21M").await;
+    r.key(b"k").await;
+    assert_eq!(r.next().await, Ev::Key(0, b"k".to_vec()));
     r.ctl(0, Ctl::Close(1000)).await;
     let _ = done(h).await;
 }
