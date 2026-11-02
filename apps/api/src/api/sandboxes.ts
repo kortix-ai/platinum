@@ -125,7 +125,8 @@ import { withHoldCode as withCode } from '../vol/mountHolds';
 import { rootDiskFor, withRootDisks, workDiskFor } from '../vol/rootDisk';
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
-import { hostMeetsVol, insertMountRows, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { writeCreateMounts } from '../vol/createMounts';
+import { hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -407,13 +408,27 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
  * any. Announces the holds (vol/optionalMounts.ts).
  */
 async function createdMounts(orgId: string, sandboxId: string, held: HeldMount[]) {
-  const mounts = await sandboxMounts(sandboxId);
+  // The sandbox is committed: a failed volume read must not turn that into a
+  // 500 (a retry without an idempotency key would create a second sandbox).
+  let mounts: Awaited<ReturnType<typeof sandboxMounts>>;
+  try { mounts = await sandboxMounts(sandboxId); } catch (e) {
+    console.warn('[volume_mounts] lookup failed after create', (e as Error)?.message);
+    return { mounts_unavailable: true };
+  }
   const failures = held.filter((h) => !h.vol).map(serializeUnresolvedHold);
   if (held.length) {
     (await import('../vol/optionalMounts')).announceHolds(orgId, sandboxId,
       [...mounts, ...failures.map((f) => ({ id: null, mount_path: f.mount_path, required: false, code: f.code, state: f.state }))]);
   }
   return { volume_mounts: mounts, ...(failures.length ? { volume_mount_failures: failures } : {}) };
+}
+
+/** volume_mounts of one sandbox, or `false` when the lookup failed (the read answers without them). */
+async function safeSandboxMounts(sandboxId: string) {
+  try { return await sandboxMounts(sandboxId); } catch (e) {
+    console.warn('[volume_mounts] lookup failed', (e as Error)?.message);
+    return false as const;
+  }
 }
 
 async function safeRootDisk(sandboxId: string) {
@@ -4745,9 +4760,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
       if (preparedMounts.length || heldMounts.some((h) => h.vol)) {
-        await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts);
+        // Under a short lock_timeout; an optional mount in its own savepoint
+        // (vol/createMounts.ts), so a stuck volume cannot hold this create.
+        const written = await writeCreateMounts(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts, mayWriteVolumes(auth));
+        preparedMounts = written.prepared;
+        heldMounts = written.held;
         timing.mark('w_mount_rows');
-        await (await import('../vol/rootVolume')).assertSingleWriter(tx, preparedMounts, sbxId);
         timing.mark('w_single_writer');
       }
       // The scratch disk's row, on this host. enqueueHostCommand reads it back
@@ -5386,7 +5404,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const [tpl, fresh, mounts, rootDisk, scratchDisk, workDisk] = await Promise.all([
       sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
       freshenReadinessIfPending(sbx as any),
-      volV1Enabled(sbx.orgId) ? sandboxMounts(sbx.id) : Promise.resolve(null),
+      volV1Enabled(sbx.orgId) ? safeSandboxMounts(sbx.id) : Promise.resolve(null),
       safeRootDisk(sbx.id),
       scratchDiskFor(sbx as any),
       safeWorkDisk(sbx.id),
@@ -5400,7 +5418,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       : [];
     const live = liveResizeView(fresh as any, Date.now(), liveLimits(fresh as any, !!rootDisk, tplMin ?? null));
     const body = { ...withPublicRegion(fresh), root_disk: rootDisk, scratch_disk: scratchDisk, work_disk: workDisk, live_resize: live };
-    return c.json(mounts ? { ...body, volume_mounts: mounts } : body);
+    return c.json(mounts === false ? { ...body, mounts_unavailable: true } : mounts ? { ...body, volume_mounts: mounts } : body);
   })
 
   /**

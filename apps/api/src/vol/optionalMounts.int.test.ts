@@ -10,7 +10,7 @@
 //
 // Driven through the real create and attach handlers against a real schema
 // and a stand-in gateway that answers the subdir stat over TLS like a host.
-import { afterAll, beforeAll, expect } from 'bun:test';
+import { afterAll, beforeAll, expect, spyOn } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -389,4 +389,59 @@ dbTest('a required hot attach of the same folder still answers 503 as before', a
   const att = await quiet(() => post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/drives/company')}`, { volume: drive.name, subdir: '/Company' }));
   expect(await failing).toBeGreaterThan(0);
   expect(att.status).toBe(503);
+});
+
+// ── a stuck volume cannot hold a create ───────────────────────────────────
+
+/** Another transaction holds the volume's rootvol advisory lock, as a stuck create or delete would. */
+async function holdingLock<T>(volId: string, f: () => Promise<T>): Promise<T> {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let locked!: () => void;
+  const ready = new Promise<void>((r) => { locked = r; });
+  const holder = pg.begin(async (t) => {
+    await t`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${volId}`}))`;
+    locked();
+    await gate;
+  });
+  await ready;
+  try { return await f(); } finally { release(); await holder; }
+}
+
+dbTest('a locked volume: an optional mount is held within seconds, the create is 201', async () => {
+  const stuck = await volume();
+  const data = await volume();
+  const t0 = performance.now();
+  const res = await holdingLock(stuck.volId, () => quiet(() => create({
+    '/stuck': { volume: stuck.name, required: false },
+    '/data': { volume: data.name },
+  })));
+  expect(res.status, await res.clone().text()).toBe(201);
+  expect(performance.now() - t0).toBeLessThan(5_000);
+  const body = await res.json() as any;
+  expect(body.volume_mounts.find((m: any) => m.mount_path === '/stuck')).toMatchObject({ required: false, state: 'pending' });
+  expect(body.volume_mounts.find((m: any) => m.mount_path === '/data')).toBeTruthy();
+  expect((await bootMounts(body.id)).map((m) => m.mountPath)).toEqual(['/data']);
+});
+
+dbTest('a locked volume: a required mount fails fast with 503 volume_busy and creates nothing', async () => {
+  const stuck = await volume();
+  const before = await sandboxCount();
+  const t0 = performance.now();
+  const res = await holdingLock(stuck.volId, () => quiet(() => create({ '/stuck': { volume: stuck.name } })));
+  expect(performance.now() - t0).toBeLessThan(5_000);
+  expect(res.status, await res.clone().text()).toBe(503);
+  expect((await res.json() as any).code).toBe('volume_busy');
+  expect(await sandboxCount()).toBe(before);
+});
+
+dbTest('a failed volume read after the create commits is not a 500', async () => {
+  const data = await volume();
+  const mounts = await import('./mounts');
+  const spy = spyOn(mounts, 'sandboxMounts').mockRejectedValue(new Error('connection terminated'));
+  try {
+    const res = await quiet(() => create({ '/data': { volume: data.name } }));
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect((await res.json() as any).mounts_unavailable).toBe(true);
+  } finally { spy.mockRestore(); }
 });
