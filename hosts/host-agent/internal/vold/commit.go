@@ -171,6 +171,7 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 		log.Printf("[vold] %s pause freeze: %v; no epoch taken", m.key(), ferr)
 		return func(bool) {}, false, nil
 	}
+	m.guestBack("froze for a pause")
 	if !m.st.ReadOnly {
 		_, err = m.switchEpoch(false)
 	}
@@ -396,22 +397,40 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 }
 
 // noFreeze answers a commit of a running guest that did not freeze (err).
-// It fails the commit until the run of such commits has lasted
-// CrashFallbackAfter and crashFallbackTries tries; from then on it takes a
-// crash-consistent epoch of the guest as it runs: what reached the device
-// is saved, what is still in the guest's page cache is not (a power loss
-// loses the same). Only with a journal replayer: the epoch's image is only
-// a clean filesystem after its replay. An active epoch that holds nothing
-// but the copies the last shield made (onlyShield) is not committed again.
-// Callers hold commitMu and freezeMu.
+// It fails the commit until a run of such failures, with no freeze of the
+// guest in between (guestBack) and none more than CrashFallbackAfter apart,
+// has lasted CrashFallbackAfter and crashFallbackTries tries. From then on
+// it takes a crash-consistent epoch of the guest as it runs: what reached
+// the device is saved, what is still in the guest's page cache is not (a
+// power loss loses the same). Only with a journal replayer: the epoch's
+// image is only a clean filesystem after its replay.
+//
+// While hostStallMounts or more mounts of this host are failing their
+// freezes together, the host itself is stalled (prod node-5, 2026-11-02:
+// 58 guests unreachable for 6 minutes, all of which came back): it waits
+// for that to clear, up to crashFallbackCeiling. An active epoch that holds
+// nothing but the copies the last shield made (onlyShield) is not committed
+// again. Callers hold commitMu and freezeMu.
 func (m *Mount) noFreeze(err error) (*epoch, time.Duration, error) {
 	now := time.Now()
+	if !m.noFreezeLast.IsZero() && now.Sub(m.noFreezeLast) > CrashFallbackAfter {
+		m.noFreezeSince, m.noFreezeTries, m.noFreezeStall = time.Time{}, 0, false // a new run
+	}
 	if m.noFreezeSince.IsZero() {
 		m.noFreezeSince = now
 	}
 	m.noFreezeTries++
+	m.noFreezeLast = now
+	failing := m.d.noteNoFreeze(m, now)
 	stuck := now.Sub(m.noFreezeSince)
 	if stuck < CrashFallbackAfter || m.noFreezeTries < crashFallbackTries || m.d.cfg.Journal == nil {
+		return nil, 0, err
+	}
+	if failing >= hostStallMounts && stuck < crashFallbackCeiling {
+		if !m.noFreezeStall {
+			m.noFreezeStall = true
+			log.Printf("[vold] %s no crash-consistent save yet: %d mounts on this host fail their freezes at once (%v)", m.key(), failing, err)
+		}
 		return nil, 0, err
 	}
 	ls := m.ls.Load()
@@ -428,14 +447,15 @@ func (m *Mount) noFreeze(err error) (*epoch, time.Duration, error) {
 }
 
 // guestBack ends a run of commits without a freeze: the guest answered
-// (how). Callers hold commitMu.
+// (how). Callers hold freezeMu.
 func (m *Mount) guestBack(how string) {
 	if m.noFreezeSince.IsZero() {
 		return
 	}
-	log.Printf("[vold] %s the guest %s again after %s of commits without a freeze (%d tries): saving normally", m.key(), how,
+	log.Printf("[vold] %s the guest %s again after %s of failed freezes (%d tries): saving normally", m.key(), how,
 		time.Since(m.noFreezeSince).Round(time.Second), m.noFreezeTries)
-	m.noFreezeSince, m.noFreezeTries = time.Time{}, 0
+	m.noFreezeSince, m.noFreezeLast, m.noFreezeTries, m.noFreezeStall = time.Time{}, time.Time{}, 0, false
+	m.d.clearNoFreeze(m)
 }
 
 // onlyShield reports whether epoch e holds nothing but the units the last
@@ -445,38 +465,67 @@ func (m *Mount) onlyShield(e *epoch) bool {
 }
 
 // shieldReplay keeps the journal replay of a live crash epoch e (sc) off
-// the device its running guest reads. The replay is the commit's image; the
-// guest must go on seeing the device it wrote, journal and recovery flag
-// included, or a later crash epoch would replay nothing. So each unit the
-// replay changed, unless a newer layer already holds it, is copied, as it
-// reads below the replay (pre), into the epoch right above e: the active
-// one, or a newer frozen one. Readers see the same bytes before and after,
-// and the copies go out with that epoch's commit, whose image is then again
-// the device as the guest has it. Guest writes are held off meanwhile
-// (wmu), so none lands between the check and the copy. Units the replay
-// left as they were need nothing. Callers hold commitMu.
+// the device its running guest reads. The replay is the commit's image and,
+// once the commit lands, the base; the guest must go on seeing the device
+// it wrote, journal and recovery flag included, or a later crash epoch
+// would replay nothing. Guest reads never see a live epoch's replay
+// (replayFor), so only the base after the landing is at stake: each unit
+// the replay changed, unless a newer layer already holds it, is copied as
+// it read before the replay (pre) into the epoch right above e (the active
+// one, or a newer frozen one). Those copies go out with that epoch's
+// commit, whose image is then again the device as the guest has it.
+//
+// It works in batches of shieldBatch units: each is read and compared
+// without a lock, then copied with guest writes held off (wmu), and
+// whether a newer layer holds a unit is checked again under that lock, so
+// no guest write lands between the check and the copy. Memory and the time
+// writes are held stay bounded whatever the guest left in its journal.
+// Callers hold commitMu, and publish sc only after it returns.
 func (m *Mount) shieldReplay(ctx context.Context, e *epoch, sc *Scratch, pre ImageView) (int, error) {
-	type unit struct {
-		u int64
-		b []byte
-	}
-	var keep []unit
+	units := sc.Units()
+	pb := make([]byte, shieldBatch*UnitSize)
 	rb := make([]byte, UnitSize)
-	for _, u := range sc.Units() {
-		b := make([]byte, UnitSize)
-		if err := pre.ReadAt(ctx, b, u*UnitSize); err != nil {
-			return 0, err
+	keep := make([]int64, 0, shieldBatch)
+	n := 0
+	for len(units) > 0 {
+		if err := ctx.Err(); err != nil {
+			return n, err
 		}
-		if err := sc.readUnit(u, 0, rb); err != nil {
-			return 0, err
+		batch := units[:min(len(units), shieldBatch)]
+		units = units[len(batch):]
+		keep = keep[:0]
+		for _, u := range batch {
+			b := pb[len(keep)*UnitSize : (len(keep)+1)*UnitSize]
+			if err := pre.ReadAt(ctx, b, u*UnitSize); err != nil {
+				return n, err
+			}
+			if err := sc.readUnit(u, 0, rb); err != nil {
+				return n, err
+			}
+			if !bytes.Equal(b, rb) {
+				keep = append(keep, u)
+			}
 		}
-		if !bytes.Equal(b, rb) {
-			keep = append(keep, unit{u, b})
+		if len(keep) == 0 {
+			continue
+		}
+		k, err := m.copyUpShield(e, keep, pb)
+		n += k
+		if err != nil {
+			return n, err
 		}
 	}
-	if len(keep) == 0 {
-		return 0, nil
-	}
+	return n, nil
+}
+
+// shieldBatch is how many units shieldReplay reads, compares and copies at
+// a time (1 MiB of copies).
+const shieldBatch = 256
+
+// copyUpShield copies keep (their bytes back to back in pb) into the epoch
+// right above e, each unless a layer above e holds it, with guest writes
+// held off.
+func (m *Mount) copyUpShield(e *epoch, keep []int64, pb []byte) (int, error) {
 	m.wmu.Lock()
 	defer m.wmu.Unlock()
 	m.lsMu.Lock()
@@ -497,10 +546,10 @@ func (m *Mount) shieldReplay(ctx context.Context, e *epoch, sc *Scratch, pre Ima
 	}
 	to := above[len(above)-1]
 	n := 0
-	for _, k := range keep {
+	for i, u := range keep {
 		held := false
 		for _, a := range above {
-			if a.bm.state(k.u) != unitNone || a.replay.Has(k.u) {
+			if a.bm.state(u) != unitNone || a.rp().Has(u) {
 				held = true
 				break
 			}
@@ -508,14 +557,12 @@ func (m *Mount) shieldReplay(ctx context.Context, e *epoch, sc *Scratch, pre Ima
 		if held {
 			continue
 		}
-		if _, err := to.ovl.WriteAt(k.b, k.u*UnitSize); err != nil {
+		if _, err := to.ovl.WriteAt(pb[i*UnitSize:(i+1)*UnitSize], u*UnitSize); err != nil {
 			return n, fmt.Errorf("keep the replay of epoch %d off the device: %w", e.id, err)
 		}
-		to.bm.setWritten(k.u, k.u+1)
-		to.bm.bump(k.u/unitsPerBlock, k.u/unitsPerBlock) // what the write-behind stored of it is stale
-		if to == ls.active {
-			m.markFlushDirty(k.u/unitsPerBlock, k.u/unitsPerBlock)
-		}
+		to.bm.setWritten(u, u+1)
+		to.bm.bump(u/unitsPerBlock, u/unitsPerBlock) // what the write-behind stored of it is stale
+		m.markFlushDirty(u/unitsPerBlock, u/unitsPerBlock)
 		n++
 	}
 	if n > 0 {
@@ -527,6 +574,22 @@ func (m *Mount) shieldReplay(ctx context.Context, e *epoch, sc *Scratch, pre Ima
 		}
 	}
 	return n, nil
+}
+
+// liveReplays bounds the journal replays of live crash epochs that run at
+// once on this host (each is a pt-volfs run and a shield pass).
+var liveReplays = make(chan struct{}, liveReplayMax)
+
+const liveReplayMax = 2
+
+// liveReplaySlot waits for a live replay slot; release gives it back.
+func liveReplaySlot(ctx context.Context) (release func(), err error) {
+	select {
+	case liveReplays <- struct{}{}:
+		return func() { <-liveReplays }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // freezeGuest freezes the guest's filesystem for hold. Callers hold freezeMu:
@@ -1521,11 +1584,21 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		}
 	}()
 	base := m.ls.Load().base
-	if e.crash && e.replay == nil && m.d.cfg.Journal != nil {
+	if e.crash && e.rp() == nil && m.d.cfg.Journal != nil {
 		enterStage(ctx, "replay")
 		// The replay becomes part of the base once this commit lands. A VM
 		// that is down reads none of it; a running guest's (e.live) is kept
 		// off its device by shieldReplay.
+		if e.live.Load() {
+			// A host whose guests all stall at once must not run a replay
+			// (pt-volfs) for every mount together.
+			release, werr := liveReplaySlot(ctx)
+			if werr != nil {
+				return failIntent(fmt.Errorf("journal replay: %w", werr))
+			}
+			defer release()
+		}
+		// The epoch as the guest wrote it, without any replay.
 		pin := &layerSet{frozen: []*epoch{e}, base: base}
 		pv := view{ls: pin, br: commitReader{m}}
 		sc, serr := NewScratch(pv, replayPath(m.dir, e.id), MaxReplayBytes)
@@ -1536,7 +1609,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			sc.Remove()
 			return failIntent(fmt.Errorf("journal replay: %w", rerr))
 		}
-		if e.live && sc.Len() > 0 {
+		if e.live.Load() && sc.Len() > 0 {
 			n, serr := m.shieldReplay(ctx, e, sc, pv)
 			if serr != nil {
 				sc.Remove()
@@ -1550,7 +1623,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			for _, u := range sc.Units() {
 				e.bm.touch(u / unitsPerBlock)
 			}
-			e.replay = sc
+			e.replay.Store(sc)
 		}
 	}
 	tReplay := time.Since(t0)
@@ -1765,7 +1838,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		if m.d.cfg.Index == nil {
 			return ErrNoIndexer
 		}
-		pin := &layerSet{frozen: []*epoch{e}, base: base}
+		pin := &layerSet{frozen: []*epoch{e}, base: base, commit: true}
 		if e.carrier {
 			pin = &layerSet{base: base}
 		}
@@ -2075,7 +2148,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	case resp.Outcome == "fast":
 		m.st.PendingJobs = nil // fast means head was our base: nothing of ours is pending
 	}
-	if e.replay != nil {
+	if e.rp() != nil {
 		m.st.Replayed = true
 	}
 	m.st.LastCommitID = m.st.BaseCommitID
@@ -2388,7 +2461,7 @@ func (e *epoch) cloneFrom(dirty []int64, n int64) int64 {
 // of them replayed.
 func (e *epoch) wholeBlock(blk int64) bool {
 	for u := blk * unitsPerBlock; u < (blk+1)*unitsPerBlock; u++ {
-		if e.bm.state(u) != unitWritten || e.replay.Has(u) {
+		if e.bm.state(u) != unitWritten || e.rp().Has(u) {
 			return false
 		}
 	}
@@ -2481,7 +2554,7 @@ func (m *Mount) composeBlockL1(ctx context.Context, e *epoch, base *ImageMap, bl
 	u0 := blk * unitsPerBlock
 	full, whole := true, true
 	for u := u0; u < u0+unitsPerBlock; u++ {
-		st, r := e.bm.state(u), e.replay.Has(u)
+		st, r := e.bm.state(u), e.rp().Has(u)
 		if st == unitNone && !r {
 			full, whole = false, false
 			break
@@ -2499,8 +2572,8 @@ func (m *Mount) composeBlockL1(ctx context.Context, e *epoch, base *ImageMap, bl
 	}
 	for u := u0; u < u0+unitsPerBlock; {
 		st := e.bm.state(u)
-		if e.replay.Has(u) {
-			if err := e.replay.readUnit(u, 0, buf[(u-u0)*UnitSize:(u-u0+1)*UnitSize]); err != nil {
+		if e.rp().Has(u) {
+			if err := e.rp().readUnit(u, 0, buf[(u-u0)*UnitSize:(u-u0+1)*UnitSize]); err != nil {
 				return Sha{}, err
 			}
 			u++
@@ -2511,7 +2584,7 @@ func (m *Mount) composeBlockL1(ctx context.Context, e *epoch, base *ImageMap, bl
 			continue
 		}
 		v := u + 1
-		for v < u0+unitsPerBlock && e.bm.state(v) == st && !e.replay.Has(v) {
+		for v < u0+unitsPerBlock && e.bm.state(v) == st && !e.rp().Has(v) {
 			v++
 		}
 		seg := buf[(u-u0)*UnitSize : (v-u0)*UnitSize]
@@ -4003,8 +4076,8 @@ func (m *Mount) makeDurable() error {
 		if err := e.bm.sync(); err != nil {
 			return err
 		}
-		if e.replay != nil {
-			if err := e.replay.f.Sync(); err != nil {
+		if e.rp() != nil {
+			if err := e.rp().f.Sync(); err != nil {
 				return err
 			}
 		}
@@ -4216,7 +4289,7 @@ func (d *Daemon) guest() Guest {
 // units plus whatever a journal replay rewrote.
 func (e *epoch) dirtyExtents() []Extent {
 	ex := e.bm.dirtyExtents()
-	if e.replay == nil {
+	if e.rp() == nil {
 		return ex
 	}
 	seen := map[int64]bool{}
@@ -4225,7 +4298,7 @@ func (e *epoch) dirtyExtents() []Extent {
 			seen[u] = true
 		}
 	}
-	for _, u := range e.replay.Units() {
+	for _, u := range e.rp().Units() {
 		if !seen[u] {
 			ex = append(ex, Extent{Off: u * UnitSize, Len: UnitSize})
 		}

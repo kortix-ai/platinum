@@ -226,7 +226,7 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 // write-behind stored exactly what a compose would produce now.
 func (m *Mount) wbReuse(ctx context.Context, e *epoch, base *ImageMap, blk int64, buf []byte) (Sha, bool) {
 	w := m.d.wb
-	if !w.on() || e.replay != nil || e.bm.wseq == nil {
+	if !w.on() || e.rp() != nil || e.bm.wseq == nil {
 		return Sha{}, false
 	}
 	s := &m.wb

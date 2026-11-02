@@ -285,7 +285,7 @@ func seedBlocks(blks []int64, eps []*epoch, nBlocks int64) []int64 {
 		for _, b := range e.bm.dirtyBlocks() {
 			add(b)
 		}
-		for _, u := range e.replay.Units() {
+		for _, u := range e.rp().Units() {
 			add(u / unitsPerBlock)
 		}
 	}
@@ -306,7 +306,7 @@ func (m *Mount) syncEpochs(f *flushState, eps []*epoch, blks []int64) error {
 				break
 			}
 		}
-		if !touched && e.replay == nil {
+		if !touched && e.rp() == nil {
 			continue
 		}
 		if err := unix.Fdatasync(int(e.ovl.Fd())); err != nil {
@@ -315,8 +315,8 @@ func (m *Mount) syncEpochs(f *flushState, eps []*epoch, blks []int64) error {
 		if err := e.bm.sync(); err != nil {
 			return err
 		}
-		if e.replay != nil {
-			if err := e.replay.f.Sync(); err != nil {
+		if e.rp() != nil {
+			if err := e.rp().f.Sync(); err != nil {
 				return err
 			}
 		}

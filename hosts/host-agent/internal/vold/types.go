@@ -36,8 +36,15 @@ const (
 	// Past it, and after crashFallbackTries failed freezes in a row, each
 	// commit takes the device as it stands (crash-consistent: what a power
 	// loss would leave) instead of failing; the first freeze that answers
-	// ends it.
-	CrashFallbackAfter = 60 * time.Second
+	// ends it. It stays well under the default RPO throttle (15 minutes),
+	// and over a host-wide stall that passes in a few minutes.
+	CrashFallbackAfter = 5 * time.Minute
+	// crashFallbackCeiling: while hostStallMounts or more mounts of the host
+	// fail their freezes within hostStallWindow, the fallback waits for the
+	// host to recover, up to this long.
+	crashFallbackCeiling = 10 * time.Minute
+	hostStallMounts      = 4
+	hostStallWindow      = time.Minute
 
 	crashFallbackTries = 3
 

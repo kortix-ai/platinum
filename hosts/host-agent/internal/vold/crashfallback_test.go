@@ -211,7 +211,7 @@ func TestShieldReplayIntoNewerFrozenEpoch(t *testing.T) {
 		}
 	}
 	e, err := m.switchEpochAs(true, true)
-	if err != nil || e == nil || !e.live {
+	if err != nil || e == nil || !e.live.Load() {
 		t.Fatalf("live crash epoch: %v %v", e, err)
 	}
 	if err := m.writeAt(ctx, unitOf("home: newer"), uHome*UnitSize); err != nil {
@@ -242,5 +242,72 @@ func TestShieldReplayIntoNewerFrozenEpoch(t *testing.T) {
 	base := &layerSet{base: m.ls.Load().base}
 	if got := readUnit(t, m, base, uJournal); got != "jsb: start=17" {
 		t.Fatalf("the newer epoch's image has journal superblock %q, want the device's", got)
+	}
+}
+
+// A host whose guests all stop answering at once is stalled, not one wedged
+// guest (prod node-5: 58 guests for 6 minutes, all back after): the
+// fallback waits for it, up to crashFallbackCeiling. A failure more than
+// CrashFallbackAfter after the last one starts a new run.
+func TestCrashFallbackWaitsOutAHostStall(t *testing.T) {
+	ctx := context.Background()
+	m, cp, _ := newFastMount(t, 8*BlockSize, true)
+	m.d.cfg.Journal = &replayStub{}
+	m.d.setGuest(&wedgedGuest{})
+	m.caps.Store(&[]string{GuestCap})
+	if err := m.writeAt(ctx, unitOf("data"), 2*unitsPerBlock*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	others := func() {
+		for i := 0; i < hostStallMounts-1; i++ {
+			m.d.noteNoFreeze(&Mount{}, time.Now())
+		}
+	}
+	others()
+	for i := 0; i < crashFallbackTries; i++ {
+		if _, err := m.runCommit(ctx, CommitOpts{Reason: "background"}); err == nil {
+			t.Fatal("want the freeze failure")
+		}
+	}
+	m.noFreezeSince = m.noFreezeSince.Add(-CrashFallbackAfter)
+	others()
+	if _, err := m.runCommit(ctx, CommitOpts{Reason: "background"}); err == nil || len(cp.reqs) != 0 {
+		t.Fatalf("fell back during a host-wide stall: err=%v, %d submits", err, len(cp.reqs))
+	}
+	m.noFreezeSince = m.noFreezeSince.Add(-crashFallbackCeiling)
+	others()
+	if _, err := m.runCommit(ctx, CommitOpts{Reason: "background"}); err != nil || len(cp.reqs) != 1 || !cp.reqs[0].Stats.CrashConsistent {
+		t.Fatalf("past the ceiling: err=%v, %d submits", err, len(cp.reqs))
+	}
+
+	// A failure long after the last one is a new run.
+	if err := m.writeAt(ctx, unitOf("more"), 3*unitsPerBlock*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	m.noFreezeLast = m.noFreezeLast.Add(-2 * CrashFallbackAfter)
+	if _, err := m.runCommit(ctx, CommitOpts{Reason: "background"}); err == nil || len(cp.reqs) != 1 || m.noFreezeTries != 1 {
+		t.Fatalf("a failure after a gap: err=%v, %d submits, tries %d", err, len(cp.reqs), m.noFreezeTries)
+	}
+}
+
+// A live crash epoch is recorded with Crash false: a build that does not
+// know LiveCrash commits its image unreplayed instead of replaying it into
+// the base under the running guest. This build still knows what it is.
+func TestLiveCrashEpochRecord(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	if err := m.writeAt(context.Background(), unitOf("x"), 0); err != nil {
+		t.Fatal(err)
+	}
+	e, err := m.switchEpochAs(true, true)
+	if err != nil || e == nil || !e.crash || !e.live.Load() {
+		t.Fatalf("switch: %+v %v", e, err)
+	}
+	for _, r := range m.st.Epochs {
+		if r.E == e.id && (r.Crash || !r.LiveCrash) {
+			t.Fatalf("record %+v: want Crash=false LiveCrash=true", r)
+		}
+	}
+	if m.restorable() {
+		t.Fatal("a mount with a live crash epoch pending is restorable")
 	}
 }
