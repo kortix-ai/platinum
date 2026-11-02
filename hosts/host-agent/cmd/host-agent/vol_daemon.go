@@ -531,7 +531,7 @@ func startVolSupervisor(ctx context.Context) {
 		t := time.NewTicker(250 * time.Millisecond)
 		defer t.Stop()
 		fails, tick, checks := 0, 0, 0
-		var keptPush time.Time
+		var keptPush, faultHandoff time.Time
 		// restart replaces a daemon judged wedged.
 		restart := func(why string) {
 			log.Printf("[host-agent] volumes: %s; restarting the daemon", why)
@@ -611,6 +611,21 @@ func startVolSupervisor(ctx context.Context) {
 			volLive.answered()
 			if why, stuck := volStuckMount(st.Mounts); stuck {
 				restart(why)
+				continue
+			}
+			if why, faulted := volFaultedMount(st.Mounts); faulted && time.Since(faultHandoff) >= volFaultHandoffEvery {
+				// Its overlay files were unmapped under it: only a new daemon,
+				// mapping them afresh, can serve it again. Handed off, not
+				// killed: every other device stalls for one recovery.
+				faultHandoff = time.Now()
+				log.Printf("[host-agent] volumes: %s; handing the daemon off so the next one reopens it", why)
+				pid := int(volDaemonPid.Load())
+				hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				_ = c.Handoff(hctx)
+				cancel()
+				waitPidGone(pid, 30*time.Second)
+				volSetClient(nil)
+				volDaemonPid.Store(0)
 				continue
 			}
 			volL1Bytes.Store(st.L1Bytes)

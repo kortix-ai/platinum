@@ -31,6 +31,38 @@ import (
 type volBootDisk struct {
 	Mount  vold.VolMount
 	Device vold.Device
+	// Reopened: the boot asked for a generation left unflushed on this host
+	// (VolMount.Reopen), whether the daemon reopened it or, gone, opened its
+	// fallback. Its device is never closed with a discard (volCloseBootDisk).
+	Reopened bool
+}
+
+// volCloseBootDisk closes the device of a boot that failed or left it out.
+// A device that is only the boot's is discarded: no guest wrote to it that
+// anything else needs. A reopened unflushed generation holds the only copy
+// of the last session's writes in its overlays (and its fallback, once a
+// guest ran, writes of its own): a discard retired it and they were gone.
+// It is closed without one, and the closed mount commits what it holds. kept
+// reports such a close, flushed whether nothing was left to commit.
+func volCloseBootDisk(sandboxID string, c *vold.Client, d volBootDisk) (kept, flushed bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if !d.Reopened {
+		_, _ = c.Close(ctx, d.Mount.MountID, d.Mount.Generation, true, false)
+		return false, false
+	}
+	cr, err := c.CloseFull(ctx, d.Mount.MountID, d.Mount.Generation, false, false, true)
+	if err != nil {
+		log.Printf("[host-agent] %s: close reopened volume mount %s/g%d: %v", sandboxID, d.Mount.MountID, d.Mount.Generation, err)
+	}
+	return true, err == nil && cr.Flushed && cr.Dropped == ""
+}
+
+// volReportKeptBootDisk reports a reopened mount a failed boot closed with
+// its writes still to commit: unflushed, so no start opens it afresh before
+// they land (the closed mount reports their landing itself).
+func volReportKeptBootDisk(sandboxID string, d volBootDisk, why string) {
+	volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "unflushed", Generation: d.Mount.Generation, Error: why})
 }
 
 var (
@@ -213,12 +245,13 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 				errs[i] = err
 				return
 			}
+			reopened := m.Reopen
 			if m.Reopen && m.Fallback != nil && mi.Generation == m.Fallback.Generation {
 				// The unflushed generation was gone: the daemon opened the next
 				// one at head, and that is what the mount report must name.
 				m = *m.Fallback
 			}
-			opened[i] = volBootDisk{Mount: m, Device: mi.Device}
+			opened[i] = volBootDisk{Mount: m, Device: mi.Device, Reopened: reopened}
 		}()
 	}
 	wg.Wait()
@@ -231,8 +264,15 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 			continue
 		}
 		for j, d := range opened {
-			if errs[j] == nil {
-				_, _ = c.Close(context.Background(), d.Mount.MountID, d.Mount.Generation, true, false)
+			if errs[j] != nil {
+				continue
+			}
+			// A reopened generation still holding writes stays unflushed:
+			// left as the start found it, the control plane parked it, and
+			// the next start opened the next generation at head while this
+			// one still committed (refused for an exclusive mount).
+			if kept, flushed := volCloseBootDisk(sandboxID, c, d); kept && !flushed {
+				volReportKeptBootDisk(sandboxID, d, fmt.Sprintf("the boot failed: open volume mount %s: %v", mounts[i].MountID, err))
 			}
 		}
 		return fmt.Errorf("open volume mount %s: %w", mounts[i].MountID, err)
@@ -406,7 +446,8 @@ func volWithCaps(result any, caps []string) any {
 // fails the boot stops the VM first and then closes them.
 type volBootRefused struct {
 	*vold.CodedError
-	disks []volBootDisk
+	sandboxID string
+	disks     []volBootDisk
 	// mountFailed: a guest mount failed (rather than the template lacking
 	// support). Every boot fails on it, a start as well as a create.
 	mountFailed bool
@@ -419,9 +460,11 @@ func (r *volBootRefused) closeDisks() {
 		return
 	}
 	for _, d := range r.disks {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = c.Close(ctx, d.Mount.MountID, d.Mount.Generation, true, false)
-		cancel()
+		// Reported with the refusal before this close: one still holding
+		// writes is reported again, unflushed.
+		if kept, flushed := volCloseBootDisk(r.sandboxID, c, d); kept && !flushed {
+			volReportKeptBootDisk(r.sandboxID, d, "not mounted: "+r.Msg)
+		}
 	}
 }
 
@@ -588,7 +631,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 		for _, a := range shares {
 			volReport(sandboxID, a.AttachmentID, vold.MountReport{State: "failed", Code: volTemplateLacksSupport, GuestCaps: caps, Error: volUnsupportedErr().Msg})
 		}
-		return &volBootRefused{CodedError: ce, disks: disks}
+		return &volBootRefused{CodedError: ce, sandboxID: sandboxID, disks: disks}
 	}
 	// The guest mounts go out together. Each is its own disk at its own path
 	// (the CP refuses volume mounts that nest), the agent serves every request
@@ -646,7 +689,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 			if errors.As(err, &ce) && ce.Code != "" {
 				code = ce.Code
 			}
-			refused = &volBootRefused{CodedError: &vold.CodedError{Code: code, GuestCaps: caps,
+			refused = &volBootRefused{sandboxID: sandboxID, CodedError: &vold.CodedError{Code: code, GuestCaps: caps,
 				Msg: fmt.Sprintf("the volume for %s could not be mounted in the sandbox: %v", d.Mount.MountPath, err)},
 				disks: disks, mountFailed: true}
 		}
@@ -666,7 +709,7 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 			if errors.As(shareErrs[i], &ce) && ce.Code != "" {
 				code = ce.Code
 			}
-			refused = &volBootRefused{CodedError: &vold.CodedError{Code: code, GuestCaps: caps,
+			refused = &volBootRefused{sandboxID: sandboxID, CodedError: &vold.CodedError{Code: code, GuestCaps: caps,
 				Msg: fmt.Sprintf("the node share for %s could not be mounted in the sandbox: %v", a.MountPath, shareErrs[i])},
 				disks: disks, mountFailed: true}
 		}
@@ -812,8 +855,16 @@ func volAwaitRootReport(sandboxID string) bool {
 	return sent
 }
 
-// volAbortBoot drops the devices of a boot that failed.
+// volAbortBoot drops the devices of a boot that failed. A reopened unflushed
+// generation keeps its writes (volCloseBootDisk) and, still holding some, is
+// reported unflushed.
 func volAbortBoot(sandboxID string) {
+	volAbortBootFor(sandboxID, "the boot failed")
+}
+
+// volAbortBootFor is volAbortBoot, and reports which mounts it closed still
+// holding writes, why going with their unflushed report.
+func volAbortBootFor(sandboxID, why string) map[string]bool {
 	// A root report sent while the guest booted lands first: the boot's
 	// failure (its completion, or the reports below) is what the row ends on.
 	volAwaitRootReport(sandboxID)
@@ -823,24 +874,31 @@ func volAbortBoot(sandboxID string) {
 	volBootMu.Unlock()
 	c := volClient()
 	if c == nil {
-		return
+		return nil
 	}
+	unflushed := map[string]bool{}
 	for _, d := range disks {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = c.Close(ctx, d.Mount.MountID, d.Mount.Generation, true, false)
-		cancel()
+		if kept, flushed := volCloseBootDisk(sandboxID, c, d); kept && !flushed {
+			unflushed[d.Mount.MountID] = true
+			volReportKeptBootDisk(sandboxID, d, why)
+		}
 	}
+	return unflushed
 }
 
 // volAbortBootReport is volAbortBoot for a boot that goes on without the
 // devices: each mount is reported unmounted, which parks it (the sandbox is
-// alive), so the next start remounts it at head.
+// alive), so the next start remounts it at head. One closed still holding
+// writes is reported unflushed instead.
 func volAbortBootReport(sandboxID, why string) {
 	volBootMu.Lock()
 	disks := volBootDisks[sandboxID]
 	volBootMu.Unlock()
-	volAbortBoot(sandboxID)
+	unflushed := volAbortBootFor(sandboxID, why)
 	for _, d := range disks {
+		if unflushed[d.Mount.MountID] {
+			continue
+		}
 		volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "unmounted", Generation: d.Mount.Generation, Error: why})
 	}
 }

@@ -375,7 +375,7 @@ func (a *volLogApplier) stepView(ctx context.Context, s volLogStep) error {
 			n["kept"]++
 			continue
 		}
-		dels = append(dels, volGuardOp{del: true, path: e.Path, expect: local.raw})
+		dels = append(dels, volGuardOp{del: true, path: e.Path, expect: local.guard()})
 		gone = append(gone, vold.AdoptEntry{Path: e.Path, Vid: e.BaseVid, Gone: true})
 		delEff[e.Path] = e
 	}
@@ -398,7 +398,7 @@ func (a *volLogApplier) stepView(ctx context.Context, s volLogStep) error {
 		}
 		expect := "MISSING"
 		if local.exists {
-			expect = local.raw
+			expect = local.guard()
 		}
 		items = append(items, volStageItem{path: e.Path, e: p.we, expect: expect})
 		byEntry[p.we] = p

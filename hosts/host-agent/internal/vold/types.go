@@ -177,7 +177,14 @@ const (
 // 13: a volume.logapply may carry its append's rows (prev, last, entries:
 // cmd/host-agent vol_logapply.go); a run whose cursor is at or past prev
 // applies them before it reads the log (it still reads it after them).
-const VolCapability = 13
+// 14: a volume.logapply that arrives while the mount's run goes on hands its
+// rows to that run, which applies them instead of reading them from the log
+// again (13 dropped them, and every carried row crossed the link twice); a
+// run that fails is run again, backing off, and a run deferred past its
+// tries goes on at a slow pace instead of stopping; and a run that left
+// entries to the merge has the mount synced once the log goes quiet. The
+// control plane carries rows only to hosts at 14 (VOL_V_DRIVE_LOG_INLINE).
+const VolCapability = 14
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).
@@ -477,6 +484,14 @@ type HeadResp struct {
 	// Unsettled (settled heads only): a merge of the mount's own commits was
 	// still waiting when the wait ran out, so head may not contain them.
 	Unsettled bool `json:"unsettled,omitempty"`
+	// A sub_path mount's sync that named the commit its mount shows (from):
+	// Behind, Head is the folder's image at an earlier head (HeadCommitID is
+	// the head) that already contains the mount's commits; Deriving, there is
+	// no newer image of the folder yet (Head is empty). Either way the control
+	// plane sends the mount another sync once the head's image is derived.
+	Behind       bool   `json:"behind,omitempty"`
+	Deriving     bool   `json:"deriving,omitempty"`
+	HeadCommitID string `json:"headCommitId,omitempty"`
 }
 
 type MountReport struct {
