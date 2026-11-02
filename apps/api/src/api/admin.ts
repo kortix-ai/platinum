@@ -1008,6 +1008,22 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // Work Platinum does and absorbs, per org (internalCosts.ts): derivations,
+  // merges, node-share replicas, boots, their failures and retries, and the
+  // block sweep. Never billed. Heaviest first, so a runaway (a derivation
+  // re-enqueued every 45 s for hours) is the first row.
+  //   ?days=1..30 (default 7)  ?org_id=<org>  ?limit=1..1000 (default 200)
+  .get('/billing/internal-costs', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const days = Math.min(30, Math.max(1, Math.trunc(Number(c.req.query('days') ?? 7)) || 7));
+    const limit = Math.min(1000, Math.max(1, Math.trunc(Number(c.req.query('limit') ?? 200)) || 200));
+    const orgId = c.req.query('org_id') || undefined;
+    const sinceDay = new Date(Date.now() - (days - 1) * 86_400_000).toISOString().slice(0, 10);
+    const { listInternalCosts } = await import('../internalCosts');
+    return c.json({ since_day: sinceDay, billed: false, rows: await listInternalCosts({ sinceDay, orgId, limit }) });
+  })
+
   .get('/billing/blast-radius', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
@@ -2453,30 +2469,53 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // GET every key with its effective value, default, source (db|default), bounds.
   .get('/config.json', (c) => c.json({ config: effectiveConfig() }))
 
-  // POST /internal/admin/vol/gc/run  {org_id?, retention?, dry_run?, now_ms?}
+  // POST /internal/admin/vol/gc/run  {org_id?, retention?, dry_run?, now_ms?, wait?}
   // Volumes v1 GC on demand: the retention pass (hourly on the region leader)
   // then the block sweep (daily) for one org, or every org under the sweep
-  // lease. now_ms runs this pass at another clock (a rig proving the 48 h
+  // lease. A big org's sweep takes minutes, so this answers 202 with a run id
+  // at once; poll GET /vol/gc/run/:id (state running|done|failed, the sweeps
+  // when done, shards_done while one org runs). 409 while another sweep holds
+  // the lease. wait: true holds the request for the result (200), as before.
+  // now_ms runs this pass at another clock (a rig proving the 48 h
   // trash cycle); the sweep still keeps anything an active intent or the live
-  // set holds, so it can only reclaim what is unreachable.
+  // set holds, so it can only reclaim what is unreachable. One org at now_ms
+  // records no progress, bill or reach (gc.ts sweepOrgHoldingLease).
   .post('/vol/gc/run', async (c) => {
     const body = z.object({
       org_id: z.string().min(1).max(128).optional(), retention: z.boolean().default(true),
-      dry_run: z.boolean().default(false), now_ms: z.number().int().positive().optional(),
+      dry_run: z.boolean().default(false), now_ms: z.number().int().positive().optional(), wait: z.boolean().default(false),
     }).safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
-    const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs } = body.data;
+    const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs, wait } = body.data;
     const gc = await import('../vol/gc');
-    const retained = retention && !dryRun ? await gc.runRetention(nowMs ?? Date.now()) : null;
-    const sweeps = orgId ? [await gc.sweepOrg(orgId, { dryRun, now: nowMs })] : await gc.runBlockSweep({ dryRun });
+    // One org: under the sweep lease, never beside the real run (gc.ts acquireOrgSweep).
+    const run = await gc.startAdminGc({ org: orgId, retention, dryRun, now: nowMs });
+    if (!run) return c.json({ error: 'block sweep running: try again when it ends', code: 'conflict' }, 409);
     const auth = c.get('auth');
     await auditRaw({
       orgId: orgId ?? null, apiKeyId: auth?.apiKeyId ?? null,
       action: 'volume.gc.run', resourceType: 'volume', resourceId: orgId ?? '*',
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { dry_run: dryRun, retention, now_ms: nowMs ?? null, actor_role: auth?.role ?? 'unknown' },
+      metadata: { dry_run: dryRun, retention, now_ms: nowMs ?? null, run_id: run.id, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
-    return c.json({ retention: retained, sweeps });
+    if (wait) {
+      for (;;) {
+        const st = await gc.adminGcStatus(run.id);
+        if (st && st.state !== 'running') {
+          if (st.state === 'failed') return c.json({ error: st.error ?? 'failed', code: 'internal', run_id: run.id }, 500);
+          return c.json({ retention: st.retained ?? null, sweeps: st.sweeps ?? [] });
+        }
+        await Bun.sleep(500);
+      }
+    }
+    return c.json({ run_id: run.id, state: 'running', status_url: `/internal/admin/vol/gc/run/${run.id}` }, 202);
+  })
+
+  // GET /internal/admin/vol/gc/run/:id: a gc/run's state, result and progress.
+  .get('/vol/gc/run/:id', async (c) => {
+    const st = await (await import('../vol/gc')).adminGcStatus(c.req.param('id'));
+    if (!st) return c.json({ error: 'run not found', code: 'not_found' }, 404);
+    return c.json(st, st.state === 'running' ? 202 : 200);
   })
 
   // POST /internal/admin/vol/storage {volumes, org_id?, sweep?}
@@ -2496,7 +2535,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const orgId = body.data.org_id ?? auth?.orgId;
     if (!orgId) return c.json({ error: 'org_id required', code: 'bad_request' }, 400);
     const { resolveVolume, volumeFormat } = await import('../vol/service');
-    const sweep = body.data.sweep ? await (await import('../vol/gc')).sweepOrg(orgId) : null;
+    const sweep = body.data.sweep ? await (await import('../vol/gc')).sweepOrgHoldingLease(orgId) : null;
+    if (body.data.sweep && !sweep) return c.json({ error: 'block sweep running: try again when it ends', code: 'conflict' }, 409);
     const out: Array<Record<string, unknown>> = [];
     for (const name of body.data.volumes) {
       const v = await resolveVolume(orgId, name);

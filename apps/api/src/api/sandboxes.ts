@@ -121,10 +121,11 @@ import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
+import { withHoldCode as withCode } from '../vol/mountHolds';
 import { rootDiskFor, withRootDisks, workDiskFor } from '../vol/rootDisk';
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb } from '../scratchDisk';
 import { VolPathError } from '../vol/paths';
-import { hostMeetsVol, insertMountRows, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHosts, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, insertMountRows, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -148,6 +149,7 @@ import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
+import { specSteps } from './templateSpecSteps';
 import { createPhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 
@@ -163,7 +165,7 @@ import { recordCreateTiming } from '../createTimingLog';
 // dance (POST /v1/templates/from-spec → poll → POST /v1/sandboxes).
 const ImageSpecZ = z.object({
   base_image:      z.string().min(1).max(256),
-  steps:           z.array(z.record(z.unknown())).default([]),
+  steps:           specSteps.default([]),
   entrypoint:      z.string().optional(),
   ready_cmd:       z.string().optional(),
   default_cpu:     z.number().int().min(1).max(16).optional(),
@@ -398,6 +400,22 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
  * `root_disk` of one sandbox (vol/rootDisk.ts), null when it does not boot from
  * a volume. A failed lookup answers null rather than failing the read.
  */
+/**
+ * The create response's volume_mounts, every mount as GET /v1/sandboxes/:id
+ * shows it (held optional ones included), and volume_mount_failures, the
+ * optional mounts whose volume did not resolve (no row), only when there are
+ * any. Announces the holds (vol/optionalMounts.ts).
+ */
+async function createdMounts(orgId: string, sandboxId: string, held: HeldMount[]) {
+  const mounts = await sandboxMounts(sandboxId);
+  const failures = held.filter((h) => !h.vol).map(serializeUnresolvedHold);
+  if (held.length) {
+    (await import('../vol/optionalMounts')).announceHolds(orgId, sandboxId,
+      [...mounts, ...failures.map((f) => ({ id: null, mount_path: f.mount_path, required: false, code: f.code, state: f.state }))]);
+  }
+  return { volume_mounts: mounts, ...(failures.length ? { volume_mount_failures: failures } : {}) };
+}
+
 async function safeRootDisk(sandboxId: string) {
   try { return await rootDiskFor(sandboxId); } catch (e) {
     console.warn('[root_disk] lookup failed', (e as Error)?.message);
@@ -1739,6 +1757,9 @@ async function carriedMounts(sandboxId: string): Promise<Record<string, Record<s
     out[m.mount_path] = {
       volume: m.volume_id, read_only: m.read_only, subdir: m.subdir, share: m.share,
       ...(m.pinned_commit_id ? { ref: m.pinned_commit_id } : {}),
+      // An optional mount stays optional on the copy: one the source holds
+      // (pending or failed) must not fail the fork.
+      ...(m.required === false ? { required: false } : {}),
     };
   }
   return out;
@@ -1948,11 +1969,13 @@ type ExposedPort = {
 // lock is cheaper here than the advisory lock the policy path needs
 // (`lockSandboxPolicy`, which spans a ~15s host round trip). `audit()` stays
 // outside, at the call sites.
+// `unchanged`: every port was already exposed exactly as asked and nothing was
+// written (the fast path below). The expose route audits only a real change.
 async function exposePorts(
   sbxId: string,
   reqs: ExposeReq[],
-): Promise<ExposedPort[]> {
-  if (reqs.length === 0) return [];
+): Promise<{ ports: ExposedPort[]; unchanged: boolean }> {
+  if (reqs.length === 0) return { ports: [], unchanged: true };
   const sbxDomain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
   const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
   const isStdPort = publicPort === 443 || publicPort === 80;
@@ -2042,11 +2065,11 @@ async function exposePorts(
         }
         out.push({ port: req.port, url, token, public: isPublic, protocol: 'http' });
       }
-      return out;
+      return { ports: out, unchanged: true };
     }
   }
 
-  return db.transaction(async (tx) => {
+  const written = await db.transaction(async (tx) => {
     // FOR NO KEY UPDATE: serialises concurrent exposes (and the revoke below)
     // on this row. Re-read inside the lock — the caller's snapshot is never
     // trusted.
@@ -2152,6 +2175,7 @@ async function exposePorts(
     }).where(eq(sandboxes.id, sbxId));
     return out;
   });
+  return { ports: written, unchanged: false };
 }
 
 // Server-side wait for `POST /v1/sandboxes?wait_for_state=running` (and
@@ -3569,7 +3593,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // made for auth.sign_in_failed. It makes "is anyone actually hitting the
       // documented default?" a query instead of a guess.
       fireForget('audit', audit(auth, 'sandbox.create.template_not_found', String(raw.template ?? ''), c));
-      return c.json({ error: 'template not found', template: raw.template }, 404);
+      return c.json({ error: 'template not found', code: 'template_not_found', template: raw.template }, 404);
     }
     if (tpl.state !== 'ready') return c.json({ error: 'template not ready', state: tpl.state }, 409);
     // Org isolation (defense-in-depth, mainly for the by-id path): users can only
@@ -3577,7 +3601,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // anything. lookupTemplate already scopes by-name resolution, so a name can no
     // longer surface a foreign-org row here.
     if (auth.role !== 'admin' && tpl.orgId && tpl.orgId !== auth.orgId) {
-      return c.json({ error: 'template not found', template: raw.template }, 404);
+      return c.json({ error: 'template not found', code: 'template_not_found', template: raw.template }, 404);
     }
     // A cell's RUNTIME declares a contract — a celld node, listening,
     // replicating to the bucket the host points it at — and the TEMPLATE is
@@ -3767,7 +3791,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // forward below); asked for a different region, it is refused with where
     // the volume is rather than a not-found the caller cannot fix by retrying.
     timing.mark('p_template');
-    const volHome = mountSpecs.length ? await mountsHomeElsewhere(auth.orgId, mountSpecs) : null;
+    // An optional mount (required: false) decides the region only for a create
+    // whose every mount is optional: beside a required one it would move the
+    // box away from that one's volume. Where it cannot go, it is held failed
+    // with volume_in_other_region instead of refusing the create.
+    const requiredSpecs = mountSpecs.filter((s) => !isOptionalSpec(s));
+    let volHome = !mountSpecs.length ? null
+      : requiredSpecs.length ? await mountsHomeElsewhere(auth.orgId, requiredSpecs)
+        : await mountsHomeElsewhere(auth.orgId, mountSpecs);
+    const volHomeOptional = !requiredSpecs.length;
+    if (volHome && volHomeOptional) {
+      const asked = normalizeToPublicRegion(body.region);
+      if ((asked && asked !== volHome.entry.region) || c.req.header(PROXY_HEADER) === '1') {
+        // Not forwarded: every optional mount whose volume is elsewhere is
+        // held by its own prepare (throwIfElsewhere: volume_in_other_region).
+        volHome = null;
+      }
+    }
     if (volHome) {
       const asked = normalizeToPublicRegion(body.region);
       if ((asked && asked !== volHome.entry.region) || c.req.header(PROXY_HEADER) === '1') {
@@ -3928,25 +3968,67 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     timing.mark('p_credit');
+    // Booting an existing volume as the root disk: its preparation is reads
+    // only (the volume, its live mounts, its head), so it starts here, beside
+    // the mounts' below, instead of after them. Only when every check the
+    // root_volume block makes would pass; its answer, or its refusal, is
+    // still judged there, after the mounts', so the same error wins.
+    // `root_volume: true` makes a volume, so it still waits for the mounts.
+    const rootAuthor = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
+    const rootVol = raw.root_volume ? await import('../vol/rootVolume') : null;
+    const earlyRoot = (() => {
+      if (!rootVol || !rootVolumeEnabled(auth.orgId) || mountSpecs.some((m) => m.mountPath === '/')) return null;
+      let opt: ReturnType<typeof rootVol.parseRootVolumeOpt>;
+      try { opt = rootVol.parseRootVolumeOpt(raw.root_volume); } catch { return null; }
+      if (!opt || opt === true) return null;
+      if (opt.volume !== c.get('rootVolumeGrant') && !mountScopeAllowed(auth, [{ readOnly: false }])) return null;
+      const prep = rootVol.prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, rootAuthor);
+      prep.catch(() => {}); // judged in the root_volume block, or dropped with a refused mount
+      return prep;
+    })();
     // Each mount resolved to the image it will serve. Before the transaction:
     // it may take a gateway round trip (a missing subdir, a sub_path image).
     let preparedMounts: PreparedMount[] = [];
-    let mountNeeds: { minVolV: number; volFingerprint: string | null; preferHostIds?: string[] | null; preferYieldsAtRamLine?: boolean } = { minVolV: 0, volFingerprint: null };
+    // Optional mounts that could not be prepared (vol/optionalMounts.ts): held,
+    // never a refusal. Those without a volume get no row and are answered
+    // from here (serializeUnresolvedHold).
+    let heldMounts: HeldMount[] = [];
+    let mountNeeds: { minVolV: number; volFingerprint: string | null; minVolChunkV?: number; preferHostIds?: string[] | null; preferYieldsAtRamLine?: boolean } = { minVolV: 0, volFingerprint: null };
     if (mountSpecs.length) {
       try {
         // A template whose in-VM agent predates volumes would boot with the
         // volume never mounted and the guest writing to its rootfs. Refuse it
         // up front when a host has already reported its caps.
-        if ((await templateVolumeSupport(tpl.id)) === false) {
+        const tplSupport = await templateVolumeSupport(tpl.id);
+        if (tplSupport === false && mountSpecs.every(isOptionalSpec)) {
+          // Only optional mounts: the box boots without them, each held failed.
+          const why = withCode(new VolConflict(409, 'template_lacks_volume_support', `template ${tpl.name ?? tpl.id} was built before volumes were available; build a new template from any image and create the sandbox from it`), 'template_lacks_volume_support');
+          heldMounts = await Promise.all(mountSpecs.map((s) => holdFor(auth.orgId, s, why, mayWriteVolumes(auth))));
+        } else if (tplSupport === false) {
           return err(c, 409, 'template_lacks_volume_support',
             `template ${tpl.name ?? tpl.id} was built before volumes were available; build a new template from any image (for example \`pt template build my-template --image ubuntu:24.04 --wait\`) and create the sandbox from it; see the Templates docs`,
             { template_id: tpl.id });
         }
         timing.mark('pm_tplcaps');
-        preparedMounts = await prepareMounts(auth.orgId, mountSpecs, {
-          subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth), openBehindHead: true, charge: (phase, ms) => timing.charge(phase, ms),
-        });
-        mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
+        if (!heldMounts.length) {
+          const set = await prepareMountSet(auth.orgId, mountSpecs, {
+            subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth), openBehindHead: true, charge: (phase, ms) => timing.charge(phase, ms),
+          });
+          preparedMounts = set.prepared;
+          heldMounts = set.held;
+          // An optional mount on another object store than the required ones
+          // cannot share their host: held failed, the create goes on.
+          const fp = (p: PreparedMount) => p.vol.storageConfigFingerprint ?? '';
+          const anchor = preparedMounts.find((p) => !p.optional) ?? preparedMounts[0];
+          for (const p of preparedMounts.filter((q) => q.optional && anchor && fp(q) !== fp(anchor))) {
+            const why = withCode(new VolConflict(409, 'conflict', `volume ${p.vol.name} lives on a different object store than the sandbox's other volumes`), 'volume_store_mismatch');
+            heldMounts.push(await holdFor(auth.orgId, { mountPath: p.mountPath, volume: p.vol.id, readOnly: p.readOnly, subdir: p.subPath, required: false, ...(p.share ? { share: p.share } : {}) }, why, mayWriteVolumes(auth)));
+          }
+          preparedMounts = preparedMounts.filter((p) => !p.optional || !anchor || fp(p) === fp(anchor));
+        }
+        // With a root volume the placement is worked out once, below, over
+        // all of them: two passes were four round trips in a row.
+        if (!raw.root_volume) mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         if (e instanceof VolPathError) return err(c, 400, 'bad_request', e.message);
@@ -3957,7 +4039,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (!rootVolumeEnabled(auth.orgId)) return err(c, 404, 'not_found', 'root volumes are not enabled for this organization');
       if (mountSpecs.some((m) => m.mountPath === '/')) return err(c, 400, 'bad_request', 'root_volume and a volume mounted at / cannot be combined');
       try {
-        const { parseRootVolumeOpt, prepareRootMount } = await import('../vol/rootVolume');
+        const { parseRootVolumeOpt, prepareRootMount } = rootVol!;
         const opt = parseRootVolumeOpt(raw.root_volume)!;
         // Booting an EXISTING volume as the root disk reads and rewrites every
         // byte of it from a box the caller can exec in, so it needs what a
@@ -3975,8 +4057,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (opt !== true && opt.volume !== c.get('rootVolumeGrant') && !mountScopeAllowed(auth, [{ readOnly: false }])) {
           return c.json({ error: 'booting an existing volume as the root disk needs the volumes:write scope', code: 'insufficient_scope', required: 'volumes:write' }, 403);
         }
-        const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
-        preparedMounts = [await prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, author), ...preparedMounts];
+        preparedMounts = [await (earlyRoot ?? prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, rootAuthor)), ...preparedMounts];
         // Placement goes where the volume's blocks are warm, like any mount.
         mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
       } catch (e: any) {
@@ -4460,7 +4541,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // command reads effectivePolicy; mounts insert rows the command reads back;
       // an idem key keeps its minimal-window adjacency to the sandbox INSERT).
       const collapseSpawnWrites = cfgBool(K.COLLAPSE_SPAWN_TX)
-        && attachSet.length === 0 && preparedMounts.length === 0 && !idemKey;
+        && attachSet.length === 0 && preparedMounts.length === 0 && heldMounts.length === 0 && !idemKey;
       let pendingSpawnWrites: Promise<unknown> | null = null;
       if (collapseSpawnWrites) {
         pendingSpawnWrites = Promise.all([sandboxInsert, watermarkWrite, admissionConsume]);
@@ -4603,7 +4684,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const restoreFlag = cfg?.stateful ? cfgBool(K.STATEFUL_TEMPLATES) : cfgBool(K.ONDEMAND_RESTORE);
       // A warm fork resumes a snapshot built without the caller's volumes, so
       // any mount forces the cold path, which boots with them attached.
-      const useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool && preparedMounts.length === 0;
+      const useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0;
       // Divergence canary: a poolable gen (kortix-default-*) that spawns COLD
       // because it has no resolved warm config is the exact silent failure that
       // gave 25s spawns (comp's gen ≠ the baker's warm gen, 2026-06-13). The
@@ -4663,8 +4744,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('w_idem_snap');
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
-      if (preparedMounts.length) {
-        await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id);
+      if (preparedMounts.length || heldMounts.some((h) => h.vol)) {
+        await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts);
         timing.mark('w_mount_rows');
         await (await import('../vol/rootVolume')).assertSingleWriter(tx, preparedMounts, sbxId);
         timing.mark('w_single_writer');
@@ -4959,7 +5040,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }));
       return c.json({
         error: outcome.workerHost ? `no capacity on the host Worker ${worker}'s cells run on: a Worker's cells must reach each other, so they share one host`
-          : mountNeeds.minVolV ? 'no capacity on a host that can mount these volumes' : 'no capacity',
+          : mountNeeds.minVolV ? volHostRefusal(mountNeeds) : 'no capacity',
         // The same code a start's capacity refusal carries: a client can tell
         // "no host has room for this size" from the org's in-flight cap (429)
         // and ask for a smaller box instead of waiting it out.
@@ -4968,7 +5049,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Which pools were tried, so a strict pooled refusal reads as "the
         // pool is full", not as "the fleet is full".
         ...(reqPool ? { pool: reqPool, pool_fallback: reqPoolFallback } : {}),
-        ...(mountNeeds.minVolV ? { requires_volume_host: true } : {}),
+        ...(mountNeeds.minVolV ? { requires_volume_host: true, ...(mountNeeds.minVolChunkV ? { requires_vol_chunk_v: mountNeeds.minVolChunkV } : {}) } : {}),
         ...(excluded.length ? { excluded_hosts: excluded } : {}),
       }, 503);
     }
@@ -5041,7 +5122,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     let exposed: ExposedPort[] | undefined;
     if (body.expose && body.expose.length && finalState === 'running') {
-      try { exposed = await exposePorts(sbxId, body.expose); }
+      try { exposed = (await exposePorts(sbxId, body.expose)).ports; }
       catch (e) {
         // The sandbox exists; only its ports did not open. Say so and let the
         // caller retry POST /:id/expose rather than 500 a successful create.
@@ -5067,7 +5148,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Host pool: what was asked for and where it landed (pool 'fast' +
       // placed_pool 'general' = spilled to the general fleet).
       pool: reqPool, pool_fallback: reqPoolFallback, placed_pool: placedPool,
-      ...(preparedMounts.length ? { volume_mounts: await sandboxMounts(sbxId) } : {}),
+      ...(preparedMounts.length || heldMounts.length ? await createdMounts(auth.orgId, sbxId, heldMounts) : {}),
     };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
     // preview tokens are not persisted a second time, so a replay never returns
@@ -7175,12 +7256,51 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // one database round trip instead of four. Prod 2026-10-30: POST /start was
     // p50 341 ms at the CP while the host resumed in ~180 ms, nearly all of it
     // sequential ~17 ms round trips to the database before the enqueue.
-    const [[taken], minSecretPolicyV, volNeeds, rootSandbox] = await Promise.all([
+    // The source host's row goes out with them. Every resident start reads it
+    // below (liveness, a wedged VMM), and it was the next round trip in line:
+    // prod 2026-11-01, src_host p50 ~30 ms of a ~250 ms start. It is the host
+    // the loaded row named, and is used only while the claimed row still names
+    // it (sourceHostRow); a box moved in between reads its new host. The
+    // guest-IP neighbour check that rode beside the host read rides with it.
+    // A refusal that returns before its answer is read leaves nothing unhandled.
+    // The columns a resident start reads from its source host, not the row.
+    // hosts.metadata is ~115 KB per prod host (templatePresence), and a full
+    // row read from the Frankfurt DB took several TCP round trips: src_host
+    // 33-106 ms on prod 2026-11-01 for a read whose answer is a few hundred
+    // bytes. The metadata keys kept are the ones the checks below read
+    // (hostReportsWedged, hostMeetsVol's volChunkV, the cordon flag).
+    const sourceHostQuery = (hostId: string) => db.select({
+      id: hosts.id, state: hosts.state, lastHeartbeat: hosts.lastHeartbeat, secretPolicyV: hosts.secretPolicyV,
+      volV: hosts.volV, volConfigFingerprint: hosts.volConfigFingerprint, family: hosts.family,
+      metadata: sqlExpr<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(
+        'wedgedSandboxes', ${hosts.metadata}->'wedgedSandboxes',
+        'volChunkV', ${hosts.metadata}->'volChunkV',
+        'cordoned', ${hosts.metadata}->'cordoned'))`,
+    }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    const earlyHostId = sbx.hostId;
+    const earlyIp = sbx.internalIp;
+    const ipNeighbourActive = (hostId: string, ip: string) => db.select({ n: sandboxes.id })
+      .from(sandboxes)
+      .where(and(
+        eq(sandboxes.hostId, hostId),
+        eq(sandboxes.internalIp, ip),
+        ne(sandboxes.id, id),
+        // A deleted row is not a neighbour: a teardown cut short can leave it in
+        // 'stopping' with no VM behind it. The host still refuses a real duplicate.
+        isNull(sandboxes.deletedAt),
+        inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
+      )).limit(1).then((rows) => rows.length > 0);
+    const earlyNeighbour = earlyHostId && earlyIp ? ipNeighbourActive(earlyHostId, earlyIp) : null;
+    earlyNeighbour?.catch(() => {});
+    const [[taken], minSecretPolicyV, volNeeds, rootSandbox, earlyHost] = await Promise.all([
       db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1),
       requiredSecretPolicyVForSandbox(id),
       sandboxMountPlacement(id),
       import('../vol/rootVolume').then((m) => m.isRootSandbox(id)),
+      earlyHostId ? sourceHostQuery(earlyHostId) : null,
     ]);
+    const sourceHostRow = async (hostId: string) => (earlyHost && hostId === earlyHostId
+      ? earlyHost : await sourceHostQuery(hostId))[0];
     timing.mark('reads');
     if (taken) sbx = { ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
@@ -7366,7 +7486,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // queueing a start behind the wedged stop until the 5-min timeout (prod
     // 2026-10-16: 38 such starts in 24 h). One that has refs is decided below.
     if (!needsUnarchive && sbx.hostId && !(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey)) {
-      const [srcHost] = await db.select({ metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+      const srcHost = await sourceHostRow(sbx.hostId);
       timing.mark('src_host');
       const d = wedgedStartDecision({
         wedged: hostReportsWedged(srcHost, id), hasRefs: false, refsFresh: false, immutableRefs: false,
@@ -7379,22 +7499,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }
     if (!needsUnarchive && sbx.hostId && sbx.snapRefsRootfsKey && sbx.snapRefsMemKey) {
-      // The guest-IP neighbour check below does not depend on the host row, so
-      // it goes out with it: one round trip instead of two. A refusal that
-      // returns before the answer is read must not leave a rejection unhandled.
-      const activeIpNeighbour = !sbx.internalIp ? Promise.resolve(false) : db.select({ n: sandboxes.id })
-        .from(sandboxes)
-        .where(and(
-          eq(sandboxes.hostId, sbx.hostId),
-          eq(sandboxes.internalIp, sbx.internalIp),
-          ne(sandboxes.id, id),
-          // A deleted row is not a neighbour: a teardown cut short can leave it in
-          // 'stopping' with no VM behind it. The host still refuses a real duplicate.
-          isNull(sandboxes.deletedAt),
-          inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
-        )).limit(1).then((rows) => rows.length > 0);
+      // The guest-IP neighbour check went out with the reads above, as the host
+      // row did: neither depends on anything read since. A box whose host or
+      // address changed in between asks again.
+      const activeIpNeighbour = !sbx.internalIp ? Promise.resolve(false)
+        : earlyNeighbour && sbx.hostId === earlyHostId && sbx.internalIp === earlyIp ? earlyNeighbour
+        : ipNeighbourActive(sbx.hostId, sbx.internalIp);
       activeIpNeighbour.catch(() => {});
-      const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+      const origHost = await sourceHostRow(sbx.hostId);
       timing.mark('src_host');
       const origAlive = origHost && origHost.state === 'ready'
         && origHost.lastHeartbeat
@@ -9606,15 +9718,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
 
     let out: ExposedPort;
-    try { [out] = await exposePorts(id, [body]); }
+    let unchanged: boolean;
+    try { ({ ports: [out], unchanged } = await exposePorts(id, [body])); }
     catch (e) {
       if (e instanceof TcpPortsExhausted) return err(c, 503, 'tcp_ports_exhausted', e.message);
       if (e instanceof TcpExposureLimit) return err(c, 409, 'tcp_exposure_limit', e.message);
       throw e;
     }
-    // Recorded, but not waited for: /exec does the same. Clients re-expose every
-    // ~5 s, and an awaited insert put a second commit on every one of them.
-    fireForget('audit', audit(auth, 'sandbox.expose', id, c));
+    // A real change is recorded, but not waited for: /exec does the same.
+    //
+    // A re-expose that changed nothing is not recorded. Clients re-expose every
+    // ~5 s: on prod 2026-11-02 those no-ops were 84% of all audit rows (16,749 of
+    // ~20k in 20 min), and per-org retention (limits.audit_max_rows) trimmed the
+    // busiest org's whole audit log to its last hour, real events included. The
+    // grant itself (the first expose, a public flip, a new generation after a
+    // revoke) still takes the locked path and is recorded. Marked audited so
+    // the safety net never turns the skip into an unaudited_mutation row (#1712).
+    if (unchanged) c.set('audited' as any, true);
+    else fireForget('audit', audit(auth, 'sandbox.expose', id, c));
     if (out.protocol === 'tcp') refreshTcpIngress();
     return c.json({ ...out, sandbox_id: id });
   })

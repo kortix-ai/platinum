@@ -162,7 +162,22 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		pending := volLogPending[p.MountID]
 		delete(volLogPending, p.MountID)
 		volLogMu.Unlock()
-		entries, last, more, err := volReadDriveLog(ctx, p.MountID, after)
+		// The first round takes the rows the command carries, when they
+		// follow on from the cursor, and the run then reads the log once
+		// more: a command can sit pending while later appends find it there
+		// and queue none of their own (any control plane does), so nothing
+		// says its rows are the last. Every other round reads the log.
+		var entries []volLogEntry
+		var last int64
+		var more bool
+		var err error
+		inl := false
+		if round == 0 {
+			entries, last, inl = p.inline(after)
+		}
+		if !inl {
+			entries, last, more, err = volReadDriveLog(ctx, p.MountID, after)
+		}
 		if err != nil {
 			if volLogReadBusy(err) {
 				volLogDefer(p.MountID, pending)
@@ -215,7 +230,7 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		if last > volLogCursors[p.MountID] {
 			volLogCursors[p.MountID] = last
 		}
-		again := run.again || more || len(rest) > 0
+		again := run.again || more || len(rest) > 0 || inl
 		volLogMu.Unlock()
 		volLogCursorSave(p.MountID)
 		if errors.Is(err, errVolLogHoldBusy) {
@@ -1233,6 +1248,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 			_, err := w.Write(p.body)
 			return err
 		}
+		volFromHead(ctx, c, mi, p.src.img, e)
 		return a.gw.Read(ctx, a.org, p.src.img, e, 0, int64(e.Size), w)
 	}, done)
 	n["applied"], n["kept"] = n["applied"]+cn.applied, n["kept"]+cn.kept

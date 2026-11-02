@@ -8,8 +8,8 @@ import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { attributeUniqueBytes, sweepCandidates, type Listed } from './gc';
-import { MapCache, reapDeadSpills, sweepSharded, trashAction, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
-import type { ObjKind } from './s3';
+import { MapCache, MAX_RUN_AGE_MS, reapDeadSpills, sweepSharded, trashAction, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
+import { listObjects, type ObjKind, type VolS3 } from './s3';
 
 const H = 3_600_000;
 const NOW = Date.UTC(2026, 8, 24, 12, 0, 0);
@@ -231,7 +231,7 @@ describe('sharded sweep equals the whole-org sweep', () => {
         const got = clone(base);
         const out = await sweepSharded(fakeIO(got, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: l.shards, shardsPerPass: l.perPass, mapCacheShas: l.cache, parallel: 4 });
         expect(keys(got)).toEqual(keys(want));
-        const { bill, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, ...counters } = out;
+        const { bill, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...counters } = out;
         expect(counters).toEqual(ref.res);
         expect(complete).toBe(true);
         expect(new Map([...bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
@@ -403,6 +403,16 @@ describe('fail closed, resume', () => {
     expect(out.quarantined).toBe(ref.res.quarantined);
   });
 
+  test('a listing truncated without a token aborts the sweep and deletes nothing', async () => {
+    const base = world(5, 6, 10);
+    const got = clone(base);
+    const io = fakeIO(got, { p: null });
+    const s3 = { cfg: {} as any, client: { list: async () => ({ contents: [], isTruncated: true }) } } as VolS3;
+    io.listObjects = (_kind, shard) => listObjects(s3, `o/${shard}`);
+    await expect(sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, mapCacheShas: 0, parallel: 1 })).rejects.toThrow('no continuation token');
+    expect(keys(got)).toEqual(keys(base));
+  });
+
   test('a missing map of a live volume aborts before any shard deletes', async () => {
     const base = world(5, 6, 10);
     base.maps.delete(base.vols[0]!.roots[1]!.segments[0]!);
@@ -425,8 +435,8 @@ describe('fail closed, resume', () => {
     expect(progress.p!.done).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
   });
 
-  test('stale progress from an older run is not resumed', async () => {
-    const progress = { p: { now: NOW - 80 * H, shards: 16, done: [0, 1, 2], bill: { vol000: 999 }, counters: { live: 1, listed: 1, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } } as SweepProgress };
+  test('progress of a run older than MAX_RUN_AGE_MS is not resumed', async () => {
+    const progress = { p: { now: NOW - MAX_RUN_AGE_MS - H, shards: 16, done: [0, 1, 2], bill: { vol000: 999 }, counters: { live: 1, listed: 1, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } } as SweepProgress };
     const out = await sweepSharded(fakeIO(world(2, 6, 10), progress), { now: NOW, trashMs: TRASH_MS, shards: 16 });
     expect(out.resumed).toBe(false);
     expect(out.now).toBe(NOW);

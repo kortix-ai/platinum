@@ -149,7 +149,7 @@ const TIER_NUMERIC_FIELDS = new Set([
   // into a 1 MB cap that rejects every build the org attempts.
   'maxTemplateSizeMb',
   // Volumes v1 tier bundle (volLimits below).
-  'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
+  'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -184,7 +184,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
-  'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
+  'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
   'volAsyncIndex', 'volRpo',
@@ -263,6 +263,18 @@ export function validateVolFileOrgRate(v: unknown): string | null {
     if (orgId !== '*' && !/^[A-Za-z0-9_-]+$/.test(orgId)) return `vol_file_org_rate[${JSON.stringify(orgId)}]: key must be an org id or "*"`;
     if (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0 || rate > 10_000) {
       return `vol_file_org_rate[${JSON.stringify(orgId)}] must be a number of requests per second in [0, 10000], got ${j(rate)}`;
+    }
+  }
+  return null;
+}
+
+/** limits.vol_transfer_org_inflight_bytes: {"<orgId>"|"*": bytes in [0, 1 TiB]}. */
+export function validateVolTransferOrgInflight(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT keyed by org id or "*", got ${j(v)}`;
+  for (const [orgId, n] of Object.entries(v as Record<string, unknown>)) {
+    if (orgId !== '*' && !/^[A-Za-z0-9_-]+$/.test(orgId)) return `vol_transfer_org_inflight_bytes[${JSON.stringify(orgId)}]: key must be an org id or "*"`;
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0 || n > 1099511627776) {
+      return `vol_transfer_org_inflight_bytes[${JSON.stringify(orgId)}] must be an integer number of bytes in [0, 1099511627776], got ${j(n)}`;
     }
   }
   return null;
@@ -756,7 +768,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_seq_stream': { type: 'boolean', default: false, category: 'flags', description: 'Sequencer stream for node replicas (docs/internal/volume-node-share-plan.md, P3). On: a node-shared volume whose every replica host is at vol_v >= 10 streams each closed small-file change (put of a file up to 64 KiB, delete, empty folder made or removed) from the writer replica to the control plane as it happens, which orders it in the volume\'s drive change log and pushes it to every other replica at once (cross-node visibility in tens of ms instead of ~1.2 s). Everything else, and every change\'s durability, still goes through the commit and the merge, which stay the authority. Off: the P2 path alone. Needs flags.vol_node_share_xnode (or the org\'s volNodeShareXnode). Per-org: limits.org_overrides[orgId].volSeqStream = true / false.' },
   'flags.vol_node_share_drain': { type: 'boolean', default: false, category: 'flags', description: 'Node share drain: every new attachment runs private (share_fallback_reason "draining") regardless of flags.vol_node_share_enabled, and existing node attachments are converted back to private by the region leader every 15 s (vol/nodeReplicas.ts reconcileNodeShareDrain; on demand: POST /internal/admin/vol/node-share/drain).' },
   'flags.template_publish_prewarm': { type: 'boolean', default: false, category: 'flags', description: 'Pre-assemble a NEW template on every eligible host when it is published (templatePrewarm.ts prewarmFreshTemplates), so the first create on each host clones a ready rootfs instead of fetching and assembling it. Lane 2026-10-17: the first creates after a new 2 GB template took 10-16 s (4-5x warm) because every host pulled it inside the first wave. Bounded: templates created in the last 2 h whose org spawned from any of its templates in the last 24 h (or global ones), newest first; general-pool, healthy hosts under 75% data disk; one template.materialize in flight per host; at most 6 publish prewarms per host per hour and 8 in flight per region; once per (host, template). The host runs it in its background heavy-op slot, behind any user create. Per-org: limits.org_overrides[orgId].templatePublishPrewarm = true/false.' },
-  'flags.vol_chunked_format': { type: 'boolean', default: false, category: 'flags', description: 'Volume format 2 (P5, docs/internal/volume-node-share-plan.md): a NEW volume stores each committed block as a recipe of file-aligned, content-defined chunks packed into packs and deduplicated per org through the chunk catalog, so sessions that write the same files store them once. Existing volumes keep their format; forks keep their source\'s. A format 2 volume mounts only on hosts that read it (heartbeat volChunkV >= 1), and its commits are chunked only on hosts that write it (volChunkV >= 2); elsewhere they store whole blocks, which a format 2 volume reads as well. Off stops new format 2 volumes; it never converts one. Per-org: limits.org_overrides[orgId].volChunked = true / false.' },
+  'flags.vol_chunked_format': { type: 'boolean', default: false, category: 'flags', description: 'Volume format 2 (P5, docs/internal/volume-node-share-plan.md): a NEW volume stores each committed block as a recipe of file-aligned, content-defined chunks packed into packs and deduplicated per org through the chunk catalog, so sessions that write the same files store them once. Existing volumes keep their format; forks keep their source\'s. A format 2 volume mounts only on hosts that read it (heartbeat volChunkV >= 1), and its commits are chunked only on hosts that write it (volChunkV >= 2); elsewhere they store whole blocks, which a format 2 volume reads as well. Off stops new format 2 volumes; it never converts one. Per-org: limits.org_overrides[orgId].volChunked = true / false, or 3 for format 3 (packed blocks: whole blocks in packs with a locator per map segment, read a pack range at a time; it mounts only on hosts at volChunkV >= 3, which read and write it; other readers, the gateway and merges among them, read it through its recipes).' },
   'flags.vol_async_index_enabled': { type: 'boolean', default: false, category: 'flags', description: 'ptxp-v2 P1 (docs/internal/ptxp-v2.md, component A): a single-writer mount (a root disk; an exclusive data volume) commits without its file index (policy.asyncIndex). A commit is accepted once its blocks and image.json are durable; the host builds the index afterwards, in commit order, and reports it (POST vol/commits/:id/index). A failed or too-large index never fails a save, holds a stop or refuses a start; the files API answers 409 index_pending for a commit whose index has not landed. Only hosts that advertise vol_v >= 12. Per-org: limits.org_overrides[orgId].volAsyncIndex = true/false.' },
   'flags.vol_rpo_enabled': { type: 'boolean', default: false, category: 'flags', description: 'ptxp-v2 P1 (docs/internal/ptxp-v2.md, component D): the enforced RPO of a single-writer mount (a root disk; an exclusive data volume). Its host reports the age of the oldest unsaved write in every heartbeat (volSave); root_disk/work_disk carry unsaved_age_s and warn past vol.rpo_warn_s; the host alerts vold.rpo_breach past vol.rpo_alert_s and slows (never fails) the device\'s writes past vol.rpo_backpressure_s or vol.rpo_backpressure_bytes until a commit lands. Only hosts that advertise vol_v >= 12. Per-org: limits.org_overrides[orgId].volRpo = true/false.' },
   'flags.residential_proxy_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Residential proxy (network.residential_proxy on create and POST /v1/sandboxes/:id/network, residentialProxy.ts): the sandbox\'s :80/:443 leaves through a residential IP from the configured provider (RESIDENTIAL_PROXY_PROVIDER, default iproyal, credential IPROYAL_PROXY_USERNAME/IPROYAL_PROXY_PASSWORD), UDP except DNS is dropped, and the bytes are billed at pricing.residential_proxy_gib_micros. Off: a new request answers 400 residential_proxy_unavailable and hosts are refused the proxy URL within 5 minutes, so every residential sandbox fails its web connections closed (never falls back to its datacenter address). Has no effect while no provider credential is configured. While on, only an org that has paid real money (purchases and auto top-ups net of refunds; trial, promotion and admin credit do not count), an internal or a postpaid org may use it; any other org gets 402 residential_proxy_requires_payment and its hosts are refused the URL the same way. Per-org: limits.org_overrides[orgId].residentialProxy = true allows one org before it has paid, false refuses one org. Neither overrides this flag being off.' },
@@ -965,6 +977,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // The IP bucket is trivially defeated by rotating source IPs with one valid
   // token; an org identity cannot be rotated. Both are live-reloadable here.
   'limits.vol_write_global_slots': { type: 'number', default: 8, min: 1, max: 64, category: 'limits', description: 'Process-wide cap on volume writers that may hold a database connection at once, counted separately for /v1 file writes and for host commit submits (vol/writeSlots.ts). Each writer queues on its volume row lock, so without a cap enough hot volumes can hold the whole 24-connection pool (prod 2026-10-30). Writers past the cap wait in memory. Read live.' },
+  'limits.vol_transfer_volume_inflight_bytes': { type: 'number', default: 268435456, min: 0, max: 1099511627776, category: 'limits', description: 'Request bytes one volume may have in flight on the /v1 file API in this CP process (vol/transfer.ts): file writes (PUT files/content, the declared length or 64 MiB when undeclared) and upload blocks (1 MiB each), counted from the moment a request is admitted until it answers. Past it a request gets 429 transfer_limit_exceeded with Retry-After: 1 and nothing is read. Bounds the bodies one volume holds in CP memory and sends at its gateway at once. 0 = no limit. Read live.' },
+  'limits.vol_transfer_org_inflight_bytes': { type: 'json', default: {}, validate: validateVolTransferOrgInflight, category: 'limits', description: 'The same in-flight byte cap per org, across all its volumes, in this CP process: {"<orgId>": 536870912, "*": 0}. "*" applies to orgs not listed; absent or 0 means no org cap (the default: one org can be a whole platform, Kortix). 429 transfer_limit_exceeded with scope "org". Read live.' },
   'limits.vol_file_org_rate': { type: 'json', default: {}, validate: validateVolFileOrgRate, category: 'limits', description: 'Live throttle on the /v1 volume file API per org, in requests per second: {"<orgId>": 2, "*": 0}. "*" applies to orgs not listed; absent or 0 means no limit. Over the rate a request gets 429 with Retry-After. Burst is 2 s of rate. In-memory per CP process. The lever for one tenant flooding volume files (prod 2026-10-30).' },
   'limits.spawn_org_rate_per_s': { type: 'number', default: 20, min: 0, max: 1000, category: 'limits', description: 'Per-ORG sandbox-spawn request rate (req/s sustained), across every IP and user in the org. Deliberately looser than the per-IP bucket: it is an anti-flood ceiling, not a fair-share quota. 0 disables the org bucket. Independent of PT_SPAWN_RATE_PER_S (the per-IP bucket). Note: in-memory per CP process, so on a multi-CP or blue-green-overlap deploy the effective rate is N x this value.' },
   'limits.spawn_org_burst':      { type: 'number', default: 100, min: 1, max: 10000, category: 'limits', description: 'Burst size for the per-org spawn bucket. Must comfortably exceed a legitimate fan-out (an org may hold 25-500 sandboxes by tier and creates them in bursts), so only abuse trips it.' },
@@ -1046,13 +1060,21 @@ export const REGISTRY: Record<string, CfgDef> = {
   'pricing.residential_proxy_gib_micros': { type: 'number', default: 8000000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB moved through the residential proxy (8000000 = $8/GiB), both directions, counted on the host at the provider socket (TLS and CONNECT overhead included, the unit the provider bills). Charged on top of pricing.egress_gib_micros. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
   'residential.keep_gb': { type: 'number', default: 2, min: 0, max: 1000, category: 'limits', description: 'GB of residential proxy traffic the provider sub-user of this deployment (IPROYAL_PROXY_USERNAME) keeps: every 5 minutes the leader moves the shortfall from the provider account pool, which the provider\'s own auto top-up refills (residentialRefill.ts). An empty sub-user fails every residential connection closed. 0 = never move traffic.' },
   'residential.monthly_cap_gb': { type: 'number', default: 100, min: 0, max: 100000, category: 'limits', description: 'Stop moving residential proxy traffic into the sub-user once the provider account has bought this many GB in the current UTC month (its orders, every environment together), and page. Bounds what the provider\'s auto top-up can spend in a month to this plus one top-up. 0 = no cap.' },
-  'pricing.template_build_minute_micros': { type: 'number', default: 1800, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per build-minute'), description: 'µ$ per wall-clock minute of a template build (1800 = $0.108/hour). Billed for the final attempt when the build is ready, fails on the tenant\'s own step, is cancelled mid-build, or stalls past its visibility timeout (the CPU it burned on the shared build fleet is charged whichever way it ends); platform faults, retried attempts, builds whose command was never claimed, and global templates are free. Applies to builds completing after the change.' },
+  'pricing.template_build_minute_micros': { type: 'number', default: 1800, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per build-minute'), description: 'µ$ per wall-clock minute of a template build (1800 = $0.108/hour). Billed for the final attempt when the build is ready, fails on the tenant\'s own step, or is cancelled mid-build; a build reaped past its visibility timeout bills only when its streamed log shows the tenant\'s own step failed (the host never reported, which is otherwise a platform fault). Platform faults, retried attempts, builds whose command was never claimed, and global templates are free. Applies to builds completing after the change.' },
   // PROPOSED — pending founder sign-off (docs/internal/ptxp-v2.md, open
   // question 2): half the disk rate, because scratch is never replicated. Read
   // by the volume meter (resource_kind 'scratch'); an epoch without this key
   // settles at this default.
   'pricing.scratch_gb_hour_micros': { type: 'number', default: 36, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB-hour'), description: 'PROPOSED — pending founder sign-off (docs/internal/ptxp-v2.md open question 2). µ$ per GiB-hour of a scratch disk\'s ALLOCATED bytes (st_blocks, what the sparse file really holds on host NVMe), running or stopped, from creation until it is evicted or its sandbox is deleted. Settled by the volume meter as resource_kind scratch; applies from the next settlement.' },
   'pricing.snapshot_gib_hour_micros': { type: 'number', default: 72, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB-hour'), description: 'µ$ per GiB-hour of user snapshot data (POST /v1/sandboxes/:id/snapshot), from creation until the snapshot or its sandbox is deleted. Fork snapshots and snapshots taken before metering began are free. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
+  // Worker storage's stored bytes (workerStorageMeter.ts) are measured and
+  // recorded by the volume meter in every case; this switch decides whether
+  // they are CHARGED. A new charge to customers who have not been told about it
+  // yet, so it ships off: receipts and billing events carry the GiB-hours at a
+  // price of 0 (like "recorded, not charged" above) until the owner announces it
+  // and turns this on. Snapshotted into the volume billing epochs (migration
+  // 0165), so turning it on never reprices hours already settled.
+  'billing.worker_storage_charge_enabled': { type: 'boolean', default: false, category: 'billing', description: 'Charge Worker storage (the bytes in each Worker folder, measured every 6 h) at billing.volume_gib_hour_micros. Off (the shipped default): measured and recorded in receipts and GET /v1/billing/events at $0, debited $0. On: charged from the moment it is set; hours already settled keep their $0 price. Turn on only after customers have been told.' },
   'pricing.worker_storage_gib_micros': { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB a worker-storage PUT stores through the S3 gateway (POST /v1/workers/:name/storage-credentials → /v1/worker-storage). 0 = recorded but not charged (the shipped default), so stock celld deploys are unaffected. Over its hard spend limit a worker-storage credential already refuses writes regardless of this price (apps/api/src/api/workerStorage.ts). Applies to writes completing after the change.' },
   // ── billing: rows owned by code (internal) ─────────────────────────────
   // Projected by setBillingMode. Kept as rows because SQL reads them; see
@@ -1096,11 +1118,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.node_share_rebalance_cooldown_s': { type: 'number', default: 3600, min: 60, max: 604800, category: 'volumes', description: 'Node share rebalancer (P7): a sandbox moved (by the rebalancer or POST /move) within this many seconds is not moved again by the rebalancer.' },
   'vol.node_share_replica_cap': { type: 'number', default: 64, min: 1, max: 100000, category: 'volumes', description: 'Placement (P4, docs/internal/volume-node-share-plan.md): a host serving this many live node attachments of a volume stops being preferred for more sandboxes of it, so a fan-out of hundreds of children spills over the other hosts instead of filling one. A spilled node attachment runs private with share_fallback_reason "replica_host_full" until multi-host replicas (P2) land. Soft: CPU, RAM and the other placement gates still decide.' },
   'vol.prewarm_max_bytes': { type: 'number', default: 8589934592, min: 1048576, max: 1099511627776, category: 'volumes', description: 'The most one volume.prewarm pulls into a host block cache (bytes); the host also caps it at a quarter of its cache.' },
-  'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Largest subtree a sub_path mount may derive (bytes). Over it the mount fails with sub_path_too_large.' },
+  'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Default folder-mount cap: the largest folder (sum of its file sizes) a sub_path mount may derive, in bytes. Bounds the gateway work of one derivation. An org override volSubPathMaxGiB replaces it; a volume never gets more than its own size cap. Over it a mount fails 422 sub_path_too_large, and a file-API write that would take a mounted folder over it is refused with the same code (vol/folderUsage.ts). Published as sub_path_max_bytes on GET /v1/volumes/limits.' },
   'vol.subimage_settle_ms':   { type: 'number', default: 500, min: 0, max: 20000, category: 'volumes', description: 'How long a new sub_path mount of a drive volume waits for the head\'s sub_path image before it opens on the newest image of the folder derived at an earlier head; volume.sync then catches it up once the sandbox runs (vol/mounts.ts driveSubimage). 20000 = always wait for the head, as before.' },
   'vol.subimage_fallback_max_age_s': { type: 'number', default: 3600, min: 0, max: 604800, category: 'volumes', description: 'The oldest earlier-head sub_path image (by its commit\'s age, seconds) a new drive mount may open on while the head\'s is derived. 0 = never: every sub_path mount waits for the head\'s image.' },
   'vol.subimage_failed_fallback': { type: 'boolean', default: true, category: 'volumes', description: 'When a new drive mount\'s wait for the head\'s sub_path image ends without it (the derivation failed, or outlasted the wait), the mount opens on the newest retained image of the folder from an earlier head, whatever its age, instead of the create answering 503; volume.sync catches it up once the sandbox runs (vol/mounts.ts driveSubimage). Prod 2026-10-31: one stalled S3 block failed every derivation of one folder for 37 min and 75 creates answered 503. false = 503 as before.' },
-  'vol.stored_bytes_factor':  { type: 'number', default: 4, min: 1, max: 100, category: 'volumes', description: 'A volume may store at most this many times its size cap in object storage, counting retained history, tags and pending uploads. Past it, file-API writes and upload plans answer quota_exceeded (limit "stored_bytes") until retention or the sweep brings it back under. Mount commits are never refused.' },
+  'vol.stored_bytes_factor':  { type: 'number', default: 4, min: 1, max: 100, category: 'volumes', description: 'A volume may store at most this many times its size cap in object storage, counting retained history, tags and pending uploads. Counted by the bill\'s measure: the last sweep\'s unique bytes plus every byte commits (a mount\'s included) uploaded since. Past it, file-API writes and upload plans answer quota_exceeded (limit "stored_bytes") until retention or the sweep brings it back under. A mount commit counts from the moment it is accepted but is never refused itself (it carries a guest\'s writes).' },
   'flags.vol_fork_grow':      { type: 'boolean', default: true, category: 'flags', description: 'A volume fork is made at the org\'s current per-volume size (volMaxGiB) when its source commit is smaller (vol/grow.ts): the new space is holes, blocks stay shared, and the guest grows its ext4 on the next writable mount. Off: a fork keeps its source commit\'s size, as before. Never shrinks; root-volume forks are never grown.' },
   'vol.max_tags':             { type: 'number', default: 100, min: 1, max: 100000, category: 'volumes', description: 'Tags per volume. Each tag pins its commit (and its blocks) forever.' },
   'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region.' },
@@ -1140,6 +1162,7 @@ export const K = {
   BUILD_MINUTE_PRICE: 'pricing.template_build_minute_micros',
   SNAPSHOT_PRICE:     'pricing.snapshot_gib_hour_micros',
   WORKER_STORAGE_PRICE: 'pricing.worker_storage_gib_micros',
+  WORKER_STORAGE_CHARGE: 'billing.worker_storage_charge_enabled',
   COMPETITOR_REF:   'pricing.competitor_reference',
   PLATINUM_FACTOR:  'pricing.platinum_target_factor',
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
@@ -1273,6 +1296,8 @@ export const K = {
   SPAWN_ORG_RATE_PER_S: 'limits.spawn_org_rate_per_s',
   VOL_WRITE_GLOBAL_SLOTS: 'limits.vol_write_global_slots',
   VOL_FILE_ORG_RATE: 'limits.vol_file_org_rate',
+  VOL_TRANSFER_VOLUME_INFLIGHT: 'limits.vol_transfer_volume_inflight_bytes',
+  VOL_TRANSFER_ORG_INFLIGHT: 'limits.vol_transfer_org_inflight_bytes',
   SPAWN_ORG_BURST:      'limits.spawn_org_burst',
   SPAWN_SKIP_LOCK_UNLIMITED_ORGS: 'limits.spawn_skip_lock_unlimited_orgs',
   ORG_OVERRIDES:    'limits.org_overrides',
@@ -2129,9 +2154,17 @@ export function volChunkedEnabled(orgId: string): boolean {
   let override: unknown;
   try { override = (cfgJson<Record<string, { volChunked?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volChunked; }
   catch { override = undefined; }
-  if (override === true) return true;
+  if (override === true || override === 3) return true;
   if (override === false) return false;
   return cfgBool(K.VOL_CHUNKED);
+}
+
+/** The org's volChunked override when it names a format (3: packed blocks), else null. */
+export function volChunkedFormat(orgId: string): number | null {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { volChunked?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volChunked; }
+  catch { override = undefined; }
+  return override === 3 ? 3 : null;
 }
 
 /** flags.vol_node_share_drain: every attachment runs private. */
@@ -2147,8 +2180,10 @@ export function volNodeShareDraining(): boolean {
 export type VolLimits = {
   volMaxCount: number | null; volMaxGiB: number; volCommitsPerMinute: number;
   volMaxMountsPerSandbox: number; volMaxStoredGiB: number | null;
+  /** The folder-mount cap in bytes (sub_path), at most volMaxGiB: volSubPathMaxGiB, else vol.subdir_max_bytes. */
+  volSubPathMaxBytes: number;
 };
-type VolDefaults = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute: number; volMaxMountsPerSandbox: number; volMaxStoredGiB?: number };
+type VolDefaults = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute: number; volMaxMountsPerSandbox: number; volMaxStoredGiB?: number; volSubPathMaxGiB?: number };
 
 /**
  * Code defaults per tier. A tier not listed here falls back to `free`. 0 is
@@ -2170,7 +2205,9 @@ export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
 /** The size classes an empty image exists for. volMaxGiB always resolves to one of them. */
 export const VOL_SIZE_CLASSES_GIB = [10, 50, 100] as const;
 /** Volume limit fields an org override may carry. */
-export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB'] as const;
+export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB'] as const;
+
+const GIB_BYTES = 1024 ** 3;
 
 function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): VolLimits {
   const tier = tierBundle(tierName);
@@ -2201,6 +2238,11 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
     // imports this file).
     volMaxMountsPerSandbox: Math.min(8, Math.floor(pick('volMaxMountsPerSandbox')!)),
     volMaxStoredGiB: stored > 0 ? Math.floor(stored) : null,
+    // A folder can never hold more than its volume, so a cap above the size
+    // class would only promise what no write can reach.
+    volSubPathMaxBytes: Math.min(sizeClass * GIB_BYTES, Math.floor(
+      (num(explicit.volSubPathMaxGiB, false) ?? num(tier.volSubPathMaxGiB, false) ?? 0) * GIB_BYTES
+      || cfgNumber(K.VOL_SUBDIR_MAX_BYTES) || 10 * GIB_BYTES)),
   };
 }
 

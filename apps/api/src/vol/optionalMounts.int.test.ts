@@ -1,0 +1,392 @@
+// AN OPTIONAL MOUNT NEVER FAILS ITS CREATE.
+//
+// Prod 2026-11-01: one drive folder's sub_path derivation ran over the
+// gateway's scratch budget, and every create that mounted that folder
+// answered 503 "deriving the sub_path image failed" (108 sandboxes of one
+// project). A mount marked `required: false` must not do that: the create
+// answers 201 with the box booting and the mount held, pending or failed with
+// a machine code; the control plane retries it and attaches it once it can.
+// A required mount (the default) still fails the create exactly as before.
+//
+// Driven through the real create and attach handlers against a real schema
+// and a stand-in gateway that answers the subdir stat over TLS like a host.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// The gateway port, its CA and the grant signer are read at import time.
+const dir = mkdtempSync(join(tmpdir(), 'pt-optional-mounts-'));
+const gen = Bun.spawnSync(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+  '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem'), '-days', '1', '-subj', '/CN=127.0.0.1',
+  '-addext', 'subjectAltName=IP:127.0.0.1']);
+if (gen.exitCode !== 0) throw new Error(`openssl: ${gen.stderr.toString()}`);
+const probe = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+const port = probe.port;
+probe.stop(true);
+process.env.PT_VSOCK_PROXY_PORT = String(port);
+process.env.PT_VSOCK_PROXY_CA = join(dir, 'cert.pem');
+process.env.PT_CACHE_GRANT_ACTIVE_KID = 'optional-mounts-int';
+process.env.PT_CACHE_GRANT_PRIVATE_KEY = Buffer.alloc(32, 44).toString('base64url');
+
+const { Hono } = await import('hono');
+const { dbTest, intPg, DB_READY } = await import('../test/integration');
+const { cleanupOrg, makeHost, makeOrg, makeTemplate } = await import('../test/factories');
+const { newCommitId, newVolumeId } = await import('./paths');
+const { GUEST_VOL_CAP } = await import('./mounts');
+const { K, setConfig, cfgNumber } = await import('../config');
+const { sandboxesRoute } = await import('../api/sandboxes');
+const { sandboxVolumesRoute } = await import('../api/volumes');
+
+// Every folder exists: the stat says so.
+const gateway = Bun.serve({
+  hostname: '127.0.0.1', port,
+  tls: { cert: readFileSync(join(dir, 'cert.pem')), key: readFileSync(join(dir, 'key.pem')) },
+  fetch(req) {
+    const u = new URL(req.url);
+    if (u.pathname.endsWith('/stat')) return Response.json({ path: u.searchParams.get('path'), type: 'dir', size: 0, mtime: 0 });
+    return Response.json({ code: 'unavailable', error: 'stand-in gateway' }, { status: 503 });
+  },
+});
+
+const pg = intPg();
+const sha = (c: string) => c.repeat(64).slice(0, 64);
+const FP = 'e'.repeat(64);
+const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE] as const;
+let flagsBefore: Array<{ key: string; value: unknown }> = [];
+let ORG = '', HOST = '', TPL = '';
+const OVER_BUDGET = 'volgw: subimage Company/media/voice.wav: volimg: scratch image over budget';
+
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, apiKeyId: null, userId: 'u_optmounts', scopes: undefined }); await next(); });
+app.route('/v1/sandboxes', sandboxVolumesRoute);
+app.route('/v1/sandboxes', sandboxesRoute);
+app.onError((e, c) => c.json({ error: String(e) }, 500));
+
+const post = async (path: string, body: unknown): Promise<Response> => app.request(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const create = (volumes: Record<string, unknown>) => post('/v1/sandboxes', { template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, volumes });
+const sandboxCount = async () => Number((await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG}`)[0]!.n);
+const quiet = async <T>(f: () => Promise<T>): Promise<T> => {
+  const warn = console.warn; console.warn = () => {};
+  try { return await f(); } finally { console.warn = warn; }
+};
+
+/** A drive volume with head c2; `images` are sub_path images already derived, as [seq, subPath]. */
+async function volume(o: { images?: Array<[number, string]>; noHead?: boolean } = {}) {
+  const volId = newVolumeId();
+  const c1 = newCommitId(), c2 = newCommitId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+             gateway_host_id, vol_format, commit_seq, sync_mode)
+           VALUES (${volId}, ${ORG}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 100, 107374182400, ${FP}, ${HOST}, 1, 2, 'drive')`;
+  if (o.noHead) return { volId, name: volId.toLowerCase(), c1, c2 };
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at)
+           VALUES (${c1}, ${volId}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true, now() - interval '2 minutes'),
+                  (${c2}, ${volId}, ${ORG}, 2, true, 'merge', 'system', ${sha('2')}, ${sha('d')}, 1073741824, true, now())`;
+  await pg`UPDATE volumes SET head_commit_id = ${c2} WHERE id = ${volId}`;
+  for (const [seq, sub] of o.images ?? []) await subimage(volId, seq === 1 ? c1 : c2, sub);
+  return { volId, name: volId.toLowerCase(), c1, c2 };
+}
+
+async function subimage(volId: string, commitId: string, sub: string) {
+  await pg`INSERT INTO volume_subimages (volume_id, commit_id, sub_path, image_sha, index_sha, size_bytes)
+           VALUES (${volId}, ${commitId}, ${sub}, ${sha('a')}, ${sha('c')}, 1073741824)`;
+}
+
+/** A derivation of (commit, folder) that already failed, as the gateway reports it. */
+async function failedDerivation(volId: string, commitId: string, sub: string, o: { tooLarge?: number } = {}) {
+  const result = o.tooLarge ? { code: 'sub_path_too_large', bytes: o.tooLarge } : {};
+  await pg`INSERT INTO host_commands (id, host_id, op, payload, status, error_message, result, created_at)
+           VALUES (${`cmd_${crypto.randomUUID().replace(/-/g, '')}`}, ${HOST}, 'volume.gateway.subimage',
+                   ${pg.json({ volumeId: volId, orgId: ORG, commit: { commitId }, subPath: sub, maxBytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES) })},
+                   'failed', ${o.tooLarge ? 'sub_path_too_large: the folder is larger than a sub_path mount allows' : OVER_BUDGET},
+                   ${pg.json(result)}, now())`;
+}
+
+/** Every derivation of `sub` that appears within `ms` fails, like a gateway whose scratch is over budget. */
+async function failDerivations(volId: string, sub: string, ms = 3_000): Promise<number> {
+  const ids = new Set<string>();
+  for (const end = Date.now() + ms; Date.now() < end;) {
+    const done = await pg`UPDATE host_commands SET status = 'failed', error_message = ${OVER_BUDGET}
+                          WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${volId} AND payload->>'subPath' = ${sub}
+                            AND status <> 'failed' RETURNING id`;
+    for (const r of done) ids.add(r.id);
+    await Bun.sleep(25);
+  }
+  return ids.size;
+}
+
+const derivations = async (volId: string) =>
+  Number((await pg`SELECT count(*)::int AS n FROM host_commands WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${volId}`)[0]!.n);
+const row = async (sandboxId: string, path: string) =>
+  (await pg`SELECT * FROM volume_mounts WHERE sandbox_id = ${sandboxId} AND mount_path = ${path} ORDER BY created_at DESC LIMIT 1`)[0] as any;
+const bootMounts = async (sandboxId: string) => {
+  const [cmd] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${sandboxId} AND op = 'sandbox.create'`;
+  return ((cmd?.payload as any)?.volMounts ?? []) as any[];
+};
+const running = (sandboxId: string) => pg`UPDATE sandboxes SET state = 'running', host_id = ${HOST} WHERE id = ${sandboxId}`;
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
+  await setConfig(K.VOLUMES_ENABLED, true, 'optionalMounts.int');
+  await setConfig(K.VOL_V1_ENABLED, true, 'optionalMounts.int');
+  // Node share off: a share "node" request runs private (flag_off), as on a
+  // host without node share; the decision path is the same.
+  await setConfig(K.VOL_NODE_SHARE, false, 'optionalMounts.int');
+  ORG = await makeOrg(pg);
+  HOST = await makeHost(pg, { state: 'ready', region: 'fr-par' });
+  await pg`UPDATE hosts SET cpu_total = 40, ram_total_mb = 32768, disk_total_gb = 500, vol_v = 3, vol_config_fingerprint = ${FP},
+                            internal_ip = '127.0.0.1', proxy_reachable = true,
+                            metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })}
+           WHERE id = ${HOST}`;
+  TPL = await makeTemplate(pg, { state: 'ready', hostId: HOST });
+  await pg`UPDATE templates SET org_id = ${ORG}, guest_caps = ${pg.json([GUEST_VOL_CAP])}, guest_caps_at = now() WHERE id = ${TPL}`;
+});
+
+afterAll(async () => {
+  gateway.stop(true);
+  rmSync(dir, { recursive: true, force: true });
+  if (!DB_READY) return pg.end();
+  await pg`DELETE FROM volume_mounts WHERE org_id = ${ORG}`.catch(() => {});
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})`.catch(() => {});
+  await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`.catch(() => {});
+  await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`.catch(() => {});
+  await pg`DELETE FROM volume_subimages WHERE volume_id IN (SELECT id FROM volumes WHERE org_id = ${ORG})`.catch(() => {});
+  await pg`DELETE FROM volume_commits WHERE org_id = ${ORG}`.catch(() => {});
+  await pg`DELETE FROM volumes WHERE org_id = ${ORG}`.catch(() => {});
+  await pg`DELETE FROM templates WHERE id = ${TPL}`.catch(() => {});
+  await pg`DELETE FROM hosts WHERE id = ${HOST}`.catch(() => {});
+  await cleanupOrg(pg, ORG).catch(() => {});
+  await pg`DELETE FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}`;
+  for (const r of flagsBefore) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${r.key}, ${pg.json(r.value as any)}, 'optionalMounts.int')`;
+  await pg.end();
+});
+
+// ── create ────────────────────────────────────────────────────────────────
+
+dbTest('the incident: an optional node mount whose derivation failed → 201 at once, the mount held pending with its code, the box boots without it', async () => {
+  const drive = await volume();
+  const data = await volume();
+  await failedDerivation(drive.volId, drive.c2, 'Company');
+  const t0 = performance.now();
+  const res = await quiet(() => create({
+    '/drives/company': { volume: drive.name, subdir: '/Company', share: 'node', required: false },
+    '/data': { volume: data.name },
+  }));
+  const elapsed = performance.now() - t0;
+  expect(res.status, await res.clone().text()).toBe(201);
+  // No 20 s wait for the folder: the optional mount took its failure as it was.
+  expect(elapsed).toBeLessThan(5_000);
+  const body = await res.json() as any;
+  const company = body.volume_mounts.find((m: any) => m.mount_path === '/drives/company');
+  expect(company).toMatchObject({ state: 'pending', required: false, code: 'sub_path_derive_failed', share: 'node', attempts: 0, bytes: null, max_bytes: null });
+  expect(company.error).toContain('scratch image over budget');
+  expect(typeof company.retry_at).toBe('string');
+  expect(body.volume_mounts.find((m: any) => m.mount_path === '/data')).toMatchObject({ state: 'pending', required: true, code: null, retry_at: null });
+  // The boot carries the required mount only: a held one has no device.
+  expect((await bootMounts(body.id)).map((m) => m.mountPath)).toEqual(['/data']);
+  // The failed derivation was not started again by the create.
+  expect(await derivations(drive.volId)).toBe(1);
+  // GET shows the same state.
+  const get = await app.request(`/v1/sandboxes/${body.id}/volumes`);
+  const listed = (await get.json() as any).mounts.find((m: any) => m.mount_path === '/drives/company');
+  expect(listed).toMatchObject({ state: 'pending', required: false, code: 'sub_path_derive_failed' });
+});
+
+dbTest('the same mount, required (the default): the create fails with today\'s 503 and creates nothing', async () => {
+  const drive = await volume();
+  const before = await sandboxCount();
+  const failing = failDerivations(drive.volId, 'Company');
+  const res = await quiet(() => create({ '/drives/company': { volume: drive.name, subdir: '/Company', share: 'node' } }));
+  expect(await failing).toBeGreaterThan(0);
+  expect(res.status, await res.clone().text()).toBe(503);
+  expect(await res.json()).toMatchObject({ code: 'unavailable' });
+  expect(await sandboxCount()).toBe(before);
+});
+
+dbTest('a required node mount of a drive folder whose head is not derived opens on the earlier image instead of waiting 20 s', async () => {
+  const drive = await volume({ images: [[1, 'Company']] });
+  const t0 = performance.now();
+  const res = await quiet(() => create({ '/drives/company': { volume: drive.name, subdir: '/Company', share: 'node' } }));
+  expect(res.status, await res.clone().text()).toBe(201);
+  expect(performance.now() - t0).toBeLessThan(5_000);
+  const r = await row((await res.json() as any).id, '/drives/company');
+  // Behind its head on the earlier image; volume.sync catches it up once running.
+  expect([r.mounted_commit_id, r.base_commit_id, r.state]).toEqual([drive.c1, drive.c1, 'pending']);
+});
+
+dbTest('sub_path_too_large on an optional mount → 201, the mount failed with bytes and max_bytes; required → 422', async () => {
+  const drive = await volume();
+  await failedDerivation(drive.volId, drive.c2, 'Company', { tooLarge: 20 * 1024 ** 3 });
+  const res = await create({ '/drives/company': { volume: drive.name, subdir: '/Company', required: false } });
+  expect(res.status, await res.clone().text()).toBe(201);
+  const m = (await res.json() as any).volume_mounts[0];
+  expect(m).toMatchObject({ state: 'failed', code: 'sub_path_too_large', bytes: 20 * 1024 ** 3, max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), retry_at: null });
+  const required = await create({ '/drives/company': { volume: drive.name, subdir: '/Company' } });
+  expect(required.status).toBe(422);
+  expect(await required.json()).toMatchObject({ code: 'sub_path_too_large' });
+});
+
+dbTest('an optional mount of a volume that does not exist → 201, listed in volume_mount_failures; required → 404', async () => {
+  const data = await volume();
+  const res = await create({ '/gone': { volume: 'no-such-volume', required: false }, '/data': { volume: data.name } });
+  expect(res.status, await res.clone().text()).toBe(201);
+  const body = await res.json() as any;
+  expect(body.volume_mounts.map((m: any) => m.mount_path)).toEqual(['/data']);
+  expect(body.volume_mount_failures).toEqual([{ mount_path: '/gone', volume: 'no-such-volume', subdir: '/', read_only: false, required: false,
+    state: 'failed', code: 'volume_not_found', error: 'volume no-such-volume not found' }]);
+  const required = await create({ '/gone': { volume: 'no-such-volume' } });
+  expect(required.status).toBe(404);
+  expect(await required.json()).toMatchObject({ code: 'volume_not_found' });
+});
+
+dbTest('a create whose every mount is optional and fails still boots: 201, every mount held', async () => {
+  const empty = await volume({ noHead: true });
+  const res = await quiet(() => create({ '/a': { volume: empty.name, required: false }, '/b': { volume: 'missing-too', required: false } }));
+  expect(res.status, await res.clone().text()).toBe(201);
+  const body = await res.json() as any;
+  expect(body.volume_mounts.map((m: any) => [m.mount_path, m.state, m.code])).toEqual([['/a', 'pending', 'volume_head_missing']]);
+  expect(body.volume_mount_failures.map((m: any) => [m.mount_path, m.state, m.code])).toEqual([['/b', 'failed', 'volume_not_found']]);
+  expect(await bootMounts(body.id)).toEqual([]);
+});
+
+dbTest('required must be a boolean, and an exclusive mount cannot be optional', async () => {
+  const data = await volume();
+  const bad = await create({ '/data': { volume: data.name, required: 'no' } });
+  expect(bad.status).toBe(400);
+  expect((await bad.json() as any).error).toContain('required must be a boolean');
+});
+
+// ── the retry loop ────────────────────────────────────────────────────────
+
+dbTest('a pending mount is attached by the retry loop once its image is derived, and mounted when its host says so', async () => {
+  const { retryHeldMounts } = await import('./optionalMounts');
+  const { onVolCommandComplete } = await import('./hostApi');
+  const drive = await volume();
+  await failedDerivation(drive.volId, drive.c2, 'Company');
+  const res = await quiet(() => create({ '/drives/company': { volume: drive.name, subdir: '/Company', share: 'node', required: false } }));
+  expect(res.status).toBe(201);
+  const sbx = (await res.json() as any).id as string;
+  // Not running yet: the loop leaves it alone.
+  await pg`UPDATE volume_mounts SET retry_at = now() - interval '1 second' WHERE sandbox_id = ${sbx}`;
+  expect((await quiet(() => retryHeldMounts())).claimed).toBe(0);
+  // Running, and the derivation finished meanwhile.
+  await running(sbx);
+  await subimage(drive.volId, drive.c2, 'Company');
+  const out = await quiet(() => retryHeldMounts());
+  expect(out).toMatchObject({ claimed: 1, attached: 1 });
+  const r = await row(sbx, '/drives/company');
+  expect([r.state, r.retry_at, r.error_code, r.generation, r.mounted_commit_id, r.required]).toEqual(['pending', null, null, 2, drive.c2, false]);
+  const [cmd] = await pg`SELECT id, op, host_id, sandbox_id, payload FROM host_commands WHERE id = ${r.command_id}`;
+  // Node share is off here: the node request runs private, as a disk.
+  expect(cmd!.op).toBe('volume.mount');
+  expect((cmd!.payload as any).mount).toMatchObject({ mountId: r.id, generation: 2, optional: true, subPath: 'Company' });
+  await onVolCommandComplete({ id: cmd!.id, op: cmd!.op, hostId: HOST, sandboxId: sbx, payload: cmd!.payload }, { status: 'done', result: { generation: 2, mountedCommitId: drive.c2 } }, null);
+  const get = await app.request(`/v1/sandboxes/${sbx}/volumes`);
+  expect((await get.json() as any).mounts[0]).toMatchObject({ state: 'mounted', required: false, code: null, retry_at: null, attempts: 1 });
+});
+
+dbTest('a retry that fails again backs off: attempts grow and retry_at moves out', async () => {
+  const { retryHeldMounts } = await import('./optionalMounts');
+  const empty = await volume({ noHead: true });
+  const res = await quiet(() => create({ '/a': { volume: empty.name, required: false } }));
+  const sbx = (await res.json() as any).id as string;
+  await running(sbx);
+  for (const expected of [1, 2]) {
+    await pg`UPDATE volume_mounts SET retry_at = now() - interval '1 second' WHERE sandbox_id = ${sbx}`;
+    await quiet(() => retryHeldMounts());
+    const r = await row(sbx, '/a');
+    expect([r.state, r.error_code, r.attempts]).toEqual(['pending', 'volume_head_missing', expected]);
+    const waitS = (new Date(r.retry_at).getTime() - Date.now()) / 1000;
+    expect(waitS).toBeGreaterThan(2 ** expected * 2 - 2);
+    expect(waitS).toBeLessThanOrEqual(2 ** expected * 2 + 1);
+  }
+});
+
+dbTest('a failed size refusal is retried when the head moves, not before', async () => {
+  const { retryHeldMounts } = await import('./optionalMounts');
+  const drive = await volume();
+  await failedDerivation(drive.volId, drive.c2, 'Company', { tooLarge: 20 * 1024 ** 3 });
+  const res = await create({ '/drives/company': { volume: drive.name, subdir: '/Company', required: false } });
+  const sbx = (await res.json() as any).id as string;
+  await running(sbx);
+  expect((await quiet(() => retryHeldMounts())).claimed).toBe(0);
+  // A new head: the folder may be smaller now; its image is there.
+  const c3 = newCommitId();
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${c3}, ${drive.volId}, ${ORG}, 3, true, 'merge', 'system', ${sha('3')}, ${sha('f')}, 1073741824, true)`;
+  await pg`UPDATE volumes SET head_commit_id = ${c3} WHERE id = ${drive.volId}`;
+  await subimage(drive.volId, c3, 'Company');
+  expect(await quiet(() => retryHeldMounts())).toMatchObject({ claimed: 1, attached: 1 });
+  expect((await row(sbx, '/drives/company')).mounted_commit_id).toBe(c3);
+});
+
+// ── the host ──────────────────────────────────────────────────────────────
+
+dbTest('a host that could not attach an optional mount holds it pending; a required one ends failed as before', async () => {
+  const { reportMount } = await import('./mounts');
+  const data = await volume();
+  const res = await create({ '/opt': { volume: data.name, required: false }, '/req': { volume: data.name } });
+  expect(res.status, await res.clone().text()).toBe(201);
+  const sbx = (await res.json() as any).id as string;
+  // The boot names which entry may go without (an older host ignores it).
+  expect((await bootMounts(sbx)).map((m) => [m.mountPath, m.optional ?? false])).toEqual([['/opt', true], ['/req', false]]);
+  const opt = await row(sbx, '/opt'), req = await row(sbx, '/req');
+  await quiet(() => reportMount(HOST, opt.id, { state: 'failed', code: 'device_open_failed', error: 'vold: open: no such device' }));
+  await reportMount(HOST, req.id, { state: 'failed', code: 'device_open_failed', error: 'vold: open: no such device' });
+  const o = await row(sbx, '/opt'), q = await row(sbx, '/req');
+  expect([o.state, o.unmounted_at, o.error_code, o.attempts, o.retry_at !== null]).toEqual(['pending', null, 'device_open_failed', 1, true]);
+  expect([q.state, q.unmounted_at !== null]).toEqual(['failed', true]);
+});
+
+dbTest('a stop parks a held mount; the next boot leaves it out and makes it due', async () => {
+  const { onSandboxState, volMountsForCommand } = await import('./mounts');
+  const { db } = await import('../db/client');
+  const empty = await volume({ noHead: true });
+  const data = await volume();
+  const res = await quiet(() => create({ '/a': { volume: empty.name, required: false }, '/data': { volume: data.name } }));
+  const sbx = (await res.json() as any).id as string;
+  await onSandboxState(sbx, 'stopped');
+  expect((await row(sbx, '/a')).state).toBe('parked');
+  const boot = await db.transaction((tx: any) => volMountsForCommand(tx, sbx, HOST, 'sandbox.start', true));
+  expect((boot.volMounts ?? []).map((m: any) => m.mountPath)).toEqual(['/data']);
+  const r = await row(sbx, '/a');
+  expect([r.state, r.error_code]).toEqual(['pending', 'volume_head_missing']);
+  expect(new Date(r.retry_at).getTime()).toBeLessThanOrEqual(Date.now() + 1_000);
+});
+
+// ── attach ────────────────────────────────────────────────────────────────
+
+dbTest('an optional hot attach that cannot be prepared answers 202 with the mount held; a detach ends it', async () => {
+  const drive = await volume();
+  const res = await create({});
+  const sbx = (await res.json() as any).id as string;
+  await running(sbx);
+  await failedDerivation(drive.volId, drive.c2, 'Company');
+  const t0 = performance.now();
+  const att = await quiet(() => post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/drives/company')}`, { volume: drive.name, subdir: '/Company', required: false }));
+  expect(att.status, await att.clone().text()).toBe(202);
+  expect(performance.now() - t0).toBeLessThan(5_000);
+  expect(await att.json()).toMatchObject({ state: 'pending', required: false, code: 'sub_path_derive_failed' });
+  // The same attach again replays the held mount.
+  const again = await quiet(() => post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/drives/company')}`, { volume: drive.name, subdir: '/Company', required: false }));
+  expect(again.status).toBe(202);
+  expect((await pg`SELECT count(*)::int AS n FROM volume_mounts WHERE sandbox_id = ${sbx} AND unmounted_at IS NULL`)[0]!.n).toBe(1);
+  const det = await app.request(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/drives/company')}`, { method: 'DELETE' });
+  expect(det.status, await det.clone().text()).toBe(200);
+  expect(await det.json()).toEqual({ commit: null });
+  expect((await row(sbx, '/drives/company')).unmounted_at).not.toBeNull();
+  // Nothing was sent to the host for it.
+  expect(Number((await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${sbx} AND op LIKE 'volume.%'`)[0]!.n)).toBe(0);
+});
+
+dbTest('a required hot attach of the same folder still answers 503 as before', async () => {
+  const drive = await volume();
+  const res = await create({});
+  const sbx = (await res.json() as any).id as string;
+  await running(sbx);
+  const failing = failDerivations(drive.volId, 'Company');
+  const att = await quiet(() => post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/drives/company')}`, { volume: drive.name, subdir: '/Company' }));
+  expect(await failing).toBeGreaterThan(0);
+  expect(att.status).toBe(503);
+});

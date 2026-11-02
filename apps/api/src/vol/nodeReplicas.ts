@@ -207,6 +207,7 @@ export function shareAttachPayload(row: typeof volumeMounts.$inferSelect): Recor
   return {
     sandboxId: row.sandboxId, attachmentId: row.id, replicaId: row.replicaId, volumeId: row.volumeId,
     mountPath: row.mountPath, subPath: row.subPath, readOnly: row.readOnly,
+    ...(row.required === false ? { optional: true } : {}),
   };
 }
 
@@ -214,12 +215,15 @@ export function shareAttachPayload(row: typeof volumeMounts.$inferSelect): Recor
 export type VolShareMount = {
   share: 'node'; mountId: string; attachmentId: string; replicaId: string; volumeId: string; orgId: string;
   mountPath: string; subPath: string; readOnly: boolean; generation: number;
+  /** The caller marked it required: false: a host that cannot serve it boots without it (VolMount.optional). */
+  optional?: boolean;
 };
 
 export function volShareMount(row: typeof volumeMounts.$inferSelect): VolShareMount {
   return {
     share: 'node', mountId: row.id, attachmentId: row.id, replicaId: row.replicaId!, volumeId: row.volumeId, orgId: row.orgId,
     mountPath: row.mountPath, subPath: row.subPath, readOnly: row.readOnly, generation: row.generation,
+    ...(row.required === false ? { optional: true } : {}),
   };
 }
 
@@ -335,10 +339,12 @@ export async function onNodeShareCommandComplete(cmd: Cmd, body: Completion): Pr
       const mountId = p.attachmentId as string | undefined;
       if (!mountId) return;
       if (body.status === 'done') {
-        await db.update(volumeMounts).set({ state: 'mounted', error: null, updatedAt: now })
-          .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending')));
+        const [got] = await db.update(volumeMounts).set({ state: 'mounted', error: null, errorCode: null, updatedAt: now })
+          .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'))).returning();
         notifyVol(mountKey(mountId));
-      } else {
+        if (got && got.required === false) (await import('./optionalMounts')).emitMountState(got.orgId, got.sandboxId, got.id);
+      } else if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code: r.code, error: body.errorMessage }))) {
+        // An optional attachment is held instead (its replica let go there).
         await endAttachment(mountId, 'failed', (body.errorMessage ?? r.code ?? 'node share attach failed').slice(0, 1000));
       }
       return;

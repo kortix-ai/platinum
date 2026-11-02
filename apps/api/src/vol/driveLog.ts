@@ -74,15 +74,17 @@
 // whose inline bytes were compacted away is never served: there is no commit
 // to read it from.
 
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumeDriveLog, volumeMounts, volumeNodeReplicas, volumes } from '../db/schema';
 import { volNodeShareXnode, volSeqStream } from '../config';
-import { enqueueHostCommand } from '../hostCommandPolicy';
+import { enqueueHostCommand, policyFor } from '../hostCommandPolicy';
+import { startQuery } from '../db/startQuery';
+import { ulid } from 'ulid';
 import { wakeHost } from '../commandWake';
 import { commitById } from './commits';
 import { hostVolV } from './fastack';
-import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_DRIVE_LOG_VIEW, VOL_V_REPLICA_SYNC, VOL_V_SEQ_STREAM } from './meta';
+import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_INLINE, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_DRIVE_LOG_VIEW, VOL_V_REPLICA_SYNC, VOL_V_SEQ_STREAM } from './meta';
 import { normalizeVolPath, VolPathError } from './paths';
 import type { HostReply } from './hostApi';
 
@@ -450,11 +452,23 @@ export class Fenced {
 
 /** POST /internal/hosts/:id/vol/mounts/:mountId/log */
 export async function hostAppendDriveLog(hostId: string, mountId: string, body: unknown): Promise<HostReply> {
-  const row = await ownMount(hostId, mountId);
+  const facts = mountFacts.get(mountId);
+  if (facts && !appendDeclined.has(facts.volumeId)) {
+    const fresh = await appendFresh(hostId, mountId, body, facts);
+    if (fresh) return fresh;
+  }
+  // The checks' reads go out together (one round trip): the mount, the
+  // host's version and the commit the body names, looked up again below if
+  // the checked body names another.
+  const named = (body as any)?.commit?.commitId;
+  const [row, volV, namedCommit] = await Promise.all([
+    ownMount(hostId, mountId),
+    hostVolV(hostId),
+    typeof named === 'string' && named ? commitById(named) : Promise.resolve(null),
+  ]);
   if (!row) return deny('this host does not own that mount');
   const { m, v } = row;
   if (m.unmountedAt) return { status: 409, body: { error: 'the mount has ended', code: 'mount_ended' } };
-  const volV = await hostVolV(hostId);
   if (m.readOnly || (m.subPath && volV < VOL_V_DRIVE_LOG_SUBDIR) || m.mountPath === '/' || ('exclusive' in m && m.exclusive === true) || v.syncMode !== 'drive' || v.deletedAt) {
     return { status: 409, body: { error: 'only a writable drive mount keeps a change log', code: 'not_drive_writer' } };
   }
@@ -469,13 +483,14 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   // Every entry names a durable commit of this volume, or is one a receiver
   // applies from the entry alone: the writer's commit, still uploading, is
   // recorded later under this id.
-  const c = await commitById(commit.commitId);
+  const c = commit.commitId === named ? namedCommit : await commitById(commit.commitId);
   if (c ? c.volumeId !== v.id : !entries.every(selfContained)) {
     return { status: 409, body: { error: 'that commit is not on this volume', code: 'commit_unknown' } };
   }
   if (c && (c.imageSha !== commit.imageSha || c.indexSha !== commit.indexSha)) {
     return { status: 409, body: { error: 'the commit does not match its recorded image', code: 'commit_mismatch' } };
   }
+  rememberMount(mountId, { volumeId: v.id, orgId: v.orgId, subPath: m.subPath });
   if (!entries.length) return ok({ enabled: true, seqs: [], last: await maxSeq(v.id) });
 
   // Everything the conflict check reads is worked out before the lock: each
@@ -486,30 +501,35 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   const dirs = [...new Set(entries.filter((e) => e.op === 'rmdir').map((e) => `${e.path}/`))];
   const gen = appendGeneration(body);
   const res = await db.transaction(async (tx: Tx) => {
+    // The lock on its own, then every read at once: statements started
+    // together do not reach the connection in the order they were started,
+    // and a read ahead of the lock would miss the rows it waits for.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol_drive_log:${v.id}`}))`);
-    const why = fenceDecision(await lockedWriter(tx, mountId), gen, volV);
+    const [writer, existingRows, top, served] = await Promise.all([
+      lockedWriter(tx, mountId),
+      tx.select({ opId: volumeDriveLog.opId, seq: volumeDriveLog.seq }).from(volumeDriveLog)
+        .where(and(eq(volumeDriveLog.volumeId, v.id), sql`${volumeDriveLog.opId} = ANY(${sql.param(opIds)}::text[])`)),
+      maxSeq(v.id, tx),
+      servedAt(tx, v.id, paths, dirs),
+    ]);
+    const why = fenceDecision(writer, gen, volV);
     if (why) return new Fenced(why);
     const existing = new Map<string, number>();
-    for (const r of await tx.select({ opId: volumeDriveLog.opId, seq: volumeDriveLog.seq }).from(volumeDriveLog)
-      .where(and(eq(volumeDriveLog.volumeId, v.id), inArray(volumeDriveLog.opId, opIds)))) existing.set(r.opId, Number(r.seq));
-    const top = await maxSeq(v.id, tx);
+    for (const r of existingRows) existing.set(r.opId, Number(r.seq));
     const state = new Map<string, PathState>();
-    const served = await servedAt(tx, v.id, paths, dirs);
     for (const r of served) applyServed(state, r.mountId, r);
     await linkStreamRows(tx, v.id, mountId, entries, served);
     const plan = planAppend({ mountId, commitId: commit.commitId, entries, existing, maxSeq: top, paths: state });
+    const writes: Promise<unknown>[] = [];
     for (let i = 0; i < plan.rows.length; i += 500) {
-      await tx.insert(volumeDriveLog).values(plan.rows.slice(i, i + 500).map((p) => ({
-        volumeId: v.id, seq: p.seq, opId: p.opId, path: p.entry.path, op: p.entry.op,
-        commitId: commit.commitId, imageSha: commit.imageSha, indexSha: commit.indexSha, commitSizeBytes: commit.sizeBytes,
-        vid: p.entry.vid, baseVid: p.entry.baseVid, fileSize: p.entry.size, mountId, commitSubPath: m.subPath, contested: p.contested,
-        srcPath: p.entry.srcPath ?? '', srcBaseVid: p.entry.srcBaseVid ?? '',
-        inlineMeta: p.entry.inline ?? null,
-        inlineData: p.entry.op === 'put' && p.entry.inline ? (p.entry.data ?? new Uint8Array()) : null,
-        streamVid: p.entry.streamVid ?? '',
-      })));
+      writes.push(insertLogRows(tx, v.id, mountId, plan.rows.slice(i, i + 500).map((p) => ({
+        seq: p.seq, opId: p.opId, entry: p.entry, contested: p.contested,
+      })), { ...commit, subPath: m.subPath }));
     }
+    await Promise.all(writes);
     const fresh = plan.rows.filter((p) => !p.contested);
+    // Every entry new and served (and nothing linked): one round trip would have done.
+    noteAppendDeclined(v.id, fresh.length === entries.length && entries.every((e) => !e.streamVid));
     return { seqs: plan.seqs, last: Math.max(top, ...plan.seqs), from: fresh.length ? fresh[0].seq : 0 };
   });
   if (res instanceof Fenced) {
@@ -517,6 +537,291 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   }
   if (res.from) void fanOutLogApply(v.id, mountId, res.from);
   return ok({ enabled: true, seqs: res.seqs, last: res.last });
+}
+
+/**
+ * What a mount's (or node replica's) append needs before anything is read,
+ * as its last full append found it: its volume, the volume's org and the
+ * mount's subdir. None of them changes for a mount id; the one-round-trip
+ * append checks them again in its statement.
+ */
+type MountFacts = { volumeId: string; orgId: string; subPath: string };
+const mountFacts = new Map<string, MountFacts>();
+const MOUNT_FACTS_MAX = 50_000;
+function rememberMount(id: string, f: MountFacts): void {
+  if (mountFacts.size >= MOUNT_FACTS_MAX && !mountFacts.has(id)) mountFacts.clear();
+  mountFacts.set(id, f);
+}
+/**
+ * Volumes whose last full-path append was not one the single round trip could
+ * have taken (a race, a resend, a link to a stream row): the next append goes
+ * straight to the full path. One that comes out all new and served clears it.
+ */
+const appendDeclined = new Set<string>();
+function noteAppendDeclined(volumeId: string, plain: boolean): void {
+  if (plain) { appendDeclined.delete(volumeId); return; }
+  if (appendDeclined.size >= 10_000) appendDeclined.clear();
+  appendDeclined.add(volumeId);
+}
+
+/** Appends that took one round trip (appendFresh). */
+export const appendStats = { oneTrip: 0 };
+/** Tests: forget a mount (or every mount), so its next append takes the full path. */
+export function forgetMountFacts(id?: string): void { if (id) mountFacts.delete(id); else mountFacts.clear(); }
+
+/** A volume.logapply carries its append's rows inline up to these bounds (else the receiver reads them). */
+export const LOG_APPLY_INLINE_MAX_ENTRIES = 256;
+export const LOG_APPLY_INLINE_MAX_BYTES = 256 << 10;
+/** One append's carried rows, summed over its receivers' commands, at most (the rest get plain commands). */
+export const LOG_APPLY_INLINE_TOTAL_MAX = 4 << 20;
+
+/**
+ * One append in one round trip (vol/seqStream.ts sequenceFresh, for a
+ * commit's entries): taken when its plan is known before anything is read.
+ * Every entry the log does not have yet gets the next seq, in order, and none
+ * is contested: no other writer has a served row at an entry's paths or
+ * inside a folder it removes, and at each parent folder either no other
+ * writer has one or the newest served row there made that folder under a
+ * version ('' is a folder gone). The writer's own rows never race it
+ * (contestedBy); entries the log already has
+ * (the commit's inline ones named again) keep their seqs.
+ *
+ * BEGIN, the volume's advisory lock, one statement and COMMIT go out
+ * together. The statement runs once the lock is held and writes only when
+ * every check of the full path holds as well: the mount on this host, live,
+ * writable, at the subdir and volume remembered, not exclusive or the root
+ * disk, at or past its generation (a replica: live at its epoch); a drive
+ * volume; the host at the log's vol_v (the subdir one for a subdir); the
+ * commit recorded on this volume with this image and index, or not recorded
+ * and every entry self-contained; and no stream row at an entry's path for
+ * the commit row to link to. Null: nothing was written; the caller takes the
+ * full path, which decides and refuses exactly as before.
+ */
+async function appendFresh(hostId: string, mountId: string, body: unknown, facts: MountFacts): Promise<HostReply | null> {
+  const parsed = parseAppend(body, facts.subPath);
+  if (typeof parsed === 'string' || parsed instanceof AppendTooLarge || !parsed.entries.length) return null;
+  const { commit, entries } = parsed;
+  const replica = mountId.startsWith('vnr_');
+  const gen = appendGeneration(body);
+  if (replica && (gen === null || facts.subPath)) return null;
+  const opIds = entries.map((e) => `${commit.commitId}:${e.path}`);
+  if (new Set(opIds).size !== opIds.length) return null;
+  const own = [...new Set(entries.flatMap(entryPaths))];
+  const ownSet = new Set(own);
+  const anc = [...new Set(own.flatMap(ancestorsOf))].filter((p) => !ownSet.has(p));
+  const dirs = [...new Set(entries.filter((e) => e.op === 'rmdir').map((e) => `${e.path}/`))];
+  const recs = entries.map((e, i) => ({
+    i: i + 1, op_id: opIds[i], path: e.path, op: e.op, vid: e.vid, base_vid: e.baseVid, file_size: e.size,
+    src_path: e.srcPath ?? '', src_base_vid: e.srcBaseVid ?? '', inline_meta: e.inline ?? null,
+    inline_data: e.op === 'put' && e.inline ? Buffer.from(e.data ?? new Uint8Array()).toString('base64') : null,
+  }));
+  const vol = facts.volumeId;
+  const served = sql`l.volume_id = ${vol} AND NOT l.contested`;
+  let q!: Promise<Array<{ ok: boolean; top: string | number; ex: Record<string, string | number> | null; at: string | number }>>;
+  let r: { ok: boolean; top: string | number; ex: Record<string, string | number> | null; at: string | number } | undefined;
+  try {
+    await db.transaction(async (tx: Tx) => {
+      // Neither is awaited here: COMMIT follows them on the connection at once.
+      startQuery(tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol_drive_log:${vol}`}))`)).catch(() => {});
+      q = startQuery(tx.execute(sql`
+        WITH wm AS (
+          SELECT m.id FROM volume_mounts m
+            JOIN volumes v ON v.id = m.volume_id
+            JOIN hosts h ON h.id = m.host_id
+           WHERE NOT ${replica}::boolean AND m.id = ${mountId} AND m.host_id = ${hostId} AND m.volume_id = ${vol}
+             AND m.unmounted_at IS NULL AND NOT m.read_only AND m.mount_path <> '/' AND NOT m.exclusive AND m.sub_path = ${facts.subPath}
+             AND (${gen}::int IS NULL OR ${gen}::int >= m.generation)
+             AND v.org_id = ${facts.orgId} AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+             AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V} AND (m.sub_path = '' OR h.vol_v >= ${VOL_V_DRIVE_LOG_SUBDIR})
+             FOR SHARE OF m),
+        wr AS (
+          SELECT r.id FROM volume_node_replicas r
+            JOIN volumes v ON v.id = r.volume_id
+            JOIN hosts h ON h.id = r.host_id
+           WHERE ${replica}::boolean AND r.id = ${mountId} AND r.host_id = ${hostId} AND r.volume_id = ${vol}
+             AND r.closed_at IS NULL AND r.epoch = ${gen}::int
+             AND v.org_id = ${facts.orgId} AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
+             FOR SHARE OF r),
+        cm AS (SELECT volume_id, image_sha, index_sha FROM volume_commits WHERE id = ${commit.commitId}),
+        ex AS (SELECT op_id, seq FROM volume_drive_log WHERE volume_id = ${vol} AND op_id = ANY(${sql.param(opIds)}::text[])),
+        top AS (SELECT coalesce(max(seq), 0)::bigint AS s FROM volume_drive_log WHERE volume_id = ${vol}),
+        ok AS (SELECT (EXISTS (SELECT 1 FROM wm) OR EXISTS (SELECT 1 FROM wr))
+          AND CASE WHEN EXISTS (SELECT 1 FROM cm)
+                   THEN (SELECT cm.volume_id = ${vol} AND cm.image_sha = ${commit.imageSha} AND cm.index_sha IS NOT DISTINCT FROM ${commit.indexSha} FROM cm)
+                   ELSE ${entries.every(selfContained)}::boolean END
+          AND NOT EXISTS (SELECT 1 FROM volume_drive_log l WHERE ${served} AND l.commit_id = '' AND l.path = ANY(${sql.param(own)}::text[]))
+          AND NOT EXISTS (SELECT 1 FROM volume_drive_log l WHERE ${served} AND l.mount_id <> ${mountId} AND l.path = ANY(${sql.param(own)}::text[]))
+          AND NOT EXISTS (SELECT 1 FROM volume_drive_log l WHERE ${served} AND l.mount_id <> ${mountId} AND l.src_path <> '' AND l.src_path = ANY(${sql.param(own)}::text[]))
+          AND (cardinality(${sql.param(dirs)}::text[]) = 0 OR NOT EXISTS (SELECT 1 FROM volume_drive_log l WHERE ${served} AND l.mount_id <> ${mountId}
+                            AND EXISTS (SELECT 1 FROM unnest(${sql.param(dirs)}::text[]) AS d(p) WHERE starts_with(l.path, d.p) OR starts_with(l.src_path, d.p))))
+          AND NOT EXISTS (
+            SELECT 1 FROM unnest(${sql.param(anc)}::text[]) AS a(p)
+             WHERE (EXISTS (SELECT 1 FROM volume_drive_log l WHERE ${served} AND l.mount_id <> ${mountId} AND l.path = a.p)
+                 OR EXISTS (SELECT 1 FROM volume_drive_log l WHERE ${served} AND l.mount_id <> ${mountId} AND l.src_path <> '' AND l.src_path = a.p))
+               AND NOT coalesce((
+                 SELECT n.op = 'mkdir' AND n.vid <> '' AND n.seq > coalesce((SELECT max(l.seq) FROM volume_drive_log l WHERE ${served} AND l.src_path <> '' AND l.src_path = a.p), 0)
+                   FROM (SELECT l.op, l.vid, l.seq FROM volume_drive_log l WHERE ${served} AND l.path = a.p ORDER BY l.seq DESC LIMIT 1) n), false)
+          ) AS ok),
+        neu AS (
+          SELECT r.*, row_number() OVER (ORDER BY r.i) AS k
+            FROM jsonb_to_recordset(${JSON.stringify(recs)}::jsonb)
+              AS r(i int, op_id text, path text, op text, vid text, base_vid text, file_size bigint, src_path text, src_base_vid text,
+                   inline_meta jsonb, inline_data text)
+           WHERE NOT EXISTS (SELECT 1 FROM ex WHERE ex.op_id = r.op_id)),
+        ins AS (
+          INSERT INTO volume_drive_log (volume_id, seq, op_id, path, op, commit_id, image_sha, index_sha, commit_size_bytes,
+                                        vid, base_vid, file_size, mount_id, commit_sub_path, contested, src_path, src_base_vid,
+                                        inline_meta, inline_data, stream_vid)
+          SELECT ${vol}, top.s + n.k, n.op_id, n.path, n.op, ${commit.commitId}, ${commit.imageSha}, ${commit.indexSha}, ${commit.sizeBytes}::bigint,
+                 n.vid, n.base_vid, n.file_size, ${mountId}, ${facts.subPath}, false, n.src_path, n.src_base_vid,
+                 n.inline_meta, decode(n.inline_data, 'base64'), ''
+            FROM top, ok, neu n
+           WHERE ok.ok
+          RETURNING 1)
+        SELECT ok.ok, top.s AS top, (SELECT jsonb_object_agg(op_id, seq) FROM ex) AS ex, (SELECT count(*) FROM ins) AS n,
+               floor(extract(epoch FROM now()) * 1000)::bigint AS at
+          FROM ok, top
+      `) as Promise<Array<{ ok: boolean; top: string | number; ex: Record<string, string | number> | null; at: string | number }>>);
+      q.catch(() => {});
+    });
+    [r] = await q;
+  } catch (e: any) {
+    // As sequenceFresh: a failed statement wrote nothing; an answer lost after
+    // COMMIT left rows the full path finds by their op ids.
+    console.warn(`[vol] one-round-trip drive log append of ${mountId}: ${e?.message ?? e}`);
+    return null;
+  }
+  if (!r?.ok) return null;
+  const top = Number(r.top);
+  const had = new Map(Object.entries(r.ex ?? {}).map(([k, v]) => [k, Number(v)]));
+  const seqs: number[] = [];
+  const fresh: Array<{ seq: number; entry: DriveLogEntryIn }> = [];
+  for (const [i, e] of entries.entries()) {
+    const h = had.get(opIds[i]);
+    if (h !== undefined) { seqs.push(h); continue; }
+    const seq = top + fresh.length + 1;
+    seqs.push(seq);
+    fresh.push({ seq, entry: e });
+  }
+  const last = Math.max(top, ...seqs);
+  if (fresh.length) {
+    // The rows' created_at (the transaction's now()), as a log read serves it.
+    const at = Number(r.at);
+    const out = fresh.map(({ seq, entry: e }) => logEntryOut({
+      seq, path: e.path, op: e.op, vid: e.vid, baseVid: e.baseVid, fileSize: e.size, mountId, createdAt: new Date(at),
+      srcPath: e.srcPath ?? '', srcBaseVid: e.srcBaseVid ?? '', inlineMeta: e.inline ?? null,
+      inlineData: e.op === 'put' && e.inline ? (e.data ?? new Uint8Array()) : null,
+      commitSubPath: facts.subPath, streamVid: '', commitId: commit.commitId, imageSha: commit.imageSha, indexSha: commit.indexSha, commitSizeBytes: commit.sizeBytes,
+    } as LogRowOut));
+    const bytes = fresh.reduce((n, f) => n + (f.entry.data?.length ?? 0), 0);
+    const inline = out.length <= LOG_APPLY_INLINE_MAX_ENTRIES && bytes <= LOG_APPLY_INLINE_MAX_BYTES ? out : null;
+    void fanOutFresh(vol, facts.orgId, mountId, fresh[0].seq, last, inline);
+  }
+  appendStats.oneTrip++;
+  return ok({ enabled: true, seqs, last });
+}
+
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+
+/**
+ * fanOutLogApply for an append whose rows are [from, last] and all served
+ * (appendFresh), in one statement: the same participants, a volume.logapply
+ * for each that has none pending (as there), and each host woken once it is
+ * in. One for a host at VOL_V_DRIVE_LOG_INLINE carries the rows (prev, last,
+ * entries, as a log read serves them), up to LOG_APPLY_INLINE_TOTAL_MAX over
+ * all of them. The host applies those first and then reads the log as
+ * before: a command that sat pending while later appends skipped it does not
+ * hold their rows. The receiver's hand-over mark is that read's (it never
+ * runs ahead of what the host was handed). Never throws (falls back to
+ * fanOutLogApply).
+ */
+export async function fanOutFresh(volumeId: string, orgId: string, writerMountId: string, from: number, last: number,
+  entries: Array<Record<string, unknown>> | null): Promise<number> {
+  try {
+    const policy = policyFor('volume.logapply');
+    const carried = entries ? JSON.stringify(entries) : '[]';
+    const carriers = entries ? Math.floor(LOG_APPLY_INLINE_TOTAL_MAX / Math.max(1, carried.length)) : 0;
+    const rows = await db.execute(sql`
+      WITH tm AS (
+        SELECT m.id, m.sandbox_id, m.host_id, h.vol_v, 0 AS epoch, NULL::bigint AS applied_seq, false AS replica
+          FROM volume_mounts m
+          JOIN volumes v ON v.id = m.volume_id
+          JOIN hosts h ON h.id = m.host_id
+          JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
+         WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId}
+           AND m.unmounted_at IS NULL AND m.state = 'mounted'
+           AND m.sub_path = '' AND m.mount_path <> '/'
+           AND m.share_effective IS DISTINCT FROM 'node'
+           AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+           AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
+           AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
+           AND NOT EXISTS (
+             SELECT 1 FROM host_commands c
+              WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'pending'
+                AND c.payload->>'mountId' = m.id)
+         LIMIT 500),
+      tr AS (
+        SELECT r.id, NULL::text AS sandbox_id, r.host_id, h.vol_v, r.epoch, r.applied_seq, true AS replica
+          FROM volume_node_replicas r
+          JOIN volumes v ON v.id = r.volume_id
+          JOIN hosts h ON h.id = r.host_id
+         WHERE ${volNodeShareXnode(orgId)}::boolean AND r.volume_id = ${volumeId} AND r.id <> ${writerMountId}
+           AND r.closed_at IS NULL AND r.state = 'open'
+           AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+           AND h.vol_v >= ${VOL_V_REPLICA_SYNC}
+           AND NOT EXISTS (
+             SELECT 1 FROM host_commands c
+              WHERE c.host_id = r.host_id AND c.op = 'volume.logapply' AND c.status = 'pending'
+                AND c.payload->>'mountId' = r.id)
+         LIMIT 200),
+      t AS (SELECT x.*, row_number() OVER () AS n FROM (SELECT * FROM tm UNION ALL SELECT * FROM tr) x),
+      go AS (SELECT t.*, t.vol_v >= ${VOL_V_DRIVE_LOG_INLINE} AND t.n <= ${carriers}::int AS inl FROM t),
+      ins AS (
+        INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+        SELECT 'cmd_' || ${ulid().slice(0, 24)} || substr(${CROCKFORD}, (go.n / 32)::int + 1, 1) || substr(${CROCKFORD}, (go.n % 32)::int + 1, 1),
+               go.host_id, go.sandbox_id, 'volume.logapply',
+               CASE WHEN go.replica
+                    THEN jsonb_build_object('replicaId', go.id, 'mountId', go.id, 'epoch', go.epoch, 'from', ${from}::bigint)
+                         || CASE WHEN coalesce(go.applied_seq, 0) > 0 THEN jsonb_build_object('cursor', go.applied_seq) ELSE '{}'::jsonb END
+                    ELSE jsonb_build_object('sandboxId', go.sandbox_id, 'mountId', go.id, 'from', ${from}::bigint) END
+               || CASE WHEN go.inl THEN jsonb_build_object('prev', ${from - 1}::bigint, 'last', ${last}::bigint, 'entries', ${carried}::jsonb)
+                       ELSE '{}'::jsonb END,
+               'pending', ${policy.visibilityTimeoutS}::int, ${policy.maxAttempts}::int
+          FROM go
+        RETURNING host_id)
+      SELECT host_id FROM ins
+    `) as Array<{ host_id: string }>;
+    for (const h of new Set(rows.map((x) => x.host_id))) wakeHost(h);
+    return rows.length;
+  } catch (e: any) {
+    console.warn(`[vol] drive log fan-out (inline) for ${volumeId}: ${e?.message ?? e}`);
+    return fanOutLogApply(volumeId, writerMountId, from);
+  }
+}
+
+/**
+ * Insert change-log rows in one statement whatever their count: a prepared
+ * statement is reused, where a VALUES list of a new length is parsed and
+ * described first, a round trip of its own on every append of another size.
+ */
+export function insertLogRows(tx: Tx, volumeId: string, mountId: string,
+  rows: Array<{ seq: number; opId: string; entry: DriveLogEntryIn; contested: boolean }>,
+  commit: { commitId: string; imageSha: string; indexSha: string; sizeBytes: number; subPath: string }): Promise<unknown> {
+  const recs = rows.map(({ seq, opId, entry: e, contested }) => ({
+    seq, op_id: opId, path: e.path, op: e.op, vid: e.vid, base_vid: e.baseVid, file_size: e.size, contested,
+    src_path: e.srcPath ?? '', src_base_vid: e.srcBaseVid ?? '', stream_vid: e.streamVid ?? '', inline_meta: e.inline ?? null,
+    inline_data: e.op === 'put' && e.inline ? Buffer.from(e.data ?? new Uint8Array()).toString('base64') : null,
+  }));
+  return tx.execute(sql`
+    INSERT INTO volume_drive_log (volume_id, seq, op_id, path, op, commit_id, image_sha, index_sha, commit_size_bytes,
+                                  vid, base_vid, file_size, mount_id, commit_sub_path, contested, src_path, src_base_vid,
+                                  inline_meta, inline_data, stream_vid)
+    SELECT ${volumeId}, r.seq, r.op_id, r.path, r.op, ${commit.commitId}, ${commit.imageSha}, ${commit.indexSha}, ${commit.sizeBytes}::bigint,
+           r.vid, r.base_vid, r.file_size, ${mountId}, ${commit.subPath}, r.contested, r.src_path, r.src_base_vid,
+           r.inline_meta, decode(r.inline_data, 'base64'), r.stream_vid
+      FROM jsonb_to_recordset(${JSON.stringify(recs)}::jsonb)
+        AS r(seq bigint, op_id text, path text, op text, vid text, base_vid text, file_size bigint, contested boolean,
+             src_path text, src_base_vid text, stream_vid text, inline_meta jsonb, inline_data text)`);
 }
 
 /**
@@ -577,7 +882,7 @@ type ServedRow = { seq: number; path: string; op: string; vid: string; srcPath: 
  * from a path is found by src_path) or inside these folders, in seq order.
  * Read in chunks, so no query nears the bind-parameter limit.
  */
-export async function servedAt(tx: Tx, volumeId: string, paths: string[], dirs: string[]): Promise<ServedRow[]> {
+export async function servedAt(tx: Tx, volumeId: string | SQL, paths: string[], dirs: string[]): Promise<ServedRow[]> {
   const cols = {
     seq: volumeDriveLog.seq, path: volumeDriveLog.path, op: volumeDriveLog.op, vid: volumeDriveLog.vid, srcPath: volumeDriveLog.srcPath,
     mountId: volumeDriveLog.mountId, commitId: volumeDriveLog.commitId, streamVid: volumeDriveLog.streamVid,
@@ -588,14 +893,19 @@ export async function servedAt(tx: Tx, volumeId: string, paths: string[], dirs: 
       .where(and(eq(volumeDriveLog.volumeId, volumeId), eq(volumeDriveLog.contested, false), match));
     for (const r of rows) bySeq.set(Number(r.seq), { ...r, seq: Number(r.seq) });
   };
+  // Sent together: in a transaction they go out on one connection, one
+  // round trip for all of them. Arrays are one parameter each, so the
+  // statements stay the same whatever the batch and are prepared once.
+  const reads: Promise<void>[] = [];
   for (let i = 0; i < paths.length; i += PATH_QUERY_CHUNK) {
     const part = paths.slice(i, i + PATH_QUERY_CHUNK);
-    await read(sql`(${inArray(volumeDriveLog.path, part)} OR (${volumeDriveLog.srcPath} <> '' AND ${inArray(volumeDriveLog.srcPath, part)}))`);
+    reads.push(read(sql`(${volumeDriveLog.path} = ANY(${sql.param(part)}::text[]) OR (${volumeDriveLog.srcPath} <> '' AND ${volumeDriveLog.srcPath} = ANY(${sql.param(part)}::text[])))`));
   }
   for (let i = 0; i < dirs.length; i += DIR_QUERY_CHUNK) {
     const part = dirs.slice(i, i + DIR_QUERY_CHUNK);
-    await read(sql`(${sql.join(part.map((d) => sql`starts_with(${volumeDriveLog.path}, ${d}) OR starts_with(${volumeDriveLog.srcPath}, ${d})`), sql` OR `)})`);
+    reads.push(read(sql`EXISTS (SELECT 1 FROM unnest(${sql.param(part)}::text[]) AS d(p) WHERE starts_with(${volumeDriveLog.path}, d.p) OR starts_with(${volumeDriveLog.srcPath}, d.p))`));
   }
+  await Promise.all(reads);
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
 }
 
@@ -615,7 +925,10 @@ export async function maxSeq(volumeId: string, ex: Tx = db): Promise<number> {
  */
 export async function fanOutLogApply(volumeId: string, writerMountId: string, from: number, opts: { streamOnly?: boolean } = {}): Promise<number> {
   try {
-    const rows = await db.execute(sql`
+    // Both target reads at once, then every command at once, each host woken
+    // as soon as its command is in: a receiver's wake waits for no other's.
+    const [rows, targets] = await Promise.all([
+      db.execute(sql`
       SELECT m.id, m.sandbox_id, m.host_id FROM volume_mounts m
         JOIN volumes v ON v.id = m.volume_id
         JOIN hosts h ON h.id = m.host_id
@@ -632,25 +945,48 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
             WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'pending'
               AND c.payload->>'mountId' = m.id)
        LIMIT 500
-    `) as any[];
-    const woken = new Set<string>();
-    for (const r of rows) {
-      await enqueueHostCommand({ hostId: r.host_id, sandboxId: r.sandbox_id, op: 'volume.logapply', payload: { sandboxId: r.sandbox_id, mountId: r.id, from } });
-      woken.add(r.host_id);
-    }
+    `) as Promise<any[]>,
+      replicaLogTargets(volumeId, writerMountId),
+    ]);
     // Entries from the sequencer stream reach the streaming replicas by
     // push (vol/seqPump.ts); every other participant reads them as usual.
-    const replicas = (await replicaLogTargets(volumeId, writerMountId)).filter((r) => !opts.streamOnly || !r.streams);
-    for (const r of replicas) {
-      await enqueueHostCommand({ hostId: r.hostId, sandboxId: null, op: 'volume.logapply', payload: replicaLogApplyPayload(r, from) });
-      woken.add(r.hostId);
-    }
-    for (const h of woken) wakeHost(h);
+    const replicas = targets.filter((r) => !opts.streamOnly || !r.streams);
+    await queueLogApplies([
+      ...rows.map((r: any) => ({ hostId: r.host_id as string, sandboxId: r.sandbox_id as string, payload: { sandboxId: r.sandbox_id, mountId: r.id, from } })),
+      ...replicas.map((r) => ({ hostId: r.hostId, sandboxId: null, payload: replicaLogApplyPayload(r, from) })),
+    ]);
     return rows.length + replicas.length;
   } catch (e: any) {
     console.warn(`[vol] drive log fan-out for ${volumeId}: ${e?.message ?? e}`);
     return 0;
   }
+}
+
+/** volume.logapply commands queued at once, at most: the pool has few connections. */
+export const LOG_APPLY_ENQUEUE_PARALLEL = 4;
+
+/**
+ * Queue each receiver's volume.logapply, a few at a time, and wake its host
+ * after every one: a host that re-polled between two of its commands has
+ * claimed only the first, and would otherwise see the second only at its
+ * next long poll. A wake is in-process and costs nothing.
+ */
+export async function queueLogApplies(
+  cmds: Array<{ hostId: string; sandboxId: string | null; payload: Record<string, unknown> }>,
+  deps: { enqueue: (c: { hostId: string; sandboxId: string | null; op: string; payload: Record<string, unknown> }) => Promise<unknown>; wake: (hostId: string) => void } =
+    { enqueue: (c) => enqueueHostCommand(c as any), wake: wakeHost },
+): Promise<void> {
+  await eachLimited(cmds, LOG_APPLY_ENQUEUE_PARALLEL, async (c) => {
+    await deps.enqueue({ hostId: c.hostId, sandboxId: c.sandboxId, op: 'volume.logapply', payload: c.payload });
+    deps.wake(c.hostId);
+  });
+}
+
+/** Run fn over items, at most `limit` at once, started in order. */
+export async function eachLimited<T>(items: T[], limit: number, fn: (x: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async () => { while (next < items.length) await fn(items[next++]); };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
 export type ReplicaTarget = { id: string; hostId: string; orgId: string; epoch: number; appliedSeq: number | null; streams?: boolean };
@@ -704,7 +1040,7 @@ export function replicaLogApplyPayload(r: Pick<ReplicaTarget, 'id' | 'epoch' | '
  * folder of the same name there.
  */
 export async function hostReadDriveLog(hostId: string, mountId: string, q: { after?: string; limit?: string }): Promise<HostReply> {
-  const row = await ownMount(hostId, mountId);
+  const [row, volV] = await Promise.all([ownMount(hostId, mountId), hostVolV(hostId)]);
   if (!row) return deny('this host does not own that mount');
   const after = Number(q.after ?? 0);
   if (!Number.isSafeInteger(after) || after < 0) return bad('after must be a non-negative integer');
@@ -721,7 +1057,7 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   let more = page.length === limit;
   // Inline bytes bound the page too: it stops after the row that reaches
   // the bound, and the cursor moves only that far.
-  const rerooted = await hostVolV(hostId) >= VOL_V_DRIVE_LOG_SUBDIR;
+  const rerooted = volV >= VOL_V_DRIVE_LOG_SUBDIR;
   // A stream row (no commit) is served only while it carries what a receiver
   // applies it from: there is no commit to read a compacted one from.
   const served = (r: Row) => !r.contested && r.mountId !== mountId && (rerooted || !r.commitSubPath || rowSelfContained(r))
@@ -740,7 +1076,17 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   // mount is one it may remove a copy of before head has it (commits.ts
   // givenRemovedCopies).
   if (page.length) await recordLogHanded(mountId, last);
-  const entries = page.filter(served).map((r: Row) => ({
+  const entries = page.filter(served).map(logEntryOut);
+  return ok({ entries, last, more });
+}
+
+type LogRowOut = Pick<typeof volumeDriveLog.$inferSelect,
+  'seq' | 'path' | 'op' | 'vid' | 'baseVid' | 'fileSize' | 'mountId' | 'createdAt' | 'srcPath' | 'srcBaseVid' | 'inlineMeta' | 'inlineData'
+  | 'commitSubPath' | 'streamVid' | 'commitId' | 'imageSha' | 'indexSha' | 'commitSizeBytes'>;
+
+/** A log row as a receiver is served it (a log read, or inline in its volume.logapply). */
+function logEntryOut(r: LogRowOut): Record<string, unknown> {
+  return {
     seq: Number(r.seq), path: r.path, op: r.op, vid: r.vid, baseVid: r.baseVid, size: Number(r.fileSize), mountId: r.mountId,
     at: r.createdAt instanceof Date ? r.createdAt.getTime() : 0,
     ...(r.op === 'mv' ? { srcPath: r.srcPath, srcBaseVid: r.srcBaseVid } : {}),
@@ -748,8 +1094,7 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
     ...(r.commitSubPath ? { commitSubPath: r.commitSubPath } : {}),
     ...(r.streamVid ? { streamVid: r.streamVid } : {}),
     commit: { commitId: r.commitId, imageSha: r.imageSha, indexSha: r.indexSha, sizeBytes: Number(r.commitSizeBytes) },
-  }));
-  return ok({ entries, last, more });
+  };
 }
 
 /**
@@ -760,15 +1105,15 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
  * current epoch's (a reopen clears it); `epoch`, when known, keeps a push
  * meant for an earlier epoch from counting.
  */
-export async function recordLogHanded(mountId: string, last: number, epoch?: number): Promise<void> {
+export async function recordLogHanded(mountId: string, last: number, epoch?: number, ex: Tx = db): Promise<void> {
   if (mountId.startsWith('vnr_')) {
-    await db.update(volumeNodeReplicas).set({ driveLogReadSeq: last })
+    await ex.update(volumeNodeReplicas).set({ driveLogReadSeq: last })
       .where(and(eq(volumeNodeReplicas.id, mountId), sql`${volumeNodeReplicas.closedAt} IS NULL`,
         epoch === undefined ? sql`true` : eq(volumeNodeReplicas.epoch, epoch),
         sql`(${volumeNodeReplicas.driveLogReadSeq} IS NULL OR ${volumeNodeReplicas.driveLogReadSeq} < ${last})`));
     return;
   }
-  await db.update(volumeMounts).set({ driveLogReadSeq: last })
+  await ex.update(volumeMounts).set({ driveLogReadSeq: last })
     .where(and(eq(volumeMounts.id, mountId), sql`(${volumeMounts.driveLogReadSeq} IS NULL OR ${volumeMounts.driveLogReadSeq} < ${last})`));
 }
 

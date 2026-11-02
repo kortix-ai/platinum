@@ -790,6 +790,13 @@ fi
 #           | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE] [HOST_IP]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
+# Keep a copy of everything this script prints: it ends in a reboot, which takes
+# the terminal (and any stage output an operator did not save) with it.
+# Root-only: a failing stage can print a token or key it was handed.
+PT_INSTALL_LOG="\${PT_INSTALL_LOG:-/var/log/platinum-install.log}"
+( umask 077; : >> "\$PT_INSTALL_LOG" )
+exec > >(tee -a "\$PT_INSTALL_LOG") 2>&1
+echo "[install] \$(date -u +%Y-%m-%dT%H:%M:%SZ) start — full log: \$PT_INSTALL_LOG"
 
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
@@ -976,6 +983,13 @@ if [ "$BUNDLE_READY" != 1 ]; then
   echo "[install] FATAL: no control-plane listener served one exact $EXPECTED_SOURCE_VERSION host artifact" >&2
   exit 1
 fi
+# Replace, don't overlay: files a previous install left behind (a script or unit
+# since removed, a bin/vmlinux this bundle no longer ships) would otherwise be
+# picked up by the steps below. Only the paths the bundle ships; host.env, data
+# and edge node_modules live elsewhere or are kept.
+case "$INSTALL_DIR" in /|"") echo "[install] FATAL: refusing to install into '$INSTALL_DIR'" >&2; exit 1 ;; esac
+rm -rf "$INSTALL_DIR/bin" "$INSTALL_DIR/infra" "$INSTALL_DIR/VERSION" "$INSTALL_DIR/apps/edge/src" \\
+  "$INSTALL_DIR/apps/edge/package.json" "$INSTALL_DIR/apps/edge/bun.lock" "$INSTALL_DIR/apps/edge/tsconfig.json"
 tar xzf "$BUNDLE_FILE" -C "$INSTALL_DIR"
 rm -f "$BUNDLE_FILE"
 echo "[install] extracted bundle to $INSTALL_DIR (\$(du -sh $INSTALL_DIR | cut -f1))"
@@ -1739,8 +1753,20 @@ app.use('/v1/*', async (c: any, next: any) => {
   //
   // Runs before the GET/HEAD/DELETE early-return below, so the two gates
   // deliberately diverge here rather than sharing one predicate.
+  // The tombstone lookup below needs nothing from the suspension lookup, and a
+  // write that takes both took them one after the other: each caches "no" for
+  // only 3 s, so a client calling less often than that paid two ~17 ms round
+  // trips to the database before its handler ran ([start-timing] mw p50 33 ms
+  // on prod 2026-11-01, 1-7 ms on Dev, whose DB is local). They go out together
+  // now; the verdicts are read in the same order (403 suspended, then 410).
+  // A refusal above the tombstone check leaves its answer unread, never unhandled.
+  let tombstoneEarly: Promise<boolean> | null = null;
   if (method !== 'GET' && method !== 'HEAD' && auth && auth.role !== 'admin') {
     const p = new URL(c.req.url).pathname;
+    if (method !== 'DELETE' && !tombstoneAllows(p)) {
+      tombstoneEarly = isOrgTombstoned(auth.orgId);
+      tombstoneEarly.catch(() => {});
+    }
     if (!suspensionAllows(p)) {
       const susp = await getOrgSuspension(auth.orgId);
       if (susp) {
@@ -1762,7 +1788,7 @@ app.use('/v1/*', async (c: any, next: any) => {
   // which is to say deletion revoked nothing. Reads (GET/HEAD) and DELETE stay
   // open above so the tenant can still export and shed resources, /v1/billing
   // reads still settle, and the two escape hatches below let them move on.
-  if (!tombstoneAllows(path) && await isOrgTombstoned(auth.orgId)) {
+  if (!tombstoneAllows(path) && await (tombstoneEarly ?? isOrgTombstoned(auth.orgId))) {
     return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
   }
   // (Suspension was already resolved above, before the DELETE early-return.)

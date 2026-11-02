@@ -1,0 +1,123 @@
+// A hot attach is settled by its command's completion alone: the host sends
+// no mounted report first. The row the attach answers with is already mounted,
+// carrying the device the host made, and a host that still reports first
+// (an older agent) ends in the same row.
+//
+// Drives the real attach route and the real host command endpoints against
+// real Postgres; a stand-in host agent polls, claims and completes.
+
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { Hono } from 'hono';
+import { dbTest, DB_READY, intPg } from '../test/integration';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { K, setConfig } from '../config';
+import { newCommitId, newVolumeId } from '../vol/paths';
+import { sandboxVolumesRoute } from './volumes';
+import { hostsRoute } from './hosts';
+
+const pg = intPg();
+const sha = (c: string) => c.repeat(64).slice(0, 64);
+const FP = 'c'.repeat(64);
+let ORG = '', HOST = '', TPL = '', VOL = '', VNAME = '', HEAD = '';
+const sbxIds: string[] = [];
+const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
+let flagsBefore: Array<{ key: string; value: unknown }> = [];
+
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => {
+  c.set('auth', c.req.path.startsWith('/internal/hosts/')
+    ? { orgId: 'org_admin', apiKeyId: 'k', role: 'host', hostId: HOST, scopes: ['host:*'] }
+    : { role: 'user', orgId: ORG, orgRole: 'owner', apiKeyId: null, userId: null });
+  await next();
+});
+app.route('/v1/sandboxes', sandboxVolumesRoute);
+app.route('/internal/hosts', hostsRoute);
+const post = (path: string, body?: unknown) => app.request(path, {
+  method: 'POST', ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+});
+
+// The stand-in host. reportFirst: an older agent's order, the mounted report
+// and then the completion.
+let reportFirst = false;
+let running = true;
+const hostLoop = (async () => {
+  while (running) {
+    if (!DB_READY || !HOST) { await Bun.sleep(30); continue; }
+    const cmds = (await (await post(`/internal/hosts/${HOST}/commands/poll?max=4&wait_ms=200`)).json().catch(() => [])) as any[];
+    for (const c of Array.isArray(cmds) ? cmds : []) {
+      if (c.op !== 'volume.mount') continue;
+      const m = c.payload.mount;
+      const dev = { deviceId: `vol${m.generation}`, serial: `pv-${m.mountId.slice(-6)}` };
+      if (reportFirst) {
+        await post(`/internal/hosts/${HOST}/vol/mounts/${m.mountId}/report`, { state: 'mounted', generation: m.generation, mountedCommitId: m.commit.commitId, baseCommitId: m.baseCommitId, ...dev });
+      }
+      await post(`/internal/hosts/${HOST}/commands/complete`, {
+        commandId: c.id, status: 'done', errorMessage: '',
+        result: { mountId: m.mountId, guestDevice: '/dev/vdb', generation: m.generation, mountedCommitId: m.commit.commitId, ...dev },
+      });
+    }
+  }
+})();
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
+  for (const k of FLAGS) await setConfig(k, true, 'volumes.attachComplete.int');
+  ORG = await makeOrg(pg);
+  TPL = await makeTemplate(pg);
+  VOL = newVolumeId(); VNAME = VOL.toLowerCase(); HEAD = newCommitId();
+  const host = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP} WHERE id = ${host}`;
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+             gateway_host_id, vol_format, commit_seq, sync_mode)
+           VALUES (${VOL}, ${ORG}, ${VNAME}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${host}, 1, 1, 'drive')`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${HEAD}, ${VOL}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true)`;
+  await pg`UPDATE volumes SET head_commit_id = ${HEAD} WHERE id = ${VOL}`;
+  // A slow write of the mounted row: the attach must still answer it
+  // mounted, so the completion has to land it before the attach re-reads.
+  await pg.unsafe(`CREATE OR REPLACE FUNCTION slow_mounted_${VOL.toLowerCase()}() RETURNS trigger AS $$
+    BEGIN IF NEW.volume_id = '${VOL}' AND NEW.state = 'mounted' AND OLD.state = 'pending' THEN PERFORM pg_sleep(0.3); END IF; RETURN NEW; END $$ LANGUAGE plpgsql`);
+  await pg.unsafe(`CREATE TRIGGER slow_mounted_${VOL.toLowerCase()} BEFORE UPDATE ON volume_mounts FOR EACH ROW EXECUTE FUNCTION slow_mounted_${VOL.toLowerCase()}()`);
+  HOST = host;
+});
+
+afterAll(async () => {
+  running = false; await hostLoop;
+  if (!DB_READY) return pg.end();
+  await pg.unsafe(`DROP TRIGGER IF EXISTS slow_mounted_${VOL.toLowerCase()} ON volume_mounts`);
+  await pg.unsafe(`DROP FUNCTION IF EXISTS slow_mounted_${VOL.toLowerCase()}()`);
+  await pg`DELETE FROM volume_mounts WHERE volume_id = ${VOL}`;
+  await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  await pg`DELETE FROM volume_commits WHERE volume_id = ${VOL}`;
+  await pg`DELETE FROM volumes WHERE id = ${VOL}`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg(sbxIds)}`;
+  await pg`DELETE FROM sandboxes WHERE id IN ${pg(sbxIds)}`;
+  await pg`DELETE FROM templates WHERE id = ${TPL}`;
+  await pg`DELETE FROM hosts WHERE id = ${HOST}`;
+  await cleanupOrg(pg, ORG);
+  await pg`DELETE FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}`;
+  for (const r of flagsBefore) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${r.key}, ${pg.json(r.value as any)}, 'volumes.attachComplete.int')`;
+  await pg.end();
+});
+
+async function attachOnce(): Promise<{ status: number; body: any; row: any }> {
+  const sbx = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'running' });
+  sbxIds.push(sbx);
+  const res = await post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/data')}`, { volume: VNAME });
+  const body = await res.json() as any;
+  const [row] = await pg`SELECT state, device_id, serial, generation, base_commit_id, mounted_commit_id, dirty_bytes::int AS dirty, error
+                           FROM volume_mounts WHERE id = ${body.id}`;
+  return { status: res.status, body, row };
+}
+
+for (const order of ['completion only', 'report, then completion'] as const) {
+  dbTest(`an attach whose host sends ${order} answers the mount mounted, with its device`, async () => {
+    reportFirst = order !== 'completion only';
+    const { status, body, row } = await attachOnce();
+    expect(status).toBe(201);
+    expect(body.state).toBe('mounted');
+    expect(row).toMatchObject({ state: 'mounted', device_id: 'vol1', generation: 1, base_commit_id: HEAD, mounted_commit_id: HEAD, dirty: 0, error: null });
+    expect(row.serial).toStartWith('pv-');
+  }, 30_000);
+}

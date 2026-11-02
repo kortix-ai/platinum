@@ -128,7 +128,7 @@ test('prepareMounts charges its steps in order, on the create clock', () => {
   const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
   expect(src).toContain('charge: (phase, ms) => timing.charge(phase, ms)');
   const mounts = readFileSync(join(import.meta.dir, 'vol/mounts.ts'), 'utf8');
-  const prep = mounts.slice(mounts.indexOf('export async function prepareMounts('));
+  const prep = mounts.slice(mounts.indexOf('export async function prepareMountSet('));
   expect(prep.slice(0, prep.indexOf('\n}\n'))).toContain('opts.charge(name, ms)');
   const start = mounts.indexOf('async function prepareOne(');
   expect(start).toBeGreaterThan(-1);

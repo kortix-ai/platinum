@@ -31,6 +31,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 	"github.com/minio/minio-go/v7/pkg/signer"
 )
 
@@ -931,6 +932,7 @@ func startCellS3Gateway(cfg cellS3Config) error {
 // connections nothing is using, and a smaller one would queue behind itself.
 func cellS3Transport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = s3.DialContext
 	t.MaxIdleConnsPerHost = cellS3MaxInFlightPerHost
 	t.MaxConnsPerHost = cellS3MaxInFlightPerHost
 	t.MaxIdleConns = cellS3MaxInFlightPerHost

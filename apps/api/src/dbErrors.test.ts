@@ -7,7 +7,7 @@
 // is why the message fallback is anchored rather than a substring search.
 
 import { test, expect, describe } from 'bun:test';
-import { isReadOnlyDbError, isTransientDbConnectionError, infraFingerprint } from './dbErrors';
+import { isReadOnlyDbError, isTransientDbConnectionError, infraFingerprint, isDroppedConnectionError } from './dbErrors';
 
 const pgErr = (code: string, message: string) => Object.assign(new Error(message), { code });
 
@@ -66,6 +66,20 @@ describe('transient connection loss', () => {
     expect(isTransientDbConnectionError(new Error('Socket is closed'))).toBe(true);
     expect(infraFingerprint(new Error('Socket is closed'))).toBe('db-connection-transient');
     expect(isTransientDbConnectionError(new Error('the socket is closed for good, not really'))).toBe(false);
+  });
+
+  test('a socket reset under a statement (read ECONNRESET, write EPIPE) is transient and a dropped connection', () => {
+    // The runtime's own errno errors, as prod logged them 2026-11-02 15:59:24.
+    const reset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET', errno: -104, syscall: 'read' });
+    const pipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE', errno: -32, syscall: 'write' });
+    for (const e of [reset, pipe]) {
+      expect(isTransientDbConnectionError(e)).toBe(true);
+      expect(isDroppedConnectionError(e)).toBe(true);
+      expect(infraFingerprint(e)).toBe('db-connection-transient');
+    }
+    expect(isTransientDbConnectionError(new Error('read ECONNRESET'))).toBe(true);           // message only
+    expect(isTransientDbConnectionError(new Error('upstream body: read ECONNRESET'))).toBe(false); // quoted, not anchored
+    expect(isDroppedConnectionError(new Error('read ECONNRESET'))).toBe(false);              // the retry needs the code
   });
 
   test('a read-only error is not a connection drop', () => {

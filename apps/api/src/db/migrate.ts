@@ -125,10 +125,38 @@ async function main() {
     },
   });
   await realignRenumberedMigrations();
+  const before = await ledgerHashes();
   const db = drizzle(lockBoundClient as any);
   await migrateRetrying(() => migrate(db, { migrationsFolder }));
   await assertNothingWasSkipped();
-  console.log('[migrate] up to date');
+  // Name what this run applied, so a deploy log shows whether the migration ran.
+  const applied = (await journalEntries()).filter((e) => !before.has(e.hash)).map((e) => e.tag);
+  console.log(applied.length
+    ? `[migrate] applied ${applied.length}: ${applied.join(', ')}; up to date`
+    : '[migrate] nothing to apply; up to date');
+}
+
+async function ledgerHashes(): Promise<Set<string>> {
+  const [{ present }] = await sql<{ present: boolean }[]>`
+    select to_regclass('drizzle.__drizzle_migrations') is not null as present`;
+  if (!present) return new Set();
+  const rows = await sql<{ hash: string }[]>`select hash from drizzle.__drizzle_migrations`;
+  return new Set(rows.map((r) => r.hash));
+}
+
+// The journal's entries in order, with the hash drizzle records for each.
+// readMigrationFiles drops the tag and the tag is the only thing a human can
+// act on; the journal has it, in the same order.
+async function journalEntries(): Promise<Entry[]> {
+  const files = readMigrationFiles({ migrationsFolder });
+  const journal = JSON.parse(
+    await Bun.file(join(migrationsFolder, 'meta/_journal.json')).text(),
+  ) as { entries: { tag: string; when: number }[] };
+  return files.map((m: any, i: number) => ({
+    tag: journal.entries[i]?.tag ?? `#${i}`,
+    when: m.folderMillis,
+    hash: m.hash,
+  }));
 }
 
 // A migration that was RENUMBERED after this database applied it must not be
@@ -159,12 +187,7 @@ async function realignRenumberedMigrations(): Promise<void> {
     select hash, created_at from drizzle.__drizzle_migrations`;
   if (ledger.length === 0) return;
   const at = new Map(ledger.map((r) => [r.hash, Number(r.created_at)]));
-  const files = readMigrationFiles({ migrationsFolder });
-  const journal = JSON.parse(
-    await Bun.file(join(migrationsFolder, 'meta/_journal.json')).text(),
-  ) as { entries: { tag: string; when: number }[] };
-  const moved = files
-    .map((m: any, i: number) => ({ tag: journal.entries[i]?.tag ?? `#${i}`, hash: m.hash, when: m.folderMillis }))
+  const moved = (await journalEntries())
     .filter((e) => at.has(e.hash) && at.get(e.hash)! < e.when);
   for (const e of moved) {
     await sql`update drizzle.__drizzle_migrations
@@ -207,17 +230,7 @@ async function realignRenumberedMigrations(): Promise<void> {
 // the deploy stops, and the schema and the code stay in step. Shipping code
 // against a table that was skipped is the incident; exiting 1 is not.
 async function assertNothingWasSkipped(): Promise<void> {
-  const files = readMigrationFiles({ migrationsFolder });
-  const journal = JSON.parse(
-    await Bun.file(join(migrationsFolder, 'meta/_journal.json')).text(),
-  ) as { entries: { tag: string; when: number }[] };
-  // readMigrationFiles drops the tag and the tag is the only thing a human can
-  // act on. Re-read the journal for names, in the same order.
-  const entries: Entry[] = files.map((m: any, i: number) => ({
-    tag: journal.entries[i]?.tag ?? `#${i}`,
-    when: m.folderMillis,
-    hash: m.hash,
-  }));
+  const entries = await journalEntries();
   const ledger = await sql<{ hash: string; created_at: number }[]>`
     select hash, created_at from drizzle.__drizzle_migrations`;
   const missing = unapplied(entries, [...ledger]);

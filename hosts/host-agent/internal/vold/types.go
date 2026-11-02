@@ -158,7 +158,10 @@ const (
 // commit may arrive with indexPending and no index; the host reports the
 // index later through POST vol/commits/:id/index), the RPO policy
 // (rpoAlertS, backpressureS, backpressureBytes) and the heartbeat's volSave.
-const VolCapability = 12
+// 13: a volume.logapply may carry its append's rows (prev, last, entries:
+// cmd/host-agent vol_logapply.go); a run whose cursor is at or past prev
+// applies them before it reads the log (it still reads it after them).
+const VolCapability = 13
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).
@@ -167,8 +170,11 @@ const VolCapability = 12
 // blocks (mounts, the gateway, prewarm). The control plane places format 2
 // volumes only on such hosts. 2: a format 2 mount (Policy.Format) commits its
 // changed blocks as recipes (Config.Chunks), deduplicated through the chunk
-// catalog.
-const VolChunkV = 2
+// catalog. 3: format 3 (packed blocks, volimg/locator.go): a format 3 mount
+// reads its blocks through the segment locators, a pack range at a time, and
+// commits its changed blocks whole into packs, with a locator per changed
+// segment.
+const VolChunkV = 3
 
 // VolCapabilityNoReplica is what a host whose daemon could not set node
 // replicas up advertises: everything VolCapability holds but them.
@@ -245,6 +251,14 @@ type VolMount struct {
 	// catches it up with head file by file (volume.sync), without unmounting
 	// it, so nothing else swaps its disk to catch it up.
 	Drive bool `json:"drive,omitempty"`
+	// Optional: the caller marked the mount required: false. A boot whose
+	// device for it cannot be opened, or whose guest cannot mount it, goes on
+	// without it: the device is closed, nothing is left at the mount path, and
+	// the mount is reported failed, which the control plane holds and retries
+	// (apps/api/src/vol/optionalMounts.ts). Never set on a root disk, an
+	// exclusive mount or an unflushed reopen, and ignored there
+	// (host-agent volOptional): those keep the boot strict.
+	Optional bool `json:"optional,omitempty"`
 }
 
 // MountSpec is what Daemon.Open needs: the mount plus where its sandbox lives.
@@ -295,6 +309,11 @@ type CommitResult struct {
 	// HeadRef is the head a merge wait saw land (the derived image for a
 	// sub_path mount), so a pull can open it without asking again.
 	HeadRef *CommitRef `json:"headRef,omitempty"`
+	// Finished: the host commands (CommitOpts.CommandID) the control plane
+	// finished with this result at the head CAS (CommitReq.Command). Like
+	// Ref, between vold and host-agent only: the agent clears it before it
+	// completes the command, so its completion carries what was recorded.
+	Finished []string `json:"finished,omitempty"`
 }
 
 // CommitStats is the `stats` object sent with a commit.
@@ -382,11 +401,29 @@ type CommitReq struct {
 	// another mount's change brought in, and merging each of those (one per
 	// receiver per change) is merge work that changes nothing.
 	ForeignOnly bool `json:"foreignOnly,omitempty"`
+	// Unchanged: the commit's file index is its base's (IndexResult.Unchanged),
+	// so a merge of it would change nothing on head. The image still moved
+	// (the mount and unmount rewrite ext4's own metadata), so the commit is
+	// recorded and becomes the mount's base, but a side commit is recorded
+	// with its job already done instead of queueing a merge.
+	Unchanged bool `json:"unchanged,omitempty"`
 	// IndexPending (Policy.AsyncIndex): IndexSha is empty and the file index
 	// follows (IndexCP.CommitIndexed). The control plane takes such a commit
 	// only as a fast-forward of a single-writer mount; anything else is
 	// refused with index_required and the mount indexes inline again.
 	IndexPending bool `json:"indexPending,omitempty"`
+	// Command: the volume.commit host commands this commit answers, and the
+	// result each would be completed with if the commit lands on the head.
+	// The control plane finishes them in the head CAS's transaction and
+	// names them in CommitResp.CommandsFinished; one that does not know the
+	// field ignores it, and the host completes them as before.
+	Command *CommitCommand `json:"command,omitempty"`
+}
+
+// CommitCommand is CommitReq.Command.
+type CommitCommand struct {
+	IDs    []string     `json:"ids"`
+	Result CommitResult `json:"result"`
 }
 
 // IndexReport is the file index of a commit accepted without one
@@ -411,6 +448,9 @@ type CommitResp struct {
 	HeadCommitID string `json:"headCommitId"`
 	Seq          *int64 `json:"seq,omitempty"`
 	MergeJobID   string `json:"mergeJobId,omitempty"`
+	// CommandsFinished: the ids of CommitReq.Command finished with this
+	// commit as their answer (CommitReq.Command's result).
+	CommandsFinished []string `json:"commandsFinished,omitempty"`
 }
 
 type HeadResp struct {
@@ -580,6 +620,12 @@ type AdoptEntry struct {
 	// so size and mtime alone could also describe a file the guest wrote
 	// over it and dated back (a restore, rsync -t).
 	Ino uint64 `json:"ino,omitempty"`
+	// CtimeNs, when set, must match too: the copy's ctime once it is in
+	// place (the rename moves it, so it is learned after: see Mount.Placed).
+	// A guest that writes over the copy in place and dates it back (cp -p,
+	// rsync --inplace -t) keeps its size, mtime and inode; not its ctime.
+	// 0: unknown, matched without.
+	CtimeNs int64 `json:"ctimeNs,omitempty"`
 	// Dir: a directory the sync made, matched by Ino alone.
 	Dir bool `json:"dir,omitempty"`
 	// Pending: recorded before the sync made the directory or link, so a
@@ -639,6 +685,16 @@ type IndexResult struct {
 	// moving with its children. Nothing in it is this mount's own, so there
 	// is nothing for a merge to fold in (see CommitReq.ForeignOnly).
 	ForeignOnly bool
+	// Unchanged: the delta against the base index is empty and no placed
+	// copy went missing. Every path is as the base's index has it, so a merge
+	// (which works from the index alone) has nothing to fold in; what moved
+	// is typically filesystem metadata (the superblock, the journal, group
+	// descriptors a mount or unmount rewrites). The index sees a write only
+	// through the inode (mtime, ctime, size, extents): an in-place write of
+	// the same size whose timestamp never reached the disk (lazytime, or the
+	// guest gone before jbd2 committed it) looks unchanged here, as it does
+	// to the merge.
+	Unchanged bool
 	// Removed are the placed copies (IndexReq.Adopt with PlacedAt) the
 	// image no longer holds and the delta does not decide: see RemovedCopy.
 	// Their paths are in Adopted too.
@@ -756,6 +812,24 @@ type ChunkedReq struct {
 	Files []FileExtents
 	// Known looks up a chunk an earlier try of this commit stored.
 	Known func(Sha) (ChunkRef, bool)
+	// Whole (format 3): each block is stored whole, one chunk, packed in
+	// block order; Files is not needed.
+	Whole bool
+	// OnStored is handed each pack's chunks once the pack is stored, from
+	// the upload that stored it (concurrently): what the next try passes as
+	// Known. A memory refusal fails this attempt before publication; records
+	// already buffered remain on disk for the next attempt.
+	OnStored func([]ChunkRef) error
+	// Prefetch are packs Known names that the write claims ahead, in
+	// parallel, before it reuses their chunks: an earlier process stored
+	// them, so this one's store has claimed none.
+	Prefetch []Sha
+	// Reported, when set, is handed the wait for the write's catalog
+	// reports still in flight when it returns (volimg.ChunkedWrite.Reported):
+	// the caller runs it before it is done, and it answers those reports'
+	// catalog errors. Bounded once the write's context is done. Unset, the
+	// write waits itself.
+	Reported func(wait func() (catalogErrors int))
 }
 
 // ChunkedResult describes a format 2 write.
@@ -764,8 +838,8 @@ type ChunkedResult struct {
 	NewChunks, DedupChunks, WaitedChunks, CatalogErrors int
 	NewBytes, UploadedBytes                             int64
 	PlanMs, WaitMs                                      int64
-	// Stored are the chunks the write stored, set even when it fails.
-	Stored []ChunkRef
+	// Placed (Whole): each block stored as one whole-block chunk, by block.
+	Placed map[int64]ChunkRef
 }
 
 // ChunkRef is where a format 2 write stored one chunk (volimg.ChunkRef).

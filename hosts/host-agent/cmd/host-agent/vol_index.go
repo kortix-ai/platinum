@@ -131,6 +131,14 @@ func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Dur
 		// mostly base index pages.
 		full = fmt.Sprintf(" full_diff=%s image_reads=%s", st.FullDiff.Round(time.Millisecond), st.FullImageReads.Round(time.Millisecond))
 	}
+	if st.DataUnmapped {
+		full += " data_unmapped=true"
+	}
+	if st.DataBlocks > 0 {
+		// Data written in place under an inode that did not change: the
+		// base was read for the files that own it.
+		full += fmt.Sprintf(" data_blocks=%d data_walk=%t data_owners=%d data_unowned=%d data_time=%s", st.DataBlocks, st.DataWalk, st.DataOwners, st.DataUnowned, st.DataTime.Round(time.Millisecond))
+	}
 	log.Printf("[vold] index %s/%s: %s %s (candidates=%d full_rescan=%t%s rescanned_dirs=%d dirent_blocks=%d changed=%d deleted=%d) build %s err=%v",
 		r.VolumeID, r.CommitID, stage, diff.Round(time.Millisecond), st.CandidateInodes, st.FullRescan, volRescanWhy(st)+full, st.RescannedDirs, st.DirentBlocks,
 		st.ChangedPaths, st.DeletedPaths, build.Round(time.Millisecond), err)
@@ -193,6 +201,7 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	}
 	var ops []volimg.EntryOp
 	var stats volimg.DeltaStats
+	var blocks []uint64
 	t0 := time.Now()
 	if base == nil {
 		if ops, err = volimg.FullIndex(ctx, fs, volimg.VidOf(r.CommitID)); err != nil {
@@ -201,7 +210,6 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 		stats.ChangedPaths = len(ops)
 	} else {
 		seen := map[uint64]bool{}
-		var blocks []uint64
 		for _, e := range r.Dirty {
 			for b := uint64(e.Off) / bs; b*bs < uint64(e.Off+e.Len); b++ {
 				if !seen[b] {
@@ -218,7 +226,7 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	}
 	tDiff := time.Since(t0)
 	ops = volDropTransient(ops)
-	adopted := volAdoptOps(ops, r.Adopt)
+	adopted := volAdoptOps(ops, r.Adopt, volWrittenSinceBase(ctx, base, blocks, bs))
 	sfs, err := fs.StatFS()
 	if err != nil {
 		return vold.IndexResult{}, err
@@ -246,6 +254,7 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	if base != nil && len(r.Adopt) > 0 {
 		res.ForeignOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt)
 	}
+	res.Unchanged = base != nil && len(ops) == 0 && len(removed) == 0
 	if r.Files {
 		res.Files = volChangedFiles(ops)
 	}
@@ -333,8 +342,9 @@ func volDropTransient(ops []volimg.EntryOp) []volimg.EntryOp {
 // version's vid, while it is still exactly as the sync left it (same size,
 // same mtime to the millisecond, and the same inode when the sync knew it).
 // It returns every adopted path the ops
-// decided, adopted or not.
-func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
+// decided, adopted or not. A file own reports true for is the mount's own
+// write whatever its record says (see volWrittenSinceBase); own may be nil.
+func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry, own func(*volimg.Entry) bool) []string {
 	if len(adopt) == 0 {
 		return nil
 	}
@@ -356,7 +366,7 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 		}
 		settled = append(settled, path)
 		e := op.Entry
-		if op.Del || e == nil {
+		if op.Del || e == nil || own != nil && own(e) {
 			continue
 		}
 		for _, a := range as {
@@ -370,6 +380,39 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 		}
 	}
 	return settled
+}
+
+// volWrittenSinceBase reports a file the commit's base already holds, the
+// same inode at the same path, whose data blocks the commit wrote (dirty,
+// sorted fs blocks of bs bytes: the changes since base). A sync replaces a
+// file with a new inode, so the copy an adoption record names was in place
+// before the base was taken, and what was written into it since is the
+// guest's own write: a write in place whose inode did not change (a guest
+// killed after fdatasync, a lazytime mount) keeps the size, mtime, inode and
+// ctime the record matches. nil without a base or dirty blocks.
+func volWrittenSinceBase(ctx context.Context, base *volimg.Index, dirty []uint64, bs uint64) func(*volimg.Entry) bool {
+	if base == nil || len(dirty) == 0 || bs == 0 {
+		return nil
+	}
+	return func(e *volimg.Entry) bool {
+		if e.Type != volimg.TypeFile {
+			return false
+		}
+		wrote := false
+		for _, x := range e.Extents {
+			lo, hi := x.ImageOff/bs, (x.ImageOff+x.Len+bs-1)/bs
+			if i := sort.Search(len(dirty), func(i int) bool { return dirty[i] >= lo }); x.Len > 0 && i < len(dirty) && dirty[i] < hi {
+				wrote = true
+				break
+			}
+		}
+		if !wrote {
+			return false
+		}
+		b, ok, err := base.Lookup(ctx, e.Path)
+		// A failed read leaves the record to decide, as before.
+		return err == nil && ok && b.Type == volimg.TypeFile && b.Ino == e.Ino && b.Igen == e.Igen
+	}
 }
 
 // volRemovedCopies finds the placed copies (vold.AdoptEntry.PlacedAt) the
@@ -422,7 +465,7 @@ func volAdoptMatches(e *volimg.Entry, a vold.AdoptEntry) bool {
 		return e.Type == volimg.TypeDir && a.Ino != 0 && e.Ino == a.Ino
 	}
 	return (e.Type == volimg.TypeFile || e.Type == volimg.TypeSymlink) && int64(e.Size) == a.Size && e.MtimeNs/1_000_000 == a.MtimeMs &&
-		(a.Ino == 0 || e.Ino == a.Ino)
+		(a.Ino == 0 || e.Ino == a.Ino) && (a.CtimeNs == 0 || e.CtimeNs == a.CtimeNs)
 }
 
 // volForeignOnly reports whether a commit's delta (after volAdoptOps) holds

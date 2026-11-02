@@ -131,8 +131,11 @@ async function withinBudget<T>(upload: string, fallback: T, run: (tx: any) => Pr
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<'late'>((res) => { timer = setTimeout(() => res('late'), callMs + (opts.slackMs ?? 1_000)); });
   const work = db.transaction(async (tx) => {
-    await tx.execute(dsql`SET LOCAL statement_timeout = ${dsql.raw(String(callMs))}`);
-    return run(tx);
+    // The SET is started first (.then) and the call's statements are
+    // pipelined behind it: the server runs it before them, so they run under
+    // the timeout, without a round trip of its own.
+    const set = tx.execute(dsql`SET LOCAL statement_timeout = ${dsql.raw(String(callMs))}`).then(() => undefined);
+    return (await Promise.all([set, run(tx)]))[1];
   });
   // The work may still settle after the race is lost; it is bounded by its
   // statement_timeout and rolls back on it.

@@ -3,6 +3,7 @@ package volimg
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"reflect"
 	"regexp"
 	"sort"
@@ -12,9 +13,12 @@ import (
 )
 
 // tree spec: path -> "f:vid" | "f:vid:size" (1 byte by default) | "d:vid" |
+// "d:vid:perm" (octal, 755 by default) |
 // "l:vid" | "l:vid:target" (symlink, target "x" by default), the vid
-// optionally followed by "@<mtime ns>". The root "" is added as "d:root"
-// when missing.
+// optionally followed by "@<mtime ns>" and then "#<inode>". An entry's
+// inode is otherwise a function of its path, so the same path is the same
+// object in every tree built (a folder made again needs its "#<inode>").
+// The root "" is added as "d:root" when missing.
 type spec map[string]string
 
 func vidOf(s string) (v [16]byte) { copy(v[:], s); return }
@@ -25,17 +29,22 @@ func buildIndex(t *testing.T, st BlockStore, s spec) *Index {
 		s[""] = "d:root"
 	}
 	var ops []EntryOp
-	ino := uint64(100)
 	for p, tv := range s {
 		typ, vid, _ := strings.Cut(tv, ":")
 		vid, target, hasTarget := strings.Cut(vid, ":")
 		if !hasTarget {
 			target = "x"
 		}
+		vid, n, hasIno := strings.Cut(vid, "#")
+		h := fnv.New64a()
+		h.Write([]byte(p))
+		ino := h.Sum64()>>1 | 1<<40
+		if hasIno {
+			ino, _ = strconv.ParseUint(n, 10, 64)
+		}
 		vid, at, _ := strings.Cut(vid, "@")
 		mtime, _ := strconv.ParseInt(at, 10, 64)
 		e := &Entry{Path: p, Vid: vidOf(vid), Ino: ino, MtimeNs: mtime}
-		ino++
 		switch typ {
 		case "f":
 			e.Type, e.Mode, e.Size = TypeFile, 0o100644, 1
@@ -44,6 +53,10 @@ func buildIndex(t *testing.T, st BlockStore, s spec) *Index {
 			}
 		case "d":
 			e.Type, e.Mode = TypeDir, 0o40755
+			if hasTarget { // "d:vid:700": the folder's permissions
+				perm, _ := strconv.ParseUint(target, 8, 32)
+				e.Mode = 0o40000 | uint32(perm)
+			}
 		case "l":
 			e.Type, e.Mode, e.Target = TypeSymlink, 0o120777, target
 		}
@@ -214,7 +227,7 @@ func TestMergeRules(t *testing.T) {
 		{
 			name: "R12 dir metadata never touches its children",
 			H:    spec{"d": "d:H", "d/x": "f:H"},
-			jobs: []job{{B: spec{"d": "d:0"}, M: spec{"d": "d:M"}}},
+			jobs: []job{{B: spec{"d": "d:0"}, M: spec{"d": "d:M:700"}}}, // a chmod
 			want: spec{"d": "d:M", "d/x": "f:H"},
 		},
 		{

@@ -92,6 +92,15 @@ func (c *countLRU[V]) get(k string) (V, bool) {
 	return z, false
 }
 
+func (c *countLRU[V]) del(k string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.items[k]; ok {
+		c.ll.Remove(e)
+		delete(c.items, k)
+	}
+}
+
 func (c *countLRU[V]) put(k string, v V) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -251,7 +260,8 @@ func (it *Iter) AtPageStart() (SHA, bool) {
 	return SHA{}, false
 }
 
-// SkipPage skips the page AtPageStart reported.
+// SkipPage skips the page AtPageStart reported, without reading it: Next
+// goes on with the page after it.
 func (it *Iter) SkipPage() {
 	if it.page != nil && it.pos < len(it.page) && it.pos == 0 {
 		it.pos = len(it.page)
@@ -261,8 +271,6 @@ func (it *Iter) SkipPage() {
 		it.pi++
 		it.page = nil
 		it.pos = 0
-		it.page, it.err = it.x.loadPage(it.ctx, it.pi)
-		it.pos = len(it.page)
 	}
 }
 

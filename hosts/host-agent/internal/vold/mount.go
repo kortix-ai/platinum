@@ -212,6 +212,10 @@ type Mount struct {
 	// logRecs: the adopted copies and removals the drive change log made, by
 	// path, kept past the commit that settles their adoption (see logRecFile).
 	logRecs map[string]AdoptEntry
+	// fromHead: blocks of head a sync or the change log is copying into the
+	// guest, by sha, with when each was named (see FromHead).
+	fromHeadMu sync.Mutex
+	fromHead   map[Sha]time.Time
 	// coldReopen: this Mount reopened a closed generation under a guest that
 	// booted cold (no memory image). Set by Open before the loop starts; the
 	// restored records lose their PlacedAt (see takeAdoptStash).
@@ -313,7 +317,9 @@ type Mount struct {
 
 	ra   readahead
 	meta metaState
-	wb   mountWB
+	// trace: the boot trace this mount records (boottrace.go).
+	trace bootTrace
+	wb    mountWB
 
 	// fdur: the dirty-since-flush set, made by the first flush under the
 	// node or peer level (flushdur.go). nil under commit.
@@ -646,13 +652,31 @@ func (m *Mount) readAt(ctx context.Context, p []byte, off int64) error {
 // "r/" (volimg.DemandLanePrefix): the store keeps slots for it that hedges,
 // commits and a lowered share cannot take.
 func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off int64) error {
-	miss, err := m.d.readBlock(m.d.format(m.d.lane(ctx, "r/"+m.key()), m.st.Policy.Format), m.org(), sha, p, off, m.st.Policy.L2)
+	return m.readBaseOf(ctx, sha, blk, p, off, true)
+}
+
+// readBaseOf is readBase; traced says the read is the guest's, which the
+// boot trace records (a commit's own reads of its image are not).
+func (m *Mount) readBaseOf(ctx context.Context, sha Sha, blk int64, p []byte, off int64, traced bool) error {
+	miss, err := m.d.readBlockAt(m.d.format(m.d.lane(ctx, "r/"+m.key()), m.st.Policy.Format), m.org(), m.ls.Load().base, blk, sha, p, off, m.st.Policy.L2, m.st.Policy.Format)
 	if miss {
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)
 	}
+	if traced {
+		m.noteTrace(blk)
+	}
 	m.noteBaseRead(blk)
 	return err
+}
+
+// commitReader reads the mount's image for the host's own work (a commit's
+// index, chunks and journal replay, a durable flush's copies): as the guest's
+// reads do, but outside the boot trace.
+type commitReader struct{ m *Mount }
+
+func (r commitReader) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off int64) error {
+	return r.m.readBaseOf(ctx, sha, blk, p, off, false)
 }
 
 func (m *Mount) stripe(blk int64) *sync.Mutex { return &m.stripes[blk%int64(len(m.stripes))] }
@@ -964,6 +988,10 @@ func (m *Mount) noteBaseRead(blk int64) {
 		if sha.IsZero() {
 			continue
 		}
+		if m.d.packed(m.st.Policy.Format) {
+			m.d.prefetchAt(m.org(), ls.base, b, sha)
+			continue
+		}
 		m.d.prefetch(m.org(), sha)
 	}
 }
@@ -1004,6 +1032,9 @@ func (m *Mount) adoptLocked(e AdoptEntry) {
 	switch {
 	case ok && sameAdopt(cur, e):
 		if e.PlacedAt > cur.PlacedAt {
+			if e.CtimeNs == 0 {
+				e.CtimeNs = cur.CtimeNs
+			}
 			m.adopt[e.Path] = e
 		}
 	case ok && cur.PlacedAt > 0 && e.PlacedAt == 0 && !e.Gone:
@@ -1106,6 +1137,22 @@ func (m *Mount) loadLogRecs() {
 	}
 	m.pruneLogRecsLocked(time.Now())
 	m.saveLogRecsLocked()
+}
+
+// AdoptedFolders returns the folder records no commit has settled yet:
+// folders a sync or the drive change log made, as the version they were
+// made as (matched by inode once known). Unlike LogApplied they last until
+// a commit indexes the folder, however long that takes.
+func (m *Mount) AdoptedFolders() []AdoptEntry {
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	var out []AdoptEntry
+	for _, e := range m.adopt {
+		if e.Dir && !e.Gone {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // LogApplied returns the live log-applied records.
@@ -1253,17 +1300,79 @@ func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
 	m.saveAdoptLocked()
 }
 
-// sameAdopt reports whether two records are the same copy: PlacedAt aside,
-// which the host's report sets on the record a commit may have just sent.
+// sameAdopt reports whether two records are the same copy: PlacedAt and
+// CtimeNs aside, which the host's report sets on the record a commit may
+// have just sent.
 func sameAdopt(a, b AdoptEntry) bool {
 	a.PlacedAt, b.PlacedAt = 0, 0
+	a.CtimeNs, b.CtimeNs = 0, 0
 	return a == b
 }
 
+// FromHead names blocks of head that a sync or the change log is about to
+// copy into the guest (the blocks under a file it writes). A copy laid out
+// in the guest as on the mount that wrote it composes back to the same
+// blocks, which that mount's commit stored, but this daemon's store has not
+// seen them: PUT blind (PutFresh), every one went up again. A block named
+// here is checked in storage first (Put: HEAD, then PUT on a miss or an
+// object too old to claim by a copy), so it is never skipped unless storage
+// has it. A name is only ever a hint: it saves an upload, never stands in
+// for one.
+func (m *Mount) FromHead(shas []Sha) {
+	now := time.Now()
+	m.fromHeadMu.Lock()
+	defer m.fromHeadMu.Unlock()
+	if m.fromHead == nil {
+		m.fromHead = map[Sha]time.Time{}
+	}
+	for _, s := range shas {
+		if s.IsZero() {
+			continue
+		}
+		if len(m.fromHead) >= fromHeadMax {
+			// Names no commit took (a copy the guest laid out
+			// differently) go first; past that, the oldest half.
+			for k, at := range m.fromHead {
+				if now.Sub(at) > fromHeadKeep {
+					delete(m.fromHead, k)
+				}
+			}
+			if len(m.fromHead) >= fromHeadMax {
+				m.fromHead = map[Sha]time.Time{}
+			}
+		}
+		m.fromHead[s] = now
+	}
+}
+
+// fromHeadMax bounds the blocks a mount keeps named (32 GiB of copies, about
+// 2.5 MB); fromHeadKeep is how long a name no commit took is worth keeping.
+const (
+	fromHeadMax  = 1 << 15
+	fromHeadKeep = 10 * time.Minute
+)
+
+// isFromHead reports whether sha was named by FromHead.
+func (m *Mount) isFromHead(sha Sha) bool {
+	m.fromHeadMu.Lock()
+	defer m.fromHeadMu.Unlock()
+	_, ok := m.fromHead[sha]
+	return ok
+}
+
+// tookFromHead drops sha's name once a commit has it in storage: the store's
+// own known set covers it from then on.
+func (m *Mount) tookFromHead(sha Sha) {
+	m.fromHeadMu.Lock()
+	defer m.fromHeadMu.Unlock()
+	delete(m.fromHead, sha)
+}
+
 // Placed records that the copies of entries are in place in the guest (the
-// rename that put each at its path reported back). Only a record still
-// standing for exactly that copy is marked; one a newer sync replaced, or a
-// commit already settled, is left alone.
+// rename that put each at its path reported back), with the ctime each has
+// there when the report carries one (AdoptEntry.CtimeNs). Only a record
+// still standing for exactly that copy is marked; one a newer sync
+// replaced, or a commit already settled, is left alone.
 func (m *Mount) Placed(entries []AdoptEntry) {
 	now := time.Now().UnixNano()
 	m.adoptMu.Lock()
@@ -1272,11 +1381,17 @@ func (m *Mount) Placed(entries []AdoptEntry) {
 	for _, e := range entries {
 		if cur, ok := m.adopt[e.Path]; ok && cur.PlacedAt == 0 && sameAdopt(cur, e) {
 			cur.PlacedAt = now
+			if e.CtimeNs != 0 {
+				cur.CtimeNs = e.CtimeNs
+			}
 			m.adopt[e.Path] = cur
 			changed = true
 		} else if next, ok := m.adoptNext[e.Path]; ok && sameAdopt(next, e) {
 			// The waiting copy landed: it replaces the one it went over.
 			next.PlacedAt = now
+			if e.CtimeNs != 0 {
+				next.CtimeNs = e.CtimeNs
+			}
 			m.adopt[e.Path] = next
 			delete(m.adoptNext, e.Path)
 			changed = true

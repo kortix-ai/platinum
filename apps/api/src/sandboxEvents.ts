@@ -112,10 +112,12 @@ export function notifySandbox(sandboxId: string, committed?: SandboxEventPayload
  * A host command reached a terminal status. Called after the write COMMITS.
  * Stamped like a sandbox (see NOTIFY CLOCK): a completion that lands between a
  * waiter's read and its wait would otherwise cost it a whole backstop interval.
+ * Pass the committed row when the caller has it (the RETURNING row of the
+ * finalize UPDATE): a waiter that receives it does not read it back.
  */
-export function notifyCommand(commandId: string): void {
+export function notifyCommand(commandId: string, committed?: Record<string, unknown>): void {
   stamp(`cmd:${commandId}`);
-  notify(`cmd:${commandId}`);
+  notify(`cmd:${commandId}`, committed);
 }
 /** True when notifyCommand(commandId) ran at or after `sinceMs`. */
 export function commandNotifiedSince(commandId: string, sinceMs: number): boolean {
@@ -129,6 +131,8 @@ export async function waitForSandboxEvent(sandboxId: string, timeoutMs: number):
 export function waitForSandboxState(sandboxId: string, timeoutMs: number): Promise<WaitOutcome<SandboxEventPayload>> { return waitFor<SandboxEventPayload>(`sbx:${sandboxId}`, timeoutMs); }
 /** Block until the command is notified or `timeoutMs` passes; then RE-READ the row. */
 export async function waitForCommandEvent(commandId: string, timeoutMs: number): Promise<boolean> { return (await waitFor(`cmd:${commandId}`, timeoutMs)).woken; }
+/** Like waitForCommandEvent, but also returns the committed row when the writer supplied it. */
+export function waitForCommandRow<T extends Record<string, unknown>>(commandId: string, timeoutMs: number): Promise<WaitOutcome<T>> { return waitFor<T>(`cmd:${commandId}`, timeoutMs); }
 
 /** How long a waiter sleeps between backstop re-reads when no event arrives. */
 export const SANDBOX_STATE_BACKSTOP_MS = 500;

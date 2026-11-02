@@ -209,24 +209,48 @@ func TestResidencyByCachestatMatchesMincore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	// Bring back the first data extent and half of the second; leave the third cold.
+	// Cold again, and no readahead: the two reads below are then the only pages
+	// in the cache, so both measures read half. The fixture lets up to half the
+	// file stay cached after its DONTNEED, and readahead past the 4 MiB read adds
+	// more; on a shared CI runner that read cachestat 0.594 against mincore 0.542
+	// (2026-11-01), the two taken a moment apart while the cache moved.
+	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
+	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_RANDOM)
+	// Bring back the first data extent and half of the second; leave the third
+	// cold. Done again immediately before each measurement so those pages are
+	// resident when it is taken, whatever else the host's cache did meanwhile.
 	buf := make([]byte, 8*mib)
-	if _, err := f.ReadAt(buf, 0); err != nil && err != io.EOF {
-		t.Fatal(err)
+	pin := func() {
+		if _, err := f.ReadAt(buf, 0); err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		if _, err := f.ReadAt(buf[:4*mib], 64*mib); err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
 	}
-	if _, err := f.ReadAt(buf[:4*mib], 64*mib); err != nil && err != io.EOF {
-		t.Fatal(err)
-	}
+	pin()
 	fi, _ := f.Stat()
 	exts, data := dataExtents(int(f.Fd()), fi.Size())
+	pin()
 	byCachestat, ok := residentByCachestat(f, exts)
 	if !ok {
 		t.Skip("kernel has no cachestat(2) (Linux < 6.5)")
 	}
-	byMincore := residentByMincore(f, exts, data)
 	got := float64(byCachestat) / float64(data)
-	if got < 0.4 || got > 0.6 || got-byMincore > 0.02 || byMincore-got > 0.02 {
-		t.Fatalf("resident: cachestat %.3f, mincore %.3f; want both ~0.5 and equal", got, byMincore)
+	pin()
+	byMincore := residentByMincore(f, exts, data)
+	// What the warm relies on: both see the pinned half (never less), neither
+	// invents a hot image out of a half-resident one, and they agree to within
+	// the cache churn two syscalls apart can show (readahead, other jobs' reclaim).
+	const floor, tol = 0.49, 0.1
+	if got < floor || byMincore < floor {
+		t.Fatalf("resident: cachestat %.3f, mincore %.3f; want both >= %.2f (the pinned half)", got, byMincore, floor)
+	}
+	if got >= syncWarmHotFrac || byMincore >= syncWarmHotFrac {
+		t.Fatalf("resident: cachestat %.3f, mincore %.3f; a half-resident image must not read hot (>= %.2f)", got, byMincore, syncWarmHotFrac)
+	}
+	if got-byMincore > tol || byMincore-got > tol {
+		t.Fatalf("resident: cachestat %.3f, mincore %.3f; want within %.2f", got, byMincore, tol)
 	}
 	// Hot runs, as the hot-only warm asks: unaligned, small, many.
 	runs := []fileExtent{{off: 4096 + 17, length: 3 * 4096}, {off: 66 * mib, length: 4096}, {off: 200 * mib, length: 2 * mib}}

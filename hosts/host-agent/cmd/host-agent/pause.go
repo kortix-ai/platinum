@@ -2112,6 +2112,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			rehold()
 			return "", fmt.Errorf("disk-only resume boot: %w", err)
 		}
+		volReportRootWhileBooting(sandboxID) // as in sandbox.create
 		timing.begin("guest_ready")
 		if !waitForGuestReady(sandboxID, guestReadyTimeout()) {
 			stopVMKeepDisk(sandboxID)

@@ -169,7 +169,7 @@ func TestCommitPeakHeapIsBounded(t *testing.T) {
 		}
 		s, nd := since[id], need[id]
 		holdMu.Unlock()
-		hctx, release, err := volimg.WithCommitHold(ctx, s, nd, len(blocks))
+		hctx, release, err := volimg.WithCommitHold(ctx, s, nd, len(blocks), false)
 		if err != nil {
 			return 0, 0, err
 		}

@@ -19,7 +19,7 @@ func claimsPerBatch(n int) int { return (n + catalogClaimMax - 1) / catalogClaim
 func TestChunkedClaimGateFreshWrite(t *testing.T) {
 	setRegisterQueue(t, 0)
 	cat := &fakeCatalog{}
-	s := newSynthWrite(cat, 50<<30, synthAvgChunk, t.Logf)
+	s := newSynthWrite(cat, 50<<30, synthAvgChunk, testLogf(t))
 	s.run(t)
 	full := (claimGateWindow + s.perBat - 1) / s.perBat // batches before the first judgement
 	sampled := cat.claims - full*claimsPerBatch(s.perBat)
@@ -83,7 +83,7 @@ func TestChunkedClaimGateResumesOnHit(t *testing.T) {
 		hot[synthSha(i)] = i
 	}
 	cat := &fakeCatalog{hit: func(s SHA) bool { _, ok := hot[s]; return ok }, seen: map[SHA]bool{}}
-	s := newSynthWrite(cat, total, synthAvgChunk, t.Logf)
+	s := newSynthWrite(cat, total, synthAvgChunk, testLogf(t))
 	s.run(t)
 	first := -1
 	for i := hotFrom; i < s.n; i++ {
@@ -122,7 +122,7 @@ func TestChunkedClaimGateResumesOnHit(t *testing.T) {
 // (TestChunkedClaimBreaker).
 func TestChunkedClaimGateSpentStopsClaims(t *testing.T) {
 	cat := &fakeCatalog{budget: 1, delay: 1, rtt: 0}
-	s := newSynthWrite(cat, 4<<30, synthAvgChunk, t.Logf)
+	s := newSynthWrite(cat, 4<<30, synthAvgChunk, testLogf(t))
 	s.run(t)
 	if cat.claims != 1+claimEmptyMax {
 		t.Fatalf("%d claims, want %d (one answered, then %d answered with nothing)", cat.claims, 1+claimEmptyMax, claimEmptyMax)
@@ -171,7 +171,7 @@ func (c *spentCatalog) Claim(ctx context.Context, org, vol, upload string, chunk
 func TestChunkedClaimGateOneEmptyKeepsClaiming(t *testing.T) {
 	setRegisterQueue(t, 0)
 	sc := &flakyEmptyCatalog{memCatalog: newMemCatalog(), empty: map[int64]bool{2: true, 5: true}}
-	s := newSynthWrite(sc, 64<<20, synthAvgChunk, t.Logf)
+	s := newSynthWrite(sc, 64<<20, synthAvgChunk, testLogf(t))
 	s.run(t)
 	if s.cw.catalogSpent {
 		t.Fatal("two answers of nothing apart took the budget for spent")
@@ -207,7 +207,7 @@ func setRegisterQueue(t *testing.T, n int) {
 func TestChunkedClaimGateFirstWriterRegisters(t *testing.T) {
 	setRegisterQueue(t, 1<<20)                           // drop nothing
 	cat := &noReportCatalog{memCatalog: newMemCatalog()} // a still storing
-	a := newSynthWrite(cat, 4<<30, synthAvgChunk, t.Logf)
+	a := newSynthWrite(cat, 4<<30, synthAvgChunk, testLogf(t))
 	a.run(t)
 	if a.cw.claimGap == 0 {
 		t.Fatal("the first write did not sample")
@@ -244,7 +244,7 @@ func TestChunkedClaimGateRegisterResumes(t *testing.T) {
 		hot[synthSha(i)] = true
 	}
 	cat := &fakeCatalog{hit: func(s SHA) bool { return hot[s] }}
-	s := newSynthWrite(cat, total, synthAvgChunk, t.Logf)
+	s := newSynthWrite(cat, total, synthAvgChunk, testLogf(t))
 	// The planner waits for each registration here, so the test sees the
 	// registrar's answer as soon as it can arrive.
 	pending0 := 0

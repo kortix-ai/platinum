@@ -1583,6 +1583,20 @@ export const volumeCommits = pgTable('volume_commits', {
   kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),
 }));
 
+// Each commit's uploaded bytes (stats.uploadedBytes), one narrow row per commit
+// that uploaded any, written by a trigger on volume_commits (0166). The
+// stored-bytes measure sums a volume's uploads since its sweep
+// (vol/service.ts growthSinceSweep); read from volume_commits that is one wide
+// heap page per commit, here it is an index-only range.
+export const volumeCommitUploads = pgTable('volume_commit_uploads', {
+  commitId: text('commit_id').primaryKey().references(() => volumeCommits.id, { onDelete: 'cascade' }),
+  volumeId: text('volume_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  uploadedBytes: bigint('uploaded_bytes', { mode: 'number' }).notNull(),
+}, (t) => ({
+  volCreatedIdx: index('volume_commit_uploads_volume_created_idx').on(t.volumeId, t.createdAt, t.uploadedBytes),
+}));
+
 // Commit metadata the host sent inline with the commit (image.json, index.bin,
 // map segments, index and ino pages), held until the same bytes are in S3.
 // Readers fall back to it on an S3 miss (GET /internal/hosts/:id/vol/meta);
@@ -1731,6 +1745,20 @@ export const volumeMounts = pgTable('volume_mounts', {
   serial: text('serial'),
   commandId: text('command_id'),
   error: text('error'),
+  // Optional mounts (vol/optionalMounts.ts). `required` false: the caller
+  // asked that this mount never fail its create or attach. A mount that
+  // could not be prepared or attached is HELD by the control plane instead:
+  // retry_at set, no host has a device for it, state 'pending' (it retries
+  // with backoff) or 'failed' (deterministic; a new head or cap retries it).
+  // error_code is the machine code of the last failure, error_detail its
+  // extra fields (bytes and max_bytes for sub_path_too_large, the head it
+  // failed at), attempts how many retries it took. All NULL / 0 / true on a
+  // mount that never failed: a required mount behaves as before.
+  required: boolean('required').notNull().default(true),
+  errorCode: text('error_code'),
+  errorDetail: jsonb('error_detail').$type<Record<string, unknown>>(),
+  retryAt: timestamp('retry_at', { withTimezone: true }),
+  attempts: integer('attempts').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   unmountedAt: timestamp('unmounted_at', { withTimezone: true }),
@@ -4784,6 +4812,16 @@ export const volumeBillingIntervals = pgTable('volume_billing_intervals', {
   endedAt:         timestamp('ended_at', { withTimezone: true }),
   settledThrough:  timestamp('settled_through', { withTimezone: true }).notNull(),
   lastAttemptAt:   timestamp('last_attempt_at', { withTimezone: true }).notNull(),
+  // The billing event this interval is accumulating (migration 0165): the
+  // settled slices since the last event, at one rate, inside one UTC day. The
+  // meter writes a volume_billing_events row and clears these at a UTC day
+  // boundary, a rate change, a gap, or the interval's end.
+  eventFrom:          timestamp('event_from', { withTimezone: true }),
+  eventTo:            timestamp('event_to', { withTimezone: true }),
+  eventByteMs:        numeric('event_byte_ms').notNull().default('0'),
+  eventRate:          numeric('event_rate'),
+  eventMicros:        bigint('event_micros', { mode: 'number' }).notNull().default(0),
+  eventDebitedMicros: bigint('event_debited_micros', { mode: 'number' }).notNull().default(0),
 }, (t) => ({
   openUq:  uniqueIndex('volume_billing_intervals_open_uq').on(t.sourceKind, t.resourceId).where(sql`${t.endedAt} is null`),
   pending: index('volume_billing_intervals_pending_idx').on(t.lastAttemptAt, t.settledThrough, t.id),
@@ -4870,6 +4908,70 @@ export const volumeBillingUsage = pgTable('volume_billing_usage', {
   pk:     primaryKey({ columns: [t.orgId, t.resourceKind, t.resourceId, t.usageDay] }),
   orgDay: index('volume_billing_usage_org_day_idx').on(t.orgId, t.usageDay),
   dayIdx: index('volume_billing_usage_day_idx').on(t.usageDay),
+}));
+
+/** REGIONAL. One immutable billing event per stored resource per UTC day (or
+ *  shorter, at a price change or the resource's end), written by the volume
+ *  meter in the transaction that settles it (volumeMetering.ts, migration
+ *  0165). GET /v1/billing/events serves these beside billing_events, so a
+ *  customer re-billing from the feed sees volumes, scratch disks and worker
+ *  storage. Never read by the spend readers: volume_billing_usage stays their
+ *  source, so nothing is counted twice. */
+export const volumeBillingEvents = pgTable('volume_billing_events', {
+  id:              text('id').primaryKey(),               // vbe_<interval id>_<started_at ms>
+  orgId:           text('org_id').notNull(),
+  resourceKind:    text('resource_kind').notNull(),       // volume | volume_snapshot | scratch | worker_storage
+  resourceId:      text('resource_id').notNull(),
+  resourceName:    text('resource_name'),
+  region:          text('region'),
+  billableBytes:   bigint('billable_bytes', { mode: 'number' }).notNull(),
+  startedAt:       timestamp('started_at', { withTimezone: true }).notNull(),
+  endedAt:         timestamp('ended_at', { withTimezone: true }).notNull(),
+  gibHours:        numeric('gib_hours').notNull(),
+  unitPriceMicros: numeric('unit_price_micros').notNull(),  // µ$ per GiB-hour
+  amountMicros:    bigint('amount_micros', { mode: 'number' }).notNull(),
+  debitedMicros:   bigint('debited_micros', { mode: 'number' }).notNull(),
+  ts:              timestamp('ts', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  orgTs: index('volume_billing_events_org_ts_idx').on(t.orgId, t.ts, t.id),
+}));
+
+/** REGIONAL. The bytes a Worker's object-storage folder holds
+ *  (orgs/<org>/workers/<worker>/ at the bucket root), measured by listing it
+ *  (workerStorageMeter.ts). Billed by the volume meter at the volume rate
+ *  (volume_billing_record, resource_kind 'worker_storage', migration 0165)
+ *  while gone_at is NULL. `id` is `<org>/<worker>`. */
+export const workerStorageUsage = pgTable('worker_storage_usage', {
+  id:          text('id').primaryKey(),
+  orgId:       text('org_id').notNull(),
+  worker:      text('worker').notNull(),
+  storedBytes: bigint('stored_bytes', { mode: 'number' }).notNull().default(0),
+  objects:     integer('objects').notNull().default(0),
+  measuredAt:  timestamp('measured_at', { withTimezone: true }).notNull(),
+  goneAt:      timestamp('gone_at', { withTimezone: true }),
+}, (t) => ({
+  orgIdx: index('worker_storage_usage_org_idx').on(t.orgId),
+}));
+
+/** REGIONAL. Work Platinum does and absorbs, per org per UTC day: host commands
+ *  (derivations, merges, node-share replicas, boots, their failures and
+ *  retries) and the volume block sweep. Internal only, never billed: it makes
+ *  a runaway (a derivation re-enqueued every 45 s for 5 h) visible on
+ *  GET /v1/admin/billing/internal-costs. org_id '' = not attributable. */
+export const orgInternalCosts = pgTable('org_internal_costs', {
+  orgId:     text('org_id').notNull(),
+  usageDay:  text('usage_day').notNull(),   // YYYY-MM-DD, UTC
+  source:    text('source').notNull(),      // host_command | vol_gc
+  op:        text('op').notNull(),
+  outcome:   text('outcome').notNull(),
+  events:    integer('events').notNull().default(0),
+  retries:   integer('retries').notNull().default(0),
+  runSecs:   numeric('run_secs').notNull().default('0'),
+  units:     bigint('units', { mode: 'number' }).notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  pk:     primaryKey({ columns: [t.orgId, t.usageDay, t.source, t.op, t.outcome] }),
+  dayIdx: index('org_internal_costs_day_idx').on(t.usageDay),
 }));
 
 // One row per named-model inference request (api/inference.ts routeModel):

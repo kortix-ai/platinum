@@ -18,7 +18,7 @@ import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -1296,10 +1296,21 @@ export function _resetPhantomTrackingForTests(): void { ownedLastListedAt.clear(
 // command in flight ON THIS HOST is held back and named again on the first beat
 // after that command ends. Bounded by the command's own visibility timeout; a
 // boot on another host (a restore_from_backup that moved it) shields nothing.
-// Kept in step with the agent's own guard (vmLifecycleOps, host-agent).
+//
+// A teardown in flight on this host (sandbox.delete, stop, archive) defers it
+// too: that command already makes the final commit of every volume, stops the
+// VM and closes the devices, which is all the reap would do. Named alongside
+// it, the reap ran a second teardown in parallel: its final commits, taken
+// with the guest still up when it began, then tried to freeze a guest the
+// delete had already stopped (a vsock that no longer answers, ~9 s per mount)
+// and held that mount's close, so the volume read as still being saved and
+// refused new mounts with volume_flushing (rig 2026-11-01: 26 s, and 107 s
+// with a close timed out at 30 s).
+// Kept in step with the agent's own guard (vmLifecycleOps, vmTeardownOps, host-agent).
 export const STALE_DEFER_OPS = [
   'sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore',
   'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone',
+  'sandbox.delete', 'sandbox.stop', 'sandbox.archive',
 ] as const;
 const STALE_DEFER_OPS_SQL = sql.raw(`(${STALE_DEFER_OPS.map(o => `'${o}'`).join(',')})`);
 
@@ -3523,7 +3534,29 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // tarball an earlier archive of this sandbox left behind. Captured inside
     // the transaction, deleted after the commit (storageReclaim.ts).
     let supersededTarball: { sandboxId: string; key: string; bucket: string | null; etag: string | null } | null = null;
-    await db.transaction(async (tx) => {
+    // The finalized row, handed to the command's waiters (notifyCommand).
+    let finalizedRow: typeof hostCommands.$inferSelect | undefined;
+    const finalize = (h: Pick<typeof db, 'update'>) => h.update(hostCommands).set({
+      status: body.status,
+      result: body.result,
+      errorMessage: body.errorMessage,
+      finishedAt: new Date(),
+      attempts: attemptsAfter,
+    }).where(and(
+      eq(hostCommands.id, body.commandId),
+      eq(hostCommands.hostId, hostId),
+      sql`${hostCommands.finishedAt} IS NULL`,
+    )).returning();
+    // A volume command's completion that carries no sandbox state writes only
+    // its own row in here (its mount rows follow after, onVolCommandComplete):
+    // one statement, which needs no transaction around it, and a transaction
+    // costs two more round trips (BEGIN, COMMIT) before the waiter hears.
+    const finalizeOnly = !!origCmd?.op.startsWith('volume.') && !body.sandboxStateUpdate && !lateStop;
+    if (finalizeOnly) {
+      const finalized = await finalize(db);
+      if (finalized.length) finalizedRow = finalized[0];
+      else duplicateRace = true;
+    } else await db.transaction(async (tx) => {
       // Conditional finalize: WHERE finished_at IS NULL closes the race two
       // concurrent duplicate completes could win past the early check above —
       // only the first finalizes; the loser sees 0 rows and skips all side
@@ -3534,22 +3567,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // transaction ends and releases it.
       const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
       const [finalized, lockedRows] = await Promise.all([
-        tx.update(hostCommands).set({
-          status: body.status,
-          result: body.result,
-          errorMessage: body.errorMessage,
-          finishedAt: new Date(),
-          attempts: attemptsAfter,
-        }).where(and(
-          eq(hostCommands.id, body.commandId),
-          eq(hostCommands.hostId, hostId),
-          sql`${hostCommands.finishedAt} IS NULL`,
-        )).returning({ id: hostCommands.id }),
+        finalize(tx),
         lockSandboxId
           ? tx.select(SANDBOX_NO_ENV).from(sandboxes).where(eq(sandboxes.id, lockSandboxId)).limit(1).for('update')
           : Promise.resolve([] as LockedSandboxRow[]),
       ]);
       if (!finalized.length && !lateStop) { duplicateRace = true; return; }
+      finalizedRow = finalized[0];
 
       // sandbox.backup completes WITHOUT a sandboxStateUpdate (the box is still
       // running) — its result lives on an orthogonal column set (backup_state /
@@ -4056,10 +4080,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (Assigned inside the transaction callback, which narrowing cannot see.)
     const superseded = supersededTarball as { sandboxId: string; key: string; bucket: string | null; etag: string | null } | null;
     if (superseded) void deleteSupersededTarball(superseded);
+    // A hot attach's completion is its mount's mounted report (the host
+    // sends no other): the row is mounted before the attach waiting on this
+    // command re-reads it, or the caller is answered a pending mount.
+    const mountDone = origCmd?.op === 'volume.mount';
+    if (mountDone) await onVolCommandComplete(origCmd, body, null);
     // The transaction above is COMMITTED. Anyone holding a request open for
     // this command (waitForCommand) or for this sandbox's state (maybeWait)
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
-    notifyCommand(body.commandId);
+    notifyCommand(body.commandId, finalizedRow);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
     if (changedSandboxId) notifySandbox(changedSandboxId, appliedStateRow);
     // A cell that just came up (or went away) changes its host's peer group,
@@ -4075,9 +4104,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // volume.* commands update their rows. After the commit, never blocking it.
     // A boot op's result may carry the guest's caps (template volume support);
     // a delete's, the mounts its host closed unflushed.
-    if (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate) || Array.isArray((body.result as any)?.guestCaps)
+    if (!mountDone && (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate) || Array.isArray((body.result as any)?.guestCaps)
         || (body.result as any)?.code === 'template_lacks_volume_support' || (body.result as any)?.volumeMountFailed === true
-        || Array.isArray((body.result as any)?.volUnflushed)) {
+        || Array.isArray((body.result as any)?.volUnflushed))) {
       void onVolCommandComplete(origCmd, body,
         appliedStateRow && body.sandboxStateUpdate ? { sandboxId: body.sandboxStateUpdate.sandboxId, state: appliedStateRow.state } : null);
     }
@@ -4146,7 +4175,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || isTransientCasGcAbort(origCmd.op, body.errorMessage)
         || isRequeuedMergeConflict(origCmd.op, body.errorMessage)
         || (isBuildOp(origCmd.op) && isTenantBuildFault(body.errorMessage, buildLogs))
-        || isVolOpOfEndedSandbox(origCmd.op, await volOpSandbox(origCmd.op, origCmd.sandboxId));
+        || isVolOpOfEndedSandbox(origCmd.op, await volOpSandbox(origCmd.op, origCmd.sandboxId))
+        || isOptionalMountAttach(origCmd.op, origCmd.payload);
       const deferredDelete = isDeferredDeleteFailure(origCmd.op, body.errorMessage);
       recordHostEvent({
         hostId,

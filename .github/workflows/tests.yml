@@ -88,6 +88,12 @@ jobs:
         run: bun test infra/ci
       - name: Independent CI expiration guards
         run: python3 -m unittest discover -s infra/ci -p '*_test.py'
+      - name: Feature evidence (evidence/README.md)
+        # The validator's own tests, then every committed evidence file. A PR
+        # labelled `feature` must also carry its own file (feature-evidence job).
+        run: |
+          python3 -m unittest discover -s evidence -p '*_test.py'
+          python3 evidence/check.py
       - name: Giga benchmark evidence guards
         run: |
           python3 - <<'PY'
@@ -142,6 +148,22 @@ jobs:
   #              The migrate step below runs BEFORE the tests, so an unreachable
   #              or misconfigured DB reds this job there — the harness itself just
   #              warns-and-skips (see src/test/integration.ts).
+  feature-evidence:
+    # A PR labelled `feature` is refused without evidence/<pr>-<feature>.json
+    # whose commits are in the branch's history (AGENTS.md, evidence/README.md).
+    if: >-
+      github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+      contains(github.event.pull_request.labels.*.name, 'feature')
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: this PR's evidence
+        run: python3 evidence/check.py --pr ${{ github.event.pull_request.number }} --git
+
   api-unit:
     if: *pr_checks
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}

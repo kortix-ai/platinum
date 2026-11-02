@@ -47,7 +47,8 @@ def rq(ctx, method, path, data=None, headers=None, timeout=60, absolute=False):
     except urllib.error.HTTPError as e:
         code, body, hdrs = e.code, e.read(), dict(e.headers or {})
     except Exception as e:  # noqa: BLE001 — a dropped connection is a result too
-        code, body, hdrs = 0, str(e).encode()[:300], {}
+        got = g.early_answer(url, method, data, h, timeout) if data and g.reset_while_sending(e) else None
+        code, body, hdrs = got if got else (0, str(e).encode()[:300], {})
     if not absolute:
         ctx.calls.append((method.upper(), path.split("?")[0], code))
     return code, body, {k.lower(): v for k, v in hdrs.items()}

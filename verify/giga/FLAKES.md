@@ -41,3 +41,14 @@ The same pattern made `startkind.resume.local_fresh` fail on prod at 16:02 UTC: 
 - `checks_deep_account.py`: the webhook receiver's port.
 
 Fixed sleeps that stayed are followed by a poll on the same condition (`gutil.until`) or only pace load generation.
+
+## Load-lane harness gaps (2026-11-02, pre-prod gate)
+
+The first full run of every correctness tier on the load lane (`research_notes/autoeng-loop/preprod/`) found 5 checks that could not pass there, none of them a platform bug:
+
+| check | was | fix |
+|---|---|---|
+| `lifecycle.cold_start_reports_ram_lost` | FAIL on the lane: `FileNotFoundError …/stop-snap/stop-meta.json` | `_host` always used `meta.host_ssh` (lane host .178); the lane has two hosts and the box was on .164. Now `gutil.sandbox_host` runs it on the host holding `vms/<sid>` (probed with `sudo -n test -d`: `/var/platinum` is 0750). |
+| `integrity.resume_remote_after_eviction`, `network.exposure_mode_survives_remote_resume` | SKIP on every target since 10-19 ("no TWIN_HOST/TWIN_KEY") | `gutil.host_ssh` read only the environment, which the scheduled runs do not load. It now takes `ctx, sid` and uses the target's `meta.hosts_ssh` / `meta.host_ssh` (env as fallback), on the box's own host. |
+| `concurrency.capacity_returns_after_create_delete` | SKIP everywhere ("no admin token") | `gutil.admin_token(ctx)` reads the target's own `meta.admin_key_file` first. Its first real run then showed a latent bug: the `until` predicate returned the allocation itself, so a lane back at 0 allocated never read as reached. It returns `[a]` now. |
+| `volume.deep.upload_protocol_100mib` | FAIL 1/63 on the bench, 1/2 on the lane: "a block over 1 MiB: HTTP 0" | The CP answers 413 from `Content-Length` before reading the body (`volumes.ts`), then closes; over a real network the client is still writing, and urllib reports the reset instead of the answer. `gutil.early_answer` re-sends once with http.client and reads the answer already in the receive buffer. Prod is not affected (Cloudflare reads the body). |

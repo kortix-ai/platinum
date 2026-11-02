@@ -656,7 +656,12 @@ export type SegmentInvariant = {
  * on the leader's 60s tick: segmentInvariants below is what runs there.
  */
 export async function reconcileSegments(
-  ex: Executor, opts: { limit?: number; sincePeriods?: number; orgId?: string } = {},
+  ex: Executor,
+  opts: {
+    limit?: number; sincePeriods?: number; orgId?: string;
+    /** segmentInvariants' recentHours. Unset reads every segment (pre-flights). */
+    invariantRecentHours?: number;
+  } = {},
 ): Promise<{
   checked: number; findings: SegmentFinding[]; invariants: SegmentInvariant[];
   /** Accrual months examined, and the instant they start at — so a caller can
@@ -712,25 +717,30 @@ export async function reconcileSegments(
     -- segment are exactly what uncoveredMeteredRows exists to find, and folding
     -- them in here would report one defect as two, under a name (drift) that
     -- points at the fold rather than at the process that wrote them.
-    WITH first_seg AS (
-      SELECT sandbox_id, min(started_at) AS t0 FROM billing_usage_segments GROUP BY 1
-    ),
-    -- The UTC month start N-1 months back, computed the same way period_start
-    -- was (billingAccumulator.periodStartMs uses Date.UTC), so the bound lands
-    -- ON a period boundary on any server whatever its TimeZone is. A bound in
-    -- the middle of a month would split one (org, period) pair across the
-    -- filter and manufacture drift out of the window itself.
-    win AS (
+    --
+    -- READ ONLY FOR THE SANDBOXES AND (org, period) PAIRS THE RAW SIDE HAS.
+    -- The output is an inner join of the two sides, so a segment group with no
+    -- raw twin and a sandbox with no raw row in the window can never reach it.
+    -- Aggregating them anyway was a GROUP BY over every segment ever written
+    -- plus a scan of every segment in the window (period_start alone has no
+    -- index): 6.4M rows / 6 GB on prod 2026-10-30, past the statement timeout
+    -- on every summary. Now each sandbox's first segment is one probe of
+    -- (sandbox_id, started_at) and each pair one range of (org_id, period_start).
+    WITH win AS (
       SELECT (date_trunc('month', now() AT TIME ZONE 'UTC')
               - ${sql.raw(String(periods - 1))} * interval '1 month') AT TIME ZONE 'UTC' AS t
     ),
-    seg AS (
-      SELECT org_id, period_start,
-             sum(cpu_secs)::numeric cpu, sum(ram_gib_secs)::numeric ram,
-             sum(storage_gib_secs)::numeric sto, sum(accrued_micros)::numeric micros
-        FROM billing_usage_segments, win w
-       WHERE period_start >= w.t${orgScope}
-       GROUP BY 1, 2
+    raw_sbx AS (
+      SELECT DISTINCT be.sandbox_id
+        FROM billing_events be CROSS JOIN win w
+       WHERE be.event_type = 'sandbox.uptime' AND be.ts >= w.t${orgScopeBe}
+    ),
+    first_seg AS (
+      SELECT r.sandbox_id, f.t0
+        FROM raw_sbx r
+        CROSS JOIN LATERAL (SELECT min(g.started_at) AS t0 FROM billing_usage_segments g
+                             WHERE g.sandbox_id = r.sandbox_id) f
+       WHERE f.t0 IS NOT NULL
     ),
     raw AS (
       -- date_trunc('month', ts) truncates in the SESSION timezone, and the
@@ -752,6 +762,20 @@ export async function reconcileSegments(
          -- this sandbox's dual-write era, and inside the scanned months
          AND be.ts > f.t0
          AND be.ts >= w.t${orgScopeBe}
+       GROUP BY 1, 2
+    ),
+    -- win (above) is the UTC month start N-1 months back, computed the same way
+    -- period_start was (billingAccumulator.periodStartMs uses Date.UTC), so the
+    -- bound lands ON a period boundary on any server whatever its TimeZone is.
+    -- A bound in the middle of a month would split one (org, period) pair
+    -- across the filter and manufacture drift out of the window itself.
+    seg AS (
+      SELECT org_id, period_start,
+             sum(cpu_secs)::numeric cpu, sum(ram_gib_secs)::numeric ram,
+             sum(storage_gib_secs)::numeric sto, sum(accrued_micros)::numeric micros
+        FROM billing_usage_segments, win w
+       WHERE period_start >= w.t${orgScope}
+         AND (org_id, period_start) IN (SELECT org_id, period_start FROM raw)
        GROUP BY 1, 2
     )
     SELECT seg.org_id, seg.period_start::text AS period_start,
@@ -782,7 +806,8 @@ export async function reconcileSegments(
     }
   }
 
-  const inv = await segmentInvariants(ex, periods);
+  const inv = await segmentInvariants(ex, periods,
+    opts.invariantRecentHours === undefined ? {} : { recentHours: opts.invariantRecentHours });
 
   return {
     checked: rows.length, findings, invariants: inv.invariants,
@@ -888,16 +913,18 @@ export type ReconcileSummary = {
  * Skipped, it reports 0 periods checked: "not covered", per the metric's HELP,
  * which is the truth.
  *
- * `invariantHours`: the window for the invariant count when parity is skipped.
- * It is the same bounded scan the sentinel's summary pass runs (525 ms on that
- * table).
+ * `invariantHours`: the window for the invariant count. It is the same bounded
+ * scan the sentinel's summary pass runs (525 ms on that table). When parity is
+ * skipped it defaults to 24; when parity runs it bounds reconcileSegments'
+ * invariants too, and unset there reads every segment (the admin endpoint).
  */
 export async function reconcileSummary(
   ex: Executor, opts: { parity?: boolean; invariantHours?: number } = {},
 ): Promise<ReconcileSummary> {
   const wallets = await reconcileWallets(ex, { limit: 1000 });
   const accruals = await reconcileAccruals(ex, { limit: 1000 });
-  const segments = opts.parity === false ? null : await reconcileSegments(ex, { limit: 1000 });
+  const segments = opts.parity === false ? null
+    : await reconcileSegments(ex, { limit: 1000, invariantRecentHours: opts.invariantHours });
   const invariants = segments?.invariants
     ?? (await segmentInvariants(ex, SEGMENT_PARITY_PERIODS, { recentHours: opts.invariantHours ?? 24 })).invariants;
   return {

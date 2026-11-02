@@ -53,6 +53,29 @@ type volApplyTarget struct {
 	Epoch     int    `json:"epoch,omitempty"`
 	From      int64  `json:"from,omitempty"`
 	Cursor    int64  `json:"cursor,omitempty"`
+	// The append's rows, when the control plane sent them with the command
+	// (VolCapability 13): every entry after Prev up to Last, as a log read
+	// would serve them.
+	Prev    int64         `json:"prev,omitempty"`
+	Last    int64         `json:"last,omitempty"`
+	Entries []volLogEntry `json:"entries,omitempty"`
+}
+
+// inline is the command's own rows, for a run whose cursor is at or past
+// Prev and short of Last (else it reads the log: a gap, or a follow-up run
+// of a command whose rows were applied): those after the cursor, and where
+// the cursor goes. The run reads the log after them all the same
+// (volCmdLogApply).
+func (p volApplyTarget) inline(after int64) (entries []volLogEntry, last int64, ok bool) {
+	if len(p.Entries) == 0 || after < p.Prev || after >= p.Last {
+		return nil, after, false
+	}
+	for _, e := range p.Entries {
+		if e.Seq > after {
+			entries = append(entries, e)
+		}
+	}
+	return entries, max(after, p.Last), true
 }
 
 func (p volApplyTarget) replica() bool { return p.ReplicaID != "" }

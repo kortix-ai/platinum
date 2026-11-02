@@ -78,6 +78,9 @@ type ChunkPlanIn struct {
 	// Ctx stops the plan once it is done (none when nil): its error is the
 	// plan's, at the next segment laid out at the latest.
 	Ctx context.Context
+	// Whole (format 3): every block is one chunk, the whole block, in
+	// ascending block order; Files, Base and CDC are not used.
+	Whole bool
 	// Progress is called once per segment laid out, on PlanChunks'
 	// goroutine (optional). A plan whose chunks are all stored already (a
 	// retry) calls New for none of them and stores nothing, so this is how
@@ -269,6 +272,9 @@ func (p *planner) freeSeg(s *planSeg) {
 func PlanChunks(in ChunkPlanIn) (*ChunkPlan, error) {
 	if in.Read == nil || in.Dirty == nil {
 		return nil, errors.New("volimg: plan needs Read and Dirty")
+	}
+	if in.Whole {
+		return planWhole(in)
 	}
 	p := &planner{in: in, cdc: in.CDC, blocks: make(map[int64]*planBlock, len(in.Blocks)), byS: map[SHA]int{}, plan: &ChunkPlan{}}
 	if p.cdc == nil {
@@ -876,4 +882,94 @@ func mergeSpans(in []PlanSpan) []PlanSpan {
 
 func (s ChunkPlanStats) String() string {
 	return fmt.Sprintf("file=%dB/%d inherited=%dB/%d pieces=%dB/%d", s.FileBytes, s.FileChunks, s.InheritedBytes, s.Inherited, s.PieceBytes, s.Pieces)
+}
+
+// wholeAhead bounds the blocks a whole-block plan reads ahead of New.
+const wholeAhead = 8
+
+// planWhole is the format 3 plan: each block whole, one chunk, in ascending
+// block order (so a pack holds neighbouring blocks), read wholeAhead at a
+// time. A block whose bytes repeat an earlier block's is that chunk again.
+func planWhole(in ChunkPlanIn) (*ChunkPlan, error) {
+	parent := in.Ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	blocks := append([]int64(nil), in.Blocks...)
+	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
+	type read struct {
+		raw  []byte
+		err  error
+		done chan struct{}
+	}
+	reads := make([]*read, len(blocks))
+	for i := range reads {
+		reads[i] = &read{done: make(chan struct{})}
+	}
+	sem := make(chan struct{}, wholeAhead)
+	var wg sync.WaitGroup
+	// Stop the reader before waiting for it: it may sit on sem.
+	defer func() { cancel(); wg.Wait() }()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i, blk := range blocks {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				for _, r := range reads[i:] {
+					r.err = ctx.Err()
+					close(r.done)
+				}
+				return
+			}
+			wg.Add(1)
+			go func(r *read, blk int64) {
+				defer wg.Done()
+				defer close(r.done)
+				buf := make([]byte, BlockSize)
+				r.err = Safely(func() error { return in.Read(blk*BlockSize, buf) })
+				r.raw = buf
+			}(reads[i], blk)
+		}
+	}()
+	plan := &ChunkPlan{}
+	byS := map[SHA]int{}
+	for i, blk := range blocks {
+		r := reads[i]
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		raw, err := r.raw, r.err
+		r.raw = nil
+		<-sem
+		if err != nil {
+			return nil, fmt.Errorf("volimg: plan read block %d: %w", blk, err)
+		}
+		sha := Sum(raw)
+		idx, ok := byS[sha]
+		if !ok {
+			idx = len(plan.Chunks)
+			byS[sha] = idx
+			plan.Chunks = append(plan.Chunks, PlanChunk{Sha: sha, Raw: BlockSize, Src: []Extent{{FileOff: 0, ImageOff: uint64(blk * BlockSize), Len: BlockSize}}})
+			if in.New != nil {
+				if err := in.New(idx, sha, raw); err != nil {
+					return nil, err
+				}
+			}
+			plan.Stats.Pieces++
+			plan.Stats.PieceBytes += BlockSize
+		}
+		plan.Blocks = append(plan.Blocks, PlannedBlock{Blk: blk, Spans: []PlanSpan{{Off: 0, Len: BlockSize, Chunk: idx}}})
+		if i%SegmentBlocks == SegmentBlocks-1 && in.Progress != nil {
+			in.Progress()
+		}
+	}
+	if in.Progress != nil {
+		in.Progress()
+	}
+	return plan, nil
 }

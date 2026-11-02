@@ -1195,6 +1195,23 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	conn.Close()
 	tReady := time.Now()
 
+	// Clone hygiene, FIRST: every clone of this snapshot resumed the same
+	// kernel CRNG, machine-id and host keys (clone_hygiene.go). Before the TAP
+	// joins the bridge and before anything else talks to the guest, so nothing
+	// it hands out is drawn from the shared state. Refused rather than served:
+	// a clone that cannot be reseeded would hand its user the same keys,
+	// tokens and UUIDs as every sibling, and nothing downstream could tell.
+	// The control plane falls back to a cold boot of the same sandbox
+	// (restoreColdFallback.ts), whose CRNG is its own.
+	// The new machine-id and host keys are made alongside the network steps
+	// below and waited for before the clone is reported running.
+	finishHygiene, err := startCloneHygiene(sandboxID, hygieneSharedImage)
+	if err != nil {
+		stopVM(sandboxID)
+		return "", fmt.Errorf("clone hygiene: CRNG reseed refused, not serving a clone of a shared memory image: %w", err)
+	}
+	tHygiene := time.Now()
+
 	// Trust installation is necessary before the credential can arm, but it is
 	// independent of the mandatory MAC/IP move and reachability gate below.
 	// Run both at once so the CA does not become a second readiness phase.
@@ -1287,6 +1304,10 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		}
 		markGuestCAReady(sandboxID, guestCA)
 	}
+	// The identity half of the clone hygiene, started right after the reseed.
+	tIdentity := time.Now()
+	finishHygiene()
+	msIdentityWait := time.Since(tIdentity).Milliseconds()
 
 	// Fix the frozen guest clock on every warm-pool restore (see guestSyncClock)
 	// and start the net keepalive that works around the CH-v52 missed-RX-interrupt
@@ -1307,14 +1328,16 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// outside and one of them is the whole cost: ch=507791ms on node-1
 	// 2026-08-12 was the 50 GiB reflink, not the CH spawn, and every diagnosis of
 	// those commands had to assume which.
-	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms resume=%dms ready=%dms reconf=%dms (oldIp=%s newIp=%s tap=%s)",
+	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
 		time.Since(tStart).Milliseconds(),
 		tCh.Sub(tStart).Milliseconds(),
 		msClone,
 		tResume.Sub(tCh).Milliseconds(),
 		tReady.Sub(tResume).Milliseconds(),
-		tReconf.Sub(tReady).Milliseconds(),
+		tHygiene.Sub(tReady).Milliseconds(),
+		tReconf.Sub(tHygiene).Milliseconds(),
+		msIdentityWait,
 		meta.GuestIP, newIP, tapName,
 	)
 	return newIP, nil

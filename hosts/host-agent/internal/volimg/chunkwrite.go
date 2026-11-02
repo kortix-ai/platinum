@@ -85,6 +85,29 @@ type ChunkedWrite struct {
 	// (ChunkedResult.Stored), so a retry does not store it again. Its pack
 	// is claimed before the chunk is reused, as a catalog answer's is.
 	Known func(SHA) (ChunkRef, bool)
+	// OnStored, when set, is handed each pack's chunks once its PUT has
+	// returned, from the upload that stored it (concurrently with the
+	// others): the caller keeps them for the next try itself, and
+	// ChunkedResult.Stored stays empty. An error fails the attempt before
+	// recipes/publication, but the successfully stored pack is still reported.
+	OnStored func([]ChunkRef) error
+	// Prefetch are packs Known names, in the order to claim them: claimed
+	// prefetchWidth at a time beside the planner, so a retry in a new
+	// process (whose store has claimed none of them yet) does not claim
+	// them one by one on the planner's path.
+	Prefetch []SHA
+	// Reported, when set, takes over the wait for the write's catalog
+	// reports still in flight when its recipes are stored: the write
+	// returns then, handing Reported the func that waits for them, and the
+	// caller runs that before it is done (vold: beside the head CAS, which
+	// nothing in a report has to precede). The func returns the catalog
+	// errors of those reports (ChunkedResult.CatalogErrors counts only what
+	// ended before the write returned). Those reports keep ctx's values but
+	// not its cancellation, for at most catalogBudget; once ctx is done the
+	// wait gives them reportGrace more and then abandons them (a report is
+	// a hint: dropping one costs dedup, never data). Unset, the write waits
+	// for them itself before it returns.
+	Reported func(wait func() (catalogErrors int))
 }
 
 // ChunkedResult describes one format 2 write.
@@ -103,8 +126,11 @@ type ChunkedResult struct {
 	WaitDur       time.Duration
 	TotalDur      time.Duration
 	// Stored are the chunks this write stored, set even when it fails: the
-	// next try of the commit passes them back as Known.
+	// next try of the commit passes them back as Known. Empty with OnStored.
 	Stored []ChunkRef
+	// Placed (a whole-block plan): where each block whose recipe is one
+	// whole-block chunk is, by block (the locators' entries).
+	Placed map[int64]ChunkRef
 }
 
 const (
@@ -121,6 +147,8 @@ const (
 	// in an upload slot, and a commit of many batches or packs would spend
 	// its deadline waiting on it. Known carries stored chunks to the retry.
 	claimFailMax = 2
+	// prefetchWidth: pack claims a write's prefetch keeps in flight.
+	prefetchWidth = 16
 )
 
 // The writers' widths, host-wide: every format 2 write on the host shares
@@ -215,6 +243,11 @@ func (g *weightGate) release(n int64) {
 // the write stores what is left without asking; the catalog is a hint.
 var catalogBudget = 60 * time.Second
 
+// reportGrace is how long a caller's wait for a write's last catalog
+// reports (ChunkedWrite.Reported) still waits once the write's context is
+// done, before it abandons them. (A variable for tests.)
+var reportGrace = 2 * time.Second
+
 // The claim gate. Fresh data finds almost nothing in the catalog (a 50 GB
 // rig commit, 2026-10-29: 1,258,563 new chunks, 34 found), yet a write
 // claimed every batch, on the planner's path, until catalogBudget ran out.
@@ -261,7 +294,7 @@ type chunkWriter struct {
 	refs    chunkRefs // plan chunk -> where it is stored
 	pending []int
 	gone    map[SHA]bool
-	claimed map[SHA]error // packs claimed for this write
+	claimed map[SHA]*packClaim // packs claimed (or being claimed) for this write
 	stored  []ChunkRef
 	plan    *ChunkPlan
 	// claimFails: claims failed in a row (the planner's goroutine only).
@@ -310,7 +343,15 @@ type chunkWriter struct {
 	repQ      [][]ChunkRef
 	repClosed bool
 	reporters sync.WaitGroup
-	catErrs   atomic.Int64
+	// repCtx is what reports run under: the write's own context, or (a
+	// write whose caller waits for them, ChunkedWrite.Reported) one the
+	// write's return does not cancel. joinOnce ends the write's part.
+	repCtx   context.Context
+	joinOnce sync.Once
+	catErrs  atomic.Int64
+	// catErrsReturned: catErrs as the write returned (CatalogErrors); the
+	// caller's wait answers the rest.
+	catErrsReturned atomic.Int64
 	// storedFails: Stored reports failed in a row, across uploads.
 	storedFails atomic.Int64
 	// storedSpent: nanoseconds spent in Stored reports, across uploads.
@@ -374,9 +415,56 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	if err := chargePlan(ctx, charged); err != nil {
 		return ChunkedResult{}, err
 	}
-	cw := &chunkWriter{w: &w, ctx: ctx, gone: map[SHA]bool{}, claimed: map[SHA]error{},
-		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, packsAhead: make(chan struct{}, packsAheadMax)}
+	// Prefetch can retain claims for packs from earlier tries that do not
+	// appear in the current plan. Charge their map, channel and entry
+	// overhead independently of the plan before starting any workers.
+	prefetchClaims := int64(len(w.Prefetch)) * prefetchClaimBytes
+	if err := ChargeHeld(ctx, prefetchClaims); err != nil {
+		ReleaseHeld(ctx, prefetchClaims)
+		if ctx.Err() != nil {
+			return ChunkedResult{}, ctx.Err()
+		}
+		// Prefetch is only a hint. The planner can claim needed packs itself.
+		w.Prefetch = nil
+	} else {
+		defer ReleaseHeld(ctx, prefetchClaims)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	cw := &chunkWriter{w: &w, ctx: ctx, gone: map[SHA]bool{}, claimed: map[SHA]*packClaim{},
+		pbIdx: map[SHA][]int{}, packsAhead: make(chan struct{}, packsAheadMax)}
+	cw.pb = cw.newPack()
 	cw.repCond = sync.NewCond(&cw.repMu)
+	cw.repCtx = ctx
+	repCancel := func() {}
+	if w.Reported != nil {
+		cw.repCtx, repCancel = context.WithTimeout(context.WithoutCancel(ctx), catalogBudget)
+	}
+	// The reporters are joined here, or their wait is handed to the caller.
+	joinReports := func() {
+		cw.joinOnce.Do(func() {
+			if w.Reported == nil {
+				cw.reporters.Wait()
+				repCancel()
+				return
+			}
+			w.Reported(func() int {
+				done := make(chan struct{})
+				go func() { cw.reporters.Wait(); close(done) }()
+				select {
+				case <-done:
+				case <-ctx.Done():
+					// The commit was called off (an unmount, a delete, a
+					// shutdown): its teardown does not wait out the budget.
+					select {
+					case <-done:
+					case <-time.After(reportGrace):
+					}
+				}
+				repCancel()
+				return int(cw.catErrs.Load() - cw.catErrsReturned.Load())
+			})
+		})
+	}
 	if w.Catalog != nil {
 		n := reportWidth
 		if w.Parallel > 0 {
@@ -387,10 +475,16 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 			go cw.reporter()
 		}
 	}
-	// A panic out of the write (vold recovers it and retries the commit)
-	// must not leave the reporters waiting, each holding the writer: they
-	// exit, and a pack stored after that goes unreported, a lost hint.
-	defer cw.closeReports()
+	// Even a panic must join every worker before the caller can unload its
+	// journal and release its hold. Cancelling first unblocks outstanding
+	// store requests; a late successful PUT still finishes OnStored here.
+	defer func() {
+		cancel()
+		cw.stopRegister()
+		cw.uploads.Wait()
+		cw.closeReports()
+		joinReports()
+	}()
 	err := cw.write(t0)
 	if h := holdOf(ctx); h != nil && cw.plan != nil {
 		// The plan's own count, for the rest of the commit.
@@ -403,9 +497,10 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	cw.stopRegister()
 	cw.uploads.Wait()
 	cw.closeReports()
-	cw.reporters.Wait()
+	joinReports()
 	cw.res.Stored = cw.stored
-	cw.res.CatalogErrors = int(cw.catErrs.Load())
+	cw.catErrsReturned.Store(cw.catErrs.Load())
+	cw.res.CatalogErrors = int(cw.catErrsReturned.Load())
 	return cw.res, err
 }
 
@@ -413,6 +508,11 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 // its plan entry, its ref, its stored ref and the caller's copy of that
 // (measured at about 0.6 KB a chunk over millions of small files).
 const plannedChunkBytes = 640
+
+// Allow for both claimed and missing-pack maps, their growth, and the
+// per-pack claim object and channel on 64-bit hosts. This is separate from
+// the per-chunk plan budget and intentionally also charges duplicate hints.
+const prefetchClaimBytes = 512
 
 // chunksPerBlock is about how many chunks a block of large files' data is
 // cut into.
@@ -423,6 +523,9 @@ var chunksPerBlock = int64(BlockSize / FileCDC.Avg)
 // commit mixes both, so the two are added: a block a small file sits in is
 // counted twice, which errs on the side of holding more.
 func plannedChunks(in ChunkPlanIn) int64 {
+	if in.Whole {
+		return int64(len(in.Blocks))
+	}
 	return int64(len(in.Files)) + int64(len(in.Blocks))*chunksPerBlock
 }
 
@@ -487,6 +590,8 @@ func (cw *chunkWriter) write(t0 time.Time) error {
 	// plans, and is still at work.
 	in.Ctx = cw.ctx
 	in.Progress = func() { Progressed(cw.ctx) }
+	stopPrefetch := cw.prefetch()
+	defer stopPrefetch()
 	plan, err := PlanChunks(in)
 	cw.res.PlanDur = time.Since(t0)
 	if err != nil {
@@ -758,25 +863,117 @@ func (cw *chunkWriter) goneList() []SHA {
 	return out
 }
 
-// claimPack claims a pack the catalog named, once per write.
-func (cw *chunkWriter) claimPack(p SHA) error {
-	cw.mu.Lock()
-	err, done := cw.claimed[p]
-	cw.mu.Unlock()
-	if done {
+// packClaim is one pack's claim for a write: done closes once err is set.
+type packClaim struct {
+	done chan struct{}
+	err  error
+}
+
+// errClaimAgain: a claim given up by the prefetch that ran it (it stopped),
+// not answered; the next caller claims the pack itself.
+var errClaimAgain = errors.New("volimg: claim abandoned")
+
+// claimPack claims a pack the catalog or Known named, once per write: a
+// caller that finds the pack's claim in flight (the prefetch's) waits for
+// its answer instead of asking the store again.
+func (cw *chunkWriter) claimPack(p SHA) error { return cw.claimPackCtx(cw.ctx, p) }
+
+func (cw *chunkWriter) claimPackCtx(ctx context.Context, p SHA) error {
+	for {
+		cw.mu.Lock()
+		c, ok := cw.claimed[p]
+		if !ok {
+			c = &packClaim{done: make(chan struct{})}
+			cw.claimed[p] = c
+		}
+		cw.mu.Unlock()
+		if ok {
+			select {
+			case <-c.done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			if c.err == errClaimAgain {
+				continue
+			}
+			return c.err
+		}
+		err := cw.w.Store.ClaimPack(ctx, cw.w.Org, p)
+		cw.mu.Lock()
+		if err != nil && ctx.Err() != nil && cw.ctx.Err() == nil {
+			// The prefetch stopped under it: no answer about the pack.
+			delete(cw.claimed, p)
+			c.err = errClaimAgain
+		} else {
+			c.err = err
+			if errors.Is(err, ErrNotFound) {
+				cw.gone[p] = true
+			}
+		}
+		close(c.done)
+		cw.mu.Unlock()
+		if c.err == errClaimAgain {
+			return err
+		}
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			cw.w.Logf("claim pack %s: %v; storing its chunks again", p, err)
+		}
 		return err
 	}
-	err = cw.w.Store.ClaimPack(cw.ctx, cw.w.Org, p)
-	cw.mu.Lock()
-	cw.claimed[p] = err
-	if errors.Is(err, ErrNotFound) {
-		cw.gone[p] = true
+}
+
+// prefetch claims w.Prefetch prefetchWidth at a time beside the planner,
+// each claim progress, until claimFailMax claims in a row fail other than
+// ErrNotFound (the planner then claims what is left itself, as it would
+// have). The returned stop ends it and waits for its claims.
+func (cw *chunkWriter) prefetch() (stop func()) {
+	if len(cw.w.Prefetch) == 0 {
+		return func() {}
 	}
-	cw.mu.Unlock()
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		cw.w.Logf("claim pack %s: %v; storing its chunks again", p, err)
+	ctx, cancel := context.WithCancel(cw.ctx)
+	next := make(chan SHA)
+	var wg sync.WaitGroup
+	var fails atomic.Int64
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(next)
+		for _, p := range cw.w.Prefetch {
+			select {
+			case next <- p:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	for range min(prefetchWidth, len(cw.w.Prefetch)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for p := range next {
+				if ctx.Err() != nil {
+					continue
+				}
+				err := cw.claimPackCtx(ctx, p)
+				if ctx.Err() != nil {
+					continue
+				}
+				Progressed(cw.ctx)
+				if err != nil && !errors.Is(err, ErrNotFound) {
+					if fails.Add(1) == claimFailMax {
+						cw.w.Logf("prefetch: %d pack claims failed in a row; claiming the rest as the plan reaches them", claimFailMax)
+						cancel()
+					}
+				} else {
+					fails.Store(0)
+				}
+			}
+		}()
 	}
-	return err
+	return func() {
+		cancel()
+		wg.Wait()
+	}
 }
 
 func (cw *chunkWriter) setRef(idx int, r ChunkRef) {
@@ -785,12 +982,28 @@ func (cw *chunkWriter) setRef(idx int, r ChunkRef) {
 	cw.mu.Unlock()
 }
 
+// newPack starts the write's next pack: a format 3 one for a whole-block plan.
+func (cw *chunkWriter) newPack() *PackBuilder {
+	if cw.w.Plan.Whole {
+		return NewWholePackBuilder()
+	}
+	return NewPackBuilder()
+}
+
+// packTarget is the raw bytes a pack of this write holds before the next.
+func (cw *chunkWriter) packTarget() int {
+	if cw.w.Plan.Whole {
+		return PackTargetWhole
+	}
+	return PackTarget
+}
+
 func (cw *chunkWriter) addToPack(idx int, sha SHA, raw []byte) {
 	cw.pb.Add(sha, raw)
 	cw.pbIdx[sha] = append(cw.pbIdx[sha], idx)
 	cw.res.NewChunks++
 	cw.res.NewBytes += int64(len(raw))
-	if cw.pb.Len() >= PackTarget {
+	if cw.pb.Len() >= cw.packTarget() {
 		cw.finishPack()
 	}
 }
@@ -803,7 +1016,7 @@ func (cw *chunkWriter) finishPack() {
 		return
 	}
 	pb, idx := cw.pb, cw.pbIdx
-	cw.pb, cw.pbIdx = NewPackBuilder(), map[SHA][]int{}
+	cw.pb, cw.pbIdx = cw.newPack(), map[SHA][]int{}
 	select {
 	case cw.packsAhead <- struct{}{}:
 	case <-cw.ctx.Done():
@@ -854,9 +1067,15 @@ func (cw *chunkWriter) finishPack() {
 				cw.setRef(i, r)
 			}
 		}
-		cw.mu.Lock()
-		cw.stored = append(cw.stored, refs...)
-		cw.mu.Unlock()
+		if cw.w.OnStored != nil {
+			if err := cw.w.OnStored(refs); err != nil {
+				cw.upFail(err)
+			}
+		} else {
+			cw.mu.Lock()
+			cw.stored = append(cw.stored, refs...)
+			cw.mu.Unlock()
+		}
 		cw.queueReport(refs)
 	}()
 }
@@ -889,8 +1108,9 @@ func (cw *chunkWriter) closeReports() {
 // they were stored, while the budget and the breaker allow; past them the
 // queue is dropped. A report is a hint for other writers, so it runs off
 // the upload slots: a slow catalog costs dedup, not the PUTs. The write
-// waits for its reporters before it returns; what is left for them then is
-// bounded by catalogBudget over the reporters.
+// (or, with ChunkedWrite.Reported, its caller) waits for its reporters;
+// what is left for them then is bounded by catalogBudget over the
+// reporters.
 func (cw *chunkWriter) reporter() {
 	defer cw.reporters.Done()
 	for {
@@ -914,8 +1134,12 @@ func (cw *chunkWriter) report(refs []ChunkRef) {
 	if cw.storedFails.Load() >= claimFailMax || time.Duration(cw.storedSpent.Load()) >= catalogBudget {
 		return
 	}
+	ctx := cw.repCtx
+	if ctx == nil {
+		ctx = cw.ctx
+	}
 	t0 := time.Now()
-	err := cw.w.Catalog.Stored(cw.ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, refs)
+	err := cw.w.Catalog.Stored(ctx, cw.w.Org, cw.w.VolumeID, cw.w.Upload, refs)
 	d := int64(time.Since(t0))
 	if after := cw.storedSpent.Add(d); time.Duration(after-d) < catalogBudget && time.Duration(after) >= catalogBudget {
 		cw.w.Logf("chunk catalog: reports took %s of this write; storing the rest without reporting it", catalogBudget)
@@ -1004,6 +1228,7 @@ func (cw *chunkWriter) writeRecipes() error {
 	var mu sync.Mutex
 	var bytesUp int64
 	var raws, recs int
+	placed := map[int64]ChunkRef{}
 	g, gctx := newGroup(cw.ctx, int(cw.putWidth()))
 	for _, b := range blocks {
 		g.Go(func() error {
@@ -1017,6 +1242,10 @@ func (cw *chunkWriter) writeRecipes() error {
 			}
 			defer writeMem.release(BlockSize)
 			rec, err := cw.recipe(b)
+			if err == nil && cw.w.Plan.Whole && (len(rec.Chunks) != 1 || rec.Chunks[0].Sha != sha) {
+				// The block read for the plan is not the block the map names.
+				err = fmt.Errorf("whole chunk is not block %s", sha)
+			}
 			if err == nil {
 				err = cw.check(b, rec)
 			}
@@ -1043,6 +1272,9 @@ func (cw *chunkWriter) writeRecipes() error {
 				return fmt.Errorf("put recipe of block %d: %w", b.Blk, err)
 			}
 			mu.Lock()
+			if cw.w.Plan.Whole && len(rec.Chunks) == 1 && len(rec.Spans) == 1 && rec.Spans[0].Len == BlockSize && rec.Chunks[0].Sha == sha {
+				placed[b.Blk] = rec.Chunks[0]
+			}
 			recs++
 			bytesUp += int64(len(EncodeRecipe(rec)))
 			mu.Unlock()
@@ -1050,6 +1282,9 @@ func (cw *chunkWriter) writeRecipes() error {
 		})
 	}
 	err := g.Wait()
+	if cw.w.Plan.Whole {
+		cw.res.Placed = placed
+	}
 	cw.res.Recipes, cw.res.RawBlocks = recs, raws
 	cw.res.UploadedBytes += bytesUp
 	return err
