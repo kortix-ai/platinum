@@ -678,10 +678,12 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     ]);
     if (authorize) args = { ...argsIn, ...authorize.decide(auth as any[]), authorize: undefined };
     subPath = args.subPath ?? '';
-    // A sole writer (a root disk, an exclusive mount) is never merged: its
-    // commit only moves the head forward, so foreign-only means nothing for it.
-    const sole = !!root && !!args.mountId && root.id === args.mountId;
-    foreignOnly = args.foreignOnly === true && !sole && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
+    // A root disk is never merged: its commit only moves the head forward, so
+    // foreign-only means nothing for it. A drive-mode root disk reported one
+    // (its own folders' times), and the side commit it made fenced every
+    // later commit. An exclusive mount's is refused below instead.
+    const rootDisk = !!root && root.mountPath === '/' && !!args.mountId && root.id === args.mountId;
+    foreignOnly = args.foreignOnly === true && !rootDisk && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
     foldersOnly = foreignOnly && args.foldersOnly === true;
     // A commit that carries removed copies has a change its image cannot show.
     unchanged = args.unchanged === true && removedCopiesOf(args.stats).length === 0;
@@ -708,11 +710,9 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // A sole writer's commit only ever moves the head forward: it is never a
     // side commit and never merged. A merge still queued from before the
     // writer was mounted (the create refuses that, so this is a race) would
-    // make one; the commit is refused and retried (5xx: vold keeps the writes
-    // and tries again), never queued. Its foreign-only flag is ignored above:
-    // a root disk of a drive-mode volume reported one (its own folders'
-    // times), and the side commit it made fenced every later commit.
-    if (root?.exclusive && busy) {
+    // make one, as would a foreign-only commit; the commit is refused and
+    // retried (5xx: vold keeps the writes and tries again), never queued.
+    if (root?.exclusive && (busy || (args.foreignOnly === true && !rootDisk))) {
       throw new VolConflict(503, 'merge_pending', 'this volume has one writer and a merge is still queued on it; the commit is retried', { retryable: true, retry_after: 5 });
     }
     if (args.requireActiveIntent && args.intentId) {
