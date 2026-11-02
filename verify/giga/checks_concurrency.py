@@ -72,7 +72,7 @@ def burst_20(ctx):
 def capacity_returns(ctx):
     """Host cpu_allocated returns to its baseline after 5 create+delete (e2e-deep 18-19). Twin only:
     reads /v1/admin/hosts with the bench admin token and needs a quiet fleet."""
-    tok = g.admin_token()
+    tok = g.admin_token(ctx)
 
     def alloc():
         code, body = g.raw(ctx, "GET", "/v1/admin/hosts", auth=False, headers={"Authorization": f"Bearer {tok}"})
@@ -86,7 +86,8 @@ def capacity_returns(ctx):
     peak = alloc()
     for sid in ids:
         ctx.delete(sid)
-    final = g.until(lambda: (lambda a: a if a <= base else None)(alloc()), 90, 3, f"cpu_allocated back to {base}")
+    # A list, so a fleet back at 0 allocated reads as reached (0 itself is falsy to until).
+    final = g.until(lambda: (lambda a: [a] if a <= base else None)(alloc()), 90, 3, f"cpu_allocated back to {base}")[0]
     ctx.metric("cpu_allocated", {"base": base, "peak": peak, "final": final})
     if peak <= base:
         raise Fail(f"creates did not raise cpu_allocated ({base} -> {peak}): accounting not observed")
