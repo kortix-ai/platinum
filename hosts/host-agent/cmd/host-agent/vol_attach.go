@@ -155,6 +155,91 @@ func volDropOptionalBeforeBoot(sandboxID string, m vold.VolMount, code string, e
 	volReport(sandboxID, m.MountID, vold.MountReport{State: "failed", Code: code, Generation: m.Generation, Error: "device open failed: " + err.Error()})
 }
 
+// volLeaveOutBeforeBoot reports a mount whose device could not be opened
+// for a boot that goes on without it: an optional one is held for the retry
+// loop (volDropOptionalBeforeBoot), a required one is kept for the next start
+// (volHoldOutOfBoot).
+func volLeaveOutBeforeBoot(sandboxID string, m vold.VolMount, code string, err error) {
+	if volOptional(m) {
+		volDropOptionalBeforeBoot(sandboxID, m, code, err)
+		return
+	}
+	volHoldOutOfBoot(sandboxID, m, code, false, "device open failed: "+err.Error())
+}
+
+// volHoldOutOfBoot reports a required mount a boot went on without: the
+// sandbox runs, the volume is not mounted in it, and the control plane keeps
+// the row with why (parked) for the next start to mount. A mount that still
+// holds writes here stays unflushed: a generation reopened with its overlays
+// (Reopen), or one whose device took writes before it was closed (dirty).
+// Those writes are this host's, and the daemon commits them.
+func volHoldOutOfBoot(sandboxID string, m vold.VolMount, code string, dirty bool, why string) {
+	log.Printf("[host-agent] %s: volume mount %s at %s: %s; the sandbox starts without it", sandboxID, m.MountID, m.MountPath, why)
+	volNoteDropped(sandboxID, m.MountID)
+	state := "unmounted"
+	if m.Reopen || dirty {
+		state = "unflushed"
+	}
+	volReport(sandboxID, m.MountID, vold.MountReport{State: state, Code: code, Generation: m.Generation,
+		Error: "the sandbox started without this volume: " + why})
+}
+
+// volLeaveOutOfBoot takes a sandbox's volume disks out of its boot, for a
+// cold boot whose guest did not come ready with them attached (a device that
+// does not answer can hold up the guest's boot), so the next attempt boots the
+// sandbox without them. Each device is closed without a discard: whatever the
+// guest wrote, and the overlays of a reopened generation, are committed by
+// the closed mount. Each mount is reported as volLeaveOutBeforeBoot does. It
+// reports false, leaving everything as it was, when the boot has no volume
+// disk or boots from one (a root disk cannot be left out).
+func volLeaveOutOfBoot(sandboxID, why string) bool {
+	volBootMu.Lock()
+	disks := volBootDisks[sandboxID]
+	for _, d := range disks {
+		if d.Mount.Root {
+			volBootMu.Unlock()
+			return false
+		}
+	}
+	if len(disks) == 0 {
+		volBootMu.Unlock()
+		return false
+	}
+	delete(volBootDisks, sandboxID)
+	volBootMu.Unlock()
+	c := volClient()
+	var wg sync.WaitGroup
+	for _, d := range disks {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var cr vold.CloseResult
+			if c != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				var err error
+				cr, err = c.CloseFull(ctx, d.Mount.MountID, d.Mount.Generation, false, false, true)
+				cancel()
+				if err != nil {
+					log.Printf("[host-agent] %s: close volume mount %s left out of the boot: %v", sandboxID, d.Mount.MountID, err)
+				}
+			}
+			if volOptional(d.Mount) {
+				log.Printf("[host-agent] %s: optional volume mount %s at %s: %s; the sandbox boots without it", sandboxID, d.Mount.MountID, d.Mount.MountPath, why)
+				volNoteDropped(sandboxID, d.Mount.MountID)
+				volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "failed", Code: volGuestNotReady, Generation: d.Mount.Generation, Error: why})
+				return
+			}
+			volHoldOutOfBoot(sandboxID, d.Mount, volGuestNotReady, c != nil && !cr.Flushed, why)
+		}()
+	}
+	wg.Wait()
+	return true
+}
+
+// volGuestNotReady is the code a mount left out of a boot whose guest did not
+// come ready with it is reported with.
+const volGuestNotReady = "guest_not_ready_with_volume"
+
 // volOpenRestartWait bounds how long an open the daemon died under waits for
 // the supervisor's next daemon: the kill's wait (30 s) and a new daemon's
 // recovery of every mount on the host (volEnsureDaemon gives it 60 s).
@@ -205,6 +290,21 @@ func volAwaitNextDaemon(ctx context.Context, was int64, wait time.Duration) *vol
 // can put them on the CH command line. A required mount that cannot be
 // opened fails the boot; an optional one is left out and reported failed.
 func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMount) error {
+	return volPrepareBootMode(ctx, sandboxID, mounts, false)
+}
+
+// volPrepareBootDegrading is volPrepareBoot for a boot a volume must never
+// fail: a disk-only resume, which is also where a memory resume that cannot
+// reopen its volumes lands. A mount whose device cannot be opened (the daemon
+// is down, or the open failed) is left out whatever its policy, and the
+// sandbox starts without it (volLeaveOutBeforeBoot). Only a root disk, which
+// the guest boots from, still fails the boot.
+func volPrepareBootDegrading(ctx context.Context, sandboxID string, mounts []vold.VolMount) error {
+	return volPrepareBootMode(ctx, sandboxID, mounts, true)
+}
+
+func volPrepareBootMode(ctx context.Context, sandboxID string, mounts []vold.VolMount, degrade bool) error {
+	mayLeaveOut := func(m vold.VolMount) bool { return volOptional(m) || (degrade && !m.Root) }
 	// A new VM: no node share session of the old one can be resumed.
 	volShareColdBoot(sandboxID)
 	volBootMu.Lock()
@@ -216,12 +316,12 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 	c := volClient()
 	if c == nil {
 		for _, m := range mounts {
-			if !volOptional(m) {
+			if !mayLeaveOut(m) {
 				return errVolUnavailable
 			}
 		}
 		for _, m := range mounts {
-			volDropOptionalBeforeBoot(sandboxID, m, volOptionalNoDaemon, errVolUnavailable)
+			volLeaveOutBeforeBoot(sandboxID, m, volOptionalNoDaemon, errVolUnavailable)
 		}
 		return nil
 	}
@@ -260,7 +360,7 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 	// did open goes again, the boot never uses them. An optional one is left
 	// out and reported failed; the boot goes on with the rest.
 	for i, err := range errs {
-		if err == nil || volOptional(mounts[i]) {
+		if err == nil || mayLeaveOut(mounts[i]) {
 			continue
 		}
 		for j, d := range opened {
@@ -280,7 +380,7 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 	disks := make([]volBootDisk, 0, len(mounts))
 	for i, err := range errs {
 		if err != nil {
-			volDropOptionalBeforeBoot(sandboxID, mounts[i], volFailCode(err, volOptionalOpenFailed), err)
+			volLeaveOutBeforeBoot(sandboxID, mounts[i], volFailCode(err, volOptionalOpenFailed), err)
 			continue
 		}
 		disks = append(disks, opened[i])
@@ -2395,30 +2495,41 @@ func volReapStaleVM(sandboxID string) {
 	}()
 }
 
+// volResumeDaemonWait bounds how long a memory resume waits for a volume
+// daemon that is not up (restarting, or still recovering its mounts) before
+// it gives up the memory image and cold-boots.
+var volResumeDaemonWait = 20 * time.Second
+
 // volPrepareForRestore reopens every mount vol-meta.json names at the same
-// node path before CH restores. It returns coldBoot=true when a mount cannot
-// be restored with its memory image here (its final commit failed on another
-// host), in which case the caller cold-boots on head instead.
-func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldBoot bool, err error) {
+// node path before CH restores. It returns coldBoot=true, with why, when the
+// memory image cannot be resumed with its volumes here: a mount's final
+// commit failed on another host, the volume daemon is not up, or a reopen
+// failed. The caller then cold-boots the kept disk instead, with whatever
+// volumes that boot can open (volPrepareBootDegrading): a volume never fails
+// the start.
+func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldBoot bool, why string) {
 	// The guest's share relays redial the moment it runs again.
 	volShareEnsureListener(sandboxID)
 	b, rerr := os.ReadFile(filepath.Join(snapDir, volMetaFile))
 	if rerr != nil {
 		if os.IsNotExist(rerr) {
-			return false, nil
+			return false, ""
 		}
-		return false, rerr
+		return true, fmt.Sprintf("%s unreadable: %v", volMetaFile, rerr)
 	}
 	var metas []volMeta
 	if err := json.Unmarshal(b, &metas); err != nil {
-		return false, fmt.Errorf("%s: %w", volMetaFile, err)
+		return true, fmt.Sprintf("%s: %v", volMetaFile, err)
 	}
 	if len(metas) == 0 {
-		return false, nil
+		return false, ""
 	}
 	c := volClient()
 	if c == nil {
-		return false, errVolUnavailable
+		c = volAwaitNextDaemon(ctx, 0, volResumeDaemonWait)
+	}
+	if c == nil {
+		return true, "the volume daemon is not available on this host"
 	}
 	volNoteSandbox(sandboxID)
 	var opened []vold.VolMount
@@ -2429,10 +2540,11 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 			_, _ = c.CloseStopped(context.Background(), o.MountID, o.Generation, false)
 		}
 	}
+	const elsewhere = "a volume mount's final commit never landed and its overlay is on another host"
 	for _, m := range metas {
 		if m.NotFrozen && (!m.ReadOnly || m.View) {
 			closeOpened()
-			return true, nil
+			return true, fmt.Sprintf("volume mount %s was not frozen with the memory image", m.Mount.MountID)
 		}
 		spec := volSpec(sandboxID, m.Mount)
 		spec.Restore = true
@@ -2440,7 +2552,7 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 			// Only this host's overlays can restore it.
 			if _, err := os.Stat(filepath.Join(volDataDir(), "mounts", m.Mount.MountID, fmt.Sprintf("g%d", m.Mount.Generation), "state.json")); err != nil {
 				closeOpened()
-				return true, nil
+				return true, elsewhere
 			}
 			// And they must still be there when the daemon opens it: the
 			// generation may finish draining and retire in between. Opened
@@ -2455,15 +2567,17 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 			closeOpened()
 			var ce *vold.CodedError
 			if errors.As(err, &ce) && (ce.Code == vold.ErrNotRestorable.Code || ce.Code == "generation_gone") {
-				return true, nil
+				return true, elsewhere
 			}
-			return false, fmt.Errorf("reopen volume mount %s: %w", m.Mount.MountID, err)
+			return true, fmt.Sprintf("reopen volume mount %s: %v", m.Mount.MountID, err)
 		}
+		opened = append(opened, m.Mount)
 		if mi.Device.NodePath != m.Node {
 			log.Printf("[host-agent] %s: volume node moved %s -> %s", sandboxID, m.Node, mi.Device.NodePath)
 		}
 		if err := volEnsureNode(mi.Device); err != nil {
-			return false, err
+			closeOpened()
+			return true, fmt.Sprintf("volume mount %s: %v", m.Mount.MountID, err)
 		}
 		if !m.ReadOnly {
 			// Copies a drive sync wrote and the stop cut off before it
@@ -2475,10 +2589,9 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 			volLoadSyncState(m.Mount.MountID)
 			volReadopt(ctx, c, m.Mount.MountID, mi.Generation)
 		}
-		opened = append(opened, m.Mount)
 	}
 	volEnsureHelperListener(sandboxID)
-	return false, nil
+	return false, ""
 }
 
 // volReadMetas reads the vol-meta.json of a memory image (nil without one).

@@ -2019,14 +2019,13 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	}
 	if !meta.DiskOnly {
 		vctx, vcancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		cold, verr := volPrepareForRestore(vctx, sandboxID, snapDir)
+		cold, why := volPrepareForRestore(vctx, sandboxID, snapDir)
 		vcancel()
-		if verr != nil {
-			return "", fmt.Errorf("volume mounts: %w", verr)
-		}
 		if cold {
-			log.Printf("[host-agent] sandbox %s: a volume mount's final commit never landed and its overlay is on another host; cold-booting on head (memory image discarded)", sandboxID)
-			if perr := postGuestStateEvent(sandboxID, "volume-unflushed-cold-boot", ""); perr != nil {
+			// A volume never fails the start: the kept disk cold-boots, with
+			// whatever volumes that boot can open.
+			log.Printf("[host-agent] sandbox %s: %s; cold-booting on head (memory image discarded)", sandboxID, why)
+			if perr := postGuestStateEvent(sandboxID, "volume-unflushed-cold-boot", why); perr != nil {
 				log.Printf("[host-agent] sandbox %s: could not report the discarded memory image: %v", sandboxID, perr)
 			}
 			meta.DiskOnly = true
@@ -2097,7 +2096,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		}
 		vctx, vcancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		bootMounts := volTakeStart(sandboxID)
-		verr := volPrepareBoot(vctx, sandboxID, bootMounts)
+		// A volume whose device cannot be opened is left out, not the start
+		// failed: only a root disk is needed to boot.
+		verr := volPrepareBootDegrading(vctx, sandboxID, bootMounts)
 		vcancel()
 		if verr != nil {
 			_ = os.Rename(src, live)
@@ -2105,19 +2106,36 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			return "", fmt.Errorf("disk-only resume: %w", verr)
 		}
 		timing.begin("disk_only_boot")
-		ip, err := startVMAt(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, ipIdx, egress)
+		bootOnce := func() (string, error) {
+			ip, err := startVMAt(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, ipIdx, egress)
+			if err != nil {
+				return "", fmt.Errorf("disk-only resume boot: %w", err)
+			}
+			volReportRootWhileBooting(sandboxID) // as in sandbox.create
+			timing.begin("guest_ready")
+			if !waitForGuestReady(sandboxID, guestReadyTimeout()) {
+				stopVMKeepDisk(sandboxID)
+				return "", errGuestNotReadyDiskOnly
+			}
+			return ip, nil
+		}
+		ip, err := bootWithoutVolumesIfNotReady(sandboxID, bootOnce, func() {
+			// The address went with the first VM's teardown: claimed again,
+			// as a start would.
+			if ipIdx, ipErr = reclaimGuestIP(sandboxID, meta.IP); ipErr != nil {
+				dropStoppedIPClaim(sandboxID)
+				ipIdx = -1
+			}
+		})
+		if errors.Is(err, errGuestNotReadyDiskOnly) {
+			volAbortBoot(sandboxID)
+			return "", err
+		}
 		if err != nil {
 			volAbortBoot(sandboxID)
 			_ = os.Rename(src, live) // restore the disk for a retry
 			rehold()
-			return "", fmt.Errorf("disk-only resume boot: %w", err)
-		}
-		volReportRootWhileBooting(sandboxID) // as in sandbox.create
-		timing.begin("guest_ready")
-		if !waitForGuestReady(sandboxID, guestReadyTimeout()) {
-			stopVMKeepDisk(sandboxID)
-			volAbortBoot(sandboxID)
-			return "", fmt.Errorf("guest not ready post-resume (disk-only boot)")
+			return "", err
 		}
 		go startGuestNetKeepalive(sandboxID) // a cold boot, as in sandbox.create
 		if refused := volAfterBoot(context.Background(), sandboxID, volBootFailStart); refused != nil && refused.mountFailed {
@@ -2450,3 +2468,31 @@ func waitForUFFDPrefault(jailDir string, timeout time.Duration) bool {
 // 30.497). The hot set is already cached by the sync warm either way. Off by
 // default until a paired canary shows guest_ready gains and no later-fault cost.
 func resumeReadaheadAfterReady() bool { return os.Getenv("PT_RESUME_READAHEAD_AFTER_READY") == "1" }
+
+// errGuestNotReadyDiskOnly: a disk-only resume's guest did not come ready.
+var errGuestNotReadyDiskOnly = errors.New("guest not ready post-resume (disk-only boot)")
+
+// bootWithoutVolumesIfNotReady runs boot, a cold boot that answers
+// errGuestNotReadyDiskOnly when its guest does not come ready (the VM is torn
+// down by then). A guest that did not come ready with volume disks attached
+// gets one more boot without them (volLeaveOutOfBoot): a volume device that
+// does not answer can hold up the guest's boot, and every start of the
+// sandbox then failed alike (prod, after a guest wedge: 16 "guest not ready
+// post-resume (disk-only boot)"). The sandbox runs, the volumes are reported
+// left out, and the next start mounts them again. again runs before the
+// second boot. A guest not ready without volumes either, or a boot with none
+// to leave out, fails as before.
+func bootWithoutVolumesIfNotReady(sandboxID string, boot func() (string, error), again func()) (string, error) {
+	ip, err := boot()
+	if !errors.Is(err, errGuestNotReadyDiskOnly) {
+		return ip, err
+	}
+	if !volLeaveOutOfBoot(sandboxID, "the guest did not come ready with its volume disks attached") {
+		return ip, err
+	}
+	log.Printf("[host-agent] sandbox %s: guest not ready with its volume disks attached; booting it again without them", sandboxID)
+	if again != nil {
+		again()
+	}
+	return boot()
+}
