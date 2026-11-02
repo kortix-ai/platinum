@@ -15,17 +15,18 @@ import { withReadOnlyRetry, _setHedgeForTests, hedgeStats, silentStats } from '.
 /** A pool whose sockets can be silenced: writes are swallowed, received bytes dropped. */
 function silenceablePool(app: string, max: number) {
   const u = new URL(url);
-  const sockets: Array<{ silent: boolean }> = [];
+  const sockets: Array<{ silent: boolean; writes: number }> = [];
   const pg = postgres(url, {
     max, prepare: false, onnotice() {}, connection: { application_name: app } as any,
     // Typed in postgres.js's own docs but not in its .d.ts.
     ...({ socket: () => new Promise<net.Socket>((res, rej) => {
       const s = net.connect(Number(u.port || 5432), u.hostname, () => res(s));
       s.once('error', rej);
-      const entry = { silent: false };
+      const entry = { silent: false, writes: 0 };
       sockets.push(entry);
       const write = s.write.bind(s);
       s.write = ((chunk: any, ...a: any[]) => {
+        entry.writes++;
         if (!entry.silent) return write(chunk, ...a);
         const cb = a.find((x) => typeof x === 'function');
         cb && queueMicrotask(cb);
@@ -73,6 +74,34 @@ dbTest('reads stuck on a silent connection come back once one hedge wins: the co
     await pg.end({ timeout: 1 });
   }
 }, 15_000);
+
+dbTest('a socket that goes silent after a reply arrived behind the send is still ended', async () => {
+  // Prod's order, not the lane's: A and B are pipelined on one socket, A's reply
+  // arrives after B was sent, then the socket goes silent. "No byte since the
+  // send" is false for B; the socket has still said nothing for the hedge window.
+  _setHedgeForTests({ ms: 1000, maxInFlight: 4, perMinute: 30, checkMs: 2000 });
+  const { pg, sockets } = silenceablePool(`silent-late-${process.pid}`, 2);
+  const sql: any = withReadOnlyRetry(pg);
+  try {
+    await Promise.all([sql`SELECT pg_sleep(0.05)`, sql`SELECT pg_sleep(0.05)`]);
+    const before = sockets.map((s) => s.writes);
+    const a = sql.unsafe(`SELECT pg_sleep(0.2), 'a' AS v`).then((r: any) => r[0].v);
+    await Bun.sleep(20);
+    const x = sockets.findIndex((s, i) => s.writes > before[i]!);
+    expect(x).toBeGreaterThanOrEqual(0);
+    const other = sql.unsafe(`SELECT pg_sleep(0.05), 'other' AS v`).then((r: any) => r[0].v);
+    const b = sql.unsafe(`SELECT pg_sleep(0.6), 'b' AS v`).then((r: any) => r[0].v);   // pipelined behind A
+    expect(await a).toBe('a');
+    sockets[x]!.silent = true;                                                          // B's reply never arrives
+    expect(await other).toBe('other');
+    expect(await quiet(() => Promise.race([b, Bun.sleep(8000).then(() => 'hung')]))).toBe('b');
+    expect(hedgeStats.won).toBeGreaterThanOrEqual(1);
+    expect(await quiet(async () => until(() => silentStats.recycled === 1, 5000))).toBe(true);
+  } finally {
+    _setHedgeForTests(null);
+    await pg.end({ timeout: 1 });
+  }
+}, 20_000);
 
 dbTest('a connection busy with a slow statement is not ended: the read behind it is answered by the hedge, the slow one finishes', async () => {
   _setHedgeForTests({ ms: 300, maxInFlight: 4, perMinute: 30, checkMs: 2000 });

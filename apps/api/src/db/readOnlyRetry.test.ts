@@ -557,10 +557,28 @@ describe('a hedge that wins ends the first send\'s connection when the server sa
     expect(silentStats.busy).toBe(1);
   });
 
-  test('a byte received after the send: not silent, the server is not even asked', async () => {
-    const since = performance.now() - 1000;
+  test('a socket still receiving: not silent, the server is not even asked', async () => {
     const c = conn(performance.now()); const db = checker([{ state: 'idle' }]);
-    await recycleSilent(db, stuck(c), since);
+    const ticking = setInterval(() => { c.lastData = performance.now(); }, 5);
+    await quiet(() => recycleSilent(db, stuck(c), performance.now()));
+    clearInterval(ticking);
+    expect(db.asked).toEqual([]);
+    expect(c.destroyed).toBe(0);
+    expect(silentStats.answered).toBe(1);
+  });
+
+  test('a byte just after the send, then silence: the prod case, the socket is ended', async () => {
+    const since = performance.now() - 40;
+    const c = conn(performance.now());   // a reply of what was pipelined ahead arrived after the send
+    const db = checker([{ state: 'idle' }]);
+    await quiet(() => recycleSilent(db, stuck(c), since));
+    expect(db.asked).toEqual([[4242]]);
+    expect(c.destroyed).toBe(1);
+  });
+
+  test('the first send answers while the socket is watched: left alone', async () => {
+    const c = conn(0); const db = checker([{ state: 'idle' }]);
+    await quiet(() => recycleSilent(db, stuck(c), performance.now(), () => false));
     expect(db.asked).toEqual([]);
     expect(c.destroyed).toBe(0);
   });
