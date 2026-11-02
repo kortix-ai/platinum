@@ -7682,9 +7682,24 @@ func guestCmdlineExtra() string {
 // startVM for why each token is there.
 func guestKernelCmdline(netCmdline string) string {
 	return "console=ttyS0 " + guestQuietArg() + "root=/dev/vda rw " + guestPanicArg() +
-		" clocksource=kvm-clock" + guestAsyncPFArg() + " init=/sbin/pt-init " + netCmdline +
+		" clocksource=kvm-clock" + guestAsyncPFArg() + guestInitcallBlacklist + " init=/sbin/pt-init " + netCmdline +
 		guestSysctlArgs() + guestCmdlineExtra()
 }
+
+// guestInitcallBlacklist skips two built-in initcalls that cost every cold
+// boot time and serve nothing a sandbox has. Measured with initcall_debug on
+// the rig (EPYC 4245P, 2 vCPU / 2 GB, Ubuntu 6.8.0-88): together 8 ms, and
+// jent_mod_init alone 9.7 ms at 4 vCPU / 8 GB.
+//
+//   - jent_mod_init registers jitterentropy_rng after a ~6.5 ms self-test. Its
+//     only user is the crypto API's DRBG seed, and outside FIPS mode the DRBG
+//     seeds without it ("DRBG: Continuing without Jitter RNG"). The kernel
+//     CRNG behind getrandom and /dev/random does not use it.
+//   - hid_bpf_init sets up HID-BPF (~1.5 ms). A guest has no HID devices.
+//
+// A name the booted kernel lacks is ignored. Only cold boots read this: a VM
+// restored from a memory snapshot keeps the kernel state it was saved with.
+const guestInitcallBlacklist = " initcall_blacklist=jent_mod_init,hid_bpf_init"
 
 // guestAsyncPFArg turns off KVM asynchronous page faults inside the guest
 // (" no-kvmapf"). PT_GUEST_KVMAPF=1 leaves them on.

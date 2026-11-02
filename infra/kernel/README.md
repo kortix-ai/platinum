@@ -82,3 +82,34 @@ The swap needs no env change and no agent restart.
 - **Deploys:** `deploy-hosts.sh` leaves an existing ELF vmlinux alone.
 - **Reinstalls:** a host reinstall stages Ubuntu's kernel again (`get-vmlinux.sh`), which is safe because the
   two kernels are interchangeable.
+
+## Where a cold boot still goes
+
+Rig 2026-11-02 (jang, EPYC 4245P, data on XFS over a loop file), stock Ubuntu kernel, 2 vCPU / 2 GB, quiet,
+prod's command line, measured from CH exec to the agent's first ping (n = 14, interleaved):
+
+| step | ms |
+|---|---|
+| CH exec to guest t=0 | 45 |
+| kernel to root mount: memmap + free (~12 ms per GB), ftrace table 11, ACPI 21, inet_init 11 (vmlinux BTF verification), 8250 21 and acpi_pm 4.5 (patched in ptg2), jitterentropy 6.5 | 120 |
+| root mount: the superblock write's flush | 27-48 |
+| W+X check (off in ptg2), then exec of init | 26 |
+| pt-init, mostly stalled behind the /tmp image's mkfs flush | 75-88 |
+| agent start to ping | 12 |
+| **total p50** | **317** |
+
+The host-agent skips `jent_mod_init` and `hid_bpf_init` (`guestInitcallBlacklist`, -8 ms). The rest needs a
+decision or a rebuild:
+
+- **Guest flushes** cost ~90 ms of the 317 here: the root mount's superblock write and the /tmp mkfs each flush,
+  and a flush is an fsync of the freshly cloned image on the host (30 ms first, 10 ms after on jang). Booting with
+  `rootflags=nobarrier` measured 227 ms against 318 (n = 10), and 224 against 254 on allen-metal. It is not
+  shipped, because it turns off fsync durability. A version that keeps durability: the host-agent adds the flag
+  only for a template-overlay root, and pt-init runs `mount -o remount,barrier /` before it starts the agent, so
+  no user write precedes the remount. That pays one flush (49 ms here) instead of two plus the stall, about
+  -40 ms. Templates whose pt-init lacks the remount must not get the flag.
+- **`DEFERRED_STRUCT_PAGE_INIT`** would move the ~12 ms per GB of struct-page setup off the boot CPU (about -10 ms
+  at 2 GB, -80 ms at 8 GB). It changes `struct pglist_data`, which moves the CRC of `node_data` and every export
+  that uses it, so `build-guest-kernel.sh` would refuse it while modules come from Ubuntu.
+- **ftrace** (11 ms) cannot be dropped: `struct module` carries the ftrace call-site fields, so every module CRC
+  would change.
