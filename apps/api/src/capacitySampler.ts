@@ -28,9 +28,6 @@ export const PLAN_STATE_KEY = 'capacity.plan';
 const BACKFILL_STATE_KEY = 'capacity.backfilled_at';
 const BACKFILL_STEP = '15 minutes';
 
-// The states that hold host allocation: the same set the org pool counts
-// (poolViolation, sandbox_spawn_admit_pool).
-const UNALLOCATED_STATES = sql`('failed-start', 'archived', 'archiving', 'stopped', 'deleted')`;
 
 type Exec = { execute: (q: any) => Promise<any> };
 const rows = (r: any): any[] => (Array.isArray(r) ? r : (r?.rows ?? []));
@@ -44,7 +41,9 @@ export async function sampleCapacity(ex: Exec = db): Promise<number> {
            COALESCE(region, 'unknown'), COALESCE(placed_pool, 'general'), org_id,
            count(*)::int, COALESCE(sum(cpu), 0)::int, COALESCE(sum(ram_mb), 0)::bigint, COALESCE(sum(disk_gb), 0)::int
       FROM sandboxes
-     WHERE deleted_at IS NULL AND state NOT IN ${UNALLOCATED_STATES}
+     -- The allocated set, stated verbatim as the live-disk partial indexes'
+     -- predicate (liveDiskIndex.int.test.ts) and as orgPool.ts counts it.
+     WHERE deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
      GROUP BY 2, 3, 4
     ON CONFLICT DO NOTHING
     RETURNING 1
