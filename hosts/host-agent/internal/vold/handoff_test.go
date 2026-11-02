@@ -5,10 +5,13 @@ package vold
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +26,7 @@ func TestFreshMountPrefetchesTheBlocksItsCommitWrote(t *testing.T) {
 	const n, wrote = 64, 40
 	ctx := context.Background()
 	w, _, objs := newFastMount(t, n*BlockSize, true)
+	w.startBootTrace()
 	data := map[int64][]byte{}
 	for i := range wrote {
 		blk := int64(10 + i)
@@ -89,12 +93,13 @@ func TestFreshMountPrefetchesTheBlocksItsCommitWrote(t *testing.T) {
 	}
 }
 
-// A mount's commits name what the mount wrote, newest commit first; one
-// that writes nothing carries the list it opened with.
+// A mount's commits name what the mount wrote, newest commit first, then
+// what the commit it opened had: a reader that writes a little (a log, ext4's
+// own updates) still hands its writer's file on to the next mount.
 func TestCommitRecentBlocksFollowTheLineage(t *testing.T) {
 	ctx := context.Background()
 	m, _, objs := newFastMount(t, 16*BlockSize, true)
-	m.trace.inheritedRecent = []int64{9, 2}
+	m.startBootTrace()
 	commit := func(blks ...int64) []int64 {
 		t.Helper()
 		for _, b := range blks {
@@ -117,10 +122,15 @@ func TestCommitRecentBlocksFollowTheLineage(t *testing.T) {
 		}
 		return doc.Recent
 	}
-	if got := commit(5, 3); !slices.Equal(got, []int64{3, 5}) {
+	// The image the mount opened at: blocks 2 and 9 written, by its writer.
+	commit(9, 2)
+	m.trace.mu.Lock()
+	m.trace.own, m.trace.inheritedRecent = nil, []int64{9, 2}
+	m.trace.mu.Unlock()
+	if got := commit(5, 3); !slices.Equal(got, []int64{3, 5, 9, 2}) {
 		t.Fatalf("first commit's recent %v", got)
 	}
-	if got := commit(7, 5); !slices.Equal(got, []int64{5, 7, 3}) {
+	if got := commit(7, 5); !slices.Equal(got, []int64{5, 7, 3, 9, 2}) {
 		t.Fatalf("second commit's recent %v", got)
 	}
 }
@@ -157,4 +167,177 @@ type firstPutStore struct {
 func (s *firstPutStore) Put(ctx context.Context, org string, raw []byte) (string, bool, error) {
 	s.once.Do(func() { s.atFirst = s.l1.Bytes() })
 	return s.memStore.Put(ctx, org, raw)
+}
+
+// Only a mount that records a boot trace (a fresh open of a whole volume)
+// gives its commits one: a root disk's or a sub_path mount's commits store
+// no trace.
+func TestUntracedMountCommitsCarryNoTrace(t *testing.T) {
+	ctx := context.Background()
+	m, _, objs := newFastMount(t, 8*BlockSize, true)
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{1}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.commitEpoch(ctx, takeEpoch(t, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.trace.wg.Wait()
+	if _, err := objs.get(res.CommitID + "/" + traceFile); err == nil {
+		t.Fatal("an untraced mount's commit stored a trace")
+	}
+}
+
+// A large format 1 commit charges its upload's buffers to its commit hold
+// before it composes; a small one charges nothing.
+func TestLargeCommitChargesItsUploadBuffers(t *testing.T) {
+	ctx := context.Background()
+	m, _, _ := newFastMount(t, 16*BlockSize, true)
+	var mu sync.Mutex
+	var charged []int64
+	m.d.cfg.JournalMemory = func(_ context.Context, n int64) error {
+		mu.Lock()
+		defer mu.Unlock()
+		charged = append(charged, n)
+		return nil
+	}
+	write := func(n int) {
+		for i := range n {
+			if err := m.writeAt(ctx, bytes.Repeat([]byte{byte(i + 1)}, 4096), int64(i)*BlockSize); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(m.d.cfg.Parallelism - 1)
+	if len(charged) != 0 {
+		t.Fatalf("a small commit charged %v", charged)
+	}
+	write(2 * m.d.cfg.Parallelism)
+	if want := uploadHoldBytes(m.d.cfg.Parallelism); !slices.Equal(charged, []int64{want}) {
+		t.Fatalf("charged %v, want [%d]", charged, want)
+	}
+	// Refused: the commit fails before it composes or uploads anything.
+	m.d.cfg.JournalMemory = func(context.Context, int64) error { return errors.New("busy") }
+	st := &failStore{memStore: memStore{m: map[string][]byte{}}}
+	m.d.cfg.Store = st
+	for i := range 2 * m.d.cfg.Parallelism {
+		if err := m.writeAt(ctx, bytes.Repeat([]byte{byte(i + 9)}, 4096), int64(i)*BlockSize); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err == nil {
+		t.Fatal("a refused hold committed")
+	}
+	if st.puts.Load() != 0 {
+		t.Fatalf("%d PUTs after the hold was refused", st.puts.Load())
+	}
+}
+
+// failStore is a memStore whose Put can fail, block until its context
+// ends, or answer the wrong sha, and whose Get fails for one sha.
+type failStore struct {
+	memStore
+	putErr  error
+	block   bool
+	wrong   bool
+	badGet  string
+	puts    atomic.Int64
+	running atomic.Int64
+	stopped atomic.Int64
+}
+
+func (s *failStore) Put(ctx context.Context, org string, raw []byte) (string, bool, error) {
+	s.puts.Add(1)
+	s.running.Add(1)
+	defer s.running.Add(-1)
+	switch {
+	case s.putErr != nil:
+		return "", false, s.putErr
+	case s.block:
+		<-ctx.Done()
+		s.stopped.Add(1)
+		return "", false, ctx.Err()
+	case s.wrong:
+		return strings.Repeat("0", 64), true, nil
+	}
+	return s.memStore.Put(ctx, org, raw)
+}
+
+func (s *failStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
+	if sha == s.badGet {
+		return nil, errors.New("store down")
+	}
+	return s.memStore.Get(ctx, org, sha)
+}
+
+// failingCommit writes n whole blocks to a fresh mount over st, the last
+// one partly, over a base block st cannot read, when composeFails.
+func failingCommit(t *testing.T, st *failStore, n int, composeFails bool) (*Mount, *fastCP, error) {
+	t.Helper()
+	ctx := context.Background()
+	m, cp, _ := newFastMount(t, int64(n)*BlockSize, true)
+	m.d.cfg.Parallelism = 2
+	m.d.cfg.Store = st
+	if composeFails {
+		old := bytes.Repeat([]byte{0xEE}, BlockSize)
+		h, _, _ := st.memStore.Put(ctx, "org", old)
+		st.badGet = h
+		base := m.ls.Load().base.Clone()
+		base.Blocks[n-1], _ = ParseSha(h)
+		m.ls.Store(&layerSet{active: m.ls.Load().active, base: base})
+	}
+	for i := range n - 1 {
+		if err := m.writeAt(ctx, bytes.Repeat([]byte{byte(i), byte(i >> 8), 3}, BlockSize/3+1)[:BlockSize], int64(i)*BlockSize); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{7}, 4096), int64(n-1)*BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	_, err := m.commitEpoch(ctx, takeEpoch(t, m))
+	return m, cp, err
+}
+
+// An upload that fails while blocks are still composing fails the commit,
+// which submits nothing.
+func TestUploadFailureMidComposeFailsTheCommit(t *testing.T) {
+	st := &failStore{memStore: memStore{m: map[string][]byte{}}, putErr: errors.New("503 slow down")}
+	_, cp, err := failingCommit(t, st, 64, false)
+	if err == nil || !strings.Contains(err.Error(), "503 slow down") {
+		t.Fatalf("commit: %v, want the PUT's error", err)
+	}
+	if len(cp.reqs) != 0 {
+		t.Fatalf("%d submits after a failed upload", len(cp.reqs))
+	}
+}
+
+// A compose failure cancels the uploads already running and waits for them:
+// the commit fails, submits nothing, and leaves no PUT behind.
+func TestComposeFailureCancelsStartedUploads(t *testing.T) {
+	st := &failStore{memStore: memStore{m: map[string][]byte{}}, block: true}
+	_, cp, err := failingCommit(t, st, 64, true)
+	if err == nil || !strings.Contains(err.Error(), "store down") {
+		t.Fatalf("commit: %v, want the compose's error", err)
+	}
+	if len(cp.reqs) != 0 {
+		t.Fatalf("%d submits after a failed compose", len(cp.reqs))
+	}
+	if st.puts.Load() == 0 || st.stopped.Load() != st.puts.Load() || st.running.Load() != 0 {
+		t.Fatalf("puts %d, cancelled %d, still running %d", st.puts.Load(), st.stopped.Load(), st.running.Load())
+	}
+}
+
+// A store that answers a block's PUT with another sha fails the commit.
+func TestUploadAnsweredWithAnotherShaFailsTheCommit(t *testing.T) {
+	st := &failStore{memStore: memStore{m: map[string][]byte{}}, wrong: true}
+	_, cp, err := failingCommit(t, st, 4, false)
+	if err == nil || !strings.Contains(err.Error(), "stored as") {
+		t.Fatalf("commit: %v, want the sha mismatch", err)
+	}
+	if len(cp.reqs) != 0 {
+		t.Fatalf("%d submits after a mismatched upload", len(cp.reqs))
+	}
 }

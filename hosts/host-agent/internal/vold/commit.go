@@ -1448,6 +1448,15 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	upCtx, upCancel := context.WithCancel(ctx)
 	defer upCancel()
 	var claimed sync.Map // Sha: one PUT per distinct block
+	if !chunked && len(dirty) >= m.d.cfg.Parallelism {
+		// The upload workers' buffers and each PUT's own copy of its body
+		// now live beside the compose workers' instead of after them: a
+		// large commit charges them to its hold, as a chunked one charges
+		// its plan, so the host's large commits take the pool in turn.
+		if err := m.d.chargeHold(hctx, uploadHoldBytes(m.d.cfg.Parallelism)); err != nil {
+			return failIntent(err)
+		}
+	}
 	if !chunked {
 		upCh = make(chan upJob, len(dirty))
 		wg.Add(1)
@@ -1498,9 +1507,13 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	imgJSON := desc.Canonical()
 	imageSha := sum(imgJSON).String()
 	tCompose := time.Since(t0)
-	if imageSha != st.BaseRef.ImageSha {
-		// The hint for the next mounts of this commit (boottrace.go), stored
-		// while the blocks upload so that it is there when the commit is.
+	// The hint for the next mounts of this commit (boottrace.go): stored
+	// while the blocks upload, so that it is usually there when the commit
+	// is, by a commit with an intent (the control plane drops the hint of
+	// one that never lands with the intent); a small inline commit without
+	// one stores it after landing.
+	traceEarly := imageSha != st.BaseRef.ImageSha && !e.carrier && (!inline || len(dirty) > lazyIntentBlocks)
+	if traceEarly {
 		m.carryTrace(CommitRef{CommitID: e.commitID, ImageSha: imageSha}, m.recentAfter(newMap, dirty))
 	}
 
@@ -1867,6 +1880,9 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// rebuilds it from the image (see load).
 	m.persistBase(newMap, baseImage)
 	if resp.Outcome != "noop" {
+		if !traceEarly {
+			m.carryTrace(ref, m.recentAfter(newMap, dirty))
+		}
 		m.noteRecent(newMap, dirty)
 	}
 	m.lastErr.Store(nil)
@@ -2316,15 +2332,35 @@ func (m *Mount) uploadBlock(ctx context.Context, e *epoch, base *ImageMap, blk i
 	} else if m.st.Policy.L2 {
 		m.d.l2.fill(org, h, buf) // fill-on-commit, queued; never waited for
 	}
+	var got string
+	var up bool
+	var err error
 	if fs, ok := m.d.cfg.Store.(freshPutter); ok {
-		_, up, err := fs.PutFresh(ctx, org, buf)
-		return up, err
+		got, up, err = fs.PutFresh(ctx, org, buf)
+	} else {
+		got, up, err = m.d.cfg.Store.Put(ctx, org, buf)
 	}
-	_, up, err := m.d.cfg.Store.Put(ctx, org, buf)
+	if err == nil && got != h {
+		return false, fmt.Errorf("block %d stored as %s, want %s", blk, got, h)
+	}
 	return up, err
 }
 
 var errRecompose = errors.New("vold: block left L1; composing it again")
+
+// uploadHoldBytes is what the upload of a format 1 commit holds besides its
+// compose: a 1 MiB buffer per upload worker, and the store's copy of each
+// body in flight.
+func uploadHoldBytes(workers int) int64 { return int64(max(1, workers)) * 2 * BlockSize }
+
+// chargeHold charges n bytes to ctx's commit hold (Config.JournalMemory);
+// the hold's release gives them back.
+func (d *Daemon) chargeHold(ctx context.Context, n int64) error {
+	if d.cfg.JournalMemory == nil {
+		return nil
+	}
+	return d.cfg.JournalMemory(ctx, n)
+}
 
 // freshPutter is a store that can skip the dedup HEAD for a block that is
 // most likely new (volimg.S3Store.PutFresh).

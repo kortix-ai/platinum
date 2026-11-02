@@ -58,11 +58,13 @@ package vold
 // mount, so no trace has them, and a cold sequential read of them goes at
 // the readahead's pace. The commit knows them: each commit stores, in the
 // same file, its recent blocks (the blocks the mount's commits wrote, the
-// newest commit's first, at most traceMaxBlocks; a mount that has written
-// nothing yet carries the list it opened with). It is stored while the
-// commit's blocks upload, so it is in the commit's directory before the
-// commit is visible, and the control plane copies it with the commit on a
-// fork. A fresh mount fetches them after the stable blocks, in ascending
+// newest commit's first, then the list the mount opened with, at most
+// traceMaxBlocks). A commit with an intent stores it while its blocks
+// upload, so it is usually in the commit's directory by the time the commit
+// is visible (a small commit without one stores it after landing, as the
+// rest of the trace always was); the control plane copies it with the
+// commit on a fork, and drops it with the intent of a commit that never
+// landed. A fresh mount fetches them after the stable blocks, in ascending
 // block order (the order a read of a file mostly goes in), under the same
 // bounds, backoff and verification as the rest of the trace.
 //
@@ -363,7 +365,10 @@ func mergeTrace(read []int64, inh *bootTraceDoc, prefetched []int64, nb int64) b
 type bootTrace struct {
 	// on: recording; set for a fresh mount, cleared once the window ends.
 	on atomic.Bool
-	mu sync.Mutex
+	// carry: the mount's commits carry a trace (a fresh open of a whole
+	// volume, traceable); a root disk's or a sub_path mount's do not.
+	carry atomic.Bool
+	mu    sync.Mutex
 	// start: the first base read; the window runs from it.
 	start time.Time
 	seen  map[int64]struct{}
@@ -401,6 +406,7 @@ func (m *Mount) startBootTrace() {
 	ctx, cancel := context.WithTimeout(m.d.ctx, tracePrefetchTimeout)
 	t.stop = cancel
 	t.mu.Unlock()
+	t.carry.Store(true)
 	t.on.Store(true)
 	st := m.snapshotState()
 	t.wg.Add(1)
@@ -547,6 +553,9 @@ func (m *Mount) closeTrace() {
 // its recent blocks, in the background. It is called while the commit's
 // blocks upload: a commit that never lands leaves a hint nothing reads.
 func (m *Mount) carryTrace(ref CommitRef, recent []int64) {
+	if !m.trace.carry.Load() {
+		return
+	}
 	var doc bootTraceDoc
 	if p := m.trace.cur.Load(); p != nil {
 		doc = *p
@@ -564,44 +573,37 @@ func (m *Mount) carryTrace(ref CommitRef, recent []int64) {
 
 // recentAfter is the recent blocks of a commit that wrote dirty and made
 // img: its own non-zero blocks in ascending order, then those of the
-// mount's earlier commits, each once, at most traceMaxBlocks, none past
-// img's end. A mount that has written no block yet carries the list it
-// opened with instead.
+// mount's earlier commits, then the list the mount opened with, each once,
+// at most traceMaxBlocks, none past img's end. A reader that writes a little
+// (a log, the filesystem's own updates) keeps what its writer wrote behind
+// its own writes.
 func (m *Mount) recentAfter(img *ImageMap, dirty []int64) []int64 {
 	t := &m.trace
 	t.mu.Lock()
 	own, inherited := t.own, t.inheritedRecent
 	t.mu.Unlock()
 	nb := int64(len(img.Blocks))
-	out := make([]int64, 0, min(traceMaxBlocks, len(dirty)+len(own)))
+	out := make([]int64, 0, min(traceMaxBlocks, len(dirty)+len(own)+len(inherited)))
 	seen := make(map[int64]bool, cap(out))
-	add := func(b int64) {
-		if len(out) < traceMaxBlocks && b >= 0 && b < nb && !seen[b] && !img.Blocks[b].IsZero() {
-			seen[b] = true
-			out = append(out, b)
+	for _, l := range [][]int64{dirty, own, inherited} {
+		for _, b := range l {
+			if len(out) == traceMaxBlocks {
+				return out
+			}
+			if b >= 0 && b < nb && !seen[b] && !img.Blocks[b].IsZero() {
+				seen[b] = true
+				out = append(out, b)
+			}
 		}
-	}
-	for _, b := range dirty {
-		add(b)
-	}
-	for _, b := range own {
-		add(b)
-	}
-	if len(out) == 0 && own == nil {
-		return slices.Clone(inherited)
 	}
 	return out
 }
 
-// noteRecent records a landed commit's recent blocks as the mount's own,
-// once the mount has written a block.
+// noteRecent records a landed commit's recent blocks as the mount's own.
 func (m *Mount) noteRecent(img *ImageMap, dirty []int64) {
-	wrote := slices.ContainsFunc(dirty, func(b int64) bool { return b >= 0 && b < int64(len(img.Blocks)) && !img.Blocks[b].IsZero() })
 	r := m.recentAfter(img, dirty)
 	m.trace.mu.Lock()
-	if wrote || m.trace.own != nil {
-		m.trace.own = r
-	}
+	m.trace.own = r
 	m.trace.mu.Unlock()
 }
 

@@ -348,6 +348,29 @@ const PARKED_FINAL_DAYS = 14;
 /** SQL: merge job `u` can still land (queued, running, or parked and not superseded). */
 const UNRESOLVED_JOB = sql.raw(`(u.state IN ('pending','running') OR (u.state = 'failed' AND u.superseded_at IS NULL))`);
 
+/**
+ * A host stores a commit's boot trace (BOOT_TRACE_FILE) while the commit's
+ * blocks upload, before the commit lands. Of a commit that never landed,
+ * only that hint is left behind: dropped with the commit's last intent row,
+ * once no try of that commit id can still land (none active, none finished
+ * within the cutoff). Never image.json or index.bin, which a host retrying
+ * the same commit id may count on.
+ */
+async function dropUnlandedTraces(cutoff: ReturnType<typeof sql>): Promise<void> {
+  const s3 = volS3();
+  if (!s3) return;
+  const rows = await db.execute(sql`
+    SELECT DISTINCT i.org_id, i.volume_id, i.commit_id FROM volume_commit_intents i
+     WHERE i.state <> 'active' AND i.finished_at < ${cutoff}
+       AND NOT EXISTS (SELECT 1 FROM volume_commits c WHERE c.id = i.commit_id)
+       AND NOT EXISTS (SELECT 1 FROM volume_commit_intents o WHERE o.commit_id = i.commit_id
+                        AND (o.state = 'active' OR o.finished_at >= ${cutoff}))
+     LIMIT 5000`) as Array<{ org_id: string; volume_id: string; commit_id: string }>;
+  await eachLimit(rows, 16, async (r) => {
+    await deleteObject(s3, `${commitDir(s3.cfg, r.org_id, r.volume_id, r.commit_id)}${BOOT_TRACE_FILE}`).catch(() => {});
+  });
+}
+
 async function reapEndedRows(): Promise<number> {
   const cutoff = sql`now() - make_interval(days => ${ROW_EOL_DAYS})`;
   // Parked jobs past PARKED_EOL_DAYS, apart, to say which: each held data
@@ -364,6 +387,7 @@ async function reapEndedRows(): Promise<number> {
       alertKey: 'vol_merge_parked_lapsed', volumeId: j.volume_id, jobId: j.id, commitId: j.side_commit_id, error: j.error,
     });
   }
+  await dropUnlandedTraces(cutoff).catch((e) => console.warn(`[vol-gc] unlanded boot traces: ${e?.message ?? e}`));
   const batches: Array<ReturnType<typeof sql>> = [
     // A merged job stays while its side commit is retained: restorableCommit
     // follows it from a sub_path side commit (a re-rooted subtree) to the

@@ -86,6 +86,7 @@ func TestCheckpointHandoffBench(t *testing.T) {
 	cp := &rttCP{idxCP: &idxCP{fastCP: newFastCP(), indexed: map[string]IndexReport{}}, rtt: rtt}
 	w.cfg.CP = cp
 	wm := benchMount(t, w, size, EmptyImage(size), CommitRef{})
+	wm.startBootTrace() // as a fresh open of a whole volume does
 	ctx := context.Background()
 	buf := make([]byte, BlockSize)
 	rng := mrand.New(mrand.NewPCG(1, 2))
