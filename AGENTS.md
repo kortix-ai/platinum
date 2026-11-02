@@ -96,3 +96,24 @@ For a release or infrastructure change, report these states separately:
 
 Preserve unrelated local edits. Use a clean worktree from current `origin/main`
 for broad release, security, or infrastructure work.
+
+## Feature evidence (required for every new feature)
+
+A feature PR is not done until it carries `evidence/<pr>-<feature>.json` and
+`python3 evidence/check.py --pr <pr> --git` passes. The spec is
+[`evidence/README.md`](evidence/README.md). Label the PR `feature`; CI then
+refuses it without valid evidence.
+
+- Metrics are measured numbers with a unit, a sample size, a place (`prod`,
+  `dev`, `lane`, …) and the exact command or query that produced them. Measure
+  the problem before the change and the effect after it.
+- At least one test must fail with the change reverted. Run it that way and
+  write down what it saw. A test that passes either way proves nothing.
+- Evals name the commit. For runtime changes (`apps/api/src`, `hosts/`, edge,
+  guest), run the pre-prod gate on the PR head and paste
+  `python3 evidence/gate_eval.py <run>/metrics.json` into `eval`. Until the gate
+  is mandatory, a `live-dev` eval is the minimum, and the missing gate run goes
+  in `not_measured` with its reason.
+- No placeholders, no hedges ("should work", "probably"), and no "faster" or
+  "improved" without the number. `check.py` rejects them.
+- Report the evidence file in the PR body. A claim not in the file is not made.
