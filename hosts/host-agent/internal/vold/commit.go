@@ -1423,14 +1423,47 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		}
 	}
 
-	// 1. Compose and hash every dirty block locally (into L1). A block the
-	// write-behind already stored, and not written since, is taken as is.
+	// 1. Compose and hash every dirty block locally (into L1), and 2. store
+	// each one as soon as it is hashed: the PUTs (the commit's floor, at the
+	// host's PUT ceiling) start with the first block composed, not after the
+	// last, so the compose of a large commit hides behind its upload. A
+	// block the write-behind already stored, and not written since, is
+	// taken as is. Format 2 and 3 store theirs after the index instead
+	// (writeChunked). The blocks, the map and the index go out at the same
+	// time: the commit is invisible until the head CAS below, so their order
+	// is free.
 	enterStage(ctx, "compose")
 	newMap := base.Clone()
 	reused := make([]bool, len(dirty))
 	var nReused atomic.Int64
 	keep := m.composeKeep(e, dirty, chunked)
-	if err := m.parallel(ctx, len(dirty), func(i int, buf []byte) error {
+	var uploaded atomic.Int64
+	fa := &fastAckSet{}
+	indexSha := st.BaseRef.IndexSha
+	var logical, files int64
+	var wg sync.WaitGroup
+	var tBlocks, tIndex, tMeta time.Duration
+	errs := make(chan error, 6)
+	var upCh chan upJob
+	upCtx, upCancel := context.WithCancel(ctx)
+	defer upCancel()
+	var claimed sync.Map // Sha: one PUT per distinct block
+	if !chunked {
+		upCh = make(chan upJob, len(dirty))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { tBlocks = time.Since(t0) }()
+			errs <- m.parallelJobs(upCtx, upCh, func(j upJob, buf []byte) error {
+				up, err := m.uploadBlock(upCtx, e, base, j.blk, j.sha, buf, fastAck, fa)
+				if up {
+					uploaded.Add(1)
+				}
+				return err
+			})
+		}()
+	}
+	cerr := m.parallel(ctx, len(dirty), func(i int, buf []byte) error {
 		if sha, ok := m.wbReuse(ctx, e, base, dirty[i], buf); ok && !chunked {
 			newMap.Blocks[dirty[i]] = sha
 			reused[i] = true
@@ -1442,9 +1475,20 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			return fmt.Errorf("block %d: %w", dirty[i], err)
 		}
 		newMap.Blocks[dirty[i]] = sha
+		if upCh != nil && !sha.IsZero() {
+			if _, dup := claimed.LoadOrStore(sha, struct{}{}); !dup {
+				upCh <- upJob{sha, dirty[i]}
+			}
+		}
 		return nil
-	}); err != nil {
-		return failIntent(err)
+	})
+	if upCh != nil {
+		close(upCh)
+	}
+	if cerr != nil {
+		upCancel()
+		wg.Wait()
+		return failIntent(cerr)
 	}
 	dirtySegs := map[int]bool{}
 	for _, blk := range dirty {
@@ -1454,47 +1498,12 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	imgJSON := desc.Canonical()
 	imageSha := sum(imgJSON).String()
 	tCompose := time.Since(t0)
+	if imageSha != st.BaseRef.ImageSha {
+		// The hint for the next mounts of this commit (boottrace.go), stored
+		// while the blocks upload so that it is there when the commit is.
+		m.carryTrace(CommitRef{CommitID: e.commitID, ImageSha: imageSha}, m.recentAfter(newMap, dirty))
+	}
 
-	// 2. Blocks, the map and the index go out at the same time: the commit
-	// is invisible until the head CAS below, so their order is free.
-	uniq := map[Sha]int64{}
-	for i, blk := range dirty {
-		if sha := newMap.Blocks[blk]; !sha.IsZero() && !reused[i] {
-			if _, ok := uniq[sha]; !ok {
-				uniq[sha] = blk
-			}
-		}
-	}
-	type upJob struct {
-		sha Sha
-		blk int64
-	}
-	jobs := make([]upJob, 0, len(uniq))
-	for sha, blk := range uniq {
-		jobs = append(jobs, upJob{sha, blk})
-	}
-	var uploaded atomic.Int64
-	fa := &fastAckSet{}
-	indexSha := st.BaseRef.IndexSha
-	var logical, files int64
-	var wg sync.WaitGroup
-	var tBlocks, tIndex, tMeta time.Duration
-	errs := make(chan error, 6)
-	if chunked {
-		jobs = nil // stored by writeChunked, after the index
-	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		defer func() { tBlocks = time.Since(t0) }()
-		errs <- m.parallel(ctx, len(jobs), func(i int, buf []byte) error {
-			up, err := m.uploadBlock(ctx, e, base, jobs[i].blk, jobs[i].sha, buf, fastAck, fa)
-			if up {
-				uploaded.Add(1)
-			}
-			return err
-		})
-	}()
 	// Without the inline commit the map goes up at once, beside the index
 	// build, as before.
 	earlyMeta := !inline && !e.carrier
@@ -1858,7 +1867,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// rebuilds it from the image (see load).
 	m.persistBase(newMap, baseImage)
 	if resp.Outcome != "noop" {
-		m.carryTrace(ref)
+		m.noteRecent(newMap, dirty)
 	}
 	m.lastErr.Store(nil)
 	if m.closed.Load() {
@@ -2331,6 +2340,53 @@ func (m *Mount) commitBlock(ctx context.Context, e *epoch, base *ImageMap, blk i
 	}
 	up, err := m.uploadBlock(ctx, e, base, blk, sha, buf, fastAck, nil)
 	return sha, up, err
+}
+
+// upJob is one distinct block a commit stores.
+type upJob struct {
+	sha Sha
+	blk int64
+}
+
+// parallelJobs runs fn over the jobs received from ch, until it is closed,
+// on up to Parallelism workers, each with its own 1 MiB buffer, and returns
+// the first error. Every job sent is taken, so a sender never blocks on a
+// failed wave; after an error or ctx's end the rest are dropped unrun.
+func (m *Mount) parallelJobs(ctx context.Context, ch <-chan upJob, fn func(j upJob, buf []byte) error) error {
+	errc := make(chan error, 1)
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	for w := 0; w < max(1, m.d.cfg.Parallelism); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var buf []byte
+			for j := range ch {
+				if failed.Load() || ctx.Err() != nil {
+					continue
+				}
+				if buf == nil {
+					buf = make([]byte, BlockSize)
+				}
+				if err := safely(func() error { return fn(j, buf) }); err != nil {
+					failed.Store(true)
+					select {
+					case errc <- err:
+					default:
+					}
+				} else {
+					progressed(ctx)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	select {
+	case err := <-errc:
+		return err
+	default:
+		return ctx.Err()
+	}
 }
 
 // parallel runs fn over n items on up to Parallelism workers, each with its

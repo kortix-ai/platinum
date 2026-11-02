@@ -30,10 +30,19 @@ import (
 
 func TestTraceEncodingRoundTrips(t *testing.T) {
 	doc := bootTraceDoc{Entries: []traceEntry{{Blk: 7, Seen: 3}, {Blk: 3, Seen: 1}, {Blk: 90000, Seen: 0x82}, {Blk: 0, Seen: 5}, {Blk: 1, Seen: 2}},
-		Fetched: 9, Used: 4, Skip: 2, Backoff: 4}
+		Fetched: 9, Used: 4, Skip: 2, Backoff: 4, Recent: []int64{12, 11, 4000, 0}}
 	got, err := decodeTrace(encodeTrace(doc))
-	if err != nil || !slices.Equal(got.Entries, doc.Entries) || got.Fetched != 9 || got.Used != 4 || got.Skip != 2 || got.Backoff != 4 {
+	if err != nil || !slices.Equal(got.Entries, doc.Entries) || got.Fetched != 9 || got.Used != 4 || got.Skip != 2 || got.Backoff != 4 ||
+		!slices.Equal(got.Recent, doc.Recent) {
 		t.Fatalf("round trip: %+v %v", got, err)
+	}
+	// A version 2 trace (no recent blocks) still reads.
+	v2 := encodeTrace(bootTraceDoc{Entries: doc.Entries})
+	v2 = v2[:len(v2)-5] // the recent count (0) and the CRC
+	v2[len(traceMagic)] = 2
+	v2 = binary.LittleEndian.AppendUint32(v2, crc32.ChecksumIEEE(v2))
+	if got, err := decodeTrace(v2); err != nil || !slices.Equal(got.Entries, doc.Entries) || got.Recent != nil {
+		t.Fatalf("version 2: %+v %v", got, err)
 	}
 	if got, err := decodeTrace(encodeTrace(bootTraceDoc{})); err != nil || len(got.Entries) != 0 {
 		t.Fatalf("empty: %v %v", got, err)
@@ -283,7 +292,7 @@ func TestBootTraceRecordedAndStored(t *testing.T) {
 		t.Fatalf("host's trace %v, want %v", got, want)
 	}
 	readBlockOf(t, m, 11) // after the window: not recorded
-	m.carryTrace(CommitRef{CommitID: "vc_next", ImageSha: strings.Repeat("ab", 32)})
+	m.carryTrace(CommitRef{CommitID: "vc_next", ImageSha: strings.Repeat("ab", 32)}, nil)
 	m.trace.wg.Wait()
 	if raw, err := objs.get("vc_next/" + traceFile); err != nil {
 		t.Fatalf("the next commit has no trace: %v", err)
