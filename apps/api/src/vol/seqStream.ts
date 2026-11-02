@@ -202,8 +202,9 @@ export async function sequenceStream(hostId: string, body: unknown, handTo: Hand
   const parsed = parseStreamBatch(body);
   if (typeof parsed === 'string') return { kind: 'refused', reply: { status: 400, body: { error: parsed, code: 'invalid_request' } } };
   const { replicaId, epoch, ops } = parsed;
-  if (known && ops.length && volSeqStream(known.orgId)) {
-    const fast = await sequenceFresh(hostId, parsed, handTo, known);
+  const hinted = !!known && ops.length > 0 && volSeqStream(known.orgId);
+  if (hinted && !declined.has(known!.volumeId)) {
+    const fast = await sequenceFresh(hostId, parsed, handTo, known!);
     if (fast) return fast;
   }
   const opIds = ops.map((o) => o.opId!);
@@ -260,11 +261,26 @@ export async function sequenceStream(hostId: string, body: unknown, handTo: Hand
     await Promise.all(writes);
     return { last, prev: top, plan };
   });
-  if (res instanceof Fenced) return { kind: 'fenced', why: res.why };
+  if (res instanceof Fenced) { if (hinted) noteDeclined(known!.volumeId, false); return { kind: 'fenced', why: res.why }; }
   const now = Date.now();
   const fresh = res.plan.rows.filter((p) => !p.contested).map((p) => streamEntryOut(p, replicaId, now));
+  // Every op new and served: one round trip would have done (the next tries it again).
+  if (hinted) noteDeclined(v.id, fresh.length === ops.length);
   if (fresh.length) void fanOutLogApply(v.id, replicaId, fresh[0].seq, { streamOnly: true });
   return { kind: 'ok', volumeId: v.id, orgId: v.orgId, acks: res.plan.acks, last: res.last, prev: res.prev, fresh };
+}
+
+/**
+ * Volumes whose last hand-over took the full path without being one the
+ * single round trip could have taken (a race, a resend, a fence): the next
+ * goes straight to the full path rather than pay a declined attempt first.
+ * One that comes out all new and served clears it.
+ */
+const declined = new Set<string>();
+function noteDeclined(volumeId: string, plain: boolean): void {
+  if (plain) { declined.delete(volumeId); return; }
+  if (declined.size >= 10_000) declined.clear();
+  declined.add(volumeId);
 }
 
 /** The volume and org the pump's replica list says a replica is of (checked again in the statement). */
@@ -275,7 +291,8 @@ export type KnownReplica = { volumeId: string; orgId: string };
  * read: every op new to the log and none of them contested. That is so when
  * no other writer has a served row at an op's path or inside a folder an op
  * removes, and at each parent folder either no other writer has one or the
- * newest served row there made that folder (contestedBy, which then finds
+ * newest served row there made that folder under a version (contestedBy
+ * takes a folder whose current version is '' as gone, and then finds
  * nothing: the writer's own rows never race it). Seqs are the volume's next
  * ones in op order.
  *
@@ -328,8 +345,8 @@ async function sequenceFresh(hostId: string, b: StreamBatch, handTo: HandTo[], k
              WHERE (EXISTS (SELECT 1 FROM volume_drive_log l WHERE ${served} AND l.mount_id <> ${replicaId} AND l.path = a.p)
                  OR EXISTS (SELECT 1 FROM volume_drive_log l WHERE ${served} AND l.mount_id <> ${replicaId} AND l.src_path <> '' AND l.src_path = a.p))
                AND NOT coalesce((
-                 SELECT n.op = 'mkdir' AND n.seq > coalesce((SELECT max(l.seq) FROM volume_drive_log l WHERE ${served} AND l.src_path <> '' AND l.src_path = a.p), 0)
-                   FROM (SELECT l.op, l.seq FROM volume_drive_log l WHERE ${served} AND l.path = a.p ORDER BY l.seq DESC LIMIT 1) n), false)
+                 SELECT n.op = 'mkdir' AND n.vid <> '' AND n.seq > coalesce((SELECT max(l.seq) FROM volume_drive_log l WHERE ${served} AND l.src_path <> '' AND l.src_path = a.p), 0)
+                   FROM (SELECT l.op, l.vid, l.seq FROM volume_drive_log l WHERE ${served} AND l.path = a.p ORDER BY l.seq DESC LIMIT 1) n), false)
           ) AS ok),
         ins AS (
           INSERT INTO volume_drive_log (volume_id, seq, op_id, path, op, commit_id, image_sha, index_sha, commit_size_bytes,

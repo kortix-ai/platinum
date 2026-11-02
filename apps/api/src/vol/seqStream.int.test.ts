@@ -459,13 +459,15 @@ dbTest('a resend after a lost answer gets the seqs it had, and the next hand-ove
   const ops = [put(1, 'r/a', 'one'), put(2, 'r/b', 'two')];
   const r1 = await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'rs', ops }, [], known);
   const r2 = await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'rs', ops: [...ops, put(3, 'r/c', 'three')] }, [], known);
+  // The resend's volume goes straight to the full path once; a plain hand-over there clears that.
   const r3 = await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'rs', ops: [put(4, 'r/a', 'four', ops[0].vid)] }, [], known);
-  if (r1.kind !== 'ok' || r2.kind !== 'ok' || r3.kind !== 'ok') throw new Error('not ok');
-  expect([r1.oneTrip, r2.oneTrip ?? false, r3.oneTrip]).toEqual([true, false, true]);
+  const r4 = await sequenceStream(hostA, { replicaId: ra, epoch: 1, boot: 'rs', ops: [put(5, 'r/d', 'five')] }, [], known);
+  if (r1.kind !== 'ok' || r2.kind !== 'ok' || r3.kind !== 'ok' || r4.kind !== 'ok') throw new Error('not ok');
+  expect([r1.oneTrip, r2.oneTrip ?? false, r3.oneTrip ?? false, r4.oneTrip]).toEqual([true, false, false, true]);
   expect(r2.acks.map((a) => a.seq)).toEqual([1, 2, 3]);
   expect([r2.prev, r2.fresh.map((e) => e.seq)]).toEqual([2, [3]]);
   expect([r3.prev, r3.last, r3.acks]).toEqual([3, 4, [{ clientSeq: 4, seq: 4, contested: false }]]);
-  expect((await rows(id)).map((r: any) => r.seq)).toEqual([1, 2, 3, 4]);
+  expect((await rows(id)).map((r: any) => r.seq)).toEqual([1, 2, 3, 4, 5]);
 }, 30_000);
 
 dbTest('one round trip beside full-path hand-overs, commit appends and a second sequencer: one dense order, each op once, each writer in its own order', async () => {
