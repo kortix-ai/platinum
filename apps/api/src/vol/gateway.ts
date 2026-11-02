@@ -202,6 +202,12 @@ export async function gatewayCall(vol: GatewayVolume, method: string, path: stri
   if (!res.ok) {
     clearTimeout(timer);
     const text = await res.text().catch(() => '');
+    // A read that failed on a commit whose stored index is not the one its
+    // row names (a files-API read of a single writer's volume, which runs no
+    // merge to notice it) heals it for the next read (vol/indexRepair.ts).
+    if (text.includes('index.bin sha mismatch')) {
+      void import('./indexRepair').then((m) => m.repairMismatchedIndexes(text)).catch(() => {});
+    }
     let parsed: any = null;
     try { parsed = JSON.parse(text); } catch { /* not JSON */ }
     if (parsed && typeof parsed === 'object' && typeof parsed.code === 'string') {

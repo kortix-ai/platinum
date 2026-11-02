@@ -203,6 +203,11 @@ func volSyncDeferred(err error) (deferred string, again bool) {
 		// shows next. A mount that is still live afterwards (a refused
 		// detach) is behind, so this host tries again itself.
 		return "yielded", true
+	case errors.Is(err, errVolHeadDerivingQueued):
+		// Nothing newer than the mount to apply until the head's sub_path
+		// image is derived, and the CP sends a sync once it is (and the
+		// minute reconcile backs that up): no retry of this host's own.
+		return "deriving", false
 	case errors.Is(err, errVolHeadDeriving):
 		// The CP was still deriving the sub_path image of head past the head
 		// read's own wait. Head will not move for it, so the host tries again
@@ -622,11 +627,18 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if try == volSyncSettleTries {
 			wait = volSyncHeldWait
 		}
-		hr, err = (volCP{}).AwaitSettledHead(wctx, mountID, wait)
+		// From M: a sub_path mount's head read is never held while the
+		// head's image is derived. It is answered with the head's image, an
+		// earlier head's that contains M, or, when the folder has no image
+		// newer than M yet, after waiting a few seconds at most for the
+		// derivation in flight (a delta: it lands well within that). The
+		// commits stay held meanwhile; a writer's sync waits for that one
+		// derivation instead of ending empty and committing again.
+		hr, err = (volCP{}).AwaitSettledHead(wctx, mountID, m.CommitID, wait)
 		if yielded() {
 			return nil, errVolSyncYielded
 		}
-		if err == nil && hr.Head.ImageSha == "" {
+		if err == nil && hr.Head.ImageSha == "" && !hr.Deriving {
 			err = errors.New("no head image")
 		}
 		if serr := volSyncStalled(err); serr != nil {
@@ -636,6 +648,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, fmt.Errorf("sync: head: %w", err)
 		}
 		if !hr.Unsettled {
+			if hr.Deriving {
+				return nil, errVolHeadDerivingQueued
+			}
 			break
 		}
 		if try == volSyncSettleTries {
@@ -643,7 +658,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, errVolSyncUnsettled
 		}
 		unhold()
-		if _, err := (volCP{}).AwaitSettledHead(wctx, mountID, 20*time.Second); err != nil {
+		if _, err := (volCP{}).AwaitSettledHead(wctx, mountID, m.CommitID, 20*time.Second); err != nil {
 			if yielded() {
 				return nil, errVolSyncYielded
 			}
@@ -668,6 +683,13 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	defer sh.release()
 	h := hr.Head
 	out := map[string]any{"mountedCommitId": h.CommitID, "applied": 0, "conflicts": 0}
+	if hr.Behind {
+		// The head's own image is still being derived: this sync catches the
+		// mount up to an earlier head's, and the control plane sends the next
+		// one once the head's is there.
+		out["headCommitId"] = hr.HeadCommitID
+		log.Printf("[host-agent] %s: volume.sync %s: head %s is still being derived; syncing to %s meanwhile", sandboxID, mountID, hr.HeadCommitID, h.CommitID)
+	}
 	if h.CommitID == m.CommitID || h.IndexSha == m.IndexSha {
 		return out, nil
 	}
@@ -690,7 +712,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	steps.mark("diff")
 	// Paths the drive change log brought further than head has yet.
-	changes, logHeld := volLogHoldBack(mountID, changes, time.Now())
+	changes, logHeld := volLogHoldBack(mountID, changes, volLogHoldClock(time.Now(), hr.Behind))
 	changes = volDropDirTimes(changes)
 	changes = volSyncIgnored(ctx, sandboxID, mi, gw, hIdx, h, changes)
 	if len(changes) == 0 && logHeld == 0 {
@@ -840,7 +862,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		for _, ch := range dels {
 			local := locals[ch.Path]
 			if local.exists && local.matches(ch.B) && !local.isDir && local.raw != "" && !touched(ch.Path) {
-				fileDels = append(fileDels, volGuardOp{del: true, path: ch.Path, expect: local.raw})
+				fileDels = append(fileDels, volGuardOp{del: true, path: ch.Path, expect: local.guard()})
 			} else if local.exists && volOwnCopy(done, ch.Path, local) {
 				behind++ // as for a write: an earlier sync's copy, not yet committed
 			}
@@ -866,8 +888,14 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			if touched(ch.Path) {
 				return false, false
 			}
-			if !locals[ch.Path].matches(ch.B) {
+			l := locals[ch.Path]
+			if !l.matches(ch.B) {
 				return false, true // changed here since the commit: the user's newer work stays
+			}
+			if l.isDir && ch.B != nil && ch.B.Type == volimg.TypeDir && l.ino != 0 && ch.B.Ino != 0 && l.ino != ch.B.Ino {
+				// A folder made again here since the commit (another inode):
+				// the guest's, not the one head removed.
+				return false, true
 			}
 			return true, false
 		}
@@ -936,7 +964,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			// Staged, recorded and swapped in by the chunks below.
 			expect := "MISSING"
 			if local.exists {
-				expect = local.raw
+				expect = local.guard()
 			} else if ch.B != nil {
 				// Removed here since the commit while head changed it: the
 				// newer change wins (as the merge would decide). Logged, as
@@ -1270,17 +1298,26 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	} else {
 		mi = cur
 	}
-	hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
-	if err == nil && hr.Head.ImageSha == "" {
+	shown := mi.Mounted
+	if shown.ImageSha == "" {
+		shown = mi.BaseRef
+	}
+	// A view with no catch-up part way names what it shows (volSync's M):
+	// its head read is never held while the folder's image is derived.
+	from := ""
+	if len(mi.Toward) == 0 {
+		from = shown.CommitID
+	}
+	hr, err := (volCP{}).AwaitHeadFrom(ctx, mountID, from, 0)
+	if err == nil && hr.Deriving {
+		err = errVolHeadDerivingQueued
+	} else if err == nil && hr.Head.ImageSha == "" {
 		err = errors.New("no head image")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("sync: head: %w", err)
 	}
-	h, shown := hr.Head, mi.Mounted
-	if shown.ImageSha == "" {
-		shown = mi.BaseRef
-	}
+	h := hr.Head
 	steps.mark("head")
 	report := func() {
 		volReport(sandboxID, mountID, vold.MountReport{State: "mounted", Generation: mi.Generation, MountedCommitID: shown.CommitID,
@@ -1330,7 +1367,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	// (volLogHoldBack); the paths it holds back, and every other one the log
 	// recorded, are brought to head once head has them (volViewOwed).
 	defer volFileGate(mountID)()
-	now := time.Now()
+	now := volLogHoldClock(time.Now(), hr.Behind)
 	owed, settled, waiting, err := volViewOwed(ctx, mountID, hIdx, changes, now)
 	if err != nil {
 		return nil, fmt.Errorf("sync: log records: %w", err)
@@ -1755,9 +1792,14 @@ type volLocal struct {
 	// known, the per-file stat only gives milliseconds).
 	ino     uint64
 	mtimeNs int64
-	// raw is the batched stat line, the exact state the guarded batch
-	// compares against ("" when only the per-file stat answered).
+	// raw is the batched stat line (size, inode, type, mtime): what a
+	// sync or the log records a copy it placed by ("" when only the
+	// per-file stat answered).
 	raw string
+	// ctimeNs and cline: the inode's ctime (0: not known) and the batched
+	// stat line with it (volLocal.guard), from the batched stat only.
+	ctimeNs int64
+	cline   string
 	// A symlink (batched stat only) and where it points.
 	isLink bool
 	target string
@@ -1787,9 +1829,23 @@ func (l volLocal) matches(e *volimg.Entry) bool {
 		return false
 	}
 	if l.mtimeNs != 0 {
-		return l.mtimeNs == e.MtimeNs && l.ino == e.Ino
+		// The ctime too, when both know it: a write in place that restores
+		// the mtime (rsync -t --inplace, tar, touch -r) keeps the size, the
+		// inode and the mtime, never the ctime, which nothing sets back.
+		return l.mtimeNs == e.MtimeNs && l.ino == e.Ino && (l.ctimeNs == 0 || e.CtimeNs == 0 || l.ctimeNs == e.CtimeNs)
 	}
 	return l.mtimeMs == e.MtimeNs/1_000_000
+}
+
+// guard is what a guarded step expects the path to still be: the batched
+// stat line with the ctime, so a change between the stat and the step that
+// keeps the size, inode and mtime (a write in place with the mtime set
+// back) is seen. The plain line when the ctime is not known.
+func (l volLocal) guard() string {
+	if l.cline != "" {
+		return l.cline
+	}
+	return l.raw
 }
 
 // statAll stats every path in one exec: size, inode, type and the full
@@ -1827,13 +1883,15 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 	return out, nil
 }
 
-// volStatAllScript stats each argument: "size|ino|type|mtime", with
+// volStatAllScript stats each argument: "size|ino|type|mtime|ctime", with
 // "|<target>" appended for a symlink, or MISSING. It only reads.
-const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y' -- "$p" 2>/dev/null) || { echo MISSING; continue; }; if [ -L "$p" ]; then printf '%s|%s\n' "$l" "$(readlink -- "$p")"; else printf '%s\n' "$l"; fi; done`
+const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y|%z' -- "$p" 2>/dev/null) || { echo MISSING; continue; }; if [ -L "$p" ]; then printf '%s|%s\n' "$l" "$(readlink -- "$p")"; else printf '%s\n' "$l"; fi; done`
 
-// volParseLocal reads one line of statAll's batched stat.
+// volParseLocal reads one line of statAll's batched stat. A line without
+// the ctime ("size|ino|type|mtime", the format a copy is recorded by) reads
+// as before, with no ctime known.
 func volParseLocal(line string) volLocal {
-	f := strings.SplitN(line, "|", 5)
+	f := strings.SplitN(line, "|", 6)
 	if line == "MISSING" || len(f) < 4 {
 		return volLocal{}
 	}
@@ -1841,8 +1899,15 @@ func volParseLocal(line string) volLocal {
 	ino, _ := strconv.ParseUint(f[1], 10, 64)
 	mt, perr := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
 	l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino, raw: strings.Join(f[:4], "|")}
-	if f[2] == "symbolic link" && len(f) == 5 {
-		l.isLink, l.target = true, f[4]
+	rest := f[4:]
+	if len(rest) > 0 {
+		if ct, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", rest[0]); err == nil {
+			l.ctimeNs, l.cline = ct.UnixNano(), strings.Join(f[:5], "|")
+			rest = rest[1:]
+		}
+	}
+	if f[2] == "symbolic link" && len(rest) > 0 {
+		l.isLink, l.target = true, strings.Join(rest, "|")
 	}
 	if perr == nil {
 		l.mtimeNs, l.mtimeMs = mt.UnixNano(), mt.UnixMilli()
@@ -2108,8 +2173,8 @@ func (g volGuestFS) replaceFile(ctx context.Context, p string, e *volimg.Entry, 
 // ---- guarded file ops ----
 
 // volGuardScript runs a batch of file ops in the guest. Each op compares the
-// path's stat line with the one the sync decided on, and acts only if it is
-// unchanged, in one process a few microseconds before the rename or unlink:
+// path's stat line, ctime included (volLocal.guard), with the one the sync
+// decided on, and acts only if it is unchanged, in one process a few microseconds before the rename or unlink:
 //
 //	D path expect      remove path if it is still expect
 //	W path tmp expect  rename tmp over path if path is still expect
@@ -2122,17 +2187,18 @@ func (g volGuestFS) replaceFile(ctx context.Context, p string, e *volimg.Entry, 
 // a write the guest makes after it changes the mtime.
 const volGuardScript = `
 st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
+sg() { stat -c '%s|%i|%F|%y|%z' -- "$1" 2>/dev/null || echo MISSING; }
 while [ $# -gt 0 ]; do
   op=$1; t=$2; shift 2
   if [ "$op" = D ]; then
     exp=$1; shift
-    if [ "$(st "$t")" = "$exp" ] && rm -f -- "$t"; then echo DEL; else echo KEPT; fi
+    if [ "$(sg "$t")" = "$exp" ] && rm -f -- "$t"; then echo DEL; else echo KEPT; fi
     continue
   fi
   tmp=$1; exp=$2; shift 2
   id=$(st "$tmp")
   if [ "$id" = MISSING ]; then echo ERR; continue; fi
-  if [ "$(st "$t")" != "$exp" ]; then rm -f -- "$tmp"; echo KEPT; continue; fi
+  if [ "$(sg "$t")" != "$exp" ]; then rm -f -- "$tmp"; echo KEPT; continue; fi
   if mv -f -- "$tmp" "$t"; then echo "OK $id"; else rm -f -- "$tmp"; echo ERR; fi
 done`
 

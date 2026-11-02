@@ -32,7 +32,7 @@ import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipeP
 import { forgetPacks, reapPendingChunks } from './chunks';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
-import { departingWaits, driveSubimageFallbacks, markHostMountsLost } from './mounts';
+import { departingWaits, driveSubimageFallbacks, markHostMountsLost, subimageDerives, syncSubimageServed } from './mounts';
 import { optionalMountStats } from './optionalMounts';
 import { BOOT_TRACE_FILE, deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
@@ -2091,5 +2091,8 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...counter('aec_vol_mount_optional_retried_total', 'Retries of held optional mounts (this process)', optionalMountStats.retried),
     ...counter('aec_vol_mount_optional_attached_total', 'Held optional mounts a retry attached (this process)', optionalMountStats.attached),
     ...counter('aec_vol_mount_subimage_stale_total', 'Of those, mounts whose wait ended without the head\'s image (derivation failed or too slow) and that opened on an earlier image of any age instead of answering 503', driveSubimageFallbacks.stale),
+    ...counter('aec_vol_subimage_derive_enqueued_total', 'sub_path image derivations enqueued (this process)', subimageDerives.enqueued),
+    ...counter('aec_vol_subimage_derive_coalesced_total', 'Head reads that waited on a derivation of the folder already in flight instead of enqueuing one (this process)', subimageDerives.coalesced),
+    ...counter('aec_vol_sync_subimage_behind_total', 'Drive syncs of sub_path mounts that caught up to an earlier head\'s image while the head\'s was derived (this process)', syncSubimageServed.behind),
   ];
 }

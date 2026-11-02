@@ -1,5 +1,5 @@
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6aff2242ac0 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..00ae8e4bacd9e8d89e1bf43218d4bc8e10483143 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -87,6 +87,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -11,7 +11,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      , remaining = 0
      , hostIndex = 0
      , retries = 0
-@@ -106,6 +108,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -106,6 +108,16 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      , nonce = null
      , query = null
      , final = null
@@ -24,21 +24,35 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
 +    , warmEligible = 0
 +    , group = null
 +    , groupZ = false
++    , lastData = 0
  
    const connection = {
      queue: queues.closed,
-@@ -119,7 +130,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -119,7 +131,22 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      cancel,
      end,
      count: 0,
 -    id
 +    id,
 +    // Platinum: a pipelined BEGIN's reply is still due (see inGroup).
-+    get grouping() { return group !== null && group.open }
++    get grouping() { return group !== null && group.open },
++    // Platinum: when this socket last received a byte (performance.now()).
++    get lastData() { return lastData },
++    // Platinum: end a socket that went silent, the way a reset would: every
++    // statement on it fails with CONNECTION_CLOSED (`unsent` where it never
++    // left this process) and the connection reconnects. db/readOnlyRetry.ts
++    // calls it only after the server reported this backend idle or gone
++    // while a statement here had no answer for seconds.
++    destroySilent() {
++      if (!socket || terminated)
++        return false
++      socket.destroy(Object.assign(Errors.connection('CONNECTION_CLOSED', options, socket), { silent: true }))
++      return true
++    }
    }
  
    queues.closed && queues.closed.push(connection)
-@@ -136,7 +149,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -136,7 +163,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        error(e)
        return
      }
@@ -47,7 +61,13 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      x.on('close', closed)
      x.on('drain', drain)
      return x
-@@ -170,7 +183,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -165,12 +192,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+ 
+     try {
+       q.state = backend
++      q.ptConnection = connection
+       query
+         ? sent.push(q)
          : (query = q, query.active = true)
  
        build(q)
@@ -60,7 +80,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
          && !q.describeFirst
          && !q.cursorFn
          && sent.length < max_pipeline
-@@ -197,6 +214,46 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -197,6 +229,46 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
            : unnamed(q)
    }
  
@@ -107,7 +127,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
    function describe(q) {
      return Buffer.concat([
        Parse(q.statement.string, q.parameters, q.statement.types, q.statement.name),
-@@ -241,6 +298,160 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -241,6 +313,160 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        : { string, types, name: q.prepare ? statementId + statementCount++ : '' }
  
      typeof options.debug === 'function' && options.debug(id, string, parameters, types)
@@ -268,7 +288,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
    }
  
    function write(x, fn) {
-@@ -252,9 +463,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -252,9 +478,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function nextWrite(fn) {
@@ -294,7 +314,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      return x
    }
  
-@@ -286,9 +513,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -286,9 +528,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        Object.assign(options, ssl)
  
      socket.removeAllListeners()
@@ -313,7 +333,15 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      socket.on('close', closed)
      socket.on('drain', drain)
    }
-@@ -365,9 +600,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -299,6 +549,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   }
+ 
+   function data(x) {
++    lastData = performance.now()
+     if (incomings) {
+       incomings.push(x)
+       remaining -= x.length
+@@ -365,9 +616,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function connected() {
      try {
        statements = {}
@@ -325,7 +353,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
        lifeTimer.start()
        socket.on('data', data)
        keep_alive && socket.setKeepAlive && socket.setKeepAlive(true, 1000 * keep_alive)
-@@ -378,7 +615,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -378,7 +631,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      }
    }
  
@@ -346,7 +374,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      if (connection.queue === queues.connecting && options.host[retries + 1])
        return
  
-@@ -425,6 +675,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -425,6 +691,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        error(Errors.connection('CONNECTION_DESTROYED', options))
  
      clearImmediate(nextWriteTimer)
@@ -355,7 +383,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      if (socket) {
        socket.removeListener('data', data)
        socket.removeListener('connect', connected)
-@@ -433,11 +685,77 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -433,11 +701,77 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      ended && (ended(), ending = ended = null)
    }
  
@@ -433,7 +461,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -447,10 +765,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -447,10 +781,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      socket.removeAllListeners()
      socket = null
  
@@ -448,7 +476,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -459,6 +779,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -459,6 +795,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* Handlers */
    function handle(xs, x = xs[0]) {
@@ -459,7 +487,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      (
        x === 68 ? DataRow :                   // D
        x === 100 ? CopyData :                 // d
-@@ -533,11 +857,27 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -533,11 +873,27 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ReadyForQuery(x) {
@@ -488,7 +516,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
              ? retry(query, errorResponse)
              : errored(errorResponse)
        } else {
-@@ -551,6 +891,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -551,6 +907,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      result = new Result()
      connectTimer.cancel()
  
@@ -498,7 +526,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      if (initial) {
        if (target_session_attrs) {
          if (!backendParameters.in_hot_standby || !backendParameters.default_transaction_read_only)
-@@ -564,6 +907,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -564,6 +923,9 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          return fetchArrayTypes()
        }
  
@@ -508,7 +536,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
        initial && !initial.reserve && execute(initial)
        options.shared.retries = retries = 0
        initial = null
-@@ -605,6 +951,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -605,6 +967,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      if (result.command === 'BEGIN' && max !== 1 && !connection.reserved)
        return errored(Errors.generic('UNSAFE_TRANSACTION', 'Only use sql.begin, sql.reserved or max: 1'))
  
@@ -520,7 +548,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      if (query.options.simple)
        return BindComplete()
  
-@@ -810,11 +1161,19 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -810,11 +1177,19 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ErrorResponse(x) {
@@ -543,7 +571,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      }
    }
  
-@@ -855,6 +1214,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -855,6 +1230,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function CopyInResponse() {
@@ -564,7 +592,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
      stream = new Stream.Writable({
        autoDestroy: true,
        write(chunk, encoding, callback) {
-@@ -863,10 +1236,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -863,10 +1252,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        destroy(error, callback) {
          callback(error)
          socket.write(b().f().str(error + b.N).end())
@@ -577,7 +605,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..bd571f17090e4806ca859de58d37b6af
          final = callback
          stream = null
        }
-@@ -921,7 +1296,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -921,7 +1312,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* c8 ignore next 3 */
    function EmptyQueryResponse() {

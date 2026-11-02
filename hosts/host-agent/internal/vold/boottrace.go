@@ -110,6 +110,10 @@ const (
 	// traceGrowBlocks: a prefetch takes at most twice the blocks the last
 	// prefetch saw read, plus these.
 	traceGrowBlocks = 64
+	// traceRecentFirst bounds the recent blocks of a prefetch that has no
+	// feedback yet (the trace was never prefetched): 1 GiB. Once a prefetch
+	// has run, the recent blocks share its limit with the traced ones.
+	traceRecentFirst = 1024
 	// traceMaxSkip bounds the mounts a poor prefetch makes skip theirs.
 	traceMaxSkip = 16
 	// traceLocalKeep bounds the traces kept in the data dir.
@@ -179,8 +183,15 @@ func (d *bootTraceDoc) plan() []int64 {
 	}
 	recent := slices.Clone(d.Recent)
 	slices.Sort(recent)
+	// Recent blocks obey the same limit as the traced ones, so a prefetch
+	// whose blocks went unread shrinks them too; before any feedback they
+	// are held to traceRecentFirst.
+	rlimit := limit
+	if d.Fetched == 0 {
+		rlimit = min(limit, len(out)+traceRecentFirst)
+	}
 	for _, b := range recent {
-		if len(out) == traceMaxBlocks {
+		if len(out) >= rlimit {
 			break
 		}
 		if !in[b] {
@@ -513,14 +524,16 @@ func (m *Mount) endTrace() {
 	read := t.order
 	t.order, t.seen = nil, nil
 	var merged bootTraceDoc
-	if len(read) > 0 {
+	// A prefetch that ran but saw no read still records that it went unused.
+	record := len(read) > 0 || len(t.prefetched) > 0
+	if record {
 		merged = mergeTrace(read, t.inherited, t.prefetched, int64(len(m.ls.Load().base.Blocks)))
 		merged.Recent = t.inheritedRecent
 		t.cur.Store(&merged)
 		t.wg.Add(1)
 	}
 	t.mu.Unlock()
-	if len(read) == 0 {
+	if !record {
 		return
 	}
 	go func() {

@@ -678,10 +678,12 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     ]);
     if (authorize) args = { ...argsIn, ...authorize.decide(auth as any[]), authorize: undefined };
     subPath = args.subPath ?? '';
-    // A sole writer (a root disk, an exclusive mount) is never merged: its
-    // commit only moves the head forward, so foreign-only means nothing for it.
-    const sole = !!root && !!args.mountId && root.id === args.mountId;
-    foreignOnly = args.foreignOnly === true && !sole && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
+    // A root disk is never merged: its commit only moves the head forward, so
+    // foreign-only means nothing for it. A drive-mode root disk reported one
+    // (its own folders' times), and the side commit it made fenced every
+    // later commit. An exclusive mount's is refused below instead.
+    const rootDisk = !!root && root.mountPath === '/' && !!args.mountId && root.id === args.mountId;
+    foreignOnly = args.foreignOnly === true && !rootDisk && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
     foldersOnly = foreignOnly && args.foldersOnly === true;
     // A commit that carries removed copies has a change its image cannot show.
     unchanged = args.unchanged === true && removedCopiesOf(args.stats).length === 0;
@@ -708,11 +710,9 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // A sole writer's commit only ever moves the head forward: it is never a
     // side commit and never merged. A merge still queued from before the
     // writer was mounted (the create refuses that, so this is a race) would
-    // make one; the commit is refused and retried (5xx: vold keeps the writes
-    // and tries again), never queued. Its foreign-only flag is ignored above:
-    // a root disk of a drive-mode volume reported one (its own folders'
-    // times), and the side commit it made fenced every later commit.
-    if (root?.exclusive && busy) {
+    // make one, as would a foreign-only commit; the commit is refused and
+    // retried (5xx: vold keeps the writes and tries again), never queued.
+    if (root?.exclusive && (busy || (args.foreignOnly === true && !rootDisk))) {
       throw new VolConflict(503, 'merge_pending', 'this volume has one writer and a merge is still queued on it; the commit is retried', { retryable: true, retry_after: 5 });
     }
     if (args.requireActiveIntent && args.intentId) {
@@ -1532,8 +1532,13 @@ export async function onMergeCommandFailed(commandId: string, error: string | nu
   if (!jobs.length) return;
   const now = new Date();
   const msg = error ?? 'merge failed';
+  // A commit whose stored index.bin is not the one its row names fails every
+  // merge that reads it, whichever job is blamed (vol/indexRepair.ts). Once
+  // repaired, the jobs go back without charging one.
+  const { repairMismatchedIndexes } = await import('./indexRepair');
+  const failure = await repairMismatchedIndexes(error) ? { failedJobId: null, transient: true } : classifyMergeFailure(error, result);
   const plan = planMergeFailure(jobs.map((j) => ({ id: j.id, seq: Number(j.seq), attempts: Number(j.attempts), failures: Number(j.failures) })),
-    classifyMergeFailure(error, result), msg, now.getTime());
+    failure, msg, now.getTime());
   const volumeId = jobs[0]!.volumeId;
   for (const u of plan) {
     const set = u.state === 'failed'
@@ -1564,6 +1569,10 @@ export async function retryFailedMergeJob(jobId: string): Promise<'ok' | 'not_fo
   if (job0 && await exclusiveHolder(db, job0.volume_id)) return 'exclusive';
   // A side commit, base or given already purged or gone would only park it again.
   if (job0 && !job0.live) return 'purged';
+  // Parked on a commit whose stored index is not its recorded one: repaired
+  // first, or it would only park again (vol/indexRepair.ts).
+  const [parked] = await db.select({ error: volumeMergeJobs.error }).from(volumeMergeJobs).where(eq(volumeMergeJobs.id, jobId)).limit(1);
+  if (parked?.error) await (await import('./indexRepair')).repairMismatchedIndexes(parked.error);
   const rows = await db.update(volumeMergeJobs)
     .set({ state: 'pending', attempts: 0, failures: 0, notBefore: null, error: null, finishedAt: null, commandId: null })
     .where(and(eq(volumeMergeJobs.id, jobId), eq(volumeMergeJobs.state, 'failed'), isNull(volumeMergeJobs.supersededAt)))

@@ -1,0 +1,76 @@
+name: ptxp release cut
+
+# Every ptxp change that reached prod gets a release, even when the
+# promotion that carried it went red.
+#
+# promote-prod.yml cuts the release in its last step, only after its own
+# check of the prod deploy passed. When that deploy needed a rerun (a flaky
+# test elsewhere), the promotion stayed red, the step never ran, and a
+# re-dispatched promotion saw no ptxp change in its (empty) fast-forward:
+# #2492 reached prod on 2026-11-02 and no release followed, so no box got it.
+#
+# This looks at prod itself: when prod's head carries a ptxp change since the
+# newest ptxp tag and a deploy-cp run for that exact commit on prod concluded
+# success (a rerun counts), the commit is tagged ptxp-v<major.minor>.<build
+# number> and ptxp-release.yml is dispatched on the tag. It runs after every
+# deploy-cp run, every 15 minutes, and by hand. A tag that exists is never
+# cut again.
+
+on:
+  workflow_run:
+    workflows: [Deploy Control Plane]
+    types: [completed]
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch: {}
+
+concurrency:
+  group: ptxp-release-cut
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: prod
+      - name: Tag prod's head when it carries an unreleased, verified ptxp change
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTROLLER: ${{ vars.PLATINUM_CI_URL }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          head="$(git rev-parse HEAD)"
+          last="$(git tag -l 'ptxp-v*' --sort=-version:refname | head -n1)"
+          if [ -n "$last" ] && git diff --quiet "$last" "$head" -- ptxp skills/platinum-experience; then
+            echo "→ prod ${head:0:12} has no ptxp change since $last"
+            exit 0
+          fi
+          ok="$(gh run list -R "$GITHUB_REPOSITORY" --workflow deploy-cp.yml --branch prod --limit 30 \
+            --json headSha,conclusion --jq "[.[] | select(.headSha == \"$head\" and .conclusion == \"success\")] | length")"
+          if [ "${ok:-0}" = 0 ]; then
+            echo "→ prod ${head:0:12} is not verified yet (no successful deploy-cp run on prod for it)"
+            exit 0
+          fi
+          cargo="$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' ptxp/Cargo.toml)"
+          tag="ptxp-v${cargo%.*}.$(git rev-list --count "$head")"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "→ $tag exists already"
+            exit 0
+          fi
+          git tag "$tag" "$head"
+          git push origin "refs/tags/$tag"
+          # A GITHUB_TOKEN push starts no workflow: the release is dispatched
+          # (the Platinum CI controller polls tags itself).
+          if [ -z "$CONTROLLER" ]; then
+            gh workflow run ptxp-release.yml --ref "$tag" -f tag="$tag" -f publish=true
+          fi
+          echo "- ptxp release: \`$tag\` (${head:0:12}, since ${last:-none})" >> "$GITHUB_STEP_SUMMARY"

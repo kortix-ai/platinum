@@ -14,18 +14,18 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
-import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
+import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, retryFolderDerivation, syncSubimage } from './mounts';
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
 import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
-import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, verifyInlineMeta, type MetaKind } from './meta';
+import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, sha256Hex, verifyInlineMeta, type MetaKind } from './meta';
 import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
-import { clearSubCurrent, scheduleMountSync } from './driveSync';
+import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
 import { ChunkClaimBody, ChunkStoredBody, chunksStored, claimChunks } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
-import { volS3, commitDir, statObject } from './s3';
+import { volS3, commitDir, getObject, statObject } from './s3';
 
 // A host's head long-poll (up to 30 s) is woken in-process by notifyVol the
 // moment this CP moves the head; the backstop only covers a write another CP
@@ -546,6 +546,44 @@ export async function hostMetaFlushed(hostId: string, commitId: string): Promise
   } catch (e) { return fail(e); }
 }
 
+const LookupBody = z.object({ volumeId: z.string().min(1).max(64), mountId: z.string().max(64).optional(), verify: z.boolean().optional() });
+
+/**
+ * POST /vol/commits/:id/lookup: what the control plane recorded for a commit
+ * id ({ commit: ref }), or 404 commit_not_found. A host asks before a retry
+ * of a commit an earlier try (or an earlier process) may have landed writes
+ * the commit's index.bin, whose key is the commit's alone: a retry by another
+ * build indexes the same image into other bytes, and stored over the
+ * recorded index it failed every load of the commit (vold lookupLanded).
+ * Asked also before a late index is stored, and with verify for a base whose
+ * index no longer loads: the commit is repaired first (vol/indexRepair.ts),
+ * so a single writer's or a reopened mount's base heals without a merge.
+ */
+export async function hostLookupCommit(hostId: string, commitId: string, raw: unknown): Promise<HostReply> {
+  try {
+    const b = LookupBody.parse(raw);
+    const notFound: HostReply = { status: 404, body: { error: 'commit not found', code: 'commit_not_found' } };
+    const [[h], [v]] = await Promise.all([
+      db.select({ fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, hostId)).limit(1),
+      db.select({ fp: volumes.storageConfigFingerprint }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1),
+    ]);
+    if (!v) return notFound;
+    // A host on the volume's object store reads its files anyway; any other
+    // holds a mount of the volume, is its gateway, or wrote the commit.
+    if (!h || !v.fp || h.fp !== v.fp) {
+      const held = await authority(hostId, b.volumeId, b.mountId || null).catch(() => null);
+      if (!held && !(await commitAuthority(hostId, commitId)).ok) return deny('this host is not on the volume\'s object store');
+    }
+    let c = await commitById(commitId);
+    if (!c || c.volumeId !== b.volumeId) return notFound;
+    if (b.verify) {
+      const { repairIndexSha } = await import('./indexRepair');
+      if (['repaired', 'flushed'].includes(await repairIndexSha(c.id).catch(() => 'skipped'))) c = (await commitById(commitId)) ?? c;
+    }
+    return ok({ commit: { ...refOf(c), subPath: c.subPath ?? '' } });
+  } catch (e) { return fail(e); }
+}
+
 const IndexBody = z.object({
   volumeId: z.string().min(1).max(64), indexSha: sha,
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
@@ -580,10 +618,26 @@ export async function hostCommitIndexed(hostId: string, commitId: string, raw: u
     if (commit.indexSha != null) {
       return commit.indexSha === b.indexSha ? ok({ indexed: true }) : { status: 409, body: { error: 'the commit already has an index', code: 'index_settled' } };
     }
+    // The row takes only the sha of the index.bin the commit's directory
+    // holds: the key is the commit's alone, and another build's index of the
+    // same commit (a job resumed after a host roll, a second host's
+    // volume.index) may have been stored over the reported one. A row naming
+    // bytes that are not there failed every load of the commit for good.
+    const s3 = volS3();
+    if (s3) {
+      const stored = await getObject(s3, `${commitDir(s3.cfg, commit.orgId, commit.volumeId, commit.id)}index.bin`);
+      if (!stored || sha256Hex(stored) !== b.indexSha) {
+        return { status: 409, body: { error: 'the commit\'s stored index.bin is not the reported index', code: 'index_not_stored' } };
+      }
+    }
     const stats = { ...(commit.stats as Record<string, unknown> ?? {}), changed_paths: b.changedPaths, deleted_paths: b.deletedPaths, index_late: true };
     const [row] = await db.update(volumeCommits).set({ indexSha: b.indexSha, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats })
       .where(and(eq(volumeCommits.id, commitId), isNull(volumeCommits.indexSha))).returning();
-    if (!row) return ok({ indexed: true }); // a concurrent report took it
+    if (!row) {
+      // A concurrent report took the row: this one is answered by what it took.
+      const now = await commitById(commitId);
+      return now?.indexSha === b.indexSha ? ok({ indexed: true }) : { status: 409, body: { error: 'the commit already has an index', code: 'index_settled' } };
+    }
     // The head's usage follows its newest indexed commit.
     await db.update(volumes).set({ logicalBytes: b.logicalBytes, fileCount: b.fileCount })
       .where(and(eq(volumes.id, row.volumeId), eq(volumes.headCommitId, row.id)));
@@ -877,7 +931,7 @@ export async function hostMountWait(hostId: string, mountId: string, q: { commit
   }
 }
 
-export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string; settled?: string }): Promise<HostReply> {
+export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string; settled?: string; from?: string }): Promise<HostReply> {
   try {
     if (isReplicaId(mountId)) return await replicaMountHead(hostId, mountId, q);
     const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
@@ -932,7 +986,24 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, row.v.id)).limit(1);
     const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
     if (!vol || !head) return { status: 404, body: { error: 'volume has no head', code: 'volume_not_found' } };
-    if (row.m.subPath) {
+    let servedSeq = head.seq;
+    if (row.m.subPath && q.from && COMMIT_ID_RE.test(q.from) && vol.syncMode === 'drive') {
+      // A drive sync of a mount that shows `from` (a host that sends it
+      // takes an earlier head's image and a "deriving" answer): never held
+      // on the head's derivation (mounts.ts syncSubimage).
+      const got = await syncSubimage(vol, head, row.m.subPath, q.from, deadline - Date.now());
+      if (!got) {
+        out.deriving = true;
+        out.headCommitId = head.id;
+        return ok(out);
+      }
+      out.head = got.ref;
+      servedSeq = got.seq;
+      if (got.behind) {
+        out.behind = true;
+        out.headCommitId = head.id;
+      }
+    } else if (row.m.subPath) {
       const derived = await ensureSubimage(vol, head, row.m.subPath, Math.max(1_000, deadline - Date.now()));
       if (!derived) {
         // A merge-job wait asks for the job's outcome, not the head's files:
@@ -957,9 +1028,9 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
     // head's files, even when it stops part way and mounted_commit_id stays
     // put, so this is how far a removed copy of this mount may reach
     // (commits.ts givenRemovedCopies).
-    if (head.seq != null) {
-      await db.update(volumeMounts).set({ syncedHeadSeq: Number(head.seq) })
-        .where(and(eq(volumeMounts.id, mountId), sql`(${volumeMounts.syncedHeadSeq} IS NULL OR ${volumeMounts.syncedHeadSeq} < ${Number(head.seq)})`));
+    if (servedSeq != null) {
+      await db.update(volumeMounts).set({ syncedHeadSeq: Number(servedSeq) })
+        .where(and(eq(volumeMounts.id, mountId), sql`(${volumeMounts.syncedHeadSeq} IS NULL OR ${volumeMounts.syncedHeadSeq} < ${Number(servedSeq)})`));
     }
     return ok(out);
   } catch (e) { return fail(e); }
@@ -1272,8 +1343,16 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
       case 'volume.gateway.subimage':
         if (body.status === 'done' && r.imageSha && r.indexSha && p.volumeId && p.commit?.commitId) {
           await recordSubimage(p.volumeId, p.commit.commitId, p.subPath ?? '', r);
+          // A drive mount of the folder that synced to an earlier image, or
+          // was told its head is still being derived, catches up now.
+          if (p.subPath) await scheduleFolderSync(p.volumeId, p.subPath);
         } else if (p.volumeId) {
           notifyVol(`vol-sub:${p.volumeId}`);
+          // Failed: asked for again once, so a mount told it was being
+          // derived is not left to the minute reconcile.
+          if (body.status === 'failed' && p.subPath && r.code !== 'sub_path_too_large') {
+            await retryFolderDerivation(p.volumeId, p.subPath);
+          }
         }
         return;
       case 'volume.flush_l2':
