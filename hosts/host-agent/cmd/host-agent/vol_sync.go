@@ -971,6 +971,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 				if err := g.dirMeta(ctx, ch.Path, e); err != nil {
 					return nil, err
 				}
+				if a, ok := volSyncedFolder(ch.Path, e, local); ok {
+					adopt = append(adopt, a)
+				}
 				break
 			}
 			copied = append(copied, ch.Path) // made below, then adopted with the links
@@ -1981,6 +1984,21 @@ func (g volGuestFS) mkdir(ctx context.Context, p string, e *volimg.Entry) error 
 		return fmt.Errorf("guest mkdir %s: %s", p, r.Error)
 	}
 	return g.chown(ctx, p, e)
+}
+
+// volSyncedFolder is the record of a folder the guest already had that the
+// sync brought to head's version e (its mode and owner): head's version
+// now, by its inode. Without it, a record of the version a sync or the log
+// first made it as stayed, and a removal logged against that older version
+// (by a writer that never saw head's newer one) took the folder. It is the
+// drive log's rmdir guard's: a commit whose base holds the folder keeps it
+// as its own (volOwnSinceBase), so a commit of the files the sync wrote into
+// it still carries a version of its own.
+func volSyncedFolder(p string, e *volimg.Entry, local volLocal) (vold.AdoptEntry, bool) {
+	if local.ino == 0 || e.Type != volimg.TypeDir {
+		return vold.AdoptEntry{}, false
+	}
+	return vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Ino: local.ino, Dir: true}, true
 }
 
 // dirMeta gives an existing directory head's mode and owner, and leaves a
