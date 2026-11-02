@@ -71,6 +71,11 @@ type epoch struct {
 	// against the format 2 budget (composeKeep) so a retry does not spend it
 	// again.
 	l1Kept atomic.Int64
+	// tried: an earlier try of commitID may have run, in this process or in
+	// one before a restart or a host-agent upgrade (every recovered frozen
+	// epoch). Its next try looks the commit up before writing the commit's
+	// files (lookupLanded).
+	tried atomic.Bool
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {

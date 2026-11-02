@@ -65,6 +65,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/vol/mounts/:mountId/log': 'machine channel: drive change log appends',
   'hosts.ts:POST:/:id/vol/merges/complete': 'machine channel — merge hand-off; recorded as a merge commit in volume_commits',
   'hosts.ts:POST:/:id/vol/commits/:commitId/index': 'machine channel — a host reports the late file index of a commit accepted without one (ptxp-v2 P1); recorded as volume_commits.index_sha',
+  'hosts.ts:POST:/:id/vol/commits/:commitId/lookup': 'machine channel — a read: what was recorded for a commit id, asked before a retry writes the commit\'s files',
   'hosts.ts:POST:/:id/vol/commits/:commitId/meta-flushed': 'machine channel — a commit\'s inline metadata reached S3; recorded as volume_commits.meta_flushed',
   'hosts.ts:POST:/:id/vol/blocks/flushed': 'machine channel — fast-acked blocks reached S3; recorded by deleting their volume_pending_blocks rows',
   'hosts.ts:POST:/:id/vol/chunks/claim': 'machine channel — a format 2 commit asking the chunk catalog which of its chunks the org stores, per batch of chunks; recorded in volume_chunks',

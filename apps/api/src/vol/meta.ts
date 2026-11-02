@@ -112,6 +112,7 @@ export type MetaEntry = { kind: MetaKind; sha: string; body: Uint8Array };
 export class MetaRejected extends Error {}
 
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+export { sha256 as sha256Hex };
 const magicOf = (b: Uint8Array) => (b.length >= 4 ? new TextDecoder().decode(b.subarray(0, 4)) : '');
 
 /**
@@ -240,7 +241,11 @@ async function markMetaFlushed(c: CommitMetaRef): Promise<boolean> {
  * The host says it put a commit's inline metadata in S3. Trust is not needed:
  * every held object is stat'ed in S3 first, and only when all are there is
  * the commit marked flushed. A missing one answers false and the CP's own
- * flush (flushPendingMeta) takes over.
+ * flush (flushPendingMeta) takes over. index.bin is read and hashed, not
+ * stat'ed: its key is the commit's alone, and a retry of the commit by
+ * another build (vold handed over mid-commit) can have stored its own index
+ * of the same image there. Dropping the held copy then lost the recorded
+ * index for good; the CP's flush puts it back instead.
  */
 export async function hostReportedMetaFlushed(c: CommitMetaRef): Promise<boolean> {
   const s3 = volS3();
@@ -248,7 +253,9 @@ export async function hostReportedMetaFlushed(c: CommitMetaRef): Promise<boolean
   const rows = await db.select({ kind: volumeCommitMeta.kind, sha: volumeCommitMeta.sha }).from(volumeCommitMeta)
     .where(eq(volumeCommitMeta.commitId, c.id));
   const ref = { orgId: c.orgId, volumeId: c.volumeId, commitId: c.id };
-  const present = await Promise.all(rows.map((r) => statObject(s3, metaKey(s3, ref, r.kind as MetaKind, r.sha)).then((st) => !!st)));
+  const present = await Promise.all(rows.map((r) => r.kind === 'index'
+    ? getObject(s3, metaKey(s3, ref, 'index', r.sha)).then((b) => !!b && sha256(b) === r.sha)
+    : statObject(s3, metaKey(s3, ref, r.kind as MetaKind, r.sha)).then((st) => !!st)));
   if (present.some((p) => !p)) return false;
   return markMetaFlushed(c);
 }

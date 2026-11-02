@@ -402,19 +402,42 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 	if err := safely(func() error {
 		var berr error
 		idx, berr = d.cfg.Index.Build(ctx, IndexReq{Org: j.Org, VolumeID: j.VolumeID, CommitID: j.Ref.CommitID,
-			Base: base, Image: view, Dirty: dirty, Helper: d.cfg.Helper})
+			Base: base, Image: view, Dirty: dirty, Helper: d.cfg.Helper, NoUpload: true})
 		return berr
 	}); err != nil {
 		return fmt.Errorf("index: %w", err)
 	}
+	indexSha := sum(idx.Root).String()
+	// The commit's index.bin is named by the commit alone: one the control
+	// plane already took (this job's earlier process reported it, or another
+	// host's volume.index did) is never written over by these bytes, which a
+	// build of other folder vids or another base makes different.
+	if rec, err := d.indexedAlready(ctx, j); err != nil {
+		return err
+	} else if rec != nil {
+		if rec.IndexSha != indexSha {
+			log.Printf("[vold] late index %s of %s: already indexed as %s; this build's %s is dropped", j.Ref.CommitID, j.VolumeID, rec.IndexSha, indexSha)
+		}
+		d.finishIndexed(j, *rec)
+		return nil
+	}
 	if !idx.RootStored {
-		// Build stores index.bin unless asked not to (NoUpload): a builder
-		// that did not is a programming error, not a retry.
-		if err := d.cfg.Objects.PutCommitFile(ctx, j.Org, j.VolumeID, j.Ref.CommitID, "index.bin", idx.Root); err != nil {
+		objs := make([]MetaObject, 0, len(idx.Pages))
+		for _, p := range idx.Pages {
+			objs = append(objs, MetaObject{Kind: MetaIdx, Sha: sum(p).String(), Body: p})
+		}
+		idx.Pages = nil
+		if err := d.uploadMeta(ctx, j.Org, j.VolumeID, j.Ref.CommitID, objs); err != nil {
+			return fmt.Errorf("store index pages: %w", err)
+		}
+		// The root after its pages: the control plane takes the report only
+		// of the index.bin stored (hostCommitIndexed).
+		if err := putIndexObject(ctx, func(ctx context.Context) error {
+			return d.cfg.Objects.PutCommitFile(ctx, j.Org, j.VolumeID, j.Ref.CommitID, "index.bin", idx.Root)
+		}); err != nil {
 			return fmt.Errorf("store index.bin: %w", err)
 		}
 	}
-	indexSha := sum(idx.Root).String()
 	rep := IndexReport{VolumeID: j.VolumeID, IndexSha: indexSha, LogicalBytes: idx.LogicalBytes, FileCount: idx.FileCount,
 		ChangedPaths: idx.ChangedPaths, DeletedPaths: idx.DeletedPaths}
 	if err := d.reportIndex(ctx, cp, j, rep); err != nil {
@@ -422,11 +445,7 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 	}
 	ref := j.Ref
 	ref.IndexSha = indexSha
-	q := d.idxQ()
-	q.mu.Lock()
-	q.done[j.VolumeID] = ref
-	q.mu.Unlock()
-	d.noteIndexed(j.VolumeID, ref)
+	d.finishIndexed(j, ref)
 	kind := "delta"
 	if base.IndexSha == "" {
 		kind = "full"
@@ -435,6 +454,39 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 		j.Ref.CommitID, j.VolumeID, kind, base.CommitID, idx.FileCount, idx.ChangedPaths, idx.DeletedPaths,
 		time.Since(t0).Round(time.Millisecond), time.Since(j.QueuedAt).Round(time.Millisecond))
 	return nil
+}
+
+// finishIndexed records ref (j's commit with its index) as the newest
+// indexed commit of the volume, the base of the next job.
+func (d *Daemon) finishIndexed(j *indexJob, ref CommitRef) {
+	q := d.idxQ()
+	q.mu.Lock()
+	q.done[j.VolumeID] = ref
+	q.mu.Unlock()
+	d.noteIndexed(j.VolumeID, ref)
+}
+
+// indexedAlready is the commit's recorded ref when the control plane already
+// has an index for it, else nil. A control plane that cannot say (no lookup,
+// or a refusal) is nil too: the report decides as before.
+func (d *Daemon) indexedAlready(ctx context.Context, j *indexJob) (*CommitRef, error) {
+	lc, ok := d.cfg.CP.(CommitLookupCP)
+	if !ok {
+		return nil, nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ref, err := lc.LookupCommit(lctx, j.VolumeID, j.MountID, j.Ref.CommitID)
+	if err == nil {
+		if ref != nil && ref.IndexSha != "" {
+			return ref, nil
+		}
+		return nil, nil
+	}
+	if cpCannotLookUp(err) {
+		return nil, nil
+	}
+	return nil, fmt.Errorf("look up commit: %w", err)
 }
 
 // indexReportBudget bounds how long one job resends its report through a
