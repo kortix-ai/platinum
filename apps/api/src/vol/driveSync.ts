@@ -9,7 +9,11 @@
 //
 // A mount has at most one sync waiting: the host reads the newest head when
 // the sync runs, so a burst of commits costs one. A head that moves while a
-// sync runs queues the next. The reapers call reconcileDriveSync every minute
+// sync runs queues the next. A mount whose own commit still waits for its
+// merge is sent its sync when that merge lands, not on every head move
+// before it, and a head move that changed no file (the new head's index is
+// the old one's) sends none: the mounts that showed the old head are
+// recorded current at the new one. The reapers call reconcileDriveSync every minute
 // as the backstop for a missed trigger (a head moved by another control
 // plane, a failed sync, a host that just came back).
 //
