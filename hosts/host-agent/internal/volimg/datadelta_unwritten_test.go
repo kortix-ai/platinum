@@ -149,3 +149,33 @@ func TestDeltaCatchesAWriteIntoAnUnwrittenExtent(t *testing.T) {
 		})
 	}
 }
+
+// Data written into an unwritten extent whose leaf still marks it unwritten
+// (the data reached the disk, the conversion did not) leaves the file
+// reading as it did: it keeps its version, so no merge takes it for a
+// change.
+func TestDeltaKeepsAFileWhoseUnwrittenExtentStaysUnwritten(t *testing.T) {
+	r := newDeltaRig(t)
+	var leaf func() extentLeaf
+	r.commit("populate, fallocate a/pre", func(fs *Volfs) {
+		populate(r, fs)
+		leaf = mkprealloc(r, fs, "a/pre")
+	})
+	was, _, err := r.base.Lookup(r.ctx, "a/pre")
+	r.must(err)
+	starts := leaf().edit(nil)
+	r.raw = func() {
+		_, err := r.f.WriteAt(bytes.Repeat([]byte{'y'}, FSBlockSize), int64(starts[4]*FSBlockSize))
+		r.must(err)
+	}
+	r.commit("data into a/pre's unwritten extent, leaf and inode untouched", func(fs *Volfs) {})
+	st := r.stats[len(r.stats)-1]
+	if !st.DataWalk || st.DataOwners != 0 || st.DataUnowned != 0 {
+		t.Fatalf("%+v", st)
+	}
+	e, _, err := r.base.Lookup(r.ctx, "a/pre")
+	r.must(err)
+	if e.Vid != was.Vid {
+		t.Fatal("a/pre got a new version with nothing of it changed")
+	}
+}

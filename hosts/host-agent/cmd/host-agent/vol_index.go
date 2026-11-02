@@ -137,7 +137,7 @@ func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Dur
 	if st.DataBlocks > 0 {
 		// Data written in place under an inode that did not change: the
 		// base was read for the files that own it.
-		full += fmt.Sprintf(" data_blocks=%d data_walk=%t data_owners=%d data_time=%s", st.DataBlocks, st.DataWalk, st.DataOwners, st.DataTime.Round(time.Millisecond))
+		full += fmt.Sprintf(" data_blocks=%d data_walk=%t data_owners=%d data_unowned=%d data_time=%s", st.DataBlocks, st.DataWalk, st.DataOwners, st.DataUnowned, st.DataTime.Round(time.Millisecond))
 	}
 	log.Printf("[vold] index %s/%s: %s %s (candidates=%d full_rescan=%t%s rescanned_dirs=%d dirent_blocks=%d changed=%d deleted=%d) build %s err=%v",
 		r.VolumeID, r.CommitID, stage, diff.Round(time.Millisecond), st.CandidateInodes, st.FullRescan, volRescanWhy(st)+full, st.RescannedDirs, st.DirentBlocks,

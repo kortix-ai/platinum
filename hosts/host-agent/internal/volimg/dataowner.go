@@ -67,7 +67,13 @@ const (
 
 // blocks calls fn with each block range ino holds: data, extent tree nodes,
 // its xattr block. Nothing for a free inode.
-func (r *rawInodes) blocks(ino uint32, fn func(lo, hi uint64)) {
+func (r *rawInodes) blocks(ino uint32, fn func(lo, hi uint64)) { r.held(ino, true, fn) }
+
+// fileBlocks is blocks without the xattr block: one block can hold the
+// xattrs of many inodes, so it names none of them.
+func (r *rawInodes) fileBlocks(ino uint32, fn func(lo, hi uint64)) { r.held(ino, false, fn) }
+
+func (r *rawInodes) held(ino uint32, withACL bool, fn func(lo, hi uint64)) {
 	raw := r.inode(ino)
 	if raw == nil {
 		return
@@ -82,7 +88,7 @@ func (r *rawInodes) blocks(ino uint32, fn func(lo, hi uint64)) {
 	nblocks := le.Uint32(raw[28:])
 	var iblock [60]byte
 	copy(iblock[:], raw[40:100]) // raw is the cached block's: copied before a node read reuses it
-	if acl != 0 {
+	if acl != 0 && withACL {
 		fn(acl, acl+1)
 	}
 	switch {
@@ -220,29 +226,6 @@ func (r *rawInodes) unowned(maybe []uint64, inos []uint32) []uint64 {
 		if !held[i] {
 			out = append(out, b)
 		}
-	}
-	return out
-}
-
-// holders returns which of inos (sorted) hold a block of maybe (sorted),
-// reading them only until every block of maybe is held.
-func (r *rawInodes) holders(maybe []uint64, inos []uint32) map[uint32]bool {
-	out := map[uint32]bool{}
-	held := make([]bool, len(maybe))
-	left := len(maybe)
-	for _, ino := range inos {
-		if left == 0 {
-			break
-		}
-		r.blocks(ino, func(lo, hi uint64) {
-			for i := sort.Search(len(maybe), func(i int) bool { return maybe[i] >= lo }); i < len(maybe) && maybe[i] < hi; i++ {
-				out[ino] = true
-				if !held[i] {
-					held[i] = true
-					left--
-				}
-			}
-		})
 	}
 	return out
 }
