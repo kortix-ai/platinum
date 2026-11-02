@@ -1,9 +1,20 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volgw"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // A volume.logapply carrying its append's rows (VolCapability 13), in the
@@ -62,5 +73,90 @@ func TestVolLogApplyInlineOnlyFromTheCursor(t *testing.T) {
 	}
 	if _, _, ok := (volApplyTarget{From: 8}).inline(7); ok {
 		t.Error("a command without rows must read the log")
+	}
+}
+
+// A command's carried rows end at its Last, but the log may have moved on
+// while it sat pending: an append that found it pending queued nothing of
+// its own (any control plane, old or new, does). So a run that applied the
+// carried rows reads the log after them and takes what came since.
+func TestVolLogApplyReadsAfterCarriedRows(t *testing.T) {
+	const sbx, mount = "sbx_carried", "vm_carried"
+	prevRoot := dataRoot
+	dataRoot = t.TempDir()
+	t.Cleanup(func() { dataRoot = prevRoot })
+	gw, err := volgw.New(volgw.Config{Store: volimg.NewMemStore(), ScratchDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The log holds seq 3 past the command's rows (1..2).
+	var mu sync.Mutex
+	var reads []string
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/mounts/"+mount+"/log") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		mu.Lock()
+		reads = append(reads, r.URL.Query().Get("after"))
+		mu.Unlock()
+		page := volLogPage{Last: 3}
+		if r.URL.Query().Get("after") == "2" {
+			page.Entries = []volLogEntry{{Seq: 3, Path: "c", Op: "del", BaseVid: "V3", MountID: "vm_writer2"}}
+		}
+		_ = json.NewEncoder(w).Encode(page)
+	}))
+	t.Cleanup(cp.Close)
+	prevCP := cpURL
+	cpURL = cp.URL
+	t.Cleanup(func() { cpURL = prevCP })
+	// vold serves the mount as another sandbox's: every round applies
+	// nothing to a guest (skipped), so the test sees only what is read.
+	sock := filepath.Join(t.TempDir(), "vold.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/mounts/"+mount) {
+			mi := vold.MountInfo{MountPath: "/mnt/drive"}
+			mi.MountID, mi.SandboxID, mi.Generation = mount, "sbx_someone_else", 1
+			_ = json.NewEncoder(w).Encode(mi)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	volClientMu.Lock()
+	prevC := volClientV
+	volClientV = vold.NewClient(sock)
+	volClientMu.Unlock()
+	prevGW := volGW.Swap(gw)
+	t.Cleanup(func() {
+		volClientMu.Lock()
+		volClientV = prevC
+		volClientMu.Unlock()
+		volGW.Store(prevGW)
+		volLogMu.Lock()
+		delete(volLogCursors, mount)
+		delete(volLogPending, mount)
+		volLogMu.Unlock()
+		volLogFollowUp(mount, nil)
+	})
+	payload, _ := json.Marshal(map[string]any{"sandboxId": sbx, "mountId": mount, "from": 2, "prev": 1, "last": 2,
+		"entries": []volLogEntry{{Seq: 2, Path: "b", Op: "del", BaseVid: "V2", MountID: "vm_writer"}}})
+	res, msg, ok := handleVolCommand(context.Background(), hostCommand{ID: "cmd_carried", Op: "volume.logapply", Payload: payload})
+	if !ok || msg != "" {
+		t.Fatalf("volume.logapply = %v %q", res, msg)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(reads, []string{"2"}) {
+		t.Fatalf("log reads after = %v, want one read after the carried rows (2)", reads)
+	}
+	if r, _ := res.(map[string]any); r["cursor"] != int64(3) {
+		t.Fatalf("result = %v, want the cursor at 3 (past the carried rows' Last)", res)
 	}
 }

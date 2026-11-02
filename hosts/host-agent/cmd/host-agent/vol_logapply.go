@@ -163,9 +163,10 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		delete(volLogPending, p.MountID)
 		volLogMu.Unlock()
 		// The first round takes the rows the command carries, when they
-		// follow on from the cursor; every other round reads the log, so
-		// what was appended since (its command coalesced into this run, or
-		// stripped of its rows by the control plane) is never left out.
+		// follow on from the cursor, and the run then reads the log once
+		// more: a command can sit pending while later appends find it there
+		// and queue none of their own (any control plane does), so nothing
+		// says its rows are the last. Every other round reads the log.
 		var entries []volLogEntry
 		var last int64
 		var more bool
@@ -229,7 +230,7 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 		if last > volLogCursors[p.MountID] {
 			volLogCursors[p.MountID] = last
 		}
-		again := run.again || more || len(rest) > 0
+		again := run.again || more || len(rest) > 0 || inl
 		volLogMu.Unlock()
 		volLogCursorSave(p.MountID)
 		if errors.Is(err, errVolLogHoldBusy) {

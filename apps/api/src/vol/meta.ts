@@ -82,8 +82,8 @@ export const VOL_V_ASYNC_INDEX = 12;
 /**
  * Hosts from this vol_v on take a volume.logapply that carries its append's
  * rows (prev, last, entries: vol/driveLog.ts fanOutFresh). A run whose cursor
- * is at or past prev applies them without reading the log first; any other
- * run, and every later round, reads the log as before.
+ * is at or past prev applies them without reading the log first, and then
+ * reads it as before; any other run reads it first.
  */
 export const VOL_V_DRIVE_LOG_INLINE = 13;
 /**

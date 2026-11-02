@@ -572,6 +572,8 @@ export function forgetMountFacts(id?: string): void { if (id) mountFacts.delete(
 /** A volume.logapply carries its append's rows inline up to these bounds (else the receiver reads them). */
 export const LOG_APPLY_INLINE_MAX_ENTRIES = 256;
 export const LOG_APPLY_INLINE_MAX_BYTES = 256 << 10;
+/** One append's carried rows, summed over its receivers' commands, at most (the rest get plain commands). */
+export const LOG_APPLY_INLINE_TOTAL_MAX = 4 << 20;
 
 /**
  * One append in one round trip (vol/seqStream.ts sequenceFresh, for a
@@ -615,8 +617,8 @@ async function appendFresh(hostId: string, mountId: string, body: unknown, facts
   }));
   const vol = facts.volumeId;
   const served = sql`l.volume_id = ${vol} AND NOT l.contested`;
-  let q!: Promise<Array<{ ok: boolean; top: string | number; ex: Record<string, string | number> | null }>>;
-  let r: { ok: boolean; top: string | number; ex: Record<string, string | number> | null } | undefined;
+  let q!: Promise<Array<{ ok: boolean; top: string | number; ex: Record<string, string | number> | null; at: string | number }>>;
+  let r: { ok: boolean; top: string | number; ex: Record<string, string | number> | null; at: string | number } | undefined;
   try {
     await db.transaction(async (tx: Tx) => {
       // Neither is awaited here: COMMIT follows them on the connection at once.
@@ -676,8 +678,10 @@ async function appendFresh(hostId: string, mountId: string, body: unknown, facts
             FROM top, ok, neu n
            WHERE ok.ok
           RETURNING 1)
-        SELECT ok.ok, top.s AS top, (SELECT jsonb_object_agg(op_id, seq) FROM ex) AS ex, (SELECT count(*) FROM ins) AS n FROM ok, top
-      `) as Promise<Array<{ ok: boolean; top: string | number; ex: Record<string, string | number> | null }>>);
+        SELECT ok.ok, top.s AS top, (SELECT jsonb_object_agg(op_id, seq) FROM ex) AS ex, (SELECT count(*) FROM ins) AS n,
+               floor(extract(epoch FROM now()) * 1000)::bigint AS at
+          FROM ok, top
+      `) as Promise<Array<{ ok: boolean; top: string | number; ex: Record<string, string | number> | null; at: string | number }>>);
       q.catch(() => {});
     });
     [r] = await q;
@@ -701,7 +705,8 @@ async function appendFresh(hostId: string, mountId: string, body: unknown, facts
   }
   const last = Math.max(top, ...seqs);
   if (fresh.length) {
-    const at = Date.now();
+    // The rows' created_at (the transaction's now()), as a log read serves it.
+    const at = Number(r.at);
     const out = fresh.map(({ seq, entry: e }) => logEntryOut({
       seq, path: e.path, op: e.op, vid: e.vid, baseVid: e.baseVid, fileSize: e.size, mountId, createdAt: new Date(at),
       srcPath: e.srcPath ?? '', srcBaseVid: e.srcBaseVid ?? '', inlineMeta: e.inline ?? null,
@@ -721,21 +726,21 @@ const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 /**
  * fanOutLogApply for an append whose rows are [from, last] and all served
  * (appendFresh), in one statement: the same participants, a volume.logapply
- * for each that has none pending, and each host woken once it is in. One for
- * a host at VOL_V_DRIVE_LOG_INLINE carries the rows (prev, last, entries), and
- * the receiver's hand-over mark is recorded with it (hostReadDriveLog records
- * it before a read hands the rows over; here the command is what hands them).
- *
- * A pending one already carrying an earlier append's rows has them taken out
- * in the same statement, so its run reads the log and finds these too. Taking
- * them out waits for the row like the claim does: one claimed meanwhile is
- * left as it is, and a new command goes out after it. Never throws (falls
- * back to fanOutLogApply).
+ * for each that has none pending (as there), and each host woken once it is
+ * in. One for a host at VOL_V_DRIVE_LOG_INLINE carries the rows (prev, last,
+ * entries, as a log read serves them), up to LOG_APPLY_INLINE_TOTAL_MAX over
+ * all of them. The host applies those first and then reads the log as
+ * before: a command that sat pending while later appends skipped it does not
+ * hold their rows. The receiver's hand-over mark is that read's (it never
+ * runs ahead of what the host was handed). Never throws (falls back to
+ * fanOutLogApply).
  */
 export async function fanOutFresh(volumeId: string, orgId: string, writerMountId: string, from: number, last: number,
   entries: Array<Record<string, unknown>> | null): Promise<number> {
   try {
     const policy = policyFor('volume.logapply');
+    const carried = entries ? JSON.stringify(entries) : '[]';
+    const carriers = entries ? Math.floor(LOG_APPLY_INLINE_TOTAL_MAX / Math.max(1, carried.length)) : 0;
     const rows = await db.execute(sql`
       WITH tm AS (
         SELECT m.id, m.sandbox_id, m.host_id, h.vol_v, 0 AS epoch, NULL::bigint AS applied_seq, false AS replica
@@ -750,6 +755,10 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
            AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
            AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
            AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
+           AND NOT EXISTS (
+             SELECT 1 FROM host_commands c
+              WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'pending'
+                AND c.payload->>'mountId' = m.id)
          LIMIT 500),
       tr AS (
         SELECT r.id, NULL::text AS sandbox_id, r.host_id, h.vol_v, r.epoch, r.applied_seq, true AS replica
@@ -760,20 +769,13 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
            AND r.closed_at IS NULL AND r.state = 'open'
            AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
            AND h.vol_v >= ${VOL_V_REPLICA_SYNC}
+           AND NOT EXISTS (
+             SELECT 1 FROM host_commands c
+              WHERE c.host_id = r.host_id AND c.op = 'volume.logapply' AND c.status = 'pending'
+                AND c.payload->>'mountId' = r.id)
          LIMIT 200),
       t AS (SELECT x.*, row_number() OVER () AS n FROM (SELECT * FROM tm UNION ALL SELECT * FROM tr) x),
-      pend AS (
-        SELECT t.id AS tid, c.id AS cid, c.payload ? 'entries' AS inl
-          FROM t JOIN host_commands c ON c.op = 'volume.logapply' AND c.status = 'pending' AND c.payload->>'mountId' = t.id
-           AND CASE WHEN t.replica THEN c.host_id = t.host_id ELSE c.sandbox_id = t.sandbox_id END),
-      strip AS (
-        UPDATE host_commands c SET payload = c.payload - 'entries' - 'prev' - 'last'
-          FROM pend WHERE c.id = pend.cid AND pend.inl AND c.status = 'pending'
-        RETURNING pend.tid),
-      go AS (
-        SELECT t.*, (${entries !== null}::boolean AND t.vol_v >= ${VOL_V_DRIVE_LOG_INLINE}) AS inl FROM t
-         WHERE NOT EXISTS (SELECT 1 FROM pend WHERE pend.tid = t.id AND NOT pend.inl)
-           AND NOT EXISTS (SELECT 1 FROM strip WHERE strip.tid = t.id)),
+      go AS (SELECT t.*, t.vol_v >= ${VOL_V_DRIVE_LOG_INLINE} AND t.n <= ${carriers}::int AS inl FROM t),
       ins AS (
         INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
         SELECT 'cmd_' || ${ulid().slice(0, 24)} || substr(${CROCKFORD}, (go.n / 32)::int + 1, 1) || substr(${CROCKFORD}, (go.n % 32)::int + 1, 1),
@@ -782,21 +784,12 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
                     THEN jsonb_build_object('replicaId', go.id, 'mountId', go.id, 'epoch', go.epoch, 'from', ${from}::bigint)
                          || CASE WHEN coalesce(go.applied_seq, 0) > 0 THEN jsonb_build_object('cursor', go.applied_seq) ELSE '{}'::jsonb END
                     ELSE jsonb_build_object('sandboxId', go.sandbox_id, 'mountId', go.id, 'from', ${from}::bigint) END
-               || CASE WHEN go.inl THEN jsonb_build_object('prev', ${from - 1}::bigint, 'last', ${last}::bigint, 'entries', ${JSON.stringify(entries ?? [])}::jsonb)
+               || CASE WHEN go.inl THEN jsonb_build_object('prev', ${from - 1}::bigint, 'last', ${last}::bigint, 'entries', ${carried}::jsonb)
                        ELSE '{}'::jsonb END,
                'pending', ${policy.visibilityTimeoutS}::int, ${policy.maxAttempts}::int
           FROM go
-        RETURNING host_id),
-      mm AS (
-        UPDATE volume_mounts m SET drive_log_read_seq = ${last}::bigint FROM go
-         WHERE go.inl AND NOT go.replica AND m.id = go.id AND (m.drive_log_read_seq IS NULL OR m.drive_log_read_seq < ${last}::bigint)
-        RETURNING 1),
-      mr AS (
-        UPDATE volume_node_replicas r SET drive_log_read_seq = ${last}::bigint FROM go
-         WHERE go.inl AND go.replica AND r.id = go.id AND r.epoch = go.epoch AND r.closed_at IS NULL
-           AND (r.drive_log_read_seq IS NULL OR r.drive_log_read_seq < ${last}::bigint)
-        RETURNING 1)
-      SELECT host_id, (SELECT count(*) FROM mm) + (SELECT count(*) FROM mr) AS marks FROM ins
+        RETURNING host_id)
+      SELECT host_id FROM ins
     `) as Array<{ host_id: string }>;
     for (const h of new Set(rows.map((x) => x.host_id))) wakeHost(h);
     return rows.length;

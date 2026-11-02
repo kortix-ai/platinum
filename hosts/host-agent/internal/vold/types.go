@@ -160,7 +160,7 @@ const (
 // (rpoAlertS, backpressureS, backpressureBytes) and the heartbeat's volSave.
 // 13: a volume.logapply may carry its append's rows (prev, last, entries:
 // cmd/host-agent vol_logapply.go); a run whose cursor is at or past prev
-// applies them without reading the log first.
+// applies them before it reads the log (it still reads it after them).
 const VolCapability = 13
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability

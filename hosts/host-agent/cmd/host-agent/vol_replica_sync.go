@@ -64,7 +64,8 @@ type volApplyTarget struct {
 // inline is the command's own rows, for a run whose cursor is at or past
 // Prev and short of Last (else it reads the log: a gap, or a follow-up run
 // of a command whose rows were applied): those after the cursor, and where
-// the cursor goes.
+// the cursor goes. The run reads the log after them all the same
+// (volCmdLogApply).
 func (p volApplyTarget) inline(after int64) (entries []volLogEntry, last int64, ok bool) {
 	if len(p.Entries) == 0 || after < p.Prev || after >= p.Last {
 		return nil, after, false

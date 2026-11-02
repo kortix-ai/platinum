@@ -257,7 +257,7 @@ dbTest('one round trip beside full-path appends and stream hand-overs: one dense
   }
 }, 60_000);
 
-dbTest('the fan-out carries the rows to a receiver at vol_v 13 exactly as its read would serve them, with its mark; older hosts read', async () => {
+dbTest('the fan-out carries the rows to a receiver at vol_v 13 exactly as its read would serve them; older hosts read; no mark until a read', async () => {
   const { hostAppendDriveLog, hostReadDriveLog } = await import('./driveLog');
   const v = await volume();
   const w = await mount(v, hostA);
@@ -273,51 +273,76 @@ dbTest('the fan-out carries the rows to a receiver at vol_v 13 exactly as its re
       await Bun.sleep(20);
     }
   };
+  const marks = async () => Object.fromEntries((await pg`SELECT id, drive_log_read_seq::int AS s FROM volume_mounts WHERE id IN (${rb}, ${rc})
+                                                         UNION ALL SELECT id, drive_log_read_seq::int FROM volume_node_replicas WHERE id = ${rep}`).map((x: any) => [x.id, x.s]));
   const send = (salt: string, entries: any[]) => hostAppendDriveLog(hostA, w, { generation: 1, commit: unrecorded(salt), entries });
   expect((await send('1', [inline('x/a', 'one')])).status).toBe(200); // remembered
   await cmds();
   await pg`DELETE FROM host_commands WHERE payload->>'mountId' IN (${rb}, ${rc}, ${rep})`;
   const k = await oneTrips();
-  const r = await send('2', [inline('x/b', 'two'), { path: 'x/a', op: 'del', vid: '', baseVid: '', size: 0, baseUnknown: undefined }].map((e: any) => (e.op === 'del' ? { ...e, baseVid: 'V' } : e)));
+  const r = await send('2', [inline('x/b', 'two'), { path: 'x/a', op: 'del', vid: '', baseVid: 'V', size: 0 }]);
   expect([r.status, await oneTrips()]).toEqual([200, k + 1]);
   const cs = await cmds();
+  // Queued, not handed over: no mark moves until the host reads (a command
+  // that is reaped, failed or lost to a restart never hands anything).
+  await pg`DELETE FROM host_commands WHERE id IN ${pg(cs.map((c) => c.id))}`;
+  expect(await marks()).toEqual({ [rb]: null, [rc]: null, [rep]: null });
   const by = (m: string) => cs.find((c) => c.payload.mountId === m)!.payload;
   for (const m of [rb, rep]) {
     const p = by(m);
     expect([p.prev, p.last, p.from]).toEqual([1, 3, 2]);
     const read = await hostReadDriveLog(hostB, m, { after: String(p.prev) });
-    const strip = (es: any[]) => es.map(({ at, ...e }) => e);
-    expect(strip(p.entries)).toEqual(strip(read.body.entries as any[]));
+    expect(p.entries).toEqual(read.body.entries); // created_at included: the same clock
   }
   expect(by(rc).entries).toBeUndefined();
   expect(by(rc).from).toBe(2);
-  const marks = await pg`SELECT id, drive_log_read_seq::int AS s FROM volume_mounts WHERE id IN (${rb}, ${rc}) UNION ALL SELECT id, drive_log_read_seq::int FROM volume_node_replicas WHERE id = ${rep}`;
-  // rb and rep were just read above; rc was handed nothing yet.
-  expect(Object.fromEntries(marks.map((x: any) => [x.id, x.s]))).toEqual({ [rb]: 3, [rep]: 3, [rc]: null });
+  expect(await marks()).toEqual({ [rb]: 3, [rep]: 3, [rc]: null }); // the reads' marks
 }, 30_000);
 
-dbTest('a pending command loses an earlier append\'s rows to the next append (its run reads the log), and a claimed one gets a new command', async () => {
-  const { hostAppendDriveLog, fanOutFresh } = await import('./driveLog');
+dbTest('a command that sat pending while another writer\'s full-path append skipped it: the run\'s read after the carried rows finds that append', async () => {
+  const { hostAppendDriveLog, hostReadDriveLog, forgetMountFacts } = await import('./driveLog');
+  const v = await volume();
+  const a = await mount(v, hostA);
+  const b = await mount(v, hostA);
+  const c = await mount(v, hostB);
+  const mine = async () => pg`SELECT id, status, payload FROM host_commands WHERE op = 'volume.logapply' AND payload->>'mountId' = ${c} ORDER BY created_at, id` as Promise<any[]>;
+  const wait = async (n: number) => { const end = Date.now() + 5000; while ((await mine()).length < n && Date.now() < end) await Bun.sleep(20); };
+  expect((await hostAppendDriveLog(hostA, a, { generation: 1, commit: unrecorded('a0'), entries: [inline('a/0', '0')] })).status).toBe(200);
+  await wait(1);
+  await pg`DELETE FROM host_commands WHERE payload->>'mountId' = ${c}`;
+  // a's one-round-trip append: c gets a command carrying seq 2.
+  expect((await hostAppendDriveLog(hostA, a, { generation: 1, commit: unrecorded('a1'), entries: [inline('a/1', '1')] })).status).toBe(200);
+  await wait(1);
+  const [cmd] = await mine();
+  expect([cmd.payload.prev, cmd.payload.last]).toEqual([1, 2]);
+  // b's first append on a cold control plane (the full path) writes seq 3, finds c's command pending, and queues nothing.
+  forgetMountFacts(b);
+  expect((await hostAppendDriveLog(hostA, b, { generation: 1, commit: unrecorded('b1'), entries: [inline('b/1', '1')] })).body.seqs).toEqual([3]);
+  await Bun.sleep(300);
+  expect((await mine()).map((x) => x.id)).toEqual([cmd.id]);
+  // c's run, as the host runs it: the carried rows, then a read after them.
+  let cursor = cmd.payload.prev;
+  const applied: number[] = cmd.payload.entries.map((e: any) => e.seq);
+  cursor = cmd.payload.last;
+  const page = await hostReadDriveLog(hostB, c, { after: String(cursor) });
+  applied.push(...(page.body.entries as any[]).map((e) => e.seq));
+  expect([applied, page.body.last]).toEqual([[2, 3], 3]);
+  // A claimed command does not suppress the next one, which carries its own rows.
+  await pg`UPDATE host_commands SET status = 'in_progress' WHERE id = ${cmd.id}`;
+  expect((await hostAppendDriveLog(hostA, a, { generation: 1, commit: unrecorded('a2'), entries: [inline('a/2', '2')] })).status).toBe(200);
+  await wait(2);
+  expect((await mine()).map((x) => [x.status, x.payload.prev, x.payload.last])).toEqual([['in_progress', 1, 2], ['pending', 3, 4]]);
+}, 30_000);
+
+dbTest('the carried rows over all of an append\'s commands stay under the total: past it, receivers get plain commands', async () => {
+  const { fanOutFresh, LOG_APPLY_INLINE_TOTAL_MAX } = await import('./driveLog');
   const v = await volume();
   const w = await mount(v, hostA);
-  const rb = await mount(v, hostB);
-  const mine = async () => pg`SELECT id, status, payload FROM host_commands WHERE op = 'volume.logapply' AND payload->>'mountId' = ${rb} ORDER BY created_at, id` as Promise<any[]>;
-  expect((await hostAppendDriveLog(hostA, w, { generation: 1, commit: unrecorded('p0'), entries: [inline('p/0', '0')] })).status).toBe(200);
-  await Bun.sleep(300);
-  await pg`DELETE FROM host_commands WHERE payload->>'mountId' = ${rb}`;
-  const e = (seq: number) => [{ seq, path: `p/${seq}`, op: 'put' }];
-  await fanOutFresh(v, orgId, w, 2, 2, e(2));
-  expect((await mine()).map((c) => [c.status, c.payload.last, c.payload.entries?.length])).toEqual([['pending', 2, 1]]);
-  // Still pending: the rows come out of it, and no second command goes in.
-  await fanOutFresh(v, orgId, w, 3, 3, e(3));
-  expect((await mine()).map((c) => [c.status, c.payload.from, c.payload.last, c.payload.entries])).toEqual([['pending', 2, undefined, undefined]]);
-  // A plain pending one stays as it is.
-  await fanOutFresh(v, orgId, w, 4, 4, e(4));
-  expect((await mine()).length).toBe(1);
-  // Claimed: the next append gets a command of its own, with its rows.
-  await pg`UPDATE host_commands SET status = 'in_progress' WHERE payload->>'mountId' = ${rb}`;
-  await fanOutFresh(v, orgId, w, 5, 5, e(5));
-  expect((await mine()).map((c) => [c.status, c.payload.prev, c.payload.last])).toEqual([['in_progress', undefined, undefined], ['pending', 4, 5]]);
+  const rs = [await mount(v, hostB), await mount(v, hostB), await mount(v, hostB)];
+  const big = Array.from({ length: 1 }, () => ({ seq: 1, path: 'big', data: 'x'.repeat(Math.ceil(LOG_APPLY_INLINE_TOTAL_MAX / 2.5)) }));
+  await fanOutFresh(v, orgId, w, 1, 1, big);
+  const cs = await pg`SELECT payload ? 'entries' AS inl FROM host_commands WHERE op = 'volume.logapply' AND payload->>'mountId' IN ${pg(rs)}`;
+  expect(cs.map((c: any) => c.inl).sort()).toEqual([false, true, true]);
 }, 30_000);
 
 dbTest('the guarded statement runs behind the lock: a row another writer commits while it waits races it', async () => {
