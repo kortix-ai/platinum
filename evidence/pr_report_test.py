@@ -139,6 +139,25 @@ class RenderTests(unittest.TestCase):
         self.assertIn("  bar [30000, 0]\n  line [1585, 16]", md)
         self.assertNotIn("HTTP status (bars", md)                          # a status is not an amount
 
+    def test_one_metric_per_unit_draws_after_as_a_percentage_of_before(self):
+        d = {"feature": "db-hedge-silent-connection", "metrics": [
+            {"name": "reads answered in the silent phase", "unit": "requests", "before": 9320, "after": 33842},
+            {"name": "clients hung", "unit": "clients", "before": 16, "after": 0},
+            {"name": "p50 with no fault", "unit": "ms", "before": 14, "after": 14},
+            {"name": "prod slow GETs", "unit": "requests", "before": 96, "after": None},   # no after: left out
+            {"name": "was zero", "unit": "errors", "before": 0, "after": 3},              # no ratio from 0: left out
+        ]}
+        c = pr_report.effect_chart(d)
+        self.assertIn('title "Effect: db-hedge-silent-connection, after as % of before (line 100 %)"', c)
+        self.assertIn('x-axis ["reads answered in the…", "clients hung", "p50 with no fault"]', c)
+        self.assertIn("  bar [363.1, 0.0, 100.0]\n  line [100, 100, 100]", c)
+
+    def test_a_huge_ratio_is_capped_and_says_so(self):
+        d = {"metrics": [{"name": "a", "unit": "x", "before": 1, "after": 50}, {"name": "b", "unit": "y", "before": 10, "after": 5}]}
+        c = pr_report.effect_chart(d)
+        self.assertIn("bars capped at 400 %", c)
+        self.assertIn("  bar [400, 50.0]", c)
+
     def test_no_before_and_after_pair_no_effect_panel(self):
         self.assertEqual(pr_report.effect_chart(DOC), "")                  # only a before
         only_status = dict(DOC, metrics=[{"name": "s", "unit": "HTTP status", "before": 503, "after": 200}])
