@@ -224,6 +224,40 @@ class GitHub:
         return c["html_url"], "created"
 
 
+# ── charts ────────────────────────────────────────────────────────────────────
+# The Benchmaxxer's own look (verify/giga/pr_benchmark_github.py mermaid_xy_chart): GitHub draws
+# a mermaid xychart inline, so a report needs no image host. Bars are the candidate, a line the
+# reference.
+def _chart_theme(colors):
+    axis = {k: v for k, v in (("xAxisLabelColor", "#cccccc"), ("xAxisTitleColor", "#cccccc"), ("xAxisTickColor", "#707070"),
+                              ("xAxisLineColor", "#707070"), ("yAxisLabelColor", "#cccccc"), ("yAxisTitleColor", "#cccccc"),
+                              ("yAxisTickColor", "#707070"), ("yAxisLineColor", "#707070"))}
+    return {"theme": "base", "themeVariables": {"background": "#080808", "primaryTextColor": "#e8e8e8", "fontFamily": "monospace",
+            "fontSize": "13px", "xyChart": {"backgroundColor": "#080808", "titleColor": "#e8e8e8", **axis, "plotColorPalette": colors}},
+            "xyChart": {"width": 640, "height": 280, "showTitle": True}}
+
+
+def chart(title, labels, bars, line=None, y="", colors="#f4a261, #af8de8"):
+    """A mermaid xychart block, or '' when there is nothing to draw."""
+    vals = [v for v in list(bars) + list(line or []) if isinstance(v, (int, float))]
+    if not labels or not vals:
+        return ""
+    clean = lambda t: str(t).replace('"', "'")
+    num = lambda v: str(round(v, 2) if isinstance(v, float) else v) if isinstance(v, (int, float)) else "0"
+    top = max(vals) * 1.15 or 1
+    out = ["```mermaid", "%%{init: " + json.dumps(_chart_theme(colors), separators=(",", ":")) + "}%%", "xychart-beta",
+           f'  title "{clean(title)}"', "  x-axis [" + ", ".join('"' + clean(l) + '"' for l in labels) + "]",
+           f'  y-axis "{clean(y)}" 0 --> {num(round(top, 1))}', "  bar [" + ", ".join(num(v) for v in bars) + "]"]
+    if line:
+        out.append("  line [" + ", ".join(num(v) for v in line) + "]")
+    out.append("```")
+    return "\n".join(out)
+
+
+def _short(job_name):
+    return re.sub(r"^go \(hosts/(.*)\)$", r"go \1", job_name)
+
+
 # ── report ────────────────────────────────────────────────────────────────────
 ICON = {"success": "✅", "failure": "❌", "cancelled": "⚠️", "skipped": "⏭️", "timed_out": "❌", None: "⏳"}
 
@@ -315,6 +349,20 @@ def render(pr, run, jobs, evidence, generated=None):
         if probs:
             L += ["**Evidence problems** (`python3 evidence/check.py --pr {} --git`):".format(pr["number"]), ""]
             L += [f"- {_cell(x, 220)}" for x in probs[:10]] + [""]
+    # The panel: what ran, drawn like the Benchmaxxer's.
+    counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
+    charts = [chart(f"Tests each CI job ran: {_n(tt['pass'])} pass, {_n(tt['fail'])} fail", [_short(j["name"]) for j in counted],
+                    [(j["tests"] or {}).get("pass", 0) for j in counted], y="tests")]
+    for g in gates:
+        tiers = (g.get("tests") or {}).get("tiers") or {}
+        charts.append(chart(f"Pre-prod gate: {_n((g.get('tests') or {}).get('pass'))}/{_n((g.get('tests') or {}).get('total'))} dynamic tests by tier (line = checks)",
+                            list(tiers), [v.get("pass", 0) for v in tiers.values()], [v.get("checks", 0) for v in tiers.values()], y="checks"))
+        lat = g.get("latency_p50_ms") or {}
+        charts.append(chart("Pre-prod gate latency p50 (bars = candidate, line = reference)", list(lat),
+                            [r.get("candidate") or 0 for r in lat.values()], [r.get("reference") or 0 for r in lat.values()], y="ms"))
+    charts = [c for c in charts if c]
+    if charts:
+        L += ["### Panel", ""] + [x for c in charts for x in (c, "")]
     # CI jobs.
     L += [f"<details><summary><b>CI jobs</b>: {s['ok']}/{s['ran']} pass · {_n(tt['pass'])} tests</summary>", "",
           "| Job | Result | Tests | Time |", "|---|---|---|---:|"]

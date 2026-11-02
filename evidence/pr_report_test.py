@@ -89,6 +89,20 @@ class RenderTests(unittest.TestCase):
         self.assertIn("without the change: _500 instead of 503_", md)
         self.assertIn("journalctl \\| grep x\\|y", md)  # a pipe in a cell is escaped, the table holds
 
+    def test_the_panel_draws_jobs_tiers_and_latency_like_the_benchmaxxer(self):
+        md = self.render([job("api-unit", tests={"pass": 5927, "fail": 0, "skip": 27, "notes": []}), job("go (hosts/host-agent)", tests={"pass": 4072, "fail": 0, "skip": 115, "notes": []})])
+        self.assertEqual(md.count("```mermaid"), 3)                        # jobs, gate tiers, gate latency
+        self.assertIn('x-axis ["api-unit", "go host-agent"]', md)          # most tests first, short names
+        self.assertIn("  bar [5927, 4072]", md)
+        self.assertIn('title "Pre-prod gate latency p50 (bars = candidate, line = reference)"', md)
+        self.assertIn("  bar [115]\n  line [113]", md)
+        self.assertIn('"plotColorPalette":"#f4a261, #af8de8"', md)          # the Benchmaxxer theme
+
+    def test_no_numbers_no_chart(self):
+        self.assertEqual(pr_report.chart("t", [], []), "")
+        self.assertEqual(pr_report.chart("t", ["a"], [None]), "")
+        self.assertIn("title \"say 'hi'\"", pr_report.chart('say "hi"', ["a"], [1]))   # a quote cannot break the block
+
     def test_a_failing_job_fails_the_report(self):
         md = self.render([job("api-int", "failure", tests={"pass": 9, "fail": 1, "skip": 0, "notes": []}), job("edge")])
         self.assertIn("## ❌ PR report · 1 CI job(s) failing", md)
