@@ -357,14 +357,15 @@ const UNRESOLVED_JOB = sql.raw(`(u.state IN ('pending','running') OR (u.state = 
  * "Looks alive" is not proof of dead. A mount stuck on a frozen commit
  * retries its id for weeks, and a submit does not need an active intent, so
  * the rows alone can lie. Three more guards hold the files:
- *  - beginIntent opens a non-landed commit's intent again on every begin, so
- *    a live retry shows as active;
  *  - a commit with any file written in the last COMMIT_FILES_QUIET_DAYS is
  *    skipped (a retrying try re-puts image.json each time), checked per
  *    object with a HEAD;
  *  - the files are moved to a dated trash (commitTrashKey), not deleted, and
  *    purged COMMIT_TRASH_DAYS later (purgeCommitTrash), which puts back what
- *    a landed row names by then.
+ *    a landed row names by then;
+ *  - a host submit whose image.json or index.bin is missing is refused,
+ *    retryable (hostApi.ts missingCommitFiles), so a try that outlived all
+ *    of the above puts them again instead of landing without them.
  *
  * Only the commit's own keys: map segments, index pages, blocks, recipes and
  * packs are content-addressed, may be shared, and are the block sweep's.

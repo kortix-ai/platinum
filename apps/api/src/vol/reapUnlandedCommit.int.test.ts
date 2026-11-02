@@ -8,8 +8,8 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { cleanupOrg, makeOrg } from '../test/factories';
-import { newCommitId, newVolumeId, newIntentId } from './paths';
+import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
+import { newCommitId, newVolumeId, newIntentId, newMountId } from './paths';
 
 const H = 3_600_000;
 const store = new Map<string, { body: Uint8Array; mtime: number }>();
@@ -59,6 +59,7 @@ const ACTOR = 'reap-unlanded-int-test';
 const CFG_KEYS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
 let snapshot: any[] = [];
 const orgs: string[] = [];
+const hosts: string[] = [];
 const DAY = 86_400_000;
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const FILES = ['image.json', 'index.bin', 'boottrace.bin'];
@@ -75,6 +76,9 @@ afterAll(async () => {
   server.stop(true);
   if (!DB_READY) return pg.end();
   for (const org of orgs) {
+    await pg`DELETE FROM volume_merge_jobs WHERE volume_id IN (SELECT id FROM volumes WHERE org_id = ${org})`;
+    await pg`DELETE FROM volume_commit_meta WHERE volume_id IN (SELECT id FROM volumes WHERE org_id = ${org})`.catch(() => {});
+    await pg`DELETE FROM volume_mounts WHERE org_id = ${org}`;
     await pg`DELETE FROM volume_commit_intents WHERE org_id = ${org}`;
     await pg`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`.catch(() => {});
     await pg`UPDATE volumes SET head_commit_id = NULL WHERE org_id = ${org}`;
@@ -82,6 +86,7 @@ afterAll(async () => {
     await pg`DELETE FROM volumes WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
   }
+  for (const h of hosts) await pg`DELETE FROM hosts WHERE id = ${h}`.catch(() => {});
   await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}`;
   for (const r of snapshot) {
     await pg`INSERT INTO app_config (key, value, updated_by, updated_at) VALUES (${r.key}, ${pg.json(r.value)}, ${r.updated_by}, ${r.updated_at}::timestamptz)`;
@@ -109,10 +114,9 @@ dbTest('retention: an unlanded commit past its end of life has its own files mov
     VALUES (${newIntentId()}, ${vol}, ${orgId}, 'host_x', ${c}, ${state}, ${new Date(Date.now() + 3600_000)},
             ${finishedDaysAgo === null ? null : new Date(Date.now() - finishedDaysAgo * DAY)})`;
 
-  const [dead, deadTwice, landed, active, recent, retried, young, stuck] = Array.from({ length: 8 }, () => newCommitId());
+  const [dead, deadTwice, landed, active, recent, retried, young] = Array.from({ length: 7 }, () => newCommitId());
   for (const c of [dead, deadTwice, landed, active, recent, retried]) seed(c);
   seed(young, 1); // a try re-put it yesterday
-  seed(stuck, 40);
   await intent(dead, 'released', 45);
   await intent(deadTwice, 'expired', 60);
   await intent(deadTwice, 'released', 40);
@@ -122,18 +126,9 @@ dbTest('retention: an unlanded commit past its end of life has its own files mov
   await intent(retried, 'released', 45);
   await intent(retried, 'expired', 2);
   await intent(young, 'expired', 45);
-  await intent(stuck, 'expired', 45);
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, parent_id, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at)
            VALUES (${landed}, ${vol}, ${orgId}, 1, NULL, true, 'fast', 'system', ${sha('img')}, ${sha('idx')}, 1073741824, true, ${at})`;
   await pg`UPDATE volumes SET head_commit_id = ${landed} WHERE id = ${vol}`;
-
-  // The mount stuck on `stuck` begins its commit again, as its retry does:
-  // the intent is open again before the reaper looks.
-  const { beginIntent } = await import('./commits');
-  await beginIntent({ volumeId: vol, orgId, hostId: 'host_x', commitId: stuck });
-  const [reopened] = await pg`SELECT state, finished_at FROM volume_commit_intents WHERE commit_id = ${stuck}`;
-  expect(reopened!.state).toBe('active');
-  expect(reopened!.finished_at).toBeNull();
 
   // Old trash: one entry of a commit that never landed, one of a commit that landed since.
   const lateLanded = newCommitId();
@@ -155,12 +150,12 @@ dbTest('retention: an unlanded commit past its end of life has its own files mov
     expect(has(c)).toEqual([false, false, false]);
     for (const f of FILES) expect(new TextDecoder().decode(store.get(trash(today, c, f))!.body)).toBe(`${c}/${f}`);
   }
-  // Untouched: landed, active, recent, re-begun, young files, the reopened stuck retry.
-  for (const c of [landed, active, recent, retried, young, stuck]) expect(has(c)).toEqual([true, true, true]);
-  for (const c of [landed, active, recent, retried, young, stuck]) for (const f of FILES) expect(store.has(trash(today, c, f))).toBe(false);
+  // Untouched: landed, active, recent, re-begun, files re-put lately (a live retry).
+  for (const c of [landed, active, recent, retried, young]) expect(has(c)).toEqual([true, true, true]);
+  for (const c of [landed, active, recent, retried, young]) for (const f of FILES) expect(store.has(trash(today, c, f))).toBe(false);
   for (const k of shared) expect(store.has(k)).toBe(true);
   const left = (await pg`SELECT commit_id FROM volume_commit_intents WHERE org_id = ${orgId}` as any[]).map((r) => r.commit_id);
-  expect(left.sort()).toEqual([active, recent, retried, retried, young, stuck].sort());
+  expect(left.sort()).toEqual([active, recent, retried, retried, young].sort());
   // Old trash: purged for a commit that never landed, put back for one that did; a young entry stays.
   expect(store.has(trash(daysAgoDay(9), gone, 'image.json'))).toBe(false);
   expect(store.has(trash(daysAgoDay(9), lateLanded, 'image.json'))).toBe(false);
@@ -169,5 +164,92 @@ dbTest('retention: an unlanded commit past its end of life has its own files mov
 
   // A second pass changes nothing more.
   await runRetention(Date.now(), (async () => 0) as any);
-  for (const c of [landed, active, recent, retried, young, stuck]) expect(has(c)).toEqual([true, true, true]);
+  for (const c of [landed, active, recent, retried, young]) expect(has(c)).toEqual([true, true, true]);
+}, 60_000);
+
+const hash = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
+const FP = 'f'.repeat(64);
+
+/** A volume whose head is one commit, with a mount on a ready host. */
+async function mountedVolume() {
+  const orgId = await makeOrg(pg);
+  orgs.push(orgId);
+  const hostId = await makeHost(pg, { state: 'ready' });
+  hosts.push(hostId);
+  await pg`UPDATE hosts SET vol_v = 2, vol_config_fingerprint = ${FP} WHERE id = ${hostId}`;
+  const id = newVolumeId(), head = newCommitId(), mount = newMountId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, durable_seq)
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 1)`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${head}, ${id}, ${orgId}, 1, true, 'init', 'system', ${hash('i0')}, ${hash('x0')}, 1073741824, true)`;
+  await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${mount}, ${id}, ${orgId}, ${'sbx_' + mount.slice(3)}, ${hostId}, '/data', 1, ${head}, ${head}, 'mounted')`;
+  return { orgId, hostId, id, head, mount };
+}
+
+dbTest('a submit without inline metadata is refused, retryable, until its image.json and index.bin are in storage', async () => {
+  const { hostSubmitCommit } = await import('./hostApi');
+  const v = await mountedVolume();
+  const c = newCommitId();
+  const image = new TextEncoder().encode('{"v":1,"c":"a"}'), index = new TextEncoder().encode('index-a');
+  const dir = `it/vol/${v.orgId}/${v.id}/commits/${c}/`;
+  const body = { volumeId: v.id, mountId: v.mount, commitId: c, baseCommitId: v.head, imageSha: hash(image), indexSha: hash(index), sizeBytes: 1073741824 };
+  const rows = async () => (await pg`SELECT count(*)::int AS n FROM volume_commits WHERE id = ${c}`)[0]!.n;
+
+  // Neither file is there.
+  let r = await hostSubmitCommit(v.hostId, body);
+  expect(r.status).toBe(503);
+  expect(r.body.code).toBe('commit_files_missing');
+  expect(r.body.retryable).toBe(true);
+  expect(await rows()).toBe(0);
+  // image.json only: index.bin is named missing.
+  store.set(`${dir}image.json`, { body: image, mtime: Date.now() });
+  r = await hostSubmitCommit(v.hostId, body);
+  expect(r.status).toBe(503);
+  expect(r.body.error).toContain('index.bin');
+  expect(await rows()).toBe(0);
+  // Both there: it lands.
+  store.set(`${dir}index.bin`, { body: index, mtime: Date.now() });
+  r = await hostSubmitCommit(v.hostId, body);
+  expect(r.status).toBe(200);
+  expect(r.body.outcome).toBe('fast');
+  expect(await rows()).toBe(1);
+}, 60_000);
+
+dbTest('a commit whose files the reaper moved to trash is refused, lands nothing, and lands whole once the host puts them again', async () => {
+  const { hostSubmitCommit } = await import('./hostApi');
+  const { runRetention } = await import('./gc');
+  const v = await mountedVolume();
+  const c = newCommitId();
+  const image = new TextEncoder().encode('{"v":1,"c":"stuck"}'), index = new TextEncoder().encode('index-stuck');
+  const dir = `it/vol/${v.orgId}/${v.id}/commits/${c}/`;
+  const old = Date.now() - 40 * DAY;
+  store.set(`${dir}image.json`, { body: image, mtime: old });
+  store.set(`${dir}index.bin`, { body: index, mtime: old });
+  // A try that stopped long ago: its intent lapsed 45 days back, and no file was touched since.
+  await pg`INSERT INTO volume_commit_intents (id, volume_id, org_id, host_id, commit_id, state, lease_expires_at, finished_at)
+           VALUES (${newIntentId()}, ${v.id}, ${v.orgId}, ${v.hostId}, ${c}, 'expired', ${new Date(Date.now() - 45 * DAY)}, ${new Date(Date.now() - 45 * DAY)})`;
+  await runRetention(Date.now(), (async () => 0) as any);
+  expect(store.has(`${dir}image.json`) || store.has(`${dir}index.bin`)).toBe(false);
+
+  // The retry, still holding the commit, submits it.
+  const body = { volumeId: v.id, mountId: v.mount, commitId: c, baseCommitId: v.head, imageSha: hash(image), indexSha: hash(index), sizeBytes: 1073741824 };
+  let r = await hostSubmitCommit(v.hostId, body);
+  expect(r.status).toBe(503);
+  expect(r.body.code).toBe('commit_files_missing');
+  expect((await pg`SELECT count(*)::int AS n FROM volume_commits WHERE id = ${c}`)[0]!.n).toBe(0);
+  expect((await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`)[0]!.head_commit_id).toBe(v.head);
+
+  // It puts them again and submits again.
+  store.set(`${dir}image.json`, { body: image, mtime: Date.now() });
+  store.set(`${dir}index.bin`, { body: index, mtime: Date.now() });
+  r = await hostSubmitCommit(v.hostId, body);
+  expect(r.status).toBe(200);
+  expect((await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`)[0]!.head_commit_id).toBe(c);
+  expect(new TextDecoder().decode(store.get(`${dir}image.json`)!.body)).toBe('{"v":1,"c":"stuck"}');
+  expect(new TextDecoder().decode(store.get(`${dir}index.bin`)!.body)).toBe('index-stuck');
+  // A later pass leaves a landed commit's files alone.
+  await runRetention(Date.now(), (async () => 0) as any);
+  expect(store.has(`${dir}image.json`) && store.has(`${dir}index.bin`)).toBe(true);
 }, 60_000);

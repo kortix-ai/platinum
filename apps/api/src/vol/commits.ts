@@ -6,7 +6,7 @@
 // so every writer — a mount commit from vold, a gateway mutation, a merge, a
 // restore — is serialized per volume by Postgres and nothing else.
 
-import { and, asc, eq, inArray, isNull, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeNodeReplicas } from '../db/schema';
 import { cfgNumber, K } from '../config';
@@ -77,21 +77,6 @@ export async function beginIntent(args: {
     if (existing.state === 'active') {
       await ex.update(volumeCommitIntents).set({ leaseExpiresAt }).where(eq(volumeCommitIntents.id, existing.id));
       return { intentId: existing.id, leaseExpiresAt };
-    }
-    // A host begins this commit id again: a try is live (a stuck mount retries
-    // its frozen commit for weeks, long after the lease lapsed). While the
-    // commit has not landed the intent is opened again, with a fresh start so
-    // the org's block sweep bound (the oldest active intent) is not held at
-    // the first try's day, and the row no longer looks finished to the reaper
-    // of an unlanded commit's files (gc.ts dropUnlandedCommitFiles). Upload
-    // plans end for good: their id is never begun twice.
-    if (!existing.uploadId) {
-      const [landed] = await ex.select({ id: volumeCommits.id }).from(volumeCommits).where(eq(volumeCommits.id, args.commitId)).limit(1);
-      if (!landed) {
-        await ex.update(volumeCommitIntents).set({ state: 'active', finishedAt: null, createdAt: new Date(), leaseExpiresAt })
-          .where(and(eq(volumeCommitIntents.id, existing.id), ne(volumeCommitIntents.state, 'active')));
-        return { intentId: existing.id, leaseExpiresAt };
-      }
     }
     return { intentId: existing.id, leaseExpiresAt: existing.leaseExpiresAt };
   }
