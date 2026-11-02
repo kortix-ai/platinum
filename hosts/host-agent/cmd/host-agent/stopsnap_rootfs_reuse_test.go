@@ -90,7 +90,7 @@ func evictOnly(t *testing.T, id string) {
 	t.Helper()
 	prevFn := evictableStopSnaps
 	t.Cleanup(func() { evictableStopSnaps = prevFn })
-	evictableStopSnaps = func(time.Duration, int) ([]string, error) { return []string{id}, nil }
+	evictableStopSnaps = func(time.Duration, int, bool) ([]string, error) { return []string{id}, nil }
 	if n, _ := evictPushedStopSnaps(time.Hour, "test"); n != 1 {
 		t.Fatalf("evicted %d, want 1", n)
 	}
