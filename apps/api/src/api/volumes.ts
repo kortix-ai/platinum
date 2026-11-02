@@ -61,6 +61,31 @@ import { storedBytesEstimate, orgStoredBytes } from '../vol/service';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
 
+
+/**
+ * used_stored_bytes for GET /v1/volumes/limits, per org, for two minutes, and
+ * one query for every caller asking at once. orgStoredBytes sums the uploaded
+ * bytes of every commit since each volume's last sweep, so it costs as much as
+ * the org has committed since: prod 2026-11-01, 365 volumes x ~72 commits each
+ * = 11,638 buffer reads, 7.4 s, p50 8.7 s at 23:00 (30 s timeouts, 503) for one
+ * org polling every ~30 s, 1,201 s of DB time in that hour. The number is a
+ * display figure between sweeps (the bill's own cap); the budget a write must
+ * fit is still checked live in assertStoredBudget.
+ */
+const LIMITS_STORED_TTL_MS = 120_000;
+const limitsStored = new Map<string, { at: number; bytes: Promise<number> }>();
+function orgStoredBytesForLimits(orgId: string): Promise<number> {
+  const now = Date.now();
+  const hit = limitsStored.get(orgId);
+  if (hit && now - hit.at < LIMITS_STORED_TTL_MS) return hit.bytes;
+  if (limitsStored.size >= 10_000) limitsStored.clear();
+  const bytes = orgStoredBytes(orgId);
+  limitsStored.set(orgId, { at: now, bytes });
+  // A failure is not remembered: the next caller asks again.
+  bytes.catch(() => { if (limitsStored.get(orgId)?.bytes === bytes) limitsStored.delete(orgId); });
+  return bytes;
+}
+
 type Env = { Variables: { auth: AuthCtx } };
 
 export { SINGLE_PUT_MAX_BYTES };
@@ -303,7 +328,7 @@ export const volumesRoute = new Hono<Env>()
     return c.json({
       max_volumes: l.volMaxCount, max_bytes_per_volume: l.volMaxGiB * gib, commits_per_minute: l.volCommitsPerMinute,
       max_stored_bytes: l.volMaxStoredGiB === null ? null : l.volMaxStoredGiB * gib,
-      used_stored_bytes: await orgStoredBytes(auth.orgId),
+      used_stored_bytes: await orgStoredBytesForLimits(auth.orgId),
       max_mounts_per_sandbox: l.volMaxMountsPerSandbox, max_total_mounts_per_sandbox: MAX_MOUNTS_PER_SANDBOX,
       // Whether a share "node" request can be served node-shared for this org
       // now. False: it falls back to private and counts toward max_mounts_per_sandbox.
