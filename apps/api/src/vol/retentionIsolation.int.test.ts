@@ -48,6 +48,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await (await import('./gc')).settleCommitFilesCleanup();
   if (!DB_READY) return pg.end();
   await pg`UPDATE volumes SET head_commit_id = NULL WHERE id IN (${badVol}, ${goodVol})`;
   await pg`DELETE FROM volume_commits WHERE volume_id IN (${badVol}, ${goodVol})`;

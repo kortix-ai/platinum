@@ -1,0 +1,578 @@
+#!/usr/bin/env bun
+// SEQUENTIAL DATABASE ROUND TRIPS ON THE CONTROL PLANE'S HOT PATHS.
+//
+// On prod every sequential round trip from the CP (Paris) to its database
+// (PlanetScale Frankfurt) costs ~14 ms, so the number of round trips a request
+// waits for, one after another, is most of its latency. This counts them on a
+// laptop, against a throwaway Postgres 16, with no host and no network: the real
+// routes (api/sandboxes.ts, api/hosts.ts) run in process and a fake host agent
+// completes their commands. Deterministic: the same tree gives the same numbers.
+//
+// stdout is `name=value` lines only; everything else goes to stderr.
+//
+//   <s>_db_rt               sequential round trips the response waited for
+//   <s>_db_stmts            statements the request sent before its response
+//   <s>_db_tx               transactions among them (each BEGIN rides with the
+//                           first statement: the pipelined-BEGIN patch, 0 RT)
+//   <s>_pre_enqueue_db_rt   round trips until the host command became visible to
+//   <s>_pre_enqueue_db_stmts  a host (its INSERT, or the COMMIT around it)
+//   <s>_bg_db_stmts         statements the request issued after its response
+//   <s>_phase_<p>_rt/_stmts per phase of the route's own [start-timing] /
+//                           [create-timing] clock; `mw` is everything before the
+//                           handler, `_tail` everything after its last mark
+//
+// HOW A ROUND TRIP IS COUNTED
+//
+// Every statement leaves through postgres.js's Query: tagged templates,
+// sql.unsafe, every drizzle query, BEGIN and COMMIT. Query.prototype.handle runs
+// once per statement, from the code that awaits it, so it is patched here: a
+// statement belongs to the request whose AsyncLocalStorage context issued it.
+// Setup, fixtures and the fake host run outside any context and are not counted.
+//
+// Sequencing is a virtual clock. Every counted statement's reply is held back by
+// the same latency (CPRT_LATENCY_MS, default 25; prod is ~14), so the run behaves
+// like prod: the database is the slow part and CPU is free. A statement's depth
+// is 1 + the highest depth among the request's statements that had COMPLETED
+// when it was issued:
+//   awaited one after another      depths 1, 2, 3   3 round trips
+//   issued together (Promise.all)  depths 1, 1, 1   1 round trip
+//   an early read awaited later    overlaps whatever ran beside it
+//   BEGIN + first statement        same depth (BEGIN is pipelined); COMMIT is +1
+// <s>_db_rt is the clock (highest completed depth) when the response returns.
+// Fire-and-forget work cannot inflate it: at a fixed latency a detached chain
+// cannot complete a deeper statement before the awaited chain gets that deep.
+// The count depends only on the order of events, as long as the CPU between two
+// statements stays well under the injected latency; every scenario runs several
+// times and the run fails (exit 3) if they disagree.
+//
+// One statement is one round trip. A cold prepared statement costs a second one
+// on the wire (Parse/Describe); prod's warm-on-open pool hides most of those, and
+// counting them would depend on which connection a statement landed on.
+//
+// THE HOST IS SLOW. A start that waits (`?wait_for_state=running`) waits for the
+// host, which on prod takes 130-230 ms: work the route does after the command is
+// visible (its audit INSERT) overlaps the host and costs nothing. So the fake
+// host completes only once the request has nothing in flight, and the clock is
+// then reset to the depth at which the command became visible: <s>_db_rt =
+// round trips to the enqueue + round trips after the host's report.
+//
+// WHICH CACHES ARE WARM. Prod's [start-timing] mw p50 ~33 ms says the API key is
+// usually cached and the 3 s per-org caches are not. So each measured request is
+// on a NEW sandbox of an org that made the same request, on another sandbox,
+// CPRT_GAP_S (10) seconds earlier, on a busy control plane: the org's request
+// runs, Date.now() moves forward by the gap (every TTL cache in the API reads
+// it), another org makes the same request (process-wide caches warm), then the
+// measured one runs. Per-org caches under the gap are cold (the 3 s suspension,
+// tombstone), longer ones warm (the 30 s API-key and membership cache), and
+// per-sandbox ones cold (a new sandbox). CPRT_GAP_S=0: a hot org; 60: a cold one.
+//
+// WHAT IS EXERCISED
+//
+// start  POST /v1/sandboxes/:id/start?wait_for_state=running: a stopped sandbox
+//        with fresh, complete S3 snap refs on a live, roomy host (the resident
+//        start). The fake host reports it running. Checked: 200 running, one
+//        sandbox.start carrying snapRefs, row running, one audit row.
+// create POST /v1/sandboxes (no wait: the 201 is the latency prod measures), a
+//        cold boot of an uploaded public template, no volumes, secrets or network
+//        policy. Checked: 201, one sandbox.create on the host, one audit row;
+//        the fake host then reports it running.
+// A request that fails any check fails the run (exit 1): fewer round trips from
+// a request that stopped doing its work are not an improvement.
+// The /v1 middleware is server.ts's, rebuilt from the same exported functions in
+// the same order (server.ts starts its loops and listener at import): keep
+// v1Middleware below in step with it. Not exercised: warm-pool claims, volume
+// mounts, relocation/unarchive, multi-host placement, cross-region forwarding.
+//
+//   scripts/cp-roundtrips.sh   brings its own Postgres 16, migrates it, runs this
+//   cd apps/api && DATABASE_URL=postgres://u:p@127.0.0.1:PORT/db bun scripts/cp-roundtrips.ts
+//     (a loopback, migrated database with no live hosts but this script's own)
+//
+// Env: CPRT_LATENCY_MS (25), CPRT_ITERATIONS (3), CPRT_GAP_S (10),
+// CPRT_TRACE=1 (every statement with its depth and phase, to stderr).
+
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { plugin } from 'bun';
+import { dirname, join } from 'node:path';
+
+const API_DIR = join(import.meta.dir, '..');
+const LATENCY_MS = Math.max(1, Number(process.env.CPRT_LATENCY_MS ?? 25));
+const ITERATIONS = Math.max(1, Number(process.env.CPRT_ITERATIONS ?? 3));
+const GAP_MS = Math.max(0, Number(process.env.CPRT_GAP_S ?? 10)) * 1000;
+const TRACE = process.env.CPRT_TRACE === '1';
+const log = (...a: unknown[]) => console.error('[cprt]', ...a);
+// stdout carries the result lines and nothing else; the API's own logging
+// ([db], [start-timing], ...) goes to stderr with everything else.
+const emit = (text: string) => process.stdout.write(text.endsWith('\n') ? text : `${text}\n`);
+console.log = (...a: unknown[]) => console.error(...a);
+console.info = (...a: unknown[]) => console.error(...a);
+
+const url = process.env.DATABASE_URL ?? '';
+{
+  // Throwaway databases only: this writes orgs, hosts and sandboxes.
+  let host = '';
+  try { host = new URL(url).hostname.replace(/^\[|\]$/g, ''); } catch { /* empty */ }
+  if (!['localhost', '127.0.0.1', '::1'].includes(host)) {
+    log(`refusing to run: DATABASE_URL must point at a loopback Postgres (got host '${host || '?'}')`);
+    process.exit(2);
+  }
+}
+// The prod EU control plane is region-scoped (sandboxRegionRouter reads the
+// sandbox's host region; a single-region CP skips that).
+process.env.PT_REGION ??= 'eu-west';
+process.env.PT_DB_POOL_MONITOR ??= '0';
+const HOST_DC = process.env.CPRT_HOST_DC ?? 'fr-par';
+
+// The wall clock the API's TTL caches read. Moved forward between requests only.
+let clockShift = 0;
+const realNow = Date.now.bind(Date);
+Date.now = () => realNow() + clockShift;
+const jsNow = () => new Date(Date.now());
+
+// ── the hooks ────────────────────────────────────────────────────────────────
+
+type Stmt = {
+  n: number; sql: string; depth: number; phase: string; beforeEnd: boolean;
+  done: boolean; failed: boolean; writesCommand: boolean; q: any;
+};
+type Mark = { name: string; clock: number; stmts: number };
+class Trace {
+  stmts: Stmt[] = [];
+  /** Virtual time: the highest depth among this request's completed statements. */
+  clock = 0;
+  marks: Mark[] = [];
+  phase = 'mw';
+  routeClock = false;
+  ended = false;
+  endClock = 0;
+  inflight = 0;
+  lastActivity = performance.now();
+  constructor(readonly name: string) {}
+  mark(name: string) {
+    this.marks.push({ name, clock: this.clock, stmts: this.stmts.filter((s) => s.beforeEnd).length });
+    this.phase = `after:${name}`;
+  }
+  end() { this.ended = true; this.endClock = this.clock; }
+  /** The statement that made the request's host command visible to a host, if any. */
+  visibility(): Stmt | null {
+    const ins = this.stmts.filter((s) => s.beforeEnd && s.writesCommand && s.done && !s.failed).pop();
+    if (!ins) return null;
+    if (ins.q?.inTx !== true) return ins;
+    return this.stmts.find((s) => s.n > ins.n && /^commit\b/i.test(s.sql) && s.done && !s.failed) ?? ins;
+  }
+}
+const als = new AsyncLocalStorage<Trace>();
+
+const fullText = (q: any): string => {
+  const parts: string[] = Array.isArray(q.strings) ? [...q.strings] : [String(q.strings ?? '')];
+  return parts.map((p, i) => (i ? `$${i}` : '') + p).join('').replace(/\s+/g, ' ').trim();
+};
+
+const queryModule = join(dirname(Bun.resolveSync('postgres', API_DIR)), 'query.js');
+const { Query } = await import(queryModule);
+const originalHandle = Query.prototype.handle;
+Query.prototype.handle = function (this: any) {
+  if (!this.executed) {
+    const t = als.getStore();
+    if (t) track(t, this);
+  }
+  return originalHandle.call(this);
+};
+
+function track(t: Trace, q: any) {
+  const text = fullText(q);
+  const s: Stmt = {
+    n: t.stmts.length + 1, sql: text.slice(0, 150), depth: t.clock + 1,
+    phase: t.phase, beforeEnd: !t.ended, done: false, failed: false,
+    writesCommand: /insert\s+into\s+"?host_commands"?/i.test(text), q,
+  };
+  t.stmts.push(s);
+  t.inflight++;
+  t.lastActivity = performance.now();
+  const resolve = q.resolve, reject = q.reject;
+  const settle = (fn: (x: unknown) => void, x: unknown, failed: boolean) => {
+    setTimeout(() => {
+      s.done = true;
+      s.failed = failed;
+      t.inflight--;
+      t.lastActivity = performance.now();
+      if (s.depth > t.clock) t.clock = s.depth;
+      fn(x);
+    }, LATENCY_MS);
+  };
+  q.resolve = (x: unknown) => settle(resolve, x, false);
+  q.reject = (x: unknown) => settle(reject, x, true);
+}
+
+// The route's own phase clock ([start-timing] / [create-timing]): its marks are
+// the phase boundaries. Only the first clock a request creates is the route's;
+// a nested one (vol/mounts.ts, per mount) is ignored.
+(globalThis as any).__cprtPhaseHook = {
+  open() {
+    const t = als.getStore();
+    if (!t || t.routeClock) return null;
+    t.routeClock = true;
+    t.mark('mw');
+    return t;
+  },
+  mark(t: Trace | null, name: string) { t?.mark(name); },
+};
+plugin({
+  name: 'cprt-phase-clock',
+  setup(build) {
+    build.onLoad({ filter: /[/\\]src[/\\]createPhaseClock\.ts$/ }, async ({ path }) => {
+      const src = await Bun.file(path).text();
+      const renamed = src.replace('export function createPhaseClock(', 'function __cprtCreatePhaseClock(');
+      if (renamed === src) throw new Error('cp-roundtrips: createPhaseClock() is no longer `export function createPhaseClock(`; update the hook');
+      return {
+        loader: 'ts',
+        contents: `${renamed}
+export function createPhaseClock(now?: () => number): PhaseClock {
+  const c = __cprtCreatePhaseClock(now);
+  const h = (globalThis as any).__cprtPhaseHook;
+  const t = h ? h.open() : null;
+  return t ? { ...c, mark(name: string) { c.mark(name); h.mark(t, name); } } : c;
+}
+`,
+      };
+    });
+  },
+});
+
+// ── the app, as server.ts mounts it ─────────────────────────────────────────
+
+const { Hono } = await import('hono');
+const postgres = (await import('postgres')).default;
+const { sql: appSql, sqlControl } = await import('../src/db/client');
+const { loadConfig } = await import('../src/config');
+const { authenticateRequest } = await import('../src/auth');
+const { auditSafetyNet, flushAudit } = await import('../src/audit');
+const { getOrgSuspension } = await import('../src/orgSuspension');
+const { isOrgTombstoned } = await import('../src/orgTombstone');
+const { tombstoneAllows, suspensionAllows } = await import('../src/writeGatePolicy');
+const { isOverLimit } = await import('../src/spendLimits');
+const { isUserOverLimit } = await import('../src/userSpendLimits');
+const { sandboxRegionRouter } = await import('../src/crossRegionProxy');
+const { sandboxesRoute } = await import('../src/api/sandboxes');
+const { hostsRoute } = await import('../src/api/hosts');
+const { sha256Hex } = await import('../src/crypto');
+const { makeOrg, makeCreditAccount, makeSandbox } = await import('../src/test/factories');
+
+// server.ts, in order: request start, authMiddleware, auditSafetyNet, the write
+// gate (suspension and tombstone together, then the spend caps),
+// sandboxRegionRouter. The org write limiter and the API-key scope gate are
+// in-memory for a '*' key and are left out.
+function v1Middleware(app: any) {
+  app.use('*', async (c: any, next: any) => { c.set('reqStart', performance.now()); await next(); });
+  app.use('/v1/*', async (c: any, next: any) => {
+    const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
+    if (!auth) return c.json({ error: 'unauthorized' }, 401);
+    c.set('auth', auth);
+    await next();
+  });
+  app.use('/v1/*', auditSafetyNet);
+  app.use('/v1/*', async (c: any, next: any) => {
+    const method = c.req.method;
+    const auth = c.get('auth');
+    let tombstoneEarly: Promise<boolean> | null = null;
+    if (method !== 'GET' && method !== 'HEAD' && auth && auth.role !== 'admin') {
+      const p = new URL(c.req.url).pathname;
+      if (method !== 'DELETE' && !tombstoneAllows(p)) {
+        tombstoneEarly = isOrgTombstoned(auth.orgId);
+        tombstoneEarly.catch(() => {});
+      }
+      if (!suspensionAllows(p)) {
+        const susp = await getOrgSuspension(auth.orgId);
+        if (susp) return c.json({ error: 'suspended', code: 'organization_suspended' }, 403);
+      }
+    }
+    if (method === 'GET' || method === 'HEAD' || method === 'DELETE') return next();
+    if (!auth || auth.role === 'admin') return next();
+    const path = new URL(c.req.url).pathname;
+    if (!tombstoneAllows(path) && await (tombstoneEarly ?? isOrgTombstoned(auth.orgId))) {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (isOverLimit(auth.orgId)) return c.json({ error: 'usage limit', code: 'usage_limit_exceeded' }, 402);
+    if (auth.userId && isUserOverLimit(auth.orgId, auth.userId)) return c.json({ error: 'user limit', code: 'user_usage_limit_exceeded' }, 402);
+    return next();
+  });
+  app.use('/v1/sandboxes/:id/*', sandboxRegionRouter);
+  app.route('/v1/sandboxes', sandboxesRoute);
+  app.onError((e: any, c: any) => c.json({ error: String(e?.message ?? e), stack: String(e?.stack ?? '').split('\n').slice(0, 6) }, 500));
+}
+const api = new Hono();
+v1Middleware(api);
+
+const hostApp = new Hono<any>();
+let hostAuth: any = null;
+hostApp.use('*', async (c: any, next: any) => { c.set('auth', hostAuth); await next(); });
+hostApp.route('/internal/hosts', hostsRoute);
+hostApp.onError((e: any, c: any) => c.json({ error: String(e?.message ?? e) }, 500));
+
+// ── fixtures (outside any request context: never counted) ────────────────────
+
+const pg = postgres(url, { max: 4, onnotice: () => {} });
+await loadConfig(); // as server.ts does at boot: app_config, not the code defaults
+
+const RUN = `${process.pid.toString(36)}${realNow().toString(36)}`;
+const HOST = `host_cprt_${RUN}`;
+const TPL = `tpl_cprt_${RUN}`;
+const CAPTURE_TOKEN = 'cmd_01KZQFF8GS00000000000000T2';
+const GENERATION = '1786663000123-0123456789abcdef0123456789abcdef';
+let seq = 0;
+
+// One host in the fleet, or placement is not the path being counted. An earlier
+// run's host is retired; anybody else's live host means the database is not a
+// throwaway one, and the count would not be comparable.
+await pg`UPDATE hosts SET state = 'offline', last_heartbeat = to_timestamp(0) WHERE id LIKE 'host_cprt_%'`;
+{
+  const others = await pg`SELECT id FROM hosts WHERE state IN ('ready', 'draining') LIMIT 5` as any[];
+  if (others.length) {
+    log(`refusing to run: this database has live hosts (${others.map((h: any) => h.id).join(', ')}); use a freshly migrated one (scripts/cp-roundtrips.sh makes one)`);
+    await pg.end({ timeout: 1 });
+    process.exit(2);
+  }
+}
+await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, unarchive_refs_v)
+         VALUES (${HOST}, ${HOST_DC}, 'tz', '198.51.100.40', 'ready', 0, 0, 0, now(), now(), 0)`;
+/** Room for everything, nothing allocated, a heartbeat as fresh as the shifted clock. */
+const resetHost = () => pg`
+  UPDATE hosts SET state = 'ready', cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000, gpu_total = 0,
+    cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
+    family = ${`cprt-${RUN}`}, region = ${HOST_DC}, secret_policy_v = 0, proxy_reachable = true, last_heartbeat = ${jsNow()},
+    metadata = jsonb_build_object('cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true, 'dataRoot', '/var/platinum/data')
+  WHERE id = ${HOST}`;
+await resetHost();
+await pg`INSERT INTO templates (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state, region, manifest_s3_key, created_at)
+         VALUES (${TPL}, ${TPL}, 'v1', '/x/vmlinux', '/x/rootfs.ext4', 1, 512, 2, 'ready', ${HOST_DC}, ${`templates/${TPL}/manifest.json`}, now())`;
+
+type Tenant = { orgId: string; userId: string; token: string };
+/** A new org with credit, an owner, and a user-minted '*' API key. */
+async function freshTenant(): Promise<Tenant> {
+  const orgId = await makeOrg(pg as any);
+  await makeCreditAccount(pg as any, orgId, 100_000_000);
+  const userId = `usr_cprt_${RUN}_${++seq}`;
+  await pg`INSERT INTO bauth_user (id, email, email_verified, name) VALUES (${userId}, ${`${userId}@cprt.invalid`}, true, 'cprt')`;
+  await pg`INSERT INTO bauth_member (id, organization_id, user_id, role) VALUES (${`mem_${userId}`}, ${orgId}, ${userId}, 'owner')`;
+  const pub = `cprt${RUN}${seq}`.toLowerCase();
+  const token = `pt_live_${pub}_${'s'.repeat(32)}`;
+  await pg`INSERT INTO api_keys (id, org_id, user_id, prefix, hash, scopes, name)
+           VALUES (${`key_cprt_${RUN}_${seq}`}, ${orgId}, ${userId}, ${`pt_live_${pub}`}, ${await sha256Hex(token)}, ${pg.json(['*'])}, 'cprt')`;
+  return { orgId, userId, token };
+}
+
+/** A stopped sandbox that ran before, with fresh, complete S3 refs, on HOST. */
+async function stoppedSandbox(t: Tenant): Promise<string> {
+  const id = await makeSandbox(pg as any, { orgId: t.orgId, templateId: TPL, hostId: HOST }, { state: 'stopped', createdBy: t.userId });
+  const n = ++seq;
+  const prefix = `test/vms/${id}/generations/${GENERATION}`;
+  const now = Date.now();
+  await pg`UPDATE sandboxes SET state = 'stopped', cpu = 1, ram_mb = 512, disk_gb = 2, region = ${HOST_DC},
+      internal_ip = ${`10.77.${(n >> 8) & 255}.${n & 255}`}, vsock_cid = ${900_000 + n}, error_message = NULL,
+      started_at = ${new Date(now - 600_000)}, stopped_at = ${new Date(now - 60_000)}, snap_capture_token = ${CAPTURE_TOKEN},
+      snap_refs_generation = ${GENERATION},
+      snap_refs_rootfs_key = ${`${prefix}/rootfs.manifest`}, snap_refs_rootfs_size = 4096,
+      snap_refs_mem_key = ${`${prefix}/memory.manifest`}, snap_refs_mem_size = 8192,
+      snap_refs_sidecar_key = ${`${prefix}/sidecar.tar`}, snap_refs_sidecar_size = 1024,
+      snap_refs_bucket = 'cprt-bucket', snap_refs_descriptor_key = ${`${prefix}/resume-v2.json`},
+      snap_refs_descriptor_etag = 'etag', snap_refs_capture_token = ${CAPTURE_TOKEN}, snap_refs_uploaded_at = ${new Date(now - 30_000)}
+    WHERE id = ${id}`;
+  return id;
+}
+
+/** The host agent: claim the sandbox's pending command and report it running. */
+async function hostCompletes(sandboxId: string, timeoutMs = 5_000): Promise<boolean> {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
+    const [cmd] = await pg`SELECT id, op FROM host_commands
+      WHERE sandbox_id = ${sandboxId} AND status = 'pending' ORDER BY created_at LIMIT 1` as any[];
+    if (cmd) {
+      await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now(), attempts = attempts + 1 WHERE id = ${cmd.id}`;
+      const [row] = await pg`SELECT internal_ip FROM sandboxes WHERE id = ${sandboxId}` as any[];
+      hostAuth = { orgId: 'org_admin', apiKeyId: 'key_cprt_host', role: 'host', hostId: HOST, scopes: ['host:*'] };
+      const res = await hostApp.request(`/internal/hosts/${HOST}/commands/complete`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          commandId: cmd.id, status: 'done', result: { ok: true },
+          sandboxStateUpdate: { sandboxId, state: 'running', internalIp: row?.internal_ip ?? '10.77.250.1' },
+        }),
+      });
+      if (res.status !== 200) log(`fake host: completing ${cmd.op} answered ${res.status}: ${await res.text()}`);
+      return res.status === 200;
+    }
+    await Bun.sleep(1);
+  }
+  return false;
+}
+
+/** The same host, slow like a real resume: it reports only once the request is
+ *  parked with nothing in flight, and the request's clock restarts from the depth
+ *  at which the command became visible. */
+async function slowHostCompletes(t: Trace, sandboxId: string): Promise<void> {
+  while (!t.ended) {
+    const [cmd] = await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${sandboxId} AND status = 'pending' LIMIT 1` as any[];
+    if (cmd) break;
+    await Bun.sleep(1);
+  }
+  while (!t.ended && (t.inflight > 0 || performance.now() - t.lastActivity < 3 * LATENCY_MS)) await Bun.sleep(2);
+  if (t.ended) return;
+  const visible = t.visibility();
+  if (visible && visible.depth < t.clock) t.clock = visible.depth;
+  await hostCompletes(sandboxId);
+}
+
+// ── one request ──────────────────────────────────────────────────────────────
+
+type Result = {
+  label: string; status: number; body: any;
+  rt: number; stmts: number; tx: number; bgStmts: number; preRt: number; preStmts: number;
+  phases: Map<string, { rt: number; stmts: number }>;
+};
+
+async function traced(label: string, request: () => Promise<Response>, beside?: (t: Trace) => Promise<void>): Promise<Result> {
+  const t = new Trace(label);
+  const host = beside ? als.exit(() => beside(t)) : null;
+  const res = await als.run(t, request);
+  t.end();
+  const body = await res.json().catch(() => null);
+  await host;
+  // Let detached work finish so it is reported (as background), not lost.
+  while (t.inflight > 0 || performance.now() - t.lastActivity < 4 * LATENCY_MS) await Bun.sleep(LATENCY_MS);
+
+  const before = t.stmts.filter((s) => s.beforeEnd);
+  const phases = new Map<string, { rt: number; stmts: number }>();
+  let prev = { clock: 0, stmts: 0 };
+  for (const m of [...t.marks, { name: '_tail', clock: t.endClock, stmts: before.length }]) {
+    const p = phases.get(m.name) ?? { rt: 0, stmts: 0 };
+    p.rt += m.clock - prev.clock;
+    p.stmts += m.stmts - prev.stmts;
+    phases.set(m.name, p);
+    prev = m;
+  }
+  const visible = t.visibility();
+  if (TRACE) {
+    log(`── ${label}: HTTP ${res.status} rt=${t.endClock} stmts=${before.length} visible@${visible?.depth ?? '-'}`);
+    for (const s of t.stmts) {
+      log(`  #${String(s.n).padStart(2)} d=${String(s.depth).padStart(2)} ${s.beforeEnd ? '  ' : 'BG'} ${s.phase.padEnd(22)} ${s.failed ? 'ERR ' : ''}${s.sql}`);
+    }
+    log(`  marks (name@clock/stmts): ${t.marks.map((m) => `${m.name}@${m.clock}/${m.stmts}`).join(' ')}`);
+  }
+  return {
+    label, status: res.status, body,
+    rt: t.endClock, stmts: before.length,
+    tx: before.filter((s) => /^begin\b/i.test(s.sql)).length,
+    bgStmts: t.stmts.length - before.length,
+    preRt: visible?.depth ?? -1, preStmts: visible ? before.filter((s) => s.n <= visible.n).length : -1,
+    phases,
+  };
+}
+
+const headers = (t: Tenant) => ({ authorization: `Bearer ${t.token}`, 'content-type': 'application/json' });
+const fail = (label: string, problems: string[]) => {
+  if (problems.length) throw new Error(`${label}: the request did not do its work, so its count means nothing: ${problems.join('; ')}`);
+};
+
+async function startOnce(label: string, t: Tenant, id: string): Promise<Result> {
+  await resetHost();
+  const r = await traced(label, () => api.request(`/v1/sandboxes/${id}/start?wait_for_state=running&wait_timeout_ms=10000`, {
+    method: 'POST', headers: headers(t),
+  }), (trace) => slowHostCompletes(trace, id));
+  const [row] = await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[];
+  const cmds = await pg`SELECT op, status, payload FROM host_commands WHERE sandbox_id = ${id}` as any[];
+  await flushAudit();
+  const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.start' AND resource_id = ${id}` as any[];
+  const problems: string[] = [];
+  if (r.status !== 200) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  if (r.body?.state !== 'running') problems.push(`answered state ${r.body?.state}`);
+  if (row?.state !== 'running') problems.push(`row state ${row?.state}`);
+  if (cmds.length !== 1 || cmds[0].op !== 'sandbox.start' || cmds[0].status !== 'done') problems.push(`commands ${JSON.stringify(cmds.map((c: any) => [c.op, c.status]))}`);
+  else if (!cmds[0].payload?.snapRefs) problems.push('the start carried no snapRefs (not the resident start path)');
+  if (aud.n !== 1) problems.push(`sandbox.start audit rows: ${aud.n}`);
+  fail(label, problems);
+  return r;
+}
+
+async function createOnce(label: string, t: Tenant): Promise<Result> {
+  await resetHost();
+  const r = await traced(label, () => api.request('/v1/sandboxes', {
+    method: 'POST', headers: headers(t), body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 }),
+  }));
+  const id = r.body?.id;
+  const cmds = id ? await pg`SELECT op, status, host_id FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
+  const ran = id ? await hostCompletes(id) : false;
+  const [row] = id ? await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[] : [];
+  await flushAudit();
+  const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.create' AND resource_id = ${id ?? ''}` as any[];
+  const problems: string[] = [];
+  if (r.status !== 201) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  if (cmds.length !== 1 || cmds[0].op !== 'sandbox.create' || cmds[0].host_id !== HOST) problems.push(`commands ${JSON.stringify(cmds)}`);
+  if (!ran || row?.state !== 'running') problems.push(`after the host's report: ${row?.state}`);
+  if (aud.n !== 1) problems.push(`sandbox.create audit rows: ${aud.n}`);
+  fail(label, problems);
+  return r;
+}
+
+/** One measured request: an org that made the same request GAP ago, on a busy CP. */
+async function iteration(kind: 'start' | 'create', label: string): Promise<Result> {
+  const me = await freshTenant();
+  const sbx = kind === 'start' ? await stoppedSandbox(me) : '';
+  // The org's previous call, on another of its sandboxes: whatever that path
+  // caches per org or per key is now cached.
+  if (kind === 'start') await startOnce(`${label}/previous`, me, await stoppedSandbox(me));
+  else await createOnce(`${label}/previous`, me);
+  clockShift += GAP_MS;
+  // Somebody else's identical request in between: process-wide caches are warm.
+  const other = await freshTenant();
+  if (kind === 'start') await startOnce(`${label}/other-org`, other, await stoppedSandbox(other));
+  else await createOnce(`${label}/other-org`, other);
+  return kind === 'start' ? startOnce(label, me, sbx) : createOnce(label, me);
+}
+
+// ── main ─────────────────────────────────────────────────────────────────────
+
+const lines = (scenario: string, r: Result): string[] => {
+  const out = [
+    `${scenario}_db_rt=${r.rt}`,
+    `${scenario}_db_stmts=${r.stmts}`,
+    `${scenario}_db_tx=${r.tx}`,
+    `${scenario}_pre_enqueue_db_rt=${r.preRt}`,
+    `${scenario}_pre_enqueue_db_stmts=${r.preStmts}`,
+    `${scenario}_bg_db_stmts=${r.bgStmts}`,
+  ];
+  for (const [p, v] of r.phases) {
+    if (p === '_tail' && v.rt === 0 && v.stmts === 0) continue;
+    const key = p.replace(/[^a-z0-9_]/gi, '_');
+    out.push(`${scenario}_phase_${key}_rt=${v.rt}`, `${scenario}_phase_${key}_stmts=${v.stmts}`);
+  }
+  return out;
+};
+
+let exit = 0;
+try {
+  const t0 = performance.now();
+  const out: string[] = [];
+  for (const kind of ['start', 'create'] as const) {
+    await iteration(kind, `${kind}/warmup`); // module loads, JIT, pool connections
+    const runs: string[][] = [];
+    for (let i = 1; i <= ITERATIONS; i++) runs.push(lines(kind, await iteration(kind, `${kind}#${i}`)));
+    if (runs.some((r) => r.join('\n') !== runs[0].join('\n'))) {
+      log(`${kind}: iterations disagree, so this count is not deterministic at CPRT_LATENCY_MS=${LATENCY_MS}:`);
+      runs.forEach((r, i) => log(`  #${i + 1}: ${r.join(' ')}`));
+      exit = 3;
+    }
+    out.push(...runs[0]);
+  }
+  out.push(`cprt_latency_ms=${LATENCY_MS}`, `cprt_gap_s=${GAP_MS / 1000}`, `cprt_iterations=${ITERATIONS}`);
+  emit(out.join('\n'));
+  log(`done in ${Math.round(performance.now() - t0)} ms`);
+} catch (e: any) {
+  log(e?.stack ?? e);
+  exit = 1;
+} finally {
+  // Retire this run's host so a rerun on the same database starts from one host.
+  // Nothing else is torn down: modules imported with the routes hold timers, and
+  // the throwaway database goes with its container.
+  await pg`UPDATE hosts SET state = 'offline', last_heartbeat = to_timestamp(0) WHERE id = ${HOST}`.catch(() => {});
+  await pg.end({ timeout: 1 }).catch(() => {});
+  await Promise.all([appSql.end({ timeout: 1 }), sqlControl.end({ timeout: 1 })]).catch(() => {});
+  process.exit(exit);
+}

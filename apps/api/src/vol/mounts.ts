@@ -1186,7 +1186,7 @@ export async function insertMountRows(
 }
 
 /** The spec a prepared mount came from, for a hold made after its prepare. */
-function specOfPrepared(p: PreparedMount): MountSpec {
+export function specOfPrepared(p: PreparedMount): MountSpec {
   return {
     mountPath: p.mountPath, volume: p.vol.id, readOnly: p.readOnly, subdir: p.subPath, required: false,
     ...(p.pinnedCommitId ? { ref: p.pinnedCommitId } : {}),

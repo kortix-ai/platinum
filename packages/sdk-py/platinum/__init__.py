@@ -45,7 +45,7 @@ __all__ = [
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
     "PlatinumTimeoutError", "PlatinumConnectionError",
     "AtomicReplaceUnsupportedError",
-    "VolumeNotFoundError", "VolumeExistsError", "VolumeBusyError", "QuotaExceededError",
+    "VolumeNotFoundError", "VolumeExistsError", "VolumeBusyError", "VolumeLockedError", "QuotaExceededError",
     "ReadOnlyMountError", "CommitFailedError",
     # volumes
     "Volume", "VolumeMountSpec", "VolumeUploader", "SandboxVolume",
@@ -246,6 +246,17 @@ class CommitFailedError(ServerError):
         self.retry_after_seconds = retry_after_seconds
 
 
+class VolumeLockedError(ServerError):
+    """503 ``volume_locked``. A volume the create mounts was locked by another
+    operation past the lock timeout; nothing was created. Retry shortly."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = "volume_locked",
+                 retry_after_seconds: Optional[int] = None):
+        super().__init__(status, body, message, code)
+        self.retryable: bool = True
+        self.retry_after_seconds = retry_after_seconds
+
+
 _VOLUME_ERRORS: Dict[str, Any] = {
     "volume_not_found": VolumeNotFoundError,
     "volume_exists": VolumeExistsError,
@@ -270,6 +281,8 @@ def _error_from_response(method: str, path: str, status: int, body: Any,
         message += f" [{code}]"
     if detail and isinstance(detail, str):
         message += f": {detail}"
+    if code == "volume_locked":
+        return VolumeLockedError(status, body, message, code, retry_after_seconds)
     if code == "commit_failed":
         return CommitFailedError(status, body, message, code, retry_after_seconds)
     if code in _VOLUME_ERRORS:
