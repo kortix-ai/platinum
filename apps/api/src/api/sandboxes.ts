@@ -75,6 +75,7 @@ import {
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { admitInflight, consumeInflight, releaseInflight } from '../spawnInflightGate';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
+import { cpuFeaturesGate, cpuFeaturesOf } from '../cpuFeatures';
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -1582,7 +1583,8 @@ export async function startWhenRelocated(
     return;
   }
   const moved = await db.execute(sqlExpr`
-    UPDATE ${sandboxes} SET host_id = ${o.targetHostId}, error_message = NULL, state = 'stopped'
+    UPDATE ${sandboxes} SET host_id = ${o.targetHostId}, error_message = NULL, state = 'stopped',
+           relocation_origin_host_id = COALESCE(relocation_origin_host_id, ${o.origHostId})
      WHERE id = ${id} AND host_id = ${o.origHostId} AND deleted_at IS NULL AND state = ${o.claim.state}
        AND extract(epoch from lifecycle_claimed_at)::text = ${o.claim.token}
     RETURNING id`) as unknown as unknown[];
@@ -7306,7 +7308,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       metadata: sqlExpr<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(
         'wedgedSandboxes', ${hosts.metadata}->'wedgedSandboxes',
         'volChunkV', ${hosts.metadata}->'volChunkV',
-        'cordoned', ${hosts.metadata}->'cordoned'))`,
+        'cordoned', ${hosts.metadata}->'cordoned',
+        'cpuFeatures', ${hosts.metadata}->'cpuFeatures',
+        'kernelRelease', ${hosts.metadata}->'kernelRelease'))`,
     }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
     const earlyHostId = sbx.hostId;
     const earlyIp = sbx.internalIp;
@@ -7415,6 +7419,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // Re-place onto a host that can RUN this backend, not merely fit it.
               runtime: sbx.runtime,
               family: origHost?.family || null,
+              // ...and every CPU feature that image was taken with (cpuFeatures.ts).
+              memoryImageCpuFeatures: cpuFeaturesOf(origHost?.metadata),
               requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV, ...volNeeds,
               excludeHostIds: [sbx.hostId], requireS3Configured: true,
@@ -7677,6 +7683,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // Re-place onto a host that can RUN this backend, not merely fit it.
             runtime: sbx.runtime,
             family: origHost?.family || null,
+            // ...and a host whose kernel offers every CPU feature the memory
+            // image was taken with, or CH refuses the restore (cpuFeatures.ts).
+            memoryImageCpuFeatures: cpuFeaturesOf(origHost?.metadata),
             minSecretPolicyV, ...volNeeds,
             // Without this the scheduler is free to hand back the very host we
             // are re-placing AWAY FROM, and it does: the host still has the
@@ -7781,8 +7790,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // Move the host pointer only if THIS request's claim still holds: the
           // state its claim wrote ('starting', or 'unarchiving' for an archived
           // box, which has no archive_s3_key and so relocates here) and its token.
+          // The source keeps its copy until the target reports the box running,
+          // and a start that fails there sends it back (relocationOrigin.ts). A
+          // box that has not run since an earlier move keeps that first origin.
           const moved = await db.execute(sqlExpr`
-            UPDATE ${sandboxes} SET host_id = ${sched.hostId}, error_message = NULL
+            UPDATE ${sandboxes} SET host_id = ${sched.hostId}, error_message = NULL, relocation_origin_host_id = COALESCE(relocation_origin_host_id, ${sbx.hostId})
              WHERE id = ${id} AND host_id = ${sbx.hostId} AND deleted_at IS NULL AND state = ${claim.state}
                AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
             RETURNING id`) as unknown as unknown[];
@@ -9132,7 +9144,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // a compatible target. Read the source host's family up front
           // (one row, already-cached via the load above wouldn't be — just
           // fetch it explicitly).
-          const [srcHostForFamily] = await db.select({ family: hosts.family })
+          const [srcHostForFamily] = await db.select({ family: hosts.family, metadata: hosts.metadata })
             .from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
           const family = srcHostForFamily?.family || null;
           // Restore stays in-region — the S3 archive is region-local. No-op on
@@ -9144,6 +9156,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // Re-place onto a host that can RUN this backend, not merely fit it.
             runtime: sbx.runtime,
             family, minSecretPolicyV, ...volNeeds,
+            // ...and every CPU feature that image was taken with (cpuFeatures.ts).
+            memoryImageCpuFeatures: cpuFeaturesOf(srcHostForFamily?.metadata),
             requiredVsockCid: sbx.vsockCid,
             ...poolPlacementOf(sbx),
             // The archived rootfs carries the template's guest-kernel modules.
@@ -9278,6 +9292,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // a CH /restore failure. Empty source-family (legacy host pre-
         // taxonomy) → null, which the scheduler treats as no pin.
         const family = srcHost?.family || null;
+        // The CPU features the memory image needs from its restore host
+        // (cpuFeatures.ts): the same family is not enough across kernels.
+        const srcCpuFeatures = cpuFeaturesOf(srcHost?.metadata);
 
         // Phase 2 replica-aware scheduling: before falling into the
         // generic same-family scheduler, ask if any family peer already
@@ -9308,6 +9325,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                AND r.snap_version = (SELECT snap_version FROM ${sandboxes} WHERE id = ${id})
                AND h.state        = 'ready'
                AND h.family       = ${family}
+               AND ${cpuFeaturesGate(srcCpuFeatures, sqlExpr`h.metadata`)}
                -- Host pool fence (src/hostPools.ts), the same tiers schedule()
                -- would try: an unpooled box never resumes onto a dedicated host.
                AND h.pool = ANY(ARRAY[${sqlExpr.join(poolTiers(poolPlacementOf(sbx)).map((t) => sqlExpr`${t}`), sqlExpr`, `)}]::text[])
@@ -9360,6 +9378,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // Re-place onto a host that can RUN this backend, not merely fit it.
             runtime: sbx.runtime,
             family, minSecretPolicyV, ...volNeeds,
+            // Same rule as /start: every CPU feature the image was taken with.
+            memoryImageCpuFeatures: srcCpuFeatures,
             // When the source is only unusable FOR THIS BOX — its guest address
             // is held by a live neighbour — the host is otherwise healthy and
             // the scheduler will happily pick it again. The migrate branch below
@@ -9465,7 +9485,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             }
             invalidateSbx(id);
             try {
-              await migrateSandbox(id, { targetHostId: target, keepStopped: true });
+              // The start below follows: the source keeps its copy until the
+              // target runs the box (relocationOrigin.ts).
+              await migrateSandbox(id, { targetHostId: target, keepStopped: true, keepSourceUntilRunning: true });
               // 'starting' and the start commit together, and only onto a live
               // row: a DELETE after the migrate returned must not be answered by
               // booting the box on the target (migration.ts, the same race).

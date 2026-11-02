@@ -1046,6 +1046,11 @@ export const sandboxes = pgTable('sandboxes', {
   // Set on /restore-from-backup so we can show lineage in the panel and
   // unwind a bad migration ("which host was this on before?").
   prevHostId:         text('prev_host_id'),
+  // A memory resume moved to another host: the host it left, set in the same
+  // write that moves host_id, and kept until the new host reports the box
+  // running (relocationOrigin.ts). While set, that host keeps the sandbox's
+  // directory, and a start that fails on the new host sends the box back to it.
+  relocationOriginHostId: text('relocation_origin_host_id'),
   // Cross-host fast-resume — S3 refs for this sandbox's pause-time state.
   // Set by the source host-agent's async upload after pauseAndSave. When
   // present, the migration path enqueues sandbox.fetch_snap on the target
