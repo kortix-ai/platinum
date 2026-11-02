@@ -1178,6 +1178,9 @@ func main() {
 		defer guard("guestTrimLoop")
 		guestTrimLoop() // guest_trim.go
 	}()
+	// Every CH this agent owns runs with a high open-file limit, adopted ones
+	// included, and one close to its limit anyway is reported (ch_nofile.go).
+	go func() { defer guard("chFDGuard"); chFDGuardLoop() }()
 	go func() {
 		defer guard("ensureNetKeepalives")
 		t := time.NewTicker(30 * time.Second)
