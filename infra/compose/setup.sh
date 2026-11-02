@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# Writes infra/compose/.env for the Platinum control plane.
+#
+#   ./setup.sh --domain api.example.com [--email you@example.com] [--sbx-domain sbx.example.com]
+#              [--console-domain app.example.com] [--private-ip 10.0.0.5] [--no-s3] [--force]
+#
+# Safe to re-run. Every secret is generated once and kept on later runs, so an
+# upgrade never rotates one. Flags you pass replace the matching setting; settings
+# you leave out keep their current value. Values docker-compose.yml derives by
+# itself (the API URLs from PT_DOMAIN, the Postgres and S3 addresses from
+# PT_PRIVATE_IP) are not written, which keeps .env short. --force regenerates
+# every secret: only for a fresh install, since a new POSTGRES_PASSWORD no longer
+# opens an existing database. PT_VERSION is set from the checkout's commit on
+# every run, so re-run this after pulling, before `docker compose up -d --build`.
+set -euo pipefail
+
+usage() {
+  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+die() { echo "setup.sh: $*" >&2; exit 1; }
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ENV_FILE="${PT_ENV_FILE:-$HERE/.env}"
+
+DOMAIN="" EMAIL="" SBX_DOMAIN="" CONSOLE_DOMAIN="" PRIVATE_IP="" VERSION=""
+SERVER_IMAGE="" SET_IMAGE=0 SET_SBX=0 SET_CONSOLE=0 NO_S3=0 FORCE=0 QUIET=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --domain) DOMAIN="${2:?--domain needs a value}"; shift 2 ;;
+    --email) EMAIL="${2:?--email needs a value}"; shift 2 ;;
+    --sbx-domain) SBX_DOMAIN="${2-}"; SET_SBX=1; shift 2 ;;
+    --console-domain) CONSOLE_DOMAIN="${2-}"; SET_CONSOLE=1; shift 2 ;;
+    --private-ip) PRIVATE_IP="${2:?--private-ip needs a value}"; shift 2 ;;
+    --version) VERSION="${2:?--version needs a value}"; shift 2 ;;
+    --server-image) SERVER_IMAGE="${2-}"; SET_IMAGE=1; shift 2 ;;
+    --no-s3) NO_S3=1; shift ;;
+    --force) FORCE=1; shift ;;
+    --quiet) QUIET=1; shift ;;
+    -h|--help) usage 0 ;;
+    *) echo "setup.sh: unknown argument: $1" >&2; usage 2 ;;
+  esac
+done
+
+say() { [ "$QUIET" = 1 ] || echo "$@"; }
+
+# ── .env editing (awk, so it behaves the same with GNU and BSD tools) ─────
+env_get() {
+  [ -f "$ENV_FILE" ] || return 0
+  K="$1" awk -F= '
+    $1 == ENVIRON["K"] { v = substr($0, length($1) + 2); found = 1 }
+    END {
+      if (!found) exit
+      q = substr(v, 1, 1)
+      if (length(v) >= 2 && (q == "\"" || q == "\047") && substr(v, length(v), 1) == q) v = substr(v, 2, length(v) - 2)
+      print v
+    }' "$ENV_FILE"
+}
+or_else() { local v; v="$(env_get "$1")"; printf '%s' "${v:-$2}"; }
+env_has() { [ -f "$ENV_FILE" ] && grep -q "^$1=" "$ENV_FILE"; }
+env_set() {
+  local tmp="$ENV_FILE.tmp.$$"
+  K="$1" V="$2" awk -F= '
+    $1 == ENVIRON["K"] { if (!done) print ENVIRON["K"] "=" ENVIRON["V"]; done = 1; next }
+    { print }
+    END { if (!done) print ENVIRON["K"] "=" ENVIRON["V"] }' "$ENV_FILE" > "$tmp"
+  chmod 600 "$tmp"; mv "$tmp" "$ENV_FILE"
+}
+env_del() {
+  env_has "$1" || return 0
+  local tmp="$ENV_FILE.tmp.$$"
+  K="$1" awk -F= '$1 != ENVIRON["K"]' "$ENV_FILE" > "$tmp"
+  chmod 600 "$tmp"; mv "$tmp" "$ENV_FILE"
+}
+
+# ── Random values, from /dev/urandom (no openssl needed) ──────────────────
+rand_hex() { head -c "$1" /dev/urandom | od -An -tx1 -v | tr -d ' \n'; }
+rand_b64url() { head -c "$1" /dev/urandom | base64 | tr -d '\n=' | tr '+/' '-_'; }
+
+# ── Addresses ─────────────────────────────────────────────────────────────
+is_ipv4() {
+  local IFS=. a
+  # shellcheck disable=SC2086
+  set -- $1
+  [ $# -eq 4 ] || return 1
+  for a in "$@"; do
+    case "$a" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$a" -le 255 ] || return 1
+  done
+}
+is_private_ipv4() {
+  case "$1" in
+    10.*|192.168.*) return 0 ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+  esac
+  return 1
+}
+detect_ip() {
+  local ip=""
+  if command -v ip >/dev/null 2>&1; then
+    ip=$(ip -4 -o route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}')
+  fi
+  if [ -z "$ip" ] && command -v hostname >/dev/null 2>&1; then
+    ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+  fi
+  printf '%s' "$ip"
+}
+
+# Same defaults as docker-compose.yml, so a value equal to one can be dropped.
+derived() {
+  local d="$1" ip="$2"
+  case "$3" in
+    PT_PUBLIC_API_URL|PT_AUTH_BASE_URL) printf 'https://%s' "$d" ;;
+    PT_API_HOST) printf '%s' "$d" ;;
+    PT_POSTGRES_BIND|PT_S3_BIND) printf '%s' "${ip:-127.0.0.1}" ;;
+    PT_CP_ADVERTISE_IP) printf '%s' "$ip" ;;
+    PT_S3_ENDPOINT) printf 'http://%s:%s' "${ip:-s3}" "$(or_else PT_S3_PORT 9000)" ;;
+    PT_EDGE_DATABASE_URL)
+      printf 'postgres://%s:%s@%s:%s/%s' \
+        "$(or_else POSTGRES_USER platinum)" "$(env_get POSTGRES_PASSWORD)" \
+        "${ip:-postgres}" "$(or_else PT_POSTGRES_PORT 5432)" \
+        "$(or_else POSTGRES_DB platinum)" ;;
+  esac
+}
+DERIVED_KEYS="PT_PUBLIC_API_URL PT_AUTH_BASE_URL PT_API_HOST PT_POSTGRES_BIND PT_S3_BIND PT_CP_ADVERTISE_IP PT_S3_ENDPOINT PT_EDGE_DATABASE_URL"
+
+# ── Validate ──────────────────────────────────────────────────────────────
+[ -n "$DOMAIN" ] || DOMAIN="$(env_get PT_DOMAIN)"
+[ -n "$DOMAIN" ] || die "--domain is required (the API hostname, e.g. api.example.com)"
+case "$DOMAIN" in
+  http://*) ;;
+  https://*) DOMAIN="${DOMAIN#https://}" ;;
+esac
+DOMAIN="${DOMAIN%/}"
+case "${DOMAIN#http://}" in
+  *[!A-Za-z0-9.:-]*|'') die "--domain: not a hostname: $DOMAIN" ;;
+esac
+[ "$DOMAIN" != "api.example.com" ] || die "--domain: api.example.com is the placeholder; use your own hostname"
+[ -z "$EMAIL" ] || case "$EMAIL" in *@*.*) ;; *) die "--email: not an email address: $EMAIL" ;; esac
+[ -z "$PRIVATE_IP" ] || is_ipv4 "$PRIVATE_IP" || die "--private-ip: not an IPv4 address: $PRIVATE_IP"
+
+# ── Create or open .env ───────────────────────────────────────────────────
+umask 077
+NEW=0
+if [ ! -f "$ENV_FILE" ]; then
+  NEW=1
+  cat > "$ENV_FILE" <<'EOF'
+# Platinum control plane settings, written by setup.sh. Safe to edit by hand:
+# re-running setup.sh keeps every value here and never rotates a secret. Every
+# setting, including the ones derived from these, is documented in env.example.
+# Never commit this file.
+EOF
+fi
+chmod 600 "$ENV_FILE"
+
+OLD_DOMAIN="$(env_get PT_DOMAIN)"
+OLD_IP="$(env_get PT_PRIVATE_IP)"
+
+# Drop explicit values that only repeat what compose derives from the current
+# PT_DOMAIN / PT_PRIVATE_IP (an .env made from env.example has them), so a new
+# --domain or --private-ip below is not shadowed by a stale copy.
+if [ -n "$OLD_DOMAIN" ]; then
+  for k in $DERIVED_KEYS; do
+    if env_has "$k"; then
+      v="$(env_get "$k")"
+      if [ -z "$v" ] || [ "$v" = "$(derived "$OLD_DOMAIN" "$OLD_IP" "$k")" ]; then env_del "$k"; fi
+    fi
+  done
+fi
+
+# Plain-HTTP API on a private address (http://10.0.0.5): compose cannot derive
+# these from a URL, so they are written out.
+case "$DOMAIN" in
+  http://*)
+    env_set PT_PUBLIC_API_URL "$DOMAIN"; env_set PT_AUTH_BASE_URL "$DOMAIN"
+    env_set PT_API_HOST "${DOMAIN#http://}" ;;
+esac
+
+set_if_absent() { if [ -z "$(env_get "$1")" ]; then env_set "$1" "$2"; fi; }
+
+env_set PT_DOMAIN "$DOMAIN"
+[ "$SET_SBX" = 0 ] || env_set PT_SBX_DOMAIN "$SBX_DOMAIN"
+[ "$SET_CONSOLE" = 0 ] || env_set PT_CONSOLE_DOMAIN "$CONSOLE_DOMAIN"
+if [ -n "$EMAIL" ]; then
+  # Let's Encrypt refuses contact addresses on reserved domains: leave it unset.
+  case "$(echo "${EMAIL#*@}" | tr '[:upper:]' '[:lower:]')" in
+    example.com|example.net|example.org|*.example|*.test|*.invalid|*.localhost|localhost) ;;
+    *) env_set PT_ACME_EMAIL "$EMAIL" ;;
+  esac
+  admins="$(env_get PT_ADMIN_EMAILS)"
+  case ",$(echo "$admins" | tr -d ' ' | tr '[:upper:]' '[:lower:]')," in
+    *",$(echo "$EMAIL" | tr '[:upper:]' '[:lower:]'),"*) ;;
+    *) env_set PT_ADMIN_EMAILS "${admins:+$admins,}$EMAIL" ;;
+  esac
+fi
+
+# Compose warns about an unset variable even inside ${VAR:+...}: keep the key.
+env_has PT_ACME_EMAIL || env_set PT_ACME_EMAIL ""
+
+# Private address: hosts reach Postgres, the bundled S3 store and the control
+# channel allowlist on it.
+IP_NOTE=""
+if [ -n "$PRIVATE_IP" ]; then
+  env_set PT_PRIVATE_IP "$PRIVATE_IP"
+elif [ -z "$OLD_IP" ]; then
+  PRIVATE_IP="$(detect_ip)"
+  [ -n "$PRIVATE_IP" ] || die "could not detect this machine's address; pass --private-ip"
+  env_set PT_PRIVATE_IP "$PRIVATE_IP"
+  IP_NOTE="detected"
+fi
+PRIVATE_IP="$(env_get PT_PRIVATE_IP)"
+
+# The version stamped into the image and the host agent, as git:<12 hex>: the
+# server serves the host bundle only when the agent carries exactly this stamp,
+# and each build from a new commit shows up as a new agent_version on the hosts.
+if [ -z "$VERSION" ] && command -v git >/dev/null 2>&1 && git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1; then
+  VERSION="git:$(git -C "$HERE" rev-parse --short=12 HEAD)"
+fi
+[ -z "$VERSION" ] || case "$VERSION" in
+  git:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+  *) die "--version: must be git:<12 hex digits> (got $VERSION)" ;;
+esac
+if [ -n "$VERSION" ]; then env_set PT_VERSION "$VERSION"
+elif [ -z "$(env_get PT_VERSION)" ]; then die "not a git checkout: pass --version git:<12 hex commit>"; fi
+
+if [ "$SET_IMAGE" = 1 ]; then
+  if [ -n "$SERVER_IMAGE" ]; then env_set PT_SERVER_IMAGE "$SERVER_IMAGE"; else env_del PT_SERVER_IMAGE; fi
+fi
+
+set_if_absent PT_PRODUCTION 1
+# Your PT_ADMIN_EMAILS can always sign up; everyone else needs an invite.
+env_has PT_SIGNUP_MODE || env_set PT_SIGNUP_MODE invite-only
+
+# Optional services, as compose profiles: `docker compose up -d` then starts them
+# with no --profile flag. The bundled S3 store is on unless you bring your own.
+profiles="$(env_get COMPOSE_PROFILES)"
+if ! env_has COMPOSE_PROFILES; then
+  if [ "$NEW" = 1 ] || [ -z "$(env_get PT_S3_ENDPOINT)" ]; then profiles="s3"; fi
+fi
+has_profile() { case ",$profiles," in *",$1,"*) return 0 ;; esac; return 1; }
+add_profile() { has_profile "$1" || profiles="${profiles:+$profiles,}$1"; }
+del_profile() { profiles="$(echo ",$profiles," | sed "s/,$1,/,/g; s/^,//; s/,$//")"; }
+[ "$NO_S3" = 0 ] || del_profile s3
+if [ -n "$(env_get PT_CONSOLE_DOMAIN)" ]; then add_profile console; else del_profile console; fi
+env_set COMPOSE_PROFILES "$profiles"
+
+# ── Secrets: generated once, kept on every later run (unless --force) ─────
+GENERATED="" KEPT=""
+secret() {
+  local k="$1" v="$2"
+  if [ "$FORCE" = 1 ] || [ -z "$(env_get "$k")" ]; then
+    env_set "$k" "$v"; GENERATED="$GENERATED $k"
+  else
+    KEPT="$KEPT $k"
+  fi
+}
+secret POSTGRES_PASSWORD "$(rand_hex 24)"
+secret ADMIN_TOKEN "$(rand_hex 32)"
+secret EDGE_HMAC_SECRET "$(rand_hex 32)"
+secret EDGE_HINT_SECRET "$(rand_hex 32)"
+secret PT_BAUTH_SECRET "$(rand_hex 32)"
+secret PT_SIG_PRIVATE_KEY "$(rand_b64url 32)"
+secret PT_CACHE_GRANT_PRIVATE_KEY "$(rand_b64url 32)"
+set_if_absent PT_CACHE_GRANT_ACTIVE_KID K1
+secret PT_SECRETS_KEY "$(rand_hex 32)"
+set_if_absent PT_SECRETS_ACTIVE_KID K1
+secret "PT_SECRETS_KEY_$(env_get PT_SECRETS_ACTIVE_KID)" "$(rand_hex 32)"
+secret PT_VSOCK_PROXY_TOKEN "$(rand_hex 32)"
+if has_profile s3; then
+  set_if_absent PT_S3_REGION us-east-1
+  set_if_absent PT_S3_BUCKET platinum
+  secret PT_S3_ACCESS_KEY "$(rand_hex 16)"
+  secret PT_S3_SECRET_KEY "$(rand_hex 32)"
+fi
+
+# The console and the API on sibling names share the session cookie, which the
+# console's terminal needs (it connects to the API directly).
+console="$(env_get PT_CONSOLE_DOMAIN)"
+if [ -n "$console" ] && ! env_has PT_COOKIE_DOMAIN; then
+  api_parent="${DOMAIN#*.}" console_parent="${console#*.}"
+  case "$DOMAIN" in http://*) api_parent="" ;; esac
+  if [ -n "$api_parent" ] && [ "$api_parent" = "$console_parent" ] && [ "$api_parent" != "$DOMAIN" ] \
+     && case "$api_parent" in *.*) true ;; *) false ;; esac; then
+    env_set PT_COOKIE_DOMAIN ".$api_parent"
+  fi
+fi
+
+# ── Report ────────────────────────────────────────────────────────────────
+say "Wrote $ENV_FILE"
+say "  domain:     $DOMAIN"
+say "  previews:   $(or_else PT_SBX_DOMAIN '(off: pass --sbx-domain)')"
+say "  console:    $(or_else PT_CONSOLE_DOMAIN '(off: pass --console-domain)')"
+say "  private IP: $PRIVATE_IP${IP_NOTE:+ ($IP_NOTE)}"
+say "  version:    $(env_get PT_VERSION)"
+say "  profiles:   $(or_else COMPOSE_PROFILES '(none)')"
+[ -z "$GENERATED" ] || say "  generated:  ${GENERATED# }"
+[ -z "$KEPT" ] || say "  kept:       ${KEPT# }"
+if ! is_private_ipv4 "$PRIVATE_IP" && [ "$PRIVATE_IP" != "127.0.0.1" ]; then
+  say ""
+  s3note=""; if has_profile s3; then s3note=" and the S3 store (:$(or_else PT_S3_PORT 9000))"; fi
+  say "NOTE: $PRIVATE_IP is a public address. Postgres (:$(or_else PT_POSTGRES_PORT 5432))$s3note"
+  say "are published on it so sandbox hosts can reach them. Docker-published ports bypass ufw:"
+  say "allow only your hosts in the DOCKER-USER chain, or use a private network (WireGuard,"
+  say "Tailscale) and re-run with --private-ip."
+fi

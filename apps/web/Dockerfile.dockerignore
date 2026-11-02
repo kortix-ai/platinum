@@ -1,0 +1,15 @@
+# Build context is the repository root (docker build -f apps/web/Dockerfile .).
+# The docs site inside the console is synced from docs/ and skills/ at build time.
+*
+!apps/web
+!docs
+!skills
+
+**/node_modules
+**/.next
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+**/.DS_Store

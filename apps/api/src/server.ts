@@ -1119,11 +1119,12 @@ ${[
   // placed warm-pool sandboxes on the new host, every one failed-start
   // with "template kernel missing on this host" because there was no
   // way to pull the rootfs across regions.
-  // Host side is minio-go, which wants host[:port] with NO scheme ("Endpoint
-  // url cannot have fully qualified paths" and the host runs with S3 off,
-  // archive local-only). The CP's own client normalises either form, so an
-  // operator who wrote https:// here never saw a problem on the CP.
-  ['PT_S3_ENDPOINT',   process.env.PT_S3_ENDPOINT?.replace(/^https?:\/\//, '').replace(/\/+$/, '')],
+  // Copied with its scheme: the host agent accepts host[:port] or
+  // http(s)://host[:port] (internal/s3 splitEndpoint), and an explicit scheme
+  // decides TLS there. Stripping it turned an http:// store (a bundled
+  // S3-compatible service on a private network) into an https:// one the host
+  // could never reach. A bare host is unchanged.
+  ['PT_S3_ENDPOINT',   process.env.PT_S3_ENDPOINT?.trim().replace(/\/+$/, '')],
   ['PT_S3_REGION',     process.env.PT_S3_REGION],
   ['PT_S3_BUCKET',     process.env.PT_S3_BUCKET],
   ['PT_S3_ACCESS_KEY', process.env.PT_S3_ACCESS_KEY],
