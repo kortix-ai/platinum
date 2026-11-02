@@ -39,6 +39,7 @@ dbTest('a dropped connection is logged with the connection age and idle time', a
   const admin = postgres(url, { max: 1, onnotice() {} });
   const pg = postgres(url, { max: 1, onnotice() {}, connection: { application_name: app } as any });
   const warns: string[] = [];
+  let wrapped0: postgres.Sql | null = null;
   const spy = spyOn(console, 'warn').mockImplementation(((...a: unknown[]) => { warns.push(a.join(' ')); }) as any);
   try {
     await pg`SELECT 1`;
@@ -53,7 +54,9 @@ dbTest('a dropped connection is logged with the connection age and idle time', a
 
     // The recovered-read line carries it: a pure read the server's session
     // end cut short is re-run on a fresh connection.
-    const wrapped = withReadOnlyRetry(postgres(url, { max: 1, onnotice() {}, connection: { application_name: app } as any }));
+    const wrapRaw = postgres(url, { max: 1, onnotice() {}, connection: { application_name: app } as any });
+    wrapped0 = wrapRaw;
+    const wrapped = withReadOnlyRetry(wrapRaw);
     await wrapped.unsafe('SELECT 1');
     await Bun.sleep(1200);
     const read = wrapped.unsafe("SELECT pg_sleep(1.5), 1 AS x");
@@ -65,6 +68,7 @@ dbTest('a dropped connection is logged with the connection age and idle time', a
   } finally {
     spy.mockRestore();
     await pg.end({ timeout: 1 });
+    await wrapped0?.end({ timeout: 1 });
     await admin.end({ timeout: 1 });
   }
 }, 30_000);
