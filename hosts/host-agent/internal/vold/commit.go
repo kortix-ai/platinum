@@ -712,6 +712,7 @@ func (m *Mount) guestHas(c string) bool {
 // guest-written image can reach a lot of code) fails this commit only: the
 // epoch stays frozen and retries, and the daemon keeps serving every mount.
 func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, err error) {
+	defer faultsAsPanics()()
 	m.commitMu.Lock()
 	defer m.commitMu.Unlock()
 	if m.reopened.Load() {
@@ -2561,6 +2562,7 @@ const maxResubmits = 3
 
 // safely runs fn, turning a panic into an error.
 func safely(fn func() error) (err error) {
+	defer faultsAsPanics()()
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("vold: panic: %v", p)

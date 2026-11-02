@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -567,11 +568,24 @@ func writeFile(p string, b []byte) error {
 // costs 5 to 10 ms, and state.json is written inside the commit pause.
 func writeFileDurable(p string, b []byte) error { return writeFile(p, b) }
 
+// faultsAsPanics makes a memory fault in the calling goroutine (a read of a
+// mapping already unmapped, SIGBUS past the end of a truncated file) a panic
+// its recover catches. Without it the runtime ends the process on the fault,
+// and one mount's bug stalls every mount on the host until the next daemon
+// recovers them. It returns the restore, for a defer.
+func faultsAsPanics() func() {
+	old := debug.SetPanicOnFault(true)
+	return func() { debug.SetPanicOnFault(old) }
+}
+
 // ---- block I/O ----
 
 // handle serves one ublk request. A request that trips a bug fails with EIO
-// and leaves the daemon, and every other mount on the host, serving.
+// and leaves the daemon, and every other mount on the host, serving. That
+// includes a memory fault: a read of an epoch file already unmapped is a
+// panic here, not a SIGSEGV that ends the daemon (faultsAsPanics).
 func (m *Mount) handle(r *ublk.Request) (res int32) {
+	defer faultsAsPanics()()
 	defer func() {
 		if p := recover(); p != nil {
 			m.ioErr("request", r.Off, r.Len, fmt.Errorf("panic: %v", p))

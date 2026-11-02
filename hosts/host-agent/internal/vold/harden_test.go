@@ -104,6 +104,35 @@ func TestHandleRecovers(t *testing.T) {
 	}
 }
 
+// A request that reads an epoch whose files were unmapped under it (the
+// use-after-unmap a racing retire caused) fails with EIO. Before, the fault
+// was a SIGSEGV that ended the daemon: every mount on the host stalled until
+// the next daemon recovered them, and this test binary died with it.
+func TestHandleSurvivesUnmappedEpoch(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	ctx := context.Background()
+	w := &ublk.Request{Ctx: ctx, Op: ublk.OpWrite, Off: 0, Len: UnitSize, Buf: bytes.Repeat([]byte{7}, UnitSize)}
+	if got := m.handle(w); got != int32(UnitSize) {
+		t.Fatalf("write = %d", got)
+	}
+	bm := m.ls.Load().active.bm
+	if err := syscall.Munmap(bm.mem); err != nil { // the slices into it stay, as after a racing close
+		t.Fatal(err)
+	}
+	r := &ublk.Request{Ctx: ctx, Op: ublk.OpRead, Off: 0, Len: UnitSize, Buf: make([]byte, UnitSize)}
+	if got := m.handle(r); got != -int32(syscall.EIO) {
+		t.Fatalf("read of an unmapped epoch = %d, want -EIO", got)
+	}
+	// The same fault anywhere safely runs (prefetch, the commit's helpers).
+	if err := safely(func() error { faultSink = bm.written[0]; return nil }); err == nil {
+		t.Fatal("safely: a fault on unmapped memory read as success")
+	}
+	bm.mem = nil // already unmapped: the cleanup must not unmap it again
+}
+
+// faultSink keeps a read the test means to fault from being optimized away.
+var faultSink uint64
+
 type fakeGuest struct {
 	caps      []string
 	freezeErr error
