@@ -81,13 +81,23 @@ export function isTransientDbConnectionError(err: unknown): boolean {
   return anyLink(err, isTransientConnectionLink);
 }
 
+// The socket was reset or broken under a statement: the runtime's own errno
+// error (`read ECONNRESET`, `write EPIPE`), with no pooler code. Prod
+// 2026-11-02 15:59:24: a connection hung ~54 s and was then reset; requests on
+// it answered 500 (GET /v1/volumes/:id, a host meta-flushed) and a pure read was
+// not re-run. The message match is anchored, like the read-only one below: the
+// phrase quoted inside another error is not this.
+const SOCKET_RESET_CODES = ['ECONNRESET', 'EPIPE'];
+const SOCKET_RESET_MESSAGE = /^(read|write) (ECONNRESET|EPIPE)\b/;
+
 function isTransientConnectionLink(err: unknown): boolean {
   const e = err as { code?: string; message?: string } | null | undefined;
   const codes = ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'];
-  if (e?.code && codes.includes(e.code)) return true;
+  if (e?.code && (codes.includes(e.code) || SOCKET_RESET_CODES.includes(e.code))) return true;
   const msg = String(e?.message ?? err ?? '');
   // Bun's socket layer: a write on a connection the pooler already closed.
-  return new RegExp(`\\b(${codes.join('|')})\\b`).test(msg) || /\bSocket is closed\b/.test(msg);
+  return new RegExp(`\\b(${codes.join('|')})\\b`).test(msg) || /\bSocket is closed\b/.test(msg)
+    || SOCKET_RESET_MESSAGE.test(msg.trim());
 }
 
 /**
@@ -104,7 +114,9 @@ export function isDroppedConnectionError(err: unknown): boolean {
 
 function isDroppedConnectionLink(err: unknown): boolean {
   const e = err as { code?: string } | null | undefined;
-  return ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', '57P01', '57P02'].includes(String(e?.code ?? ''));
+  // A reset socket (ECONNRESET, EPIPE) is the same: the statement may have run.
+  return ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', '57P01', '57P02', ...SOCKET_RESET_CODES]
+    .includes(String(e?.code ?? ''));
 }
 
 /**

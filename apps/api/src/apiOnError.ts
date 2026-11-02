@@ -10,7 +10,7 @@ import type { AuthCtx } from './auth';
 import { AuthOverloadedError, AuthUnavailableError } from './authSemaphore';
 import { brakeShed, shedRetryAfterSeconds } from './sheddingBrake';
 import { captureException } from './observability';
-import { isReadOnlyDbError, isDatabaseUnavailableError } from './dbErrors';
+import { isReadOnlyDbError, isDatabaseUnavailableError, isTransientDbConnectionError } from './dbErrors';
 import { maybeLogDbBlockers } from './dbBlockers';
 
 // ASYNC. The overload branch below awaits the shed brake; Hono resolves a
@@ -89,12 +89,13 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
   // (Jul 28 18:44–00:10) surfaced 7 unhandled 500s on the host poll route as
   // `write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432` — same transient
   // class (fresh connection succeeds on retry), same correct answer: 503.
-  if (['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'].includes(err?.code)
-      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED|CONNECT_TIMEOUT)\b/.test(m)
-      // Bun's socket layer rejects a write on a connection the pooler already
-      // closed with a bare 'Socket is closed' and no code: prod 2026-10-29 sent
-      // these to hosts as 500 internal, which they do not retry.
-      || /\bSocket is closed\b/.test(m)) {
+  // Bun's socket layer rejects a write on a connection the pooler already
+  // closed with a bare 'Socket is closed' and no code: prod 2026-10-29 sent
+  // these to hosts as 500 internal, which they do not retry. A socket reset
+  // (`read ECONNRESET`, `write EPIPE`) is the same class: prod 2026-11-02 sent
+  // GET /v1/volumes/:id and a host's meta-flushed to 500 on one. One list for
+  // both, in dbErrors.isTransientDbConnectionError.
+  if (isTransientDbConnectionError(err)) {
     console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
     return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
   }
