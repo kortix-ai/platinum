@@ -57,6 +57,10 @@ else
   TARGET="${parts[0]}"   # single data partition — no RAID needed, still one volume
 fi
 mkfs.xfs -m reflink=1 -L "$LABEL" -f "$TARGET"
+# The partitions just wiped may still be named in /etc/fstab (a Scaleway install
+# mounts its data partition at /data). Their UUIDs are gone now, and a boot
+# would hang on them in emergency mode, so drop those entries.
+bash "$(dirname "$0")/scripts/fstab-drop-stale.sh" || true
 sz=$(blockdev --getsize64 "$TARGET" 2>/dev/null || echo 0)
 echo "Done: $LABEL on $TARGET (~$(( sz/1000000000 )) GB / $(( sz/1000000000000 )).$(( sz/100000000000%10 )) TB)."
 echo "Run install.sh / 01-bootstrap.sh next — it auto-mounts LABEL=$LABEL at /var/platinum/data"

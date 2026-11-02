@@ -431,6 +431,12 @@ describe('regional cache-node registry lifecycle', () => {
     expect(await authenticate(nodeKey, 'internal')).toBeNull();
     __clearAuthCacheForTests();
     expect(await authenticate(nodeKey, 'internal')).toBeNull();
+    // Every OTHER control-plane process is told by a row written in the same
+    // transaction as the revoke (authInvalidation.ts).
+    const nodeKeyCacheKey = `apikey:${nodeKey.split('_').slice(0, 3).join('_')}`;
+    const told = await pg!`SELECT 1 FROM auth_invalidations WHERE cache_key = ${nodeKeyCacheKey}`;
+    expect(told.length).toBe(1);
+    await pg!`DELETE FROM auth_invalidations WHERE cache_key = ${nodeKeyCacheKey}`;
 
     // An already-authenticated in-flight heartbeat receives the incident stop.
     const disabledHeartbeat = await heartbeat.request(`/internal/cache-nodes/${nodeId}/heartbeat`, {

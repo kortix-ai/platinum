@@ -25,6 +25,9 @@ async function hmac(payloadBytes: Uint8Array): Promise<Uint8Array> {
 // generation; an old token whose port was revoked + re-exposed has a stale g
 // and 401s. Without this, a leaked URL stayed valid forever once the port
 // was re-exposed at any future point.
+/** The preview-token secret, for the CP's pre-upgrade check of a private port's WebSocket. */
+export function previewTokenSecret(): string { return SECRET; }
+
 export async function mintHmacToken(sandboxId: string, port: number, ttlSeconds: number, generation: number = 0): Promise<string> {
   const payload = { s: sandboxId, p: port, g: generation, x: Math.floor(Date.now() / 1000) + ttlSeconds };
   const payloadBytes = new TextEncoder().encode(JSON.stringify(payload));
@@ -32,7 +35,6 @@ export async function mintHmacToken(sandboxId: string, port: number, ttlSeconds:
   return `${b64url(payloadBytes)}.${b64url(sig)}`;
 }
 
-// Token verification lives on the HOST side (sandbox-edge proxy, Go). The
-// CP only mints — verification belongs at the request-path layer that knows
-// the sandbox's current port-generation. Keeping a TS verifier here would
-// invite drift from the canonical Go one.
+// Token verification is the edge's (apps/edge/src/previewToken.ts verifyPreviewToken).
+// The CP runs that SAME function before answering a private port's WebSocket
+// upgrade (sandboxProxy.ts), so there is one verifier, not two that can drift.

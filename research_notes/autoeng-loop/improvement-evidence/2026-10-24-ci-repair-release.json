@@ -1,0 +1,834 @@
+{
+  "schema": 1,
+  "pr": 1926,
+  "testedHead": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+  "main": "96be179c4587eecc353b6beb164351848a3125ad",
+  "nativePrProof": {
+    "provider": "github-actions",
+    "head": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+    "pr": 1926,
+    "publishedChecks": [
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:57Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088165",
+        "name": "api-typecheck",
+        "startedAt": "2026-10-24T10:02:50Z",
+        "status": "COMPLETED",
+        "workflowName": "Quality"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:36Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346548/job/120844087993",
+        "name": "gitleaks",
+        "startedAt": "2026-10-24T10:02:50Z",
+        "status": "COMPLETED",
+        "workflowName": "Secret Scan"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:07:23Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088280",
+        "name": "test-guards",
+        "startedAt": "2026-10-24T10:02:50Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:03Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844087950",
+        "name": "edge-typecheck",
+        "startedAt": "2026-10-24T10:02:49Z",
+        "status": "COMPLETED",
+        "workflowName": "Quality"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:46Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088383",
+        "name": "api-unit",
+        "startedAt": "2026-10-24T10:02:55Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:11Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088045",
+        "name": "sdk-py-typecheck",
+        "startedAt": "2026-10-24T10:02:49Z",
+        "status": "COMPLETED",
+        "workflowName": "Quality"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:10:00Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088274",
+        "name": "api-int",
+        "startedAt": "2026-10-24T10:02:50Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:30Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088127",
+        "name": "web",
+        "startedAt": "2026-10-24T10:02:56Z",
+        "status": "COMPLETED",
+        "workflowName": "Quality"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:47Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088172",
+        "name": "edge",
+        "startedAt": "2026-10-24T10:02:49Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:05:23Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088027",
+        "name": "api-coverage",
+        "startedAt": "2026-10-24T10:02:56Z",
+        "status": "COMPLETED",
+        "workflowName": "Quality"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:03Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088287",
+        "name": "native-runtime",
+        "startedAt": "2026-10-24T10:02:49Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:22Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088088",
+        "name": "route-coverage",
+        "startedAt": "2026-10-24T10:02:56Z",
+        "status": "COMPLETED",
+        "workflowName": "Quality"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:25Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088288",
+        "name": "sdk",
+        "startedAt": "2026-10-24T10:02:49Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:14Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088106",
+        "name": "go-quality (hosts/host-agent)",
+        "startedAt": "2026-10-24T10:02:50Z",
+        "status": "COMPLETED",
+        "workflowName": "Quality"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:08Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088283",
+        "name": "mcp",
+        "startedAt": "2026-10-24T10:02:49Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:22Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088143",
+        "name": "go-quality (hosts/invm-agent)",
+        "startedAt": "2026-10-24T10:02:50Z",
+        "status": "COMPLETED",
+        "workflowName": "Quality"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:14Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088096",
+        "name": "go-quality (hosts/pt-ka)",
+        "startedAt": "2026-10-24T10:02:50Z",
+        "status": "COMPLETED",
+        "workflowName": "Quality"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:09Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088076",
+        "name": "nft-syntax",
+        "startedAt": "2026-10-24T10:02:50Z",
+        "status": "COMPLETED",
+        "workflowName": "Quality"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:36Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088308",
+        "name": "cli",
+        "startedAt": "2026-10-24T10:02:50Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:10Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088414",
+        "name": "web-unit",
+        "startedAt": "2026-10-24T10:02:57Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:50Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088262",
+        "name": "infra-sh",
+        "startedAt": "2026-10-24T10:02:50Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:09:11Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088429",
+        "name": "go (hosts/host-agent)",
+        "startedAt": "2026-10-24T10:02:58Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:04:04Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088371",
+        "name": "go (hosts/invm-agent)",
+        "startedAt": "2026-10-24T10:02:56Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:27Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088397",
+        "name": "go (hosts/pt-ka)",
+        "startedAt": "2026-10-24T10:02:56Z",
+        "status": "COMPLETED",
+        "workflowName": "Tests"
+      },
+      {
+        "__typename": "StatusContext",
+        "context": "Vercel",
+        "startedAt": "2026-10-24T10:03:23Z",
+        "state": "SUCCESS",
+        "targetUrl": "https://vercel.com/kortixai/platinum/6GRVtp3VDrokRyYQoTpNvwKmRf8Z"
+      },
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-24T10:03:24Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://vercel.com/github",
+        "name": "Vercel Preview Comments",
+        "startedAt": "2026-10-24T10:03:24Z",
+        "status": "COMPLETED",
+        "workflowName": ""
+      }
+    ],
+    "publishedCount": 26,
+    "allPublishedSucceeded": true,
+    "runs": [
+      {
+        "id": 40084346541,
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "event": "pull_request",
+        "path": ".github/workflows/tests.yml",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541"
+      },
+      {
+        "id": 40084346548,
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "event": "pull_request",
+        "path": ".github/workflows/secret-scan.yml",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346548"
+      },
+      {
+        "id": 40084346551,
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "event": "pull_request",
+        "path": ".github/workflows/quality.yml",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346551"
+      }
+    ],
+    "jobs": [
+      {
+        "id": 120844088172,
+        "name": "edge",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088172"
+      },
+      {
+        "id": 120844088262,
+        "name": "infra-sh",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088262"
+      },
+      {
+        "id": 120844088274,
+        "name": "api-int",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088274"
+      },
+      {
+        "id": 120844088280,
+        "name": "test-guards",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088280"
+      },
+      {
+        "id": 120844088283,
+        "name": "mcp",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088283"
+      },
+      {
+        "id": 120844088287,
+        "name": "native-runtime",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088287"
+      },
+      {
+        "id": 120844088288,
+        "name": "sdk",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088288"
+      },
+      {
+        "id": 120844088308,
+        "name": "cli",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088308"
+      },
+      {
+        "id": 120844088371,
+        "name": "go (hosts/invm-agent)",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088371"
+      },
+      {
+        "id": 120844088383,
+        "name": "api-unit",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088383"
+      },
+      {
+        "id": 120844088397,
+        "name": "go (hosts/pt-ka)",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088397"
+      },
+      {
+        "id": 120844088414,
+        "name": "web-unit",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088414"
+      },
+      {
+        "id": 120844088429,
+        "name": "go (hosts/host-agent)",
+        "runId": 40084346541,
+        "workflow": ".github/workflows/tests.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346541/job/120844088429"
+      },
+      {
+        "id": 120844087993,
+        "name": "gitleaks",
+        "runId": 40084346548,
+        "workflow": ".github/workflows/secret-scan.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346548/job/120844087993"
+      },
+      {
+        "id": 120844087950,
+        "name": "edge-typecheck",
+        "runId": 40084346551,
+        "workflow": ".github/workflows/quality.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844087950"
+      },
+      {
+        "id": 120844088027,
+        "name": "api-coverage",
+        "runId": 40084346551,
+        "workflow": ".github/workflows/quality.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088027"
+      },
+      {
+        "id": 120844088045,
+        "name": "sdk-py-typecheck",
+        "runId": 40084346551,
+        "workflow": ".github/workflows/quality.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088045"
+      },
+      {
+        "id": 120844088076,
+        "name": "nft-syntax",
+        "runId": 40084346551,
+        "workflow": ".github/workflows/quality.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088076"
+      },
+      {
+        "id": 120844088088,
+        "name": "route-coverage",
+        "runId": 40084346551,
+        "workflow": ".github/workflows/quality.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088088"
+      },
+      {
+        "id": 120844088096,
+        "name": "go-quality (hosts/pt-ka)",
+        "runId": 40084346551,
+        "workflow": ".github/workflows/quality.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088096"
+      },
+      {
+        "id": 120844088106,
+        "name": "go-quality (hosts/host-agent)",
+        "runId": 40084346551,
+        "workflow": ".github/workflows/quality.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088106"
+      },
+      {
+        "id": 120844088127,
+        "name": "web",
+        "runId": 40084346551,
+        "workflow": ".github/workflows/quality.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088127"
+      },
+      {
+        "id": 120844088143,
+        "name": "go-quality (hosts/invm-agent)",
+        "runId": 40084346551,
+        "workflow": ".github/workflows/quality.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088143"
+      },
+      {
+        "id": 120844088165,
+        "name": "api-typecheck",
+        "runId": 40084346551,
+        "workflow": ".github/workflows/quality.yml",
+        "head_sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/kortix-ai/platinum/actions/runs/40084346551/job/120844088165"
+      }
+    ],
+    "sourceWorkflowBlobs": [
+      {"path": ".github/workflows/tests.yml", "git_blob_oid": "6b4ef28be74c3886e5d371979884158b53bd203b"},
+      {"path": ".github/workflows/quality.yml", "git_blob_oid": "c1bfbaeb8defc63cd463736a48906f5fad409490"},
+      {"path": ".github/workflows/secret-scan.yml", "git_blob_oid": "618344245df8a42b10dea18623af1ee0c51a7299"},
+      {"path": ".github/workflows/sdk-ci.yml", "git_blob_oid": "8b16629ad2cb0faac6c0e58e10cc600ad49744f8"},
+      {"path": ".github/workflows/db-migrations.yml", "git_blob_oid": "d2b78194290f39b3add47ccca46e11e61d46498a"}
+    ],
+    "expectedWorkflows": [
+      ".github/workflows/tests.yml",
+      ".github/workflows/quality.yml",
+      ".github/workflows/secret-scan.yml"
+    ],
+    "sourceSDKScope": {
+      "sha": "3be0334d3e6314ccf621abd1fe38af9097ca3d99",
+      "workflow": ".github/workflows/sdk-ci.yml",
+      "workflow_blob": "8b16629ad2cb0faac6c0e58e10cc600ad49744f8",
+      "workflow_source_sha256": "9f0c29487c5de457185d74e350d3577eec09812bb45c0cf5073523d4ca026959",
+      "paths": [
+        "packages/**",
+        "verify/sdk-parity.sh",
+        "verify/_parity_*.ts",
+        "verify/_parity_*.py",
+        ".github/workflows/sdk-ci.yml"
+      ],
+      "changed_files": [
+        ".github/workflows/tests.yml",
+        "apps/api/src/responseStream.stall.fixture.ts",
+        "apps/api/src/responseStream.stall.int.test.ts",
+        "apps/api/src/sandboxProxy.stall.fixture.ts",
+        "apps/api/src/sandboxProxy.stall.int.test.ts",
+        "apps/api/src/stalledTcpClient.fixture.ts",
+        "apps/edge/src/rawHttpForward.admission.test.ts",
+        "apps/edge/src/rawHttpForward.stall.fixture.ts",
+        "apps/edge/src/rawHttpForward.stall.test.ts",
+        "infra/ci/README.md",
+        "infra/ci/fanout.test.ts",
+        "research_notes/autoeng-loop/BENCH.md",
+        "research_notes/autoeng-loop/improvement-evidence/2026-10-24-ci-quota-guard.json",
+        "research_notes/autoeng-loop/improvement-evidence/2026-10-24-ci-socket-python-repair.json",
+        "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-native-release.json",
+        "research_notes/autoeng-loop/improvement_history.jsonl",
+        "tests/README.md",
+        "tests/socket-receive-buffer.fixture.ts"
+      ],
+      "matched_delta": [],
+      "required": false
+    },
+    "sourceRequiredDeployments": {
+      "control-plane": {
+        "workflow": ".github/workflows/deploy-cp.yml",
+        "workflow_blob": "0a2712a5606e4cffa1eda1a2aeed07c272044d6e",
+        "paths": [
+          "apps/api/**",
+          "packages/**",
+          "infra/deploy-bundle.sh",
+          "infra/cp-swap.sh",
+          "infra/caddy/**",
+          "infra/env.sh",
+          "infra/scripts/select-cp-targets.py",
+          "infra/systemd/platinum-control-plane@.service",
+          ".github/workflows/deploy-cp.yml"
+        ],
+        "matched_delta": [
+          "apps/api/src/responseStream.stall.fixture.ts",
+          "apps/api/src/responseStream.stall.int.test.ts",
+          "apps/api/src/sandboxProxy.stall.fixture.ts",
+          "apps/api/src/sandboxProxy.stall.int.test.ts",
+          "apps/api/src/stalledTcpClient.fixture.ts"
+        ],
+        "required": true
+      },
+      "hosts": {
+        "workflow": ".github/workflows/deploy-hosts.yml",
+        "workflow_blob": "b6025b4a0d6a887cecc8bcab41f6576c5a4232a5",
+        "paths": [
+          "hosts/**",
+          "apps/edge/**",
+          "infra/build-host-binaries.sh",
+          "infra/deploy-hosts.sh",
+          "infra/env.sh",
+          "infra/scripts/apply-host-cas-env.sh",
+          "infra/scripts/render-edge-env.sh",
+          "infra/scripts/verify-control-plane-manifest.sh",
+          "infra/scripts/verify-host-agent-readback.sh",
+          "infra/scripts/select-cp-targets.py",
+          "infra/scripts/read-cp-runtime.sh",
+          "infra/scripts/cp-runtime-read.py",
+          "infra/scripts/resolve-host-cp.sh",
+          "infra/test/regional-deployment.test.sh",
+          "infra/test/verify-host-agent-readback.test.sh",
+          "infra/scripts/cleanup-legacy-volume-units.sh",
+          "infra/test/cleanup-legacy-volume-units.test.sh",
+          "infra/test/deploy-hosts-cas-env.test.sh",
+          "infra/restart-edge-proxy.sh",
+          "infra/scripts/host-install.sh",
+          "infra/pt-migrate-rsync-guard.sh",
+          "infra/scripts/apply-migrate-rsync-guard.sh",
+          "infra/test/pt-migrate-rsync-guard.test.sh",
+          "infra/scripts/verify-fleet-list.sh",
+          "infra/test/verify-fleet-list.test.sh",
+          "infra/scripts/ensure-host-netfilter.sh",
+          "infra/test/ensure-host-netfilter.test.sh",
+          "infra/scripts/ensure-direct-tcp-firewall.sh",
+          "infra/test/ensure-direct-tcp-firewall.test.sh",
+          "infra/test/deploy-hosts-secret-carrier.test.sh",
+          "infra/scripts/promote-host-secret-carrier.sh",
+          "infra/test/promote-host-secret-carrier.test.sh",
+          "infra/scripts/template-from-docker.sh",
+          "infra/scripts/build-guest-rootfs.sh",
+          "infra/systemd/platinum-host-agent.service",
+          "infra/systemd/platinum-edge-proxy.service",
+          ".github/workflows/deploy-hosts.yml"
+        ],
+        "matched_delta": [
+          "apps/edge/src/rawHttpForward.admission.test.ts",
+          "apps/edge/src/rawHttpForward.stall.fixture.ts",
+          "apps/edge/src/rawHttpForward.stall.test.ts"
+        ],
+        "required": true
+      }
+    },
+    "providerConfiguration": {
+      "legacyService": {
+        "active": "inactive",
+        "sub": "dead",
+        "unit": "disabled",
+        "result": "success"
+      },
+      "legacyDispatchVariablePresent": false,
+      "legacyReceiptVariablePresent": false,
+      "runnerLabels": {
+        "CI_RUNNER_DEPLOY": "vulcan-4vcpu-ubuntu-2404",
+        "CI_RUNNER_M": "vulcan-4vcpu-ubuntu-2404",
+        "CI_RUNNER_S": "ubuntu-24.04"
+      },
+      "nativeDeploymentWorkflowsActive": true
+    },
+    "observationCorrection": "Legacy observer waited for Platinum status namespace after controller was disabled. No missing test was treated as passing: every native source workflow and every job on the exact head independently completedsuccessfully. Disabled controller was not restarted or reconfigured.",
+    "failedHeadsNotRerun": [
+      "7589515f9082672a4923dd1cf3c367837067e1a3",
+      "1f08bdb258ce8766b4df162e7a415b5a93a095a9"
+    ]
+  },
+  "mainRuns": [
+    {
+      "id": 40087712556,
+      "path": ".github/workflows/quality.yml",
+      "status": "completed",
+      "conclusion": "success",
+      "head": "96be179c4587eecc353b6beb164351848a3125ad"
+    },
+    {
+      "id": 40087712575,
+      "path": ".github/workflows/secret-scan.yml",
+      "status": "completed",
+      "conclusion": "success",
+      "head": "96be179c4587eecc353b6beb164351848a3125ad"
+    },
+    {
+      "id": 40087712620,
+      "path": ".github/workflows/deploy-hosts.yml",
+      "status": "completed",
+      "conclusion": "failure",
+      "head": "96be179c4587eecc353b6beb164351848a3125ad"
+    },
+    {
+      "id": 40087712585,
+      "path": ".github/workflows/deploy-cp.yml",
+      "status": "completed",
+      "conclusion": "success",
+      "head": "96be179c4587eecc353b6beb164351848a3125ad"
+    }
+  ],
+  "controlPlaneJobs": [
+    {
+      "id": 120853923022,
+      "name": "tests / sdk",
+      "conclusion": "success"
+    },
+    {
+      "id": 120853923069,
+      "name": "tests / go (hosts/host-agent)",
+      "conclusion": "success"
+    },
+    {
+      "id": 120853923075,
+      "name": "tests / native-runtime",
+      "conclusion": "success"
+    },
+    {
+      "id": 120853923080,
+      "name": "tests / mcp",
+      "conclusion": "success"
+    },
+    {
+      "id": 120853923095,
+      "name": "tests / go (hosts/invm-agent)",
+      "conclusion": "success"
+    },
+    {
+      "id": 120853923101,
+      "name": "tests / api-int",
+      "conclusion": "success"
+    },
+    {
+      "id": 120853923126,
+      "name": "tests / edge",
+      "conclusion": "success"
+    },
+    {
+      "id": 120853923132,
+      "name": "tests / go (hosts/pt-ka)",
+      "conclusion": "success"
+    },
+    {
+      "id": 120853923136,
+      "name": "tests / test-guards",
+      "conclusion": "success"
+    },
+    {
+      "id": 120853923147,
+      "name": "tests / cli",
+      "conclusion": "success"
+    },
+    {
+      "id": 120853923150,
+      "name": "tests / api-unit",
+      "conclusion": "success"
+    },
+    {
+      "id": 120853923167,
+      "name": "tests / infra-sh",
+      "conclusion": "success"
+    },
+    {
+      "id": 120853923170,
+      "name": "tests / web-unit",
+      "conclusion": "success"
+    },
+    {
+      "id": 120855027985,
+      "name": "deploy",
+      "conclusion": "success"
+    },
+    {
+      "id": 120855267943,
+      "name": "smoke / smoke",
+      "conclusion": "success"
+    }
+  ],
+  "safeAffirmations": [
+    "\u2713 host-agent (15827096 bytes), cache-agent (7295128 bytes), invm-agent (6160536 bytes), pt-ka (999576 bytes), pt-volfs (1346232 bytes)",
+    "\u2713 control-plane auth runtime dependencies load",
+    "\u2713 blue healthy on :3001 and serving :3000 (reusePort). Draining green.",
+    "\u2713 SWAP OK \u2014 now serving blue (git:96be179c4587)",
+    "\u2713 dev-cp serving git:96be179c4587",
+    "\u2713 https://api-dev.platinum.dev/health 200 status:ok (TLS verified)",
+    "\u2713 https://api-dev.platinum.dev/ manifest OK",
+    "\u2713 https://api-dev.platinum.dev auth gate alive (401)",
+    "\u2713 https://api-dev.platinum.dev/status renders create/resume/stop performance",
+    "\u2713 dev-cp serving git:96be179c4587 (status:ok)",
+    "\u2713 authenticated list 200 on https://api-dev.platinum.dev"
+  ],
+  "publicTlsReadback": [
+    {
+      "path": "/health",
+      "status": 200,
+      "healthStatus": "ok"
+    },
+    {
+      "path": "/",
+      "status": 200,
+      "sourceVersion": "git:96be179c4587"
+    },
+    {
+      "path": "/v1/sandboxes",
+      "status": 401
+    }
+  ],
+  "hostRelease": "BLOCKED_BY_API_INT_BILLING_TEST",
+  "hostFailedJob": 120853923260,
+  "hostFailure": {
+    "file": "apps/api/src/billingCutoverBoundary.int.test.ts",
+    "line": 196,
+    "expectedStraddling": 0,
+    "actualStraddling": 2,
+    "ownRowsFilterWasEmpty": true,
+    "cause": "UNDER_INVESTIGATION"
+  },
+  "stagingProduction": "UNCHANGED",
+  "webRouting": "UNCHANGED",
+  "noSpeedClaim": true
+}

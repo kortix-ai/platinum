@@ -1,0 +1,56 @@
+{
+  "encoding": "pt-native-json-cas-v1",
+  "nativeValuesVerified": 8960,
+  "results": [
+    {
+      "label": "AA1",
+      "rawSha256": "aec98b25c475a8bbffb56497e4fea4b27d427eb70aae9ca63fafb31ee5339783",
+      "rawBytes": 12072917,
+      "exactOriginalBytes": true,
+      "samples": 20,
+      "writes": 800
+    },
+    {
+      "label": "AA2",
+      "rawSha256": "394c4ca1de616ec905081c9f9de7b88fcf894c8ee4c48349d288901bb339a094",
+      "rawBytes": 12074134,
+      "exactOriginalBytes": true,
+      "samples": 20,
+      "writes": 800
+    },
+    {
+      "label": "A1",
+      "rawSha256": "16be4d0abc0911aaba5f24b774ff6efa7f2064a86c7a1e554ee615a6cafddb8d",
+      "rawBytes": 12070857,
+      "exactOriginalBytes": true,
+      "samples": 20,
+      "writes": 800
+    },
+    {
+      "label": "B1",
+      "rawSha256": "86715bb8895a2262804d0b5a5e82507f39827e8f693e1d8daa0ea66e4b75d56a",
+      "rawBytes": 12066299,
+      "exactOriginalBytes": true,
+      "samples": 20,
+      "writes": 800
+    },
+    {
+      "label": "B2",
+      "rawSha256": "dbf750944c93d477683ed831c77eda86adbc7d2156ceb78be406199054628103",
+      "rawBytes": 12067351,
+      "exactOriginalBytes": true,
+      "samples": 20,
+      "writes": 800
+    },
+    {
+      "label": "A2",
+      "rawSha256": "e7e9e958dc5159559146294ebd65a58dbdd43313595bc15ddddfec454a3d2d9f",
+      "rawBytes": 12072398,
+      "exactOriginalBytes": true,
+      "samples": 20,
+      "writes": 800
+    }
+  ],
+  "totalSamples": 120,
+  "totalWrites": 4800
+}

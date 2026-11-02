@@ -17,9 +17,14 @@
 #
 # TEST_SLOT_DATABASE_URL (a URL containing the literal `{slot}`): every running
 #   file gets DATABASE_URL with `{slot}` replaced by a number 1..jobs that no
-#   other running file holds. The caller creates those databases first (api-int
-#   clones its migrated database once per slot), so concurrent files never see
-#   each other's rows, advisory locks or LISTEN channels.
+#   other running file holds. It must be paired with the template opt-in below;
+#   a slot URL alone fails closed rather than reusing another file's rows.
+#
+# TEST_DATABASE_TEMPLATE_URL: explicitly opt in to a fresh clone BEFORE EACH
+#   FILE, while holding its slot lease (at most four workers). This must name a
+#   pristine, migrated platinum_test[_suffix] database; the slot URL must use
+#   the same connection/auth/options and name <template>_w{slot}, slots 1..4.
+#   Missing settings or reset failure fail the file without starting its test.
 #
 # TEST_SERIAL_FILES (whitespace-separated paths): files whose subject is shared
 #   by every process on the machine, so no per-worker copy can isolate them (the
@@ -34,6 +39,13 @@ set -uo pipefail
 logdir="${1:?usage: test-files.sh <log-dir> [jobs] < file-list}"
 jobs="${2:-${TEST_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}}"
 [ "$jobs" -ge 1 ] 2>/dev/null || jobs=1
+test_database_isolation=0
+if [ "${TEST_DATABASE_TEMPLATE_URL+x}" = x ] || [ "${TEST_SLOT_DATABASE_URL+x}" = x ]; then
+  test_database_isolation=1
+  [ "$jobs" -le 4 ] || jobs=4
+fi
+test_database_reset_script="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/test-database-reset.ts"
+export test_database_reset_script test_database_isolation
 
 mkdir -p "$logdir/slots"
 list="$logdir/files.txt"
@@ -48,7 +60,7 @@ grep -xF -f "$logdir/serial.txt" "$list" > "$logdir/serial-present.txt" || true
 # One file: claim a database slot if asked to, run it, keep its output in its
 # own log, record a failure. Exported so xargs' bash workers can call it.
 run_one() {
-  local dir="$1" jobs="$2" f="$3" slot="" t0 cov=()
+  local dir="$1" jobs="$2" f="$3" slot="" t0 reset_ok=1 cov=()
   local name; name=$(printf %s "$f" | tr '/' '_')
   local log="$dir/$name.log"
   if [ -n "${TEST_SLOT_DATABASE_URL:-}" ]; then
@@ -65,7 +77,16 @@ run_one() {
   [ -z "$slot" ] || export DATABASE_URL="${TEST_SLOT_DATABASE_URL//\{slot\}/$slot}"
   [ -z "${TEST_COVERAGE_DIR:-}" ] || cov=(--coverage --coverage-reporter=lcov "--coverage-dir=$TEST_COVERAGE_DIR/$name")
   t0=$(date +%s)
-  if bun test ${cov[@]+"${cov[@]}"} "$f" > "$log" 2>&1; then
+  : > "$log"
+  if [ "$test_database_isolation" -eq 1 ]; then
+    if [ -z "$slot" ]; then
+      echo "[test-database-reset] TEST_SLOT_DATABASE_URL is required for template isolation." >> "$log"
+      reset_ok=0
+    elif ! bun --no-env-file "$test_database_reset_script" >> "$log" 2>&1; then
+      reset_ok=0
+    fi
+  fi
+  if [ "$reset_ok" -eq 1 ] && bun --no-env-file test ${cov[@]+"${cov[@]}"} "$f" >> "$log" 2>&1; then
     echo "ok   $f ($(( $(date +%s) - t0 ))s)"
   else
     echo "FAIL $f ($(( $(date +%s) - t0 ))s)"

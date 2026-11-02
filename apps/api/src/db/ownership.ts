@@ -31,6 +31,11 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   'bauth_oauth_client', 'bauth_cutover',
   // ours
   'api_keys', 'token_revocations', 'org_tombstones', 'org_suspensions', 'org_auto_tier',
+  // credential-cache invalidations (authInvalidation.ts). Global for the same
+  // reason api_keys is, and it MUST ride the same publication: a regional
+  // control plane reads it from its replica so that the row and the revoke it
+  // describes become visible in one apply transaction.
+  'auth_invalidations',
   'user_spend_limits', 'cloud_providers',
   // configuration
   'app_config',
@@ -61,6 +66,10 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // whose trigger fills it. It is also fleet-wide pricing: a region with its own
   // epochs would price the same byte-hour differently.
   'volume_billing_config_epochs',
+  // Where each volume lives: name and home region only, so any region can
+  // route to it. The volume itself (rows, commits, blocks) stays regional.
+  // Written by the owning region through dbGlobal (vol/directory.ts).
+  'volume_directory',
 ]);
 
 /** Tables owned by each region's own database. Listed explicitly so the test can demand a decision for every table. */
@@ -70,6 +79,10 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'cache_nodes', 'cache_node_bootstrap_tokens', 'cache_node_insight',
   // sandboxes
   'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'snapshots',
+  // each running cell's celld /state, as this region's hosts report it (cellStates.ts)
+  'cell_states',
+  // in-flight create admissions: counted with this region's sandboxes rows
+  'sandbox_spawn_admissions',
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
   // which templates are resident in THIS region's bucket — written by this
   // region's replicator, read by this region's placement; nothing else needs it
@@ -91,9 +104,11 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'juicefs_volume_operations', 'juicefs_volume_rate_events',
   // Volumes v1: commit chain, mounts, write intents, the merge FIFO and derived
   // sub_path images. All keyed to volumes, which is regional.
-  'volume_commits', 'volume_tags', 'volume_mounts', 'volume_commit_intents', 'volume_merge_jobs',
+  'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
   'volume_drive_log',
-  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks',
+  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads',
+  // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
+  'volume_chunks',
   // metering, produced where the sandboxes run; settled into the global ledger
   // by the region's own finalizer through dbGlobal (billing_usage_outbox is the
   // hand-off queue and lives with its producer)
@@ -106,12 +121,21 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // per-region scratch state (the sampler cursor)
   'region_state',
   'billing_request_watermarks', 'billing_request_journal', 'billing_writer_fence_hits', 'status_samples',
+  // one row per named-model inference request, written by the serving region
+  'inference_requests',
   // coordination among this region's control planes
   // Volume metering. Written by triggers on volumes / volume_snapshots
   // (migration 0108), which are regional, so a trigger cannot place them
   // anywhere else. The money they become reaches the global database the same
   // way every other regional meter does — through the settlement outbox.
-  'volume_billing_intervals', 'volume_billing_usage', 'volume_barriers',
+  'volume_billing_intervals', 'volume_billing_interval_closes', 'volume_billing_usage', 'volume_barriers',
+  // A sandbox's scratch disk: one host's local file, billed through the same
+  // volume meter (migration 0159), so regional with its sandbox.
+  'sandbox_scratch_disks',
+  // The volume meter's billing events (GET /v1/billing/events), written with its
+  // receipts; a Worker folder's measured bytes, billed by the same meter; and
+  // the per-org counters of work Platinum absorbs (migration 0165).
+  'volume_billing_events', 'worker_storage_usage', 'org_internal_costs',
   // Storage nodes are fleet hardware, like hosts and cache_nodes.
   'storage_nodes', 'storage_node_bootstrap_tokens',
   // Per-host CAS tier counters: foreign-keyed to hosts, which is regional.

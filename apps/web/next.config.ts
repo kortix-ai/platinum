@@ -1,6 +1,7 @@
 import type { NextConfig } from "next";
 import { createMDX } from "fumadocs-mdx/next";
 import { AGENT_LINK_HEADER } from "./lib/agent-discovery";
+import { SECURITY_HEADERS } from "./lib/security-headers";
 
 // Every Vercel branch supplies its matching control-plane origin. Browser HTTP
 // stays same-origin while dev, staging, and production remain isolated.
@@ -26,6 +27,12 @@ const nextConfig: NextConfig = {
 
   async headers() {
     return [{
+      // Anti-framing + baseline CSP/nosniff/Referrer-Policy on EVERY route
+      // (security review M3/LM3). Why each one, and why there is no
+      // script-src or HSTS here: lib/security-headers.ts.
+      source: "/:path*",
+      headers: [...SECURITY_HEADERS],
+    }, {
       source: "/",
       headers: [
         { key: "Link", value: AGENT_LINK_HEADER },

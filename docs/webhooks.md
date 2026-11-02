@@ -54,7 +54,7 @@ Subscribe with exact event names or `["*"]`. The API rejects patterns like `"san
 | Event | Fires when | `data` fields |
 |---|---|---|
 | `sandbox.created` | `POST /v1/sandboxes` succeeds | `sandbox_id, host_id, template, cpu, ram_mb, disk_gb, via` (`"restore"` \| `"cold-boot"`) |
-| `sandbox.state_updated` | A sandbox changes lifecycle state | `sandbox_id, state, internal_ip` |
+| `sandbox.state_updated` | A sandbox changes lifecycle state | `sandbox_id, state, internal_ip`; a host-confirmed stop to `stopped` adds `memory_saved` (`true` \| `false` \| `null`, see [What a stop saved](sandboxes.md#what-a-stop-saved)) |
 | `sandbox.deleted` | A sandbox is deleted | `sandbox_id, host_id` |
 | `template.state_updated` | An async template build finishes | `template_id, state` (`ready` \| `failed`), `image` |
 | `org.usage_alert` | Org spend crosses a configured alert threshold | `spend_micros, alert_micros` |
@@ -71,17 +71,26 @@ POST /hooks/platinum HTTP/1.1
 Content-Type:             application/json
 x-pt-event:               sandbox.state_updated
 x-pt-delivery-webhook-id: wh_01K…
+x-pt-delivery-id:         whd_01K…
 x-pt-signature:           sha256=<hex>
 
 {
-  "event":  "sandbox.state_updated",
-  "org_id": "org_01K…",
-  "ts":     "2026-07-17T16:24:00.000Z",
-  "data":   { "sandbox_id": "sbx_01K…", "state": "running", "internal_ip": "10.42.1.7" }
+  "event":       "sandbox.state_updated",
+  "org_id":      "org_01K…",
+  "ts":          "2026-07-17T16:24:00.000Z",
+  "delivery_id": "whd_01K…",
+  "data":        { "sandbox_id": "sbx_01K…", "state": "running", "internal_ip": "10.42.1.7" }
 }
 ```
 
 Every delivery has this shape. `data` holds the event-specific fields.
+
+| Field | Meaning |
+|---|---|
+| `ts` | When this attempt was sent. Each retry gets a new `ts`. |
+| `delivery_id` | One id per delivery. Every retry of a delivery carries the same id. It matches `x-pt-delivery-id` and the `id` in the deliveries list. |
+
+New fields may be added to the envelope. Ignore fields you do not use.
 
 ## Verify the signature
 
@@ -106,6 +115,47 @@ import hmac, hashlib
 def verify(sig: str, raw_body: bytes, secret: str) -> bool:
     expect = "sha256=" + hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(sig, expect)
+```
+
+## Reject replays
+
+A valid signature proves Platinum sent the body. It does not prove the request is new. Someone who captures a delivery can send it again. After the signature check, read `ts` and `delivery_id` from the body, not the headers:
+
+1. Reject a delivery whose `ts` is more than 5 minutes from your clock.
+2. Reject a `delivery_id` you have already processed.
+
+Keep processed ids for at least 8 hours. That covers the automatic retry schedule, so a retry of a delivery you already handled is also dropped.
+
+```ts
+const seen = new Map<string, number>(); // delivery_id -> processed at (use a shared store in production)
+
+function accept(sig: string, rawBody: string, secret: string): boolean {
+  if (!verify(sig, rawBody, secret)) return false;
+  const { ts, delivery_id } = JSON.parse(rawBody);
+  if (Math.abs(Date.now() - Date.parse(ts)) > 5 * 60_000) return false;
+  if (seen.has(delivery_id)) return false;
+  seen.set(delivery_id, Date.now());
+  return true;
+}
+```
+
+```python
+import json, time
+from datetime import datetime
+
+seen: dict[str, float] = {}  # delivery_id -> processed at (use a shared store in production)
+
+def accept(sig: str, raw_body: bytes, secret: str) -> bool:
+    if not verify(sig, raw_body, secret):
+        return False
+    env = json.loads(raw_body)
+    sent = datetime.fromisoformat(env["ts"].replace("Z", "+00:00")).timestamp()
+    if abs(time.time() - sent) > 300:
+        return False
+    if env["delivery_id"] in seen:
+        return False
+    seen[env["delivery_id"]] = time.time()
+    return True
 ```
 
 ## Handle retries

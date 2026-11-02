@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -157,8 +159,15 @@ func (r *sqliteRig) src() volSQLiteSrc {
 
 // run runs sets through volSQLiteScript in the directory.
 func (r *sqliteRig) run(sets []*volSQLiteSet, env ...string) [][]volGuardResult {
+	// Match the production guest's existing execution budget, and kill the
+	// shell's descendants too if a regression leaves an inventory reader stuck.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 	args, _ := volSQLiteArgs(sets, r.g.abs)
-	cmd := exec.Command("sh", append([]string{"-c", volSQLiteScript, "sh"}, args...)...)
+	cmd := exec.CommandContext(ctx, "sh", append([]string{"-c", volSQLiteScript, "sh"}, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
 	cmd.Env = append(os.Environ(), env...)
 	out, err := cmd.Output()
 	if err != nil {
@@ -233,6 +242,233 @@ func TestVolSQLiteSetKeepsAWholeDatabaseAtEveryStep(t *testing.T) {
 						t.Fatalf("head's content is recorded as %x, want %x", last.vid, volimg.SQLiteCanonVid(f.h))
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestVolSQLiteSetPreservesDatabaseWhenHolderInventoryStalls(t *testing.T) {
+	needPython3SQLite(t)
+	for _, mode := range []string{"ino", "path"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newSQLiteRig(t)
+			f := &volSQLiteFam{key: "x.db"}
+			before := map[string][]byte{
+				"x.db":         sqliteFixture(t, "rb.db"),
+				"x.db-journal": sqliteFixture(t, "rb.db-journal"),
+			}
+			f.m[0] = r.local("x.db", before["x.db"], "vc-guest")
+			f.m[2] = r.local("x.db-journal", before["x.db-journal"], "vc-guest")
+			f.h[0] = r.head("x.db", sqliteFixture(t, "wal.db"), "vc-head")
+			f.h[1] = r.head("x.db-wal", sqliteFixture(t, "wal.db-wal"), "vc-head")
+			plan := func() *volSQLiteSet {
+				t.Helper()
+				set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
+				if err != nil || kept || set == nil {
+					t.Fatalf("plan: %v kept=%v set=%v", err, kept, set)
+				}
+				return set
+			}
+			set := plan()
+			tool := "cat"
+			pathScan := ""
+			if mode == "path" {
+				tool, pathScan = "ls", "1"
+			}
+			realTool, err := exec.LookPath(tool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			shim, inventoryDir := t.TempDir(), t.TempDir()
+			visited := filepath.Join(shim, "visited")
+			// Publish a partial inventory that contains no database holder,
+			// then stop answering and ignore TERM, as a blocked /proc reader
+			// does. Partial output must never authorize a database replacement.
+			if err := os.WriteFile(filepath.Join(shim, tool), []byte(`#!/bin/sh
+case "$*" in
+  *"/proc/"*)
+    printf visited >"$SQLITE_SCAN_VISITED"
+    printf '0:0:0\n'
+    trap '' TERM
+    exec sleep 300
+    ;;
+esac
+exec "$SQLITE_REAL_SCAN_TOOL" "$@"
+`), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			args, _ := volSQLiteArgs([]*volSQLiteSet{set}, r.g.abs)
+			cmd := exec.CommandContext(ctx, "sh", append([]string{"-c", volSQLiteScript, "sh"}, args...)...)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+			cmd.WaitDelay = time.Second
+			cmd.Env = append(os.Environ(),
+				"PATH="+shim+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"TMPDIR="+inventoryDir, "PT_SQLITE_PATHSCAN="+pathScan,
+				"SQLITE_REAL_SCAN_TOOL="+realTool, "SQLITE_SCAN_VISITED="+visited)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("stalled holder inventory did not return safely: %v: %s", err, stderr.String())
+			}
+			if _, err := os.Stat(visited); err != nil {
+				t.Fatalf("holder inventory was not exercised: %v", err)
+			}
+			res, err := volSQLiteResults([]*volSQLiteSet{set}, string(out))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, result := range res[0] {
+				if result.done || result.tag != "HELD" {
+					t.Fatalf("incomplete inventory acknowledged a change: %+v", res)
+				}
+			}
+			for _, name := range volimg.SQLiteMembers("x.db") {
+				got, err := os.ReadFile(filepath.Join(r.dir, name))
+				if want, exists := before[name]; exists {
+					if err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("incomplete inventory changed %s: %v", name, err)
+					}
+				} else if !os.IsNotExist(err) {
+					t.Fatalf("incomplete inventory created %s: %v", name, err)
+				}
+			}
+			if got := sqliteRows(t, r.dir); got != "20" {
+				t.Fatalf("held database reads %s rows, want 20", got)
+			}
+			if tmps, err := filepath.Glob(filepath.Join(r.dir, ".pt-repl.*")); err != nil || len(tmps) != 0 {
+				t.Fatalf("staged files remain after held inventory: %v (%v)", tmps, err)
+			}
+			if entries, err := os.ReadDir(inventoryDir); err != nil || len(entries) != 0 {
+				t.Fatalf("holder inventory files remain: %v (%v)", entries, err)
+			}
+			// A healthy retry must really replace the database, not merely
+			// report that a timeout was handled.
+			for _, result := range r.run([]*volSQLiteSet{plan()})[0] {
+				if !result.done {
+					t.Fatalf("healthy retry did not apply: %+v", result)
+				}
+			}
+			image, err := volSQLiteImage(r.src().h, f.h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want bytes.Buffer
+			if err := image.Write(&want, false); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(filepath.Join(r.dir, "x.db"))
+			if err != nil || !bytes.Equal(got, want.Bytes()) {
+				t.Fatalf("healthy retry did not install head's complete bytes: %v", err)
+			}
+			if rows := sqliteRows(t, r.dir); rows != "12" {
+				t.Fatalf("healthy retry reads %s rows, want head's 12", rows)
+			}
+			for _, suffix := range []string{"-wal", "-journal", "-shm"} {
+				if r.stat("x.db" + suffix).exists {
+					t.Fatalf("healthy retry left x.db%s behind", suffix)
+				}
+			}
+		})
+	}
+}
+
+func TestVolSQLiteSetIgnoresAnonymousDescriptorsButHoldsOpenFileInodes(t *testing.T) {
+	needPython3SQLite(t)
+	epoll, err := syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(epoll)
+	if target, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", epoll)); err != nil || !strings.HasPrefix(target, "anon_inode:") {
+		t.Fatalf("anonymous descriptor fixture: %q (%v)", target, err)
+	}
+	realCat, err := exec.LookPath("cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shim := t.TempDir()
+	visited := filepath.Join(shim, "anonymous-fdinfo-read")
+	if err := os.WriteFile(filepath.Join(shim, "cat"), []byte(`#!/bin/sh
+for p in "$@"; do
+  case "$p" in
+    /proc/*/fdinfo/*)
+      fd="${p%/fdinfo/*}/fd/${p##*/}"
+      case "$(readlink "$fd")" in
+        anon_inode:*|pipe:*|socket:*)
+          printf visited >"$SQLITE_SCAN_VISITED"
+          trap '' TERM
+          exec sleep 300
+          ;;
+      esac
+      ;;
+  esac
+done
+exec "$SQLITE_REAL_SCAN_TOOL" "$@"
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"PATH=" + shim + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"SQLITE_REAL_SCAN_TOOL=" + realCat, "SQLITE_SCAN_VISITED=" + visited, "PT_SQLITE_PATHSCAN="}
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("open_hardlink=%v", held), func(t *testing.T) {
+			r := newSQLiteRig(t)
+			f := &volSQLiteFam{key: "x.db"}
+			before := sqliteFixture(t, "wal-more.db")
+			f.m[0] = r.local("x.db", before, "vc-guest")
+			f.h[0] = r.head("x.db", sqliteFixture(t, "wal.db"), "vc-head")
+			f.h[1] = r.head("x.db-wal", sqliteFixture(t, "wal.db-wal"), "vc-head")
+			plan := func() *volSQLiteSet {
+				t.Helper()
+				set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
+				if err != nil || kept || set == nil {
+					t.Fatalf("plan: %v kept=%v set=%v", err, kept, set)
+				}
+				return set
+			}
+			var file *os.File
+			if held {
+				alias := filepath.Join(t.TempDir(), "another-name.db")
+				if err := os.Link(filepath.Join(r.dir, "x.db"), alias); err != nil {
+					t.Fatal(err)
+				}
+				file, err = os.Open(alias)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer file.Close()
+			}
+			res := r.run([]*volSQLiteSet{plan()}, env...)[0]
+			if held {
+				for _, result := range res {
+					if result.done || result.tag != "HELD" {
+						t.Fatalf("an open hardlink was not held by inode: %+v", res)
+					}
+				}
+				if got, err := os.ReadFile(filepath.Join(r.dir, "x.db")); err != nil || !bytes.Equal(got, before) {
+					t.Fatalf("held database changed: %v", err)
+				}
+				if tmps, err := filepath.Glob(filepath.Join(r.dir, ".pt-repl.*")); err != nil || len(tmps) != 0 {
+					t.Fatalf("held hardlink left staged files: %v (%v)", tmps, err)
+				}
+				if err := file.Close(); err != nil {
+					t.Fatal(err)
+				}
+				res = r.run([]*volSQLiteSet{plan()}, env...)[0]
+			}
+			for _, result := range res {
+				if !result.done {
+					t.Fatalf("irrelevant anonymous descriptor prevented replacement: %+v", res)
+				}
+			}
+			if rows := sqliteRows(t, r.dir); rows != "12" {
+				t.Fatalf("replacement reads %s rows, want head's 12", rows)
+			}
+			if _, err := os.Stat(visited); !os.IsNotExist(err) {
+				t.Fatalf("read an irrelevant descriptor's blocking fdinfo: %v", err)
 			}
 		})
 	}

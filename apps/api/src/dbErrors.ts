@@ -85,7 +85,57 @@ function isTransientConnectionLink(err: unknown): boolean {
   const e = err as { code?: string; message?: string } | null | undefined;
   const codes = ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'];
   if (e?.code && codes.includes(e.code)) return true;
-  return new RegExp(`\\b(${codes.join('|')})\\b`).test(String(e?.message ?? err ?? ''));
+  const msg = String(e?.message ?? err ?? '');
+  // Bun's socket layer: a write on a connection the pooler already closed.
+  return new RegExp(`\\b(${codes.join('|')})\\b`).test(msg) || /\bSocket is closed\b/.test(msg);
+}
+
+/**
+ * The connection died under a statement that was already sent: the socket
+ * closed (CONNECTION_ENDED/CLOSED/DESTROYED) or the server ended the session
+ * (57P01 admin_shutdown, 57P02 crash_shutdown). PlanetScale ends sessions
+ * several times an hour on a healthy database. Unlike CONNECT_TIMEOUT the
+ * statement may have run, so only a pure read is safe to re-run
+ * (readOnlyRetry.ts).
+ */
+export function isDroppedConnectionError(err: unknown): boolean {
+  return anyLink(err, isDroppedConnectionLink);
+}
+
+function isDroppedConnectionLink(err: unknown): boolean {
+  const e = err as { code?: string } | null | undefined;
+  return ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', '57P01', '57P02'].includes(String(e?.code ?? ''));
+}
+
+/**
+ * The connection was never established: postgres.js gave up opening it after
+ * connect_timeout. Its connect timer runs only until the server's first
+ * ReadyForQuery, and on expiry it fails just the query that triggered the
+ * connect, which had not been sent. So the statement never reached the server
+ * and re-running it is safe whatever it is, a write included.
+ *
+ * The message fallback applies only to an error with no code of its own: a
+ * server error (which carries a SQLSTATE) that merely quotes the word did reach
+ * the server.
+ */
+export function isConnectTimeoutError(err: unknown): boolean {
+  return anyLink(err, (link) => {
+    const e = link as { code?: unknown; message?: unknown } | null | undefined;
+    if (e?.code === 'CONNECT_TIMEOUT') return true;
+    return e?.code == null && /\bCONNECT_TIMEOUT\b/.test(String(e?.message ?? ''));
+  });
+}
+
+/**
+ * The connection died before the statement reached a backend that could run
+ * it. Our postgres.js patch (patches/postgres@3.4.9.patch, unsent()) marks the
+ * error `unsent: true` only when that is certain: the statement's bytes were
+ * never handed to the socket, or the server had already ended the session
+ * (a FATAL) and this was not the statement it was running. Nothing ran, so a
+ * re-run is safe whatever the statement is, a write included.
+ */
+export function isUnsentStatementError(err: unknown): boolean {
+  return anyLink(err, (link) => (link as { unsent?: unknown } | null | undefined)?.unsent === true);
 }
 
 /**

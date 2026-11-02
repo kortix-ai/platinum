@@ -9,9 +9,10 @@ import { and, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommitIntents, volumeMergeJobs } from '../db/schema';
 import { newCommitId, normalizeVolPath, apiPath } from './paths';
-import { beginIntent, commitById, finishIntent, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
+import { beginIntent, commitById, finishIntent, indexPending, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
 import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
+import { limitRefusal, volumeSizeCap } from './limits';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
 import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue } from './validate';
@@ -63,6 +64,7 @@ export async function awaitMerge(volumeId: string, jobId: string, commitId: stri
 async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecord, commitId: string) => Promise<MutationResult>, preset?: { base: CommitRecord; commitId: string; uploadIntent?: boolean }, adding = 0, onHead?: CommitRecord): Promise<CommitResultApi & { extra: MutationResult }> {
   const t0 = Date.now();
   const base = preset?.base ?? onHead ?? await headOf(vol);
+  assertIndexed(base); // the gateway applies a write to its base's index
   const commitId = preset?.commitId ?? newCommitId();
   const gw = await ensureGateway(vol);
   // An upload commit was budgeted (and its intent opened) when it was
@@ -73,7 +75,7 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
   const tPrep = Date.now() - t0;
   let res: MutationResult;
   try { res = await run(base, commitId); }
-  catch (e) { await finishIntent(intent.intentId, 'released').catch(() => {}); throw e; }
+  catch (e) { await finishIntent(intent.intentId, 'released').catch(() => {}); throw volumeFull(vol, e, adding); }
   const tRun = Date.now() - t0;
   const out = (r: Partial<CommitResultApi>): CommitResultApi & { extra: MutationResult } => ({
     commit_id: r.commit_id ?? commitId, outcome: r.outcome ?? 'fast', head_commit_id: r.head_commit_id ?? base.id,
@@ -113,6 +115,19 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
     : { commit_id: sub.commitId, outcome: 'queued', head_commit_id: sub.headCommitId, overwritten, skipped, overwritten_count: overwrittenCount });
 }
 
+/**
+ * The gateway's "the volume is full" (ENOSPC in the volume's filesystem) with
+ * the numbers of the limit it hit: the volume's size, what it held at the
+ * base, and what the write asked for when that is known.
+ */
+export function volumeFull(vol: VolumeRecord, e: unknown, requested?: number): unknown {
+  if (!(e instanceof GatewayError) || e.code !== 'quota_exceeded' || (e.extra as Record<string, unknown>)?.limit !== 'bytes') return e;
+  const max = volumeSizeCap(vol);
+  const used = Number(vol.logicalBytes ?? 0);
+  return limitRefusal(e.status, e.code, 'bytes', { max, used, ...(requested ? { requested } : {}) },
+    `the volume is full: it holds ${used} of ${max} bytes. Remove files or use another volume`, { ...e.extra, limit: 'bytes' });
+}
+
 // ── reads ─────────────────────────────────────────────────────────────────
 
 export async function listFiles(vol: VolumeRecord, at: CommitRecord, q: { path: string; recursive: boolean; limit: number; cursor?: string }) {
@@ -123,6 +138,42 @@ export async function listFiles(vol: VolumeRecord, at: CommitRecord, q: { path: 
 }
 
 const entryOut = (e: any) => ({ path: e.path, type: e.type, size: Number(e.size ?? 0), mtime: Number(e.mtime ?? 0) });
+
+export type DiffSide = { type: string; size: number; mode: number; mtime: number };
+export type DiffChangeApi = {
+  status: 'added' | 'modified' | 'deleted' | 'renamed';
+  path: string; old_path: string | null; type: string;
+  before: DiffSide | null; after: DiffSide | null;
+};
+
+const diffSide = (m: any): DiffSide | null => m
+  ? { type: String(m.type ?? 'other'), size: Number(m.size ?? 0), mode: Number(m.mode ?? 0), mtime: Number(m.mtime ?? 0) }
+  : null;
+
+/** The gateway's change row, as the public snake_case shape. */
+export const diffChangeOut = (c: any): DiffChangeApi => ({
+  status: c.status, path: c.path, old_path: c.oldPath ?? null, type: String(c.type ?? 'other'),
+  before: diffSide(c.before), after: diffSide(c.after),
+});
+
+/**
+ * The file-level changes from one commit to another, compared on the
+ * gateway from the two commits' indexes (no file data is read). One page,
+ * sorted by path; `cursor` is the last path of the previous page.
+ */
+export async function diffCommits(vol: VolumeRecord, from: CommitRecord, to: CommitRecord, q: { path: string; limit: number; cursor?: string }) {
+  const r = await gatewayCall(vol, 'GET', 'diff', {
+    query: {
+      ...refQuery(refOf(from), 'from'), ...refQuery(refOf(to), 'to'),
+      path: apiPath(q.path), limit: String(q.limit), cursor: q.cursor || undefined,
+    },
+  });
+  return {
+    from_commit_id: from.id, to_commit_id: to.id,
+    changes: ((r?.changes ?? []) as any[]).map(diffChangeOut),
+    next_cursor: (r?.nextCursor ?? null) as string | null,
+  };
+}
 
 export async function statFile(vol: VolumeRecord, at: CommitRecord, path: string) {
   const e = await gatewayCall(vol, 'GET', 'stat', { query: { ...refQuery(refOf(at)), path: apiPath(path) } });
@@ -348,7 +399,7 @@ const UPLOAD_SPREAD = 2;
  */
 export const UPLOAD_LEASE_MS = 16 * 60_000;
 const UPLOAD_LEASE_RENEW_MS = 10 * 60_000;
-const UPLOAD_MAX_LIFETIME_MS = 2 * 3_600_000 + 60_000;
+export const UPLOAD_MAX_LIFETIME_MS = 2 * 3_600_000 + 60_000;
 const BLOCK_BYTES = 1_048_576;
 
 /**
@@ -441,8 +492,24 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
   // (or, what it really staged, for 48 h after it ends without one).
   const total = plan.files.reduce((a, f) => a + f.size, 0);
   const maxBytes = Number(vol.maxBytes ?? 0);
-  if (maxBytes > 0 && total > maxBytes) {
-    throw new VolConflict(403, 'quota_exceeded', `the upload is ${total} bytes; the volume holds at most ${maxBytes}`, { limit: 'bytes', max: maxBytes });
+  if (maxBytes > 0) {
+    const big = plan.files.find((f) => f.size > maxBytes);
+    if (big) {
+      throw limitRefusal(413, 'file_too_large', 'file_bytes', { max: maxBytes, requested: big.size },
+        `${big.path} is ${big.size} bytes; one file holds at most ${maxBytes}, the volume's size`, { path: big.path });
+    }
+    if (total > maxBytes) {
+      throw limitRefusal(403, 'quota_exceeded', 'bytes', { max: maxBytes, used: Number(vol.logicalBytes ?? 0), requested: total },
+        `the upload is ${total} bytes; the volume holds at most ${maxBytes}`);
+    }
+    // Nothing a plan without overwrite writes replaces anything, so what the
+    // volume holds now plus the plan is a floor of what it would hold: past
+    // the size it cannot commit, and is refused before any block is sent.
+    const used = Number(vol.logicalBytes ?? 0);
+    if (!plan.overwrite && used + total > maxBytes) {
+      throw limitRefusal(403, 'quota_exceeded', 'bytes', { max: maxBytes, used, requested: total },
+        `the volume holds ${used} of ${maxBytes} bytes; the upload adds ${total}. Remove files or use another volume`);
+    }
   }
   const base = await headOf(vol);
   const commitId = newCommitId();
@@ -466,7 +533,7 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
         // orgs): spread to another gateway host rather than fail the org.
         // A per-org refusal (429) is this org's own limit and stands.
         if (!(e instanceof GatewayError) || e.status !== 503 || tried.length > UPLOAD_SPREAD) throw e;
-        const next = await pickGatewayHost(vol.storageConfigFingerprint, tried);
+        const next = await pickGatewayHost(vol.storageConfigFingerprint, tried, undefined, Number((vol as { volFormat?: number | null }).volFormat ?? 1) >= 2 ? 1 : 0);
         if (!next) throw e;
         tried.push(next.id);
         hostId = next.id;
@@ -549,7 +616,8 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
     if (e instanceof GatewayError && e.extra?.uploadReleased === true) {
       const { uploadReleased: _r, stagedBytes, ...rest } = e.extra as Record<string, unknown>;
       if (it) await endUploadIntent(it.id, Number(stagedBytes ?? 0)).catch(() => {});
-      throw new GatewayError(e.status, e.code, e.message, { ...rest, upload_released: true });
+      const out = volumeFull(vol, new GatewayError(e.status, e.code, e.message, { ...rest, upload_released: true }));
+      throw out;
     }
     throw e;
   }
@@ -613,5 +681,20 @@ export async function refForRead(vol: VolumeRecord, at: string | undefined): Pro
   const { resolveRef } = await import('./service');
   const c = await resolveRef(vol, at);
   if (!c) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(at ?? 'head')}`, { ref: at ?? 'head' });
+  assertIndexed(c);
   return c;
+}
+
+/**
+ * The files API reads a commit's file index. A commit accepted without one
+ * (ptxp-v2 P1) is answered 409 index_pending until its host reports it
+ * (usually seconds; vold retries a failed index with a backoff): its data is
+ * saved, only this view of it waits.
+ */
+export function assertIndexed(c: CommitRecord): void {
+  if (indexPending(c)) {
+    // On demand: a read waiting on it asks a host to build it now.
+    void import('./lateIndex').then((m) => m.kickIndex(c, { onDemand: true })).catch(() => {});
+    throw new VolConflict(409, 'index_pending', `the file index of commit ${c.id} is still being built; the data is saved. Retry shortly`, { retryable: true, commit_id: c.id });
+  }
 }

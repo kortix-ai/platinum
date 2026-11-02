@@ -296,24 +296,39 @@ func ignoreGuestRouterAdverts() {
 // 60s. Called BEFORE the TAP joins the bridge so no unprotected frame ever
 // reaches the segment.
 func addTapBindings(tap string, binds ...l2iso.Binding) {
+	type add struct{ set, val string }
+	var adds []add
 	for _, b := range binds {
 		if b.IP != "" {
-			if out, err := runNft(l2iso.AddElementArgs(l2iso.SetTapIP, l2iso.Elem{Tap: tap, Val: b.IP})...); err != nil {
-				log.Printf("[host-agent] WARN l2iso: bind %s -> %s: %v: %s", tap, b.IP, err, bytes.TrimSpace(out))
-			}
+			adds = append(adds, add{l2iso.SetTapIP, b.IP})
 		}
 		if b.MAC != "" {
-			if out, err := runNft(l2iso.AddElementArgs(l2iso.SetTapMAC, l2iso.Elem{Tap: tap, Val: b.MAC})...); err != nil {
-				log.Printf("[host-agent] WARN l2iso: bind %s -> %s: %v: %s", tap, b.MAC, err, bytes.TrimSpace(out))
-			}
+			adds = append(adds, add{l2iso.SetTapMAC, b.MAC})
 		}
 		// The IPv6 address is derived, never allocated, so it is bound for every
 		// TAP whether or not this guest was given IPv6: an unused binding permits
 		// nothing the guest could not already do with its IPv4 one.
 		if v6, ok := l2iso.GuestIP6(b.IP); ok {
-			if out, err := runNft(l2iso.AddElementArgs(l2iso.SetTapIP6, l2iso.Elem{Tap: tap, Val: v6})...); err != nil {
-				log.Printf("[host-agent] WARN l2iso: bind %s -> %s: %v: %s", tap, v6, err, bytes.TrimSpace(out))
-			}
+			adds = append(adds, add{l2iso.SetTapIP6, v6})
+		}
+	}
+	if len(adds) == 0 {
+		return
+	}
+	// ONE nft transaction, as teardown does (applyNftDeletes). Every create and
+	// resume binds three elements here; as three processes that was 16.9 ms,
+	// batched 5.8 ms (prod .124, 2026-10-30, p50 of 10). A failing batch commits
+	// nothing, so each element is then retried on its own exactly as before.
+	lines := make([]string, len(adds))
+	for i, a := range adds {
+		lines[i] = strings.Join(l2iso.AddElementArgs(a.set, l2iso.Elem{Tap: tap, Val: a.val}), " ")
+	}
+	if _, err := runNftScript(strings.Join(lines, "\n") + "\n"); err == nil {
+		return
+	}
+	for _, a := range adds {
+		if out, err := runNft(l2iso.AddElementArgs(a.set, l2iso.Elem{Tap: tap, Val: a.val})...); err != nil {
+			log.Printf("[host-agent] WARN l2iso: bind %s -> %s: %v: %s", tap, a.val, err, bytes.TrimSpace(out))
 		}
 	}
 }
@@ -351,27 +366,34 @@ func releaseTapBindings(tap string) {
 	// next, and that guest can belong to any org. The CP-driven reconcile is a
 	// 60s backstop; revocation has to be immediate and local, here.
 	//
-	// It runs BEFORE delTapElems because the ROUTED peer set is keyed by
-	// ADDRESS, and the only place this agent can still learn this TAP's address
-	// is the tap_ip binding delTapElems is about to remove. Afterwards there is
+	// It is read BEFORE the TAP's elements go because the ROUTED peer set is
+	// keyed by ADDRESS, and the only place this agent can still learn this TAP's
+	// address is the tap_ip binding about to be removed. Afterwards there is
 	// nothing left to resolve it from and the routed half of the hole survives.
-	delPeerElems(tap)
-	delTapElems(tap)
+	//
+	// One listing feeds both, and every removal goes in ONE nft transaction,
+	// peers first. Each element used to be its own nft process and commit,
+	// 15-30 ms apiece on a dev host (2026-10-29: three tap elements alone cost
+	// 57 ms of a 263 ms stop teardown).
+	bdoc := listTable("bridge", l2iso.BridgeTable)
+	applyNftDeletes(append(peerElemDeletes(tap, bdoc), tapElemDeletes(tap, bdoc)...))
 }
 
-// delPeerElems withdraws every peer element that mentions a TAP, on both
-// layers. Caller holds l2Mu. Best effort in the same sense as the rest of this
-// file: reconcilePeerSets repairs whatever a failure leaves behind within 60s.
+// nftDelete is one element a teardown removes, and the heartbeat total its
+// removal counts into (nil: none).
+type nftDelete struct {
+	argv  []string
+	total *int
+}
+
+// peerElemDeletes lists every peer element that mentions a TAP, on both
+// layers, from bdoc (the bridge table, read before the TAP's binding goes).
 //
-// It COUNTS into the heartbeat totals: this is the path a cell's delete takes
+// They COUNT into the heartbeat totals: this is the path a cell's delete takes
 // (the withdrawal lands in ~1 s, long before the next reconcile), and totals
 // that only saw reconcile-driven deletes read pairsDeleted 0 forever on dev
 // (2026-09-05 09:02Z, measured right after the totals shipped).
-func delPeerElems(tap string) {
-	if tap == "" {
-		return
-	}
-	bdoc := listTable("bridge", l2iso.BridgeTable)
+func peerElemDeletes(tap string, bdoc *l2iso.Doc) []nftDelete {
 	// The TAP's own addresses, read before its binding is dropped.
 	ips := map[string]struct{}{}
 	for _, e := range bdoc.Elements(l2iso.SetTapIP) {
@@ -379,50 +401,70 @@ func delPeerElems(tap string) {
 			ips[e.Val] = struct{}{}
 		}
 	}
+	var dels []nftDelete
 	for _, e := range bdoc.PeerElements(l2iso.SetPeerPairs) {
-		if e.A != tap && e.B != tap {
-			continue
-		}
-		if out, err := runNft(l2iso.DelPeerPairArgs(e)...); err != nil {
-			peerTotalsAcc.Failures++
-			log.Printf("[host-agent] WARN l2iso: unpair %s . %s: %v: %s", e.A, e.B, err, bytes.TrimSpace(out))
-		} else {
-			peerTotalsAcc.PairsDeleted++
+		if e.A == tap || e.B == tap {
+			dels = append(dels, nftDelete{argv: l2iso.DelPeerPairArgs(e), total: &peerTotalsAcc.PairsDeleted})
 		}
 	}
 	if len(ips) == 0 {
-		return
+		return dels
 	}
 	for _, e := range listTable("inet", l2iso.FilterTable).PeerElements(l2iso.SetPeerIPs) {
-		if _, a := ips[e.A]; !a {
-			if _, b := ips[e.B]; !b {
-				continue
-			}
-		}
-		if out, err := runNft(l2iso.DelPeerIPArgs(e)...); err != nil {
-			peerTotalsAcc.Failures++
-			log.Printf("[host-agent] WARN l2iso: unpair ip %s . %s: %v: %s", e.A, e.B, err, bytes.TrimSpace(out))
-		} else {
-			peerTotalsAcc.IPsDeleted++
+		_, a := ips[e.A]
+		_, b := ips[e.B]
+		if a || b {
+			dels = append(dels, nftDelete{argv: l2iso.DelPeerIPArgs(e), total: &peerTotalsAcc.IPsDeleted})
 		}
 	}
+	return dels
 }
 
-// delTapElems drops every element belonging to a TAP from all three sets. Takes only
-// the TAP name because teardownTAP does (network.go), and most of its call
-// sites have no IP in scope. Reconcile is the real reaper; this just keeps the
-// steady state clean.
-func delTapElems(tap string) {
-	if tap == "" {
-		return
-	}
-	doc := listTable("bridge", l2iso.BridgeTable)
+// tapElemDeletes lists every element belonging to a TAP in all three binding
+// sets. Takes only the TAP name because teardownTAP does (network.go), and
+// most of its call sites have no IP in scope. Reconcile is the real reaper;
+// this just keeps the steady state clean.
+func tapElemDeletes(tap string, doc *l2iso.Doc) []nftDelete {
+	var dels []nftDelete
 	for _, set := range []string{l2iso.SetTapIP, l2iso.SetTapMAC, l2iso.SetTapIP6} {
 		for _, e := range doc.Elements(set) {
-			if e.Tap != tap {
-				continue
+			if e.Tap == tap {
+				dels = append(dels, nftDelete{argv: l2iso.DelElementArgs(set, e)})
 			}
-			runNft(l2iso.DelElementArgs(set, e)...)
+		}
+	}
+	return dels
+}
+
+// applyNftDeletes removes the elements in one transaction. They come from a
+// listing taken under l2Mu, so it fails only when something outside this agent
+// changed the sets meanwhile; then each goes on its own, so the rest still
+// do. Caller holds l2Mu. Best effort in the same sense as the rest of this
+// file: reconcilePeerSets repairs whatever a failure leaves behind within 60s.
+func applyNftDeletes(dels []nftDelete) {
+	if len(dels) == 0 {
+		return
+	}
+	lines := make([]string, len(dels))
+	for i, d := range dels {
+		lines[i] = strings.Join(d.argv, " ")
+	}
+	if _, err := runNftScript(strings.Join(lines, "\n") + "\n"); err == nil {
+		for _, d := range dels {
+			if d.total != nil {
+				*d.total++
+			}
+		}
+		return
+	}
+	for _, d := range dels {
+		out, err := runNft(d.argv...)
+		switch {
+		case err != nil && d.total != nil:
+			peerTotalsAcc.Failures++
+			log.Printf("[host-agent] WARN l2iso: %s: %v: %s", strings.Join(d.argv[2:], " "), err, bytes.TrimSpace(out))
+		case err == nil && d.total != nil:
+			*d.total++
 		}
 	}
 }
@@ -619,6 +661,77 @@ func setPeerGroups(groups []peerGroupWire) (changed bool) {
 		return false
 	}
 	peerGroups = groups
+	return true
+}
+
+// peerReconcileWake coalesces "a peer member just booted on this host" into
+// one reconcile. Buffered 1 with a non-blocking send: any number of wakes
+// before the loop runs cost one pass, and a pass reads the vms map fresh.
+var peerReconcileWake = make(chan struct{}, 1)
+
+// wakePeerReconcileIfMember is the GRANT counterpart of releaseTapBindings.
+// Call it once a booting VM is in the vms map.
+//
+// A cell that restarts on this host comes back under the same sandbox id but
+// on a new TAP, and releaseTapBindings withdrew its pairs at the stop. The
+// heartbeat only reconciles when the CP's answer CHANGES, and a stop and a
+// start that both complete between two beats leave the answer exactly as it
+// was. Without this the new TAP has no peer elements until the 60 s tick:
+// a minute of the ensemble acking through the bucket after every quick
+// restart. It reports whether it woke the loop, for tests.
+func wakePeerReconcileIfMember(sandboxID string) bool {
+	if !isPeerMember(sandboxID) {
+		return false
+	}
+	select {
+	case peerReconcileWake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// isPeerMember reports whether the CP's last answer names the sandbox.
+func isPeerMember(sandboxID string) bool {
+	l2Mu.Lock()
+	defer l2Mu.Unlock()
+	for _, g := range peerGroups {
+		for _, sid := range g.Sandboxes {
+			if sid == sandboxID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// heartbeatWake asks heartbeatLoop for a beat now, off its 5 s tick. Buffered 1
+// with a non-blocking send, like peerReconcileWake: a burst is one extra beat.
+var heartbeatWake = make(chan struct{}, 1)
+
+// beatEarlyForCell is the DELIVERY half of the CP dropping its group cache.
+//
+// A cell's start or stop completion drops the CP's peer-group cache, so the
+// next beat carries the new group — but the next beat is 0-5 s away. Measured
+// on dev after #1778: a restarted cell's neighbour reached it 2.2, 5.4, 2.3 and
+// 2.3 s after it ran, every second of it the ensemble acking through the bucket.
+// Peers share a host (PEERING.md), so the beat that delivers the change is THIS
+// host's own, and it can be had as soon as the completion has landed.
+//
+// The stop direction matters as much: cell_stop.go picks handoff or preserve
+// from the last group heard, so a neighbour that stops inside that window
+// waits out a 15 s handoff to a peer that is already gone.
+//
+// Only for a cell, or a sandbox a group names: a beat is a full build, and
+// every microVM create, stop and start on the host must not cost one. Call it
+// once the CP has taken the completion. Reports whether it woke the loop.
+func beatEarlyForCell(sandboxID string) bool {
+	if sandboxID == "" || !(stopsDiskOnly(sandboxID) || isPeerMember(sandboxID)) {
+		return false
+	}
+	select {
+	case heartbeatWake <- struct{}{}:
+	default:
+	}
 	return true
 }
 

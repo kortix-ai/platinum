@@ -272,6 +272,35 @@ test('POST /stdin base64-encodes the body for the guest and reports the write', 
   expect(close).toBe(false);
 });
 
+test('a per-sandbox stdin flood is refused by the sandbox RPC bucket, with a code', async () => {
+  // Process I/O no longer draws from the org write budget (writeLimit.ts), so this
+  // per-sandbox bucket is now the one that answers a single-sandbox flood. It used
+  // to answer a bare {error} with no code; SDKs could not tell it from any 429.
+  process.env.PT_SBX_RPC_RATE = '1';
+  process.env.PT_SBX_RPC_BURST = '3';
+  try {
+    replies.procStdin = { ok: true, written: 1 };
+    const codes: number[] = [];
+    let refusal: any = null, retryAfter: string | null = null;
+    for (let i = 0; i < 5; i++) {
+      const r = await req('POST', `/${ID}/processes/p_00112233445566aa/stdin`, { data: 'x' });
+      codes.push(r.status);
+      if (r.status === 429 && !refusal) { refusal = await jsonOf(r); retryAfter = r.headers.get('retry-after'); }
+    }
+    expect(codes.filter((c) => c === 200).length).toBe(3);
+    expect(codes.filter((c) => c === 429).length).toBe(2);
+    expect(refusal.code).toBe('rate_limited');
+    expect(refusal.bucket).toBe('sandbox_rpc');
+    expect(refusal.limit_per_s).toBe(1);
+    expect(Number(retryAfter)).toBeGreaterThanOrEqual(1);
+    // a refused write never reached the guest
+    expect(nth('procStdin')).toBe(3);
+  } finally {
+    delete process.env.PT_SBX_RPC_RATE;
+    delete process.env.PT_SBX_RPC_BURST;
+  }
+});
+
 test('POST /signal accepts a name and forwards the number; group stays the guest’s default', async () => {
   replies.procSignal = { ok: true };
   const r = await req('POST', `/${ID}/processes/p_00112233445566aa/signal`, { signal: 'SIGTERM' });
@@ -413,6 +442,86 @@ test('a guest that stops answering ends the stream instead of hammering it', asy
   expect(text).toContain('lost contact with the in-VM agent');
   // Bounded: it gave up after the failure budget rather than retrying forever.
   expect(nth('procLogs')).toBeLessThanOrEqual(7);
+});
+
+// ── 6b. SSE throughput: the tail must outrun the guest ring ─────────────────
+//
+// giga L7 (twin 2026-10-17): 16 streams writing 1 MB/s each delivered 38.5 of
+// 60 MB; the rest was evicted from the guest's 256 KiB ring before the tail read
+// it. The tail read 64 KiB per 100 ms, a ceiling of ~640 KB/s per stream.
+
+/** The guest's proc_logs over a process writing `bytesPerS` for `seconds`, with
+ *  the guest ring's exact semantics (procmgr.go procRing): the writer never
+ *  blocks, only the newest `ring` bytes are retained, and a read from an evicted
+ *  offset reports the hole as `dropped`. The writer is caught up lazily on each
+ *  read, which leaves the ring in the same state as a writer on a timer. */
+function guestFirehose(bytesPerS: number, seconds: number, opts: { ring?: number; rpcMs?: number } = {}) {
+  const ring = opts.ring ?? 256 * 1024;
+  const lines: string[] = [];
+  for (let i = 0; i * 100 < bytesPerS * seconds; i++) lines.push(`${String(i).padStart(10, '0')} ${'x'.repeat(79)} firehose\n`);
+  const source = Buffer.from(lines.join(''));
+  const t0 = Date.now();
+  return {
+    source,
+    procLogs: async () => {
+      const { offset = 0, limit = 65536 } = calls[calls.length - 1].args[2] ?? {};
+      await Bun.sleep(opts.rpcMs ?? 5);
+      const written = Math.min(source.length, Math.floor(((Date.now() - t0) / 1000) * bytesPerS));
+      const earliest = Math.max(0, written - ring);
+      const from = Math.max(offset, earliest);
+      const to = Math.min(written, from + limit);
+      return logs({
+        stdout: source.subarray(from, to), stdout_offset: to,
+        stdout_dropped: offset < earliest ? earliest - offset : 0,
+        running: written < source.length, drained: to === source.length,
+      });
+    },
+  };
+}
+
+/** Every stdout frame of an SSE body: the bytes in order, and the holes. */
+function sseStdout(text: string) {
+  let bytes = '';
+  let dropped = 0;
+  let frames = 0;
+  for (const block of text.split('\n\n')) {
+    if (!block.includes('event: stdout')) continue;
+    const data = block.split('\n').find((l) => l.startsWith('data: '));
+    const d = JSON.parse(data!.slice(6));
+    bytes += d.data;
+    dropped += d.dropped ?? 0;
+    frames++;
+  }
+  return { bytes, dropped, frames };
+}
+
+test('a process writing 1 MB/s streams every byte: the tail keeps up with the guest ring', async () => {
+  const g = guestFirehose(1_000_000, 1.5);
+  replies.procLogs = g.procLogs;
+  const r = await req('GET', `/${ID}/processes/p_00112233445566aa/stream`);
+  expect(r.status).toBe(200);
+  const out = sseStdout(await r.text());
+  // Before the fix: ~0.3 MB of the 1.5 MB was evicted, reported as dropped.
+  expect(out.dropped).toBe(0);
+  expect(out.bytes.length).toBe(g.source.length);
+  expect(out.bytes === g.source.toString()).toBe(true);
+  // ...and the price is a few more reads, not a tight loop: ~13/s at 1 MB/s,
+  // never more than the 25 ms floor allows.
+  expect(nth('procLogs')).toBeLessThanOrEqual(Math.ceil(1.5 * 1000 / 25) + 2);
+});
+
+test('a reader that fell behind catches up in one read, not 64 KiB at a time', async () => {
+  // 200 KiB already waiting when the stream opens (a client reconnecting from
+  // offset 0, or a burst): one read takes it all.
+  const g = guestFirehose(200 * 1024 * 10, 0.1, { rpcMs: 0 });
+  await Bun.sleep(120);
+  replies.procLogs = g.procLogs;
+  const r = await req('GET', `/${ID}/processes/p_00112233445566aa/stream`);
+  const out = sseStdout(await r.text());
+  expect(out.dropped).toBe(0);
+  expect(out.bytes.length).toBe(g.source.length);
+  expect(out.frames).toBe(1);
+  expect(calls.find((c) => c.op === 'procLogs')!.args[2].limit).toBeGreaterThanOrEqual(1024 * 1024);
 });
 
 // ── 7. auth / ownership / lifecycle ─────────────────────────────────────────

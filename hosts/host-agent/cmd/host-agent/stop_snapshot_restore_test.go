@@ -591,18 +591,22 @@ func TestLocalDiskOnlySnapshotUsesActualStopOutputShape(t *testing.T) {
 	})
 }
 
-func TestLocalSnapshotStartBypassesSaturatedHeavyGate(t *testing.T) {
+func TestLocalSnapshotStartNeverQueuesForHeavyAdmission(t *testing.T) {
 	previousGate := heavyOpsGate
-	heavyOpsGate = newHeavyGate(2, 1)
+	gate := newHeavyGate(2, 1)
+	heavyOpsGate = gate
 	t.Cleanup(func() { heavyOpsGate = previousGate })
-	acquireHeavyOp()
-	acquireHeavyOp()
-	t.Cleanup(func() {
-		inUse, _, _ := heavyOpsGate.stats()
-		for i := 0; i < inUse; i++ {
-			releaseHeavyOp()
+	gate.acquire(false)
+	gate.acquire(false)
+	held := true
+	releaseHeld := func() {
+		if held {
+			gate.release(false)
+			gate.release(false)
+			held = false
 		}
-	})
+	}
+	t.Cleanup(releaseHeld)
 
 	id := "sbx-local-start-heavy-bypass"
 	jail := t.TempDir()
@@ -615,25 +619,48 @@ func TestLocalSnapshotStartBypassesSaturatedHeavyGate(t *testing.T) {
 	if err := writeStopSnapIncarnation(filepath.Join(jail, "stop-snap"), refs); err != nil {
 		t.Fatal(err)
 	}
-	results := make(chan snapshotStartLifecycleResult, 1)
-	errs := make(chan error, 1)
+	done := make(chan struct{})
+	var result snapshotStartLifecycleResult
+	var err error
+	// Join before TempDir cleanup and global gate restoration, including failure.
+	t.Cleanup(func() {
+		releaseHeld()
+		<-done
+		result.releaseLifecycle()
+	})
 	go func() {
-		result, err := runSnapshotStartLifecycle(id, jail, &refs, func() error {
+		result, err = runSnapshotStartLifecycle(id, jail, &refs, func() error {
 			return errors.New("local snapshot unexpectedly fetched")
 		}, func() (string, error) {
 			return "10.42.0.12", nil
 		})
-		results <- result
-		errs <- err
+		close(done)
 	}()
-	select {
-	case result := <-results:
-		defer result.releaseLifecycle()
-		if err := <-errs; err != nil {
-			t.Fatal(err)
+	// Slow local inspection is not transfer admission. Observe the real queue,
+	// using the existing gate-test deadlock guard rather than a latency SLO.
+	awaitGate(t, "local snapshot start neither completed nor queued", func() bool {
+		select {
+		case <-done:
+			return true
+		default:
 		}
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("local snapshot start waited behind an unrelated saturated transfer gate")
+		_, _, waiting := gate.stats()
+		return waiting != 0
+	})
+	select {
+	case <-done:
+	default:
+		t.Fatal("local snapshot start queued for an unrelated saturated transfer gate")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.IP != "10.42.0.12" || result.ResumedFrom != resumedFromLocal ||
+		result.ResumedCaptureToken != refs.CaptureToken || result.ResumedGeneration != refs.Generation {
+		t.Fatalf("local snapshot identity/result changed: %+v", result)
+	}
+	if inUse, background, waiting := gate.stats(); inUse != 2 || background != 0 || waiting != 0 {
+		t.Fatalf("local start changed transfer admission: in-use=%d background=%d waiting=%d", inUse, background, waiting)
 	}
 }
 
@@ -1259,19 +1286,19 @@ func TestResumedMemoryImageIsNeverRestoredAgain(t *testing.T) {
 
 // The resume must consume the image before cloud-hypervisor exists (resume=true
 // runs the vCPUs without waiting for our ch-remote call), and may undo it only
-// when the process never started.
+// when CH never ran: startCH's error means the exec failed or systemd refused the
+// scope on every attempt, and both happen before CH could read the image.
 func TestResumeConsumesTheMemoryImageBeforeTheHypervisorStarts(t *testing.T) {
 	body := funcBody(t, readSource(t, "pause.go"), "func loadAndResumeLocked(")
 	diskOnly := strings.Index(body, "if meta.DiskOnly {")
 	consume := strings.Index(body, "consumeStopSnapMemoryImage(snapDir)")
-	launch := strings.Index(body, "launchCH(")
-	start := strings.Index(body, "cmd.Start()")
+	launch := strings.Index(body, "startCH(")
 	undo := strings.Index(body, "undoConsume()")
-	if diskOnly < 0 || consume < 0 || launch < 0 || start < 0 || undo < 0 {
-		t.Fatalf("anchors moved: diskOnly=%d consume=%d launch=%d start=%d undo=%d", diskOnly, consume, launch, start, undo)
+	if diskOnly < 0 || consume < 0 || launch < 0 || undo < 0 {
+		t.Fatalf("anchors moved: diskOnly=%d consume=%d launch=%d undo=%d", diskOnly, consume, launch, undo)
 	}
-	if !(diskOnly < consume && consume < launch && launch < start && start < undo) {
-		t.Fatalf("memory image is not consumed before CH starts: diskOnly=%d consume=%d launch=%d start=%d undo=%d", diskOnly, consume, launch, start, undo)
+	if !(diskOnly < consume && consume < launch && launch < undo) {
+		t.Fatalf("memory image is not consumed before CH starts: diskOnly=%d consume=%d launch=%d undo=%d", diskOnly, consume, launch, undo)
 	}
 	if strings.Count(body, "undoConsume()") != 1 {
 		t.Fatal("the consumed image may only be restored on the exec-failure branch")

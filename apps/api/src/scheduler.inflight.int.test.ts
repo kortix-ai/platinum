@@ -55,7 +55,7 @@ test('the depth key ranks BELOW locality and ABOVE the resource lottery', () => 
   const snapshot = order.indexOf("s->>'name' = ${preferSnapshotName}");
   const rootfs = order.indexOf("p->>'name' = ${preferTemplateDir}");
   const depth = order.indexOf('${hostInFlightDepth()} ASC,');
-  const lottery = order.indexOf('ram_total_mb * ${ramAllocRatio()}');
+  const lottery = order.indexOf('ram_total_mb * ${ramAllocRatioSql()}');
   for (const [i, what] of [[snapshot, 'snapshot locality'], [rootfs, 'rootfs locality'],
     [depth, 'in-flight depth key'], [lottery, 'RAM/CPU lottery']] as [number, string][]) {
     expect(i, `ORDER BY must still contain the ${what}`).toBeGreaterThan(-1);

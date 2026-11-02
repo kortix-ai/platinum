@@ -20,7 +20,7 @@ import type postgres from 'postgres';
 import { sql } from 'drizzle-orm';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
-import { attachArchiveRefs, resetFleetGateCache } from './archiveTarballReap';
+import { attachArchiveRefs, primeFleetGateCache, resetFleetGateCache } from './archiveTarballReap';
 import { loadConfig } from './config';
 import { db } from './db/client';
 
@@ -71,7 +71,11 @@ async function archivedWithRefs(): Promise<string> {
 const claimRow = (id: string) => ({ id: 'cmd_x', op: 'sandbox.archive', sandbox_id: id, payload: { sandboxId: id } });
 
 dbTest('THE INCIDENT: a real claim is enriched and stays JSON-serialisable', async () => {
-  resetFleetGateCache();
+  // The fleet gate reads every ready host in the database, which the int files
+  // running in parallel keep adding to; one of theirs without unarchive_refs_v
+  // made this test fail at random. Its rule is unit-tested (archiveReapGate);
+  // this test is about the enrichment query, so the verdict is pinned.
+  primeFleetGateCache({ ok: true });
   const id = await archivedWithRefs();
   const out = await attachArchiveRefs([claimRow(id)] as any);
   const p = (out as any)[0].payload;

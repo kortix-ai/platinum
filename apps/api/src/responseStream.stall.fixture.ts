@@ -1,10 +1,12 @@
 // Run in its own process by responseStream.stall.int.test.ts: a fast 256 MiB
 // source served through releaseOnSettle to a raw TCP client that stops reading.
-import net from 'node:net';
+import { release as kernelRelease } from 'node:os';
+import { connectStalledClient, eagerlyBuffer } from './stalledTcpClient.fixture';
 import { releaseOnSettle, responseStreamDiagnostics } from './responseStream';
 
 const MiB = 1024 * 1024;
 const target = 256 * MiB;
+const greedy = process.argv.includes('--greedy');
 let produced = 0;
 let sourceCancels = 0;
 let released = 0;
@@ -43,23 +45,19 @@ const server = Bun.serve({
       },
       cancel() { sourceCancels++; },
     }, { highWaterMark: 0 });
-    return new Response(releaseOnSettle(source, () => { released++; }), { headers: { 'content-type': 'application/octet-stream' } });
+    const body = releaseOnSettle(source, () => { released++; });
+    return new Response(greedy ? eagerlyBuffer(body) : body, { headers: { 'content-type': 'application/octet-stream' } });
   },
 });
 
 if (server.port == null) throw new Error('fixture server did not bind a port');
-const client = net.createConnection({ host: '127.0.0.1', port: server.port });
-client.on('error', () => {});
-client.write('GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
-let clientBytes = 0;
-client.on('data', (data) => {
-  clientBytes += data.length;
-  client.pause();
-});
+const { client, diagnostics: clientDiagnostics } = await connectStalledClient(server.port);
 
-await Bun.sleep(1_500);
+await Bun.sleep(1_000);
+const producedBeforeStall = produced;
+await Bun.sleep(500);
 const mem = process.memoryUsage();
-const stalled = { producedBytes: produced, clientBytes, rssBytes: mem.rss, active: responseStreamDiagnostics().active, released };
+const stalled = { producedBeforeStall, producedBytes: produced, ...clientDiagnostics(), rssBytes: mem.rss, active: responseStreamDiagnostics().active, released };
 client.destroy();
 
 const deadline = Date.now() + 3_000;
@@ -78,6 +76,8 @@ for (let i = 0; i < 50 && released < 2; i++) await Bun.sleep(10);
 
 console.log(JSON.stringify({
   bun: Bun.version,
+  kernel: kernelRelease(),
+  greedy,
   stalled,
   producedAtCancel,
   producedAfterCancel: produced,

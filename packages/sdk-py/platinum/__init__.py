@@ -30,6 +30,7 @@ import json as _json
 import os
 import re
 import time
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, cast
 
@@ -328,6 +329,57 @@ class ExecResult:
 # ───────────────────────── client ─────────────────────────
 
 
+def _is_loopback(host: str) -> bool:
+    return (host == "localhost" or host.endswith(".localhost") or host == "::1"
+            or re.fullmatch(r"127(\.\d{1,3}){3}", host) is not None)
+
+
+def _is_ip(host: str) -> bool:
+    return ":" in host or re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host) is not None
+
+
+def _pinnable_origin(configured: str, candidate: Any) -> Optional[str]:
+    """The normalized ``candidate`` when a client configured for ``configured``
+    may send its bearer there, else None. Twin of sdk-ts ``src/origin.ts``.
+
+    ``api_url`` on a sandbox is server-supplied and ``_for_origin`` hands it the
+    token. Security review 2026-10-22: a control plane without
+    PT_PUBLIC_API_URL advertises ``https://api.platinum.dev``, so a client on
+    ``http://localhost:3000`` sent its token to production; a cleartext or
+    off-domain value was followed the same way. The documented layouts only
+    need names under the configured host's parent domain (api.platinum.dev <->
+    us-east.api.platinum.dev, www -> api, <region>.<PT_API_HOST>), so a pin
+    requires: https (http only for loopback, or when the user configured
+    plaintext), no userinfo, and the configured host, a name under its parent
+    domain, or loopback on both sides. A refused origin keeps the handle on the
+    configured endpoint, which proxies sandbox calls to the owning region.
+    """
+    if not isinstance(candidate, str):
+        return None
+    o = candidate.strip().rstrip("/")
+    try:
+        home, target = httpx.URL(configured), httpx.URL(o)
+    except Exception:
+        return None
+    if target.userinfo:
+        return None
+    host, home_host = (target.host or "").lower(), (home.host or "").lower()
+    if not host:
+        return None
+    if target.scheme == "http":
+        if not _is_loopback(host) and home.scheme != "http":
+            return None
+    elif target.scheme != "https":
+        return None
+    if host == home_host or (_is_loopback(host) and _is_loopback(home_host)):
+        return o
+    if _is_ip(host) or _is_ip(home_host):
+        return None
+    labels = home_host.split(".")
+    parent = ".".join(labels[1:]) if len(labels) > 2 else home_host
+    return o if host == parent or host.endswith("." + parent) else None
+
+
 class Platinum:
     def __init__(self, token: Optional[str] = None, api_url: Optional[str] = None,
                  timeout: float = _DEFAULT_TIMEOUT,
@@ -355,8 +407,13 @@ class Platinum:
         to pin themselves to the control plane that owns the sandbox (``api_url``
         on the sandbox object) so exec/files/processes never cross regions.
         Returns ``self`` for a missing or identical origin — every single-region
-        deployment — so nothing changes there."""
-        o = (origin or "").strip().rstrip("/")
+        deployment — so nothing changes there. The origin is server-supplied
+        and gets this client's token, so it must pass ``_pinnable_origin``;
+        one that fails also returns ``self``."""
+        raw = origin.strip().rstrip("/") if isinstance(origin, str) else ""
+        if not raw or raw == self.api_url:
+            return self
+        o = _pinnable_origin(self.api_url, raw)
         if not o or o == self.api_url:
             return self
         pinned = self._origins.get(o)
@@ -464,6 +521,18 @@ class Platinum:
         return cast("dict[str, Any]", self.request("GET", "/v1/me"))
 
 
+def _warn_deprecated(message: str) -> None:
+    """Emit a DeprecationWarning attributed to the SDK caller's line."""
+    warnings.warn(message, DeprecationWarning, stacklevel=3)
+
+
+_TYPE_DEPRECATED = ("sandboxes.create(type=...) is ignored by the API and is no longer sent; "
+                    "set auto_stop_minutes / auto_archive_days / auto_delete_days instead. "
+                    "The parameter will be removed in the next minor release.")
+_SNAPSHOT_NAME_DEPRECATED = ("snapshot(name=...) is ignored by the API and is no longer sent. "
+                             "The parameter will be removed in the next minor release.")
+
+
 class _Sandboxes:
     def __init__(self, client: "Platinum"):
         self._c = client
@@ -546,14 +615,19 @@ class _Sandboxes:
         ``vol.subdir("/users/42").read_only()`` spec, or a volume name or id::
 
             volumes={"/data": vol, "/ref": other.read_only()}
+
+        ``type`` is deprecated: the API ignores it, so it is no longer sent and
+        passing it emits a DeprecationWarning.
         """
+        if type is not None:
+            _warn_deprecated(_TYPE_DEPRECATED)
         body: Dict[str, Any] = {}
         if template is not None:
             body["template"] = template
         if image is not None:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
-            ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
+            ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("pool", pool), ("pool_fallback", pool_fallback),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars),
@@ -599,7 +673,7 @@ class _Sandboxes:
         # The handle talks to the control plane that OWNS the sandbox (its
         # region); the client object keeps talking to the global endpoint.
         sbx = Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
-                      host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
+                      host_id=r.get("host_id"), exposed=r.get("exposed") or [])
         if query is not None and r.get("state") != "running":
             sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
                             poll_past_deadline=False, last=r)
@@ -1171,12 +1245,10 @@ def _settled(r: Any, s: dict[str, Any], sandbox_id: str) -> dict[str, Any]:
 class Sandbox:
     def __init__(self, client: Platinum, sandbox_id: str, *,
                  state: Optional[str] = None, name: Optional[str] = None,
-                 host_id: Optional[str] = None, warm: Optional[bool] = None,
+                 host_id: Optional[str] = None,
                  exposed: Optional[list[dict[str, Any]]] = None):
         self._c = client
         self.id = sandbox_id
-        # True if create() returned a warm-pool VM (claim, not fresh spawn).
-        self.warm = bool(warm)
         self.name = name
         self.host_id = host_id
         # Ports pre-exposed via the inline `expose:` field on create — list of
@@ -1276,9 +1348,10 @@ class Sandbox:
 
     def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                  clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
-        """Take a DISK snapshot. ``name`` is accepted for compatibility but
-        currently ignored by the API. The scrub flags wipe secrets before the
-        disk image is taken (useful for snapshots that will be shared).
+        """Take a DISK snapshot. The scrub flags wipe secrets before the disk
+        image is taken (useful for snapshots that will be shared). ``name`` is
+        deprecated: the API ignores it, so it is no longer sent and passing it
+        emits a DeprecationWarning.
 
         Snapshots capture disk state only. RAM and running processes are NOT
         captured, so clone()/restore() cold-boot the snapshot disk and tmpfs
@@ -1292,8 +1365,10 @@ class Sandbox:
 
         A slow snapshot returns 202 with state='in_progress' — poll
         list_snapshots() for the row."""
+        if name is not None:
+            _warn_deprecated(_SNAPSHOT_NAME_DEPRECATED)
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/snapshot",
-                               json=_compact({"name": name, "scrub_env": scrub_env,
+                               json=_compact({"scrub_env": scrub_env,
                                               "clear_tmp": clear_tmp,
                                               "clear_ssh_keys": clear_ssh_keys})))
 
@@ -1311,6 +1386,21 @@ class Sandbox:
         """Whether an inbound request to an exposed port may wake this sandbox
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return self._c.sandboxes.update(self.id, auto_resume=enabled)
+
+    def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
+        """Merge environment variables into this sandbox. A ``None`` value
+        REMOVES that key; keys you do not mention are left untouched.
+
+        New commands and processes (exec, processes, run_code) see the change
+        at once, removals included. Processes already running, and anything
+        started from the guest's boot environment (services started at boot,
+        terminal shells), keep the old environment until the sandbox's next
+        cold boot. The new values also persist across cold boots.
+
+        Values are never echoed back: the response carries key names only
+        (``env_var_keys``)."""
+        return cast("dict[str, Any]", self._c.request(
+            "PATCH", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/env", json={"env": env}))
 
     def backup(self) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/backup", json={}))
@@ -2624,6 +2714,7 @@ def serialize_network(network: dict[str, Any]) -> dict[str, Any]:
           "deny_out":  lambda ctx: [ctx.all_traffic],     # addresses only
           "rules": {"api.example.com": [{"transform": {"headers": {"X-H": "v"}}}]},
           "allow_internet_access": False,
+          "residential_proxy": {"country": "us"},       # or True; exit through a residential IP
         }
 
     **Allow always wins over deny.** Using a hostname requires denying
@@ -2653,6 +2744,9 @@ def serialize_network(network: dict[str, Any]) -> dict[str, Any]:
         out["rules"] = rules
     if internet is not None:
         out["allow_internet_access"] = internet
+    residential = network.get("residential_proxy", network.get("residentialProxy"))
+    if residential is not None:
+        out["residential_proxy"] = residential
     return out
 
 
@@ -2890,13 +2984,29 @@ def parse_jsonc(text: str) -> Any:
     return _json.loads(_re.sub(r",(\s*[}\]])", r"\1", "".join(out)))
 
 
+CELLD_ONLY_KEYS = ("kv_namespaces", "r2_buckets", "queues", "workflows", "d1_databases", "assets",
+                   "triggers", "worker_loaders", "containers", "define", "rules")
+
+
 def manifest_from_wrangler(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """The manifest fields for POST /v1/workers/{name}/versions — what celld
-    itself writes for this config (pinned by the TS SDK against a real one).
-    The module is always uploaded as ``index.js``."""
+    itself writes for this config (pinned against manifests celld 0.6.2 wrote).
+    The module is always uploaded as ``index.js``.
+
+    The one-module upload carries Durable Objects, services and string vars.
+    Anything else celld deploys (KV, R2, queues, workflows, D1, assets, crons,
+    Worker Loaders, containers, define/rules) needs ``celld deploy`` through the
+    worker's storage endpoint, and is refused here by name rather than dropped."""
     name = cfg.get("name")
     if not name:
         raise ValueError("wrangler config has no `name`")
+    celld_only = [k for k in CELLD_ONLY_KEYS if cfg.get(k) is not None and not (isinstance(cfg.get(k), list) and not cfg.get(k))]
+    if celld_only:
+        raise ValueError(f"{', '.join(celld_only)}: only `celld deploy` can deploy {'this' if len(celld_only) == 1 else 'these'} "
+                         "— use `pt worker deploy` with celld, or workers.storage_credentials()")
+    for k, v in (cfg.get("vars") or {}).items():
+        if not isinstance(v, str):
+            raise ValueError(f"var {k} must be a string, as celld requires")
     do_bindings = list((cfg.get("durable_objects") or {}).get("bindings") or [])
     sqlite: list[str] = []
     new_classes: list[str] = []
@@ -2913,9 +3023,7 @@ def manifest_from_wrangler(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if b.get("script_name"):
             entry["script_name"] = b["script_name"]
         bindings.append(entry)
-    # celld's order: Durable Objects, then services, then vars. The Platinum build adds a
-    # `__PT_SELF` service binding so a queue can deliver back into the Worker; without it
-    # a deployed consumer never runs (measured on dev 2026-09-05).
+    # celld's order: Durable Objects, then services, then vars sorted by name.
     for sv in cfg.get("services") or []:
         s_entry: Dict[str, Any] = {"name": sv["binding"], "service": sv["service"], "type": "service"}
         if sv.get("environment"):
@@ -2923,7 +3031,7 @@ def manifest_from_wrangler(cfg: Dict[str, Any]) -> Dict[str, Any]:
         bindings.append(s_entry)
     for k in sorted((cfg.get("vars") or {}).keys()):
         v = cfg["vars"][k]
-        bindings.append({"name": k, "text": v if isinstance(v, str) else _json.dumps(v), "type": "plain_text"})
+        bindings.append({"name": k, "text": v, "type": "plain_text"})
     migrations: Dict[str, list[str]] = {}
     if sqlite:
         migrations["new_sqlite_classes"] = sqlite
@@ -2956,9 +3064,17 @@ class _Workers:
             files={"bundle": ("index.js", bundle, "application/javascript")}, data={"manifest": _json.dumps(manifest)}))
 
     def activate(self, name: str, version: str) -> dict[str, Any]:
-        """Point the worker at a version; cells in the reply need a restart on celld 0.3.0."""
+        """Point the worker at a version; running cells adopt it in place within 30 s."""
         return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/activate", json={"version": version}))
+
+    def storage_credentials(self, name: str, *, ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+        """A short-lived S3 credential for this worker's folder, for stock celld tooling
+        (``celld deploy . --bucket <bucket> --endpoint <endpoint> --region <region>``
+        with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/storage-credentials",
+            json={"ttl_seconds": ttl_seconds} if ttl_seconds else {}))
 
     def deploy(self, name: str, *, wrangler: Dict[str, Any], bundle: bytes) -> dict[str, Any]:
         """Build the manifest from wrangler config, upload, activate."""

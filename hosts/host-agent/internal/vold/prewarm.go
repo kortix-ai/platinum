@@ -1,0 +1,376 @@
+package vold
+
+// Prewarm (docs/internal/volume-node-share-plan.md, P4): pull a commit's
+// blocks into this host's block cache (L1) ahead of the reads, so the first
+// walk and the first full read on a node that has never seen the volume run
+// at warm-cache speed instead of faulting 1 MiB blocks one at a time from the
+// L2 or S3.
+//
+// Order: the ext4 metadata first (superblock and group descriptors, then the
+// block and inode bitmaps and the used part of every inode table), then the
+// directory blocks the inode tables point at (together what a `find`, an
+// `ls -R` or a container runtime's setup walk reads), then every other block
+// of the image in ascending order, which is the order a full read by path
+// mostly follows. Each phase fetches its blocks in parallel. A block the
+// cache already holds costs a lookup. Blocks are fetched through the same
+// single-flight L1 path the mounts use, so a prewarm racing a guest's read of
+// the same block fetches it once.
+//
+// Bounds: at most MaxBytes (default VOLD_PREWARM_MAX_BYTES, 8 GiB) and a
+// quarter of the cache, and it stops when the cache refuses new blocks (the
+// data disk is inside the reserve for running guests). Its store requests
+// run in a lane of their own ("pw/<volume>"), which never takes the slots
+// kept for guest demand reads. One prewarm per (org, image) runs at a time;
+// a second caller joins it.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// PrewarmReq is POST /v1/prewarm's body.
+type PrewarmReq struct {
+	OrgID    string    `json:"orgId"`
+	VolumeID string    `json:"volumeId"`
+	Commit   CommitRef `json:"commit"`
+	// L2 reads through the regional cache (and fills it), as a mount whose
+	// policy has l2 does.
+	L2       bool  `json:"l2"`
+	MaxBytes int64 `json:"maxBytes,omitempty"`
+	// Format is the volume's storage format (Policy.Format).
+	Format int `json:"format,omitempty"`
+	// Drop evicts the image's blocks from L1 instead (pinned ones stay): a
+	// benchmark's way to make this host cold for the volume again.
+	Drop bool `json:"drop,omitempty"`
+	// Blocks, when set, are the only image blocks fetched, in this order: a
+	// mount's boot trace (boottrace.go). Never sent over the API.
+	Blocks []int64 `json:"-"`
+}
+
+// PrewarmResult says what a prewarm did.
+type PrewarmResult struct {
+	ImageSha     string `json:"imageSha"`
+	Blocks       int    `json:"blocks"`     // distinct non-zero blocks in the image
+	MetaBlocks   int    `json:"metaBlocks"` // of those, holding ext4 metadata (bitmaps, inode tables)
+	DirBlocks    int    `json:"dirBlocks"`  // of those, holding directories (not in MetaBlocks)
+	Local        int    `json:"local"`      // already in L1
+	Fetched      int    `json:"fetched"`
+	FetchedBytes int64  `json:"fetchedBytes"`
+	Failed       int    `json:"failed"`
+	// Skipped blocks were left out by the byte budget or because the cache
+	// stopped admitting blocks.
+	Skipped   int   `json:"skipped"`
+	Dropped   int   `json:"dropped,omitempty"`
+	MetaMs    int64 `json:"metaMs"` // until every metadata block was local (-1: some never was)
+	DirMs     int64 `json:"dirMs"`  // until every directory block was local too (-1: some never was)
+	ElapsedMs int64 `json:"elapsedMs"`
+	Joined    bool  `json:"joined,omitempty"`
+}
+
+type prewarmCall struct {
+	done chan struct{}
+	res  PrewarmResult
+	err  error
+}
+
+var prewarms sync.Map // *Daemon|org|imageSha -> *prewarmCall
+
+// prewarmParallel is how many blocks one prewarm fetches at a time, and
+// prewarmSlots how many prewarms of different images run at once on the host
+// (the rest wait their turn; joiners of a running one take no slot).
+var (
+	prewarmParallel = int(envInt("VOLD_PREWARM_PARALLEL", 32))
+	prewarmSlots    = make(chan struct{}, envInt("VOLD_PREWARM_SLOTS", 2))
+)
+
+// prewarmTimeout bounds one prewarm.
+const prewarmTimeout = 5 * time.Minute
+
+// prewarmOpened prewarms a mount that just opened fresh (policy.prewarm).
+func (d *Daemon) prewarmOpened(vm VolMount) {
+	ctx, cancel := context.WithTimeout(d.ctx, prewarmTimeout)
+	defer cancel()
+	res, err := d.Prewarm(ctx, PrewarmReq{OrgID: vm.OrgID, VolumeID: vm.VolumeID, Commit: vm.Commit, L2: vm.Policy.L2, Format: vm.Policy.Format})
+	if err != nil {
+		log.Printf("[vold] prewarm %s/g%d (%s): %v", vm.MountID, vm.Generation, vm.Commit.CommitID, err)
+		return
+	}
+	if !res.Joined {
+		log.Printf("[vold] prewarm %s/g%d (%s): %d blocks (%d metadata, %d directory), %d local, %d fetched in %d ms (metadata in %d ms, directories in %d ms), %d failed, %d skipped",
+			vm.MountID, vm.Generation, vm.Commit.CommitID, res.Blocks, res.MetaBlocks, res.DirBlocks, res.Local, res.Fetched, res.ElapsedMs, res.MetaMs, res.DirMs, res.Failed, res.Skipped)
+	}
+}
+
+// Prewarm pulls req.Commit's blocks into L1 (or, with req.Drop, out of it).
+func (d *Daemon) Prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, error) {
+	if err := validID(req.OrgID); err != nil {
+		return PrewarmResult{}, err
+	}
+	if err := validID(req.VolumeID); err != nil {
+		return PrewarmResult{}, err
+	}
+	if err := validSha(req.Commit.ImageSha); err != nil {
+		return PrewarmResult{}, err
+	}
+	if req.Drop {
+		return d.prewarmDrop(ctx, req)
+	}
+	key := fmt.Sprintf("%p|%s|%s", d, req.OrgID, req.Commit.ImageSha)
+	slots := prewarmSlots
+	if req.Blocks != nil {
+		key += "|trace"
+		slots = traceSlots
+	}
+	c := &prewarmCall{done: make(chan struct{})}
+	if v, loaded := prewarms.LoadOrStore(key, c); loaded {
+		other := v.(*prewarmCall)
+		select {
+		case <-other.done:
+		case <-ctx.Done():
+			return PrewarmResult{}, ctx.Err()
+		}
+		res := other.res
+		res.Joined = true
+		return res, other.err
+	}
+	defer func() {
+		prewarms.Delete(key)
+		close(c.done)
+	}()
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	case <-ctx.Done():
+		c.err = ctx.Err()
+		return PrewarmResult{}, c.err
+	}
+	c.err = safely(func() error {
+		var err error
+		c.res, err = d.prewarm(ctx, req)
+		return err
+	})
+	return c.res, c.err
+}
+
+// prewarmPlan is what a prewarm fetches, in order: the ext4 metadata (the
+// superblock, descriptors, bitmaps and used inode tables), then the
+// directory blocks, then every other block of the image. The directory
+// blocks are only known once the inode tables are read, so dirs is called
+// after the metadata phase has fetched them (in parallel).
+type prewarmPlan struct {
+	meta []int64
+	dirs func() []int64
+}
+
+func (d *Daemon) prewarmPlanFor(ctx context.Context, req PrewarmReq, m *ImageMap) prewarmPlan {
+	if m.FS.Type != "" && m.FS.Type != "ext4" {
+		return prewarmPlan{}
+	}
+	read := func(off int64, p []byte) error { return d.readImage(ctx, req, m, off, p) }
+	g, err := readExt4Geom(read, m.SizeBytes)
+	if err != nil {
+		return prewarmPlan{meta: []int64{0}}
+	}
+	return prewarmPlan{meta: g.metaBlocks(), dirs: func() []int64 {
+		blks, err := g.dirBlocks(ctx, read, min(prewarmParallel, 8)) // a table buffer each
+		if err != nil && ctx.Err() == nil {
+			log.Printf("[vold] prewarm %s: directory scan: %v", req.VolumeID, err)
+		}
+		return blks
+	}}
+}
+
+func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, error) {
+	start := time.Now()
+	m, _, err := d.loadImage(ctx, req.OrgID, req.VolumeID, req.Commit)
+	if err != nil {
+		return PrewarmResult{}, err
+	}
+	res := PrewarmResult{ImageSha: req.Commit.ImageSha}
+
+	budget := req.MaxBytes
+	if budget <= 0 {
+		budget = envInt("VOLD_PREWARM_MAX_BYTES", 8<<30)
+	}
+	if mx := d.l1.Max(); mx > 0 && budget > mx/4 {
+		budget = mx / 4
+	}
+	lane := "pw/" + req.VolumeID
+	if req.Blocks != nil {
+		lane = "pf/" + req.VolumeID
+	}
+	lctx := d.format(d.lane(ctx, lane), req.Format)
+	var (
+		local, fetched, failed, skip atomic.Int64
+		fetchedBytes, reserved       atomic.Int64
+		stop                         atomic.Bool
+	)
+	seen := make(map[Sha]bool, len(m.Blocks))
+	// pick turns image blocks into the distinct non-zero blocks not yet
+	// taken by an earlier phase (with the first block each is at: a format
+	// 3 image reads it through that block's pack).
+	type pickedBlock struct {
+		sha Sha
+		blk int64
+	}
+	pick := func(blks []int64) []pickedBlock {
+		var out []pickedBlock
+		for _, blk := range blks {
+			if blk < 0 || blk >= int64(len(m.Blocks)) {
+				continue
+			}
+			if s := m.Blocks[blk]; !s.IsZero() && !seen[s] {
+				seen[s] = true
+				out = append(out, pickedBlock{s, blk})
+			}
+		}
+		return out
+	}
+	// run fetches order with prewarmParallel workers and returns once every
+	// block is local, failed or skipped. It reports whether all are local.
+	run := func(order []pickedBlock) bool {
+		var next, done atomic.Int64
+		var wg sync.WaitGroup
+		for w := 0; w < min(max(1, prewarmParallel), max(1, len(order))); w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					if req.Blocks != nil && w >= traceUploadWorkers {
+						// A boot trace gives way to the host's commit
+						// uploads: past its first few workers, it waits.
+						for d.commitUploads.Load() > 0 && ctx.Err() == nil {
+							select {
+							case <-ctx.Done():
+							case <-time.After(traceUploadPoll):
+							}
+						}
+					}
+					i := next.Add(1) - 1
+					if i >= int64(len(order)) {
+						return
+					}
+					h := order[i].sha.String()
+					if d.l1.Has(req.OrgID, h) {
+						local.Add(1)
+						done.Add(1)
+						continue
+					}
+					if stop.Load() || ctx.Err() != nil || !d.l1.admits() || reserved.Add(BlockSize) > budget {
+						stop.Store(true)
+						skip.Add(1)
+						continue
+					}
+					raw, err := d.ensureAt(lctx, req.OrgID, m, order[i].blk, order[i].sha, req.L2, req.Format, func(c context.Context) ([]byte, error) {
+						b, err := d.fetch(c, req.OrgID, h, req.L2)
+						if err != nil && !req.L2 && errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
+							// A fast-acked block is on the L2 before it is in S3.
+							return d.l2.get(c, req.OrgID, h)
+						}
+						return b, err
+					})
+					if err != nil {
+						failed.Add(1)
+						continue
+					}
+					fetched.Add(1)
+					done.Add(1)
+					if raw != nil {
+						fetchedBytes.Add(int64(len(raw)))
+					} else {
+						fetchedBytes.Add(BlockSize)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		return done.Load() == int64(len(order))
+	}
+
+	if req.Blocks != nil {
+		run(pick(req.Blocks))
+		res.Blocks = len(seen)
+		res.Local, res.Fetched, res.Failed, res.Skipped = int(local.Load()), int(fetched.Load()), int(failed.Load()), int(skip.Load())
+		res.FetchedBytes = fetchedBytes.Load()
+		res.MetaMs, res.DirMs = -1, -1
+		res.ElapsedMs = time.Since(start).Milliseconds()
+		return res, ctx.Err()
+	}
+	plan := d.prewarmPlanFor(ctx, req, m)
+	meta := pick(plan.meta)
+	res.MetaBlocks = len(meta)
+	res.MetaMs, res.DirMs = -1, -1
+	metaOK := run(meta)
+	if metaOK {
+		res.MetaMs = time.Since(start).Milliseconds()
+	}
+	if plan.dirs != nil && !stop.Load() && ctx.Err() == nil {
+		dirs := pick(plan.dirs())
+		res.DirBlocks = len(dirs)
+		if run(dirs) && metaOK {
+			res.DirMs = time.Since(start).Milliseconds()
+		}
+	} else if plan.dirs == nil && metaOK {
+		res.DirMs = res.MetaMs
+	}
+	all := make([]int64, len(m.Blocks))
+	for i := range all {
+		all[i] = int64(i)
+	}
+	rest := pick(all)
+	run(rest)
+	res.Blocks = len(seen)
+	res.Local, res.Fetched, res.Failed, res.Skipped = int(local.Load()), int(fetched.Load()), int(failed.Load()), int(skip.Load())
+	res.FetchedBytes = fetchedBytes.Load()
+	res.ElapsedMs = time.Since(start).Milliseconds()
+	return res, ctx.Err()
+}
+
+func (d *Daemon) prewarmDrop(ctx context.Context, req PrewarmReq) (PrewarmResult, error) {
+	start := time.Now()
+	m, _, err := d.loadImage(ctx, req.OrgID, req.VolumeID, req.Commit)
+	if err != nil {
+		return PrewarmResult{}, err
+	}
+	res := PrewarmResult{ImageSha: req.Commit.ImageSha}
+	seen := map[Sha]bool{}
+	for _, s := range m.Blocks {
+		if s.IsZero() || seen[s] {
+			continue
+		}
+		seen[s] = true
+		res.Blocks++
+		if d.l1.Evict(req.OrgID, s.String()) {
+			res.Dropped++
+		}
+	}
+	res.ElapsedMs = time.Since(start).Milliseconds()
+	return res, nil
+}
+
+// readImage reads p at off of the image through L1 (fetching what is
+// missing): the metadata the prewarm orders by.
+func (d *Daemon) readImage(ctx context.Context, req PrewarmReq, m *ImageMap, off int64, p []byte) error {
+	lctx := d.lane(ctx, "pw/"+req.VolumeID)
+	for len(p) > 0 {
+		blk := off / BlockSize
+		if blk >= int64(len(m.Blocks)) {
+			return fmt.Errorf("read past the image")
+		}
+		in := off % BlockSize
+		n := min(int64(len(p)), BlockSize-in)
+		if s := m.Blocks[blk]; s.IsZero() {
+			clear(p[:n])
+		} else if _, err := d.readBlock(d.format(lctx, req.Format), req.OrgID, s, p[:n], in, req.L2); err != nil {
+			return err
+		}
+		p, off = p[n:], off+n
+	}
+	return nil
+}

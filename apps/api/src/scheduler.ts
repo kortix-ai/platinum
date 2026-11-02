@@ -3,8 +3,8 @@
 
 import { db } from './db/client';
 import { hostCommands, hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
-import { and, eq, isNull, sql } from 'drizzle-orm';
-import { cfgNumber, cfgBool, K } from './config';
+import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
+import { cfgNumber, cfgBool, cfgJson, K, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
 import { waitingHostIds } from './commandWake';
 import { resolveRegionToDatacenters } from './regions';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
@@ -95,7 +95,11 @@ export async function reconcileHostCapacity(excludeSandboxId: string | null = nu
       SELECT host_id,
              COALESCE(SUM(cpu), 0)::int      AS cpu,
              COALESCE(SUM(ram_mb), 0)::int   AS ram_mb,
-             COALESCE(SUM(disk_gb), 0)::int  AS disk_gb,
+             -- A running box's scratch disk (scratchDisk.ts) reserves its full
+             -- size on its host: a sparse file can fill to it, and a few boxes
+             -- filling 400 GB each must not ENOSPC every tenant's data root.
+             COALESCE(SUM(disk_gb + COALESCE((SELECT d.size_gb FROM sandbox_scratch_disks d
+                                               WHERE d.id = ${sandboxes}.id AND d.state <> 'deleted'), 0)), 0)::int AS disk_gb,
              COALESCE(SUM(gpus), 0)::int     AS gpus
         FROM ${sandboxes}
        WHERE deleted_at IS NULL
@@ -142,6 +146,9 @@ export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
 // hostHealthGate() for the fail-open rationale and config.ts for the 90 default.
 // Read per-call, so an operator can retune it without a redeploy.
 export const hostRamRefusePct = (): number => cfgNumber(K.RAM_REFUSE_PCT);
+// The VM slice's line (config.ts overcommit.vm_slice_refuse_pct): refuse NEW placement before
+// pt-vms.slice reaches MemoryHigh, where every tenant on the host stalls. Per-call, like the others.
+export const vmSliceRefusePct = (): number => cfgNumber(K.VM_SLICE_REFUSE_PCT);
 
 // Placement HEALTH gate — a host must pass ALL of these to receive new work.
 // Extends the cpu_used_pct refuse with the disk / load / cordon signals added
@@ -177,6 +184,7 @@ export const hostRamRefusePct = (): number => cfgNumber(K.RAM_REFUSE_PCT);
 export const hostHealthGate = () => sql`
         COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
     AND COALESCE((metadata->>'mem_used_pct')::float, 0) < ${hostRamRefusePct()}
+    AND COALESCE((metadata->>'vm_slice_mem_pct')::float, 0) < ${vmSliceRefusePct()}
     AND COALESCE(proxy_reachable, true)
     AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                     / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
@@ -231,7 +239,7 @@ export async function placementExclusions(
   const tierArr = sql`ARRAY[${sql.join(tiers.map((t) => sql`${t}`), sql`, `)}]::text[]`;
   const rows = await dbOrTx.execute(sql`
     SELECT id AS host_id, ram_allocated_mb, pool,
-           ram_total_mb * ${pinned ? 1 : ramAllocRatio()}::float8 AS ram_limit_mb,
+           ram_total_mb * ${pinned ? sql`1::float8` : ramAllocRatioSql()} AS ram_limit_mb,
            CASE
              WHEN NOT (pool = ANY(${tierArr}))
                THEN CASE WHEN pool = ${GENERAL_POOL} THEN 'pool_not_requested:' || pool
@@ -242,13 +250,14 @@ export async function placementExclusions(
              WHEN extract(epoch FROM now() - last_heartbeat) >= ${pinned ? 60 : 30} THEN 'heartbeat_stale'
              WHEN COALESCE((metadata->>'cpu_used_pct')::float, 100) >= ${hostCpuRefusePct()} THEN 'cpu_saturated'
              WHEN ${!pinned} AND COALESCE((metadata->>'mem_used_pct')::float, 0) >= ${hostRamRefusePct()} THEN 'memory_saturated'
+             WHEN ${!pinned} AND COALESCE((metadata->>'vm_slice_mem_pct')::float, 0) >= ${vmSliceRefusePct()} THEN 'vm_slice_memory_high'
              WHEN ${!pinned} AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                               / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 90
                THEN 'disk_saturated'
              WHEN ${!pinned} AND COALESCE((metadata->>'load1')::float, 0) > cpu_total * 1.5 THEN 'load_saturated'
              ${req ? sql`
-             WHEN cpu_total * ${cpuAllocRatio()} - cpu_allocated < ${req.cpu} THEN 'cpu_allocation_limit'
-             WHEN ram_total_mb * ${pinned ? 1 : ramAllocRatio()}::float8 - ram_allocated_mb < ${req.ramMb} THEN 'ram_allocation_limit'
+             WHEN cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated < ${req.cpu} THEN 'cpu_allocation_limit'
+             WHEN ram_total_mb * ${pinned ? sql`1::float8` : ramAllocRatioSql()} - ram_allocated_mb < ${req.ramMb} THEN 'ram_allocation_limit'
              WHEN disk_total_gb - disk_allocated_gb < ${req.diskGb} THEN 'disk_allocation_limit'
              WHEN gpu_total - gpu_allocated < ${req.gpus ?? 0} THEN 'gpu_allocation_limit'
              WHEN ${!pinned} AND NOT (${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb))}) THEN 'disk_commitment_limit'
@@ -513,6 +522,12 @@ export async function hostInflightUnarchiveCount(dbOrTx: DBOrTx, hostId: string)
 export const unarchiveHomeSpillMax = (): number => cfgNumber(K.UNARCHIVE_HOME_SPILL_MAX);
 
 // CPU allocation overcommit ratio — a host's allocatable vCPUs = cpu_total × this.
+// Every SQL use multiplies an INTEGER column (cpu_total) by this value, so Postgres
+// infers the bind parameter as integer unless it is cast: a fractional ratio
+// (1.5 — a value the registry accepts) made every create, placement explain,
+// prewarm and /v1/regions query fail with `invalid input syntax for type
+// integer: "1.5"`. Always interpolate it as ${cpuAllocRatio()}::float8, like the
+// RAM twin below (cpuAllocRatio.float8.test.ts enforces it).
 export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 
 // RAM RESERVE ratio: a host's allocatable RAM for NEW placement is
@@ -531,6 +546,52 @@ export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 // so on such hosts this reserve is the only memory defence and stands alone.
 export const ramAllocRatio = (): number => cfgNumber(K.RAM_ALLOC_RATIO);
 
+// PER-POOL RAM ratio (overcommit.ram_alloc_ratio_by_pool). A dedicated pool may
+// carry its own ratio; every other host — the general fleet always — uses the
+// global ramAllocRatio() above. EVERY place that computes a host's RAM
+// allocation ceiling (ram_total_mb × ratio) must go through ramAllocRatioSql()
+// in SQL or ramAllocRatioFor() in TS: placement, the atomic re-check,
+// reserveCapacity, residentStartFits, the exclusion report and the capacity
+// views all have to agree, or a host is offered work its own admission check
+// then refuses. scheduler.poolRamRatio.int.test.ts holds them to it.
+//
+// The map is re-read and re-checked per call (live-tunable like the global), and
+// an entry that is not a finite number in the registry bounds, or that names
+// 'general', is ignored rather than trusted: config validation refuses such a
+// write, this only keeps a hand-edited row from leaking into SQL.
+export function poolRamRatios(): Record<string, number> {
+  const raw = cfgJson<Record<string, unknown>>(K.RAM_ALLOC_RATIO_BY_POOL);
+  const out: Record<string, number> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [pool, v] of Object.entries(raw)) {
+    if (pool === GENERAL_POOL) continue;
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+    if (v < POOL_RAM_RATIO_MIN || v > POOL_RAM_RATIO_MAX) continue;
+    out[pool] = v;
+  }
+  return out;
+}
+
+/** The RAM allocation ratio for a host in `pool` (TS twin of ramAllocRatioSql). */
+export function ramAllocRatioFor(pool: string | null | undefined): number {
+  const r = pool ? poolRamRatios()[pool] : undefined;
+  return r ?? ramAllocRatio();
+}
+
+/**
+ * SQL fragment: the effective RAM allocation ratio of the host row in scope, as
+ * float8. `pool` is that row's pool column (default: unqualified `pool`, for
+ * queries reading hosts unaliased). With no per-pool entries it renders exactly
+ * `<global>::float8`, so an empty map is today's SQL.
+ */
+export function ramAllocRatioSql(pool: SQL = sql`pool`): SQL {
+  const global = ramAllocRatio();
+  const entries = Object.entries(poolRamRatios());
+  if (!entries.length) return sql`${global}::float8`;
+  const whens = entries.map(([p, r]) => sql`WHEN ${p} THEN ${r}::float8`);
+  return sql`(CASE ${pool} ${sql.join(whens, sql` `)} ELSE ${global}::float8 END)`;
+}
+
 // One atomic "find a host with room, allocate on it" attempt. Picks via a
 // weighted-random lottery on absolute free RAM — a 100 GB-free host is ~10×
 // more likely to win than a 10 GB-free host, but both get traffic. A pure
@@ -541,16 +602,19 @@ export const ramAllocRatio = (): number => cfgNumber(K.RAM_ALLOC_RATIO);
 // Volumes v1 placement gate, the same shape as minSecretPolicyV: a sandbox with
 // at least one mount passes minVolV 1 and the volumes' object-store
 // fingerprint. Inert (TRUE) for every sandbox without mounts.
-type VolRequirement = { minVolV: number; fingerprint: string | null };
-const NO_VOL: VolRequirement = { minVolV: 0, fingerprint: null };
-function volRequirement(req: { minVolV?: number; volFingerprint?: string | null }): VolRequirement {
-  return { minVolV: Math.max(0, req.minVolV ?? 0), fingerprint: req.volFingerprint ?? null };
+// A format 2 volume (vol/chunks.ts) also needs a host that reads chunked
+// blocks: heartbeat volChunkV, kept in hosts.metadata like volPrewarmV.
+type VolRequirement = { minVolV: number; fingerprint: string | null; minChunkV: number };
+const NO_VOL: VolRequirement = { minVolV: 0, fingerprint: null, minChunkV: 0 };
+function volRequirement(req: { minVolV?: number; volFingerprint?: string | null; minVolChunkV?: number }): VolRequirement {
+  return { minVolV: Math.max(0, req.minVolV ?? 0), fingerprint: req.volFingerprint ?? null, minChunkV: Math.max(0, req.minVolChunkV ?? 0) };
 }
 function volGate(v: VolRequirement) {
   if (v.minVolV <= 0) return sql`TRUE`;
+  const chunk = v.minChunkV > 0 ? sql` AND COALESCE((${hosts.metadata}->>'volChunkV')::int, 0) >= ${v.minChunkV}` : sql``;
   return v.fingerprint
-    ? sql`(${hosts.volV} >= ${v.minVolV} AND ${hosts.volConfigFingerprint} = ${v.fingerprint})`
-    : sql`${hosts.volV} >= ${v.minVolV}`;
+    ? sql`(${hosts.volV} >= ${v.minVolV} AND ${hosts.volConfigFingerprint} = ${v.fingerprint}${chunk})`
+    : sql`(${hosts.volV} >= ${v.minVolV}${chunk})`;
 }
 
 async function tryAllocateOnAnyHost(
@@ -567,16 +631,20 @@ async function tryAllocateOnAnyHost(
   requiredVsockCid: number | null = null,
   minSecretPolicyV = 0,
   vol: VolRequirement = NO_VOL,
-  preferHostId: string | null = null,
+  preferHostIds: string[] | null = null,
   pollingHostIds: string[] | null = null,
   // ONE host pool per attempt (src/hostPools.ts). schedule() walks the
   // request's tiers — the named pool, then general when its fallback allows —
   // so a dedicated host is only ever a candidate for a request that named it.
   pool: string = GENERAL_POOL,
   guestKernel: string | null = null,
+  // The preferred hosts rank first only while their allocated RAM after this
+  // placement stays at or under this fraction of their raw RAM. null = always.
+  preferRamLine: number | null = null,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
+  const prefer = preferHostIds && preferHostIds.length ? preferHostIds : null;
   const result = await dbOrTx.execute(sql`
     WITH cand AS (
       SELECT id FROM ${hosts}
@@ -584,7 +652,7 @@ async function tryAllocateOnAnyHost(
         -- Host pool fence. Exact match, no default-to-anywhere: an unpooled
         -- request passes 'general' and so never sees a dedicated host.
         AND ${hosts.pool} = ${pool}
-        AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
+        AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) >= ${req.cpu}
         -- RAM reserve (NEW placement only. scheduleOnHost / reserveCapacity are
         -- pinned to an existing host and MUST NOT be blocked here, or /start and
         -- /resume of an already-stopped box would fail on a host packed above the
@@ -592,7 +660,7 @@ async function tryAllocateOnAnyHost(
         -- also carries CH RSS (~30-50 MiB/VM), page tables (~0.2%), virtiofsd and
         -- its virtio-fs page cache, so the real slice footprint runs above the
         -- accounted number. This keeps a margin under pt-vms.slice's MemoryHigh/Max.
-        AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
+        AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
@@ -699,14 +767,27 @@ async function tryAllocateOnAnyHost(
               THEN 1 ELSE 0 END
             ) DESC,`
           : sql``}
-        -- Volume locality: the host that last mounted the sandbox's volumes
-        -- still holds their blocks in its local cache; anywhere else the
-        -- first reads fetch them lazily (up to 7-9 s for a build-heavy
-        -- session). Below template locality, whose miss can cost a full
-        -- materialize, and above queue depth and the lottery, which would
-        -- otherwise scatter a volume's sessions across the fleet. A soft key
-        -- like the others: the WHERE above already decided eligibility.
-        ${preferHostId ? sql`(id = ${preferHostId}) DESC,` : sql``}
+        -- Volume locality: the hosts holding a live node replica of the
+        -- sandbox's volumes (below its per-host cap), else the host that last
+        -- mounted them, still hold their blocks in their local cache;
+        -- anywhere else the first reads fetch them lazily (up to 7-9 s for a
+        -- build-heavy session). Every preferred host ranks the same, so the
+        -- keys below spread a fan-out across them. Below template locality,
+        -- whose miss can cost a full materialize, and above queue depth and
+        -- the lottery, which would otherwise scatter a volume's sessions
+        -- across the fleet. A soft key like the others: the WHERE above
+        -- already decided eligibility.
+        --
+        -- Locality YIELDS at the host's raw RAM (preferRamLine). Every create
+        -- of an org whose sandboxes share one drive volume prefers the same
+        -- host, and this key outranks the free-RAM lottery, so it used to pack
+        -- that host up to the overcommit ratio. A stopped box there with a
+        -- private mount can restart only on that host, and its start then failed
+        -- at the ceiling. Prod 2026-10-31: one org packed .122 to 473 of 490 GiB
+        -- allocatable while peers sat at 30-57%, and its restarts answered 118
+        -- 503s in two minutes. Past the line the lottery places the create, and
+        -- the band up to the ratio stays with the host's own residents.
+        ${prefer ? sql`(id = ANY(ARRAY[${sql.join(prefer.map((h) => sql`${h}`), sql`, `)}]::text[])${preferRamLine == null ? sql`` : sql` AND ram_allocated_mb + ${req.ramMb} <= ram_total_mb * ${preferRamLine}::float8`}) DESC,` : sql``}
         -- Placement lottery, weighted by the resource that actually RUNS OUT.
         --
         -- This used to square the CPU-idle term and multiply it by free-RAM%:
@@ -805,8 +886,8 @@ async function tryAllocateOnAnyHost(
         ${hostInFlightDepth()} ASC,
         (
             power(GREATEST(
-              (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) * 100.0
-                / GREATEST(ram_total_mb * ${ramAllocRatio()}::float8, 1),
+              (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) * 100.0
+                / GREATEST(ram_total_mb * ${ramAllocRatioSql()}, 1),
               1)::float, 2)
           * GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float
           -- I/O-idle de-rating. A host stalled on disk I/O (high PSI io_pressure_pct —
@@ -836,10 +917,10 @@ async function tryAllocateOnAnyHost(
            disk_allocated_gb = disk_allocated_gb + ${req.diskGb},
            gpu_allocated     = gpu_allocated     + ${gpus}
      WHERE id IN (SELECT id FROM cand)
-       AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated)         >= ${req.cpu}
+       AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated)         >= ${req.cpu}
        -- Atomic re-check; must mirror the cand WHERE reserve exactly, otherwise
        -- two concurrent allocations could both slip past the ratio ceiling.
-       AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
+       AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
@@ -880,8 +961,7 @@ export async function templateLocalityFor(templateId: string | null | undefined)
   };
 }
 
-export async function schedule(
-  req: {
+export type ScheduleRequest = {
     cpu: number; ramMb: number; diskGb: number;
     gpus?: number; region?: string | null;
     // Template's on-disk dir name (e.g. "kortix-computer" or "org_XYZ__inline-abc").
@@ -924,9 +1004,18 @@ export async function schedule(
     // the volumes' object store (hosts.vol_config_fingerprint).
     minVolV?: number;
     volFingerprint?: string | null;
-    // The host that last mounted those volumes (mounts.ts volumeAffinityHost):
-    // preferred among the eligible hosts, never required.
+    // A format 2 volume among them: hosts whose heartbeat volChunkV is at least this.
+    minVolChunkV?: number;
+    // The host that last mounted those volumes, or the sandbox's own host on
+    // a start: preferred among the eligible hosts, never required.
     preferHostId?: string | null;
+    // Hosts preferred equally (mounts.ts volumeAffinityHosts: every live
+    // replica host of the volumes below its cap). Merged with preferHostId.
+    preferHostIds?: string[] | null;
+    // The preference above is VOLUME LOCALITY (a cache warmth bonus), so it
+    // yields once the preferred host would pass placement.volume_affinity_ram_line_pct
+    // of its raw RAM. Unset for a preference that is the box's own home.
+    preferYieldsAtRamLine?: boolean;
     // The guest kernel the template was built with (templates.guest_kernel).
     // Only hosts reporting the same guest kernel — or none — are eligible. See
     // guestKernel.ts. Omitted/null = no constraint.
@@ -954,9 +1043,20 @@ export async function schedule(
     // Relocation callers pass the sandbox's stored request (poolPlacementOf).
     pool?: string | null;
     poolFallback?: PoolFallback | null;
-  },
-  tx?: DBOrTx,
-): Promise<Placement | null> {
+};
+
+/**
+ * Choose a host and reserve the request's capacity on it (the hosts row's
+ * *_allocated counters); no vsock cid. schedule() is this plus the cid.
+ *
+ * The reservation is one statement -- SELECT .. FOR UPDATE + UPDATE hosts --
+ * so its row lock lasts as long as the transaction it runs in. Without `tx` it
+ * is its own autocommit statement and the lock is released the moment it
+ * returns; inside a transaction it is held until COMMIT, and every other create
+ * placed on the same host waits for it. See the create path's
+ * placement.reserve_before_spawn_tx for why that difference matters.
+ */
+export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ id: string; pool: string } | null> {
   const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
   // Resolve the requested region (public region like 'eu-west', or a legacy raw
@@ -972,7 +1072,7 @@ export async function schedule(
   const requiredVsockCid = req.requiredVsockCid ?? null;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const vol = volRequirement(req);
-  const preferHost = req.preferHostId && req.preferHostId.length ? req.preferHostId : null;
+  const preferHosts = [...new Set([...(req.preferHostIds ?? []), ...(req.preferHostId ? [req.preferHostId] : [])].filter((h) => h && h.length))];
   const guestKernel = req.guestKernel && req.guestKernel.length ? req.guestKernel : null;
   // Prefer a host currently holding an open command long-poll, so the create's
   // post-commit wakeHost() lands and it is claimed with no poll-window wait.
@@ -989,7 +1089,8 @@ export async function schedule(
   const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
     for (const pool of tiers) {
       const r = await tryAllocateOnAnyHost(
-        dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHost, pollingHostIds, pool, guestKernel,
+        dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHosts, pollingHostIds, pool, guestKernel,
+        req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null,
       );
       if (r) return { id: r.id, pool };
     }
@@ -1020,8 +1121,21 @@ export async function schedule(
     row = await tryTiers();
     if (!row) return null;
   }
-  const vsockCid = requiredVsockCid ?? await allocVsockCid(row.id, tx);
-  return { hostId: row.id, vsockCid, pool: row.pool };
+  return row;
+}
+
+export async function schedule(req: ScheduleRequest, tx?: DBOrTx): Promise<Placement | null> {
+  const row = await reserveHost(req, tx);
+  if (!row) return null;
+  if (req.requiredVsockCid != null) return { hostId: row.id, vsockCid: req.requiredVsockCid, pool: row.pool };
+  return placeReserved(row, tx);
+}
+
+/** The placement for a host reserveHost() already reserved: draws its vsock cid
+ *  in `tx` -- the create transaction, whose withRetry(isVsockCidCollision)
+ *  re-draws it on a collision, exactly as for schedule(). */
+export async function placeReserved(row: { id: string; pool: string }, tx?: DBOrTx): Promise<Placement> {
+  return { hostId: row.id, vsockCid: await allocVsockCid(row.id, tx), pool: row.pool };
 }
 
 // Place a sandbox on a SPECIFIC host (capacity-checked) — used by the warm
@@ -1036,6 +1150,8 @@ export async function scheduleOnHost(
     // See schedule(): volume mounts need vol_v and the volumes' object store.
     minVolV?: number;
     volFingerprint?: string | null;
+    // A format 2 volume among them: hosts whose heartbeat volChunkV is at least this.
+    minVolChunkV?: number;
     // Place onto a CORDONED host anyway. Exactly one caller may set this: the
     // probation verifier, whose whole job is to prove a cordoned host can boot.
     // Everything else is new work and must respect the cordon.
@@ -1076,7 +1192,7 @@ export async function scheduleOnHost(
      WHERE id = ${hostId}
        AND state = 'ready'
        AND extract(epoch from now() - last_heartbeat) < 60
-       AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
+       AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) >= ${req.cpu}
        -- Raw ceiling on purpose: NO ram_alloc_ratio reserve here. This places
        -- onto a NAMED host the caller already chose (warm pool, migrate target),
        -- not a free choice among hosts, so the new-placement reserve must not
@@ -1165,6 +1281,8 @@ export async function reserveCapacity(
     // See schedule(): volume mounts need vol_v and the volumes' object store.
     minVolV?: number;
     volFingerprint?: string | null;
+    // A format 2 volume among them: hosts whose heartbeat volChunkV is at least this.
+    minVolChunkV?: number;
     // Set when this reservation puts a sandbox on the host that is NOT there
     // yet: /clone and /fork mint a brand-new billed VM pinned to the parent's
     // host. That is new work, and a cordon means exactly "this host must
@@ -1181,6 +1299,12 @@ export async function reserveCapacity(
     // probation cordons come and go on their own; they must never strand the
     // boxes already on the host.
     newPlacement?: boolean;
+    // A resident start (newPlacement unset) that startAdmission.ts admitted into one
+    // of the host's bounded start slots. The slot bound replaces the measured-CPU
+    // clause for it: that sample is transient in a resume storm (every restore
+    // spikes it) and refusing on it turned a storm into a wave of 503s. Allocation
+    // limits below still apply. Ignored for new placement.
+    residentAdmitted?: boolean;
   },
   tx?: DBOrTx,
 ): Promise<boolean> {
@@ -1196,7 +1320,7 @@ export async function reserveCapacity(
      WHERE id = ${hostId}
        AND state = 'ready'
        AND extract(epoch from now() - last_heartbeat) < 60
-       AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
+       AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) >= ${req.cpu}
        -- Raw ceiling on purpose: NO ram_alloc_ratio reserve here. reserveCapacity
        -- backs /start, /resize, /clone and /fork of a sandbox already pinned to
        -- this host; applying the reserve would 503 "host saturated" on existing
@@ -1206,7 +1330,29 @@ export async function reserveCapacity(
        -- hostHealthGate's MEASURED RAM refuse is out for the same reason: a host
        -- at 91% memory must not turn /start of an already-stopped customer box
        -- into a 503 with no fallback. It bounds GROWTH, not restarts.
-       AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
+       --
+       -- But the raw ceiling must never be STRICTER than what new placement is
+       -- offered. With ram_alloc_ratio above 1 (prod 2026-10-15: 1.3), creates
+       -- fill a host past its raw RAM and every /start of a box already living
+       -- there then fails this line: prod, 30 h, 12,109 /start 503s (28.6%), 19 of
+       -- 22 sampled live with the host's raw free RAM under the box (1.3-4.9 GB
+       -- free on .121/.124/.126 at ~45% MEASURED memory use), 4,156 retry storms
+       -- the client gave up on. So a resident start may also use the overcommit
+       -- headroom new placement gets, under the same measured guard that makes
+       -- that headroom safe for creates (host_ram_refuse_pct). Below the raw
+       -- line nothing changes; a missing mem_used_pct reads as full, so the
+       -- extension fails closed.
+       --
+       -- New placement through here (clone/fork) gets that headroom too. It used
+       -- to keep the raw line, which made a fork STRICTER than a create on the
+       -- same host: a create of the same shape was admitted up to the ratio while
+       -- the fork, which can only land on its parent's host, was shed. Load lane
+       -- 2026-10-17, 36 forks of a 1c/2 GB parent at once: 6 shed 503 "host
+       -- saturated" at 63.5 of 63.6 GB raw, on a host a create would have filled
+       -- to 82.7 GB (ram_alloc_ratio 1.3); measured memory peaked at 61%.
+       AND ((ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
+            OR ((ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
+                AND COALESCE((metadata->>'mem_used_pct')::float, 100) < ${hostRamRefusePct()}))
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
@@ -1215,7 +1361,7 @@ export async function reserveCapacity(
        -- containment boundary than a normal cordon.  It applies to existing
        -- residents too: a stopped sandbox must not restart on a selected host
        -- while the owned absence/recovery protocol is unresolved.
-       AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
+       AND ${req.residentAdmitted && !req.newPlacement ? sql`TRUE` : sql`COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}`}
        AND COALESCE(proxy_reachable, true)
        -- Cordon gate, NEW placement only (see req.newPlacement above). Reads the
        -- same metadata flag the reconciler's disk-pressure / slow-boot cordon,
@@ -1281,6 +1427,34 @@ export async function releaseCapacity(hostId: string, cpu: number, ramMb: number
 // serializes same-org spawns, so a collision only escapes cross-org (or via the
 // admin path, which skips that lock). The partial unique index is the arbiter;
 // the loser raises 23505 and must re-roll its cid rather than 500.
+/**
+ * Would reserveCapacity() admit a RESIDENT start (newPlacement unset) of `box` on
+ * this host row? The same cpu / ram / disk clauses, as a pure function, for a
+ * caller that has to decide BEFORE reserving.
+ *
+ * /resume needs exactly this. It used to compare against the RAW totals
+ * (cpu_total - cpu_allocated, ram_total_mb - ram_allocated_mb), so a host the
+ * scheduler had legitimately filled past its raw line under cpu_alloc_ratio or
+ * ram_alloc_ratio > 1 read as "cannot take this box back", and every resume of a
+ * box living there was pushed into a cross-host relocation: an S3 fetch instead
+ * of a local restore when it worked, a 503 or a doomed move when it did not.
+ * Health (heartbeat, cpu_used_pct, proxy reach) is not in here: the caller has
+ * its own, deliberately fail-OPEN, version of those.
+ */
+export function residentStartFits(
+  h: { cpuTotal: number; cpuAllocated: number; ramTotalMb: number; ramAllocatedMb: number;
+       diskTotalGb: number; diskAllocatedGb: number; metadata?: unknown; pool?: string | null },
+  box: { cpu: number; ramMb: number; diskGb: number },
+): boolean {
+  const memUsed = (h.metadata as any)?.mem_used_pct;
+  const memUsedPct = memUsed == null ? 100 : Number(memUsed);   // missing reads as full, like the SQL
+  const cpuOk = h.cpuTotal * cpuAllocRatio() - h.cpuAllocated >= box.cpu;
+  const ramOk = h.ramTotalMb - h.ramAllocatedMb >= box.ramMb
+    || (h.ramTotalMb * ramAllocRatioFor(h.pool) - h.ramAllocatedMb >= box.ramMb && memUsedPct < hostRamRefusePct());
+  const diskOk = h.diskTotalGb - h.diskAllocatedGb >= box.diskGb;
+  return cpuOk && ramOk && diskOk;
+}
+
 export function isVsockCidCollision(e: any): boolean {
   return isUniqueViolation(e) && !!pgConstraintName(e)?.includes('host_vsock_cid');
 }

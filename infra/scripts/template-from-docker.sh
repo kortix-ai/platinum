@@ -18,6 +18,12 @@
 #                           `runtime` copies the minimal Platinum transport
 #                           set. `container` also copies the complete guest
 #                           module tree for dockerd/Podman inside the VM.
+#   --userns                run the package-install chroot in its own user and
+#                           PID namespace (see _chroot_sh). Same as
+#                           PT_BUILD_USERNS=1, which the host agent passes on.
+#   --rootless              the image is in pt-builder's rootless store, where a
+#                           PT_BUILD_ROOTLESS=1 `podman build` committed it: every
+#                           podman call below goes through pt-builder-podman.sh.
 #
 # Examples:
 #   sudo template-from-docker.sh python:3.13-slim    aec-python --size-mb 768
@@ -28,7 +34,8 @@
 
 set -euo pipefail
 
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kernel-lib.sh"
+_PT_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$_PT_SCRIPTS/kernel-lib.sh"
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
 IMAGE="${1:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
@@ -39,6 +46,8 @@ MAX_SIZE_MB=0         # 0 = unlimited; else hard ceiling (e.g. per-org cap)
 ENTRYPOINT_MODE="auto"
 SKIP_PULL=0
 KERNEL_MODULES="runtime"
+USERNS=0; [ "${PT_BUILD_USERNS:-}" = 1 ] && USERNS=1
+ROOTLESS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --size-mb)     SIZE_MB="$2"; shift 2;;
@@ -46,6 +55,8 @@ while [ $# -gt 0 ]; do
     --entrypoint)  ENTRYPOINT_MODE="$2"; shift 2;;
     --kernel-modules) KERNEL_MODULES="$2"; shift 2;;
     --skip-pull)   SKIP_PULL=1;   shift;;
+    --userns)      USERNS=1;      shift;;
+    --rootless)    ROOTLESS=1;    shift;;
     *)             echo "unknown flag: $1"; exit 1;;
   esac
 done
@@ -99,6 +110,7 @@ _pt_total() {
 }
 log() { _pt_emit; _pt_label="$*"; printf "\n\033[36m▶\033[0m %s\n" "$*"; }
 
+# >>> chroot-kfs
 # --- chroot kernel-filesystem mounts -------------------------------------
 # The package-manager step below runs inside `chroot $WORK/rfs`. Without
 # /proc mounted, apt cannot run gpgv to verify Release signatures ("gpgv …
@@ -109,66 +121,243 @@ log() { _pt_emit; _pt_label="$*"; printf "\n\033[36m▶\033[0m %s\n" "$*"; }
 # and tolerates the missing mounts; apk works either way (the 60s alpine
 # stalls observed during diagnosis were an unrelated, intermittent network
 # wait inside apk's 60s io-timeout — they occur with and without these
-# mounts). We mount the kernel filesystems just for the install and tear
-# them down immediately after.
-# CRITICAL: a bind-mounted /dev under the `rm -rf "$WORK"` EXIT trap would
-# recursively delete host device nodes — so we track every mount and umount
-# (lazily, best-effort) BEFORE any rm. Mounts are best-effort: if one fails
-# the install still runs (just slow, as before), so this never makes a build
-# fail that would otherwise pass.
+# mounts). We mount the kernel filesystems just for the install.
+#
+# CRITICAL — the mounts live in a MOUNT NAMESPACE OF THEIR OWN, made for each
+# chroot run by `unshare --mount --propagation private`, never in the host's.
+# The host-agent kills a hung build with SIGKILL (buildio.go: the 45 min
+# active ceiling, template.build_cancel), and a SIGKILLed bash runs no EXIT
+# trap. With the mounts in the host's namespace (buildio.go launches this
+# script with Setpgid only, no CLONE_NEWNS) that left /proc, /sys and a bind
+# of the HOST's /dev at $WORK/rfs/dev, and six hours later the agent's
+# build-scratch reaper deleted the leaked $WORK recursively — through the
+# bind — emptying the host's /dev (prod node-4, 2026-10-21: ~219 entries to
+# 11, and again on every hourly GC; see hosts/host-agent/cmd/host-agent/
+# nocross.go). In a private namespace no other process on the host ever sees
+# the mounts, and the kernel unmounts them when the last process in the
+# namespace exits, however it exits. `mount --make-rslave` (2026-07-22) was the
+# earlier attempt: it only stops mount EVENTS from propagating. An unlink
+# through a bind is an unlink on the bound filesystem itself, so it never
+# protected the host's /dev.
+#
+# CRITICAL — /dev is SYNTHETIC; we NEVER bind the host's /dev into the chroot.
+# This chroot runs the customer's own /bin/sh and the customer's package
+# maintainer scripts (apt/apk/dnf post-install hooks) AS ROOT ON THE BUILD HOST.
+# A bind of the host /dev handed that code every host device node — /dev/nvme*,
+# /dev/vda, /dev/dm-*, /dev/mapper/*, /dev/mem, /dev/kmsg — so a build could open
+# the raw block device under the host and read or write the host's own root or
+# another tenant's disk, straight past every filesystem ACL. The private
+# namespace above stops the mount from LEAKING to the host; it does nothing about
+# what the chroot can SEE, and devtmpfs or a bind would re-expose the lot. So the
+# chroot gets a fresh, minimal /dev with only the character devices a package
+# install needs and NO block device, no /dev/mem, no /dev/kmsg, no /dev/port. In
+# the namespace that /dev is a private tmpfs the kernel drops with the namespace;
+# in the fallback the char nodes are mknod'd straight into the rootfs dir (the
+# build is root, so mknod needs no mount at all) and removed in umount_chroot_kfs
+# so the finished rootfs ships a /dev as empty as it did when /dev was a bind.
+#
+# Where no namespace can be made (no unshare, no CAP_SYS_ADMIN) the kernel
+# filesystems fall back to in-place /proc + /sys, tracked and lazily unmounted
+# before any rm, plus the mknod'd synthetic /dev. Mounts are best-effort either
+# way: if one fails the install still runs (just slow, as before), so this never
+# makes a build fail that would otherwise pass.
+#
+# The device whitelist, shared verbatim by the namespaced and fallback paths —
+# one source of truth; the twin node loops below (_mk_dev_nodes and the inline
+# one in _chroot_sh) both read it, and the infra suite asserts they stay a char-
+# only, block-free set. Fields: <name> <type> <major> <minor> <octal-mode>.
+# Majors/minors are fixed kernel ABI (admin-guide/devices.txt). DELIBERATELY no
+# block (type b) node, no mem (c 1 1), no port (c 1 4), no kmsg (c 1 11).
+_PT_DEV_NODES='null c 1 3 666 zero c 1 5 666 full c 1 7 666 random c 1 8 666 urandom c 1 9 666 tty c 5 0 666 console c 5 1 600 ptmx c 5 2 666'
+export _PT_DEV_NODES
+_kfs_ns=0
+unshare --mount --propagation private -- true 2>/dev/null && _kfs_ns=1
 _kfs_mounted=""
+_kfs_devrfs=""
+# --userns (PT_BUILD_USERNS=1): the chroot runs as root of a fresh USER namespace
+# whose ids are an unprivileged host range, in a fresh PID namespace with its own
+# /proc. Off, every path below is exactly what it was. On:
+#   - the rootfs dir is bind-mounted over itself with that range as its idmap, so
+#     a file the install writes as namespace root lands on disk owned by 0, and
+#     what is already there keeps its owner, mode, setuid bit and file capability:
+#     mkfs.ext4 -d copies the same tree it copies today;
+#   - /sys is read-only and the namespace holds no capability over the host's, so
+#     neither /sys nor /proc/sys is writable; /dev is the same synthetic set;
+#   - network and cgroup are unchanged, so pt_build_out still filters the egress.
+# The range is root:2147483647:4194304 in /etc/subuid and /etc/subgid
+# (infra/scripts/ensure-build-userns.sh): 64 slots of 65536 ids. It is root's
+# because `unshare --map-users` writes the map through newuidmap, which grants
+# only the caller's own subordinate ids. A run holds its slot by flock until it
+# exits, so two concurrent builds never share host ids. A host without the range
+# or without unshare refuses the build; the flag never falls back to host root.
+_PT_SUBID_DIR="${PT_SUBID_DIR:-/etc}"
+_PT_USERNS_LOCKS="${PT_USERNS_LOCK_DIR:-/run/pt-build-userns}"
+_PT_USERNS_FIRST=2147483647
+_PT_USERNS_SLOTS=64
+_PT_USERNS=""
+_userns_slot() {
+  local line="root:$_PT_USERNS_FIRST:$((_PT_USERNS_SLOTS * 65536))" i=0
+  # util-linux 2.39 is the first with this --map-users syntax and X-mount.idmap.
+  if [ "$_kfs_ns" != 1 ] || ! unshare --help 2>/dev/null | grep -qF -- '--map-users=<inneruid>:<outeruid>' \
+     || ! grep -qxF "$line" "$_PT_SUBID_DIR/subuid" 2>/dev/null || ! grep -qxF "$line" "$_PT_SUBID_DIR/subgid" 2>/dev/null; then
+    echo "ERROR: --userns needs util-linux >= 2.39 unshare and '$line' in $_PT_SUBID_DIR/subuid and $_PT_SUBID_DIR/subgid (infra/scripts/ensure-build-userns.sh). Refusing to run the package install as host root." >&2
+    exit 1
+  fi
+  mkdir -p "$_PT_USERNS_LOCKS"
+  while [ "$i" -lt "$_PT_USERNS_SLOTS" ]; do
+    exec 9>>"$_PT_USERNS_LOCKS/$i.lock"
+    if flock -n 9; then _PT_USERNS=$((_PT_USERNS_FIRST + i * 65536)); return 0; fi
+    i=$((i + 1))
+  done
+  echo "ERROR: all $_PT_USERNS_SLOTS build user-namespace slots are in use" >&2
+  exit 1
+}
+# Lay the synthetic /dev into rootfs dir $1 WITHOUT mounting anything: just the
+# char nodes (mknod needs only CAP_MKNOD, which root has even where no mount can
+# be made) + the std* symlinks. Used by the no-namespace fallback; the namespaced
+# path has a twin inlined in _chroot_sh that lays the SAME nodes into a private
+# tmpfs. Keep the two in sync — the infra suite cross-checks them.
+_mk_dev_nodes() {
+  local d="$1" name typ maj min mode
+  set -- $_PT_DEV_NODES
+  while [ $# -ge 5 ]; do
+    name="$1"; typ="$2"; maj="$3"; min="$4"; mode="$5"; shift 5
+    rm -f "$d/$name" 2>/dev/null || true
+    mknod -m "$mode" "$d/$name" "$typ" "$maj" "$min" 2>/dev/null || true
+  done
+  mkdir -p "$d/pts" "$d/shm" 2>/dev/null || true
+  ln -sf /proc/self/fd   "$d/fd"     2>/dev/null || true
+  ln -sf /proc/self/fd/0 "$d/stdin"  2>/dev/null || true
+  ln -sf /proc/self/fd/1 "$d/stdout" 2>/dev/null || true
+  ln -sf /proc/self/fd/2 "$d/stderr" 2>/dev/null || true
+}
 mount_chroot_kfs() {
   local rfs="$1"
   mkdir -p "$rfs/proc" "$rfs/sys" "$rfs/dev"
-  # CRITICAL — sever mount propagation to the host BEFORE anything can leak back.
-  # This script runs in the host's ROOT mount namespace (buildio.go launches the
-  # build with only Setpgid, no CLONE_NEWNS). The host's /dev is `shared`
-  # propagation, so a plain `mount --bind /dev` joins that shared peer group and a
-  # later bind/unmount/delete inside the chroot propagates BACK to the real host
-  # /dev. A SIGKILLed build (unhandleable → EXIT trap skipped, mounts leak) then
-  # leaves a live host-/dev bind, and any recursive delete that walks into it
-  # corrupts the host's device nodes (the /dev-corruption incident). `mount
-  # --make-rslave` right after each bind detaches it from the shared peer group so
-  # events flow host→chroot but NEVER chroot→host: an unmount or delete inside the
-  # chroot can no longer reach the host /dev. Best-effort like the mounts
-  # themselves — if make-rslave fails the build still runs (|| true).
+  if [ "${USERNS:-0}" = 1 ]; then _userns_slot; fi
+  # Namespace mode: _chroot_sh mounts /proc + /sys and lays the synthetic /dev
+  # per run, inside its own namespace.
+  [ "$_kfs_ns" = 1 ] && return 0
   mount -t proc  proc  "$rfs/proc" 2>/dev/null && { mount --make-rslave "$rfs/proc" 2>/dev/null || true; _kfs_mounted="$rfs/proc $_kfs_mounted"; }
   mount -t sysfs sysfs "$rfs/sys"  2>/dev/null && { mount --make-rslave "$rfs/sys"  2>/dev/null || true; _kfs_mounted="$rfs/sys $_kfs_mounted"; }
-  mount --bind   /dev  "$rfs/dev"  2>/dev/null && { mount --make-rslave "$rfs/dev"  2>/dev/null || true; _kfs_mounted="$rfs/dev $_kfs_mounted"; }
+  # NO `mount --bind /dev`: a synthetic, host-device-free /dev mknod'd into the
+  # rootfs dir — nothing mounted here, so nothing to leak and nothing for a later
+  # rm to recurse into. Removed again in umount_chroot_kfs.
+  _mk_dev_nodes "$rfs/dev"
+  _kfs_devrfs="$rfs"
+  return 0
 }
 umount_chroot_kfs() {
   # set -e–proof: this also runs inside the EXIT trap, where a single failing
   # command would abort the rest of the cleanup (umounts AND the rm -rf).
   # Verified the hard way: an instrumented trap died mid-cleanup on a
   # non-zero findmnt and leaked all three mounts.
-  local m
+  local m d
   for m in $_kfs_mounted; do umount -l "$m" 2>/dev/null || true; done
   _kfs_mounted=""
+  # Remove the fallback's mknod'd synthetic /dev so it is not captured into the
+  # final ext4 (the namespaced path uses a private tmpfs, which never touches
+  # the rootfs tree). Guarded on _kfs_devrfs so the namespaced path is a no-op.
+  if [ -n "$_kfs_devrfs" ]; then
+    d="$_kfs_devrfs/dev"
+    set -- $_PT_DEV_NODES
+    while [ $# -ge 5 ]; do rm -f "$d/$1" 2>/dev/null || true; shift 5; done
+    rm -f "$d/fd" "$d/stdin" "$d/stdout" "$d/stderr" 2>/dev/null || true
+    rmdir "$d/pts" "$d/shm" 2>/dev/null || true
+    _kfs_devrfs=""
+  fi
 }
-trap '_pt_total; umount_chroot_kfs; rm -rf "$WORK"' EXIT
+# _chroot_sh <script>: run `/bin/sh -c <script>` chrooted into $WORK/rfs, with
+# /proc, /sys and a synthetic /dev mounted for that run. Every chroot of the
+# build goes through here.
+_chroot_sh() {
+  if [ -n "$_PT_USERNS" ]; then
+    # --userns (see _userns_slot). The same synthetic /dev as the branch below,
+    # laid by host root before the user namespace exists (mknod is not allowed
+    # inside one). Then, from inside the rootfs: cd + --root=. because the
+    # namespace's root cannot traverse /var/platinum (0750) to look the path up,
+    # and --setuid/--setgid 0 because --map-users leaves the caller's own uid
+    # (host 0) unmapped, and an unmapped uid can create no file. --mount-proc is
+    # the new PID namespace's /proc. fd 9 (the slot lock) stays out of it.
+    unshare --mount --propagation private -- /bin/sh -c '
+      rfs="$1"; cmd="$2"; map="0:$3:65536"
+      mount --bind -o X-mount.idmap="b:$map" "$rfs" "$rfs" || exit 125
+      mount -t sysfs -o ro,nosuid,nodev,noexec sysfs "$rfs/sys" 2>/dev/null
+      mount -t tmpfs -o mode=755,nosuid tmpfs "$rfs/dev" 2>/dev/null
+      set -- $_PT_DEV_NODES
+      while [ $# -ge 5 ]; do
+        mknod -m "$5" "$rfs/dev/$1" "$2" "$3" "$4" 2>/dev/null || true
+        shift 5
+      done
+      mkdir -p "$rfs/dev/pts" "$rfs/dev/shm" 2>/dev/null
+      mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts "$rfs/dev/pts" 2>/dev/null
+      mount -t tmpfs  -o mode=1777,nosuid,nodev   tmpfs  "$rfs/dev/shm" 2>/dev/null
+      ln -sf /proc/self/fd   "$rfs/dev/fd"     2>/dev/null
+      ln -sf /proc/self/fd/0 "$rfs/dev/stdin"  2>/dev/null
+      ln -sf /proc/self/fd/1 "$rfs/dev/stdout" 2>/dev/null
+      ln -sf /proc/self/fd/2 "$rfs/dev/stderr" 2>/dev/null
+      cd "$rfs" || exit 125
+      exec unshare --user --map-users="$map" --map-groups="$map" --setuid 0 --setgid 0 \
+        --pid --fork --kill-child --root=. --mount-proc=/proc -- /bin/sh -c "$cmd"' pt-chroot "$WORK/rfs" "$1" "$_PT_USERNS" 9>&-
+  elif [ "$_kfs_ns" = 1 ]; then
+    # /proc + /sys, then a synthetic /dev on a PRIVATE TMPFS (never a bind of the
+    # host's /dev — see the whitelist rationale above; this is the twin of
+    # _mk_dev_nodes). devpts for /dev/pts and a tmpfs /dev/shm round it out. All
+    # of it in this run's private mount namespace, gone when the namespace exits.
+    # $_PT_DEV_NODES is read from the (exported) environment by the unshared sh.
+    unshare --mount --propagation private -- /bin/sh -c '
+      rfs="$1"; cmd="$2"
+      mount -t proc  proc  "$rfs/proc" 2>/dev/null
+      mount -t sysfs sysfs "$rfs/sys"  2>/dev/null
+      mount -t tmpfs -o mode=755,nosuid tmpfs "$rfs/dev" 2>/dev/null
+      set -- $_PT_DEV_NODES
+      while [ $# -ge 5 ]; do
+        mknod -m "$5" "$rfs/dev/$1" "$2" "$3" "$4" 2>/dev/null || true
+        shift 5
+      done
+      mkdir -p "$rfs/dev/pts" "$rfs/dev/shm" 2>/dev/null
+      mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts "$rfs/dev/pts" 2>/dev/null
+      mount -t tmpfs  -o mode=1777,nosuid,nodev   tmpfs  "$rfs/dev/shm" 2>/dev/null
+      ln -sf /proc/self/fd   "$rfs/dev/fd"     2>/dev/null
+      ln -sf /proc/self/fd/0 "$rfs/dev/stdin"  2>/dev/null
+      ln -sf /proc/self/fd/1 "$rfs/dev/stdout" 2>/dev/null
+      ln -sf /proc/self/fd/2 "$rfs/dev/stderr" 2>/dev/null
+      exec chroot "$rfs" /bin/sh -c "$cmd"' pt-chroot "$WORK/rfs" "$1"
+  else
+    chroot "$WORK/rfs" /bin/sh -c "$1"
+  fi
+}
+# <<< chroot-kfs
+# --one-file-system: should a mount still sit under $WORK (legacy mode, a
+# failed lazy umount), rm skips it instead of deleting through it.
+trap '_pt_total; umount_chroot_kfs; rm -rf --one-file-system "$WORK"' EXIT
 # Route fatal signals through `exit` so the EXIT trap above actually runs:
 # bash does NOT reliably run EXIT traps when killed by an unhandled signal,
 # and the host-agent / timeout(1) deliver SIGTERM on build cancellation.
-# Without this, a cancelled build leaks the chroot mounts below — and a
-# leaked $WORK/dev bind is a live grenade for any later recursive delete.
-# (SIGKILL is unhandleable: it leaks the mounts AND skips rm -rf — nothing
-# under $WORK is deleted, so /dev is never recursed into; manual cleanup
-# must umount before removing.)
+# (SIGKILL is unhandleable: it skips the trap and leaks $WORK, which the
+# host-agent's build-scratch reaper removes after 6 h — detaching anything
+# still mounted there first, and never deleting across a mount.)
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# --rootless: the image lives in pt-builder's store, not root's. A rootless
+# export writes the container's own ids into the tar, exactly as root's does.
+_podman() {
+  if [ "$ROOTLESS" = 1 ]; then bash "$_PT_SCRIPTS/pt-builder-podman.sh" "$@"; else podman "$@"; fi
+}
+
 if [ "$SKIP_PULL" -eq 0 ]; then
   log "Pulling image $IMAGE via podman"
-  podman pull "$IMAGE"
+  _podman pull "$IMAGE"
 else
   log "Using local image $IMAGE (--skip-pull set)"
 fi
 
 log "Exporting image rootfs"
-CTID=$(podman create "$IMAGE")
-podman export "$CTID" > "$WORK/rootfs.tar"
-podman rm "$CTID" >/dev/null
+CTID=$(_podman create "$IMAGE")
+_podman export "$CTID" > "$WORK/rootfs.tar"
+_podman rm "$CTID" >/dev/null
 
 # --- PRE-BUILD CAPACITY GUARD ------------------------------------------------
 # Fail FAST and CLEAN if the build disk can't hold the whole build, instead of
@@ -204,7 +393,18 @@ fi
 
 log "Extracting tar → working dir"
 mkdir "$WORK/rfs"
-tar -xf "$WORK/rootfs.tar" -C "$WORK/rfs"
+# File capabilities survive the extraction, and no other xattr does. podman
+# export writes each file's security.capability into the tar (ping's
+# cap_net_raw, newuidmap's cap_setuid, newgidmap's cap_setgid), and a plain
+# `tar -xf` dropped it: every template shipped those binaries without their
+# capability, so a non-root user could not ping or map a user namespace for
+# rootless Docker/podman. GNU tar sets security.capability after its chown,
+# which would clear it, and mkfs.ext4 -d copies it into the image.
+# --xattrs-include restores that one key only: no security.selinux,
+# security.ima, trusted.* or user.* from an image reaches the build host. A
+# capability grants no more than the setuid-root bit tar already restores, and
+# $WORK is root's 0700 scratch.
+tar --xattrs --xattrs-include=security.capability -xf "$WORK/rootfs.tar" -C "$WORK/rfs"
 
 log "Detecting distro family"
 if [ -f "$WORK/rfs/etc/alpine-release" ]; then
@@ -256,7 +456,7 @@ _pkg_retry() { # <label> <cmd...> — up to 3 attempts w/ backoff, tolerant of b
   local label="$1"; shift
   local i
   for i in 1 2 3; do
-    if chroot "$WORK/rfs" /bin/sh -c "$*" 2>&1 | tail -6; then return 0; fi
+    if _chroot_sh "$*" 2>&1 | tail -6; then return 0; fi
     log "  ↻ $label failed (attempt $i/3) — retrying after ${i}s"
     sleep "$i"
   done
@@ -283,7 +483,7 @@ case "$FAMILY" in
       "DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 --error-on=any" || true
     _pkg_retry "apt-get install" \
       "DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends iproute2 kmod mount procps" || true
-    chroot "$WORK/rfs" /bin/sh -c "rm -rf /var/lib/apt/lists/* /var/cache/apt/* 2>/dev/null" || true
+    _chroot_sh "rm -rf /var/lib/apt/lists/* /var/cache/apt/* 2>/dev/null" || true
     ;;
   rhel)
     _pkg_retry "dnf install" "(microdnf install -y iproute kmod util-linux || dnf install -y iproute kmod util-linux)" || true
@@ -658,8 +858,14 @@ pt_tmp_sweep() {
         {freed += $2 * 512; sub(/^[^\t]*\t[^\t]*\t/, ""); print}' \
     | while IFS= read -r f; do flock -n "$f" rm -f -- "$f"; done
 }
-pt_tmp_on_disk >/dev/null 2>&1 \
-  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
+# Built in the BACKGROUND: the image's mkfs + loop mount is ~100 ms that nothing
+# before invm-agent needs (measured in a dev guest 2026-10-28: truncate 5 ms,
+# mkfs 81 ms, loop mount 21 ms on a 10 GiB root, more on a larger one), so it
+# runs while the rest of boot does and is waited for just before invm-agent
+# starts -- the moment the sandbox can be reached at all (wait "$PT_TMP_PID").
+( pt_tmp_on_disk >/dev/null 2>&1 \
+  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null ) &
+PT_TMP_PID=$!
 ( while sleep 3600; do pt_tmp_sweep /tmp; done ) >/dev/null 2>&1 &
 # <<< pt-tmp
 
@@ -697,7 +903,11 @@ elif [ -n "$NETCONF" ]; then
 fi
 
 # Load virtio + vsock chain directly (skip modprobe to avoid modules.dep parse).
-KVER=$(uname -r)
+# A driver the kernel already has (built in, as in the Platinum guest kernel)
+# is on the virtio bus before init runs. Its .ko would only be refused, after
+# insmod has read and decompressed it: ~20 ms of every boot for the vsock trio
+# and virtiofs, which most templates carry as both .ko and .ko.zst.
+read -r KVER < /proc/sys/kernel/osrelease || KVER=$(uname -r)
 for mod in \
   /lib/modules/$KVER/kernel/drivers/virtio/virtio.ko* \
   /lib/modules/$KVER/kernel/drivers/virtio/virtio_ring.ko* \
@@ -709,10 +919,14 @@ for mod in \
   /lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko* \
   /lib/modules/$KVER/kernel/fs/fuse/fuse.ko* \
   /lib/modules/$KVER/kernel/fs/fuse/virtiofs.ko*; do
+  case "$mod" in
+    */vsock.ko*|*/vmw_vsock_virtio_transport*.ko*) [ -e /sys/bus/virtio/drivers/vmw_vsock_virtio_transport ] && continue ;;
+    */virtiofs.ko*) [ -e /sys/bus/virtio/drivers/virtiofs ] && continue ;;
+  esac
   [ -e "$mod" ] && insmod "$mod" 2>/dev/null
 done
 
-CMDLINE=$(cat /proc/cmdline)
+read -r CMDLINE < /proc/cmdline || CMDLINE=$(cat /proc/cmdline)
 PT_IP=""; PT_GW=""; PT_MASK="24"
 for tok in $CMDLINE; do
   case "$tok" in
@@ -853,6 +1067,21 @@ _pt_export_env_file() {   # $1 = KEY=VALUE file; export each, no shell eval
 _pt_export_env_file /etc/pt-image-env
 _pt_export_env_file /etc/environment
 
+# >>> pt-home
+# HOME: the kernel starts init with HOME=/, and an image rarely declares it;
+# Docker derives it from /etc/passwd at run time. Do the same for root, the
+# user the agent and the entrypoint start as, unless the image or the
+# create-time env set HOME. Without it `~`, `git config --global` and
+# `pip install --user` wrote to / (giga exec.deep.home_is_users_home).
+if [ "${HOME:-/}" = / ] && ! grep -qs '^HOME=' "${PT_VM_ROOT:-}/etc/pt-image-env" "${PT_VM_ROOT:-}/etc/environment"; then
+  while IFS=: read -r _pu _px _puid _pgid _pg _ph _ps; do
+    [ "$_puid" = 0 ] || continue
+    [ -n "$_ph" ] && export HOME="$_ph"
+    break
+  done 2>/dev/null < "${PT_VM_ROOT:-}/etc/passwd"
+fi
+# <<< pt-home
+
 # --- Standard-Linux boot floor -------------------------------------------
 # A bare microVM lacks baseline guarantees a normal Linux boot provides.
 # Verified missing 2026-07-21 (Kortix incident): without these, Chromium/
@@ -876,7 +1105,7 @@ ulimit -Hn 1048576 2>/dev/null || true
 ulimit -Sn 65536   2>/dev/null || true
 # Resolvable hostname — the kernel boots as "(none)", so sudo/JVMs/some tooling
 # warn or stall. Set it and make it resolve in /etc/hosts.
-_hn=$(cat /etc/hostname 2>/dev/null); [ -n "$_hn" ] || _hn=aec-sandbox
+_hn=; [ -r /etc/hostname ] && { read -r _hn < /etc/hostname || :; }; [ -n "$_hn" ] || _hn=aec-sandbox
 hostname "$_hn" 2>/dev/null || true
 grep -qi "[[:space:]]$_hn\(\$\|[[:space:]]\)" /etc/hosts 2>/dev/null || echo "127.0.1.1 $_hn" >> /etc/hosts 2>/dev/null || true
 # machine-id: dbus/Electron/Chromium derive identity from it; empty → warnings.
@@ -888,6 +1117,11 @@ grep -qi "[[:space:]]$_hn\(\$\|[[:space:]]\)" /etc/hosts 2>/dev/null || echo "12
 # Background invm-agent. It loads vsock modules itself via init_module(2) and
 # binds AF_VSOCK :18047. It is the ONE load-bearing guest process: a sandbox is
 # "running" iff invm-agent answers, not iff the image's CMD is alive.
+# It starts with SIGHUP and SIGINT ignored (nohup, `&`) so nothing can stop it
+# before it is up; it then handles both itself, which gives every command it
+# runs the default dispositions back (invm-agent childenv.go).
+# /tmp is ready before anything can reach the sandbox (pt-tmp block).
+wait "$PT_TMP_PID" 2>/dev/null
 nohup /usr/local/bin/invm-agent >/var/log/invm-agent.log 2>&1 &
 AGENT_PID=$!
 
@@ -952,9 +1186,20 @@ fi
 # survive the image CMD exiting; users exec INTO the sandbox regardless. A
 # long-running daemon image (postgres, a web server) still runs exactly as
 # before, just reparented under PID 1 instead of being PID 1 itself.
+#
+# >>> pt-app-launch
+# `&` in a shell without job control starts the job with SIGINT and SIGQUIT
+# ignored, and an ignored signal survives exec: nothing the image ran could be
+# interrupted (postgres' fast shutdown is SIGINT). coreutils' env (8.31+) puts
+# the defaults back; an image without it keeps the old start.
 if [ -x /sbin/pt-app ]; then
-  /sbin/pt-app </dev/null >/var/log/pt-app.log 2>&1 &
+  if env --default-signal=INT true 2>/dev/null; then
+    env --default-signal=INT,QUIT /sbin/pt-app </dev/null >/var/log/pt-app.log 2>&1 &
+  else
+    /sbin/pt-app </dev/null >/var/log/pt-app.log 2>&1 &
+  fi
 fi
+# <<< pt-app-launch
 
 # PID 1 forever: reap orphans (we're the subreaper), respawn invm-agent if it
 # ever dies (it's the only thing that MUST stay up), and never exit/exec away so
@@ -1076,7 +1321,7 @@ IMG_WORKDIR=""
 if [ "$ENTRYPOINT_MODE" != "none" ]; then
   log "Inspecting image OCI config (Env / User / WorkingDir)"
   # One inspect, reused by the entrypoint case below via $INSPECT_JSON.
-  INSPECT_JSON=$(podman image inspect "$IMAGE" 2>/dev/null || echo '[]')
+  INSPECT_JSON=$(_podman image inspect "$IMAGE" 2>/dev/null || echo '[]')
   # Config.Env is a JSON array of "KEY=VALUE" strings — emit them verbatim, one
   # per line, into a KEY=VALUE file identical in format to /etc/pt-env. NO shell
   # evaluation ever touches these values (pt-init parses line-by-line, split on

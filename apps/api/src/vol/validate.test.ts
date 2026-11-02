@@ -3,7 +3,7 @@
 // garbage cursor) is now read exactly or refused with a 400.
 import { describe, expect, test } from 'bun:test';
 import { boolField, isLostFound, parseModeParam, parseModeValue, parseMtimeValue, pinCursor, unpinCursor, usableRange, jsonObjectBody } from './validate';
-import { validTagName } from './paths';
+import { validTagName, validVolumeName, volumeNameProblem, VOLUME_NAME_RULE } from './paths';
 import { normalizePlan } from './files';
 import { parseSandboxVolumes } from './mounts';
 
@@ -125,4 +125,17 @@ describe('upload plan body', () => {
     ['a non-boolean overwrite', { files: [file()], overwrite: 'true' }],
     ['a path that is not a string', { files: [file({ path: 5 })] }],
   ])('refuses %s', (_what, body) => expect(refused(() => normalizePlan(body))).toBe(true));
+});
+
+describe('volume names', () => {
+  test.each(['my-data', 'a', 'Data.v2_x', 'x'.repeat(63)])('%s is fine', (n) => {
+    expect(volumeNameProblem(n)).toBeNull();
+    expect(validVolumeName(n)).toBe(true);
+  });
+  test('the reason names the rule that was broken, not a pattern', () => {
+    expect(volumeNameProblem('vol_foo')).toBe('name "vol_foo" is reserved: names starting with vol_ are volume ids');
+    expect(volumeNameProblem('TMP-x')).toBe('name "TMP-x" is reserved: names starting with tmp- are reserved for temporary volumes');
+    expect(volumeNameProblem('Limits')).toBe('"limits" is reserved');
+    for (const n of ['', '-x', '.x', 'a b', 'x'.repeat(64), 7, null]) expect(volumeNameProblem(n)).toBe(VOLUME_NAME_RULE);
+  });
 });

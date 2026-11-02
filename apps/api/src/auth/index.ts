@@ -14,17 +14,34 @@ import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { organization, admin, bearer, jwt } from 'better-auth/plugins';
 import { oauthProvider } from '@better-auth/oauth-provider';
 import { createAuthMiddleware, APIError } from 'better-auth/api';
+import { BASE_ERROR_CODES } from 'better-auth';
 import { ulid } from 'ulid';
 import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+// The identity tables Better Auth and the hooks below write (bauth_user,
+// _session, _account, _verification, _organization, _member, _invitation,
+// _oauth_client) are GLOBAL (db/ownership.ts), and so is org_tombstones:
+// writes go home through dbGlobal, reads stay on db. On a regional control
+// plane db is a read-only copy of them, and sign-in, sign-up, the day-old
+// session refresh inside getSession, org and member changes and org delete all
+// died there with 42501 (auth.betterauth.regional.int.test.ts).
 import { dbGlobal } from '../db/global';
+import { apiKeys } from '../db/schema';
+import { authCacheKey } from '../authCache';
+import { recordAuthInvalidations } from '../authInvalidation';
+import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
-import { clientIpFromHeaders } from '../rateLimit';
+import { signupsPaused } from '../config';
+import { clientIpFromHeaders, rateLimitIp } from '../rateLimit';
+import { OAUTH_REGISTER_PATH, oauthRegisterAdmit, wildcardRedirectUri } from '../oauthRegisterLimit';
+import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
 import { sendEmail, appBaseUrl } from '../email/client';
 import { renderVerifyEmail } from '../email/templates/verify';
+import { renderResetPasswordEmail } from '../email/templates/reset';
+import { INVITE_TTL_MS } from '../invites';
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
@@ -32,6 +49,7 @@ import {
 } from '../oauth';
 import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
+import { sandboxCallbackField, trustedOriginsFor } from './sandboxOrigins';
 
 // Thrown by the signup gate as an APIError, not a plain Error: better-auth
 // replaces a plain Error from a user.create hook with a bare "Failed to create
@@ -75,6 +93,11 @@ export const TRUSTED_ORIGINS = [
   // '.platinum.dev', so a preview served from any OTHER apex cannot hold the
   // session cookie no matter what is trusted here. Previews must be served
   // from a platinum.dev subdomain.
+  //
+  // EXCEPT sandbox previews (M4): `*` matches across dots, so this entry also
+  // covered <port>-<id>.<region>.sbx.platinum.dev and <slug>.apps.sbx…, which
+  // serve tenant code. They are taken back out per request, never by editing
+  // this pattern (sandboxOrigins.ts, wired in below as trustedOrigins).
   'https://*.platinum.dev',
   'http://localhost:3000',
   'http://localhost:5173',
@@ -89,6 +112,11 @@ export const TRUSTED_ORIGINS = [
 // short-circuits on an already-verified user before afterEmailVerification
 // runs, so the milestone credit cannot fire twice off one link.
 const EMAIL_VERIFY_TTL_SECONDS = 60 * 60 * 24;   // 24h
+
+// Password-reset link lifetime: Better Auth's 1h default, stated. Unlike the
+// verification link this one is a stored, single-use token, and it can take
+// over an account, so it stays short.
+const RESET_PASSWORD_TTL_SECONDS = 60 * 60;   // 1h
 
 // Resolve the signing-out user from the session cookie. The /sign-out endpoint
 // runs no session middleware, so the after-hook has no ctx.context.session; the
@@ -111,17 +139,46 @@ async function resolveSignOutActor(hdrs: Headers | undefined): Promise<{ userId:
   }
 }
 
-// `system` is reserved on organization metadata: metadata.system='admin' is how
-// the platform's own admin org is identified (getAdminOrgId in ../auth.ts).
+// Organization-metadata keys the platform reads WITH AUTHORITY. A tenant must
+// never write them; better-auth's /organization/create and /organization/update
+// are the only tenant-reachable writers of this column (our own /v1/auth/orgs
+// routes never accept metadata).
+//   system     — 'admin' names the platform's own admin org (getAdminOrgId in
+//                ../auth.ts).
+//   internal   — 'true' exempts the org from the prepaid-credit gate, the
+//                negative-balance reaper, request metering and finance revenue
+//                (billingGate.ts, reconciler.ts, sandboxProxy.ts, directTcp.ts,
+//                tierUpgrade.ts, autoTopup.ts, billingNotify.ts, api/admin.ts).
+//   gpuEnabled — admits gpus>0 on sandbox create (api/sandboxes.ts).
+//   postpaid   — 'true' lets the balance go negative without the credit gate
+//                refusing or the reaper stopping anything (billingGate.ts,
+//                reconciler.ts, billingNotify.ts). Self-set, it is free compute.
+// Only `system` used to be refused (security review H3), so `internal` and
+// `gpuEnabled` were held back only by better-auth + drizzle double-encoding the
+// value into a jsonb STRING, where metadata->>'internal' reads NULL — measured,
+// not assumed: auth.reservedmetadata.int.test.ts. Legit tagging is direct SQL
+// (POST /internal/admin/orgs/:id/internal and /gpu-enabled, the 2026-07-23
+// admin-org migration, getAdminOrgId's own insert) and never reaches this.
+//
+// Refused only when the key is in the REQUEST: better-auth hands both hooks the
+// payload (ctx.body / ctx.body.data), never the stored row, so an org that
+// already carries one of these keys, tenant-set or SQL-tagged, is still renamed
+// freely. The test pins that too, so a better-auth upgrade that starts passing
+// the merged row would fail CI instead of locking those orgs out.
+//
 // better-auth 1.6.11 types metadata as record | string, hence the string branch:
 // an unparseable string carries no readable key, so it is left alone.
-function assertNoSystemTag(md: unknown): void {
+const RESERVED_ORG_METADATA_KEYS = ['system', 'internal', 'gpuEnabled', 'postpaid'] as const;
+function assertNoReservedOrgMetadata(md: unknown): void {
   let o: any = md;
   if (typeof o === 'string') {
     try { o = JSON.parse(o); } catch { return; }
   }
-  if (o && typeof o === 'object' && 'system' in o) {
-    throw new APIError('BAD_REQUEST', { message: 'organization metadata key "system" is reserved' });
+  if (!o || typeof o !== 'object') return;
+  for (const key of RESERVED_ORG_METADATA_KEYS) {
+    if (key in o) {
+      throw new APIError('BAD_REQUEST', { message: `organization metadata key "${key}" is reserved` });
+    }
   }
 }
 
@@ -144,7 +201,10 @@ async function softDeleteOrganization(
   organization: { id: string; name?: string | null },
   actor: { id: string; email?: string | null },
 ): Promise<void> {
-  await db.execute(sql`
+  // org_tombstones is GLOBAL (db/ownership.ts), and /api/auth/organization/delete
+  // is served by every control plane, a regional one included: the tombstone
+  // goes home through dbGlobal (auth.betterauth.regional.int.test.ts).
+  await dbGlobal.execute(sql`
     INSERT INTO org_tombstones (org_id, name, email, deleted_at, deleted_by, reason)
     VALUES (
       ${organization.id},
@@ -186,6 +246,22 @@ async function softDeleteOrganization(
 // Absolute callbackURLs are left alone: Better Auth already checked them
 // against trustedOrigins on the way in, and re-homing them would break any
 // second app host we ever add.
+// Where a verification link returns when its caller named nowhere. Sign-up
+// mails the link (sendOnSignUp), and better-auth fills a missing callbackURL
+// with "/", which is the marketing page: an API, SDK or CLI sign-up verified
+// and landed there with no word that it worked. The dashboard sends its own.
+export const VERIFY_DEFAULT_RETURN = '/dashboard?verified=1&tab=billing';
+export function verifyLinkWithDefaultReturn(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const cb = u.searchParams.get('callbackURL');
+    if (cb === null || cb === '' || cb === '/') u.searchParams.set('callbackURL', VERIFY_DEFAULT_RETURN);
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function pinCallbackToAppOrigin(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
@@ -222,7 +298,7 @@ async function oauthOrganizationForSession(
     .from(schema.bauthMember).where(eq(schema.bauthMember.userId, userId)).limit(1);
   if (!membership) return undefined;
   if (typeof session?.id === 'string') {
-    await db.update(schema.bauthSession)
+    await dbGlobal.update(schema.bauthSession)
       .set({ activeOrganizationId: membership.organizationId, updatedAt: new Date() })
       .where(eq(schema.bauthSession.id, session.id));
   }
@@ -232,14 +308,27 @@ async function oauthOrganizationForSession(
 export const auth = betterAuth({
   baseURL: BASE_URL,
   secret: SECRET,
-  trustedOrigins: TRUSTED_ORIGINS,
+  // A function, not the array: a request coming FROM a sandbox preview gets
+  // the list without its wildcards, so `https://*.platinum.dev` cannot admit
+  // tenant code as the dashboard (M4, sandboxOrigins.ts). Every other request
+  // gets TRUSTED_ORIGINS unchanged.
+  trustedOrigins: (request?: Request) => trustedOriginsFor(request, TRUSTED_ORIGINS),
 
   // Wrapped so a Postgres outage is still recognisable after Better Auth has
   // handled it. `/api/auth/get-session` replaces any non-APIError with a bare
   // FAILED_TO_GET_SESSION and drops the original — SQLSTATE and all — which
   // reaches auth.ts looking exactly like "no such credential" and signs every
   // dashboard user out for the duration. See dbAdapterInfra.ts.
-  database: surfaceInfrastructureFailures(drizzleAdapter(db, {
+  //
+  // The handle routes by table owner (db/globalWrites.ts): reads on `db`,
+  // writes to global tables through `dbGlobal`. The adapter was handed `db`
+  // alone, so on us-east every Better Auth write hit the read-only copy — and
+  // not only for clients of /api/auth there: authenticate() resolves sessions
+  // through getSession, which UPDATEs a day-old session, and a forwarded
+  // dashboard request was answered 401 on exactly that (us-east CP journal,
+  // 2026-10-10 08:40:58, "permission denied for table bauth_session"). One
+  // database: routeGlobalWrites returns `db` itself, so nothing changes.
+  database: surfaceInfrastructureFailures(drizzleAdapter(routeGlobalWrites(db, dbGlobal), {
     provider: 'pg',
     schema: {
       user:         schema.bauthUser,
@@ -270,6 +359,30 @@ export const auth = betterAuth({
     maxPasswordLength: 256,
     autoSignIn: true,
     requireEmailVerification: false,
+    // Password reset by emailed link: POST /request-password-reset sends it
+    // (throttled per address and per IP in verifyEmailGate.ts), the link lands
+    // on the dashboard with ?token=, and POST /reset-password sets the new
+    // password. Every session is revoked with it: a reset after a stolen
+    // password must end the thief's session too.
+    resetPasswordTokenExpiresIn: RESET_PASSWORD_TTL_SECONDS,
+    revokeSessionsOnPasswordReset: true,
+    sendResetPassword: async ({ user, url }) => {
+      try {
+        const { subject, html, text } = renderResetPasswordEmail({
+          resetUrl: pinCallbackToAppOrigin(url),
+          recipientEmail: user.email,
+          expiresInHours: RESET_PASSWORD_TTL_SECONDS / 3600,
+        });
+        const res = await sendEmail({ to: user.email, subject, html, text, category: 'password-reset' });
+        if (!res.sent && !res.skipped) {
+          console.warn(`[bauth] password reset email not sent to ${user.email}: ${res.error ?? res.status}`);
+        }
+      } catch (e: any) {
+        // Best-effort, like the verification mail: a throw here would 500 the
+        // request and tell the caller whether the address has an account.
+        console.warn(`[bauth] password reset email render/send failed for ${user.id}: ${e?.message ?? e}`);
+      }
+    },
     // PT_SIGNUP_MODE=invite-only relies on the user.create.before hook (below)
     // as the sole gate, so an invitee can still sign up. Setting disableSignUp
     // here would refuse the invitee at the framework layer, before the hook
@@ -299,6 +412,13 @@ export const auth = betterAuth({
     // a tier-ladder signal, never a sign-in gate.
     autoSignInAfterVerification: false,
 
+    // The link goes out with the sign-up, not only when the user finds the
+    // Billing strip's button. With it off, the first outside signup on prod
+    // (2026-10-30) never got a link and stayed on Tier 0. One mail per new
+    // address (a second sign-up with it fails), behind the sign-up limits in
+    // verifyEmailGate.ts. The link returns to callbackURL from the sign-up body.
+    sendOnSignUp: true,
+
     // Sender for POST /api/auth/send-verification-email. Without this key the
     // endpoint 400s with VERIFICATION_EMAIL_NOT_ENABLED and nobody can ever
     // verify. Registered unconditionally rather than behind emailEnabled():
@@ -310,7 +430,7 @@ export const auth = betterAuth({
     sendVerificationEmail: async ({ user, url }) => {
       try {
         const { subject, html, text } = renderVerifyEmail({
-          verifyUrl: pinCallbackToAppOrigin(url),
+          verifyUrl: pinCallbackToAppOrigin(verifyLinkWithDefaultReturn(url)),
           recipientEmail: user.email,
           expiresInHours: EMAIL_VERIFY_TTL_SECONDS / 3600,
         });
@@ -334,12 +454,20 @@ export const auth = betterAuth({
     // never throws, and the SELECT is wrapped so a query hiccup cannot break
     // the verification itself.
     afterEmailVerification: async (user) => {
+      // A listed admin address becomes platform admin once it is proven (see
+      // the founder bootstrap in user.create.before).
+      await reconcileAdminEmails();
       try {
         const rows = await db.execute(sql`
-          SELECT organization_id FROM bauth_member WHERE user_id = ${user.id} AND role = 'owner'
+          SELECT m.organization_id, (o.metadata->>'personal') = 'true' AS personal
+            FROM bauth_member m JOIN bauth_organization o ON o.id = m.organization_id
+           WHERE m.user_id = ${user.id} AND m.role = 'owner'
         `) as any[];
         for (const row of rows) {
           const orgId = row.organization_id as string;
+          // The signup trial waits for this moment (user.create.after). It goes
+          // to the personal org only: the one the signup made for this address.
+          if (row.personal === true) void grantTrialCredits(orgId, user.email);
           void grantEmailMilestone(orgId, user.id);   // one-time email-verified bonus (new event)
           void maybeEvaluateOrg(orgId);                // email verification unlocks t1
         }
@@ -387,12 +515,16 @@ export const auth = betterAuth({
           const list = (v?: string) =>
             (v ?? '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
 
-          // Founder bootstrap — PT_ADMIN_EMAILS may always create an account and
-          // are granted platform admin at creation. This is the ONLY way the
-          // first admin comes to exist on a fresh cluster (no manual SQL).
-          // Already-existing admin emails are reconciled in reconcileAdminEmails().
+          // Founder bootstrap — PT_ADMIN_EMAILS may always create an account.
+          // This is the ONLY way the first admin comes to exist on a fresh
+          // cluster (no manual SQL). Platform admin needs the address PROVEN:
+          // granted here only when it arrives verified (Google), else on
+          // verification (afterEmailVerification). Granted at creation, it went
+          // to whoever registered a listed address first — a typo, or an
+          // admin's deleted account, was a platform-admin takeover for anyone
+          // who guessed the address. Existing users: reconcileAdminEmails().
           if (list(process.env.PT_ADMIN_EMAILS).includes(email)) {
-            return { data: { ...user, role: 'admin' } };
+            return { data: { ...user, ...(user.emailVerified ? { role: 'admin' } : {}) } };
           }
 
           // Invite gate — an emailed invite for this exact address (pending,
@@ -406,6 +538,11 @@ export const auth = betterAuth({
                AND expires_at > now()
              LIMIT 1`);
           if ((invRows as any[]).length > 0) return { data: user };
+
+          // Emergency brake (flags.signups_paused): live within the config
+          // refresh, no release. After the founder and invite paths on purpose,
+          // so an invited teammate still gets in while strangers are held.
+          if (signupsPaused()) throw new APIError('FORBIDDEN', { message: SIGNUP_RESTRICTED });
 
           // Mode gate — closed/invite-only refuses every signup that wasn't
           // matched above (PT_ADMIN_EMAILS founder or a pending invite). Covers
@@ -435,10 +572,13 @@ export const auth = betterAuth({
             // (`<something>-<6 chars>`), but POST /orgs builds the SAME shape for
             // a hand-made org, so every org a user created was mislabelled
             // PERSONAL. A fact this cheap to store should never be guessed.
-            await db.insert(schema.bauthOrganization).values({
+            // GLOBAL tables (db/ownership.ts) — through dbGlobal. This hook
+            // swallows its own failure, so on a regional control plane a
+            // sign-up used to succeed with no org at all.
+            await dbGlobal.insert(schema.bauthOrganization).values({
               id: orgId, name: orgName, slug, metadata: { personal: true },
             });
-            await db.insert(schema.bauthMember).values({
+            await dbGlobal.insert(schema.bauthMember).values({
               id: `mem_${ulid()}`,
               organizationId: orgId,
               userId: user.id,
@@ -448,12 +588,15 @@ export const auth = betterAuth({
             // points at the new personal org. Better Auth's org plugin
             // resolves activeOrg lazily otherwise; this avoids a null
             // window for the very first request after sign-up.
-            await db.update(schema.bauthSession)
+            await dbGlobal.update(schema.bauthSession)
               .set({ activeOrganizationId: orgId })
               .where(eq(schema.bauthSession.userId, user.id));
-            // One-time trial credit so the first spawn isn't 402'd when
-            // billing enforcement is on. Idempotent per org; never throws.
-            await grantTrialCredits(orgId);
+            // One-time trial credit, for a VERIFIED address only, once per
+            // mailbox. A Google sign-up arrives verified and gets it now; an
+            // email/password sign-up gets it from afterEmailVerification below.
+            // An unverified address got it here before, and with no captcha or
+            // verification that was an unlimited supply of $10 accounts.
+            if (user.emailVerified) await grantTrialCredits(orgId, user.email);
             // Enroll the brand-new org into the tier engine. Covers OAuth sign-ins
             // that arrive already email-verified (no later verification event fires):
             // grant the one-time email bonus if verified, and evaluate for t1. Both
@@ -501,6 +644,51 @@ export const auth = betterAuth({
     // Reaching this hook means CSRF/origin already passed, so the sign-out will
     // succeed — emit optimistically.
     before: createAuthMiddleware(async (ctx) => {
+      // OAuth dynamic client registration is open to anonymous agents, so it is
+      // rate limited here, at the endpoint, per IP and under a process-wide
+      // ceiling (oauthRegisterLimit.ts: better-auth's own limiter never runs,
+      // NODE_ENV is unset). ctx.request is absent for in-process auth.api.*
+      // calls, which are trusted and not counted.
+      if (ctx.path === OAUTH_REGISTER_PATH && ctx.request) {
+        const verdict = oauthRegisterAdmit(rateLimitIp(ctx.request.headers));
+        if (!verdict.ok) {
+          // Braked like every other in-memory refusal (sheddingBrake.ts); the
+          // token is already refused, nothing is held.
+          await brakeShed('ratelimit');
+          throw new APIError('TOO_MANY_REQUESTS', {
+            error: 'rate_limited',
+            error_description: 'too many client registrations, try again shortly',
+            code: 'rate_limited',
+            message: 'too many client registrations, try again shortly',
+          }, { 'retry-after': String(spreadRetryAfterSeconds(verdict.retryAfterS)) });
+        }
+      }
+      // better-auth's SafeUrlSchema already refuses javascript:/data:/vbscript:,
+      // fragments and http off loopback; a wildcard host is the one shape it
+      // stores (oauthRegisterLimit.ts). RFC 7591 §3.2.2 names the error.
+      if (ctx.path.includes('/oauth2/')) {
+        const wildcard = wildcardRedirectUri(ctx.body);
+        if (wildcard) {
+          throw new APIError('BAD_REQUEST', {
+            error: 'invalid_redirect_uri',
+            error_description: 'a redirect URI host must be an exact host name, not a wildcard',
+            message: 'a redirect URI host must be an exact host name, not a wildcard',
+          });
+        }
+      }
+      // A sandbox preview is never a callback target (M4). The trustedOrigins
+      // function cannot see the body these arrive in, and better-auth would
+      // otherwise accept them through `https://*.platinum.dev`. Refused before
+      // the endpoint runs, with the code better-auth itself uses.
+      const badField = sandboxCallbackField(ctx.body, ctx.query);
+      if (badField) {
+        console.warn(`[bauth] refused a sandbox preview URL in ${badField} on ${ctx.path}`);
+        throw APIError.from('FORBIDDEN', badField === 'redirectTo'
+          ? BASE_ERROR_CODES.INVALID_REDIRECT_URL
+          : badField === 'errorCallbackURL' ? BASE_ERROR_CODES.INVALID_ERROR_CALLBACK_URL
+          : badField === 'newUserCallbackURL' ? BASE_ERROR_CODES.INVALID_NEW_USER_CALLBACK_URL
+          : BASE_ERROR_CODES.INVALID_CALLBACK_URL);
+      }
       if (ctx.path !== '/sign-out') return;
       try {
         const hdrs: Headers | undefined = ctx.headers ?? (ctx.request as any)?.headers;
@@ -747,6 +935,59 @@ export const auth = betterAuth({
   user: {
     deleteUser: {
       enabled: true,
+      // A deleted account's API keys die with it. api_keys.user_id is ON DELETE
+      // SET NULL, and a key with no user skips the membership check (auth.ts),
+      // so they kept authenticating as ownerless org keys — compute on an org
+      // nobody can sign in to. Revoked in one transaction with the cache
+      // invalidations, as member removal does (api/auth.ts). A failure here
+      // fails the deletion rather than leave live keys behind.
+      //
+      // Last-owner guard, the same one leave/remove/demote enforce (api/auth.ts):
+      // without it, the only owner of a team org could delete their account and
+      // leave the members with zero owners, which nothing in the product can
+      // undo (the dashboard's DangerZone already promised this refusal). The
+      // owner rows are locked and the user's memberships removed in this
+      // transaction, so two owners deleting their accounts at once cannot both
+      // pass on seeing the other: the second re-reads after the first commits.
+      // An org whose only member is this user (the personal org) is not
+      // stranded; an archived org (org_tombstones) is not either.
+      beforeDelete: async (user) => {
+        await dbGlobal.transaction(async (tx) => {
+          const owned = await tx.execute(sql`
+            SELECT m.organization_id AS org_id, o.name
+              FROM bauth_member m JOIN bauth_organization o ON o.id = m.organization_id
+             WHERE m.user_id = ${user.id} AND m.role = 'owner'
+               AND NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = m.organization_id)
+             ORDER BY m.organization_id`) as unknown as { org_id: string; name: string }[];
+          for (const org of owned) {
+            const owners = await tx.execute(sql`
+              SELECT user_id FROM bauth_member
+               WHERE organization_id = ${org.org_id} AND role = 'owner'
+               FOR UPDATE`) as unknown as { user_id: string }[];
+            if (owners.some((o) => o.user_id !== user.id)) continue;
+            const [others] = await tx.execute(sql`
+              SELECT count(*)::int AS n FROM bauth_member
+               WHERE organization_id = ${org.org_id} AND user_id <> ${user.id}`) as unknown as { n: number }[];
+            if (others.n > 0) {
+              throw new APIError('CONFLICT', {
+                message: `You are the last owner of "${org.name}". Transfer ownership or delete the organization first.`,
+                code: 'last_owner',
+              });
+            }
+          }
+          const left = await tx.execute(sql`
+            DELETE FROM bauth_member WHERE user_id = ${user.id}
+            RETURNING organization_id`) as unknown as { organization_id: string }[];
+          const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() })
+            .where(and(eq(apiKeys.userId, user.id), isNull(apiKeys.revokedAt)))
+            .returning({ prefix: apiKeys.prefix });
+          const stale = [
+            ...revoked.map((r) => authCacheKey.apiKey(r.prefix)),
+            ...left.map((m) => authCacheKey.member(m.organization_id, user.id)),
+          ];
+          if (stale.length) await recordAuthInvalidations(tx, stale);
+        });
+      },
     },
   },
 
@@ -856,22 +1097,30 @@ export const auth = betterAuth({
       // Cap a free user at one extra org until billing exists. Lift later
       // via per-plan limits.
       organizationLimit: 5,
-      // metadata.system='admin' identifies the platform's own admin org
-      // (see getAdminOrgId in ../auth.ts). Refuse the reserved key on any
-      // user-driven org create/update. Defence in depth: metadata coming
-      // through these routes is double-encoded before it reaches jsonb, so
-      // metadata->>'system' reads NULL for it anyway, and the partial unique
-      // index from migrations/2026-07-23-admin-org-system-tag.sql refuses a
-      // second tagged row. All three would have to fail for a squat to land.
+      // POST /api/auth/organization/invite-member writes the same bauth_invitation
+      // row as POST /v1/auth/orgs/members/invite (invites.ts), and both are read
+      // by the same accept/preview routes and the dashboard's ?invite= link. So
+      // the same lifetime (better-auth's default is 48 h, ours 7 days) and, in
+      // beforeCreateInvitation below, the same `inv_<ulid>` id: the dashboard
+      // only opens an invite link whose code matches /^inv_[A-Za-z0-9]+$/, and
+      // a better-auth default id (32 random chars, no prefix) never would.
+      invitationExpiresIn: INVITE_TTL_MS / 1000,
+      // metadata.system / .internal / .gpuEnabled / .postpaid carry platform authority
+      // (see RESERVED_ORG_METADATA_KEYS above). Refuse them on any user-driven
+      // org create/update. Defence in depth: metadata coming through these
+      // routes is double-encoded before it reaches jsonb, so metadata->>'…'
+      // reads NULL for it anyway, and for `system` the partial unique index
+      // from migrations/2026-07-23-admin-org-system-tag.sql refuses a second
+      // tagged row.
       organizationHooks: {
         // The parameter is `organization` on BOTH hooks (better-auth 1.6.11,
         // plugins/organization/routes/crud-org.mjs). A wrong destructure is
         // undefined and fails OPEN. Never return { data } from here either:
         // crud-org re-merges ctx.body over it, re-adding fields the route
         // deliberately stripped. Throw.
-        beforeCreateOrganization: async ({ organization }) => { assertNoSystemTag(organization?.metadata); },
+        beforeCreateOrganization: async ({ organization }) => { assertNoReservedOrgMetadata(organization?.metadata); },
         beforeUpdateOrganization: async ({ organization, member }: any) => {
-          assertNoSystemTag(organization?.metadata);
+          assertNoReservedOrgMetadata(organization?.metadata);
           // A soft-deleted org may not be renamed or re-tagged. /api/auth/* is
           // mounted before the /v1 middleware that carries the write gate, so
           // this surface is not covered by it — without this check the org
@@ -883,6 +1132,11 @@ export const auth = betterAuth({
             throw new APIError('GONE', { message: 'this organization has been deleted' });
           }
         },
+        // The invitation id (see invitationExpiresIn above for why `inv_`).
+        // crud-invites.mjs merges `data` over the invitation it is about to
+        // create and the org adapter creates it with forceAllowId, so this id
+        // is the row's id. Nothing else is returned, so nothing else changes.
+        beforeCreateInvitation: async () => ({ data: { id: `inv_${ulid()}` } }),
         // crud-org.mjs (node_modules/better-auth/dist/plugins/organization/routes/
         // crud-org.mjs, `const deleteOrganization = …`) runs this BEFORE calling
         // adapter.deleteOrganization(organizationId), passed { organization, user }
@@ -927,7 +1181,7 @@ export const auth = betterAuth({
   ],
 });
 
-// Promote any PT_ADMIN_EMAILS users that already exist to platform admin, on
+// Promote any VERIFIED PT_ADMIN_EMAILS users that already exist to platform admin, on
 // boot. Idempotent + config-driven so admin bootstrap is reproducible and never
 // needs a manual SQL poke: the create hook handles brand-new founder signups,
 // this catches accounts that predate the env being set (e.g. the first founder
@@ -943,6 +1197,9 @@ export async function reconcileAdminEmails(): Promise<void> {
       .where(and(
         inArray(sql`lower(${schema.bauthUser.email})`, admins),
         or(isNull(schema.bauthUser.role), ne(schema.bauthUser.role, 'admin')),
+        // Only a proven address. Promotes, never demotes: an admin from before
+        // this rule keeps the role.
+        eq(schema.bauthUser.emailVerified, true),
       ))
       .returning({ email: schema.bauthUser.email });
     if (promoted.length) {

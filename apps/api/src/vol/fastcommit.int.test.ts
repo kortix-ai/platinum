@@ -280,3 +280,43 @@ dbTest('the writer reports its metadata flushed after its mount moved away', asy
   } finally { await pg`DELETE FROM hosts WHERE id = ${stranger}`; }
   await pg`UPDATE volume_commits SET meta_flushed = true WHERE id = ${c2}`;
 });
+
+dbTest('a job whose blocks are still in flight ends the batch; the jobs before it merge now, the ones after it with it', async () => {
+  const { dispatchMerge } = await import('./commits');
+  const { mergeWaitUntil } = await import('./fastack');
+  const v = await volume();
+  const jobs: string[] = [];
+  for (const i of [1, 2, 3]) {
+    const side = newCommitId();
+    await pg`INSERT INTO volume_commits (id, volume_id, org_id, on_head, kind, base_id, author_kind, image_sha, index_sha, size_bytes, s3_written)
+             VALUES (${side}, ${v.id}, ${orgId}, false, 'side', ${v.head}, 'sandbox', ${fakeSha(String(4 + i))}, ${fakeSha('2')}, 1073741824, true)`;
+    const [j] = await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path) VALUES (${'vj_' + side.slice(3)}, ${v.id}, ${side}, '') RETURNING id`;
+    jobs.push(j!.id);
+    // The second writer's commit was fast-acked: one block is still only on its NVMe and L2.
+    if (i === 2) {
+      await pg`INSERT INTO volume_pending_blocks (commit_id, sha, org_id, volume_id, host_id, l2_node)
+               VALUES (${side}, ${fakeSha('a')}, ${orgId}, ${v.id}, ${hostId}, 'l2-1')`;
+    }
+  }
+  const sent = async () => {
+    const rows = await pg`SELECT payload FROM host_commands WHERE op = 'volume.gateway.merge' AND payload->>'volumeId' = ${v.id} AND status = 'pending'`;
+    return rows.flatMap((r: any) => r.payload.jobs.map((j: any) => j.jobId));
+  };
+  // The job ahead of it does not wait for it: it goes alone, at once.
+  expect(await dispatchMerge(v.id)).toBeTruthy();
+  expect(await sent()).toEqual([jobs[0]]);
+
+  // Its hand-off done, the FIFO's head is the waiting job: nothing overtakes it.
+  await pg`UPDATE volume_merge_jobs SET state = 'done' WHERE id = ${jobs[0]!}`;
+  await pg`UPDATE host_commands SET status = 'done' WHERE op = 'volume.gateway.merge' AND payload->>'volumeId' = ${v.id}`;
+  expect(await mergeWaitUntil(v.id)).not.toBeNull();
+  expect(await dispatchMerge(v.id)).toBeNull();
+  expect(await sent()).toEqual([]);
+
+  // Its wait over (or its blocks reported), it and everything behind it go together.
+  await pg`UPDATE volume_commits SET created_at = now() - interval '6 seconds' WHERE id = (SELECT side_commit_id FROM volume_merge_jobs WHERE id = ${jobs[1]!})`;
+  expect(await mergeWaitUntil(v.id)).toBeNull();
+  expect(await dispatchMerge(v.id)).toBeTruthy();
+  expect(await sent()).toEqual([jobs[1], jobs[2]]);
+  await pg`UPDATE volume_merge_jobs SET state = 'failed', superseded_at = now() WHERE volume_id = ${v.id} AND state <> 'done'`;
+});

@@ -346,6 +346,15 @@ Continuous backup (wave 7) is **filesystem-level**, not memory+disk. The flow:
 7. Upload to `s3://<bucket>/<prefix>/backups/<sandboxId>.tar.zst`.
 8. Drop local staging.
 
+There is one backup object per sandbox, and each backup overwrites it: no backup
+history. Automatic backups run only while the sandbox is `running` (the first
+about 3 min after create, then whenever the last completed one is older than
+`backup_interval_min`, default 60; `FIRST_BACKUP_AFTER_MIN` and
+`claimDueBackups` in `apps/api/src/reconciler.ts`). Host-loss failover restores
+it only when it is at most 1.5 × the interval old (`PT_BACKUP_STALE_MULTIPLIER`),
+so up to about 90 min of disk writes, plus all memory, can be lost at the
+default. User-facing version: `docs/snapshots.md`, "Know what a backup protects".
+
 What survives: **everything on disk** at the moment of pause. Files in
 `/tmp`, `/root`, `/etc/environment`, sshd keys, package state, app data.
 

@@ -55,6 +55,18 @@ Promotions wait for the returned run ID and exact SHA; failed, cancelled,
 abandoned or mismatched runs cannot report a successful deployment. Receipts
 persist in `CI_DATA_DIR/runs`, logs in `CI_DATA_DIR/logs`.
 
+## Scheduled runs
+
+The controller fires `on.schedule` crons on the first CI branch (`main`). A
+scheduled workflow receives that lane's GitHub Environment (`Development.vars.env`
+and `Development.secrets.env`) only when one of its jobs names that environment,
+as GitHub gives environment secrets only to such jobs (`runs.ts`
+`scheduleEnvironment`). `bench-dev.yml` (`environment: Development`) gets
+`PT_BENCH_TOKEN` this way; `nightly.yml`, which names no environment, still runs
+with only the global `vars.env` / `secrets.env`. A job that names another lane's
+environment never receives it on `main`. `bench-dev.yml` runs on a guest of at
+most 2 CPUs / 4 GiB (`runSize`): it only drives the Platinum API.
+
 ## Release tags publish packages
 
 The controller polls the repository's tags. A new or moved tag runs only the
@@ -90,6 +102,13 @@ executor. Size the
 guest for the lanes: each lane is a full job (the Go race suite alone wants
 several cores), so raise `CI_CPU` with `CI_LANES`. Individual test cases never allocate VMs. Build the shared template once with
 `template.ts`; runs never build or save templates.
+
+The Go correctness command streams newline-delimited JSON test events into its
+log. Case starts and terminal outcomes remain observable before a package
+finishes; package-buffered output alone cannot identify a stalled test.
+This changes diagnostics only: package/job deadlines, every package and the race
+detector remain in force. An interrupted command without a terminal result is
+still incomplete evidence, never a pass.
 
 The template is warm. Every executor HOME the controller uses (`/root` and
 `/work/ci/lanes/0..15/home`) has the exact Go and Python builds that
@@ -147,6 +166,10 @@ snapshotted. A create refused for capacity (503 no capacity, 429
 additional guest that gets no capacity within 2 minutes, or fails to boot,
 hands its share back to the first guest, which runs it after its own. The
 run's ledger row records which guest ran which units (`guests`).
+Quota regressions assert complete checks exactly once, one deployment, exact
+guest cleanup and returned budget tokens. They do not pin a refusal count or
+forbid the documented fallback: scheduler delay may exhaust an extra guest's
+capacity window before its next retry, without failing or dropping the run.
 
 ## Test once per SHA
 
@@ -211,6 +234,12 @@ promotion waits on that exact run. Measured 2026-10-02: 5046755d's
 quality-only pipeline ran 13.4 min while d1153acd, pushed a minute later,
 waited behind it.
 
+`expr.ts` supports the label wildcard projection and `contains` used by the
+workflow concurrency groups. Unadmitted opening events get a unique group;
+admission, synchronization and explicit stop events retain their shared group.
+Unsupported calls or trailing expression input fail rather than silently
+collapsing distinct runs onto a partial group name.
+
 ## One deployment per promotion
 
 A promotion fast-forwards the lane branch and also dispatches deploy-cp for that
@@ -260,6 +289,20 @@ run deadline plus setup, so it never deletes a live run's guest), and verifies
 the CI org identity, repository tag, and CI-generated name before deleting.
 Ordinary runs still delete immediately on completion; the age cap is a
 controller-loss fallback.
+
+## A job its `if` leaves out
+
+Some jobs never run on some events: `api-coverage` (quality.yml) runs nightly, on
+ready pull requests and on demand, never on a push. The controller still posts
+the job's context, and a run that passed with no error but has no result for it
+reports `success`, "skipped: not run for this event" (`contextStatus` in
+`run.ts`). A context with no result because its run broke stays `error`, "Did not
+run: <reason>".
+
+A restart drops a push that the old controller queued while it drained, and the
+new one treats that head as handled. After a redeploy, check that the branch
+head has its statuses. If it has none, the next push to the branch runs every
+workflow changed since the last pipeline that ran.
 
 ## Low-overhead backups and rollout order
 

@@ -51,6 +51,7 @@ export type HostEventKind =
   | 'vm_disk_pressure'        // in-VM rootfs %used crossed the warning threshold (default 85)
   | 'vm_disk_freed'           // self-heal RPC ran inside the guest and freed N bytes
   | 'vm_disk_grown'           // a running sandbox's disk grew live (diskGrow.ts), or could not
+  | 'vm_resized_live'         // a running sandbox's cpu/ram changed in place (liveResize.ts), or a live resize failed
   | 'proxy_unreachable'       // CP cannot reach host's vsock-rpc proxy (:18048) → host excluded from scheduling
   | 'proxy_reachable'         // CP->host:18048 reachable again → host returns to scheduling
   | 'boot_retry'              // cold-boot failed-start (in-VM agent never came up) → retrying on a different host
@@ -68,7 +69,9 @@ export type HostEventKind =
   | 'template_build_wedged'   // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'
   | 'build_retry'             // template.build_* reported a TRANSIENT failure (see buildRetry.ts) → re-enqueued on the same host, template stays 'building'
   | 'cmd_retry'               // any NON-build command was re-enqueued under a fresh id after a 'failed' completion with retry budget left. warn, never pages. Exists because a retry that later succeeds leaves no queryable trace otherwise: the command row is rewritten in place, so the failing attempt's error_message is gone and the terminal row reads 'done'. On 2026-08-29 a fleet-wide search for a backup failure signature that had demonstrably happened returned 0 rows.
+  | 'restore_cold_fallback'   // a stateful-template restore (sandbox.restore_clone) failed after launch (guest unreachable / net reconfigure) and the same command row was re-enqueued as ONE cold sandbox.create for the same sandbox on the same host (restoreColdFallback.ts). warn: the sandbox still comes up, without the warm memory
   | 'snapshot_state_quarantined' // the host moved a jail's rootfs.ext4 + stop-snap/ (or an orphan restore candidate holding an old-* backup) into .stop-snap-broken-<ns>/ after a restore transaction could not be trusted or rolled back. The next start fetches the published generation; the directory stays until the sandbox is deleted or an operator salvages it, and it is not in disk accounting or eviction
+  | 'start_ram_not_restored'  // a start answered running after cold-booting the kept disk (restore=disk_only): files intact, processes and memory from before the stop gone. warn: by design, but the tenant notices (startRestore.ts)
   | 'stop_meta_recovered'     // a start found a kept rootfs but no stop-meta (a wedged-VMM stop from an agent before the disk-only fix) and cold-booted the disk instead of failing. warn: the sandbox is running, only pre-stop process state is lost
   | 'wedged_stop_memory_image_discarded' // a stop's hypervisor stopped answering mid-snapshot and was force-torn down; the host kept the disk as a disk-only stop, so the next start cold-boots it and only process state is lost
   | 'snapshot_epoch_mismatch' // a sandbox.start that owns the lifecycle reported resuming a stop capture other than the row's current one. The start is still recorded (the VM is running and must stay visible); the event is the evidence that the resumed bytes may be older than the latest stop
@@ -78,6 +81,9 @@ export type HostEventKind =
   | 'template_build_waiting_for_replacement' // reconciler: build host lost + retry budget left but NO healthy replacement host free this cycle → left pending (retry consumed only once a replacement is actually enqueued), within the capacity-wait deadline
   | 'template_build_stalled'  // reconciler terminalized a template stuck in state='building' on a LIVE host whose build_last_output_at went stale past PT_BUILD_STALL_TIMEOUT_MS → state='failed'
   | 'template_ratify_refused'  // a host completed a command naming a template OTHER than the one the command was issued for. The write is refused. Benign causes exist (a stale agent echoing a previous build's id), but the same shape is how one compromised host would repoint another org's template at a manifest of its choosing, so it is recorded at error and carries both ids.
+  | 'template_build_rebalanced'      // info: a pending build waiting on a host with no free build slot moved to a host with one (buildScheduler.ts). Never delivered, so never running twice
+  | 'template_build_lineage_failing' // warn: an org's build lineage (name minus content hash) failed on this host and succeeded on another in the last 6 h; new builds of it are placed elsewhere. Points at a host defect the build itself does not have
+  | 'template_build_never_started'   // reconciler terminalized a build that was delivered but sent no heartbeat for PT_BUILD_START_GRACE_MS → state='failed'
   | 'template_build_stall_detected'  // OBSERVE-ONLY: stall-detector matched a build but enforcement is disabled (rollout gate) — logged, NOT terminalized
   | 'build_output_rejected_obsolete' // /build-logs POST rejected (409): the requesting host has no LIVE producing command for this template — a superseded/historical attempt tried to update current progress/logs
   | 'cgroup_isolation_degraded' // host reports per-VM cgroup isolation unavailable (pt-vms.slice/systemd-run missing) → cordoned by /heartbeat. Deliberately NOT self_test_fail: that kind is in the reconciler's auto-DRAIN allow-list and draining cold-migrates live VMs.

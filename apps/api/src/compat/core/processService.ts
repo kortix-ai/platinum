@@ -26,6 +26,23 @@
 import { internalRequest } from './dispatch';
 import { CompatError, resolveFullId } from './sandboxService';
 import type { AuthCtx } from './types';
+import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, PROC_TAIL_MAX_MS, nextTailNapMs } from '../../procTail';
+
+/** A process handle as ONE path segment.
+ *
+ *  The handle is minted by the guest (`p_<hex>`), i.e. by the code running in
+ *  the sandbox, and was spliced into the dispatched path raw. A guest that
+ *  reported `../../sbx_<other>` turned DELETE /<id>/processes/<handle> — a
+ *  vendor's process kill — into DELETE /sbx_<other>, because the in-process
+ *  request resolves dot segments before routing. Encoding is a no-op for every
+ *  real handle; anything else stays inside its segment and is refused by the
+ *  native handle check (PROC_HANDLE_RE) instead of being routed elsewhere.
+ *  `.` and `..` survive encoding (and `%2e%2e` is still a dot segment to the
+ *  URL parser), so those two are refused here. */
+function procSeg(handle: string): string {
+  if (handle === '.' || handle === '..') throw new CompatError(400, 'invalid process handle', 'invalid_argument');
+  return encodeURIComponent(handle);
+}
 
 /** The guest agent predates the proc_* verbs.
  *
@@ -193,7 +210,7 @@ export async function readProcessLogsResolved(
   auth: AuthCtx, full: string, handle: string,
   opts: { stdoutOffset?: number; stderrOffset?: number; limit?: number } = {},
 ): Promise<NeutralProcLogs> {
-  const r = unwrapProc<any>(await internalRequest(auth, 'GET', `/${full}/processes/${handle}/logs`, undefined, {
+  const r = unwrapProc<any>(await internalRequest(auth, 'GET', `/${full}/processes/${procSeg(handle)}/logs`, undefined, {
     stdout_offset: opts.stdoutOffset ?? 0,
     stderr_offset: opts.stderrOffset ?? 0,
     limit: opts.limit,
@@ -220,7 +237,7 @@ export async function writeProcessStdin(
   auth: AuthCtx, id: string, handle: string, data: Uint8Array, close = false,
 ): Promise<{ written: number; closed: boolean }> {
   const full = await resolveFullId(auth, id);
-  const r = unwrapProc<any>(await internalRequest(auth, 'POST', `/${full}/processes/${handle}/stdin`, {
+  const r = unwrapProc<any>(await internalRequest(auth, 'POST', `/${full}/processes/${procSeg(handle)}/stdin`, {
     data: Buffer.from(data).toString('base64'),
     encoding: 'base64',
     close,
@@ -235,7 +252,7 @@ export async function signalProcess(
   auth: AuthCtx, id: string, handle: string, signal: number, group?: boolean,
 ): Promise<void> {
   const full = await resolveFullId(auth, id);
-  unwrapProc<any>(await internalRequest(auth, 'POST', `/${full}/processes/${handle}/signal`, {
+  unwrapProc<any>(await internalRequest(auth, 'POST', `/${full}/processes/${procSeg(handle)}/signal`, {
     signal,
     ...(group !== undefined ? { group } : {}),
   }));
@@ -245,7 +262,7 @@ export async function signalProcess(
  *  stay readable and a second kill is still a success. */
 export async function killProcess(auth: AuthCtx, id: string, handle: string): Promise<void> {
   const full = await resolveFullId(auth, id);
-  unwrapProc<any>(await internalRequest(auth, 'DELETE', `/${full}/processes/${handle}`));
+  unwrapProc<any>(await internalRequest(auth, 'DELETE', `/${full}/processes/${procSeg(handle)}`));
 }
 
 /** PTY window size. Fails on a non-PTY process — the caller must surface that
@@ -254,7 +271,7 @@ export async function resizeProcess(
   auth: AuthCtx, id: string, handle: string, cols: number, rows: number,
 ): Promise<void> {
   const full = await resolveFullId(auth, id);
-  unwrapProc<any>(await internalRequest(auth, 'POST', `/${full}/processes/${handle}/resize`, { cols, rows }));
+  unwrapProc<any>(await internalRequest(auth, 'POST', `/${full}/processes/${procSeg(handle)}/resize`, { cols, rows }));
 }
 
 // ── tail ────────────────────────────────────────────────────────────────────
@@ -271,15 +288,12 @@ export type TailEvent =
   | { type: 'end'; reason: 'max_duration'; stdoutOffset: number; stderrOffset: number }
   | { type: 'error'; message: string };
 
-// Interval floor/ceiling and decay copied from the native SSE tail so the two
-// surfaces cost the guest the same: ~100ms while output is flowing (a build log
-// reads as live), decaying 1.5× to 1s when quiet so an idle overnight process
-// costs one RPC a second instead of ten.
-const TAIL_MIN_MS = 100;
-const TAIL_MAX_MS = 1000;
-// The guest's own default per-stream cap; a bigger window would only move the
-// same bytes in lumpier frames.
-const TAIL_LIMIT = 64 * 1024;
+// Window, poll interval and idle decay are the native SSE tail's (procTail.ts),
+// so the two surfaces cost the guest the same: ~100ms while output is flowing (a
+// build log reads as live), sooner for a process writing faster than ~640 KB/s
+// (a fixed 64 KiB per 100ms lost everything above that to the guest ring),
+// decaying 1.5× to 1s when quiet so an idle overnight process costs one RPC a
+// second instead of ten.
 // One transient failure is a resume rebinding a vsock listener; five in a row is
 // a guest that is not coming back.
 const TAIL_MAX_FAILURES = 5;
@@ -302,9 +316,10 @@ const TAIL_MAX_MS_DEFAULT = 30 * 60 * 1000;
  *
  *  A 429 is treated as transient rather than fatal: the native /processes routes
  *  share one flood bucket with /exec per sandbox, so a busy tenant can briefly
- *  push a long-lived tail over it. Backing off to the ceiling and retrying is
- *  correct — dropping the stream would make the vendor client reconnect, which
- *  costs strictly more of the same budget. */
+ *  push a long-lived tail over it. Backing off and retrying is correct —
+ *  dropping the stream would make the vendor client reconnect, which costs
+ *  strictly more of the same budget. The back-off is the poll floor, not the
+ *  idle ceiling: while the tail sleeps the guest ring keeps filling. */
 export async function* tailProcess(
   auth: AuthCtx, id: string, handle: string,
   opts: {
@@ -331,9 +346,14 @@ export async function* tailProcess(
   });
 
   try {
-    let interval = TAIL_MIN_MS;
+    let interval = PROC_TAIL_MIN_MS;
+    // Empty reads in a row: a quiet stream slows down from the second one.
+    let quietReads = 0;
     let failures = 0;
     let lastKeepalive = Date.now();
+    // When the previous read returned, so the pace can learn the output rate.
+    // The first read covers an unknown span and is taken as one normal interval.
+    let lastReadAt = Date.now() - PROC_TAIL_MIN_MS;
 
     for (;;) {
       if (opts.signal?.aborted) return;
@@ -344,7 +364,7 @@ export async function* tailProcess(
 
       let poll: NeutralProcLogs;
       try {
-        poll = await readProcessLogsResolved(auth, full, handle, { stdoutOffset, stderrOffset, limit: TAIL_LIMIT });
+        poll = await readProcessLogsResolved(auth, full, handle, { stdoutOffset, stderrOffset, limit: PROC_TAIL_WINDOW });
         failures = 0;
       } catch (e) {
         // A 404/409/501 is an answer, not a blip: the process is gone, the
@@ -360,10 +380,14 @@ export async function* tailProcess(
           yield { type: 'error', message: `lost contact with the sandbox: ${e instanceof Error ? e.message : String(e)}` };
           return;
         }
-        interval = TAIL_MAX_MS;
+        // A 429 asks again after the poll floor (the refusal itself was already
+        // braked): a tail that sleeps a whole second at 256 KB/s has already lost
+        // bytes to the guest ring, and the next read takes up to 1 MiB anyway.
+        interval = status === 429 ? PROC_TAIL_FLOOR_MS : PROC_TAIL_MAX_MS;
         await nap(interval);
         continue;
       }
+      const readAt = Date.now();
 
       let produced = 0;
       if (poll.stdout.length) {
@@ -389,10 +413,13 @@ export async function* tailProcess(
         return;
       }
 
-      if (produced > 0) {
-        interval = TAIL_MIN_MS;
-      } else {
-        interval = Math.min(Math.round(interval * 1.5), TAIL_MAX_MS);
+      quietReads = produced === 0 ? quietReads + 1 : 0;
+      interval = nextTailNapMs({
+        stdout: poll.stdout.length, stderr: poll.stderr.length, window: PROC_TAIL_WINDOW,
+        sinceLastReadMs: readAt - lastReadAt, quietReads,
+      });
+      lastReadAt = readAt;
+      if (produced === 0) {
         if (keepaliveMs > 0 && Date.now() - lastKeepalive >= keepaliveMs) {
           lastKeepalive = Date.now();
           yield { type: 'keepalive' };

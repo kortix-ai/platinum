@@ -1,0 +1,97 @@
+"""Errors and read-only surfaces: bad input is a 4xx with a machine code, never a 500
+(verify/e2e-deep.sh A/B, 45-47; e2e-30 7-8; feature-matrix read-only surfaces)."""
+from __future__ import annotations
+
+import json
+
+import gutil as g
+from core import Fail, check
+
+
+def _create_code(ctx, body_bytes):
+    code, body = g.raw(ctx, "POST", "/v1/sandboxes", data=body_bytes, headers={"Content-Type": "application/json"})
+    return code, g.jbody(body)
+
+
+@check("errors.spec_validation_400", "errors")
+def spec_validation(ctx):
+    """cpu=0/999/-1, ram_mb=64, disk_gb=9999, malformed JSON, empty body -> 400 with a code (e2e-deep 4-10)."""
+    tpl = ctx.t.template
+    cases = {
+        "cpu=0": {"template": tpl, "cpu": 0, "ram_mb": 1024, "disk_gb": 4},
+        "cpu=999": {"template": tpl, "cpu": 999, "ram_mb": 1024, "disk_gb": 4},
+        "cpu=-1": {"template": tpl, "cpu": -1, "ram_mb": 1024, "disk_gb": 4},
+        "ram_mb=64": {"template": tpl, "cpu": 1, "ram_mb": 64, "disk_gb": 4},
+        "disk_gb=9999": {"template": tpl, "cpu": 1, "ram_mb": 1024, "disk_gb": 9999},
+        "metadata>16KiB": {"template": tpl, "cpu": 1, "ram_mb": 1024, "disk_gb": 4, "metadata": {"x": "y" * 17000}},
+    }
+    bad = []
+    for name, body in cases.items():
+        code, b = _create_code(ctx, json.dumps(body).encode())
+        if code != 400:
+            bad.append(f"{name} -> {code}")
+            if isinstance(b, dict) and b.get("id"):
+                ctx.sandboxes.append(b["id"])
+        elif not (isinstance(b, dict) and (b.get("code") or b.get("error"))):
+            bad.append(f"{name} -> 400 without code/error: {str(b)[:80]}")
+    for name, data in (("malformed JSON", b"{not json at all"), ("no body", b"")):
+        code, b = _create_code(ctx, data)
+        if code != 400:
+            bad.append(f"{name} -> {code}")
+    if bad:
+        raise Fail("; ".join(bad))
+
+
+@check("errors.invalid_template_and_region", "errors")
+def invalid_template_region(ctx):
+    """An unknown template is a 404; an unknown region is refused with a 4xx/503, never a 500 (e2e-30 7-8)."""
+    code, b = _create_code(ctx, json.dumps({"template": "giga-no-such-template-zz", "cpu": 1, "ram_mb": 1024, "disk_gb": 4}).encode())
+    if isinstance(b, dict) and b.get("id"):
+        ctx.sandboxes.append(b["id"])
+    if code != 404:
+        raise Fail(f"unknown template -> {code}: {str(b)[:160]}")
+    code, b = _create_code(ctx, json.dumps({"template": ctx.t.template, "cpu": 1, "ram_mb": 1024, "disk_gb": 4,
+                                            "region": "giga-nowhere-1"}).encode())
+    if isinstance(b, dict) and b.get("id"):
+        ctx.sandboxes.append(b["id"])
+        raise Fail(f"unknown region created a sandbox ({b['id']})")
+    if code >= 500 and code != 503:
+        raise Fail(f"unknown region -> {code}: {str(b)[:160]}")
+    ctx.metric("unknown_region_code", code)
+
+
+@check("errors.query_injection_no_500", "errors")
+def query_injection(ctx):
+    """A SQL-shaped search query answers 200|400, never 500 (e2e-deep 46)."""
+    import urllib.parse
+    qs = urllib.parse.urlencode({"paginated": "true", "limit": "5", "q": "' OR 1=1; DROP TABLE sandboxes; --"})
+    code, b, _ = ctx.req("GET", f"/v1/sandboxes?{qs}", retry_503=False)
+    if code not in (200, 400):
+        raise Fail(f"injection-shaped query -> {code}: {str(b)[:160]}")
+
+
+@check("errors.metadata_special_chars_roundtrip", "errors")
+def metadata_roundtrip(ctx):
+    """Metadata with emoji, quotes and slashes round-trips byte-for-byte (e2e-deep 45)."""
+    meta = {"name": "giga-special", "emoji": "🚀", "quote": 'she said "hi"', "path": "/a/b/c"}
+    sid, _ = ctx.create(metadata=meta)
+    code, b, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+    got = (b or {}).get("metadata") or {}
+    miss = [k for k, v in meta.items() if got.get(k) != v]
+    if miss:
+        raise Fail(f"metadata keys changed: {miss} -> {json.dumps({k: got.get(k) for k in miss}, ensure_ascii=False)[:160]}")
+
+
+@check("errors.read_only_surfaces", "errors")
+def read_only_surfaces(ctx):
+    """/health, /status.json, /v1/regions, /v1/runtimes, /v1/templates, /v1/auth/me, /v1/auth/api-keys answer 200 (feature-matrix)."""
+    bad = []
+    for path, must in (("/health", None), ("/status.json", "overall"), ("/v1/regions", None), ("/v1/runtimes", "microvm"),
+                       ("/v1/templates", None), ("/v1/auth/me", "org"), ("/v1/auth/api-keys", None)):
+        code, body = g.raw(ctx, "GET", path, timeout=30)
+        if code != 200:
+            bad.append(f"{path} -> {code}")
+        elif must and must.encode() not in body:
+            bad.append(f"{path}: no {must!r} in body")
+    if bad:
+        raise Fail("; ".join(bad))

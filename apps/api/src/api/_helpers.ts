@@ -14,9 +14,10 @@
 //   3. lets us change the policy in one diff if it shifts
 
 import { eq, sql as sqlExpr } from 'drizzle-orm';
-import { commandNotifiedSince, waitForCommandEvent, COMMAND_BACKSTOP_MS } from '../sandboxEvents';
+import { commandNotifiedSince, waitForCommandRow, COMMAND_BACKSTOP_MS } from '../sandboxEvents';
 import type { SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { isTransientDbConnectionError } from '../dbErrors';
 import { hostCommands } from '../db/schema';
 import type { AuthCtx } from '../auth';
 
@@ -115,11 +116,27 @@ export async function waitForCommand(
   const backstop = Math.max(pollMs, COMMAND_BACKSTOP_MS);
   while (Date.now() < deadline) {
     const readAt = Date.now();
-    const [cmd] = await handle.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
+    let cmd: typeof hostCommands.$inferSelect | undefined;
+    try {
+      [cmd] = await handle.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
+    } catch (e) {
+      // A re-read that lost its pooled connection is retried at the next
+      // backstop, not turned into the caller's 503: the command it waits on
+      // was already enqueued, so failing here tells the client "not done"
+      // about work that is (prod E2E, 2026-10-17: an attach whose mount had
+      // landed answered 503, and its retry then hit 409 path_exists). Inside
+      // a transaction the connection is gone with it, so that caller fails.
+      if (handle !== db || !isTransientDbConnectionError(e)) throw e;
+      await new Promise((r) => setTimeout(r, Math.min(backstop, Math.max(1, deadline - Date.now()))));
+      continue;
+    }
     if (cmd?.status === 'done' || cmd?.status === 'failed') return cmd;
     // Completed while the read was in flight: look again now, not a backstop later.
     if (commandNotifiedSince(cmdId, readAt)) continue;
-    await waitForCommandEvent(cmdId, Math.min(backstop, Math.max(1, deadline - Date.now())));
+    // The completion hands over the row it committed: no read back.
+    const woke = await waitForCommandRow<typeof hostCommands.$inferSelect>(cmdId, Math.min(backstop, Math.max(1, deadline - Date.now())));
+    const row = woke.payload;
+    if (row?.id === cmdId && (row.status === 'done' || row.status === 'failed')) return row;
   }
   return null;
 }

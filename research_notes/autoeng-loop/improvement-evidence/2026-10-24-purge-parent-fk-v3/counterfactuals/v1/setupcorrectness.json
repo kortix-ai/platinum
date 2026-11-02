@@ -1,0 +1,3741 @@
+{
+  "label": "setupcorrectness",
+  "count": 1,
+  "traces": [
+    {
+      "sample": 0,
+      "name": "pfk_setupcorrectness_0",
+      "prep": 24.53482,
+      "prepared": 5024.533403,
+      "cloneSnapshot": {
+        "counts": [
+          {
+            "n": 200000,
+            "digest": "d7cb6ecfb571edc1780da714ae43e675"
+          }
+        ],
+        "children": [
+          {
+            "id": "pfk-child-foreign-0",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-1",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-1",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-2",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-10",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-11",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-11",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-12",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-12",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-13",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-13",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-14",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-14",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-15",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-15",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-16",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-2",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-3",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-3",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-4",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-4",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-5",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-5",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-6",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-6",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-7",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-7",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-8",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-8",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-9",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-9",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-10",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-0",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-1",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-1",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-2",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-10",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-11",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-11",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-12",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-12",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-13",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-13",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-14",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-14",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-15",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-15",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-16",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-2",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-3",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-3",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-4",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-4",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-5",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-5",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-6",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-6",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-7",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-7",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-8",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-8",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-9",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-9",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-10",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-0",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-1",
+            "deleted_at": "2026-10-03T22:02:51.729Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-1",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-2",
+            "deleted_at": "2026-10-03T22:02:51.734Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-10",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-11",
+            "deleted_at": "2026-10-03T22:02:51.776Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-11",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-12",
+            "deleted_at": "2026-10-03T22:02:51.780Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-12",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-13",
+            "deleted_at": "2026-10-03T22:02:51.785Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-13",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-14",
+            "deleted_at": "2026-10-03T22:02:51.789Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-14",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-15",
+            "deleted_at": "2026-10-03T22:02:51.794Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-15",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-16",
+            "deleted_at": "2026-10-03T22:02:51.800Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-2",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-3",
+            "deleted_at": "2026-10-03T22:02:51.740Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-3",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-4",
+            "deleted_at": "2026-10-03T22:02:51.745Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-4",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-5",
+            "deleted_at": "2026-10-03T22:02:51.749Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-5",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-6",
+            "deleted_at": "2026-10-03T22:02:51.755Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-6",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-7",
+            "deleted_at": "2026-10-03T22:02:51.760Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-7",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-8",
+            "deleted_at": "2026-10-03T22:02:51.764Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-8",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-9",
+            "deleted_at": "2026-10-03T22:02:51.769Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-9",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-10",
+            "deleted_at": "2026-10-03T22:02:51.772Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-foreign-child",
+            "org_id": "pfk-foreign",
+            "state": "stopped",
+            "parent_id": "pfk-foreign-parent",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-foreign-parent",
+            "org_id": "pfk-foreign",
+            "state": "stopped",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          }
+        ],
+        "special": [
+          {
+            "id": "pfk-archived31",
+            "org_id": "pfk-target",
+            "state": "archived",
+            "parent_id": null,
+            "deleted_at": "2026-09-22T22:02:51.829Z",
+            "error_message": "platform failure",
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/archived31",
+            "backup_state": "completed"
+          },
+          {
+            "id": "pfk-child-foreign-0",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-1",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-1",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-2",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-10",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-11",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-11",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-12",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-12",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-13",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-13",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-14",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-14",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-15",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-15",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-16",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-2",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-3",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-3",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-4",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-4",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-5",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-5",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-6",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-6",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-7",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-7",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-8",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-8",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-9",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-foreign-9",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": "pfk-10",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-0",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-1",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-1",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-2",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-10",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-11",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-11",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-12",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-12",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-13",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-13",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-14",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-14",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-15",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-15",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-16",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-2",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-3",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-3",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-4",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-4",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-5",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-5",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-6",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-6",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-7",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-7",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-8",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-8",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-9",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-live-9",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-10",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-0",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-1",
+            "deleted_at": "2026-10-03T22:02:51.729Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-1",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-2",
+            "deleted_at": "2026-10-03T22:02:51.734Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-10",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-11",
+            "deleted_at": "2026-10-03T22:02:51.776Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-11",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-12",
+            "deleted_at": "2026-10-03T22:02:51.780Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-12",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-13",
+            "deleted_at": "2026-10-03T22:02:51.785Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-13",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-14",
+            "deleted_at": "2026-10-03T22:02:51.789Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-14",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-15",
+            "deleted_at": "2026-10-03T22:02:51.794Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-15",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-16",
+            "deleted_at": "2026-10-03T22:02:51.800Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-2",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-3",
+            "deleted_at": "2026-10-03T22:02:51.740Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-3",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-4",
+            "deleted_at": "2026-10-03T22:02:51.745Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-4",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-5",
+            "deleted_at": "2026-10-03T22:02:51.749Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-5",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-6",
+            "deleted_at": "2026-10-03T22:02:51.755Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-6",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-7",
+            "deleted_at": "2026-10-03T22:02:51.760Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-7",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-8",
+            "deleted_at": "2026-10-03T22:02:51.764Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-8",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-9",
+            "deleted_at": "2026-10-03T22:02:51.769Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-child-soft-9",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": "pfk-10",
+            "deleted_at": "2026-10-03T22:02:51.772Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": "none"
+          },
+          {
+            "id": "pfk-foreign-child",
+            "org_id": "pfk-foreign",
+            "state": "stopped",
+            "parent_id": "pfk-foreign-parent",
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": null
+          },
+          {
+            "id": "pfk-foreign-parent",
+            "org_id": "pfk-foreign",
+            "state": "stopped",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": null
+          },
+          {
+            "id": "pfk-system45",
+            "org_id": "pfk-target",
+            "state": "stopped",
+            "parent_id": null,
+            "deleted_at": "2026-09-08T22:02:51.826Z",
+            "error_message": "platform failure",
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/system45",
+            "backup_state": "completed"
+          },
+          {
+            "id": "pfk-system91",
+            "org_id": "pfk-target",
+            "state": "stopped",
+            "parent_id": null,
+            "deleted_at": "2026-07-24T22:02:51.824Z",
+            "error_message": "platform failure",
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/system91",
+            "backup_state": "completed"
+          },
+          {
+            "id": "pfk-user31",
+            "org_id": "pfk-target",
+            "state": "stopped",
+            "parent_id": null,
+            "deleted_at": "2026-09-22T22:02:51.821Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/user31",
+            "backup_state": "completed"
+          },
+          {
+            "id": "pfk-young29",
+            "org_id": "pfk-target",
+            "state": "stopped",
+            "parent_id": null,
+            "deleted_at": "2026-09-24T22:02:51.828Z",
+            "error_message": null,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "backup_state": null
+          }
+        ],
+        "audit": [
+          {
+            "id": "1",
+            "sandbox_id": "pfk-user31",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:51.821Z",
+            "prev_state": "stopped",
+            "new_state": "stopped",
+            "error_message": null,
+            "had_backup": true,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 75,
+            "txid": "898",
+            "statement_start": "2026-10-23T22:02:51.821Z",
+            "query": "UPDATE sandboxes SET deleted_at=now()-interval '31 days' WHERE id='pfk-user31'",
+            "recorded_at": "2026-10-23T22:02:51.821Z",
+            "hard_deleted": false,
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/user31",
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "2",
+            "sandbox_id": "pfk-system91",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-07-24T22:02:51.824Z",
+            "prev_state": "stopped",
+            "new_state": "stopped",
+            "error_message": "platform failure",
+            "had_backup": true,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 75,
+            "txid": "899",
+            "statement_start": "2026-10-23T22:02:51.824Z",
+            "query": "UPDATE sandboxes SET deleted_at=now()-interval '91 days' WHERE id='pfk-system91'",
+            "recorded_at": "2026-10-23T22:02:51.824Z",
+            "hard_deleted": false,
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/system91",
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "3",
+            "sandbox_id": "pfk-system45",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-08T22:02:51.826Z",
+            "prev_state": "stopped",
+            "new_state": "stopped",
+            "error_message": "platform failure",
+            "had_backup": true,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 75,
+            "txid": "900",
+            "statement_start": "2026-10-23T22:02:51.826Z",
+            "query": "UPDATE sandboxes SET deleted_at=now()-interval '45 days' WHERE id='pfk-system45'",
+            "recorded_at": "2026-10-23T22:02:51.826Z",
+            "hard_deleted": false,
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/system45",
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "4",
+            "sandbox_id": "pfk-young29",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-24T22:02:51.828Z",
+            "prev_state": "stopped",
+            "new_state": "stopped",
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 75,
+            "txid": "901",
+            "statement_start": "2026-10-23T22:02:51.828Z",
+            "query": "UPDATE sandboxes SET deleted_at=now()-interval '29 days' WHERE id='pfk-young29'",
+            "recorded_at": "2026-10-23T22:02:51.828Z",
+            "hard_deleted": false,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "5",
+            "sandbox_id": "pfk-archived31",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:51.829Z",
+            "prev_state": "archived",
+            "new_state": "archived",
+            "error_message": "platform failure",
+            "had_backup": true,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 75,
+            "txid": "902",
+            "statement_start": "2026-10-23T22:02:51.829Z",
+            "query": "UPDATE sandboxes SET deleted_at=now()-interval '31 days' WHERE id='pfk-archived31'",
+            "recorded_at": "2026-10-23T22:02:51.829Z",
+            "hard_deleted": false,
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/archived31",
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          }
+        ]
+      },
+      "writes": [
+        {
+          "i": 0,
+          "id": "pfk-1000",
+          "value": "setupcorrectness:0:0",
+          "parent": null,
+          "scheduled": 5024.533403,
+          "began": 5036.538036,
+          "updateCompleted": 5049.707243,
+          "returned": [
+            {
+              "id": "pfk-1000",
+              "error_message": "setupcorrectness:0:0",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 5050.213038,
+          "readback": [
+            {
+              "id": "pfk-1000",
+              "error_message": "setupcorrectness:0:0",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5066.928184
+        },
+        {
+          "i": 1,
+          "id": "pfk-1001",
+          "value": "setupcorrectness:0:1",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 5074.533403,
+          "began": 5079.658971,
+          "updateCompleted": 5084.485335,
+          "returned": [
+            {
+              "id": "pfk-1001",
+              "error_message": "setupcorrectness:0:1",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 5084.496251,
+          "readback": [
+            {
+              "id": "pfk-1001",
+              "error_message": "setupcorrectness:0:1",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5085.101839
+        },
+        {
+          "i": 2,
+          "id": "pfk-1002",
+          "value": "setupcorrectness:0:2",
+          "parent": null,
+          "scheduled": 5124.533403,
+          "began": 5126.911016,
+          "updateCompleted": 5130.582039,
+          "returned": [
+            {
+              "id": "pfk-1002",
+              "error_message": "setupcorrectness:0:2",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 5130.602289,
+          "readback": [
+            {
+              "id": "pfk-1002",
+              "error_message": "setupcorrectness:0:2",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5131.861214
+        },
+        {
+          "i": 3,
+          "id": "pfk-1003",
+          "value": "setupcorrectness:0:3",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 5174.533403,
+          "began": 5175.534736,
+          "updateCompleted": 5180.900019,
+          "returned": [
+            {
+              "id": "pfk-1003",
+              "error_message": "setupcorrectness:0:3",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 5180.924186,
+          "readback": [
+            {
+              "id": "pfk-1003",
+              "error_message": "setupcorrectness:0:3",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5182.904032
+        },
+        {
+          "i": 4,
+          "id": "pfk-1004",
+          "value": "setupcorrectness:0:4",
+          "parent": null,
+          "scheduled": 5224.533403,
+          "began": 5229.225529,
+          "updateCompleted": 5233.852516,
+          "returned": [
+            {
+              "id": "pfk-1004",
+              "error_message": "setupcorrectness:0:4",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 5233.86635,
+          "readback": [
+            {
+              "id": "pfk-1004",
+              "error_message": "setupcorrectness:0:4",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5234.681146
+        },
+        {
+          "i": 5,
+          "id": "pfk-1005",
+          "value": "setupcorrectness:0:5",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 5274.533403,
+          "began": 5278.447378,
+          "updateCompleted": 5282.747946,
+          "returned": [
+            {
+              "id": "pfk-1005",
+              "error_message": "setupcorrectness:0:5",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 5282.760905,
+          "readback": [
+            {
+              "id": "pfk-1005",
+              "error_message": "setupcorrectness:0:5",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5283.704077
+        },
+        {
+          "i": 6,
+          "id": "pfk-1006",
+          "value": "setupcorrectness:0:6",
+          "parent": null,
+          "scheduled": 5324.533403,
+          "began": 5332.908509,
+          "updateCompleted": 5337.356537,
+          "returned": [
+            {
+              "id": "pfk-1006",
+              "error_message": "setupcorrectness:0:6",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 5337.367912,
+          "readback": [
+            {
+              "id": "pfk-1006",
+              "error_message": "setupcorrectness:0:6",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5337.902915
+        },
+        {
+          "i": 7,
+          "id": "pfk-1007",
+          "value": "setupcorrectness:0:7",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 5374.533403,
+          "began": 5375.637067,
+          "updateCompleted": 5379.567717,
+          "returned": [
+            {
+              "id": "pfk-1007",
+              "error_message": "setupcorrectness:0:7",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 5379.577258,
+          "readback": [
+            {
+              "id": "pfk-1007",
+              "error_message": "setupcorrectness:0:7",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5380.195221
+        },
+        {
+          "i": 8,
+          "id": "pfk-1008",
+          "value": "setupcorrectness:0:8",
+          "parent": null,
+          "scheduled": 5424.533403,
+          "began": 5425.820047,
+          "updateCompleted": 5432.012085,
+          "returned": [
+            {
+              "id": "pfk-1008",
+              "error_message": "setupcorrectness:0:8",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 5432.068877,
+          "readback": [
+            {
+              "id": "pfk-1008",
+              "error_message": "setupcorrectness:0:8",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5433.188426
+        },
+        {
+          "i": 9,
+          "id": "pfk-1009",
+          "value": "setupcorrectness:0:9",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 5474.533403,
+          "began": 5485.575753,
+          "updateCompleted": 5491.128787,
+          "returned": [
+            {
+              "id": "pfk-1009",
+              "error_message": "setupcorrectness:0:9",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 5491.152663,
+          "readback": [
+            {
+              "id": "pfk-1009",
+              "error_message": "setupcorrectness:0:9",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5491.930334
+        },
+        {
+          "i": 10,
+          "id": "pfk-1010",
+          "value": "setupcorrectness:0:10",
+          "parent": null,
+          "scheduled": 5524.533403,
+          "began": 5525.910963,
+          "updateCompleted": 5531.04712,
+          "returned": [
+            {
+              "id": "pfk-1010",
+              "error_message": "setupcorrectness:0:10",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 5531.060828,
+          "readback": [
+            {
+              "id": "pfk-1010",
+              "error_message": "setupcorrectness:0:10",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5531.8885
+        },
+        {
+          "i": 11,
+          "id": "pfk-1011",
+          "value": "setupcorrectness:0:11",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 5574.533403,
+          "began": 5575.524855,
+          "updateCompleted": 5578.269956,
+          "returned": [
+            {
+              "id": "pfk-1011",
+              "error_message": "setupcorrectness:0:11",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 5578.278248,
+          "readback": [
+            {
+              "id": "pfk-1011",
+              "error_message": "setupcorrectness:0:11",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5578.711709
+        },
+        {
+          "i": 12,
+          "id": "pfk-1012",
+          "value": "setupcorrectness:0:12",
+          "parent": null,
+          "scheduled": 5624.533403,
+          "began": 5633.672093,
+          "updateCompleted": 5635.483271,
+          "returned": [
+            {
+              "id": "pfk-1012",
+              "error_message": "setupcorrectness:0:12",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 5635.49673,
+          "readback": [
+            {
+              "id": "pfk-1012",
+              "error_message": "setupcorrectness:0:12",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5635.872232
+        },
+        {
+          "i": 13,
+          "id": "pfk-1013",
+          "value": "setupcorrectness:0:13",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 5674.533403,
+          "began": 5676.594944,
+          "updateCompleted": 5680.100674,
+          "returned": [
+            {
+              "id": "pfk-1013",
+              "error_message": "setupcorrectness:0:13",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 5680.169258,
+          "readback": [
+            {
+              "id": "pfk-1013",
+              "error_message": "setupcorrectness:0:13",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5681.068722
+        },
+        {
+          "i": 14,
+          "id": "pfk-1014",
+          "value": "setupcorrectness:0:14",
+          "parent": null,
+          "scheduled": 5724.533403,
+          "began": 5726.182087,
+          "updateCompleted": 5729.178397,
+          "returned": [
+            {
+              "id": "pfk-1014",
+              "error_message": "setupcorrectness:0:14",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 5729.213522,
+          "readback": [
+            {
+              "id": "pfk-1014",
+              "error_message": "setupcorrectness:0:14",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5729.552816
+        },
+        {
+          "i": 15,
+          "id": "pfk-1015",
+          "value": "setupcorrectness:0:15",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 5774.533403,
+          "began": 5777.142655,
+          "updateCompleted": 5779.739546,
+          "returned": [
+            {
+              "id": "pfk-1015",
+              "error_message": "setupcorrectness:0:15",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 5779.744587,
+          "readback": [
+            {
+              "id": "pfk-1015",
+              "error_message": "setupcorrectness:0:15",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5779.993547
+        },
+        {
+          "i": 16,
+          "id": "pfk-1016",
+          "value": "setupcorrectness:0:16",
+          "parent": null,
+          "scheduled": 5824.533403,
+          "began": 5831.785912,
+          "updateCompleted": 5835.139016,
+          "returned": [
+            {
+              "id": "pfk-1016",
+              "error_message": "setupcorrectness:0:16",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 5835.145183,
+          "readback": [
+            {
+              "id": "pfk-1016",
+              "error_message": "setupcorrectness:0:16",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5835.413726
+        },
+        {
+          "i": 17,
+          "id": "pfk-1017",
+          "value": "setupcorrectness:0:17",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 5874.533403,
+          "began": 5877.257612,
+          "updateCompleted": 5879.771378,
+          "returned": [
+            {
+              "id": "pfk-1017",
+              "error_message": "setupcorrectness:0:17",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 5879.776253,
+          "readback": [
+            {
+              "id": "pfk-1017",
+              "error_message": "setupcorrectness:0:17",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5880.026963
+        },
+        {
+          "i": 18,
+          "id": "pfk-1018",
+          "value": "setupcorrectness:0:18",
+          "parent": null,
+          "scheduled": 5924.533403,
+          "began": 5931.186324,
+          "updateCompleted": 5933.709589,
+          "returned": [
+            {
+              "id": "pfk-1018",
+              "error_message": "setupcorrectness:0:18",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 5933.714756,
+          "readback": [
+            {
+              "id": "pfk-1018",
+              "error_message": "setupcorrectness:0:18",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5933.940216
+        },
+        {
+          "i": 19,
+          "id": "pfk-1019",
+          "value": "setupcorrectness:0:19",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 5974.533403,
+          "began": 5979.196581,
+          "updateCompleted": 5981.983515,
+          "returned": [
+            {
+              "id": "pfk-1019",
+              "error_message": "setupcorrectness:0:19",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 5981.988265,
+          "readback": [
+            {
+              "id": "pfk-1019",
+              "error_message": "setupcorrectness:0:19",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 5982.255934
+        },
+        {
+          "i": 20,
+          "id": "pfk-1020",
+          "value": "setupcorrectness:0:20",
+          "parent": null,
+          "scheduled": 6024.533403,
+          "began": 6030.673194,
+          "updateCompleted": 6032.762874,
+          "returned": [
+            {
+              "id": "pfk-1020",
+              "error_message": "setupcorrectness:0:20",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 6032.766374,
+          "readback": [
+            {
+              "id": "pfk-1020",
+              "error_message": "setupcorrectness:0:20",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6032.991417
+        },
+        {
+          "i": 21,
+          "id": "pfk-1021",
+          "value": "setupcorrectness:0:21",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 6074.533403,
+          "began": 6076.59548,
+          "updateCompleted": 6089.735437,
+          "returned": [
+            {
+              "id": "pfk-1021",
+              "error_message": "setupcorrectness:0:21",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 6089.744646,
+          "readback": [
+            {
+              "id": "pfk-1021",
+              "error_message": "setupcorrectness:0:21",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6089.998356
+        },
+        {
+          "i": 22,
+          "id": "pfk-1022",
+          "value": "setupcorrectness:0:22",
+          "parent": null,
+          "scheduled": 6124.533403,
+          "began": 6126.671709,
+          "updateCompleted": 6129.66602,
+          "returned": [
+            {
+              "id": "pfk-1022",
+              "error_message": "setupcorrectness:0:22",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 6129.671645,
+          "readback": [
+            {
+              "id": "pfk-1022",
+              "error_message": "setupcorrectness:0:22",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6129.908146
+        },
+        {
+          "i": 23,
+          "id": "pfk-1023",
+          "value": "setupcorrectness:0:23",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 6174.533403,
+          "began": 6183.281312,
+          "updateCompleted": 6186.379748,
+          "returned": [
+            {
+              "id": "pfk-1023",
+              "error_message": "setupcorrectness:0:23",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 6186.385374,
+          "readback": [
+            {
+              "id": "pfk-1023",
+              "error_message": "setupcorrectness:0:23",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6186.615083
+        },
+        {
+          "i": 24,
+          "id": "pfk-1024",
+          "value": "setupcorrectness:0:24",
+          "parent": null,
+          "scheduled": 6224.533403,
+          "began": 6226.165122,
+          "updateCompleted": 6228.30851,
+          "returned": [
+            {
+              "id": "pfk-1024",
+              "error_message": "setupcorrectness:0:24",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 6228.311968,
+          "readback": [
+            {
+              "id": "pfk-1024",
+              "error_message": "setupcorrectness:0:24",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6228.537511
+        },
+        {
+          "i": 25,
+          "id": "pfk-1025",
+          "value": "setupcorrectness:0:25",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 6274.533403,
+          "began": 6275.627513,
+          "updateCompleted": 6277.993195,
+          "returned": [
+            {
+              "id": "pfk-1025",
+              "error_message": "setupcorrectness:0:25",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 6278.009112,
+          "readback": [
+            {
+              "id": "pfk-1025",
+              "error_message": "setupcorrectness:0:25",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6278.202071
+        },
+        {
+          "i": 26,
+          "id": "pfk-1026",
+          "value": "setupcorrectness:0:26",
+          "parent": null,
+          "scheduled": 6324.533403,
+          "began": 6333.163081,
+          "updateCompleted": 6335.565012,
+          "returned": [
+            {
+              "id": "pfk-1026",
+              "error_message": "setupcorrectness:0:26",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 6335.582554,
+          "readback": [
+            {
+              "id": "pfk-1026",
+              "error_message": "setupcorrectness:0:26",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6335.747763
+        },
+        {
+          "i": 27,
+          "id": "pfk-1027",
+          "value": "setupcorrectness:0:27",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 6374.533403,
+          "began": 6376.69456,
+          "updateCompleted": 6379.306118,
+          "returned": [
+            {
+              "id": "pfk-1027",
+              "error_message": "setupcorrectness:0:27",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 6379.311827,
+          "readback": [
+            {
+              "id": "pfk-1027",
+              "error_message": "setupcorrectness:0:27",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6379.56462
+        },
+        {
+          "i": 28,
+          "id": "pfk-1028",
+          "value": "setupcorrectness:0:28",
+          "parent": null,
+          "scheduled": 6424.533403,
+          "began": 6433.208246,
+          "updateCompleted": 6435.814846,
+          "returned": [
+            {
+              "id": "pfk-1028",
+              "error_message": "setupcorrectness:0:28",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 6435.819512,
+          "readback": [
+            {
+              "id": "pfk-1028",
+              "error_message": "setupcorrectness:0:28",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6436.052931
+        },
+        {
+          "i": 29,
+          "id": "pfk-1029",
+          "value": "setupcorrectness:0:29",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 6474.533403,
+          "began": 6478.687488,
+          "updateCompleted": 6480.870002,
+          "returned": [
+            {
+              "id": "pfk-1029",
+              "error_message": "setupcorrectness:0:29",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 6480.876418,
+          "readback": [
+            {
+              "id": "pfk-1029",
+              "error_message": "setupcorrectness:0:29",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6481.213379
+        },
+        {
+          "i": 30,
+          "id": "pfk-1030",
+          "value": "setupcorrectness:0:30",
+          "parent": null,
+          "scheduled": 6524.533403,
+          "began": 6532.998035,
+          "updateCompleted": 6576.165346,
+          "returned": [
+            {
+              "id": "pfk-1030",
+              "error_message": "setupcorrectness:0:30",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 6576.175763,
+          "readback": [
+            {
+              "id": "pfk-1030",
+              "error_message": "setupcorrectness:0:30",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6576.587682
+        },
+        {
+          "i": 32,
+          "id": "pfk-1032",
+          "value": "setupcorrectness:0:32",
+          "parent": null,
+          "scheduled": 6624.533403,
+          "began": 6627.08008,
+          "updateCompleted": 6722.413467,
+          "returned": [
+            {
+              "id": "pfk-1032",
+              "error_message": "setupcorrectness:0:32",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 6722.422425,
+          "readback": [
+            {
+              "id": "pfk-1032",
+              "error_message": "setupcorrectness:0:32",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6723.176346
+        },
+        {
+          "i": 33,
+          "id": "pfk-1033",
+          "value": "setupcorrectness:0:33",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 6674.533403,
+          "began": 6680.737665,
+          "updateCompleted": 6726.057739,
+          "returned": [
+            {
+              "id": "pfk-1033",
+              "error_message": "setupcorrectness:0:33",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 6726.060198,
+          "readback": [
+            {
+              "id": "pfk-1033",
+              "error_message": "setupcorrectness:0:33",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6726.333658
+        },
+        {
+          "i": 34,
+          "id": "pfk-1034",
+          "value": "setupcorrectness:0:34",
+          "parent": null,
+          "scheduled": 6724.533403,
+          "began": 6725.585736,
+          "updateCompleted": 6727.783708,
+          "returned": [
+            {
+              "id": "pfk-1034",
+              "error_message": "setupcorrectness:0:34",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 6727.79225,
+          "readback": [
+            {
+              "id": "pfk-1034",
+              "error_message": "setupcorrectness:0:34",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6728.238044
+        },
+        {
+          "i": 31,
+          "id": "pfk-1031",
+          "value": "setupcorrectness:0:31",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 6574.533403,
+          "began": 6575.909969,
+          "updateCompleted": 6726.13249,
+          "returned": [
+            {
+              "id": "pfk-1031",
+              "error_message": "setupcorrectness:0:31",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 6726.133615,
+          "readback": [
+            {
+              "id": "pfk-1031",
+              "error_message": "setupcorrectness:0:31",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6731.7664
+        },
+        {
+          "i": 35,
+          "id": "pfk-1035",
+          "value": "setupcorrectness:0:35",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 6774.533403,
+          "began": 6779.488489,
+          "updateCompleted": 6782.221173,
+          "returned": [
+            {
+              "id": "pfk-1035",
+              "error_message": "setupcorrectness:0:35",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 6782.22484,
+          "readback": [
+            {
+              "id": "pfk-1035",
+              "error_message": "setupcorrectness:0:35",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6782.453591
+        },
+        {
+          "i": 36,
+          "id": "pfk-1036",
+          "value": "setupcorrectness:0:36",
+          "parent": null,
+          "scheduled": 6824.533403,
+          "began": 6831.765815,
+          "updateCompleted": 6833.572243,
+          "returned": [
+            {
+              "id": "pfk-1036",
+              "error_message": "setupcorrectness:0:36",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 6833.575618,
+          "readback": [
+            {
+              "id": "pfk-1036",
+              "error_message": "setupcorrectness:0:36",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6833.771578
+        },
+        {
+          "i": 37,
+          "id": "pfk-1037",
+          "value": "setupcorrectness:0:37",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 6874.533403,
+          "began": 6876.310301,
+          "updateCompleted": 6879.01861,
+          "returned": [
+            {
+              "id": "pfk-1037",
+              "error_message": "setupcorrectness:0:37",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 6879.022068,
+          "readback": [
+            {
+              "id": "pfk-1037",
+              "error_message": "setupcorrectness:0:37",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6879.263986
+        },
+        {
+          "i": 38,
+          "id": "pfk-1038",
+          "value": "setupcorrectness:0:38",
+          "parent": null,
+          "scheduled": 6924.533403,
+          "began": 6930.219429,
+          "updateCompleted": 6941.140664,
+          "returned": [
+            {
+              "id": "pfk-1038",
+              "error_message": "setupcorrectness:0:38",
+              "parent_id": null
+            }
+          ],
+          "readbackBegan": 6941.143497,
+          "readback": [
+            {
+              "id": "pfk-1038",
+              "error_message": "setupcorrectness:0:38",
+              "parent_id": null
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6941.319665
+        },
+        {
+          "i": 39,
+          "id": "pfk-1039",
+          "value": "setupcorrectness:0:39",
+          "parent": "pfk-foreign-parent",
+          "scheduled": 6974.533403,
+          "began": 6976.31905,
+          "updateCompleted": 6978.568106,
+          "returned": [
+            {
+              "id": "pfk-1039",
+              "error_message": "setupcorrectness:0:39",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "readbackBegan": 6978.569647,
+          "readback": [
+            {
+              "id": "pfk-1039",
+              "error_message": "setupcorrectness:0:39",
+              "parent_id": "pfk-foreign-parent"
+            }
+          ],
+          "returnOracle": true,
+          "readbackOracle": true,
+          "ok": true,
+          "completed": 6978.762732
+        }
+      ],
+      "deletion": {
+        "scheduled": 5524.533403,
+        "began": 5526.726384,
+        "returned": [
+          {
+            "id": "pfk-1",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-2",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-3",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-4",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-5",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-6",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-7",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-8",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-9",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-10",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-11",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-12",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-13",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-14",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-15",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-16",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": null,
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-archived31",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": "owned/archived31",
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-user31",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": "owned/user31",
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          },
+          {
+            "id": "pfk-system91",
+            "archive_s3_key": null,
+            "archive_s3_bucket": null,
+            "backup_s3_key": "owned/system91",
+            "backup_s3_bucket": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null,
+            "snap_refs_bucket": null
+          }
+        ],
+        "completed": 6906.567573,
+        "ok": true
+      },
+      "oracle": {
+        "ids": [
+          "pfk-1",
+          "pfk-10",
+          "pfk-11",
+          "pfk-12",
+          "pfk-13",
+          "pfk-14",
+          "pfk-15",
+          "pfk-16",
+          "pfk-2",
+          "pfk-3",
+          "pfk-4",
+          "pfk-5",
+          "pfk-6",
+          "pfk-7",
+          "pfk-8",
+          "pfk-9",
+          "pfk-archived31",
+          "pfk-system91",
+          "pfk-user31"
+        ],
+        "absent": [],
+        "children": [
+          {
+            "id": "pfk-child-foreign-0",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-1",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-10",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-11",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-12",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-13",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-14",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-15",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-2",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-3",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-4",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-5",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-6",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-7",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-8",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-foreign-9",
+            "org_id": "pfk-foreign",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-0",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-1",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-10",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-11",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-12",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-13",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-14",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-15",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-2",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-3",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-4",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-5",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-6",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-7",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-8",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-live-9",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-0",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.729Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-1",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.734Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-10",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.776Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-11",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.780Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-12",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.785Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-13",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.789Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-14",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.794Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-15",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.800Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-2",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.740Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-3",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.745Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-4",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.749Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-5",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.755Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-6",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.760Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-7",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.764Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-8",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.769Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-child-soft-9",
+            "org_id": "pfk-target",
+            "state": "running",
+            "parent_id": null,
+            "deleted_at": "2026-10-03T22:02:51.772Z",
+            "error_message": null
+          },
+          {
+            "id": "pfk-foreign-child",
+            "org_id": "pfk-foreign",
+            "state": "stopped",
+            "parent_id": "pfk-foreign-parent",
+            "deleted_at": null,
+            "error_message": null
+          },
+          {
+            "id": "pfk-foreign-parent",
+            "org_id": "pfk-foreign",
+            "state": "stopped",
+            "parent_id": null,
+            "deleted_at": null,
+            "error_message": null
+          }
+        ],
+        "retained": [
+          {
+            "id": "pfk-system45",
+            "backup_s3_key": "owned/system45"
+          },
+          {
+            "id": "pfk-young29",
+            "backup_s3_key": null
+          }
+        ],
+        "audit": [
+          {
+            "id": "1",
+            "sandbox_id": "pfk-user31",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:51.821Z",
+            "prev_state": "stopped",
+            "new_state": "stopped",
+            "error_message": null,
+            "had_backup": true,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 75,
+            "txid": "898",
+            "statement_start": "2026-10-23T22:02:51.821Z",
+            "query": "UPDATE sandboxes SET deleted_at=now()-interval '31 days' WHERE id='pfk-user31'",
+            "recorded_at": "2026-10-23T22:02:51.821Z",
+            "hard_deleted": false,
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/user31",
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "2",
+            "sandbox_id": "pfk-system91",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-07-24T22:02:51.824Z",
+            "prev_state": "stopped",
+            "new_state": "stopped",
+            "error_message": "platform failure",
+            "had_backup": true,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 75,
+            "txid": "899",
+            "statement_start": "2026-10-23T22:02:51.824Z",
+            "query": "UPDATE sandboxes SET deleted_at=now()-interval '91 days' WHERE id='pfk-system91'",
+            "recorded_at": "2026-10-23T22:02:51.824Z",
+            "hard_deleted": false,
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/system91",
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "3",
+            "sandbox_id": "pfk-system45",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-08T22:02:51.826Z",
+            "prev_state": "stopped",
+            "new_state": "stopped",
+            "error_message": "platform failure",
+            "had_backup": true,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 75,
+            "txid": "900",
+            "statement_start": "2026-10-23T22:02:51.826Z",
+            "query": "UPDATE sandboxes SET deleted_at=now()-interval '45 days' WHERE id='pfk-system45'",
+            "recorded_at": "2026-10-23T22:02:51.826Z",
+            "hard_deleted": false,
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/system45",
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "4",
+            "sandbox_id": "pfk-young29",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-24T22:02:51.828Z",
+            "prev_state": "stopped",
+            "new_state": "stopped",
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 75,
+            "txid": "901",
+            "statement_start": "2026-10-23T22:02:51.828Z",
+            "query": "UPDATE sandboxes SET deleted_at=now()-interval '29 days' WHERE id='pfk-young29'",
+            "recorded_at": "2026-10-23T22:02:51.828Z",
+            "hard_deleted": false,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "5",
+            "sandbox_id": "pfk-archived31",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:51.829Z",
+            "prev_state": "archived",
+            "new_state": "archived",
+            "error_message": "platform failure",
+            "had_backup": true,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 75,
+            "txid": "902",
+            "statement_start": "2026-10-23T22:02:51.829Z",
+            "query": "UPDATE sandboxes SET deleted_at=now()-interval '31 days' WHERE id='pfk-archived31'",
+            "recorded_at": "2026-10-23T22:02:51.829Z",
+            "hard_deleted": false,
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/archived31",
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "6",
+            "sandbox_id": "pfk-1",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "7",
+            "sandbox_id": "pfk-2",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "8",
+            "sandbox_id": "pfk-3",
+            "org_id": "pfk-foreign",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "9",
+            "sandbox_id": "pfk-4",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "10",
+            "sandbox_id": "pfk-5",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "11",
+            "sandbox_id": "pfk-6",
+            "org_id": "pfk-foreign",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "12",
+            "sandbox_id": "pfk-7",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "13",
+            "sandbox_id": "pfk-8",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "14",
+            "sandbox_id": "pfk-9",
+            "org_id": "pfk-foreign",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "15",
+            "sandbox_id": "pfk-10",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "16",
+            "sandbox_id": "pfk-11",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "17",
+            "sandbox_id": "pfk-12",
+            "org_id": "pfk-foreign",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "18",
+            "sandbox_id": "pfk-13",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "19",
+            "sandbox_id": "pfk-14",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "20",
+            "sandbox_id": "pfk-15",
+            "org_id": "pfk-foreign",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "21",
+            "sandbox_id": "pfk-16",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:41.322Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": false,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": null,
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "22",
+            "sandbox_id": "pfk-archived31",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:51.829Z",
+            "prev_state": "archived",
+            "new_state": null,
+            "error_message": "platform failure",
+            "had_backup": true,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/archived31",
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "23",
+            "sandbox_id": "pfk-user31",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-09-22T22:02:51.821Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": null,
+            "had_backup": true,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/user31",
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          },
+          {
+            "id": "24",
+            "sandbox_id": "pfk-system91",
+            "org_id": "pfk-target",
+            "deleted_at": "2026-07-24T22:02:51.824Z",
+            "prev_state": "stopped",
+            "new_state": null,
+            "error_message": "platform failure",
+            "had_backup": true,
+            "last_backup_at": null,
+            "db_user": "postgres",
+            "application": "pfk-owned-producer",
+            "client_addr": "192.168.97.3/32",
+            "backend_pid": 95,
+            "txid": "933",
+            "statement_start": "2026-10-23T22:03:08.950Z",
+            "query": "\n    DELETE FROM \"sandboxes\"\n     WHERE deleted_at IS NOT NULL\n       AND deleted_at < NOW() - (CASE WHEN ((\n       (backup_s3_key IS NOT NULL AND backup_state = 'completed')\n    OR (\n       snap_refs_descriptor_key IS NOT NULL\n   AND snap_refs_descriptor_key LIKE '%/resume-v2.json'\n   AND snap_refs_generation IS NOT NULL\n   AND snap_refs_bucket IS NOT NULL\n   AND snap_refs_rootfs_key IS NOT NULL\n   AND snap_refs_mem_key IS NOT NULL\n   AND snap_refs_sidecar_key IS NOT NULL\n   AND snap_refs_sidecar_size > 0)) OR archive_s3_key IS NOT NULL) AND EXISTS (\n  SELECT 1 FROM sandbox_deletions d\n   WHERE d.sandbox_id = sandboxes.id\n     AND COALESCE(d.error_message, '') <> ''\n     AND d.prev_state IS DISTINCT FROM 'archived')\n                                      THEN make_interval(days => $1)\n                                      ELSE make_interval(days => $2) END)\n     RETURNING id,\n               archive_s3_key, archive_s3_bucket,\n               backup_s3_key, backup_s3_bucket,\n               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket\n  ",
+            "recorded_at": "2026-10-23T22:03:08.947Z",
+            "hard_deleted": true,
+            "archive_s3_key": null,
+            "backup_s3_key": "owned/system91",
+            "snap_refs_rootfs_key": null,
+            "snap_refs_mem_key": null,
+            "snap_refs_sidecar_key": null
+          }
+        ]
+      },
+      "endState": [
+        {
+          "id": "pfk-1000",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:0"
+        },
+        {
+          "id": "pfk-1001",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:1"
+        },
+        {
+          "id": "pfk-1002",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:2"
+        },
+        {
+          "id": "pfk-1003",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:3"
+        },
+        {
+          "id": "pfk-1004",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:4"
+        },
+        {
+          "id": "pfk-1005",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:5"
+        },
+        {
+          "id": "pfk-1006",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:6"
+        },
+        {
+          "id": "pfk-1007",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:7"
+        },
+        {
+          "id": "pfk-1008",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:8"
+        },
+        {
+          "id": "pfk-1009",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:9"
+        },
+        {
+          "id": "pfk-1010",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:10"
+        },
+        {
+          "id": "pfk-1011",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:11"
+        },
+        {
+          "id": "pfk-1012",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:12"
+        },
+        {
+          "id": "pfk-1013",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:13"
+        },
+        {
+          "id": "pfk-1014",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:14"
+        },
+        {
+          "id": "pfk-1015",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:15"
+        },
+        {
+          "id": "pfk-1016",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:16"
+        },
+        {
+          "id": "pfk-1017",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:17"
+        },
+        {
+          "id": "pfk-1018",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:18"
+        },
+        {
+          "id": "pfk-1019",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:19"
+        },
+        {
+          "id": "pfk-1020",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:20"
+        },
+        {
+          "id": "pfk-1021",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:21"
+        },
+        {
+          "id": "pfk-1022",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:22"
+        },
+        {
+          "id": "pfk-1023",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:23"
+        },
+        {
+          "id": "pfk-1024",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:24"
+        },
+        {
+          "id": "pfk-1025",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:25"
+        },
+        {
+          "id": "pfk-1026",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:26"
+        },
+        {
+          "id": "pfk-1027",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:27"
+        },
+        {
+          "id": "pfk-1028",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:28"
+        },
+        {
+          "id": "pfk-1029",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:29"
+        },
+        {
+          "id": "pfk-1030",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:30"
+        },
+        {
+          "id": "pfk-1031",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:31"
+        },
+        {
+          "id": "pfk-1032",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:32"
+        },
+        {
+          "id": "pfk-1033",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:33"
+        },
+        {
+          "id": "pfk-1034",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:34"
+        },
+        {
+          "id": "pfk-1035",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:35"
+        },
+        {
+          "id": "pfk-1036",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:36"
+        },
+        {
+          "id": "pfk-1037",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:37"
+        },
+        {
+          "id": "pfk-1038",
+          "parent_id": null,
+          "error_message": "setupcorrectness:0:38"
+        },
+        {
+          "id": "pfk-1039",
+          "parent_id": "pfk-foreign-parent",
+          "error_message": "setupcorrectness:0:39"
+        }
+      ]
+    }
+  ],
+  "cleanup": [
+    {
+      "name": "pfk_setupcorrectness_0",
+      "absent": true
+    }
+  ]
+}

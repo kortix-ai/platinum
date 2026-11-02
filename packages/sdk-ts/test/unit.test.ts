@@ -32,13 +32,20 @@ function client(routes: (call: Call) => Response | Promise<Response>) {
 }
 
 test('setEnv preserves null removals and the server application timing', async () => {
-  const receipt = { id: 'sbx_1', env_var_keys: ['KEEP'], applies: 'next_cold_boot', detail: 'after cold boot' };
+  const receipt = { id: 'sbx_1', env_var_keys: ['KEEP'], applies: 'next_exec', detail: 'new commands see it now' };
   const { dn, calls } = client(() => json(200, receipt));
   expect(await new Sandbox(dn, 'sbx_1').setEnv({ KEEP: 'fixture', REMOVE: null })).toEqual(receipt);
   expect(calls).toHaveLength(1);
   expect(calls[0].method).toBe('PATCH');
   expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/env');
   expect(JSON.parse(calls[0].body as string)).toEqual({ env: { KEEP: 'fixture', REMOVE: null } });
+});
+
+test('sandboxes.create never sends the deprecated `type` field', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'sbx_1', state: 'provisioning', host_id: 'h', warm: true }));
+  const sbx = await dn.sandboxes.create({ template: 't', type: 'ephemeral', auto_stop_minutes: 5 });
+  expect(JSON.parse(calls[0].body as string)).toEqual({ template: 't', auto_stop_minutes: 5 });
+  expect('warm' in sbx).toBe(false);
 });
 
 test('expose({ protocol: "tcp" }) sends the protocol and returns the raw TCP address', async () => {
@@ -1132,4 +1139,15 @@ test('sandboxes.create({ runtime }) sends runtime in the body, and omits it when
   expect(JSON.parse(String(calls[0].body)).runtime).toBe('cell');
   await dn.sandboxes.create({ template: 'pt-base' });
   expect('runtime' in JSON.parse(String(calls[1].body))).toBe(false);
+});
+
+describe('residential proxy', () => {
+  test('serializeNetwork sends residential_proxy as given and leaves it out when unset', async () => {
+    const { serializeNetwork } = await import('../src/index.js');
+    expect(serializeNetwork({ residentialProxy: true })).toEqual({ residential_proxy: true });
+    expect(serializeNetwork({ residentialProxy: { country: 'us', bypass: ['api.example.com'] } }))
+      .toEqual({ residential_proxy: { country: 'us', bypass: ['api.example.com'] } });
+    expect(serializeNetwork({ residentialProxy: false })).toEqual({ residential_proxy: false });
+    expect(serializeNetwork({ allowOut: ['1.1.1.1'] })).toEqual({ allow_out: ['1.1.1.1'] });
+  });
 });

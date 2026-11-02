@@ -1,23 +1,91 @@
-// One-shot backfill: encrypt any webhook still holding a plaintext `secret`
-// into `secret_enc` (AES-256-GCM via secrets.ts), then null the plaintext so no
-// cleartext signing secret remains in the DB. Idempotent — skips rows already
-// encrypted. Run on the CP (needs DATABASE_URL + PT_SECRETS_KEY):
-//   cd /opt/platinum/apps/api && set -a; . /etc/platinum.env; set +a; bun scripts/backfill-webhook-enc.ts
-import { db } from '../src/db/client';
+// Backfill webhook signing secrets to the format flags.webhook_secret_aad selects.
+// Run on the CP (needs DATABASE_URL + PT_SECRETS_KEY):
+//   cd /opt/platinum/apps/api && set -a; . /etc/platinum.env; set +a; bun scripts/backfill-webhook-enc.ts [--downgrade]
+//
+//   - A plaintext `secret` is encrypted into `secret_enc` in the configured
+//     format and the plaintext is nulled, so no cleartext signing secret
+//     remains in the DB (the original job of this script).
+//   - Flag ON: a legacy `{n,c}` row is re-encrypted to `{v:2,n,c}`, bound to its
+//     webhook id and org (webhookSecret.ts). Run this once after turning the
+//     flag on; webhooks created before the flip are otherwise legacy forever.
+//   - Flag OFF: legacy rows are left as they are and counted.
+//   - --downgrade (flag must be OFF): v2 rows go back to `{n,c}`. Only for a
+//     rollback past the build that introduced v2 — an older control plane
+//     cannot open v2 and fails those deliveries.
+//
+// Idempotent: a row already in the target format is skipped, so a second run
+// changes nothing. Every new ciphertext is opened and compared with the
+// plaintext before it is written, and the UPDATE only lands if the row still
+// holds what was read (two runs at once cannot clobber each other). A row
+// that does not decrypt is reported and left untouched, and the exit code is
+// 1 so it is not missed. Nothing secret is printed: ids and counts only.
+//
+// webhooks is a GLOBAL table (src/db/ownership.ts), so both the read and the
+// write go to the global database: on a regional control plane `db` is a
+// read-only copy and the UPDATE died with 42501 (backfill-webhook-enc.int.test.ts).
+// Reading there too means the rows decided on are the rows written.
+import { dbGlobal } from '../src/db/global';
 import { webhooks } from '../src/db/schema';
-import { encrypt } from '../src/secrets';
-import { eq } from 'drizzle-orm';
+import { cfgBool, configLoaded, K, loadConfig } from '../src/config';
+import { openWebhookSecret, sealWebhookSecret, webhookSecretVersion } from '../src/webhookSecret';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 
-const rows = await db.select().from(webhooks);
-let done = 0, skipped = 0;
-for (const w of rows) {
-  if (w.secretEnc) { skipped++; continue; }   // already encrypted
-  if (!w.secret)   { skipped++; continue; }    // nothing to encrypt
-  await db.update(webhooks)
-    .set({ secretEnc: encrypt(w.secret), secret: null })
-    .where(eq(webhooks.id, w.id));
-  done++;
-  console.log(`encrypted ${w.id}`);
+function die(msg: string): never {
+  console.error(`[backfill-webhook-enc] ${msg}`);
+  process.exit(2);
 }
-console.log(`backfill complete: ${done} encrypted, ${skipped} skipped (of ${rows.length})`);
-process.exit(0);
+
+await loadConfig();
+// The flag decides the format written. A failed read would look like "off",
+// which is the wrong answer to act on for either direction.
+if (!configLoaded()) die(`could not load config from the database; refusing to guess ${K.WEBHOOK_SECRET_AAD}.`);
+const bound = cfgBool(K.WEBHOOK_SECRET_AAD);
+const downgrade = process.argv.includes('--downgrade');
+if (downgrade && bound) {
+  die(`--downgrade with ${K.WEBHOOK_SECRET_AAD} on would race the control plane, which writes v2 again. Turn the flag off first.`);
+}
+console.log(`${K.WEBHOOK_SECRET_AAD}=${bound}${downgrade ? ' (--downgrade)' : ''}: writing ${bound ? 'v2' : 'legacy'}`);
+
+const rows = await dbGlobal.select().from(webhooks);
+const n = { encrypted: 0, reencrypted: 0, downgraded: 0, legacyLeft: 0, skipped: 0, raced: 0, failed: 0 };
+for (const w of rows) {
+  const ctx = { webhookId: w.id, orgId: w.orgId };
+  const version = w.secretEnc ? webhookSecretVersion(w.secretEnc) : null;
+  let action: 'encrypted' | 'reencrypted' | 'downgraded';
+  if (!w.secretEnc) {
+    if (!w.secret) { n.skipped++; continue; }   // nothing to encrypt
+    action = 'encrypted';
+  } else if (version === 1 && bound) {
+    action = 'reencrypted';
+  } else if (version === 2 && downgrade) {
+    action = 'downgraded';
+  } else if (version === 1) {
+    n.legacyLeft++; continue;
+  } else if (version === 2) {
+    n.skipped++; continue;                      // already v2
+  } else {
+    n.failed++; console.log(`FAILED ${w.id}: unrecognised secret_enc format`); continue;
+  }
+  try {
+    const plaintext = action === 'encrypted' ? w.secret! : openWebhookSecret(w.secretEnc, ctx);
+    if (!plaintext) throw new Error('empty secret');
+    const next = sealWebhookSecret(plaintext, ctx, { bound: action !== 'downgraded' && bound });
+    if (openWebhookSecret(next, ctx) !== plaintext) throw new Error('round trip mismatch');
+    const unchanged = action === 'encrypted'
+      ? and(eq(webhooks.id, w.id), isNull(webhooks.secretEnc), eq(webhooks.secret, w.secret!))
+      : and(eq(webhooks.id, w.id), sql`${webhooks.secretEnc} = ${JSON.stringify(w.secretEnc)}::jsonb`);
+    const set = action === 'encrypted' ? { secretEnc: next, secret: null } : { secretEnc: next };
+    const done = await dbGlobal.update(webhooks).set(set).where(unchanged).returning({ id: webhooks.id });
+    if (!done.length) { n.raced++; console.log(`raced ${w.id}: changed since read, left as it is`); continue; }
+    n[action]++;
+    console.log(`${action} ${w.id}`);
+  } catch (e: any) {
+    // The message names the failing step, never the secret.
+    n.failed++; console.log(`FAILED ${w.id}: ${e?.message ?? e}`);
+  }
+}
+console.log(
+  `backfill complete: ${n.encrypted} encrypted, ${n.reencrypted} re-encrypted to v2, ${n.downgraded} downgraded to legacy, ` +
+  `${n.legacyLeft} legacy left (flag off), ${n.skipped} skipped, ${n.raced} raced, ${n.failed} failed (of ${rows.length})`,
+);
+process.exit(n.failed ? 1 : 0);

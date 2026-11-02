@@ -43,9 +43,30 @@ test('headroom respects live CPU overcommit and RAM ratios', () => {
 test('51st row distinguishes exactly 50 from a capped rejection count', () => {
   const now = Date.parse('2026-09-29T00:00:00Z');
   const rows = Array.from({ length: 50 }, () => ({ created_at: new Date(now - 60_000) }));
-  expect(rejectionSummary(rows, now)).toEqual({ last_hour: 50, last_hour_exact: true, last_5_min: 50, last_5_min_exact: true });
-  expect(rejectionSummary([...rows, rows[0]], now)).toEqual({ last_hour: 50, last_hour_exact: false, last_5_min: 50, last_5_min_exact: false });
+  expect(rejectionSummary(rows, now)).toEqual({ last_hour: 50, last_hour_exact: true, last_5_min: 50, last_5_min_exact: true, last_5_min_opted_out: 0 });
+  expect(rejectionSummary([...rows, rows[0]], now)).toEqual({ last_hour: 50, last_hour_exact: false, last_5_min: 50, last_5_min_exact: false, last_5_min_opted_out: 0 });
   expect(rejectionSummary([...rows, { created_at: new Date(now - 6 * 60_000) }], now))
-    .toEqual({ last_hour: 50, last_hour_exact: false, last_5_min: 50, last_5_min_exact: true });
+    .toEqual({ last_hour: 50, last_hour_exact: false, last_5_min: 50, last_5_min_exact: true, last_5_min_opted_out: 0 });
   expect(rejectionSummary([], now).last_hour).toBe(0);
+});
+
+test('a dedicated-pool refusal the caller declined to spill is counted apart', () => {
+  const now = Date.parse('2026-10-27T19:35:00Z');
+  const at = (ms: number, pool_fallback?: string | null) => ({ created_at: new Date(now - ms), pool_fallback });
+  const s = rejectionSummary([at(10_000, 'none'), at(20_000, 'any'), at(30_000, null), at(40_000, 'none'), at(6 * 60_000, 'none')], now);
+  expect(s.last_5_min).toBe(4);
+  expect(s.last_5_min_opted_out).toBe(2);
+  expect(s.last_hour).toBe(5);
+});
+
+test('warm spares: off by default, and a fleet short of them is a consider, never a buy', () => {
+  const busy = host(100);
+  const idle = { ...host(0), cpu_allocated: 0 };
+  expect(allocationHeadroom([busy, busy], 0.95, 1, 16384, 4).recommendation.action).toBe('ok');
+  const short = allocationHeadroom([busy, idle], 0.95, 1, 16384, 4, 2);
+  expect(short.warm_spares).toEqual({ want: 2, have: 1 });
+  expect(short.recommendation.action).toBe('consider');
+  expect(allocationHeadroom([busy, idle, idle], 0.95, 1, 16384, 4, 2).recommendation.action).toBe('ok');
+  // An unhealthy idle host is no spare.
+  expect(allocationHeadroom([busy, { ...idle, placement_healthy: false }], 0.95, 1, 16384, 4, 1).warm_spares.have).toBe(0);
 });

@@ -27,6 +27,66 @@ export const VOL_V_DRIVE_LOG = 5;
 /** Hosts from this vol_v on also apply the drive change log to read-only drive views. */
 export const VOL_V_DRIVE_LOG_VIEW = 6;
 /**
+ * Hosts from this vol_v on also append the drive change log from a writable
+ * sub_path mount (policy.driveLog), and strip an entry's commitSubPath before
+ * they look its path up in the writer's commit, whose index is rooted at the
+ * subdir.
+ */
+export const VOL_V_DRIVE_LOG_SUBDIR = 7;
+/**
+ * Hosts from this vol_v on open a volume's node replica (volume.replica.open/
+ * close): one host-mounted filesystem that every node-shared attachment on the
+ * host serves from (vol/nodeShare.ts). Below it a share "node" request runs
+ * private.
+ */
+export const VOL_V_NODE_REPLICA = 8;
+/**
+ * Hosts from this vol_v on run a node replica as a full drive-sync
+ * participant (docs/internal/volume-node-share-plan.md, P2): its host applies
+ * other writers' changes into the replica's host filesystem (volume.logapply
+ * and volume.sync with a replicaId), keeps its change-log cursor across
+ * restarts, and sends the mount generation (a replica's epoch) with each
+ * drive log append. A volume is node-shared on a second host only when every
+ * host with a live replica of it is at this vol_v (vol/nodeReplicas.ts).
+ */
+export const VOL_V_REPLICA_SYNC = 9;
+/**
+ * Hosts from this vol_v on take part in a volume's sequencer stream
+ * (docs/internal/volume-node-share-plan.md, P3; vol/seqStream.ts): a node
+ * replica's host hands the control plane each closed small-file change as it
+ * happens (a long poll the control plane holds on the host's :18048 channel),
+ * and applies the stream the control plane pushes back in seq order, natively
+ * into the replica's host filesystem. A volume streams only when every host
+ * with a live replica of it is at this vol_v and flags.vol_seq_stream is on
+ * for its org; otherwise its replicas stay on the P2 path.
+ */
+export const VOL_V_SEQ_STREAM = 10;
+/**
+ * Hosts from this vol_v on resume a memory image whose node share moved to
+ * another replica of the same volume (docs/internal/volume-node-share-plan.md,
+ * P7; vol/nodeShareMove.ts): the image's share record travels with the S3
+ * stop-snap, a share served here from a different replica of the same volume
+ * at the same path is not a reason to cold-boot, and the guest's relay, whose
+ * session stayed on the old host, is mounted again at once. A sandbox with
+ * node attachments moves (POST /move, the rebalancer, a capacity relocation)
+ * only onto such a host; elsewhere its memory image would be discarded.
+ */
+export const VOL_V_SHARE_MOVE = 11;
+/**
+ * ptxp-v2 P1 (docs/internal/ptxp-v2.md): policy.asyncIndex (a single-writer
+ * mount's commit may arrive with indexPending and no index, reported later
+ * through POST vol/commits/:id/index), the RPO policy (rpoAlertS,
+ * backpressureS, backpressureBytes, reportSave) and the heartbeat's volSave.
+ */
+export const VOL_V_ASYNC_INDEX = 12;
+/**
+ * Hosts from this vol_v on take a volume.logapply that carries its append's
+ * rows (prev, last, entries: vol/driveLog.ts fanOutFresh). A run whose cursor
+ * is at or past prev applies them without reading the log first, and then
+ * reads it as before; any other run reads it first.
+ */
+export const VOL_V_DRIVE_LOG_INLINE = 13;
+/**
  * Most metadata bytes one commit may carry inline (decoded). A map segment is
  * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or
  * three of them (the journal and the data), so this leaves room for those
@@ -108,10 +168,10 @@ export async function insertCommitMeta(tx: any, c: { commitId: string; volumeId:
  * index are scoped to the commit when given, since their S3 home is a commit
  * dir. Null when none is held (flushed, or never inline).
  */
-export async function loadMetaBody(orgId: string, kind: MetaKind, sha: string, commitId?: string | null): Promise<Uint8Array | null> {
+export async function loadMetaBody(orgId: string, kind: MetaKind, sha: string, commitId?: string | null, ex: Pick<typeof db, 'select'> = db): Promise<Uint8Array | null> {
   const where = [eq(volumeCommitMeta.orgId, orgId), eq(volumeCommitMeta.kind, kind), eq(volumeCommitMeta.sha, sha)];
   if (commitId && (kind === 'image' || kind === 'index')) where.push(eq(volumeCommitMeta.commitId, commitId));
-  const [row] = await db.select({ body: volumeCommitMeta.body }).from(volumeCommitMeta).where(and(...where)).limit(1);
+  const [row] = await ex.select({ body: volumeCommitMeta.body }).from(volumeCommitMeta).where(and(...where)).limit(1);
   return row ? new Uint8Array(row.body) : null;
 }
 
@@ -120,9 +180,9 @@ export async function loadMetaBody(orgId: string, kind: MetaKind, sha: string, c
  * first two reads (PUT to S3, then delete the row) would otherwise look like
  * a missing object.
  */
-export async function readWithMetaFallback(s3: VolS3, key: string, orgId: string, kind: MetaKind, sha: string, commitId?: string | null): Promise<Uint8Array | null> {
+export async function readWithMetaFallback(s3: VolS3, key: string, orgId: string, kind: MetaKind, sha: string, commitId?: string | null, ex: Pick<typeof db, 'select'> = db): Promise<Uint8Array | null> {
   return await getObject(s3, key)
-    ?? await loadMetaBody(orgId, kind, sha, commitId)
+    ?? await loadMetaBody(orgId, kind, sha, commitId, ex)
     ?? await getObject(s3, key);
 }
 

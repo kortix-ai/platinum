@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/procspawn"
 )
 
 // DefaultHelper is where the installer puts pt-volfs.
@@ -149,6 +151,14 @@ type Volfs struct {
 	ioErr error
 	ioMu  sync.Mutex
 	done  chan struct{}
+	// stderr keeps the tail of what the helper wrote there, for the error
+	// a dead helper fails its call with.
+	stderr *stderrTail
+	// killed is why the host killed the helper (its context ended, or Kill),
+	// if it did so while the helper still ran.
+	killed   error
+	waitOnce sync.Once
+	waitErr  error
 	// settle: the helper (version < 2) replies before its image writes are
 	// in, so every mutating call ends with a flush, whose final image frame
 	// the host answers only after applying the ones before it.
@@ -223,7 +233,8 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	cmd.Env = []string{}
 	cmd.Dir = "/"
 	cmd.ExtraFiles = []*os.File{theirs}
-	cmd.Stderr = os.Stderr
+	tail := &stderrTail{w: os.Stderr}
+	cmd.Stderr = tail
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setpgid: true}
 	if os.Geteuid() == 0 {
 		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{}}
@@ -240,7 +251,7 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		theirs.Close()
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	if err := procspawn.Start(ctx, cmd); err != nil {
 		mine.Close()
 		theirs.Close()
 		return nil, fmt.Errorf("volfs: start %s: %w", helper, err)
@@ -252,11 +263,12 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		_ = unix.Prlimit(cmd.Process.Pid, unix.RLIMIT_CPU, &unix.Rlimit{Cur: opts.CPUSeconds, Max: opts.CPUSeconds + 1}, nil)
 	}
 	v := &Volfs{cmd: cmd, in: stdin, out: bufio.NewReaderSize(stdout, 256<<10), sock: mine, img: img, done: make(chan struct{}),
-		settle: opts.RW && helperVersion(helper) < helperAcksWrites}
+		stderr: tail, settle: opts.RW && helperVersion(helper) < helperAcksWrites}
 	go v.serveImage()
 	go func() {
 		select {
 		case <-ctx.Done():
+			v.markKilled(context.Cause(ctx))
 			_ = cmd.Process.Kill()
 		case <-v.done:
 		}
@@ -291,6 +303,32 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		return nil, errors.New("volfs: short OPEN reply")
 	}
 	return v, nil
+}
+
+// stderrTail forwards the helper's stderr and keeps its last bytes.
+type stderrTail struct {
+	w   io.Writer
+	mu  sync.Mutex
+	buf []byte
+}
+
+const stderrTailMax = 2048
+
+func (t *stderrTail) Write(p []byte) (int, error) {
+	_, _ = t.w.Write(p)
+	t.mu.Lock()
+	t.buf = append(t.buf, p...)
+	if n := len(t.buf); n > stderrTailMax {
+		t.buf = append(t.buf[:0], t.buf[n-stderrTailMax:]...)
+	}
+	t.mu.Unlock()
+	return len(p), nil
+}
+
+func (t *stderrTail) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(string(t.buf))
 }
 
 // serveImage answers the helper's image frames. The helper parses a
@@ -443,19 +481,90 @@ func (v *Volfs) callLocked(op byte, payload []byte) ([]byte, error) {
 	return body, nil
 }
 
+// deadErr says how the helper ended: the pipe error alone ("broken pipe",
+// EOF) names neither the signal nor what the helper last wrote.
 func (v *Volfs) deadErr(op byte, err error) error {
+	// Killed because its run's context ended: that, not the broken pipe the
+	// kill left, is why the call failed (a merge past its deadline read as
+	// "helper gone: write |1: broken pipe"). The cause stays in the chain.
+	if cause := v.killedBy(); cause != nil && cause != errKilled {
+		return fmt.Errorf("volfs %s: helper stopped by the host: %w (%v)", opNames[op], cause, err)
+	}
+	if why := v.exitReason(); why != "" {
+		err = fmt.Errorf("%s (%w)", why, err)
+	}
 	if ioe := v.getIOErr(); ioe != nil {
 		return fmt.Errorf("volfs %s: helper gone (%v) after image error: %w", opNames[op], err, ioe)
 	}
 	return fmt.Errorf("volfs %s: helper gone: %w", opNames[op], err)
 }
 
+// exitReason reaps the helper (waiting briefly: its pipes close as it exits)
+// and describes its end, or returns "" while it still runs.
+func (v *Volfs) exitReason() string {
+	ch := make(chan error, 1)
+	go func() { ch <- v.wait() }()
+	var werr error
+	select {
+	case werr = <-ch:
+	case <-time.After(2 * time.Second):
+		return ""
+	}
+	why := "exited"
+	if werr != nil {
+		why = werr.Error() // "signal: killed", "exit status 1"
+	}
+	v.ioMu.Lock()
+	killed := v.killed
+	v.ioMu.Unlock()
+	if killed != nil {
+		why += " by the host: " + killed.Error()
+	}
+	if s := v.stderr.String(); s != "" {
+		why += "; stderr: " + strconv.Quote(s)
+	}
+	return why
+}
+
+// wait reaps the helper once; every caller sees the same result.
+func (v *Volfs) wait() error {
+	v.waitOnce.Do(func() { v.waitErr = v.cmd.Wait() })
+	return v.waitErr
+}
+
+// killedBy is why the host killed the helper, or nil if it did not.
+func (v *Volfs) killedBy() error {
+	v.ioMu.Lock()
+	defer v.ioMu.Unlock()
+	return v.killed
+}
+
+// errKilled is the reason a Kill call records.
+var errKilled = errors.New("Kill")
+
+// markKilled records why the host is about to kill the helper, unless it has
+// already exited on its own: a crash the caller then cancels over must still
+// read as the crash.
+func (v *Volfs) markKilled(why error) {
+	var si unix.Siginfo
+	err := unix.Waitid(unix.P_PID, v.cmd.Process.Pid, &si, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil)
+	if err != nil || si.Signo != 0 { // reaped (ECHILD), or a zombie (SIGCHLD)
+		return
+	}
+	v.ioMu.Lock()
+	if v.killed == nil {
+		v.killed = why
+	}
+	v.ioMu.Unlock()
+}
+
 // Kill stops the helper without flushing.
 func (v *Volfs) Kill() {
+	v.markKilled(errKilled)
 	_ = v.cmd.Process.Kill()
 	_ = v.in.Close()
 	_ = v.sock.Close()
-	_ = v.cmd.Wait()
+	_ = v.wait()
 }
 
 // Close flushes (when RW) and stops the helper.
@@ -463,7 +572,7 @@ func (v *Volfs) Close() error {
 	_, err := v.call(opClose, nil)
 	_ = v.in.Close()
 	done := make(chan error, 1)
-	go func() { done <- v.cmd.Wait() }()
+	go func() { done <- v.wait() }()
 	select {
 	case werr := <-done:
 		if err == nil && werr != nil {

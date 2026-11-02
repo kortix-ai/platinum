@@ -244,13 +244,13 @@ func TestVolLogNSRecordsFolderAhead(t *testing.T) {
 	recs := volNSRecords(steps, 1)
 	// Only these records exist: the run was cut off before its records by inode.
 	dir := &volimg.Entry{Path: "w/rw0/d2/d1", Type: volimg.TypeDir, Ino: 4242, Mode: 0o755}
-	volAdoptOps([]volimg.EntryOp{{Path: dir.Path, Entry: dir}}, recs)
+	volAdoptOps([]volimg.EntryOp{{Path: dir.Path, Entry: dir}}, recs, nil)
 	if got := volimg.VidString(dir.Vid); got != writer {
 		t.Fatalf("made folder indexed as %q, want the writer's %q (records %+v)", got, writer, recs)
 	}
 	// A file the guest put there instead is not the writer's folder.
 	f := &volimg.Entry{Path: "w/rw0/d2/d1", Type: volimg.TypeFile, Size: 1}
-	volAdoptOps([]volimg.EntryOp{{Path: f.Path, Entry: f}}, recs)
+	volAdoptOps([]volimg.EntryOp{{Path: f.Path, Entry: f}}, recs, nil)
 	if f.Vid != ([16]byte{}) {
 		t.Fatalf("a file adopted as the writer's folder")
 	}

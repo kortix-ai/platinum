@@ -3,7 +3,7 @@
 // Every lifecycle route in api/sandboxes.ts was written when every sandbox was a
 // microVM, so each one assumes a shell, a filesystem and a vsock agent. A cell
 // offers none of those: it declares exec/pty/files/snapshot false (see
-// runtimes.ts, measured against celld v0.3.0). Without this gate, POST /:id/exec
+// runtimes.ts). Without this gate, POST /:id/exec
 // on a cell would hand a tenant a shell inside a runner whose only product
 // surface is HTTP, and the caller would have no way to learn that the operation
 // was never part of the runtime. (The guest itself does run invm-agent —

@@ -267,10 +267,10 @@ func (a *volLogApplier) stepNS(ctx context.Context, s volLogStep) error {
 			var we *volimg.Entry
 			if src.err != nil {
 				log.Printf("[host-agent] %s: logapply %s: commit %s: %v (left to the merge)", a.sandboxID, a.mountID, e.Commit.CommitID, src.err)
-			} else if x, ok, err := src.idx.Lookup(ctx, e.Path); err == nil && ok {
-				we = x
+			} else {
+				we = volLogWriterEntry(ctx, src.idx, e)
 			}
-			ok := we != nil && volimg.VidString(we.Vid) == e.Vid
+			ok := we != nil
 			if ok && e.Op == "mkdir" {
 				ok = we.Type == volimg.TypeDir
 				dirs[e.Path] = we

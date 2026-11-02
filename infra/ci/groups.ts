@@ -7,7 +7,7 @@
 // 18:32:20 while d1153acd's pipeline, which did deploy, waited behind it in
 // the same `pipeline-refs/heads/main` group. The older run's result was
 // worthless the moment the newer push arrived: the newer pipeline diffs against
-// the last push that actually ran (runs.ts settledPushBase), so it covers the
+// the last push that succeeded (runs.ts settledPushBase), so it covers the
 // older commit's workflows too.
 //
 // So, in a group:

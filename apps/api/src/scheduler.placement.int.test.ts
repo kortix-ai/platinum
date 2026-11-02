@@ -31,7 +31,7 @@ const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
 test('scheduler candidate gate keeps every load-bearing exclusion', () => {
   const need: [RegExp, string][] = [
     [/state = 'ready'/, 'only place on ready hosts'],
-    [/\(ram_total_mb \* \$\{ramAllocRatio\(\)\}(::float8)? - ram_allocated_mb\)\s*>=/, 'RAM reserve via ram_alloc_ratio (new placement only)'],
+    [/\(ram_total_mb \* \$\{ramAllocRatioSql\(\)\} - ram_allocated_mb\)\s*>=/, 'RAM reserve via ram_alloc_ratio, per host pool (new placement only)'],
     [/\(disk_total_gb - disk_allocated_gb\)\s*>=/, 'strict free-disk gate'],
     [/extract\(epoch from now\(\) - last_heartbeat\) < 30/, 'fresh-heartbeat (30s) gate'],
     [/COALESCE\(\(metadata->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],
@@ -43,7 +43,9 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
     // hand replica below, which deliberately has no second copy to drift.
     [/COALESCE\(\(metadata->>'mem_used_pct'\)::float, 0\)\s*</, 'fail-OPEN mem_used_pct saturation gate'],
     [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
-    [/cpu_total \* \$\{cpuAllocRatio\(\)\} - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
+    // ::float8: an untyped bind of a fractional ratio (1.3) is inferred as the
+    // integer column's type and 500s every create (cpuAllocRatio.float8.test.ts).
+    [/cpu_total \* \$\{cpuAllocRatio\(\)\}::float8 - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
     // Match the CALL, not its argument text. Pinning `diskOverProvisionGate()`
     // with empty parens broke the moment the incoming sandbox started being
     // sized instead of charged a flat constant — the guard was still wired in.

@@ -1,0 +1,9 @@
+[Unit]
+Description=giga Load Lab nightly battery at 02:30 UTC
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 UTC
+Persistent=false
+
+[Install]
+WantedBy=timers.target

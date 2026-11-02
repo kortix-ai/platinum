@@ -1,0 +1,27 @@
+{
+  "command": [
+    "docker",
+    "run",
+    "--rm",
+    "--network",
+    "pt-pfk2-net",
+    "--cpus",
+    "1",
+    "--memory",
+    "1g",
+    "-v",
+    "/Users/vukasinkubet/dev:/Users/vukasinkubet/dev:ro",
+    "-v",
+    "/tmp/pt-purge-fk-20261024-v2:/proof",
+    "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+    "bun",
+    "/proof/harness.mjs",
+    "epoch",
+    "AA1"
+  ],
+  "started": 1792799905.152292,
+  "completed": 1792799931.3344672,
+  "exit": 1,
+  "stdout": "",
+  "stderr": " 5 | const mk = (db, max = 4) => postgres(url + db, { max, prepare: false, onnotice: () => {}, connection: { application_name: \"pfk-owned-producer\" } });\n 6 | const admin = mk(\"postgres\", 1);\n 7 | const mode = process.argv[2];\n 8 | const assert = (v, msg) => {\n 9 |   if (!v)\n10 |     throw Error(msg);\n               ^\nerror: dispatch deadline failure\n      at assert (/proof/harness.mjs:10:11)\n      at /proof/harness.mjs:185:7\n\nBun v1.4.2 (Linux arm64)\n"
+}

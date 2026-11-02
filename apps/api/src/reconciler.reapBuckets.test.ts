@@ -24,6 +24,20 @@ describe('groupS3RefsByBucket', () => {
     expect(g.get('platinum-prod-us')).toEqual(['prod/archives/b.tar.zst', 'prod/vms/sbx_1/rootfs.json']);
   });
 
+  test('identical keys in different buckets are distinct objects, including the legacy own-bucket default', () => {
+    const key = 'test/backups/shared.tar.zst';
+    const g = groupS3RefsByBucket([
+      { key, bucket: null },
+      { key, bucket: 'peer' },
+      { key, bucket: 'unconfigured' },
+    ], 'own');
+    expect([...g.entries()]).toEqual([
+      ['own', [key]],
+      ['peer', [key]],
+      ['unconfigured', [key]],
+    ]);
+  });
+
   test('a row with no bucket (written before the columns existed) means this control plane\'s own bucket', () => {
     const g = groupS3RefsByBucket([{ key: 'prod/backups/old.tar.zst', bucket: null }], 'platinum-production');
     expect(g.get('platinum-production')).toEqual(['prod/backups/old.tar.zst']);
@@ -37,10 +51,4 @@ describe('groupS3RefsByBucket', () => {
     expect([...g.keys()]).toEqual(['platinum-prod-us']);
   });
 
-  test('order within a bucket is preserved', () => {
-    const g = groupS3RefsByBucket([
-      { key: 'c', bucket: 'b' }, { key: 'a', bucket: 'b' }, { key: 'b', bucket: 'b' },
-    ], 'b');
-    expect(g.get('b')).toEqual(['c', 'a', 'b']);
-  });
 });

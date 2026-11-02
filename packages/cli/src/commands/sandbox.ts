@@ -1,6 +1,6 @@
 import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, type Column } from '../output';
@@ -61,9 +61,19 @@ const isDoomed = (s: string) => s === 'deleted' || /fail|error/i.test(String(s |
 
 // Poll a sandbox until it reaches `state` (or a terminal-failure state), or the
 // deadline elapses. The killer feature for a sandbox CLI.
-async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number): Promise<any> {
+//
+// The first look is immediate and the next ones come quickly, backing off to
+// 1.5 s: a create or resume lands in ~0.2-0.6 s, and a fixed 1.5 s step answered
+// every wait ~0.75 s late on average (prod 2026-10-31: running 0.49 s after the
+// create, seen by the CLI at 1.83 s).
+export const WAIT_POLL_START_MS = 150;
+export const WAIT_POLL_MAX_MS = 1500;
+export const nextWaitPoll = (ms: number) => Math.min(WAIT_POLL_MAX_MS, Math.round(ms * 1.6));
+export async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number,
+  sleep: (ms: number) => Promise<unknown> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<any> {
   const deadline = Date.now() + timeoutMs;
   const sp = spinner(`waiting for ${id} → ${state}`);
+  let step = WAIT_POLL_START_MS;
   try {
     for (;;) {
       const sb = await ctx.client.get(`/v1/sandboxes/${id}`);
@@ -71,9 +81,18 @@ async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number): 
       if (isDoomed(sb.state)) throw new CliError(`sandbox ${id} → ${sb.state}${sb.errorMessage ? `: ${sb.errorMessage}` : ''} (waiting for ${state})`, 'check `pt sandbox get` — the host may be unhealthy');
       if (Date.now() > deadline) throw new CliError(`timed out waiting for ${id} → ${state} (last: ${sb.state})`, 'raise --timeout, or check `pt sandbox get`');
       sp.update(`waiting for ${id} → ${state}  (now ${sb.state})`);
-      await new Promise((r) => setTimeout(r, 1500));
+      await sleep(step);
+      step = nextWaitPoll(step);
     }
   } finally { sp.stop(); }
+}
+
+// `create` waits on the server (the same event-driven wait the SDK uses), not by
+// polling: the reply comes the moment the sandbox is running. A wait that runs
+// out answers with the sandbox still starting, and waitFor takes over.
+export function createWaitQuery(args: { 'no-wait'?: unknown; timeout?: unknown }): Record<string, string | number> | undefined {
+  if (noWait(args as any)) return undefined;
+  return { wait_for_state: 'running', wait_timeout_ms: Math.min(Number(args.timeout || 120) * 1000, 180_000) };
 }
 
 const list = defineCommand({
@@ -97,18 +116,20 @@ const list = defineCommand({
     if (args.roots) q.parent_id = 'none';
     else if (args.parent) q.parent_id = args.parent;
     const r = await ctx.client.get('/v1/sandboxes', q);
-    render(r.rows ?? r, ctx.output, COLS);
+    renderSandboxes(ctx, r.rows ?? r);
   }),
 });
 
 // The tree view. Separate from `list --parent` because this goes through the
 // server's /children route, which 404s on a sandbox you don't own instead of
 // returning an empty list — so a wrong id reads as "not yours", not "no kids".
+// A child is a sandbox created with parent_id. A fork is not a child: it names
+// its source in forked_from_id instead.
 const children = defineCommand({
-  meta: { name: 'children', description: 'List the child sandboxes of a sandbox.' },
+  meta: { name: 'children', description: 'List the child sandboxes (created with parent_id) of a sandbox. Forks are not children; they carry forked_from_id.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Parent sandbox id' } },
   run: handler(async (ctx, args) => {
-    render(await ctx.client.get(`/v1/sandboxes/${args.id}/children`), ctx.output, COLS);
+    renderSandboxes(ctx, await ctx.client.get(`/v1/sandboxes/${args.id}/children`));
   }),
 });
 
@@ -125,6 +146,7 @@ export function publicSandbox(s: any): Record<string, unknown> {
     template: pick('templateName', 'template_name'),
     template_id: pick('templateId', 'template_id'),
     region: pick('region'),
+    runtime: pick('runtime'),
     cpu: pick('cpu'),
     ram_mb: pick('ramMb', 'ram_mb'),
     disk_gb: pick('diskGb', 'disk_gb'),
@@ -151,7 +173,18 @@ export function publicSandbox(s: any): Record<string, unknown> {
   const mounts = pick('volume_mounts', 'volumeMounts');
   if (mounts) out.volume_mounts = mounts;
   if (s?.recoverable) out.recoverable = true;
+  // Whether the latest stop saved memory: false = the next start cold-boots and every
+  // process is gone. Only once a stop reported it, so a running sandbox's view is unchanged.
+  const memorySaved = pick('memory_saved', 'memorySaved');
+  if (typeof memorySaved === 'boolean') out.memory_saved = memorySaved;
   return out;
+}
+
+/** Sandbox rows as a table, or, for -o json/yaml, the same user-facing view
+ *  (and snake_case field names) that `get` prints. */
+function renderSandboxes(ctx: Ctx, rows: unknown): void {
+  if ((ctx.output !== 'json' && ctx.output !== 'yaml') || !Array.isArray(rows)) return render(rows, ctx.output, COLS);
+  render(rows.map(publicSandbox), ctx.output);
 }
 
 const get = defineCommand({
@@ -183,6 +216,8 @@ const create = defineCommand({
     volume: { type: 'string', alias: 'v', description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
+    'residential-proxy': { type: 'string', description: "Exit through a residential IP: 'on', or a country code (us, de, ...) for the exit country" },
+    'residential-bypass': { type: 'string', description: 'With --residential-proxy: comma-separated hosts dialed directly (package registries already are)' },
   },
   run: handler(async (ctx, args) => {
     // Resolve the template. No --template? Pick a real ready one from the org
@@ -224,10 +259,12 @@ const create = defineCommand({
     if (secrets.length) body.secrets = secrets;
     const volumes = volumeFlagsToMap(repeated(args.volume));
     if (volumes) body.volumes = volumes;
+    const residential = residentialFlag(args);
+    if (residential !== undefined) body.network = { residential_proxy: residential };
     const sp = spinner('creating sandbox');
     let sb;
     try {
-      sb = await ctx.client.post('/v1/sandboxes', body);
+      sb = await ctx.client.post('/v1/sandboxes', body, createWaitQuery(args));
     } catch (e: any) {
       sp.stop();
       // If the template was the problem, show what actually exists in this org.
@@ -473,17 +510,29 @@ const cp = defineCommand({
     if (s && d) throw new CliError('both paths are remote', 'one side must be local');
     if (!s && !d) throw new CliError('neither path is remote', 'use id:/path for the sandbox side');
     if (d) { // upload local → sandbox
-      const [, rawId, path] = d;
+      const [, rawId, target] = d;
       const id = resourceIdSegment(rawId, 'sandbox id');
       const bytes = new Uint8Array(readFileSync(src));
-      await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      // Like cp(1): a target that names a directory (a trailing slash, or an
+      // existing directory the API refuses to overwrite) receives the file
+      // under its own name.
+      const into = (dir: string) => posix.join(dir, basename(src));
+      let path = target.endsWith('/') ? into(target) : target;
+      try {
+        await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      } catch (e) {
+        if (!(e instanceof ApiError && e.code === 'not_a_file') || path !== target) throw e;
+        path = into(target);
+        await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      }
       note(ctx, paint.green('✓') + ` ${src} → ${id}:${path} (${bytes.byteLength} B)`);
     } else { // download sandbox → local
       const [, rawId, path] = s!;
       const id = resourceIdSegment(rawId, 'sandbox id');
       const buf = await ctx.client.getBuffer(`/v1/sandboxes/${id}/files`, { path });
       let out = dst;
-      try { if (statSync(dst).isDirectory()) out = join(dst, basename(path)); } catch {}
+      if (/[\\/]$/.test(dst)) out = join(dst, posix.basename(path));
+      else try { if (statSync(dst).isDirectory()) out = join(dst, posix.basename(path)); } catch {}
       writeFileSync(out, buf);
       note(ctx, paint.green('✓') + ` ${id}:${path} → ${out} (${buf.byteLength} B)`);
     }
@@ -549,7 +598,7 @@ const fsRm = defineCommand({
   }),
 });
 const fsMkdir = defineCommand({
-  meta: { name: 'mkdir', description: 'Create a directory (-p) in a sandbox.' },
+  meta: { name: 'mkdir', description: 'Create a directory in a sandbox, with any missing parents.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
     await ctx.client.post(`/v1/sandboxes/${args.id}/files/mkdir`, {}, { path: args.path });
@@ -658,11 +707,11 @@ const fsCmd = defineCommand({
 
 // ── snapshot / fork / clone ────────────────────────────────────────────────
 const snapshot = defineCommand({
-  meta: { name: 'snapshot', description: 'Snapshot a running sandbox (disk + memory).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Snapshot name' } },
+  meta: { name: 'snapshot', description: 'Snapshot a running sandbox\'s disk (memory and processes are not captured).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
     const sp = spinner('snapshotting');
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/snapshot`, args.name ? { name: args.name } : {}).finally(() => sp.stop());
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/snapshot`, {}).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` snapshot ${r.snapshot_id || r.id || ''}`);
     render(r, ctx.output);
   }),
@@ -740,10 +789,18 @@ const fork = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Name for the fork' } },
   run: handler(async (ctx, args) => {
     const sp = spinner('forking');
-    const body: Record<string, unknown> = {};
-    if (args.name) body.name = args.name;
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/fork`, body).finally(() => sp.stop());
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/fork`, {}).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` forked → ${r.id || ''} ${r.state ? stateColor(r.state) : ''}`);
+    // The fork endpoint takes no body, so the name is set on the new sandbox
+    // afterwards. A failure here leaves the fork in place, unnamed.
+    if (args.name && r.id) {
+      try {
+        const named = await ctx.client.patch(`/v1/sandboxes/${resourceIdSegment(String(r.id), 'sandbox id')}`, { name: String(args.name) });
+        r.name = named?.name ?? String(args.name);
+      } catch (e: any) {
+        throw new CliError(`forked ${r.id} but could not name it: ${e?.message ?? e}`, `pt sandbox rename ${r.id} <name>`);
+      }
+    }
     render(r, ctx.output);
   }),
 });
@@ -829,6 +886,20 @@ const egressClear = defineCommand({
   }),
 });
 
+// --residential-proxy on|<country> [--residential-bypass a,b] → the API's
+// `residential_proxy` value. 'off' sends false; absent sends nothing.
+function residentialFlag(args: Record<string, unknown>): boolean | { country?: string; bypass?: string[] } | undefined {
+  const v = args['residential-proxy'] === undefined ? undefined : String(args['residential-proxy']).trim().toLowerCase();
+  const bypass = args['residential-bypass'] ? String(args['residential-bypass']).split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  if (v === undefined) {
+    if (bypass) throw new CliError('--residential-bypass needs --residential-proxy', 'add --residential-proxy on (or a country code)');
+    return undefined;
+  }
+  if (v === 'off' || v === 'false') return false;
+  const country = v === 'on' || v === 'true' || v === '' ? undefined : v;
+  return country || bypass ? { ...(country ? { country } : {}), ...(bypass ? { bypass } : {}) } : true;
+}
+
 // POST /:id/network — the full policy surface: allow/deny lists that accept
 // hostnames as well as addresses, plus per-host header transforms.
 //
@@ -844,6 +915,8 @@ const network = defineCommand({
     'no-internet': { type: 'boolean', description: 'Block all outbound (same as --deny-out all)' },
     header: { type: 'string', description: "Repeatable 'host:Name:Value' — inject a header on requests to host" },
     show: { type: 'boolean', description: 'Print the policy in force and exit' },
+    'residential-proxy': { type: 'string', description: "Exit through a residential IP: 'on', or a country code (us, de, ...) for the exit country" },
+    'residential-bypass': { type: 'string', description: 'With --residential-proxy: comma-separated hosts dialed directly (package registries already are)' },
   },
   run: handler(async (ctx, args) => {
     if (args.show) {
@@ -876,6 +949,8 @@ const network = defineCommand({
     if (denyOut) body.deny_out = denyOut;
     if (Object.keys(rules).length) body.rules = rules;
     if (args['no-internet']) body.allow_internet_access = false;
+    const residential = residentialFlag(args);
+    if (residential !== undefined) body.residential_proxy = residential;
     render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
   }),
 });
@@ -959,16 +1034,27 @@ const ssh = defineCommand({
   }),
 });
 
+/** The terminal WebSocket URL for a sandbox. A WebSocket cannot be proxied
+ *  between control planes, so it opens at the origin that OWNS the sandbox
+ *  (its region's control plane, `api_url` on the sandbox object); on a
+ *  single-region deployment that is the same origin.
+ *
+ *  `api_url` is server-supplied and the socket carries the org bearer, so it
+ *  goes through the SDK's pin rule (forOrigin → sdk-ts src/origin.ts) instead
+ *  of being taken verbatim (security review 2026-10-22: a CP without
+ *  PT_PUBLIC_API_URL advertises https://api.platinum.dev, which sent a local
+ *  CLI's token to production). A refused origin stays on the configured API. */
+export function terminalWsUrl(ctx: Pick<Ctx, 'apiUrl' | 'token'>, id: string, sb: any): string {
+  const origin = sdk(ctx as Ctx).forOrigin(typeof sb?.api_url === 'string' ? sb.api_url : null).apiUrl;
+  return origin.replace(/\/+$/, '').replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
+}
+
 /** Attach this terminal to a running sandbox's PTY until the shell exits.
  *  `beforeExit` runs after the terminal is restored and before the process
  *  exits (pt shell uses it to commit and clean up). */
 async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> {
   const { default: WebSocket } = await import('ws');
-  // A WebSocket cannot be proxied between control planes, so open it at the
-  // origin that OWNS the sandbox (its region's control plane, `api_url` on the
-  // sandbox object). On a single-region deployment that is the same origin.
-  const origin = typeof sb?.api_url === 'string' && sb.api_url ? sb.api_url : ctx.apiUrl;
-  const wsUrl = origin.replace(/\/+$/, '').replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
+  const wsUrl = terminalWsUrl(ctx, id, sb);
   const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });
 
   const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
@@ -1049,7 +1135,7 @@ export const shellCommand = defineCommand({
       template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
     }
     const volumes = volumeFlagsToMap(repeated(args.volume), '/mnt');
-    const body: Record<string, unknown> = { template, type: 'ephemeral' };
+    const body: Record<string, unknown> = { template };
     if (volumes) body.volumes = volumes;
     if (args.region || ctx.region) body.region = args.region || ctx.region;
     const waitMs = Number(args.timeout || 120) * 1000;

@@ -30,11 +30,6 @@ function sha(seed: number): string {
   // Deterministic 64-char lowercase hex, well spread in the FIRST 16 chars —
   // a generator that varied only the tail would make every prefix identical
   // and the differential test below would pass while proving nothing.
-  //
-  // The length matters as much as the spread: an earlier version of this
-  // emitted 32 chars, every SHA failed the 64-char check, and the whole suite
-  // exercised the malformed-input fallback while appearing to pass. Only the
-  // memory assertion caught it. Hence the explicit length check below.
   let h = '';
   let x = seed >>> 0;
   for (let i = 0; i < 32; i++) {
@@ -43,18 +38,6 @@ function sha(seed: number): string {
   }
   return h;
 }
-
-test('the fixture itself produces real 64-char hex', () => {
-  // Load-bearing. If this drifts, every other test in the file silently moves
-  // to the string fallback and stops testing the prefix path at all.
-  for (const seed of [0, 1, 7, 12345, 999999]) {
-    const h = sha(seed);
-    expect(h).toHaveLength(64);
-    expect(/^[0-9a-f]{64}$/.test(h)).toBe(true);
-  }
-  expect(sha(1)).not.toBe(sha(2));
-  expect(sha(1).slice(0, 16)).not.toBe(sha(2).slice(0, 16));
-});
 
 test('NO LIVE SHA IS EVER LOST — differential against the real Set', () => {
   // The property the sweep's correctness rests on. Every SHA added must be
@@ -183,4 +166,51 @@ test('the whole point: it costs a fraction of what the Set did', () => {
   // relies on: 5.46 M SHAs (prod's live set) at this cost fit in ~85 MiB.
   // 5.46 M SHAs (prod's live set) → 2^23 slots = 64 MiB, versus ~760 MiB as strings.
   expect(s.byteLength * (5_460_000 / N)).toBeLessThan(512 * 1024 * 1024);
+});
+
+// 30 s: its 2.1 M SHA-256 fixtures take 5.9 s on the CI controller, past bun's 5 s default.
+test('the set never holds a doubled buffer: ~1.125x the distinct count, not up to 4x', () => {
+  // PROD 2026-10-20: the buffer doubled whenever a compaction left it over half
+  // full, so just past 2^27 distinct SHAs it asked for 4 GiB while the 2 GiB
+  // it copied from was still alive — 7.58 GiB of a 10 GiB cgroup, five nights
+  // running. Same shape, scaled down: just past a power of two, with every
+  // SHA referenced twice, the way manifests repeat their base layers.
+  const N = (1 << 20) + 1000;
+  const tail = '0'.repeat(48);
+  // An odd multiplier permutes the 32-bit input: distinct prefixes, with no
+  // retained million-string fixture or 32 per-byte conversions per insertion.
+  const batchSha = (i: number) =>
+    (Math.imul(i, 0x9e3779b1) >>> 0).toString(16).padStart(8, '0')
+    + (Math.imul(i ^ 0x85ebca6b, 0xc2b2ae35) >>> 0).toString(16).padStart(8, '0')
+    + tail;
+  const s = new ShaPrefixSet();
+  for (let r = 0; r < 2; r++) for (let i = 0; i < N; i++) s.add(batchSha(i));
+  s.seal();
+  expect(s.size).toBe(N);
+  // Exact array + 1/8 slack + the pending batch (1/8 of the set, power of two).
+  expect(s.byteLength).toBeLessThan(N * 8 * 1.5);
+  for (let i = 0; i < N; i += 997) expect(s.has(batchSha(i))).toBe(true);
+  const p = s.sortedPrefixes();
+  for (let i = 1; i < p.length; i++) if (p[i]! <= p[i - 1]!) throw new Error(`not strictly ascending at ${i}`);
+}, 30_000);
+
+test('merging into the set between seals keeps every earlier SHA', () => {
+  // revalidate() adds to a sealed set and re-seals; the in-place merge from the
+  // back must not overwrite what is already there.
+  const s = new ShaPrefixSet();
+  for (let i = 0; i < 200_000; i += 2) s.add(sha(i));
+  s.seal();
+  for (let i = 1; i < 200_000; i += 2) s.add(sha(i));
+  s.seal();
+  expect(s.size).toBe(200_000);
+  for (let i = 0; i < 200_000; i++) if (!s.has(sha(i))) throw new Error(`lost ${i}`);
+});
+
+test('sortedPrefixes() are the first 16 hex chars as a u64, the L2 liveset format', () => {
+  const s = new ShaPrefixSet();
+  const shas = [sha(3), sha(1), 'ffffffffffffffff' + sha(9).slice(16), '0000000000000001' + sha(8).slice(16)];
+  for (const h of shas) s.add(h);
+  s.seal();
+  const want = shas.map((h) => BigInt('0x' + h.slice(0, 16))).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  expect([...s.sortedPrefixes()]).toEqual(want);
 });

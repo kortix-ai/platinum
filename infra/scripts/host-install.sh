@@ -76,7 +76,7 @@ KREL="$(uname -r)"
 # the CH fork) fails "could not find netavark" and the build can't fetch crates.
 # List them explicitly so the CH build works on a truly fresh host.
 apt-get install -y -q --no-install-recommends \
-  golang-1.22 nftables qemu-utils podman netavark aardvark-dns zstd squashfs-tools \
+  golang-1.22 nftables qemu-utils podman netavark aardvark-dns uidmap zstd squashfs-tools \
   "linux-modules-$KREL" "linux-modules-extra-$KREL" \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
   build-essential ca-certificates curl unzip 2>&1 | tail -3
@@ -127,6 +127,18 @@ cat > /etc/containers/containers.conf.d/00-platinum-tmpdir.conf <<'TMPEOF'
 image_copy_tmp_dir = "/var/platinum/data/podman-tmp"
 TMPEOF
 chmod 0644 /etc/containers/storage.conf /etc/containers/containers.conf.d/00-platinum-tmpdir.conf
+
+# root's subordinate ids for template builds whose package-install chroot runs
+# in a user namespace (PT_BUILD_USERNS=1). Inert until that flag is set.
+bash "$REPO_DIR/infra/scripts/ensure-build-userns.sh"
+
+# ── BEGIN build-rootless (PT_BUILD_ROOTLESS pt-builder user + store) ─────────
+# The unprivileged user, subordinate range and data-volume image store that a
+# PT_BUILD_ROOTLESS=1 template build runs `podman build` as. Inert until the
+# flag is set; a flag-on build refuses a host where this did not finish.
+bash "$REPO_DIR/infra/scripts/ensure-build-rootless.sh" \
+  || echo "WARN: rootless build provisioning failed; PT_BUILD_ROOTLESS=1 builds will refuse on this host" >&2
+# ── END build-rootless ───────────────────────────────────────────────────────
 
 log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix)"
 # We run OUR fork, NOT upstream: it carries the net.rs RX-stall fix (load-bearing
@@ -287,6 +299,24 @@ fi
 # that blames the agent version. Existing hosts are migrated by hand, after
 # reading their audit counters — see OPS.md 6b.
 #
+# OPERATOR HARDENING SURVIVES A REINSTALL. host.env and edge-proxy.env are
+# rewritten from scratch below, so a reinstalled prod host came back with
+# Cloud Hypervisor unconfined, no per-sandbox limits and its edge open to every
+# peer, without a word. Each key keeps the host's current value, else takes this
+# installer's environment (how a new host starts hardened); unset in both = off.
+carry_keys() {  # $1=file $2..=keys → KEY=value lines, one line per value
+  _f=$1; shift
+  for _k in "$@"; do
+    _v=""
+    if [ -r "$_f" ]; then _v=$(sed -n "s/^$_k=//p" "$_f" | tail -1); fi
+    if [ -z "$_v" ]; then _v=$(printenv "$_k" || true); fi
+    _v=$(printf %s "$_v" | tr -d '\r\n')
+    if [ -n "$_v" ]; then printf '%s=%s\n' "$_k" "$_v"; fi
+  done
+}
+HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS)
+EDGE_CARRY=$(carry_keys /etc/platinum/edge-proxy.env EDGE_PEER_GATE EDGE_TRUSTED_PEERS)
+
 # Kept OUT of the heredoc body: every host.env in the fleet is comment-free, and
 # this file is a systemd EnvironmentFile that gates host boot.
 cat > /etc/platinum/host.env <<HOSTENV
@@ -300,6 +330,7 @@ PROVIDER_REGION=$PROVIDER_REGION
 PROVIDER_ID=$PROVIDER_ID
 PT_L2_ISOLATION=enforce
 HOSTENV
+[ -z "$HOST_CARRY" ] || printf '%s\n' "$HOST_CARRY" >> /etc/platinum/host.env
 
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
@@ -349,10 +380,13 @@ chmod 0600 /etc/platinum/host.env
 # 255'd on publickey, fleet dropped to one host). ONE shared cluster keypair (the
 # private key passed as PT_MIGRATE_SSH_KEY, base64 to survive newlines) is the
 # whole-fleet migration identity; its public half goes in authorized_keys behind a
-# forced command that permits ONLY `rsync --server` (restrict blocks pty/forwarding),
-# so a leaked key can rsync sandbox bytes but never get a shell. No-op if unset
-# (single-box installs never migrate) — but a multi-host fleet MUST pass it or
-# cold-migration/drain silently can't work.
+# forced command (apply-migrate-rsync-guard.sh) that permits ONLY the `rsync
+# --version` probe and a receiver-side `rsync --server … . <dir under the sandbox
+# data root>` — restrict blocks pty/forwarding, and the guard confines the command
+# so a leaked key can move sandbox bytes but can neither get a shell NOR read/write
+# arbitrary root files on a peer. No-op if unset (single-box installs never
+# migrate) — but a multi-host fleet MUST pass it or cold-migration/drain silently
+# can't work.
 if [ -n "${PT_MIGRATE_SSH_KEY_B64:-}${PT_MIGRATE_SSH_KEY:-}" ]; then
   log "5b/7 host↔host migration SSH key (root rsync identity + rsync-only authorized_keys)"
   install -d -m 0700 -o root -g root /root/.ssh
@@ -364,17 +398,21 @@ if [ -n "${PT_MIGRATE_SSH_KEY_B64:-}${PT_MIGRATE_SSH_KEY:-}" ]; then
     umask 077
     printf '%s\n' "$MIG_KEY" > /root/.ssh/id_ed25519
     chmod 0600 /root/.ssh/id_ed25519; chown root:root /root/.ssh/id_ed25519
-    # Public half in authorized_keys (idempotent — drop any prior pt-host-migrate).
-    # Derive it from the private key so the caller only has to pass ONE secret.
+    # Public half in authorized_keys. Derive it from the private key so the
+    # caller only has to pass ONE secret.
     MIG_PUB=$(ssh-keygen -y -f /root/.ssh/id_ed25519 2>/dev/null | awk '{print $1" "$2}')
     if [ -n "$MIG_PUB" ]; then
-      touch /root/.ssh/authorized_keys
-      grep -vF 'pt-host-migrate' /root/.ssh/authorized_keys > /root/.ssh/ak.tmp || true
-      # Forced command: exec ONLY when the client's command is rsync; else refuse.
-      printf 'command="if [ \\"${SSH_ORIGINAL_COMMAND%%%% *}\\" = rsync ]; then exec $SSH_ORIGINAL_COMMAND; else echo pt-host-migrate: rsync only; exit 1; fi",restrict %s pt-host-migrate\n' "$MIG_PUB" >> /root/.ssh/ak.tmp
-      mv /root/.ssh/ak.tmp /root/.ssh/authorized_keys
-      chmod 0600 /root/.ssh/authorized_keys; chown root:root /root/.ssh/authorized_keys
-      echo "  ✓ migration key installed (id_ed25519 + rsync-only authorized_keys entry)"
+      # Install the CONFINED forced command (apply-migrate-rsync-guard.sh ships
+      # the one source of truth for it). The old inline forced command only
+      # checked that the first whitespace token was `rsync` and then
+      # `exec $SSH_ORIGINAL_COMMAND` verbatim — which accepts `rsync --server
+      # --sender … . /etc/shadow` and `rsync --server … . /etc/`, i.e. arbitrary
+      # root file read/write on every peer over the shared key. The guard permits
+      # only the probe and a receiver-side `rsync --server … . <dir under the
+      # data root>`. restrict stays; the guard confines the command itself.
+      bash "$REPO_DIR/infra/scripts/apply-migrate-rsync-guard.sh" "$MIG_PUB" \
+        && echo "  ✓ migration key installed (id_ed25519 + confined rsync-only authorized_keys entry)" \
+        || echo "  [!] migration key written but the rsync guard failed to install — inbound migration rsync may be refused"
     else
       echo "  [!] could not derive public key from PT_MIGRATE_SSH_KEY — inbound migration rsync will fail"
     fi
@@ -402,6 +440,12 @@ log "6/7 edge-proxy (Bun) on :80 — REQUIRED for sandbox preview/agent traffic"
 : "${PT_EDGE_HMAC_SECRET:?edge-proxy needs PT_EDGE_HMAC_SECRET (MUST equal the CP's EDGE_HMAC_SECRET, else every signed CP hint is rejected -> 502)}"
 : "${PT_DATABASE_URL:?edge-proxy needs PT_DATABASE_URL (Platinum DB — the edge's sandbox->internal_ip resolve)}"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
+# ── BEGIN ch-uid (PT_CH_UID dedicated Cloud Hypervisor user) ──────────────────
+# Self-contained block (another change edits nearby). The 'platinum' user/group
+# exists by now; create the unprivileged VMM user so a host whose host.env carries
+# PT_CH_UID has the account it names. Harmless (unused) when PT_CH_UID is unset.
+bash "$REPO_DIR/infra/scripts/ensure-ch-vmm-user.sh" || echo "[!] ch-vmm user setup failed (PT_CH_UID launches would refuse readiness)"
+# ── END ch-uid ───────────────────────────────────────────────────────────────
 # Host CPUs are not uniformly AVX2-capable. Install Bun's x64 baseline build so
 # the edge proxy cannot crash with SIGILL after an otherwise healthy host roll.
 "$REPO_DIR/infra/scripts/install-host-bun.sh" \
@@ -415,6 +459,7 @@ DATABASE_URL=$PT_DATABASE_URL
 EDGE_HMAC_SECRET=$PT_EDGE_HMAC_SECRET
 EDGE_PORT=80
 EDGEENV
+[ -z "$EDGE_CARRY" ] || printf '%s\n' "$EDGE_CARRY" >> /etc/platinum/edge-proxy.env
 chmod 0600 /etc/platinum/edge-proxy.env
 # CONTROL_PLANE_URL + ADMIN_TOKEN, from host.env — without them the edge cannot auto-resume a stopped sandbox.
 "$REPO_DIR/infra/scripts/render-edge-env.sh" /etc/platinum/host.env /etc/platinum/edge-proxy.env

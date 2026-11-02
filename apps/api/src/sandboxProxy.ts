@@ -40,6 +40,9 @@ import { sandboxes as sandboxesT } from './db/schema';
 import { sql as sqlExpr } from 'drizzle-orm';
 import { connect as bunConnect } from 'bun';
 import { previewRevocationDenial } from './previewRevocation';
+import { extractPreviewToken, verifyPreviewToken } from '../../edge/src/previewToken';
+import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
+import { previewTokenSecret } from './hmac';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
@@ -363,6 +366,17 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
   return row;
 }
 
+/**
+ * A request that says it is a long-lived control connection rather than use
+ * of the sandbox (`x-pt-activity: none`): its upgrade does not reset the idle
+ * clock. It can only make a box sleep sooner, never keep one awake, so it needs
+ * no authority beyond the request's own.
+ */
+export const NOT_ACTIVITY_HEADER = 'x-pt-activity';
+export function isPlumbing(req: Request): boolean {
+  return req.headers.get(NOT_ACTIVITY_HEADER)?.trim().toLowerCase() === 'none';
+}
+
 // last_activity_at is read only by the reconciler's auto-stop timer (minute
 // granularity). Issuing an UPDATE on the hot `sandboxes` table for EVERY
 // proxied request + WS upgrade was real write amplification — an active
@@ -412,6 +426,10 @@ async function buildRouteHint(row: RouteRow): Promise<{ payload: string; sig: st
     id: row.sbxId, internalIp: row.internalIp, ports: row.exposedPorts,
     orgId: row.orgId, state: row.state, deleted: row.deleted, exposures: row.exposures,
     autoResume: row.autoResume,
+    // Issue time (seconds). The host edge refuses a hint older than its
+    // EDGE_HINT_MAX_AGE_MS, which bounds how long a captured hint can be
+    // replayed. An older edge ignores the field; a request is consumed in ms.
+    iat: Math.floor(Date.now() / 1000),
   };
   const payload = btoa(JSON.stringify(j));
   const k = await hintKey();
@@ -494,6 +512,20 @@ const SANDBOX_PROXY_MAX_HEADER_BYTES = parseInt(
  *     and then returns `undefined`. Letting the call site own the upgrade
  *     keeps Bun's server reference (`srv`) out of this module.
  */
+/** 404 with the edge's own verdict for a private port without a valid token; null when allowed. */
+async function privatePortVerdict(req: Request, url: URL, route: RouteRow, port: number): Promise<Response | null> {
+  if (!route.exposedPorts.includes(port)) return notFound('port-not-exposed');
+  const cfg = (route.exposures[String(port)] ?? { public: false }) as { public?: boolean; generation?: number };
+  if (cfg.public) return null;
+  const token = extractPreviewToken(req.headers, url);
+  if (!token) return notFound('token-required');
+  if (!(await verifyPreviewToken(token, previewTokenSecret(), route.sbxId, port, cfg.generation ?? 0))) {
+    await new Promise((r) => setTimeout(r, 50)); // the edge's bad-token delay
+    return notFound('bad-token');
+  }
+  return null;
+}
+
 export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   | { kind: 'response'; response: Response }
   | { kind: 'upgrade'; data: SandboxProxyWSData }
@@ -519,8 +551,23 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
   if (denial) return { kind: 'response', response: denial };
 
-  // WS upgrade is activity — same contract as the HTTP path bump above.
-  touchActivity(route.sbxId);
+  // Judge a private port's token BEFORE the 101. The edge judges it too, but by
+  // then the client is upgraded and only sees close 1011 "upstream error" — a
+  // browser fires onopen then onclose, which reads as a crash, not "unauthorized"
+  // (giga network.edge_websocket, 2026-10-16). Same order and verdicts as the
+  // edge's gatePreviewRequest, same verifier (previewToken.ts).
+  if (!appHost) {
+    const gate = await privatePortVerdict(req, url, route, parsed!.port);
+    if (gate) return { kind: 'response', response: gate };
+  }
+
+  // WS upgrade is activity — same contract as the HTTP path bump above —
+  // except a connection that says it is plumbing (NOT_ACTIVITY_HEADER): the
+  // ptxp link redials its /link, /ports and /mux after every control-plane or
+  // edge restart, and counting those kept every linked box awake through each
+  // deploy (prod 2026-10-28: an idle box's clock reset at 13:08 and 13:33 by
+  // restarts alone). What flows over it is judged on the box (ptxp agent).
+  if (!isPlumbing(req)) touchActivity(route.sbxId);
 
   // Forward only the headers that influence WS routing / negotiation. Stripping
   // by allowlist (vs HOP_BY_HOP denylist used on the HTTP path) keeps the
@@ -529,15 +576,19 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   // pair to skip its own DB lookup. `sec-websocket-key`/`-version` are added
   // by Bun's WebSocket client itself.
   const fwd: Record<string, string> = {};
-  // x-pt-token / x-pt-preview-token are preview credentials the edge's HMAC gate
+  // x-pt-token / x-pt-preview-token (and the Daytona SDKs' x-daytona-preview-token)
+  // are preview credentials the edge's HMAC gate
   // accepts (apps/edge/src/previewToken.ts) for callers that cannot put the
   // token in the URL. They were missing from this allowlist, so a header-borne
   // token authenticated over HTTP but was silently dropped on the WS path and
   // the upgrade 404'd at the edge as `token-required`. Fail-closed, so it was a
   // correctness gap rather than a hole — but it made `?t=` the only carrier that
   // worked for WebSockets, which is precisely the case a browser cannot satisfy.
-  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent', 'x-pt-token', 'x-pt-preview-token']) {
-    const v = req.headers.get(h); if (v) fwd[h] = v;
+  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent', 'x-pt-token', 'x-pt-preview-token', 'x-daytona-preview-token']) {
+    // The platform's own session cookies never leave this hop (platformCookies.ts,
+    // C1 2026-10-22): the browser sends them to every *.platinum.dev preview.
+    const v = h === 'cookie' ? stripPlatformCookies(req.headers.get(h)) : req.headers.get(h);
+    if (v) fwd[h] = v;
   }
   // App routes need an edge-parseable Host (see edgeHostForApp / the HTTP path);
   // the .apps. host would 404 'host-format' at the edge before the hint is read.
@@ -554,7 +605,11 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
 
   // Pre-resolved route hint (same shape the HTTP path uses; host edge
   // verifies sig with shared EDGE_HINT_SECRET).
-  const hint = await buildRouteHint(route);
+  // A plumbing connection never wakes a stopped sandbox: the ptxp link redials
+  // within seconds of its box stopping, and the edge's auto-resume woke the box
+  // the idle timer had just stopped (prod 2026-10-28, 16:10: stopped, then
+  // started again 1 s later with nobody there).
+  const hint = await buildRouteHint(isPlumbing(req) ? { ...route, autoResume: false } : route);
   if (hint) {
     fwd['x-pt-route']     = hint.payload;
     fwd['x-pt-route-sig'] = hint.sig;
@@ -748,7 +803,28 @@ export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sand
   }
 }
 
-export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => () => void): Promise<Response> {
+/** A preview forward slower than this logs where its time went (`[proxy-slow]`). */
+export const PROXY_SLOW_LOG_MS = 1000;
+
+/**
+ * One `[proxy-slow]` line: milliseconds spent in each step before the edge's
+ * response headers, so a stalled preview names its own cause. Prelude steps
+ * hit Postgres (route lookup, revocation check, hint); `connect` is the fresh
+ * TCP dial to the host edge (one per request, Connection: close); `headers` is
+ * the edge and guest answering. Lane 2026-10-29: one 5.2 s preview stall
+ * failed a benchmark load while both hosts and the CP were idle, and nothing
+ * logged which of these it was.
+ */
+export function proxySlowLine(sbxId: string, host: string, marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number }, outcome: string): string {
+  const d = (a?: number, b?: number) => (a !== undefined && b !== undefined ? `${Math.round(b - a)}` : '-');
+  const end = marks.headers ?? performance.now();
+  return `[proxy-slow] ${sbxId} host=${host} route=${d(marks.start, marks.route)}ms denial=${d(marks.route, marks.denial)}ms ` +
+    `hint=${d(marks.denial, marks.hint)}ms connect=${d(marks.dial, marks.connected)}ms headers=${d(marks.connected ?? marks.dial, marks.headers)}ms ` +
+    `total=${Math.round(end - marks.start)}ms ${outcome}`;
+}
+
+export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void): Promise<Response> {
+  const marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number } = { start: performance.now() };
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
   const appHost = matchAppHost(incomingHost);
@@ -762,9 +838,11 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     if (!(e instanceof RouteUnavailableError)) throw e;
     return routeUnavailable(e);
   }
+  marks.route = performance.now();
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  marks.denial = performance.now();
   if (denial) return denial;
   // The route lookups above hit Postgres before we dial. A client that gave
   // up during that window has an ALREADY-aborted signal, and addEventListener
@@ -802,6 +880,16 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     // is allowed. (Today buildRouteHint always overwrites these, but stripping
     // here keeps it safe even if EDGE_HINT_SECRET were ever unset.)
     if (lk === 'x-pt-route' || lk === 'x-pt-route-sig') continue;
+    // The dashboard session is Domain=.platinum.dev, so a signed-in browser sends
+    // it to every preview, and the guest is whoever owns the sandbox: forwarding
+    // it handed any tenant the session of anyone who opened their link (C1,
+    // measured on Dev 2026-10-22). Ours are dropped here AND at the host edge
+    // (platformCookies.ts); the app's own cookies pass byte-for-byte.
+    if (lk === 'cookie') {
+      const kept = stripPlatformCookies(v);
+      if (kept !== null) fwdHeaders.set(k, kept);
+      continue;
+    }
     fwdHeaders.set(k, v);
   }
   // App routes: present an edge-parseable Host (sandbox-preview shape) so the
@@ -822,6 +910,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   // Pre-resolved route hint so the host edge can skip its own Postgres lookup
   // (the CP's Postgres is bound to localhost, not reachable from sandbox hosts).
   const hint = await buildRouteHint(route);
+  marks.hint = performance.now();
   if (hint) {
     fwdHeaders.set('x-pt-route', hint.payload);
     fwdHeaders.set('x-pt-route-sig', hint.sig);
@@ -892,8 +981,10 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       status: 503, headers: { 'retry-after': '1', 'content-type': 'text/plain; charset=utf-8' },
     });
   }
+  const timing: { connectedAt?: number } = {};
+  marks.dial = performance.now();
   try {
-    return await forwardOverTcp({
+    const res = await forwardOverTcp({
       hostname: route.publicIp!,
       port: EDGE_PORT,
       onServed: () => reservation.served(),
@@ -905,8 +996,15 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       onTransferSettled: releaseTransfer,
       signal,
       idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: SERVER_IDLE_TIMEOUT_S * 1000 },
+      timing,
     });
+    marks.headers = performance.now();
+    marks.connected = timing.connectedAt;
+    if (marks.headers - marks.start > PROXY_SLOW_LOG_MS) console.warn(proxySlowLine(route.sbxId, route.publicIp!, marks, `status=${res.status}`));
+    return res;
   } catch (e) {
+    marks.connected = timing.connectedAt;
+    if (performance.now() - marks.start > PROXY_SLOW_LOG_MS) console.warn(proxySlowLine(route.sbxId, route.publicIp!, marks, `error=${(e as Error)?.message ?? e}`));
     releaseTransfer();
     throw e;
   } finally {
@@ -941,13 +1039,13 @@ const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
  *    (~1 MiB / 300 s, ~3.5 KiB/s, on loopback-sized buffers);
  *  - otherwise: upstream bytes or a pull within `upstreamIdleMs`, the bound
  *    the server timer gave a silent upstream before.
- * Once the body settles the server timer is re-armed (the suspend callback's
- * restore) so what is still buffered must drain.
+ * Normal completion re-arms the drain timeout for buffered bytes. Failure
+ * instead arms a short timeout to close a downstream Bun is no longer pulling.
  */
 export const PROXY_CLIENT_STALL_MS = 300_000;
 export type ProxyIdleControl = {
-  /** Suspend the server idle timeout; returns the restore, called once on settle. */
-  suspend: () => () => void;
+  /** Returns the restore, called once with true on failure and false on completion. */
+  suspend: () => (failed: boolean) => void;
   upstreamIdleMs: number;
   clientStallMs?: number;
 };
@@ -988,6 +1086,8 @@ export function forwardOverTcp(opts: {
   signal?: AbortSignal;
   /** Replace the server idle timeout with body-level limits while the body is open. */
   idle?: ProxyIdleControl;
+  /** Stamped with performance.now() when the TCP connect to the edge completes. */
+  timing?: { connectedAt?: number };
 }): Promise<Response> {
   const { hostname, port, reqBytes, reqBodyBytes, signal, onServed } = opts;
   let requestBytesReleased = false;
@@ -1034,18 +1134,18 @@ export function forwardOverTcp(opts: {
     let socketPaused = false;
     let forwardFinished = false;
     // Body-level idle limits (ProxyIdleControl); armed only while the body is open.
-    let restoreIdle: (() => void) | undefined;
+    let restoreIdle: ((failed: boolean) => void) | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let lastProgressAt = 0;
     let pausedAt = 0;
     activeTcpForwards++;
-    const finishForward = () => {
+    const finishForward = (failed: boolean) => {
       if (forwardFinished) return;
       forwardFinished = true;
       activeTcpForwards--;
       if (socketPaused) { socketPaused = false; pausedTcpForwards--; }
       if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
-      try { settleTransfer(); } finally { const restore = restoreIdle; restoreIdle = undefined; try { restore?.(); } catch {} }
+      try { settleTransfer(); } finally { const restore = restoreIdle; restoreIdle = undefined; try { restore?.(failed); } catch {} }
     };
     // Body framing — set after we parse the headers. Three paths:
     //   chunked:        Transfer-Encoding: chunked
@@ -1073,13 +1173,13 @@ export function forwardOverTcp(opts: {
       if (body !== 'open') return;
       body = 'settled';
       try { controller!.close(); } catch {}
-      finishForward();
+      finishForward(false);
     };
     const errorBody = (reason: unknown) => {
       if (body !== 'open') return;
       body = 'settled';
       try { controller!.error(reason); } catch {}
-      finishForward();
+      finishForward(true);
     };
     // Every terminal failure: settle whatever exists, then drop the socket.
     const fail = (reason: string, status: number, error: unknown = new Error(reason)) => {
@@ -1088,7 +1188,7 @@ export function forwardOverTcp(opts: {
       cancelRequestUpload(error);
       errorBody(error);
       if (!resolved) { resolved = true; resolve(notFound(reason, status)); }
-      finishForward();
+      finishForward(true);
       closeSocket(true);
     };
     const pumpUpload = async (s: any) => {
@@ -1272,6 +1372,11 @@ export function forwardOverTcp(opts: {
           upstreamContentLength = n;
         }
         if (HOP_BY_HOP.has(k)) continue;
+        // A guest must not set, overwrite or expire the dashboard session
+        // (`Set-Cookie: __Secure-pt.session_token=…; Domain=.platinum.dev`).
+        // The host edge drops these too; this hop also covers an edge that has
+        // not been rolled yet. Every other Set-Cookie passes.
+        if (k === 'set-cookie' && isPlatformSetCookie(v)) continue;
         respHeaders.append(k, v);
       }
       chunked = upstreamChunked;
@@ -1290,7 +1395,7 @@ export function forwardOverTcp(opts: {
         || (!chunked && identityRemaining === 0);
       if (noBody) {
         resolve(new Response(null, { status, headers: respHeaders }));
-        finishForward();
+        finishForward(false);
         closeSocket();
         return true;
       }
@@ -1325,7 +1430,7 @@ export function forwardOverTcp(opts: {
           dead = true;
           cleanup();
           cancelRequestUpload(reason);
-          finishForward();
+          finishForward(true);
           closeSocket(true);
         },
       }, { highWaterMark: PROXY_RESPONSE_HIGH_WATER_BYTES, size: (chunk) => chunk?.byteLength ?? 0 });
@@ -1355,6 +1460,7 @@ export function forwardOverTcp(opts: {
       socket: {
         open(s) {
           sock = s;
+          if (opts.timing) opts.timing.connectedAt = performance.now();
           // Aborted while the SYN was still outstanding: Bun.connect can't be
           // cancelled, so the socket arrives after we are already dead.
           if (dead) { try { s.end(); } catch {} return; }
@@ -1404,7 +1510,7 @@ export function forwardOverTcp(opts: {
             resolve(notFound('upstream-closed-before-headers', 502));
           }
           dead = true;
-          finishForward();
+          finishForward(true);
         },
         error(_s, e) {
           // Suppress the "Controller is already closed" race-log: it fires

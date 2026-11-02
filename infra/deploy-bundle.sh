@@ -146,7 +146,14 @@ since() { echo $(( $(date +%s) - $1 )); }
 # is timed on its own, and so a home node can wait for its subscribers between
 # install and migrate. $2/$3 (region, home|subscriber) are set only for a
 # parallel roll.
-deploy_node() {
+# The sessions split in two: prepare_node (render, stage, install, migrate) and
+# swap_node (stamp the version, blue-green swap). Splitting them is what lets
+# every region's database migrate before ANY region swaps — see "Phases" below.
+# Its timings ride in $STATE_DIR so the swap's summary line, which may run in a
+# different subshell, can report them.
+node_state() { printf '%s/%s.timing' "$STATE_DIR" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"; }
+
+prepare_node() {
 CP_HOST="$1"
 NODE_REGION="${2:-}"
 NODE_ROLE="${3:-}"
@@ -188,9 +195,15 @@ fi
 log "staging tree → $CP_HOST:/tmp/platinum-deploy/"
 t=$(date +%s)
 ssh "$CP_HOST" 'mkdir -p /tmp/platinum-deploy' >/dev/null
-rsync -aqz \
+# --delete --delete-excluded: the staging dir persists between deploys, and
+# without them it kept every file the repo ever held (and so did /opt/platinum,
+# which is synced from it with --delete). research_notes/ is benchmark evidence
+# (~200 MB) the control plane never reads; it filled pt-cp's root disk twice
+# over (here and in /opt/platinum) on the 2026-10-27 disk-full incident.
+rsync -aqz --delete --delete-excluded \
   --exclude '.git/' \
   --exclude 'node_modules/' \
+  --exclude 'research_notes/' \
   --exclude '*.linux-amd64' \
   --exclude 'host-agent.linux-amd64' \
   --exclude '.env.keys' \
@@ -222,6 +235,13 @@ rsync -aq --delete \
   --filter 'protect node_modules' \
   --filter 'protect dist' \
   /tmp/platinum-deploy/ /opt/platinum/
+# A pooled DB connection keeps its send window across idle gaps. With the
+# kernel default (1) a connection idle past one RTO restarts at 10 segments, so
+# a create carrying Kortix's env (p50 68 KB, max 205 KB) paid ~3 extra round
+# trips per large write: a 68 KB query on an idle connection took 48-52 ms
+# against 14 ms warm on prod (2026-10-29), and 14 ms idle with this set.
+printf 'net.ipv4.tcp_slow_start_after_idle = 0\n' > /etc/sysctl.d/90-platinum-cp-net.conf
+sysctl -q -p /etc/sysctl.d/90-platinum-cp-net.conf || echo "  (tcp_slow_start_after_idle not settable here — continuing)"
 # Host-agent binaries are only present when built (PT_NO_BUILD unset, or a prior
 # local build). A CP-only deploy (e.g. CI checkout with no dist/) ships no
 # binaries — keep the CP's existing ones (rsync '--filter protect dist' above
@@ -260,7 +280,9 @@ fi
 # the file on failure; it never fails the deploy, only says what it could not do.
 SBX_DOMAIN=\$(grep -m1 '^PT_SBX_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
 if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ] && [ -n "\$SBX_DOMAIN" ]; then
-  bash /opt/platinum/infra/caddy/install-sbx-edge.sh "\$SBX_DOMAIN" || echo "  ✗ sandbox edge for *.\$SBX_DOMAIN not installed (see above); the API deploy continues"
+  # PT_E2B_DOMAIN one label under it (e2b.<sbx domain>) rides in the same block: the E2B SDK's envd host.
+  E2B_DOMAIN=\$(grep -m1 '^PT_E2B_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
+  PT_E2B_DOMAIN="\$E2B_DOMAIN" bash /opt/platinum/infra/caddy/install-sbx-edge.sh "\$SBX_DOMAIN" || echo "  ✗ sandbox edge for *.\$SBX_DOMAIN not installed (see above); the API deploy continues"
 else
   echo "  (no caddy / no /etc/caddy/Caddyfile / no PT_SBX_DOMAIN — sandbox edge step skipped)"
 fi
@@ -374,6 +396,18 @@ install -m 0644 /opt/platinum/infra/systemd/platinum-cas-gc.service \
   /opt/platinum/infra/systemd/platinum-cas-gc-alert.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now platinum-cas-gc.timer
+
+# The volume block sweep runs as its own unit too: a big org's run lasts days
+# and the control plane is redeployed many times a day (prod 2026-10-30), so
+# in-process it never completed. The control plane does not schedule the sweep
+# where this timer is installed (apps/api/src/vol/gc.ts blockSweepOutOfProcess).
+# Installed before the swap: the new colour sees the timer at boot. A run in
+# progress is not restarted by this; its next start picks up the new code.
+install -m 0644 /opt/platinum/infra/systemd/platinum-vol-sweep.service \
+  /opt/platinum/infra/systemd/platinum-vol-sweep.timer \
+  /opt/platinum/infra/systemd/platinum-vol-sweep-alert.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now platinum-vol-sweep.timer
 EOF
 T_INSTALL=$(since "$t")
 log "$CP_HOST: install ${T_INSTALL}s"
@@ -520,21 +554,31 @@ PT_DBURL_JS=\$(printf '%s' "\$PT_DBURL" | sed -E 's/[?&]sslrootcert=[^&]*//')
 ( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL_JS" PT_MIGRATE_LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-10s}" PT_MIGRATE_ALLOW_SKIPPED="${PT_MIGRATE_ALLOW_SKIPPED:-}" /root/.bun/bin/bun src/db/migrate.ts )
 
 echo "▶ applying operational DB migrations (idempotent, non-transactional)"
-for migration in /opt/platinum/apps/api/migrations/*.sql; do
-  # One-shot legacy data cutover: it intentionally drops its source tables and
-  # is not contractually re-runnable. All other hand migrations are enforced as
-  # idempotent by db-migrations.yml and are safe on every deploy.
-  case "\$migration" in */bauth_cutover.sql) echo "  skip \$(basename "\$migration") (one-shot legacy cutover)"; continue;; esac
-  echo "  apply \$(basename "\$migration")"
-  "\${PT_PSQL[@]}" -v ON_ERROR_STOP=1 -f "\$migration"
-done
+# One runner for the deploy and CI (db-migrations.yml), so they cannot drift.
+# It runs every file with statement_timeout=0 for its own session: the 30 s cap
+# lives ON THE DATABASE ROLE, so psql inherited it, and on 2026-10-27 it
+# cancelled prod eu-west's volume_commits index build mid-deploy. It also drops an
+# INVALID copy of an index this lane builds (what a cancelled concurrent build
+# leaves, and what IF NOT EXISTS then skips forever), and FAILS, before the swap,
+# if any index is still invalid. PT_MIGRATE_ALLOW_INVALID_INDEX=1 overrides.
+PT_MIGRATE_ALLOW_INVALID_INDEX="${PT_MIGRATE_ALLOW_INVALID_INDEX:-}" \
+  bash /opt/platinum/infra/scripts/apply-hand-migrations.sh /opt/platinum/apps/api/migrations "\${PT_PSQL[@]}"
 EOF
 T_MIGRATE=$(since "$t")
 log "$CP_HOST: migrate ${T_MIGRATE}s"
 # The first node of a subscriber region has migrated its database; a later
 # node of the same region finds nothing to apply.
 if [ "$NODE_ROLE" = subscriber ]; then : > "$BARRIER_DIR/$NODE_REGION.migrated"; fi
+printf 'node_t0=%s\nT_RENDER=%s\nT_STAGE=%s\nT_INSTALL=%s\nT_WAIT=%s\nT_MIGRATE=%s\n' \
+  "$node_t0" "$T_RENDER" "$T_STAGE" "$T_INSTALL" "$T_WAIT" "$T_MIGRATE" > "$(node_state "$CP_HOST")"
+log "$CP_HOST: prepared and migrated"
+}
 
+swap_node() {
+CP_HOST="$1"
+node_t0=$(date +%s); T_RENDER=0; T_STAGE=0; T_INSTALL=0; T_WAIT=""; T_MIGRATE=0
+# shellcheck disable=SC1090
+[ -f "$(node_state "$CP_HOST")" ] && . "$(node_state "$CP_HOST")"
 t=$(date +%s)
 ssh "$CP_HOST" "sudo -n bash -s" <<EOF
 set -e
@@ -600,6 +644,10 @@ T_SWAP=$(since "$t")
 ok "deployed $VERSION to $CP_HOST in $(since "$node_t0")s (render ${T_RENDER}s, stage ${T_STAGE}s, install ${T_INSTALL}s,${T_WAIT:+ waited for subscribers ${T_WAIT}s,} migrate ${T_MIGRATE}s, swap ${T_SWAP}s)"
 }
 
+# The whole roll of one node, for a node whose database another node of its
+# region has already migrated (its migrate session is then a no-op).
+deploy_node() { prepare_node "$@"; swap_node "$1"; }
+
 # ── Regions ───────────────────────────────────────────────────────────────────
 # A node's region is what its control plane runs as: PT_REGION, with
 # /etc/platinum/node.env overriding /etc/platinum.env, the order systemd loads
@@ -619,6 +667,29 @@ ok "deployed $VERSION to $CP_HOST in $(since "$node_t0")s (render ${T_RENDER}s, 
 #
 # Any doubt keeps the sequential roll: one region, a node whose region cannot be
 # read, or PT_DEPLOY_SEQUENTIAL=1.
+#
+# ── Phases: every region migrates before ANY region swaps ─────────────────────
+# Each region has its own database, so "the schema is ready for the new code" is
+# a per-region fact, and a region whose migration fails must leave the WHOLE lane
+# on the old code. Rolling each region end to end did not: on 2026-10-27 (run
+# 40597650281) us-east migrated and swapped onto git:98e0c9c51f20 at 23:11:14,
+# while eu-west's index build was still running; it was cancelled at 23:12:50,
+# eu-west stayed on the old code, and prod ran split across two versions for
+# about four hours.
+#
+#   phase 1  the FIRST node of every region (in parallel across regions):
+#            render, stage, install, migrate. A home node still waits for its
+#            subscribers before it migrates.
+#   barrier  every region's phase 1 succeeded, or nothing swaps anywhere: the
+#            deploy fails and every node keeps serving the old colour.
+#   phase 2  per region (in parallel): swap that first node, then roll the
+#            region's remaining nodes one at a time exactly as before (their
+#            migrate session finds nothing to apply).
+#
+# When the regions cannot be told apart (PT_DEPLOY_SEQUENTIAL=1 or a probe that
+# fails), any two nodes may have different databases, so every node is prepared
+# and migrated, in CP_HOSTS order, before the first one swaps. One region with
+# known nodes is unchanged: its first node migrates, then the nodes roll in order.
 node_region() {   # prints "<PT_REGION>|<PT_HOME_REGION>" as the node resolves them
   ssh "$1" "sudo -n bash -s" <<'PROBE' 2>/dev/null || true
 v() { val=""; for f in /etc/platinum.env /etc/platinum/node.env; do [ -r "$f" ] || continue; x=$(grep "^$1=" "$f" | tail -1 | cut -d= -f2- | tr -d "\"'"); [ -n "$x" ] && val="$x"; done; printf '%s' "$val"; }
@@ -628,7 +699,7 @@ PROBE
 
 # Called by a home node before it migrates. Bounded by
 # PT_DEPLOY_SUBSCRIBER_WAIT_S (default 600): past that, or when a subscriber's
-# roll ended without migrating, the home database migrates anyway, as the
+# phase 1 ended without migrating, the home database migrates anyway, as the
 # sequential roll always did, and says what that means.
 wait_for_subscribers() {
   [ -n "$SUBSCRIBER_REGIONS" ] || return 0
@@ -657,20 +728,25 @@ wait_for_subscribers() {
   T_WAIT=$(since "$t0")
 }
 
+STATE_DIR="$(mktemp -d)"
+BARRIER_DIR="$STATE_DIR"
+trap 'rm -rf "$STATE_DIR"' EXIT
+
 REGIONS=""            # distinct regions, first-seen order
 N_REGIONS=0
 SUBSCRIBER_REGIONS="" # regions whose nodes name another region as home
 NODE_REGIONS=()       # per CP_HOSTS index
 NODE_ROLES=()
 PARALLEL=0
+KNOWN=0               # every node's region was read
 if [ "${#CP_HOSTS[@]}" -gt 1 ] && [ "${PT_DEPLOY_SEQUENTIAL:-0}" != "1" ]; then
-  PARALLEL=1
+  PARALLEL=1; KNOWN=1
   for i in "${!CP_HOSTS[@]}"; do
     probe="$(node_region "${CP_HOSTS[$i]}")"
     region="${probe%%|*}"; home="${probe#*|}"
     if ! printf '%s' "$region" | grep -qE '^[a-z0-9-]+$'; then
       log "could not read ${CP_HOSTS[$i]}'s region; rolling every node sequentially"
-      PARALLEL=0
+      PARALLEL=0; KNOWN=0
       break
     fi
     role=home
@@ -685,21 +761,39 @@ if [ "${#CP_HOSTS[@]}" -gt 1 ] && [ "${PT_DEPLOY_SEQUENTIAL:-0}" != "1" ]; then
   if [ "$N_REGIONS" -lt 2 ]; then PARALLEL=0; fi
 fi
 
+# A node's migration group: its region when every region is known, else the node
+# itself (nothing says two nodes share a database). The group's first node, in
+# CP_HOSTS order, is the one that migrates in phase 1.
+GROUPS_ORDER=""
+NODE_GROUP=()
+for i in "${!CP_HOSTS[@]}"; do
+  if [ "$KNOWN" = 1 ]; then g="${NODE_REGIONS[i]}"; else g="node$i"; fi
+  NODE_GROUP[i]="$g"
+  case " $GROUPS_ORDER " in *" $g "*) ;; *) GROUPS_ORDER="${GROUPS_ORDER:+$GROUPS_ORDER }$g" ;; esac
+done
+group_leader() { local i; for i in "${!CP_HOSTS[@]}"; do if [ "${NODE_GROUP[i]}" = "$1" ]; then echo "$i"; return; fi; done; }
+# Phase 2 of one group: swap its first node, then roll the rest end to end.
+roll_group() {
+  local g="$1" lead i
+  lead="$(group_leader "$g")"
+  swap_node "${CP_HOSTS[$lead]}"
+  for i in "${!CP_HOSTS[@]}"; do
+    if [ "${NODE_GROUP[i]}" != "$g" ] || [ "$i" = "$lead" ]; then continue; fi
+    deploy_node "${CP_HOSTS[$i]}"
+  done
+}
+
 if [ "$PARALLEL" = 1 ]; then
-  BARRIER_DIR="$(mktemp -d)"
-  trap 'rm -rf "$BARRIER_DIR"' EXIT
   log "regions roll in parallel: $REGIONS${SUBSCRIBER_REGIONS:+ (subscribers migrate first: $SUBSCRIBER_REGIONS)}"
+  log "phase 1: migrate every region's database before any region swaps"
   pids=""
   for r in $REGIONS; do
-    # Each region's nodes roll in order in their own subshell. set -e ends the
-    # subshell at the first failure; its EXIT trap records the result and
-    # releases a home node waiting on this region.
+    # set -e ends the subshell at the first failure; its EXIT trap records the
+    # result and releases a home node waiting on this region.
     (
       trap 'echo "$?" > "$BARRIER_DIR/$r.rc"; : > "$BARRIER_DIR/$r.exited"' EXIT
-      for i in "${!CP_HOSTS[@]}"; do
-        if [ "${NODE_REGIONS[i]}" != "$r" ]; then continue; fi
-        deploy_node "${CP_HOSTS[$i]}" "$r" "${NODE_ROLES[i]}"
-      done
+      lead="$(group_leader "$r")"
+      prepare_node "${CP_HOSTS[$lead]}" "$r" "${NODE_ROLES[lead]}"
     ) 2>&1 | awk -v p="[$r] " '{ print p $0; fflush() }' &
     pids="$pids $!"
   done
@@ -709,11 +803,41 @@ if [ "$PARALLEL" = 1 ]; then
     if [ "$(cat "$BARRIER_DIR/$r.rc" 2>/dev/null)" != "0" ]; then failed="$failed $r"; fi
   done
   if [ -n "$failed" ]; then
+    echo "✗ deploy failed in region(s):$failed before migrating (see the [region] lines above)." >&2
+    echo "  NO region was swapped: every node still serves its old colour. A region that did migrate" >&2
+    echo "  holds only additive (expand-only) changes, which the old code tolerates." >&2
+    exit 1
+  fi
+  ok "every region migrated ($REGIONS); swapping"
+  log "phase 2: swap"
+  pids=""
+  for r in $REGIONS; do
+    (
+      trap 'echo "$?" > "$BARRIER_DIR/$r.swap.rc"' EXIT
+      roll_group "$r"
+    ) 2>&1 | awk -v p="[$r] " '{ print p $0; fflush() }' &
+    pids="$pids $!"
+  done
+  for p in $pids; do wait "$p" || true; done
+  failed=""
+  for r in $REGIONS; do
+    if [ "$(cat "$BARRIER_DIR/$r.swap.rc" 2>/dev/null)" != "0" ]; then failed="$failed $r"; fi
+  done
+  if [ -n "$failed" ]; then
     echo "✗ deploy failed in region(s):$failed (see the [region] lines above)" >&2
     exit 1
   fi
 else
-  for node in "${CP_HOSTS[@]}"; do deploy_node "$node"; done
+  # Sequential: set -e stops at the first failure, and nothing has swapped yet
+  # while any group is still migrating.
+  for g in $GROUPS_ORDER; do
+    lead="$(group_leader "$g")"
+    prepare_node "${CP_HOSTS[$lead]}"
+  done
+  if [ "$(printf '%s\n' $GROUPS_ORDER | wc -l | tr -d ' ')" -gt 1 ]; then
+    ok "every node's database migrated; swapping"
+  fi
+  for g in $GROUPS_ORDER; do roll_group "$g"; done
 fi
 
 # 4. Verify the bundle endpoint reports the new version. Best-effort ONLY — the

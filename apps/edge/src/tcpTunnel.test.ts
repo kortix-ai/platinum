@@ -1,8 +1,8 @@
 // The edge's raw TCP leg, proved in the edge's own suite: which upgrades may
 // tunnel, the exact PROXY v1 bytes a guest receives, and that a client's last
 // bytes reach a slow guest before the guest socket ends.
-import { test, expect, afterEach } from 'bun:test';
-import { isTcpExposure, isTcpTunnelRequest, prepareTcpTunnel, proxyV1Line } from './tcpTunnel';
+import { test, expect, afterEach, describe } from 'bun:test';
+import { isTcpExposure, isTcpTunnelRequest, makeTcpClaimVerifier, prepareTcpTunnel, proxyV1Line, signProxyClaim, signTcpClaim, trustedProxyV1Line, PROXY_CLAIM_MAX_AGE_MS, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import type { ClientSocket } from './wsProxy';
 
 const cleanups: Array<() => void> = [];
@@ -52,4 +52,192 @@ test('the PROXY line comes first, then client bytes, and a client close still de
   expect(got.byteLength).toBe(38 + body.byteLength);
   expect(Bun.hash(got.subarray(38))).toBe(Bun.hash(body));
   expect(ended).toBe(true);
+});
+
+// ── LM2: only the CP may name the client ─────────────────────────────────────
+// The edge's :80 is reachable from the internet. It built the guest's PROXY
+// line from whatever `x-pt-client`/`x-pt-dst` a caller sent, so anyone could
+// tunnel straight to the edge and hand a proxy_protocol guest a made-up source
+// address. The pair now counts only when the CP signed it (tcpIngress.ts).
+describe('trustedProxyV1Line', () => {
+  const KEY = 'edge-hmac-test-secret';
+  const HOST = '25565-01m5cj7thefw06b513q5sejpgq.sbx.example.com';
+  const CLIENT = '203.0.113.7 51234', DST = '51.158.243.127 20001';
+  const REAL = 'PROXY TCP4 203.0.113.7 51.158.243.127 51234 20001\r\n';
+  const UNKNOWN = 'PROXY UNKNOWN\r\n';
+  const hdrs = (over: Record<string, string> = {}) => new Headers({ 'x-pt-tcp': '1', upgrade: 'websocket', 'x-pt-client': CLIENT, 'x-pt-dst': DST, ...over });
+
+  test('a caller-supplied address with no signature is NOT believed', async () => {
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-client': '10.0.0.1 1' }), HOST, KEY)).toBe(UNKNOWN);
+    expect(await trustedProxyV1Line(hdrs(), HOST, KEY)).toBe(UNKNOWN);
+  });
+
+  test('the CP-signed address reaches the guest exactly', async () => {
+    const sig = await signProxyClaim(KEY, HOST, CLIENT, DST);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig }), HOST, KEY)).toBe(REAL);
+    // Host case does not matter (the edge lowercases what it parses, so does the claim).
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig }), HOST.toUpperCase(), KEY)).toBe(REAL);
+    const v6 = await signProxyClaim(KEY, HOST, '2001:db8::1 443', '2001:db8::2 20001');
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-client': '2001:db8::1 443', 'x-pt-dst': '2001:db8::2 20001', 'x-pt-proxy-sig': v6 }), HOST, KEY))
+      .toBe('PROXY TCP6 2001:db8::1 2001:db8::2 443 20001\r\n');
+  });
+
+  test('a real signature does not carry over to another address, destination, Host or key', async () => {
+    const sig = await signProxyClaim(KEY, HOST, CLIENT, DST);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig, 'x-pt-client': '198.51.100.9 51234' }), HOST, KEY)).toBe(UNKNOWN);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig, 'x-pt-dst': '51.158.243.127 20002' }), HOST, KEY)).toBe(UNKNOWN);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig }), '25565-othersandbox.sbx.example.com', KEY)).toBe(UNKNOWN);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig }), HOST, 'another-key')).toBe(UNKNOWN);
+    // Signed with the source-published dev default while the edge holds a real key.
+    const dflt = await signProxyClaim('dev-hmac-secret-change-in-production-please', HOST, CLIENT, DST);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': dflt }), HOST, KEY)).toBe(UNKNOWN);
+  });
+
+  test('a stale or future-dated claim is refused; a fresh one inside the window is fine', async () => {
+    const now = Date.now();
+    const old = await signProxyClaim(KEY, HOST, CLIENT, DST, now - PROXY_CLAIM_MAX_AGE_MS - 2_000);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': old }), HOST, KEY, { nowMs: now })).toBe(UNKNOWN);
+    const future = await signProxyClaim(KEY, HOST, CLIENT, DST, now + PROXY_CLAIM_MAX_AGE_MS + 2_000);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': future }), HOST, KEY, { nowMs: now })).toBe(UNKNOWN);
+    // Was 60 s inside a 5-minute window. The window is 30 s now (replay
+    // finding below); 20 s still covers skew that measures in milliseconds.
+    const skewed = await signProxyClaim(KEY, HOST, CLIENT, DST, now - 20_000);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': skewed }), HOST, KEY, { nowMs: now })).toBe(REAL);
+  });
+
+  test('REPLAY: a claim read off the plain-HTTP CP → edge leg a minute ago no longer names the player', async () => {
+    // The CP signs the claim milliseconds before the edge reads it. A 5-minute
+    // window let anyone who saw one hand a guest that player's address for 5
+    // minutes; CP and host clocks agree to a few ms (measured 2026-10-23).
+    const now = Date.now();
+    const minuteOld = await signProxyClaim(KEY, HOST, CLIENT, DST, now - 60_000);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': minuteOld }), HOST, KEY, { nowMs: now })).toBe(UNKNOWN);
+    expect(PROXY_CLAIM_MAX_AGE_MS).toBeLessThanOrEqual(30_000);
+  });
+
+  test('a verified tunnel claim decides the address; a failed one falls back to v1 (an older CP)', async () => {
+    const verify = makeTcpClaimVerifier(KEY);
+    const tc = await signTcpClaim(KEY, HOST, CLIENT, DST);
+    const h = hdrs({ 'x-pt-tcp-claim': tc });
+    const claim = await verify(h, HOST);
+    expect(claim.ok).toBe(true);
+    expect(await trustedProxyV1Line(h, HOST, KEY, { claim })).toBe(REAL);
+    // Replayed: not believed through the claim, and no v1 signature to fall back on.
+    const again = await verify(h, HOST);
+    expect(again).toEqual({ ok: false, reason: 'replayed' });
+    expect(await trustedProxyV1Line(h, HOST, KEY, { claim: again })).toBe(UNKNOWN);
+    // No tunnel claim (an older CP), a valid v1: v1 still names the player.
+    const v1 = await signProxyClaim(KEY, HOST, CLIENT, DST);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': v1 }), HOST, KEY, { claim: { ok: false, reason: 'missing' } })).toBe(REAL);
+  });
+
+  test('an edge with no real key (null) believes no claim; garbage signatures are UNKNOWN, never a throw', async () => {
+    const sig = await signProxyClaim(KEY, HOST, CLIENT, DST);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': sig }), HOST, null)).toBe(UNKNOWN);
+    for (const bad of ['', 'x', '123', '123.', '.abc', `${Math.floor(Date.now() / 1000)}.!!!!!!!!!!!!!!!!!!!!`, `${Math.floor(Date.now() / 1000)}.${'A'.repeat(43)}`]) {
+      expect(await trustedProxyV1Line(hdrs({ 'x-pt-proxy-sig': bad }), HOST, KEY)).toBe(UNKNOWN);
+    }
+    // A signed but malformed pair still falls back on proxyV1Line's own shape check.
+    const odd = await signProxyClaim(KEY, HOST, 'evil.example 1', DST);
+    expect(await trustedProxyV1Line(hdrs({ 'x-pt-client': 'evil.example 1', 'x-pt-proxy-sig': odd }), HOST, KEY)).toBe(UNKNOWN);
+  });
+});
+
+// ── the tunnel claim: only the CP opens a tunnel, and each claim opens one ──
+// Measured 2026-10-23: a tunnel-shaped upgrade straight to a host edge's :80
+// got the edge's own route verdict back from EU prod, US prod and Dev, and EU
+// and US prod edges read Postgres themselves — a Host header was all a tunnel
+// needed, skipping the CP's per-address connection caps and its request meter.
+// And a claim the CP sent over that plain-HTTP leg could be replayed.
+describe('tunnel claim (x-pt-tcp-claim)', () => {
+  const KEY = 'edge-hmac-test-secret';
+  const HOST = '25565-01m5cj7thefw06b513q5sejpgq.sbx.example.com';
+  const CLIENT = '203.0.113.7 51234', DST = '51.158.243.127 20001';
+  const hdrs = (claim: string | null, over: Record<string, string> = {}) => new Headers({
+    'x-pt-tcp': '1', upgrade: 'websocket', 'x-pt-client': CLIENT, 'x-pt-dst': DST, ...(claim === null ? {} : { 'x-pt-tcp-claim': claim }), ...over,
+  });
+
+  test('a CP-signed claim opens one tunnel; the same claim again is a replay', async () => {
+    const verify = makeTcpClaimVerifier(KEY);
+    const c = await signTcpClaim(KEY, HOST, CLIENT, DST);
+    expect(await verify(hdrs(c), HOST)).toEqual({ ok: true, client: CLIENT, dst: DST });
+    expect(await verify(hdrs(c), HOST)).toEqual({ ok: false, reason: 'replayed' });
+    // Host case does not matter, and does not make a second use.
+    expect(await verify(hdrs(c), HOST.toUpperCase())).toEqual({ ok: false, reason: 'replayed' });
+    // Two tunnels from the CP are two claims: each nonce is fresh.
+    expect((await verify(hdrs(await signTcpClaim(KEY, HOST, CLIENT, DST)), HOST)).ok).toBe(true);
+  });
+
+  test('two copies of one claim racing in: exactly one opens', async () => {
+    const verify = makeTcpClaimVerifier(KEY);
+    const c = await signTcpClaim(KEY, HOST, CLIENT, DST);
+    const r = await Promise.all(Array.from({ length: 8 }, () => verify(hdrs(c), HOST)));
+    expect(r.filter((x) => x.ok).length).toBe(1);
+  });
+
+  test('no claim, or anything that is not one, opens nothing — and never throws', async () => {
+    const verify = makeTcpClaimVerifier(KEY);
+    expect(await verify(hdrs(null), HOST)).toEqual({ ok: false, reason: 'missing' });
+    const now = Date.now();
+    for (const bad of ['', 'x', `${now}`, `${now}.abc`, `${now}.${'n'.repeat(22)}`, `${now}.${'n'.repeat(22)}.!!!!!!!!!!!!!!!!!!!!`, `x.${'n'.repeat(22)}.${'A'.repeat(43)}`]) {
+      expect(await verify(hdrs(bad), HOST)).toEqual({ ok: false, reason: 'malformed' });
+    }
+    expect(await verify(hdrs(`${now}.${'n'.repeat(22)}.${'A'.repeat(43)}`), HOST)).toEqual({ ok: false, reason: 'bad-sig' });
+    // The addresses it binds must be present.
+    const c = await signTcpClaim(KEY, HOST, CLIENT, DST);
+    const noClient = hdrs(c); noClient.delete('x-pt-client');
+    expect(await verify(noClient, HOST)).toEqual({ ok: false, reason: 'malformed' });
+  });
+
+  test('it is bound to its sandbox, port, player, public address and key', async () => {
+    const verify = makeTcpClaimVerifier(KEY);
+    const c = () => signTcpClaim(KEY, HOST, CLIENT, DST);
+    expect(await verify(hdrs(await c()), '25565-othersandbox00000000000000.sbx.example.com')).toEqual({ ok: false, reason: 'bad-sig' });
+    expect(await verify(hdrs(await c()), '22-01m5cj7thefw06b513q5sejpgq.sbx.example.com')).toEqual({ ok: false, reason: 'bad-sig' });
+    expect(await verify(hdrs(await c(), { 'x-pt-client': '198.51.100.9 51234' }), HOST)).toEqual({ ok: false, reason: 'bad-sig' });
+    expect(await verify(hdrs(await c(), { 'x-pt-dst': '51.158.243.127 20002' }), HOST)).toEqual({ ok: false, reason: 'bad-sig' });
+    expect(await makeTcpClaimVerifier('another-key')(hdrs(await c()), HOST)).toEqual({ ok: false, reason: 'bad-sig' });
+    // Signed with the source-published dev default while the edge holds a real key.
+    const dflt = await signTcpClaim('dev-hmac-secret-change-in-production-please', HOST, CLIENT, DST);
+    expect(await verify(hdrs(dflt), HOST)).toEqual({ ok: false, reason: 'bad-sig' });
+    // A v1 PROXY signature is not a tunnel claim, and the other way round.
+    const v1 = await signProxyClaim(KEY, HOST, CLIENT, DST);
+    expect((await verify(hdrs(null, { 'x-pt-proxy-sig': v1 }), HOST)).ok).toBe(false);
+    const tc = await c();
+    const [iat, , mac] = tc.split('.');
+    expect(await trustedProxyV1Line(hdrs(null, { 'x-pt-proxy-sig': `${Math.floor(Number(iat) / 1000)}.${mac}` }), HOST, KEY)).toBe('PROXY UNKNOWN\r\n');
+  });
+
+  test('30 s either side of the edge clock; skew measured on the fleet is a few ms', async () => {
+    const verify = makeTcpClaimVerifier(KEY);
+    const now = Date.now();
+    expect(TCP_CLAIM_MAX_AGE_MS).toBe(30_000);
+    expect(await verify(hdrs(await signTcpClaim(KEY, HOST, CLIENT, DST, now - 31_000)), HOST, now)).toEqual({ ok: false, reason: 'stale' });
+    expect(await verify(hdrs(await signTcpClaim(KEY, HOST, CLIENT, DST, now + 31_000)), HOST, now)).toEqual({ ok: false, reason: 'stale' });
+    expect((await verify(hdrs(await signTcpClaim(KEY, HOST, CLIENT, DST, now - 20_000)), HOST, now)).ok).toBe(true);
+    expect((await verify(hdrs(await signTcpClaim(KEY, HOST, CLIENT, DST, now + 20_000)), HOST, now)).ok).toBe(true);
+  });
+
+  test('an edge with no real key accepts no claim', async () => {
+    const c = await signTcpClaim(KEY, HOST, CLIENT, DST);
+    expect(await makeTcpClaimVerifier(null)(hdrs(c), HOST)).toEqual({ ok: false, reason: 'no-key' });
+  });
+
+  test('a nonce is remembered exactly as long as its claim could be used', async () => {
+    const verify = makeTcpClaimVerifier(KEY, { maxAgeMs: 1_000 });
+    const t0 = Date.now();
+    const c = await signTcpClaim(KEY, HOST, CLIENT, DST, t0);
+    expect((await verify(hdrs(c), HOST, t0)).ok).toBe(true);
+    expect(await verify(hdrs(c), HOST, t0 + 1_000)).toEqual({ ok: false, reason: 'replayed' }); // last usable ms
+    expect(await verify(hdrs(c), HOST, t0 + 1_001)).toEqual({ ok: false, reason: 'stale' });
+    // Later claims prune the expired nonce: memory follows the live window.
+    expect((await verify(hdrs(await signTcpClaim(KEY, HOST, CLIENT, DST, t0 + 5_000)), HOST, t0 + 5_000)).ok).toBe(true);
+    expect(verify.remembered()).toBe(1);
+  });
+
+  test('a full nonce cache drops its oldest entry, never the next tunnel', async () => {
+    const verify = makeTcpClaimVerifier(KEY, { maxRemembered: 2 });
+    for (let i = 0; i < 5; i++) expect((await verify(hdrs(await signTcpClaim(KEY, HOST, CLIENT, DST)), HOST)).ok).toBe(true);
+    expect(verify.remembered()).toBe(2);
+  });
 });

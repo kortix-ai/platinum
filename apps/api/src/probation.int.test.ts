@@ -430,6 +430,27 @@ describe('a control plane with no chunked template', () => {
     expect(h.metadata.probationBlockedAt).toBeUndefined();
   });
 
+  // placement.unreported_guest_kernel names the legacy kernel. A host that
+  // stages ANOTHER one must still be probeable with a template of its own kernel,
+  // or it can never leave probation.
+  dbTest('a host on another guest kernel is still probed when unreported_guest_kernel is set', async () => {
+    if (!(await noForeignChunked())) return;
+    await setup();
+    await tpl(PINNED, 2, HOST);
+    const { setConfig, resetConfig, K } = await import('./config');
+    try {
+      await pg!`UPDATE hosts SET guest_kernel = '6.8.0-100-generic' WHERE id = ${HOST}`;
+      await pg!`UPDATE templates SET guest_kernel = '6.8.0-100-generic' WHERE id = ${PINNED}`;
+      await setConfig(K.UNREPORTED_GUEST_KERNEL, '6.8.0-88-generic', 'probation.int');
+      const { verifyProbationHosts } = await import('./probation');
+      await verifyProbationHosts();
+      expect((await lastCreate())?.templateId).toBe(PINNED);
+    } finally {
+      await resetConfig(K.UNREPORTED_GUEST_KERNEL, 'probation.int');
+      await pg!`UPDATE hosts SET guest_kernel = NULL WHERE id = ${HOST}`;
+    }
+  });
+
   dbTest('nothing bootable: stays cordoned, and says why on the row and once in the timeline', async () => {
     if (!(await noForeignChunked())) return;
     await setup();

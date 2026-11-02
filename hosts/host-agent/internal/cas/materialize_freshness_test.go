@@ -54,7 +54,11 @@ type fakeS3 struct {
 	// which keeps every pre-existing test that never thought about age working
 	// exactly as before.
 	mtimes map[string]time.Time
+	// clock, when set, is the store's notion of now (Last-Modified stamps on
+	// PUT and copy, and the default for keys never stamped). Nil = time.Now.
+	clock  func() time.Time
 	gets   int
+	heads  int
 	puts   int
 	copies int
 	// beforeCopy runs inside the copy handler before it looks at the source,
@@ -71,6 +75,12 @@ type fakeS3 struct {
 	// of performing it: the endpoint is answering, just not usefully. A refresh
 	// failing this way must be nothing more than a missed refresh.
 	copyStatus int
+
+	// unreadable marks keys whose metadata is served but whose bytes are not:
+	// HEAD answers normally, a GET sends its headers and then no body, so the
+	// client sees an unexpected EOF. Prod 2026-10-14, chunk c6a050d2…, exactly.
+	// A PUT to the key replaces the bytes and clears the mark.
+	unreadable map[string]bool
 
 	// Concurrency instrumentation for the fetch-budget tests. `delay` holds each
 	// chunk GET open long enough that overlapping requests actually overlap;
@@ -117,6 +127,13 @@ func (f *fakeS3) mtimeLocked(key string) time.Time {
 	if t, ok := f.mtimes[key]; ok {
 		return t
 	}
+	return f.now()
+}
+
+func (f *fakeS3) now() time.Time {
+	if f.clock != nil {
+		return f.clock().UTC()
+	}
 	return time.Now().UTC()
 }
 
@@ -124,6 +141,12 @@ func (f *fakeS3) getCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.gets
+}
+
+func (f *fakeS3) headCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.heads
 }
 
 func (f *fakeS3) has(key string) bool {
@@ -195,7 +218,7 @@ func (f *fakeS3) serveCopy(w http.ResponseWriter, dstKey, copySource string) {
 		if f.mtimes == nil {
 			f.mtimes = map[string]time.Time{}
 		}
-		f.mtimes[dstKey] = time.Now().UTC()
+		f.mtimes[dstKey] = f.now()
 		f.copies++
 	}
 	f.mu.Unlock()
@@ -211,7 +234,7 @@ func (f *fakeS3) serveCopy(w http.ResponseWriter, dstKey, copySource string) {
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><LastModified>`+
-		time.Now().UTC().Format("2006-01-02T15:04:05.000Z")+`</LastModified><ETag>&#34;`+etag+`&#34;</ETag></CopyObjectResult>`)
+		f.now().Format("2006-01-02T15:04:05.000Z")+`</LastModified><ETag>&#34;`+etag+`&#34;</ETag></CopyObjectResult>`)
 }
 
 // chunkPeakConcurrency is the high-water mark of simultaneous chunk GETs.
@@ -234,11 +257,12 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		body = decodeAwsChunked(r, body)
 		f.mu.Lock()
+		delete(f.unreadable, key)
 		f.objs[key] = append([]byte(nil), body...)
 		if f.mtimes == nil {
 			f.mtimes = map[string]time.Time{}
 		}
-		f.mtimes[key] = time.Now().UTC()
+		f.mtimes[key] = f.now()
 		f.puts++
 		f.mu.Unlock()
 		sum := md5.Sum(body)
@@ -251,6 +275,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if ok && r.Method == http.MethodGet {
 		f.gets++
 	}
+	if r.Method == http.MethodHead {
+		f.heads++
+	}
+	broken := f.unreadable[key]
 	gets := f.gets
 	hook := f.beforeGet
 	mtime := f.mtimeLocked(key)
@@ -285,6 +313,12 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Last-Modified", mtime.Format(http.TimeFormat))
 	w.Header().Set("Accept-Ranges", "bytes")
 	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if broken {
+		// Headers promise len(body) bytes; returning without writing any makes
+		// the server close the connection, which the client reads as EOF.
 		w.WriteHeader(http.StatusOK)
 		return
 	}

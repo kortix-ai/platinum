@@ -25,8 +25,8 @@
 //      client from "authorized, then the app crashed", which is exactly the
 //      confusion that produced #332.
 //
-// Cases 1 and 2 FAIL on current main (both return `upgrade`). Cases 3 and 4
-// pass and must keep passing — a fix must not break the legitimate paths.
+// Cases 1 and 2 refuse before the 101 (they returned `upgrade` before the
+// shared verifier). Cases 3 and 4 must keep passing — the legitimate paths.
 //
 // Harness: env is set before the dynamic import because sandboxProxy.ts reads
 // PT_SBX_DOMAIN / EDGE_HINT_SECRET into module-level consts at import time.
@@ -93,35 +93,24 @@ describe('resolveSandboxWebSocketUpgrade — exposure-token authorization (#332)
     // every case here uses the identical row on purpose.
   });
 
-  // ── KNOWN RESIDUAL, deliberately not fixed here ───────────────────────────
-  // These two characterise the premature-101: the CP hands out `upgrade` for a
-  // private exposure before any token has been checked. It is NOT a bypass —
-  // the edge 404s the upstream dial and the client is closed with 1011 having
-  // received nothing, verified live with an in-guest connection counter that
-  // stayed at zero for both cases.
-  //
-  // Fixing it properly means inverting the order in openSandboxProxyUpstream:
-  // dial the edge FIRST, and only call srv.upgrade() once that handshake
-  // returns 101, mapping an upstream 404 to a real 404 for the client. That
-  // also removes the need for the pendingFromClient pre-open buffer. It is a
-  // lifecycle change to the WS proxy hot path (previews AND terminals), so it
-  // wants its own change with a full WS end-to-end matrix behind it rather than
-  // riding along with the fixes in this branch.
-  //
-  // The alternative — re-verifying the HMAC inside the CP — is explicitly
-  // rejected: hmac.ts keeps the CP mint-only so the edge stays the single
-  // verifier, and duplicating it invites exactly the drift that comment warns
-  // about.
-  test('KNOWN RESIDUAL: private exposure + NO token still upgrades at the CP', async () => {
-    const r = await resolveSandboxWebSocketUpgrade(wsUpgradeRequest(PRIVATE_PORT));
-    expect(r.kind).toBe('upgrade');   // ← the residual. Edge still refuses the dial.
+  // ── The premature 101, closed ─────────────────────────────────────────────
+  // These two used to pin a residual: the CP answered `upgrade` for a private
+  // exposure before any token was checked, then the edge refused the dial and
+  // the client got close 1011 (giga network.edge_websocket saw it again on dev,
+  // 2026-10-16). The objection to a CP-side check was drift between two
+  // verifiers. There is one verifier now — verifyPreviewToken in
+  // apps/edge/src/previewToken.ts — and the edge and the CP both call it, so
+  // the CP refuses with the edge's own verdict before the 101 and the edge
+  // still verifies on its side.
+  const verdict = async (r: Awaited<ReturnType<typeof resolveSandboxWebSocketUpgrade>>) =>
+    r.kind === 'upgrade' ? 'upgrade' : `${r.response.status} ${(await r.response.text()).match(/token-required|bad-token/)?.[0] ?? '?'}`;
+
+  test('private exposure + NO token is a 404 token-required, never a 101', async () => {
+    expect(await verdict(await resolveSandboxWebSocketUpgrade(wsUpgradeRequest(PRIVATE_PORT)))).toBe('404 token-required');
   });
 
-  test('KNOWN RESIDUAL: private exposure + INVALID token still upgrades at the CP', async () => {
-    const r = await resolveSandboxWebSocketUpgrade(
-      wsUpgradeRequest(PRIVATE_PORT, '?t=AAAA.BBBB'),
-    );
-    expect(r.kind).toBe('upgrade');   // ← same; the token is forwarded and the edge rejects it.
+  test('private exposure + INVALID token is a 404 bad-token, never a 101', async () => {
+    expect(await verdict(await resolveSandboxWebSocketUpgrade(wsUpgradeRequest(PRIVATE_PORT, '?t=AAAA.BBBB')))).toBe('404 bad-token');
   });
 
   test('private exposure + VALID token → upgrades', async () => {

@@ -122,6 +122,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { waitForCommand } from './_helpers';
 import { audit } from '../audit';
 import { scopeAllows } from '../scopes';
+import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
 import type { AuthCtx } from '../auth';
 
 // ---------------------------------------------------------------------------
@@ -424,7 +425,14 @@ export function canManageSecrets(auth: AuthCtx): boolean {
 export function hasSecretsUse(auth: AuthCtx): boolean {
   if (auth.role === 'host' || auth.role === 'cache') return false;
   if (!Array.isArray(auth.scopes)) return true;   // unscoped ⇒ full access
-  return scopeAllows(auth.scopes, 'secrets', 'use');
+  // An OAuth-issued '*' does NOT confer secrets:use — `secrets` is never
+  // grantable over OAuth, even under '*' (oauth.ts OAUTH_EXCLUDED_SCOPE_
+  // RESOURCES). This is the sibling path the /v1 gate cannot catch: the
+  // sandbox-secret bind route (/v1/sandboxes/<id>/secrets) is graded
+  // `sandboxes:write`, so this handler-level check is the real secrets:use
+  // gate for it (sandboxSecrets.ts denyMutation). For API keys and sessions
+  // starExcept is undefined, so '*' still confers use — unchanged.
+  return scopeAllows(auth.scopes, 'secrets', 'use', auth.oauth ? OAUTH_EXCLUDED_SCOPE_RESOURCES : undefined);
 }
 
 /** Fields whose edit is disclosure, in every spelling the body may use. */

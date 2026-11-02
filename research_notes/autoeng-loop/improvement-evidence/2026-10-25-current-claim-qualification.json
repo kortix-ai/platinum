@@ -1,0 +1,343 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-10-25T02:44:37.558293+00:00",
+  "baseline": "ce28af37fca77b59f04cc3687e2ad3e9ad12c072",
+  "sourceClaimSHA256": "118d71e0b0df2e91f73a603dd69a873bc2fa67c8ea470d6ae55bdc16605ee5e3",
+  "scope": "frozen_private_native_claim_measurement_harness_and_evidence_only_not_serving_runtime",
+  "qualification": "UNQUALIFIED_REFERENCE_PRECISION",
+  "score": null,
+  "performanceWin": false,
+  "candidateTimingAuthorized": false,
+  "candidateTimingWindows": 0,
+  "productQuerySchemaMigrationIndexChanges": false,
+  "deliveryMeaning": "Frozen replayable proof harness, completefirst-failurelineage andappend-onlyhistoricalrecord only. No servingruntime/canonicalnativebankcutover orperformanceoptimizationclaimed.",
+  "nativeCorrectness": {
+    "currentOwningSuites": {
+      "hostCommandClaim": 7,
+      "commandLongPoll": 16,
+      "buildScheduler": 6,
+      "pass": 29,
+      "fail": 0,
+      "skip": 0
+    },
+    "completedReferenceWindows": 6,
+    "fixedReferenceScoreAndDrainOperations": 8480,
+    "fixedScoreOperations": 8400,
+    "actualNativeHandoffs": 1200,
+    "fullNativeProducerRowsChecked": 3600,
+    "allExecutedReferenceWindowsPassedCorrectnessAcquisitionAndCleanup": true,
+    "exactActualReturnedFields": true,
+    "nativeTimestampPrecision": "PGsemantictimestamptzcomparison,nolossyJSDateconversion",
+    "causalOrder": "genuinenativecompletionreceipt<=actualclaimhandoffonthesameprocessmonotonicclock;late/missingreceiptUNPROVEN,neverhealedbyreadback",
+    "sourceScopeLimits": [
+      "Observed native client handoff ordering,not new SQLsnapshot-linearizationtheorem",
+      "No guest/HTTP/fleet/full549-bank/eight-loadcertification"
+    ]
+  },
+  "honestyControls": {
+    "nativeFenceRemovalRejected": true,
+    "corruptActualReturnedFieldsRejected": [
+      "op",
+      "sandbox_id",
+      "payload",
+      "created_at",
+      "picked_at",
+      "status"
+    ],
+    "postHandoffCompletionWitness": "UNPROVEN_BLOCKS_TIMING",
+    "positiveNativeControlHandoffs": 2,
+    "nativeRawVolumeCrash": {
+      "producerExit": 137,
+      "exactRetainedBytes": 386,
+      "rawSHA256": "0e762d3706cfe16fdba8cd367e70b715693bcf766b041ed6ed87851bf715cdc6",
+      "fixedPlannedSlots": 1200,
+      "done": 1,
+      "missing": 1199,
+      "partialRecordErrors": 1,
+      "p95": null,
+      "scope": "syntheticledgerfault,notSQLsamplesorpowerlossproof"
+    },
+    "firstFaultControl": {
+      "passed": true,
+      "counterfactualWithoutImmediateGuard": "secondarydiagnosticreplacedprimaryfailure",
+      "withGuard": "originalprimaryacquisitionfailurepreserved",
+      "beforeNativeRerun": false,
+      "intentionalFaultedNativeWindowsRemainUnqualified": true,
+      "fixedPlannedSlotsEach": 1840,
+      "doneEach": 2,
+      "errorsEach": 1,
+      "missingEach": 1837
+    }
+  },
+  "referenceCalibration": {
+    "preregistrationSHA256": "b7558907c8171680daf63f7daaad19be3e8e154248742cc1023fe0b23dfcc1d6",
+    "harnessSHA256": "981569119055dd188ec9fa70ff3f785a89e23240bbf6b9d7de224f0e6e0aa05f",
+    "oracleSHA256": "83cdb81d503fc7c96166683e4887456feec53f3da0bfca19586383e910c11c76",
+    "controllerSHA256": "f25e4f0eaafe97d44f4467790ba3b3f8cac956ecc06799613ab80e1630263a2f",
+    "approvedWindows": 16,
+    "completedWindows": 6,
+    "completedPairs": 3,
+    "passingPairs": 2,
+    "firstFailureMetric": "quiet completion:delete",
+    "pairedP95ScheduledUs": [
+      12904,
+      13612
+    ],
+    "pairedMaxMinRatio": 1.0548667079975202,
+    "fixedMaxMinRatio": 1.05,
+    "decision": "STOP;10remainingreferencewindowsandallcandidatewindowsnotexecuted;no retry/rescore/guardrelaxation",
+    "sourceQueryUnchanged": true,
+    "lateWitnessOrAcquisitionFailuresInExecutedReferenceWindows": 0
+  },
+  "unscoredReadWork": {
+    "freshIndexControl": {
+      "assertions": 56,
+      "scenarios": 3,
+      "rootBufferPairs": {
+        "noDeleteHistory": [
+          1233,
+          362
+        ],
+        "mixedTiedHistory": [
+          7661,
+          314
+        ],
+        "denseNoHistory": [
+          3286,
+          2249
+        ]
+      },
+      "credit": "diagnosticworkonly,notlatency"
+    },
+    "selectiveFactorAlternative": "WITHHELD:split-onlyanddelete-onlyindexbothincreasedwork inno-deletehistory;not safe toassumemigration-before-code orrollbackphase",
+    "agedIndexControl": {
+      "scope": "UNSCORED_NATIVE_CAPTURED_SQL_READ_WORK_NOT_LATENCY",
+      "passedModelAndRollbackAssertions": 132,
+      "plans": 30,
+      "logicalPreimagesIdentical": true,
+      "variants": [
+        {
+          "variant": "baseline",
+          "assertions": 44,
+          "preimage": {
+            "n": 18490,
+            "digest": "2e6de024cd28ae35e35ea2f422e4bd1e"
+          },
+          "historyRows": 18432,
+          "maxNewUnfinishedHistoryPerBatch": 576,
+          "beforeVacuumRootBuffers": [
+            200109,
+            200123,
+            197771,
+            197768,
+            197773
+          ],
+          "afterOrdinaryVacuumRootBuffers": [
+            22318,
+            22318,
+            22322,
+            22318,
+            22321
+          ],
+          "agedIndexBytes": null,
+          "afterOrdinaryVacuumIndexBytes": null,
+          "agedTableStats": [
+            {
+              "n_live_tup": "22522",
+              "n_dead_tup": "55111",
+              "n_tup_ins": "18490",
+              "n_tup_upd": "55296",
+              "n_tup_hot_upd": "309",
+              "last_autovacuum": null,
+              "last_autoanalyze": null
+            }
+          ],
+          "initialTableAutovacuum": {
+            "autovacuum": "on",
+            "vacuum_scale": "0.2",
+            "vacuum_threshold": "50",
+            "insert_scale": "0.2",
+            "reloptions": null
+          },
+          "diagnosticReloptions": [
+            "autovacuum_enabled=false"
+          ]
+        },
+        {
+          "variant": "fresh-index",
+          "assertions": 44,
+          "preimage": {
+            "n": 18490,
+            "digest": "2e6de024cd28ae35e35ea2f422e4bd1e"
+          },
+          "historyRows": 18432,
+          "maxNewUnfinishedHistoryPerBatch": 576,
+          "beforeVacuumRootBuffers": [
+            390,
+            404,
+            388,
+            385,
+            390
+          ],
+          "afterOrdinaryVacuumRootBuffers": [
+            324,
+            324,
+            328,
+            324,
+            327
+          ],
+          "agedIndexBytes": 16384,
+          "afterOrdinaryVacuumIndexBytes": 16384,
+          "agedTableStats": [
+            {
+              "n_live_tup": "22522",
+              "n_dead_tup": "55111",
+              "n_tup_ins": "18490",
+              "n_tup_upd": "55296",
+              "n_tup_hot_upd": "309",
+              "last_autovacuum": null,
+              "last_autoanalyze": null
+            }
+          ],
+          "initialTableAutovacuum": {
+            "autovacuum": "on",
+            "vacuum_scale": "0.2",
+            "vacuum_threshold": "50",
+            "insert_scale": "0.2",
+            "reloptions": null
+          },
+          "diagnosticReloptions": [
+            "autovacuum_enabled=false"
+          ]
+        },
+        {
+          "variant": "aged-index",
+          "assertions": 44,
+          "preimage": {
+            "n": 18490,
+            "digest": "2e6de024cd28ae35e35ea2f422e4bd1e"
+          },
+          "historyRows": 18432,
+          "maxNewUnfinishedHistoryPerBatch": 576,
+          "beforeVacuumRootBuffers": [
+            1197,
+            1211,
+            1195,
+            1192,
+            1197
+          ],
+          "afterOrdinaryVacuumRootBuffers": [
+            415,
+            415,
+            419,
+            415,
+            418
+          ],
+          "agedIndexBytes": 3555328,
+          "afterOrdinaryVacuumIndexBytes": 3555328,
+          "agedTableStats": [
+            {
+              "n_live_tup": "22522",
+              "n_dead_tup": "55111",
+              "n_tup_ins": "18490",
+              "n_tup_upd": "55296",
+              "n_tup_hot_upd": "309",
+              "last_autovacuum": null,
+              "last_autoanalyze": null
+            }
+          ],
+          "initialTableAutovacuum": {
+            "autovacuum": "on",
+            "vacuum_scale": "0.2",
+            "vacuum_threshold": "50",
+            "insert_scale": "0.2",
+            "reloptions": null
+          },
+          "diagnosticReloptions": [
+            "autovacuum_enabled=false"
+          ]
+        }
+      ],
+      "findings": [
+        "Aged candidate read work exceeds fresh candidate in the same logical fixture, so fresh-index diagnostics alone understate mature physical work.",
+        "In this bounded adversarial vacuum-stall fixture, both candidate physical states use fewer root buffers than baseline before and after ordinary VACUUM; this does not establish p95 or writer non-regression."
+      ],
+      "qualification": "NO_TIMING_OR_RELEASE_AUTHORITY;referenceprecisionfailedandcandidatewithheld",
+      "limits": [
+        "18,432historyrows prepared by bounded bulkSQLpending/claim-column/ACK/finish updates; not guest oractualworkflowexecutioncredit",
+        "Autovacuum disabled only inownedclones, not anassertionaboutproduction; noVACUUMFULLbetweenphases",
+        "PreimageheapreadsandnormalBtree/heappruningmayalterdead-versionstate; five passesaresequentialdiagnosticsnotindependentstatisticalreplicates",
+        "All3clonedDBsremoved; prior2failedfixturespreserved; originalmissingIDsnotreconstructed"
+      ],
+      "timingCredit": false,
+      "candidateReleaseAuthorized": false
+    }
+  },
+  "sourceAndRuntime": {
+    "Bun": "1.4.2 arm64 exactpinneddigest",
+    "PostgreSQL": "16.15 arm64 exactpinneddigest",
+    "canonicalRegisteredSQL": 146,
+    "canonicalOperationalApplied": 38,
+    "canonicalOperationalExcluded": "bauth_cutover.sql perworkflow",
+    "runtimePinOrProfileChanges": false,
+    "privateInputFilesRead": false
+  },
+  "cleanup": {
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-current-claim-cleanup.json",
+    "rootAbsent": true,
+    "remainingOwnedContainers": 0,
+    "remainingOwnedVolumes": 0,
+    "remainingOwnedNetworks": 0,
+    "postPoolCloseCounts": {
+      "hosts": 0,
+      "commands": 0,
+      "sandboxes": 0,
+      "templates": 0,
+      "orgs": 0,
+      "watermarks": 0,
+      "deletions": 0,
+      "hostEvents": 0,
+      "experimentalIndexes": 0,
+      "otherClientSessions": 0
+    },
+    "logicalBytesRemoved": 438251289,
+    "physicalBytesFreedClaim": null
+  },
+  "humanQA": {
+    "checkedAt": "2026-10-25T02:33:39.444082+00:00",
+    "state": "BLOCKED",
+    "scope": "dedicated-org Dev dashboard recorded human flow; separate from native private-DB component proof",
+    "credentialPresenceOnly": {
+      "PT_QA_API_KEY": false,
+      "PT_QA_VERCEL_BYPASS": false,
+      "QA_USER": false,
+      "QA_PASS": false
+    },
+    "slackCliPresent": false,
+    "apiRequestsMade": 0,
+    "recorderSandboxesCreated": 0,
+    "personalProfileFallback": false,
+    "productionAccess": false,
+    "verdict": "No browser/guest/Dev UI or Slack PASS claimed; native29integrationtestsandprivateDBdynamicgatesdonotsubstituteforthisflow."
+  },
+  "historyAndLimits": {
+    "oldCf382Calibration": "StillUNQUALIFIED61,980us>50,000us;causeUNKNOWN,currentcounterdata donotproveoldcause",
+    "frozenC8": "Notaccessed/changed;no rerating",
+    "sharedDevProduction": "No load ormutations",
+    "panelPasswordProfilesKeys": "Unchanged",
+    "statisticalOrFleetWIN": false
+  },
+  "rawEvidence": {
+    "archive": {
+      "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-current-claim-evidence.tar.xz",
+      "bytes": 6398224,
+      "sha256": "f7d2905d188ba9699b2b760d0c2b2cd9be3d919ad9a4da11b7a215c7b98101c6"
+    },
+    "manifestPath": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-current-claim-evidence.manifest.json",
+    "memberFiles": 893,
+    "memberBytes": 106137807,
+    "allMemberHashesVerified": true,
+    "firstFailuresRetained": true,
+    "evidenceIndex": "evidence-index.json"
+  }
+}

@@ -10,6 +10,7 @@ import { internalRequest } from '../core/dispatch';
 import { exec, runCode } from '../core/execService';
 import * as fs from '../core/fileService';
 import { registerSessionRoutes } from './sessions';
+import { parsePortParam } from '../../portParam';
 import type { AuthCtx, NeutralFileEntry } from '../core/types';
 
 type Vars = { auth: AuthCtx };
@@ -118,7 +119,12 @@ function pickEnv(...candidates: unknown[]): Record<string, string> | undefined {
 daytonaToolboxRoute.post('/:id/process/execute', async (c) => {
   try {
     const b = await c.req.json().catch(() => ({}));
-    const r = await exec(c.get('auth'), c.req.param('id'), b.command ?? '', {
+    // Daytona's API requires `command`; running `sh -c ''` instead answered 200
+    // for a request that asked for nothing.
+    if (typeof b?.command !== 'string' || b.command.trim() === '') {
+      throw new CompatError(400, 'command is required', 'invalid_request');
+    }
+    const r = await exec(c.get('auth'), c.req.param('id'), b.command, {
       cwd: b.cwd, env: pickEnv(b.env, b.envs), timeoutMs: typeof b.timeout === 'number' ? b.timeout * 1000 : undefined,
     });
     return c.json(execResponse(r));
@@ -530,11 +536,8 @@ daytonaToolboxRoute.get('/:id/port/:port/in-use', async (c) => {
   try {
     // Validated as an integer here and compared in TS — the value is never
     // interpolated into a shell command.
-    const raw = c.req.param('port');
-    const port = /^\d{1,5}$/.test(raw) ? parseInt(raw, 10) : NaN;
-    if (!(port >= 1 && port <= 65535)) {
-      throw new CompatError(400, 'port must be an integer between 1 and 65535', 'invalid_request');
-    }
+    const port = parsePortParam(c.req.param('port'));
+    if (port === null) throw new CompatError(400, 'port must be an integer between 1 and 65535', 'invalid_request');
     const ports = await listeningPorts(c.get('auth'), c.req.param('id'));
     return c.json({ isInUse: ports.includes(port) });
   } catch (e) { return fail(c, e); }

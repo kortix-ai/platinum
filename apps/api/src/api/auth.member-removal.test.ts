@@ -10,7 +10,7 @@
 
 import { beforeEach, expect, mock, test } from 'bun:test';
 import { Hono } from 'hono';
-import { apiKeys } from '../db/schema';
+import { apiKeys, authInvalidations } from '../db/schema';
 import { bauthMember, bauthSession } from '../auth/schema';
 
 let memberRow: any;
@@ -20,6 +20,7 @@ let ownerCount = 2;
 let transactionCount = 0;
 let txUpdates: Array<{ table: any; values: any }> = [];
 let txDeletes: any[] = [];
+let txInserts: Array<{ table: any; values: any }> = [];
 let auditCalls: Array<{ event: string; options: any }> = [];
 
 const tx = {
@@ -31,13 +32,17 @@ const tx = {
           where() {
             return {
               returning: async () => table === apiKeys
-                ? [{ id: 'key_1' }, { id: 'key_2' }]
+                ? [{ id: 'key_1', prefix: 'pt_live_key1' }, { id: 'key_2', prefix: 'pt_live_key2' }]
                 : [],
             };
           },
         };
       },
     };
+  },
+  // recordAuthInvalidations() — the rows other control-plane processes poll.
+  insert(table: any) {
+    return { values: async (values: any) => { txInserts.push({ table, values }); } };
   },
   delete(table: any) {
     txDeletes.push(table);
@@ -101,6 +106,7 @@ beforeEach(() => {
   transactionCount = 0;
   txUpdates = [];
   txDeletes = [];
+  txInserts = [];
   auditCalls = [];
 });
 
@@ -114,6 +120,14 @@ test('member removal revokes active org keys and deletes membership atomically',
   expect(txUpdates[0].table).toBe(apiKeys);
   expect(txUpdates[0].values.revokedAt).toBeInstanceOf(Date);
   expect(txDeletes).toEqual([bauthMember, bauthSession]);
+  // Every other control-plane process (the other blue-green colour, the other
+  // region) learns of all three credential kinds from rows written in this
+  // same transaction — not only this process's evict() (authInvalidation.ts).
+  expect(txInserts).toHaveLength(1);
+  expect(txInserts[0].table).toBe(authInvalidations);
+  expect(txInserts[0].values.map((v: any) => v.cacheKey).sort()).toEqual([
+    'apikey:pt_live_key1', 'apikey:pt_live_key2', 'member:org_1:usr_removed', 'session:ses_1',
+  ]);
 
   expect(auditCalls).toHaveLength(1);
   expect(auditCalls[0]).toMatchObject({
@@ -149,6 +163,7 @@ test('a blocked last-owner removal kills no sessions', async () => {
   expect(res.status).toBe(409);
   expect(txDeletes).toHaveLength(0);
   expect(txUpdates).toHaveLength(0);
+  expect(txInserts).toHaveLength(0);
   expect(auditCalls).toHaveLength(0);
 });
 

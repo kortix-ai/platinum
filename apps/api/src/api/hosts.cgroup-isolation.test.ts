@@ -91,12 +91,16 @@ test('reconciler auto-uncordon must not clear a cgroup-isolation cordon', () => 
   const end = SRC.indexOf('`);', i);
   expect(end).toBeGreaterThan(i);
   const seg = SRC.slice(i, end);
+  // The sweep clears only the cordons it set itself: an ALLOW-list (#1579), so a
+  // new cordon reason is sticky by default instead of silently auto-cleared.
+  const allow = seg.match(/COALESCE\(h\.metadata->>'cordonReason', ''\) IN \(([^)]*)\)/)?.[1];
+  expect(allow, 'auto-uncordon allow-list present').toBeTruthy();
   // The guard: disk/boot health says nothing about whether pt-vms.slice is loaded.
-  expect(seg).toContain("COALESCE(h.metadata->>'cordonReason', '') <> 'cgroup_isolation'");
+  expect(allow).not.toContain("'cgroup_isolation'");
   // Probation is exempt for a related reason: this step clears on the ABSENCE
   // of failed_start events, but a cordoned host is handed no work, so absence
   // is guaranteed and proves nothing. Only a real boot lifts probation.
-  expect(seg).toContain("COALESCE(h.metadata->>'cordonReason', '') <> 'probation'");
+  expect(allow).not.toContain("'probation'");
   // …and the health predicates it replaces are untouched.
   expect(seg).toContain('health.stuck_boots = 0');
   expect(seg).toContain('health.disk_pct < 82');

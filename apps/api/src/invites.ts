@@ -9,6 +9,8 @@
 // The helper stamps audit rows with the TARGET org (via auditRaw + ctxActor),
 // which differs from auth.orgId on the admin path.
 import { db } from './db/client';
+// bauth_invitation is GLOBAL (db/ownership.ts): the insert goes through dbGlobal.
+import { dbGlobal } from './db/global';
 import { bauthInvitation, bauthMember, bauthOrganization, bauthUser } from './auth/schema';
 import { eq, and, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -103,7 +105,7 @@ export async function createInvite(c: any, input: CreateInviteInput): Promise<Cr
 
   const id = `inv_${ulid()}`;
   const expiresAt = new Date(Date.now() + INVITE_TTL_MS);
-  await db.insert(bauthInvitation).values({
+  await dbGlobal.insert(bauthInvitation).values({
     id, organizationId: orgId, email, role, status: 'pending', expiresAt, inviterId: inviterUserId,
   });
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -630,6 +631,132 @@ func TestProcLogsOffsetsAndLimit(t *testing.T) {
 	}
 	if second.Drained == nil || !*second.Drained {
 		t.Fatalf("proc_logs did not state that final output was drained: %+v", second)
+	}
+}
+
+// Wait for the real log reader at a controlled ring lock, rather than hoping a
+// sleep schedules it between the child's final write and EOF. The stack probe
+// is only a test barrier; neither process output nor EOF is synthesized.
+func waitForProcLogRead(t *testing.T, ring *procRing) {
+	t.Helper()
+	needle := fmt.Sprintf("(*procRing).ReadFrom(%p,", ring)
+	buf := make([]byte, 64*1024)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		n := runtime.Stack(buf, true)
+		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+			if strings.Contains(stack, needle) && strings.Contains(stack, ".doProcLogs(") {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("proc_logs did not reach the controlled ring read")
+}
+
+func TestProcLogsDoesNotCertifyUnreadFinalOutput(t *testing.T) {
+	for _, mode := range []string{"normal", "signal", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			resetProcRegistry(t)
+			cmd := "read token; printf '\\377\\000final-stdout'; exit 7"
+			timeout := 0
+			wantCode, wantSignal := 7, 0
+			if mode != "normal" {
+				cmd = "read token; printf '\\377\\000final-stdout'; exec sleep 30"
+				wantCode, wantSignal = 137, int(syscall.SIGKILL)
+			}
+			if mode == "timeout" {
+				timeout = 1500
+			}
+			start := doProcStart(req{Cmd: []string{"sh", "-c", cmd}, TimeoutMs: timeout})
+			if !start.OK {
+				t.Fatalf("proc_start: %s", start.Error)
+			}
+			p := procReg.get(start.Handle)
+			t.Cleanup(func() {
+				_ = p.signal(syscall.SIGKILL, true)
+				select {
+				case <-p.done:
+				case <-time.After(5 * time.Second):
+					t.Error("managed child cleanup did not finish")
+				}
+				p.releaseFDs()
+			})
+
+			// Pause a poll after its empty stdout read. The child remains alive
+			// until stdin is released; its pumps still append real final bytes.
+			p.stderr.mu.Lock()
+			locked := true
+			defer func() {
+				if locked {
+					p.stderr.mu.Unlock()
+				}
+			}()
+			first := make(chan resp, 1)
+			go func() { first <- doProcLogs(req{Handle: start.Handle, Limit: 3}) }()
+			waitForProcLogRead(t, p.stderr)
+			waits := make(chan resp, 1)
+			go func() { waits <- doProcWait(req{Handle: start.Handle, TimeoutMs: 5000}) }()
+			if r := doProcStdin(req{Handle: start.Handle, Data: base64.StdEncoding.EncodeToString([]byte("go\n"))}); !r.OK {
+				t.Fatalf("release child stdin: %+v", r)
+			}
+			const payload = "\xff\x00final-stdout"
+			if mode == "signal" {
+				deadline := time.Now().Add(5 * time.Second)
+				for p.stdout.Total() != int64(len(payload)) && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				if p.stdout.Total() != int64(len(payload)) {
+					t.Fatal("child did not write its final output")
+				}
+				if r := doProcSignal(req{Handle: start.Handle, Signal: wantSignal}); !r.OK {
+					t.Fatalf("terminate child: %+v", r)
+				}
+			}
+			w := <-waits
+			if !w.OK || wireBool(t, w.Running, "running") || wireBool(t, w.TimedOut, "timed_out") ||
+				w.ExitCode != wantCode || w.Signal != wantSignal {
+				t.Fatalf("proc_wait: %+v", w)
+			}
+			p.stderr.mu.Unlock()
+			locked = false
+
+			page := <-first
+			var output []byte
+			for polls := 0; ; polls++ {
+				if !page.OK || page.StdoutDropped != 0 || page.StderrDropped != 0 || page.Stderr != "" {
+					t.Fatalf("proc_logs: %+v", page)
+				}
+				data, err := base64.StdEncoding.DecodeString(page.Stdout)
+				if err != nil || len(data) > 3 {
+					t.Fatalf("log page: data=%x error=%v", data, err)
+				}
+				output = append(output, data...)
+				if page.StdoutOffset != int64(len(output)) {
+					t.Fatalf("offset=%d collected=%d", page.StdoutOffset, len(output))
+				}
+				if !wireBool(t, page.Running, "running") && wireBool(t, page.Drained, "drained") && len(data) == 0 {
+					break
+				}
+				if polls > len(payload) {
+					t.Fatal("tail never reached an empty terminal page")
+				}
+				page = doProcLogs(req{Handle: start.Handle, Offset: page.StdoutOffset, Limit: 3})
+			}
+			if string(output) != payload {
+				t.Fatalf("terminal tail collected %x, want %x", output, payload)
+			}
+			if page.ExitCode != wantCode || page.Signal != wantSignal {
+				t.Fatalf("terminal logs disagree with wait: %+v", page)
+			}
+			if err := syscall.Kill(start.Pid, 0); err != syscall.ESRCH {
+				t.Fatalf("child %d was not reaped: %v", start.Pid, err)
+			}
+			var ws syscall.WaitStatus
+			if _, err := syscall.Wait4(start.Pid, &ws, syscall.WNOHANG, nil); err != syscall.ECHILD {
+				t.Fatalf("child %d wait status was not consumed: %v", start.Pid, err)
+			}
+		})
 	}
 }
 

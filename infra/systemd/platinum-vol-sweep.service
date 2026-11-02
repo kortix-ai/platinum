@@ -1,0 +1,35 @@
+[Unit]
+Description=Platinum volume block sweep (billing and reclaim), out of the API process
+After=network-online.target
+Wants=network-online.target
+# A run that dies (throw, OOM kill at MemoryMax, timeout) cannot report itself.
+OnFailure=platinum-vol-sweep-alert.service
+
+[Service]
+Type=oneshot
+# A big org's sweep runs for days, longer than the control plane stays up
+# between deploys (prod 2026-10-30: ~12 restarts a day, a 9,841-volume org's
+# walk redone by each and never finished). A deploy does not touch this unit.
+# The script exits at once when no run is due (region_state), and the sweep
+# lease keeps it single-holder across boxes. See apps/api/scripts/vol-sweep.ts.
+# Same env files, in the same order, as platinum-control-plane@.service.
+EnvironmentFile=-/etc/platinum.env
+EnvironmentFile=-/etc/platinum/node.env
+WorkingDirectory=/opt/platinum/apps/api
+ExecStart=/root/.bun/bin/bun scripts/vol-sweep.ts
+Nice=10
+CPUQuota=100%
+# The engine holds a fixed working set (spill files on local disk, bounded map
+# cache and pools; src/vol/sweep.ts), well under this.
+MemoryMax=4G
+# A run is resumable per shard, and a big org's healthy run can take days:
+# this is MAX_RUN_AGE_MS (7 d, src/vol/sweep.ts) plus slack, so a run that is
+# advancing is never killed and paged as failed. A hang is caught sooner: a
+# run with no progress for an hour releases its lease, is recorded
+# interrupted and exits 1 (scripts/vol-sweep.ts), and the next tick resumes
+# it. A stop (reboot, operator) saves the run and lets its lease go within
+# the script's 60 s.
+TimeoutStartSec=8d
+KillSignal=SIGTERM
+TimeoutStopSec=90
+SuccessExitStatus=0

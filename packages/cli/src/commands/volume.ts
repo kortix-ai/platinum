@@ -55,31 +55,41 @@ function remoteArg(s: unknown, what = 'path'): RemoteRef {
 
 function volumeArg(s: unknown): string {
   const v = String(s ?? '');
-  if (!VOLUME_NAME.test(v)) throw new CliError(`invalid volume name ${JSON.stringify(v)}`, 'names are 1-63 of [A-Za-z0-9._-], starting with a letter or digit');
+  if (!VOLUME_NAME.test(v)) throw new CliError(`invalid volume name ${JSON.stringify(v)}`, 'volume names are 1-63 letters, numbers, dots, dashes or underscores, starting with a letter or number');
   return v;
 }
 
 /** A volume flag on `pt sandbox create -v` / `pt shell -v`:
- *  `NAME[:/mount][:ro][:subdir=/x]`. Without a mount path it lands at `defaultRoot/NAME`. */
-export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: string; mount: { volume: string; read_only: boolean; subdir: string } } {
+ *  `NAME[:/mount][:ro][:subdir=/x][:optional]`. Without a mount path it lands at `defaultRoot/NAME`.
+ *  `:optional` sends `required: false`: the create never fails for that mount. */
+export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: string; mount: { volume: string; read_only: boolean; subdir: string; share?: 'node' | 'private'; share_fallback?: 'refuse' | 'private'; required?: false } } {
   const parts = String(spec).split(':');
   const volume = volumeArg(parts.shift());
   let path = '';
   let readOnly = false;
   let subdir = '';
+  // `:share=node|private` and `:fallback=refuse|private` (preview,
+  // deliberately not in the usage strings while node share is dark). Only
+  // sent when given.
+  let share: 'node' | 'private' | undefined;
+  let fallback: 'refuse' | 'private' | undefined;
+  let optional = false;
   for (const p of parts) {
     if (p.startsWith('/') && !path) path = p;
     else if (p === 'ro') readOnly = true;
     else if (p === 'rw') readOnly = false;
     else if (p.startsWith('subdir=')) subdir = p.slice('subdir='.length);
-    else throw new CliError(`invalid volume flag ${JSON.stringify(spec)}`, 'use NAME:/mount[:ro][:subdir=/path]');
+    else if (p === 'share=node' || p === 'share=private') share = p.slice('share='.length) as 'node' | 'private';
+    else if (p === 'fallback=refuse' || p === 'fallback=private') fallback = p.slice('fallback='.length) as 'refuse' | 'private';
+    else if (p === 'optional') optional = true;
+    else throw new CliError(`invalid volume flag ${JSON.stringify(spec)}`, 'use NAME:/mount[:ro][:subdir=/path][:optional]');
   }
   if (!path) {
     if (!defaultRoot) throw new CliError(`volume flag ${JSON.stringify(spec)} needs a mount path`, 'use NAME:/mount[:ro][:subdir=/path]');
     path = `${defaultRoot}/${volume}`;
   }
   if (subdir && !subdir.startsWith('/')) throw new CliError(`subdir must be absolute, got ${JSON.stringify(subdir)}`);
-  return { path, mount: { volume, read_only: readOnly, subdir } };
+  return { path, mount: { volume, read_only: readOnly, subdir, ...(share ? { share } : {}), ...(fallback ? { share_fallback: fallback } : {}), ...(optional ? { required: false as const } : {}) } };
 }
 
 /** citty gives a string for one repeated flag and an array for several. */
@@ -384,6 +394,20 @@ const stat = defineCommand({
   }, { resourceIds: false }),
 });
 
+const du = defineCommand({
+  meta: { name: 'du', description: 'Show a folder\'s size and whether a sub_path mount of it fits the folder-mount cap: `pt vol du NAME:/folder`.' },
+  args: {
+    ...GLOBAL_ARGS,
+    target: { type: 'positional', required: true, description: 'NAME or NAME:/folder' },
+    at: { type: 'string', description: 'Read at a commit id or tag instead of head' },
+  },
+  run: handler(async (ctx, args) => {
+    const r = remoteArg(String(args.target).includes(':') ? args.target : `${args.target}:/`);
+    const v = await vol(ctx, r.volume);
+    render(await call(() => v.files.usage(r.path, { at: args.at })), ctx.output);
+  }, { resourceIds: false }),
+});
+
 const notFound = (e: unknown) => e instanceof NotFoundError || (e as any)?.status === 404;
 
 /** Stat a volume path, or null when it does not exist. */
@@ -646,6 +670,41 @@ const log = defineCommand({
   }, { resourceIds: false }),
 });
 
+const DIFF_MARK: Record<string, string> = { added: 'A', modified: 'M', deleted: 'D', renamed: 'R' };
+const diffSize = (c: { before: { size: number } | null; after: { size: number } | null }) =>
+  c.before && c.after ? (c.before.size === c.after.size ? String(c.after.size) : `${c.before.size} → ${c.after.size}`)
+    : String((c.after ?? c.before)?.size ?? 0);
+
+const diff = defineCommand({
+  meta: { name: 'diff', description: 'Show the files changed between two commits: `pt vol diff NAME [FROM] [TO]` (default: what head changed).' },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'Volume name or id' },
+    from: { type: 'positional', required: false, description: 'Commit id or tag (default: the parent of TO)' },
+    to: { type: 'positional', required: false, description: 'Commit id or tag (default head)' },
+    path: { type: 'string', description: 'Only changes under this directory' },
+  },
+  run: handler(async (ctx, args) => {
+    const v = await vol(ctx, volumeArg(args.name));
+    const opts = { from: args.from ? String(args.from) : undefined, to: args.to ? String(args.to) : undefined, path: args.path ? String(args.path) : undefined };
+    const first = await call(() => v.diffPage(opts));
+    const changes = [...first.changes];
+    for (let cursor = first.nextCursor; cursor;) {
+      const page = await call(() => v.diffPage({ ...opts, cursor: cursor! }));
+      changes.push(...page.changes);
+      cursor = page.nextCursor;
+    }
+    if (ctx.output !== 'table') return render({ from_commit_id: first.fromCommitId, to_commit_id: first.toCommitId, changes }, ctx.output);
+    note(ctx, paint.dim(`${first.fromCommitId} → ${first.toCommitId}`));
+    render(changes, ctx.output, [
+      { key: 'status', header: '', get: (c) => DIFF_MARK[c.status] ?? c.status },
+      { key: 'path', get: (c) => c.old_path ? `${c.old_path} → ${c.path}` : c.path },
+      { key: 'type' },
+      { key: 'size', get: diffSize },
+    ]);
+  }, { resourceIds: false }),
+});
+
 const tag = defineCommand({
   meta: { name: 'tag', description: 'Tag a commit (default head): `pt vol tag NAME TAG [REF]`. --delete removes the tag; no TAG lists them.' },
   args: {
@@ -814,7 +873,8 @@ const attach = defineCommand({
     let spec = new VolumeMountSpec(mount.volume);
     if (mount.subdir) spec = spec.subdir(mount.subdir);
     if (mount.read_only) spec = spec.readOnly();
-    const m = await call(() => new Sandbox(sdk(ctx), id).volumes.attach(path, spec));
+    if (mount.share) spec = spec.share(mount.share, mount.share_fallback);
+    const m = await call(() => new Sandbox(sdk(ctx), id).volumes.attach(path, spec, mount.share_fallback && !mount.share ? { shareFallback: mount.share_fallback } : undefined));
     note(ctx, paint.green('✓') + ` ${mount.volume} → ${id}:${m.mount_path} (${m.state}${mount.read_only ? ', read-only' : ''})`);
     if (m.state === 'pending') note(ctx, paint.dim(`  still mounting; check with pt vol status ${id}:${m.mount_path}`));
     emit(ctx, m);
@@ -843,9 +903,9 @@ export const volumeCommand = defineCommand({
   meta: { name: 'vol', description: 'Volumes: named, versioned filesystems you mount into sandboxes or reach directly.' },
   subCommands: {
     create, list, info, mounts, delete: del, rename, mode, limits,
-    ls, cat, stat, cp, mv, rm,
+    ls, cat, stat, du, cp, mv, rm,
     attach, detach, publish, wait,
-    log, tag, restore, fork,
+    log, diff, tag, restore, fork,
     commit: mountOp('commit', 'Commit a mount now and wait until durable (inside a sandbox).'),
     pull: mountOp('pull', 'Commit, then switch a mount to the latest head (inside a sandbox).'),
     status: mountOp('status', "Show a mount's state and dirty bytes (inside a sandbox)."),

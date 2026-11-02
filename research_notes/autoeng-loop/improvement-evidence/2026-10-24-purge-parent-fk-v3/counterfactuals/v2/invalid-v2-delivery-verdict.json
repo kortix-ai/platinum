@@ -1,0 +1,27 @@
+{
+  "status": "DELIVERY_INVALID_UNQUALIFIED",
+  "reason": "Actual fixed-local-window dispatch deadline exceeded100ms. Source stopped after complete raw window, before cleanup of failed window; no A/A admission, AA2, ABBA, candidate creation, retry or rescore.",
+  "requiredSamples": 20,
+  "recordedWindows": 3,
+  "recordedWrites": 120,
+  "recordedParentDeletes": 57,
+  "everyRecordedOraclePass": true,
+  "early": 0,
+  "lateOperations": [
+    {
+      "sample": 2,
+      "kind": "write",
+      "i": 35,
+      "id": "pfk-1035",
+      "scheduled": 22196.319165,
+      "began": 22324.704514,
+      "lagMs": 128.38534900000013
+    }
+  ],
+  "completionLate": 0,
+  "failedEpochWriteP95NotComputed": true,
+  "candidateCreated": false,
+  "comparisonsAccepted": false,
+  "performanceClaim": null,
+  "priorInvalidAttemptsRetained": true
+}

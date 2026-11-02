@@ -6,7 +6,7 @@
 // `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
 // was migrated to bauth_* in migrations/bauth_cutover.sql.
 
-import { pgTable, text, integer, bigint, bigserial, numeric, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, check, customType, type AnyPgColumn } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, bigserial, numeric, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, check, customType, doublePrecision, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
 
@@ -838,7 +838,9 @@ export const webhooks = pgTable('webhooks', {
   // secrets.ts) — kept nullable for the migration window; new rows store only
   // secretEnc and leave this null. Drop in a follow-up once all rows backfilled.
   secret:    text('secret'),
-  secretEnc: jsonb('secret_enc').$type<{ n: string; c: string }>(),
+  // `{n,c}` (legacy, context-free) or `{v:2,n,c}` (bound to this row's id and
+  // org through the AAD). Read and written only through webhookSecret.ts.
+  secretEnc: jsonb('secret_enc').$type<{ v?: 2; n: string; c: string }>(),
   events:    jsonb('events').$type<string[]>().notNull().default([]),
   enabled:   boolean('enabled').notNull().default(true),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -881,6 +883,33 @@ export const tokenRevocations = pgTable('token_revocations', {
   revokedAt: timestamp('revoked_at', { withTimezone: true }).defaultNow().notNull(),
   reason:    text('reason'),
 });
+
+// Credentials revoked or changed, for the OTHER control-plane processes.
+//
+// authenticate() keeps api_keys / bauth_member / bauth_session rows in a
+// per-process cache (authCache.ts) and the process that revokes evicts its own
+// copy. Every other process — the second colour of a blue-green swap, the US
+// control plane — kept accepting a revoked key until its 30 s TTL ran out
+// (measured: 30,180 ms EU→US, reports/us-east-repair-2026-09-27.md). Each
+// revoke now appends the evicted cache keys here IN ITS OWN TRANSACTION, and
+// every process polls for rows it has not seen (authInvalidation.ts).
+//
+// GLOBAL (db/ownership.ts): the regional copy arrives through the same logical
+// replication transaction as the revoke it describes, which is what makes it
+// safe for a regional control plane to read it from its replica. Append-only;
+// rows older than an hour are pruned, being worthless after one cache TTL.
+export const authInvalidations = pgTable('auth_invalidations', {
+  id:        bigserial('id', { mode: 'number' }).primaryKey(),
+  // An authCacheKey.* string (authCache.ts), never a credential: the public
+  // prefix of a key, a member's (org, user) pair, or a session id.
+  cacheKey:  text('cache_key').notNull(),
+  // clock_timestamp(), not now(): the poller windows on this column, and now()
+  // is the START of the writing transaction, which can sit behind an owner-row
+  // lock for a while before it commits (api/auth.ts member removal).
+  createdAt: timestamp('created_at', { withTimezone: true }).default(sql`clock_timestamp()`).notNull(),
+}, (t) => ({
+  createdAtIdx: index('auth_invalidations_created_at_idx').on(t.createdAt),
+}));
 
 export const sandboxes = pgTable('sandboxes', {
   id: text('id').primaryKey(),
@@ -974,6 +1003,15 @@ export const sandboxes = pgTable('sandboxes', {
   language:          text('language'),
   // Per-sandbox env vars exported to /etc/environment in the guest at boot.
   envVars:           jsonb('env_vars').$type<Record<string, string>>().default({}),
+  // Derived from env_vars by the sandboxes_env_derived trigger (drizzle 0137), never
+  // written by the app: the names alone, and a counter bumped on every env change.
+  // The hot paths read these instead of env_vars itself, an average 24 KB TOASTed
+  // jsonb (max 151 KB) that every exec and GET /:id used to fetch (prod 2026-10-16:
+  // ~238k execs and ~1M GETs a day, each a TOAST read on a 97 %-hit database).
+  // NULL keys = a row the backfill did not reach (archived/deleted): callers fall
+  // back to env_vars.
+  envVarKeys:        text('env_var_keys').array(),
+  envVersion:        integer('env_version').notNull().default(0),
   // Lineage. Set at fork/clone time so the panel can render a tree and we can
   // refuse to delete a parent while live forks reference it.
   forkedFromId:      text('forked_from_id'),
@@ -1075,8 +1113,16 @@ export const sandboxes = pgTable('sandboxes', {
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
 }, (t) => ({
   orgStateIdx:    index('sbx_org_state_idx').on(t.orgId, t.state),
+  // Exact paginated totals include undeleted stopped/archived history. A
+  // count-only key deduplicates repeated org IDs instead of scanning the wide
+  // (org_id, created_at, id) page index. Built CONCURRENTLY in the hand lane.
+  orgLiveCountIdx: index('sandboxes_org_live_count_idx').on(t.orgId).where(sql`${t.deletedAt} is null`),
   hostStateIdx:   index('sbx_host_state_idx').on(t.hostId, t.state),
   forkedFromIdx:  index('sbx_forked_from_idx').on(t.forkedFromId),
+  // ON DELETE SET NULL must find every child, including tombstones and rows in
+  // other orgs; the live-child inventory index cannot cover the self-FK probe.
+  // Built CONCURRENTLY by migrations/2026-10-24-sandboxes-parent-fk-index.sql.
+  parentFkIdx: index('sandboxes_parent_fk_idx').on(t.parentId).where(sql`${t.parentId} is not null`),
   // The heartbeat template-warm feed (hosts.ts) runs two correlated subqueries
   // per ready template — `count(*) ... WHERE template_id = t.id` and
   // `max(created_at) ... WHERE template_id = t.id`. The latter has no other
@@ -1113,6 +1159,16 @@ export const sandboxes = pgTable('sandboxes', {
   // CREATE INDEX in the transactional migrator blocks writers for the whole
   // build. Declared here so fresh deploys stay in sync — the same split
   // sbx_template_id_idx above uses.
+  // Every cell in any state, by Worker: the admin Workers view (cellStates.ts).
+  // Built CONCURRENTLY by migrations/2026-10-23-sandboxes-cells-index.sql.
+  cellsIdx: index('sandboxes_cells_idx').on(t.orgId, t.worker)
+    .where(sql`${t.runtime} = 'cell' and ${t.deletedAt} is null`),
+  // Public Worker inventory counts every undeleted association, not only cell
+  // runtimes: worker/runtime is validated by the API, not constrained by the DB.
+  // Keep the admin runtime-cell index above; build this distinct sparse index
+  // CONCURRENTLY via migrations/2026-10-23-sandboxes-worker-associations-index.sql.
+  workerAssociationsIdx: index('sandboxes_worker_associations_idx').on(t.orgId, t.worker)
+    .where(sql`${t.deletedAt} is null and ${t.worker} is not null`),
   cellPeersIdx: index('sbx_cell_peers_idx').on(t.hostId, t.orgId, t.id)
     .where(sql`${t.deletedAt} is null and ${t.state} = 'running' and ${t.runtime} = 'cell'`),
 }));
@@ -1154,6 +1210,29 @@ export const sandboxIdempotencyKeys = pgTable('sandbox_idempotency_keys', {
 }, (t) => ({
   orgActorKeyUniq: uniqueIndex('sbx_idem_org_actor_key_uniq').on(t.orgId, t.actorKey, t.key),
   createdAtIdx:    index('sbx_idem_created_at_idx').on(t.createdAt),
+}));
+
+// In-flight admissions for POST /v1/sandboxes when the create skips the
+// per-org spawn lock (limits.spawn_skip_lock_unlimited_orgs). One row per
+// create that the in-flight cap admitted and whose sandbox row is not
+// committed yet. sandbox_spawn_admit() (migration 0142) counts these plus the
+// org's provisioning/starting sandboxes and inserts one in a single short
+// statement, so the cap holds without serializing the create transaction.
+//
+// A row lives from admission until the create's own transaction deletes it in
+// the same commit that inserts the sandbox, or until the create gives it back
+// on any refusal or error. A crashed create's row stops counting at expires_at
+// and is swept by the next admission for that org. See spawnInflightGate.ts.
+//
+// No FK to the org: the org table is global and this one is regional, and an
+// admission is seconds-long state nobody else reads.
+export const sandboxSpawnAdmissions = pgTable('sandbox_spawn_admissions', {
+  id:        text('id').primaryKey(),
+  orgId:     text('org_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, (t) => ({
+  orgExpiresIdx: index('sandbox_spawn_admissions_org_expires_idx').on(t.orgId, t.expiresAt),
 }));
 
 // Per-sandbox warm-cache replicas. After a sandbox's stop-snap finishes
@@ -1271,6 +1350,12 @@ export const volumes = pgTable('volumes', {
   storageConfigFingerprint: text('storage_config_fingerprint'),
   state: text('state').notNull(),                                      // 'pending' | 'available' | 'attached' | 'deleted'
   attachedTo: text('attached_to').references(() => sandboxes.id, { onDelete: 'set null' }),
+  // A volume a sandbox owns (a create's exclusive mount with
+  // delete_with_sandbox, or the copy a fork of a root-volume sandbox made of
+  // the source's exclusive mount): attached_to names the sandbox and the
+  // volume is deleted once that sandbox is (rootVolume.ts reapRootVolumes).
+  // Root volumes say the same with mount_path '/'.
+  deleteWithSandbox: boolean('delete_with_sandbox').notNull().default(false),
   // Guest-side device path the host-agent picked when hot-attaching (e.g.
   // /dev/vdb). Stored so /detach knows what to umount + which CH disk id
   // to remove.
@@ -1356,6 +1441,10 @@ export const volumes = pgTable('volumes', {
   region: text('region'),
   forkedFromVolumeId: text('forked_from_volume_id'),
   forkedFromCommitId: text('forked_from_commit_id'),
+  // How long createVolume / forkVolume took, request work up to this row's
+  // insert. The public status page's volume create and fork medians read it
+  // (status.ts). NULL: made before the column, or by another path.
+  createMs: integer('create_ms'),
   volFormat: integer('vol_format'),
   // How mounts stay in step: 'drive' syncs both ways on its own and keeps
   // both versions of a file two writers changed; 'git' is explicit commit and
@@ -1407,6 +1496,31 @@ export const volumes = pgTable('volumes', {
   `),
 }));
 
+// Where each volume lives. A volume's rows and blocks belong to one region's
+// database and bucket (volumes is REGIONAL); this GLOBAL copy of its name and
+// home is what lets another region's control plane answer "it lives in
+// eu-west" instead of "not found", and send a create that mounts it there.
+// Written by the owning region through dbGlobal, best effort, and kept true by
+// that region's reconcile (vol/directory.ts). No FK: the volume is in another
+// database. Not unique on name: two regions may already hold the same name,
+// and a local volume always wins a lookup.
+export const volumeDirectory = pgTable('volume_directory', {
+  volumeId: text('volume_id').primaryKey(),
+  orgId: text('org_id').notNull(),
+  name: text('name').notNull(),
+  // The public region (eu-west, us-east) whose control planes own the volume.
+  region: text('region').notNull(),
+  // The storage namespace that holds its blocks (volumes.storage_config_fingerprint):
+  // the real mount boundary, finer than a region once a region has two buckets.
+  storageFingerprint: text('storage_fingerprint'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+}, (t) => ({
+  orgNameIdx: index('volume_directory_org_name_idx').on(t.orgId, sql`lower(${t.name})`).where(sql`${t.deletedAt} is null`),
+  regionIdx: index('volume_directory_region_idx').on(t.region).where(sql`${t.deletedAt} is null`),
+}));
+
 // ── Volumes v1 ─────────────────────────────────────────────────────────────
 // One row per commit. The head chain is the on_head rows ordered by seq; side
 // commits (seq NULL) are what a writer produced against a stale base, folded
@@ -1431,11 +1545,18 @@ export const volumeCommits = pgTable('volume_commits', {
   // refuse (or redirect) such a commit on this alone.
   subPath: text('sub_path').notNull().default(''),
   imageSha: text('image_sha').notNull(),
-  indexSha: text('index_sha').notNull(),
+  // NULL: the commit was accepted without its file index (ptxp-v2 P1, a
+  // single-writer mount under flags.vol_async_index_enabled) and the host
+  // has not reported it yet (vol/hostApi.ts hostCommitIndexed). The data is
+  // the image; only the files API, which reads the index, waits for it.
+  indexSha: text('index_sha'),
   sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
   logicalBytes: bigint('logical_bytes', { mode: 'number' }).notNull().default(0),
   fileCount: bigint('file_count', { mode: 'number' }).notNull().default(0),
   stats: jsonb('stats').notNull().default({}),
+  // The mount generation (a node replica's epoch) that made a mount's commit;
+  // NULL before 0156 and for commits no mount made (vol/commits.ts givenBase).
+  generation: integer('generation'),
   overwritten: jsonb('overwritten').$type<Array<{ path: string; reason: string }>>().notNull().default([]),
   overwrittenCount: integer('overwritten_count').notNull().default(0),
   s3Written: boolean('s3_written').notNull().default(false),
@@ -1452,9 +1573,28 @@ export const volumeCommits = pgTable('volume_commits', {
   // small slice of an ever-growing table; without these they seq-scan it.
   jsonPendingIdx: index('volume_commits_json_pending_idx').on(t.createdAt).where(sql`${t.s3Written} = false`),
   expiredIdx: index('volume_commits_expired_idx').on(t.expiredAt).where(sql`${t.expiredAt} is not null and ${t.purgedAt} is null`),
+  // The late-index reconciler (vol/lateIndex.ts): the few commits accepted
+  // without their index. Built CONCURRENTLY by
+  // migrations/2026-10-27-volume-commits-index-pending.sql (0157 carries the
+  // snapshot only).
+  indexPendingIdx: index('volume_commits_index_pending_idx').on(t.createdAt).where(sql`${t.indexSha} is null`),
   purgedIdx: index('volume_commits_purged_idx').on(t.purgedAt).where(sql`${t.purgedAt} is not null`),
   metaPendingIdx: index('volume_commits_meta_pending_idx').on(t.createdAt).where(sql`${t.metaFlushed} = false`),
   kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),
+}));
+
+// Each commit's uploaded bytes (stats.uploadedBytes), one narrow row per commit
+// that uploaded any, written by a trigger on volume_commits (0166). The
+// stored-bytes measure sums a volume's uploads since its sweep
+// (vol/service.ts growthSinceSweep); read from volume_commits that is one wide
+// heap page per commit, here it is an index-only range.
+export const volumeCommitUploads = pgTable('volume_commit_uploads', {
+  commitId: text('commit_id').primaryKey().references(() => volumeCommits.id, { onDelete: 'cascade' }),
+  volumeId: text('volume_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  uploadedBytes: bigint('uploaded_bytes', { mode: 'number' }).notNull(),
+}, (t) => ({
+  volCreatedIdx: index('volume_commit_uploads_volume_created_idx').on(t.volumeId, t.createdAt, t.uploadedBytes),
 }));
 
 // Commit metadata the host sent inline with the commit (image.json, index.bin,
@@ -1496,6 +1636,33 @@ export const volumePendingBlocks = pgTable('volume_pending_blocks', {
   lostIdx: index('volume_pending_blocks_lost_idx').on(t.lostAt).where(sql`${t.lostAt} is not null`),
 }));
 
+// The format 2 chunk catalog (vol/chunks.ts): per org, the frame of a pack
+// that holds each chunk, so a writer dedups a commit's chunks with one claim
+// instead of a HEAD each. Only a hint: a recipe names its own packs, and GC
+// follows recipes, never this table. 'pending': upload `owner` (a commit id)
+// claimed the chunk and is storing it; 'stored': where it is. A row whose
+// pack the sweep deleted is dropped with it, or by the next writer to find
+// the pack gone.
+export const volumeChunks = pgTable('volume_chunks', {
+  orgId: text('org_id').notNull(),
+  sha: text('sha').notNull(),
+  state: text('state').notNull(), // pending | stored
+  owner: text('owner').notNull(),
+  rawLen: integer('raw_len').notNull(),
+  packSha: text('pack_sha'),
+  frameOff: bigint('frame_off', { mode: 'number' }),
+  frameStored: integer('frame_stored'),
+  frameRaw: integer('frame_raw'),
+  frameAt: integer('frame_at'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.sha] }),
+  packIdx: index('volume_chunks_pack_idx').on(t.orgId, t.packSha).where(sql`${t.packSha} is not null`),
+  pendingIdx: index('volume_chunks_pending_idx').on(t.updatedAt).where(sql`${t.state} = 'pending'`),
+  stateCk: check('volume_chunks_state_ck', sql`${t.state} in ('pending','stored')`),
+}));
+
 export const volumeTags = pgTable('volume_tags', {
   volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
   name: text('name').notNull(),
@@ -1518,12 +1685,58 @@ export const volumeMounts = pgTable('volume_mounts', {
   mountPath: text('mount_path').notNull(),
   subPath: text('sub_path').notNull().default(''),
   readOnly: boolean('read_only').notNull().default(false),
+  // One writer, fenced like a root disk (docs/internal/ptxp-v2.md, the work
+  // volume): while this mount is live no other mount of the volume exists,
+  // its commits only fast-forward the head on its host and generation, and a
+  // start waits for its last session's writes (vol/rootVolume.ts).
+  exclusive: boolean('exclusive').notNull().default(false),
   generation: integer('generation').notNull().default(1),
   baseCommitId: text('base_commit_id'),
   mountedCommitId: text('mounted_commit_id'),
   // A read-only mount opened at a tag or commit instead of the head: every
   // generation (start, resume, pull) serves this commit and never the head.
   pinnedCommitId: text('pinned_commit_id'),
+  // Drive mode, a sub_path mount: a later head it shows as well, because no
+  // change since mounted_commit_id reached its subtree (driveSync.ts
+  // markSubCurrent). Only valid next to the mounted commit it was set beside:
+  // every write of a different mounted commit clears it (clearSubCurrent).
+  subCurrentCommitId: text('sub_current_commit_id'),
+  // What the generation before the last re-point was given (vol/commits.ts
+  // givenBase): a start writes the head into mounted/base before any host
+  // has it, and a memory resume runs the older generation until its mounted
+  // report lands. Kept from a re-point of a generation that was not itself a
+  // pending re-point.
+  prevGeneration: integer('prev_generation'),
+  prevMountedCommitId: text('prev_mounted_commit_id'),
+  prevBaseCommitId: text('prev_base_commit_id'),
+  // The newest head (commit seq) a head read handed this mount's host: a
+  // drive sync places copies from it even when it stops part way and
+  // mounted_commit_id stays put (vol/commits.ts removed-copy filter).
+  syncedHeadSeq: bigint('synced_head_seq', { mode: 'number' }),
+  // The newest drive change-log row (seq) a log read handed this mount's
+  // host: other mounts' versions it may hold before they reach head.
+  driveLogReadSeq: bigint('drive_log_read_seq', { mode: 'number' }),
+  // ptxp-v2 P1 work RPO (flags.vol_rpo_enabled): when the oldest write the
+  // host holds for this mount and has not committed was made (NULL: every
+  // write is saved, or the host does not report it). From the heartbeat's
+  // volSave; root_disk.unsaved_age_s is now minus this.
+  unsavedSince: timestamp('unsaved_since', { withTimezone: true }),
+  // The host is slowing this mount's writes (its RPO backpressure).
+  backpressure: boolean('backpressure').notNull().default(false),
+  // The two marks above as they stood for prev_generation: a re-point of a
+  // confirmed row moves them here and starts the new generation's empty.
+  prevSyncedHeadSeq: bigint('prev_synced_head_seq', { mode: 'number' }),
+  prevDriveLogReadSeq: bigint('prev_drive_log_read_seq', { mode: 'number' }),
+  // Node share (docs/internal/volume-node-share-plan.md). share_requested is
+  // what the caller asked for ('node' | 'private'; NULL = never asked, which
+  // reads as 'private'). share_effective is what the control plane decided
+  // ('node' | 'private'; NULL = a mount from before the column), with
+  // share_fallback_reason saying why a 'node' request runs private.
+  // replica_id points a node attachment at its volume_node_replicas row.
+  shareRequested: text('share_requested'),
+  shareEffective: text('share_effective'),
+  replicaId: text('replica_id'),
+  shareFallbackReason: text('share_fallback_reason'),
   lastCommitId: text('last_commit_id'),
   lastCommitAt: timestamp('last_commit_at', { withTimezone: true }),
   dirtyBytes: bigint('dirty_bytes', { mode: 'number' }).notNull().default(0),
@@ -1532,6 +1745,20 @@ export const volumeMounts = pgTable('volume_mounts', {
   serial: text('serial'),
   commandId: text('command_id'),
   error: text('error'),
+  // Optional mounts (vol/optionalMounts.ts). `required` false: the caller
+  // asked that this mount never fail its create or attach. A mount that
+  // could not be prepared or attached is HELD by the control plane instead:
+  // retry_at set, no host has a device for it, state 'pending' (it retries
+  // with backoff) or 'failed' (deterministic; a new head or cap retries it).
+  // error_code is the machine code of the last failure, error_detail its
+  // extra fields (bytes and max_bytes for sub_path_too_large, the head it
+  // failed at), attempts how many retries it took. All NULL / 0 / true on a
+  // mount that never failed: a required mount behaves as before.
+  required: boolean('required').notNull().default(true),
+  errorCode: text('error_code'),
+  errorDetail: jsonb('error_detail').$type<Record<string, unknown>>(),
+  retryAt: timestamp('retry_at', { withTimezone: true }),
+  attempts: integer('attempts').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   unmountedAt: timestamp('unmounted_at', { withTimezone: true }),
@@ -1543,6 +1770,38 @@ export const volumeMounts = pgTable('volume_mounts', {
   // The unflushed gauge and alert, on every scrape.
   unflushedIdx: index('volume_mounts_unflushed_idx').on(t.updatedAt).where(sql`${t.state} = 'unflushed' and ${t.unmountedAt} is null`),
   stateCk: check('volume_mounts_state_ck', sql`${t.state} in ('pending','mounted','pulling','unmounting','unmounted','unflushed','parked','lost','failed')`),
+}));
+
+// A volume's replica on one compute node: one host-mounted read-write
+// filesystem that every node-shared attachment on that host serves from
+// (docs/internal/volume-node-share-plan.md, P1). At most one live replica per
+// (volume, host); epoch fences a reopened replica's stale writers.
+export const volumeNodeReplicas = pgTable('volume_node_replicas', {
+  id: text('id').primaryKey(), // vnr_<ulid>
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull(),
+  hostId: text('host_id').notNull().references(() => hosts.id, { onDelete: 'cascade' }),
+  epoch: integer('epoch').notNull().default(1),
+  state: text('state').notNull().default('opening'),
+  mountedCommitId: text('mounted_commit_id'),
+  lastCommitId: text('last_commit_id'),
+  appliedSeq: bigint('applied_seq', { mode: 'number' }),
+  // What the current epoch was given (vol/commits.ts givenBase,
+  // givenRemovedCopies): the commit it opened at (written with the epoch at
+  // dispatch), the newest head a head read handed its host, and the newest
+  // change-log row a log read or a sequencer push handed it. A reopen
+  // replaces the first and clears the others.
+  openCommitId: text('open_commit_id'),
+  syncedHeadSeq: bigint('synced_head_seq', { mode: 'number' }),
+  driveLogReadSeq: bigint('drive_log_read_seq', { mode: 'number' }),
+  hbAt: timestamp('hb_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  closedAt: timestamp('closed_at', { withTimezone: true }),
+}, (t) => ({
+  liveVolHostUq: uniqueIndex('volume_node_replicas_live_volume_host_uq').on(t.volumeId, t.hostId).where(sql`${t.closedAt} is null`),
+  hostIdx: index('volume_node_replicas_host_idx').on(t.hostId).where(sql`${t.closedAt} is null`),
+  stateCk: check('volume_node_replicas_state_ck', sql`${t.state} in ('opening','open','closing','closed','fenced','failed')`),
 }));
 
 // The drive change log: per-file changes a writable drive mount appends after
@@ -1567,6 +1826,10 @@ export const volumeDriveLog = pgTable('volume_drive_log', {
   srcPath: text('src_path').notNull().default(''),
   srcBaseVid: text('src_base_vid').notNull().default(''),
   mountId: text('mount_id').notNull(),
+  // The writer's sub_path ('' a whole-volume mount). path and src_path are
+  // always volume-absolute; the writer's commit indexes them with this prefix
+  // cut off, which is what a receiver looks them up by.
+  commitSubPath: text('commit_sub_path').notNull().default(''),
   contested: boolean('contested').notNull().default(false),
   // Inline entries (a small file's put, a new folder's mkdir): {mode, uid,
   // gid, mtimeNs (a decimal string), holes}, and a put's bytes (at most
@@ -1574,6 +1837,13 @@ export const volumeDriveLog = pgTable('volume_drive_log', {
   // NULL: it reads the commit.
   inlineMeta: jsonb('inline_meta'),
   inlineData: bytea('inline_data'),
+  // The sequencer stream (P3, vol/seqStream.ts). A stream row has no commit
+  // (commit_id ''): a node replica handed the change over as it happened,
+  // under a version of its own (vid). A commit row whose change is exactly a
+  // stream row its writer appended before (same bytes and metadata) names
+  // that row's vid here: the two are one version, so a receiver that applied
+  // the stream row only relabels it. '' otherwise.
+  streamVid: text('stream_vid').notNull().default(''),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.volumeId, t.seq] }),
@@ -1798,6 +2068,20 @@ export const auditEvents = pgTable('audit_events', {
 // phantom_reap, disk_pressure_archive, warm_pool_fail, invm_unreachable).
 // Retention via the reconciler: rows older than PT_HOST_EVENTS_RETENTION_DAYS
 // (default 7) are purged each cycle. Cost: ~14 MB at 10k events/day.
+// Each running cell's celld /state, as its host last read it (host-agent
+// cellstate.go). One row per cell, replaced by every report, and gone once the
+// host stops reporting the cell. The admin Workers view reads it (cellStates.ts).
+export const cellStates = pgTable('cell_states', {
+  sandboxId:  text('sandbox_id').primaryKey(),
+  hostId:     text('host_id').notNull(),
+  ok:         boolean('ok').notNull(),
+  error:      text('error'),
+  state:      jsonb('state'),
+  reportedAt: timestamp('reported_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  hostIdx: index('cell_states_host_idx').on(t.hostId),
+}));
+
 export const hostEvents = pgTable('host_events', {
   id:         text('id').primaryKey(),
   ts:         timestamp('ts', { withTimezone: true }).defaultNow().notNull(),
@@ -1909,6 +2193,9 @@ export const sandboxEgressCursor = pgTable('sandbox_egress_cursor', {
   epoch: text('epoch').notNull(),
   hostId: text('host_id').notNull(),
   lastBytes: bigint('last_bytes', { mode: 'number' }).notNull().default(0),
+  // Residential proxy bytes (residentialProxy.ts). Reported under their own
+  // epoch, so on any one cursor row at most one of the two counters moves.
+  residentialLastBytes: bigint('residential_last_bytes', { mode: 'number' }).notNull().default(0),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.sandboxId, t.epoch] }),
@@ -1924,6 +2211,8 @@ export const sandboxEgressHourly = pgTable('sandbox_egress_hourly', {
   userId: text('user_id'),
   bytes: bigint('bytes', { mode: 'number' }).notNull().default(0),
   settledBytes: bigint('settled_bytes', { mode: 'number' }).notNull().default(0),
+  residentialBytes: bigint('residential_bytes', { mode: 'number' }).notNull().default(0),
+  residentialSettledBytes: bigint('residential_settled_bytes', { mode: 'number' }).notNull().default(0),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.sandboxId, t.hour] }),
@@ -3727,11 +4016,12 @@ export const billingUsagePeriodUser = pgTable('billing_usage_period_user', {
 //   * a resume whose compute base moved past settled_through
 //   * a resize or a price change
 //   * a month rollover (so `period_start` stays exact — see below)
-//   * AN INTERVAL THAT HIT THE MAX_SAMPLE_SECS CAP — a control-plane outage
-//     longer than the cap bills less wall-clock than it spans, and no state
+//   * A TRUNCATED SETTLEMENT — one the cap clipped, or whose base the arrears
+//     write-off moved, bills less wall-clock than it spans, and no state
 //     change marks it. This is the discontinuity that has no other signal, so
-//     the writer isolates a capped settlement into its OWN segment, opened and
-//     closed by that one settlement.
+//     the writer isolates such a settlement into its OWN segment, opened and
+//     closed by that one settlement. A long settlement that billed its whole
+//     span is not one of these, and extends its segment like any other.
 //
 // APPORTIONMENT IS BY SPAN, NOT BY billed_secs:
 //
@@ -4187,6 +4477,12 @@ export const sandboxDeletions = pgTable('sandbox_deletions', {
   snapRefsRootfsKey:   text('snap_refs_rootfs_key'),
   snapRefsMemKey:      text('snap_refs_mem_key'),
   snapRefsSidecarKey:  text('snap_refs_sidecar_key'),
+  // Bucket-qualified locators survive disposal failures; older records remain
+  // unknown (NULL), not attributed to whichever bucket is configured today.
+  archiveS3Bucket:       text('archive_s3_bucket'),
+  backupS3Bucket:        text('backup_s3_bucket'),
+  snapRefsBucket:        text('snap_refs_bucket'),
+  snapRefsDescriptorKey: text('snap_refs_descriptor_key'),
   dbUser:         text('db_user').notNull(),
   application:    text('application'),
   clientAddr:     text('client_addr'),
@@ -4516,9 +4812,62 @@ export const volumeBillingIntervals = pgTable('volume_billing_intervals', {
   endedAt:         timestamp('ended_at', { withTimezone: true }),
   settledThrough:  timestamp('settled_through', { withTimezone: true }).notNull(),
   lastAttemptAt:   timestamp('last_attempt_at', { withTimezone: true }).notNull(),
+  // The billing event this interval is accumulating (migration 0165): the
+  // settled slices since the last event, at one rate, inside one UTC day. The
+  // meter writes a volume_billing_events row and clears these at a UTC day
+  // boundary, a rate change, a gap, or the interval's end.
+  eventFrom:          timestamp('event_from', { withTimezone: true }),
+  eventTo:            timestamp('event_to', { withTimezone: true }),
+  eventByteMs:        numeric('event_byte_ms').notNull().default('0'),
+  eventRate:          numeric('event_rate'),
+  eventMicros:        bigint('event_micros', { mode: 'number' }).notNull().default(0),
+  eventDebitedMicros: bigint('event_debited_micros', { mode: 'number' }).notNull().default(0),
 }, (t) => ({
   openUq:  uniqueIndex('volume_billing_intervals_open_uq').on(t.sourceKind, t.resourceId).where(sql`${t.endedAt} is null`),
   pending: index('volume_billing_intervals_pending_idx').on(t.lastAttemptAt, t.settledThrough, t.id),
+}));
+
+/** A close of an open interval that the meter held when the resource stopped
+ *  billing (volume_billing_record, migration 0163). The meter, or the next
+ *  locked change, ends the interval at ended_at and deletes the row. No foreign
+ *  key: inserting one would take a key-share lock on the interval the meter
+ *  holds FOR UPDATE, which is the wait this table exists to avoid. */
+export const volumeBillingIntervalCloses = pgTable('volume_billing_interval_closes', {
+  intervalId: bigint('interval_id', { mode: 'number' }).primaryKey(),
+  endedAt:    timestamp('ended_at', { withTimezone: true }).notNull(),
+});
+
+/**
+ * A sandbox's scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md §2-§3): a
+ * sparse file on ONE host's data root (<data root>/scratch/<sandbox id>.img),
+ * attached as a second virtio-blk disk (serial pt-scratch) and mounted at
+ * /scratch. Never versioned, never replicated: a host loss or an eviction
+ * loses it and the sandbox rebuilds it. One row per sandbox; `id` is the
+ * sandbox id (the volume meter keys every resource by `id`).
+ *
+ * state: pending (asked for, no host has reported the file yet), present
+ * (the host that holds it last reported it), evicted (that host dropped it:
+ * 7 days stopped, disk pressure, or the sandbox started elsewhere; the next
+ * boot makes a new empty one), deleted (its sandbox is deleted).
+ *
+ * Billed by the volume meter (volume_billing_record, resource_kind 'scratch')
+ * on allocated_bytes while state = 'present'.
+ */
+export const sandboxScratchDisks = pgTable('sandbox_scratch_disks', {
+  id:             text('id').primaryKey(),             // the sandbox id
+  orgId:          text('org_id').notNull().references(() => bauthOrganization.id),
+  createdBy:      text('created_by'),
+  sizeGb:         integer('size_gb').notNull(),
+  hostId:         text('host_id'),
+  state:          text('state').notNull().default('pending'),
+  allocatedBytes: bigint('allocated_bytes', { mode: 'number' }).notNull().default(0),
+  createdAt:      timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  reportedAt:     timestamp('reported_at', { withTimezone: true }),
+  updatedAt:      timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  stateCk: check('sandbox_scratch_disks_state_ck', sql`${t.state} in ('pending','present','evicted','deleted')`),
+  sizeCk:  check('sandbox_scratch_disks_size_ck', sql`${t.sizeGb} between 1 and 400`),
+  hostIdx: index('sandbox_scratch_disks_host_idx').on(t.hostId).where(sql`${t.state} in ('pending','present')`),
 }));
 
 /** Frozen settings at a moment. Settlement reads the epoch covering the slice,
@@ -4559,4 +4908,114 @@ export const volumeBillingUsage = pgTable('volume_billing_usage', {
   pk:     primaryKey({ columns: [t.orgId, t.resourceKind, t.resourceId, t.usageDay] }),
   orgDay: index('volume_billing_usage_org_day_idx').on(t.orgId, t.usageDay),
   dayIdx: index('volume_billing_usage_day_idx').on(t.usageDay),
+}));
+
+/** REGIONAL. One immutable billing event per stored resource per UTC day (or
+ *  shorter, at a price change or the resource's end), written by the volume
+ *  meter in the transaction that settles it (volumeMetering.ts, migration
+ *  0165). GET /v1/billing/events serves these beside billing_events, so a
+ *  customer re-billing from the feed sees volumes, scratch disks and worker
+ *  storage. Never read by the spend readers: volume_billing_usage stays their
+ *  source, so nothing is counted twice. */
+export const volumeBillingEvents = pgTable('volume_billing_events', {
+  id:              text('id').primaryKey(),               // vbe_<interval id>_<started_at ms>
+  orgId:           text('org_id').notNull(),
+  resourceKind:    text('resource_kind').notNull(),       // volume | volume_snapshot | scratch | worker_storage
+  resourceId:      text('resource_id').notNull(),
+  resourceName:    text('resource_name'),
+  region:          text('region'),
+  billableBytes:   bigint('billable_bytes', { mode: 'number' }).notNull(),
+  startedAt:       timestamp('started_at', { withTimezone: true }).notNull(),
+  endedAt:         timestamp('ended_at', { withTimezone: true }).notNull(),
+  gibHours:        numeric('gib_hours').notNull(),
+  unitPriceMicros: numeric('unit_price_micros').notNull(),  // µ$ per GiB-hour
+  amountMicros:    bigint('amount_micros', { mode: 'number' }).notNull(),
+  debitedMicros:   bigint('debited_micros', { mode: 'number' }).notNull(),
+  ts:              timestamp('ts', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  orgTs: index('volume_billing_events_org_ts_idx').on(t.orgId, t.ts, t.id),
+}));
+
+/** REGIONAL. The bytes a Worker's object-storage folder holds
+ *  (orgs/<org>/workers/<worker>/ at the bucket root), measured by listing it
+ *  (workerStorageMeter.ts). Billed by the volume meter at the volume rate
+ *  (volume_billing_record, resource_kind 'worker_storage', migration 0165)
+ *  while gone_at is NULL. `id` is `<org>/<worker>`. */
+export const workerStorageUsage = pgTable('worker_storage_usage', {
+  id:          text('id').primaryKey(),
+  orgId:       text('org_id').notNull(),
+  worker:      text('worker').notNull(),
+  storedBytes: bigint('stored_bytes', { mode: 'number' }).notNull().default(0),
+  objects:     integer('objects').notNull().default(0),
+  measuredAt:  timestamp('measured_at', { withTimezone: true }).notNull(),
+  goneAt:      timestamp('gone_at', { withTimezone: true }),
+}, (t) => ({
+  orgIdx: index('worker_storage_usage_org_idx').on(t.orgId),
+}));
+
+/** REGIONAL. Work Platinum does and absorbs, per org per UTC day: host commands
+ *  (derivations, merges, node-share replicas, boots, their failures and
+ *  retries) and the volume block sweep. Internal only, never billed: it makes
+ *  a runaway (a derivation re-enqueued every 45 s for 5 h) visible on
+ *  GET /v1/admin/billing/internal-costs. org_id '' = not attributable. */
+export const orgInternalCosts = pgTable('org_internal_costs', {
+  orgId:     text('org_id').notNull(),
+  usageDay:  text('usage_day').notNull(),   // YYYY-MM-DD, UTC
+  source:    text('source').notNull(),      // host_command | vol_gc
+  op:        text('op').notNull(),
+  outcome:   text('outcome').notNull(),
+  events:    integer('events').notNull().default(0),
+  retries:   integer('retries').notNull().default(0),
+  runSecs:   numeric('run_secs').notNull().default('0'),
+  units:     bigint('units', { mode: 'number' }).notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  pk:     primaryKey({ columns: [t.orgId, t.usageDay, t.source, t.op, t.outcome] }),
+  dayIdx: index('org_internal_costs_day_idx').on(t.usageDay),
+}));
+
+// One row per named-model inference request (api/inference.ts routeModel):
+// which upstream served it, every attempt on the way (failover trail), latency,
+// tokens, what Platinum charged and what the upstream cost. Internal only — the
+// /admin inference panel and capacity planning for our own GPUs read it; no
+// caller ever sees the upstream. No prompt or response content is stored.
+// Regional (written by the serving region's control plane, like billing_events),
+// written once per request off the response path, kept 90 days
+// (inferenceRequests.ts INFERENCE_REQUEST_RETENTION_DAYS).
+export const inferenceRequests = pgTable('inference_requests', {
+  id: text('id').primaryKey(),
+  ts: timestamp('ts', { withTimezone: true }).notNull(),
+  orgId: text('org_id').notNull(),
+  userId: text('user_id'),
+  apiKeyId: text('api_key_id'),
+  model: text('model').notNull(),
+  stream: boolean('stream').notNull(),
+  // served | request_error | failed | aborted | unavailable
+  status: text('status').notNull(),
+  httpStatus: integer('http_status').notNull(),
+  // The upstream that served it ('morph' | 'zen' | 'openrouter' | 'self:<name>'); null when none did.
+  upstream: text('upstream'),
+  attempts: integer('attempts').notNull(),
+  // [{ upstream, outcome, status?, ms }] in order.
+  trail: jsonb('trail').notNull(),
+  ttftMs: integer('ttft_ms'),
+  totalMs: integer('total_ms'),
+  inputTokens: bigint('input_tokens', { mode: 'number' }).notNull().default(0),
+  cachedInputTokens: bigint('cached_input_tokens', { mode: 'number' }).notNull().default(0),
+  outputTokens: bigint('output_tokens', { mode: 'number' }).notNull().default(0),
+  // Token counts estimated (no usage reported: abort or upstream error mid-stream).
+  estimated: boolean('estimated').notNull().default(false),
+  chargeMicros: doublePrecision('charge_micros').notNull().default(0),
+  upstreamCostMicros: doublePrecision('upstream_cost_micros').notNull().default(0),
+  region: text('region'),
+  // sha256 of the caller's session affinity key, truncated: groups a
+  // conversation's requests without storing the key.
+  sessionHash: text('session_hash'),
+  errorClass: text('error_class'),
+  // Hot-path timings in ms from arrival: { middleware, parse, gate, prep,
+  // upstreamHeaders, peek, ttft } (api/inference.ts Phases). Internal only.
+  phases: jsonb('phases'),
+}, (t) => ({
+  tsIdx: index('inference_requests_ts_idx').on(t.ts),
+  orgTsIdx: index('inference_requests_org_ts_idx').on(t.orgId, t.ts),
 }));

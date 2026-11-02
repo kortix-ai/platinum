@@ -1,0 +1,9 @@
+{
+  // ../bench.mjs's Worker. Deploys unchanged with `pt worker deploy` and with
+  // `wrangler deploy`.
+  "name": "pt-bench",
+  "main": "src/index.js",
+  "compatibility_date": "2026-08-18",
+  "durable_objects": { "bindings": [{ "name": "OBJ", "class_name": "Obj" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Obj"] }]
+}

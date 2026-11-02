@@ -15,6 +15,8 @@
 //
 // `pt-base` is also accepted as an alias for the default when the caller names
 // it explicitly, because that is what every published example does.
+import { createHash } from 'node:crypto';
+
 export const DEFAULT_TEMPLATE_ALIAS = 'pt-base';
 
 /** The template name a default create looks up first. */
@@ -45,3 +47,31 @@ export function isDefaultTemplateRequest(
   const t = template.trim().toLowerCase();
   return t === DEFAULT_TEMPLATE_ALIAS || t === defaultTemplateName(env).toLowerCase();
 }
+
+/** The content hash of the default image's inline template. Same normalization
+ *  as api/templates.ts hashImageSpec (a test pins the two together); kept here so
+ *  this module stays free of the templates router. */
+export function defaultImageHash(env: NodeJS.ProcessEnv = process.env): string {
+  const stable = JSON.stringify({ base_image: defaultImageSpec(env).base_image, entrypoint: null, ready_cmd: null, steps: [] });
+  return createHash('sha256').update(stable).digest('hex').slice(0, 16);
+}
+
+/** The name a caller should see for a sandbox's template. A default create
+ *  (no template, or `pt-base`) on an environment with no registered default is
+ *  served by the default image's inline template (step 2 above):
+ *  `inline-<hash>[-g<contract>][-<region>]` (`-g<N>` with
+ *  flags.inline_guest_contract, guestContract.ts; `-<region>` outside the home
+ *  region, inlineTemplateName.ts). That row is an implementation detail: report
+ *  the alias the caller asked for, so a create echoes `pt-base` and a get/list
+ *  agrees with it, whichever contract build served the box. */
+export function displayTemplateName(name: string | null | undefined, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (name == null) return null;
+  const inline = `inline-${defaultImageHash(env)}`;
+  if (name === inline) return DEFAULT_TEMPLATE_ALIAS;
+  if (!name.startsWith(inline + '-')) return name;
+  return INLINE_SUFFIX.test(name.slice(inline.length + 1)) ? DEFAULT_TEMPLATE_ALIAS : name;
+}
+
+/** What may follow `inline-<hash>-` on a default build: a guest contract, a
+ *  region hash, or both, in the order templates.ts composes them. */
+const INLINE_SUFFIX = /^(?:g[1-9][0-9]*|[0-9a-f]{8}|g[1-9][0-9]*-[0-9a-f]{8})$/;

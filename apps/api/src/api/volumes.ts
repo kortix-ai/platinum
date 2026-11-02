@@ -8,46 +8,91 @@
 import { Hono } from 'hono';
 import { and, desc, eq, gte, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
+import { withRetry } from '../db/retry';
+import { isTransientDbConnectionError } from '../dbErrors';
+import { hostCommands, sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
+import { drainBeforeRefusal } from '../drainBody';
 import { audit } from '../audit';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
-import { volLimits, volV1Enabled, cfgNumber, K, rootVolumeEnabled } from '../config';
-import { enqueueHostCommand } from '../hostCommandPolicy';
+import { volLimits, volV1Enabled, cfgNumber, K, rootVolumeEnabled, volNodeShareEnabled, volNodeShareDraining } from '../config';
+import { enqueueHostCommand, enqueueHostCommandUnless } from '../hostCommandPolicy';
+import { inOrder } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
+import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { orgScope, waitForCommand } from './_helpers';
-import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, normalizeSubdir, normalizeVolPath, validTagName, validVolumeName, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
+import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
+import { withVolumeWriteSlot } from '../vol/writeSlots';
+import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
 import {
   createVolume, parseSyncMode, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
-  updateVolume, resolveRef, resolveVolume, restorableCommit, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor,
+  updateVolume, resolveRef, resolveVolume, restorableCommit, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor, volumeFormat,
   type Author,
 } from '../vol/service';
 import { claimCommitObjects } from '../vol/gc';
 import { scheduleDriveSync } from '../vol/driveSync';
-import { templateVolumeSupport } from '../vol/mounts';
+import { templateVolumeSupport, type MountRow } from '../vol/mounts';
+import { parseShare, parseShareFallback, requestedShare, type ShareMode } from '../vol/nodeShare';
+import { nodeShareColumns, releaseReplica, shareAttachPayload, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/nodeReplicas';
 import { hostVolV } from '../vol/fastack';
 import {
-  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
+  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
 import {
-  MAX_MOUNTS_PER_SANDBOX, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts,
-  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload,
+  MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostVolFacts, mountsWithNames, prepareMounts, prepareMountSet,
+  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
 } from '../vol/mounts';
+import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
-import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, unpinCursor, usableRange } from '../vol/validate';
+import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
+import { throwIfElsewhere } from '../vol/directory';
+import { volumeHealth } from '../vol/health';
+import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, subPathMaxBytes, volumeLimitsOf, volumeSizeCap } from '../vol/limits';
+import { assertFolderFits, assertPlanFits, measureFolder, mountedFolderSizes } from '../vol/folderUsage';
+import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
+import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
+import { storedBytesEstimate, orgStoredBytes } from '../vol/service';
+import { MAX_REQUEST_BODY_BYTES } from '../limits';
+import { volumeFileRate } from '../vol/fileRate';
+
+
+/**
+ * used_stored_bytes for GET /v1/volumes/limits, per org, for two minutes, and
+ * one query for every caller asking at once. orgStoredBytes sums the uploaded
+ * bytes of every commit since each volume's last sweep, so it costs as much as
+ * the org has committed since: prod 2026-11-01, 365 volumes x ~72 commits each
+ * = 11,638 buffer reads, 7.4 s, p50 8.7 s at 23:00 (30 s timeouts, 503) for one
+ * org polling every ~30 s, 1,201 s of DB time in that hour. The number is a
+ * display figure between sweeps (the bill's own cap); the budget a write must
+ * fit is still checked live in assertStoredBudget.
+ */
+const LIMITS_STORED_TTL_MS = 120_000;
+const limitsStored = new Map<string, { at: number; bytes: Promise<number> }>();
+function orgStoredBytesForLimits(orgId: string): Promise<number> {
+  const now = Date.now();
+  const hit = limitsStored.get(orgId);
+  if (hit && now - hit.at < LIMITS_STORED_TTL_MS) return hit.bytes;
+  if (limitsStored.size >= 10_000) limitsStored.clear();
+  const bytes = orgStoredBytes(orgId);
+  limitsStored.set(orgId, { at: now, bytes });
+  // A failure is not remembered: the next caller asks again.
+  bytes.catch(() => { if (limitsStored.get(orgId)?.bytes === bytes) limitsStored.delete(orgId); });
+  return bytes;
+}
 
 type Env = { Variables: { auth: AuthCtx } };
 
-export const SINGLE_PUT_MAX_BYTES = 64 * 1024 * 1024;
+export { SINGLE_PUT_MAX_BYTES };
 const BUFFERED_WRITE_MAX_BYTES = 4 * 1024 * 1024;
-const BLOCK_MAX_BYTES = 1024 * 1024;
+/** Upload plans in progress per org on one gateway (volgw upload.go maxUploadsPerOrg). */
+const UPLOADS_PER_ORG = 4;
 const MOUNT_WAIT_MS = 30_000;
 const COMMIT_WAIT_MS = 60_000;
 /**
@@ -59,6 +104,14 @@ const COMMIT_WAIT_MS = 60_000;
  * most, normally none) stays under it.
  */
 const DETACH_WAIT_MS = 20_000;
+/**
+ * A mount commit's wait for a client that asked for `Prefer: respond-async`:
+ * a commit still running after it answers 202 with its command id, and the
+ * client polls (POST again with `command_id`). Under the server's idle
+ * timeout for the same reason as DETACH_WAIT_MS. A client that did not ask
+ * keeps the COMMIT_WAIT_MS wait and the retryable 503.
+ */
+const COMMIT_ASYNC_WAIT_MS = 20_000;
 /** Sandbox states whose mounts the host has already closed and parked (or never opened). */
 const SETTLED_STOPPED_STATES = new Set(['stopped', 'paused', 'archived', 'failed-start']);
 
@@ -107,7 +160,10 @@ async function volumeSpendGate(c: any): Promise<Response | null> {
 async function loadVolume(c: any) {
   const auth = c.get('auth') as AuthCtx;
   const vol = await resolveVolume(auth.orgId, c.req.param('v'));
-  if (!vol) throw new VolConflict(404, 'volume_not_found', 'volume not found');
+  if (!vol) {
+    await throwIfElsewhere(auth.orgId, c.req.param('v'));
+    throw new VolConflict(404, 'volume_not_found', 'volume not found');
+  }
   return vol;
 }
 
@@ -181,6 +237,28 @@ function copyTarget(b: Record<string, any>): { src: string; dst: string; into: b
   return { src, dst, into: dst === '' || (typeof b.dst === 'string' && b.dst.endsWith('/')) };
 }
 
+/** The size of the regular file at `path` on the head, 0 when there is none: what an overwrite frees. */
+async function replacedSize(vol: VolumeRecord, path: string): Promise<number> {
+  const head = vol.headCommitId ? await commitById(vol.headCommitId) : null;
+  if (!head) return 0;
+  return statFile(vol, head, path).then((st) => (st.type === 'file' ? st.size : 0), () => 0);
+}
+
+/**
+ * What a copy or move of `src` adds: the file's size, or the folder's
+ * (summed as a sub_path mount counts it). Asked only when the destination
+ * lies in a mounted folder.
+ */
+async function sizeAtHead(vol: VolumeRecord, src: string): Promise<number> {
+  const head = vol.headCommitId ? await commitById(vol.headCommitId) : null;
+  if (!head) return 0;
+  return (await measureFolder(vol, head, src, subPathMaxBytes(vol))).bytes;
+}
+
+/** The final path of a copy or move: into a directory keeps src's own name. */
+const finalDst = (t: { src: string; dst: string; into: boolean }) =>
+  t.into ? [t.dst, t.src.split('/').pop()!].filter(Boolean).join('/') : t.dst;
+
 /** The volume's head as it stands now (commit and pull answers must never report one older than what they did). */
 async function currentHead(volumeId: string): Promise<string | null> {
   const [row] = await db.select({ h: volumes.headCommitId }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
@@ -189,12 +267,25 @@ async function currentHead(volumeId: string): Promise<string | null> {
 
 // ── /v1/volumes ────────────────────────────────────────────────────────────
 
+// The live per-org lever on the file API (vol/fileRate.ts), before any database work.
+const fileRateGate = async (c: any, next: () => Promise<void>) => {
+  const t = takeVolumeFileToken(c.get('auth').orgId);
+  if (!t.ok) {
+    c.header('Retry-After', String(t.retryAfterS));
+    return err(c, 429, 'rate_limited', `volume file requests for this organization are limited to ${t.rate} per second; retry after ${t.retryAfterS} s`, { retry_after: t.retryAfterS });
+  }
+  return next();
+};
+
 export const volumesRoute = new Hono<Env>()
   .use('*', async (c, next) => {
     const auth = c.get('auth');
     if (!auth || !volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'no such route');
     return next();
   })
+  // One pattern: Hono's `/:v/files/*` also matches `/:v/files`, and a second
+  // `.use('/:v/files')` charged every list call twice.
+  .use('/:v/files/*', fileRateGate)
 
   .post('/', wrap(async (c) => {
     const auth = c.get('auth');
@@ -202,7 +293,8 @@ export const volumesRoute = new Hono<Env>()
     if (blocked) return blocked;
     const body = await jsonObjectBody(c.req);
     const temporary = boolField(body.temporary, 'temporary');
-    if (!temporary && !validVolumeName(body?.name)) return err(c, 400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp- or be "limits"');
+    const nameProblem = temporary ? null : volumeNameProblem(body?.name);
+    if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
     const syncMode = parseSyncMode(body?.sync_mode);
     if (!syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
     const vol = await createVolume(auth.orgId, { name: body?.name, temporary, syncMode, author: authorOf(auth) });
@@ -232,11 +324,28 @@ export const volumesRoute = new Hono<Env>()
         FROM volumes WHERE org_id = ${auth.orgId} AND driver = 'vold' AND deleted_at IS NULL
     `) as any[];
     const gib = 1024 ** 3;
-    // null = unlimited (max_volumes, max_stored_bytes).
+    const rate = volumeFileRate(auth.orgId);
+    // null = unlimited (max_volumes, max_stored_bytes, rates and caps that are off).
     return c.json({
       max_volumes: l.volMaxCount, max_bytes_per_volume: l.volMaxGiB * gib, commits_per_minute: l.volCommitsPerMinute,
       max_stored_bytes: l.volMaxStoredGiB === null ? null : l.volMaxStoredGiB * gib,
-      max_mounts_per_sandbox: l.volMaxMountsPerSandbox, subdir_max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), used_volumes: Number(n),
+      used_stored_bytes: await orgStoredBytesForLimits(auth.orgId),
+      max_mounts_per_sandbox: l.volMaxMountsPerSandbox, max_total_mounts_per_sandbox: MAX_MOUNTS_PER_SANDBOX,
+      // Whether a share "node" request can be served node-shared for this org
+      // now. False: it falls back to private and counts toward max_mounts_per_sandbox.
+      node_share: volNodeShareEnabled(auth.orgId) && !volNodeShareDraining(),
+      // The folder-mount cap (sub_path), the same number twice: subdir_max_bytes is its older name.
+      subdir_max_bytes: l.volSubPathMaxBytes, sub_path_max_bytes: l.volSubPathMaxBytes,
+      max_file_bytes: l.volMaxGiB * gib,
+      single_put_max_bytes: SINGLE_PUT_MAX_BYTES,
+      max_request_body_bytes: MAX_REQUEST_BODY_BYTES,
+      upload: {
+        max_files: UPLOAD_MAX_FILES, max_blocks: UPLOAD_MAX_BLOCKS, block_bytes: BLOCK_MAX_BYTES,
+        max_in_progress: UPLOADS_PER_ORG, lease_seconds: Math.round(UPLOAD_LEASE_MS / 1000),
+      },
+      file_requests_per_second: rate > 0 ? rate : null,
+      transfer: orgTransfer(auth.orgId),
+      used_volumes: Number(n),
       ...(rootVolumeEnabled(auth.orgId) ? { root_volumes: Number(roots) } : {}),
     });
   }))
@@ -265,6 +374,9 @@ export const volumesRoute = new Hono<Env>()
       const counts = await liveMountCounts([existing.id]);
       return c.json(serializeVolume(existing, counts.get(existing.id) ?? 0), 200);
     }
+    // The name is taken in another region: opening it here would create a
+    // second, empty volume of the same name that the caller never asked for.
+    await throwIfElsewhere(auth.orgId, name);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     try {
@@ -288,8 +400,20 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/:v', wrap(async (c) => {
     const vol = await loadVolume(c);
-    const counts = await liveMountCounts([vol.id]);
-    return c.json(serializeVolume(vol, counts.get(vol.id) ?? 0));
+    const [counts, stored, folders] = await Promise.all([liveMountCounts([vol.id]), storedBytesEstimate(vol), mountedFolderSizes(vol)]);
+    const factor = Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
+    const size = volumeSizeCap(vol);
+    return c.json({
+      ...serializeVolume(vol, counts.get(vol.id) ?? 0),
+      limits: volumeLimitsOf(vol, factor),
+      usage: {
+        logical_bytes: Number(vol.logicalBytes), free_bytes: Math.max(0, size - Number(vol.logicalBytes)),
+        stored_bytes: stored, file_count: Number(vol.fileCount),
+      },
+      // Folders sandboxes mount by sub_path, with the size their last derived image counted.
+      folders,
+      transfer: volumeTransfer(vol.id),
+    });
   }))
 
   .patch('/:v', wrap(async (c) => {
@@ -311,6 +435,9 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const vol = await resolveVolume(auth.orgId, c.req.param('v'));
     if (!vol) {
+      // Even with missing_ok: a 204 here would report a delete of a volume
+      // that still exists, in the region that owns it.
+      await throwIfElsewhere(auth.orgId, c.req.param('v'));
       await audit(c, 'volume.delete', { resourceType: 'volume', resourceId: c.req.param('v'), status: 'error', metadata: { missing: true } });
       if (boolQ(c.req.query('missing_ok'))) return c.body(null, 204);
       return err(c, 404, 'volume_not_found', 'volume not found');
@@ -337,6 +464,15 @@ export const volumesRoute = new Hono<Env>()
   .get('/:v/mounts', wrap(async (c) => {
     const vol = await loadVolume(c);
     return c.json({ mounts: await mountsWithNames(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt))) });
+  }))
+
+  // Why a volume is stuck: its gateway lock, open intents, merge queue,
+  // mounts and fast-acked blocks, with a verdict (vol/health.ts). Read-only:
+  // it writes no row and audits nothing (a GET; audit-coverage.test.ts holds
+  // it to that). ?probe=false skips asking the gateway host.
+  .get('/:v/health', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    return c.json(await volumeHealth(vol, { probe: boolQ(c.req.query('probe'), true) }));
   }))
 
   // ── publish and wait: a handoff barrier between mounts ──
@@ -463,11 +599,20 @@ export const volumesRoute = new Hono<Env>()
 
   .post('/:v/fork', wrap(async (c) => {
     const auth = c.get('auth');
-    const vol = await loadVolume(c);
+    let vol = await loadVolume(c);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const body = await jsonObjectBody(c.req);
-    const at = await pinnable(vol, await resolveOr404(vol, refField(body.at, 'at', 'head')));
+    const atRef = refField(body.at, 'at', 'head');
+    // A fork at head of a root disk (or work volume) whose box just stopped
+    // waits for that box's last save, then reads the head again; refused
+    // while it is still draining (rootVolume.ts awaitSingleWriterSettled).
+    // A named commit is what it is.
+    if (!atRef || atRef.toLowerCase() === 'head') {
+      await (await import('../vol/rootVolume')).awaitSingleWriterSettled(vol.id);
+      vol = await loadVolume(c);
+    }
+    const at = await pinnable(vol, await resolveOr404(vol, atRef));
     const fork = await forkVolume(vol, at, body.name, authorOf(auth));
     await audit(c, 'volume.fork', { resourceType: 'volume', resourceId: fork.id, metadata: { from: vol.id, at: at.id } });
     return c.json(serializeVolume(fork), 201);
@@ -496,6 +641,52 @@ export const volumesRoute = new Hono<Env>()
       ...res,
       entries: res.entries.filter((e: { path: string }) => !isLostFound(e.path.slice(1))),
       next_cursor: pinCursor(at.id, res.next_cursor),
+    });
+  }))
+
+  // ── diff: the file-level changes between two commits, from their indexes ──
+  .get('/:v/diff', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    // A cursor carries both commits its first page compared, so a moving head
+    // (or a retagged ref) never mixes two diffs into one listing.
+    const pin = unpinDiffCursor(c.req.query('cursor'));
+    const fromQ = c.req.query('from'), toQ = c.req.query('to');
+    if (pin && ((fromQ && COMMIT_ID_RE.test(fromQ) && fromQ !== pin.from) || (toQ && COMMIT_ID_RE.test(toQ) && toQ !== pin.to))) {
+      return err(c, 400, 'bad_request', `the cursor belongs to a diff of ${pin.from}..${pin.to}`);
+    }
+    const to = await refForRead(vol, pin?.to ?? toQ);
+    let from: CommitRecord;
+    if (pin?.from ?? fromQ) from = await refForRead(vol, pin?.from ?? fromQ);
+    else if (to.parentId) from = await refForRead(vol, to.parentId);
+    else return err(c, 400, 'bad_request', `commit ${to.id} has no parent: pass from=`);
+    if (from.subPath || to.subPath) {
+      return err(c, 400, 'bad_request', 'a sub_path mount\'s side commit holds only part of the volume and cannot be diffed; diff the volume commits it merged into');
+    }
+    const path = normalizeVolPath(c.req.query('path') ?? '/');
+    hideLostFound(path);
+    const res = await diffCommits(vol, from, to, {
+      path, limit: clampInt(c.req.query('limit'), 1000, 1, 10_000), cursor: pin?.cursor,
+    });
+    c.header('X-Pt-Commit', to.id);
+    return c.json({ ...res, next_cursor: pinDiffCursor(from.id, to.id, res.next_cursor) });
+  }))
+
+  // The size of a folder (its files' sizes summed, as a sub_path mount counts
+  // it) against the folder-mount cap: can this folder be mounted?
+  .get('/:v/files/usage', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const at = await refForRead(vol, c.req.query('at'));
+    const path = normalizeVolPath(c.req.query('path') ?? '/');
+    hideLostFound(path);
+    const u = await measureFolder(vol, at, path);
+    const cap = subPathMaxBytes(vol);
+    c.header('X-Pt-Commit', at.id);
+    return c.json({
+      path: `/${path}`, commit_id: at.id, type: u.kind === 'missing' ? null : u.kind,
+      bytes: u.bytes, files: u.files, dirs: u.dirs, complete: u.complete, stopped: u.stopped,
+      sub_path_max_bytes: cap,
+      // A sub_path mount needs a directory (a missing one starts empty) whose files fit.
+      mountable: u.kind === 'file' || path === '' ? false : u.bytes > cap ? false : u.complete ? true : null,
     });
   }))
 
@@ -532,10 +723,11 @@ export const volumesRoute = new Hono<Env>()
       const v = upstream.headers.get(h);
       if (v) headers.set(h, v);
     }
+    countOut(vol.orgId, vol.id, Number(upstream.headers.get('content-length') ?? 0));
     return contentResponse(upstream, headers);
   }))
 
-  .put('/:v/files/content', wrap(async (c) => {
+  .put('/:v/files/content', drainBeforeRefusal(wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
     const blocked = await volumeSpendGate(c);
@@ -546,35 +738,46 @@ export const volumesRoute = new Hono<Env>()
     const declared = c.req.header('content-length');
     const len = declared === undefined ? undefined : Number(declared);
     if (len !== undefined && (!Number.isFinite(len) || len > SINGLE_PUT_MAX_BYTES)) {
-      return err(c, 413, 'payload_too_large', `a single write is capped at ${SINGLE_PUT_MAX_BYTES} bytes; use the upload protocol`, { max_bytes: SINGLE_PUT_MAX_BYTES });
+      return err(c, 413, 'payload_too_large', `a single write is capped at ${SINGLE_PUT_MAX_BYTES} bytes; use the upload protocol`,
+        { limit: 'file_bytes', max: SINGLE_PUT_MAX_BYTES, max_bytes: SINGLE_PUT_MAX_BYTES, ...(Number.isFinite(len) ? { requested: len } : {}) });
     }
     const mode = parseModeParam(c.req.query('mode'));
-    // Without a declared length the body is buffered here, bounded by the cap.
-    // A small body is buffered too: the gateway call can then be sent again
-    // when its host is restarting, which a consumed stream cannot.
-    let body: ReadableStream<Uint8Array> | Uint8Array;
-    if (len === undefined || len <= BUFFERED_WRITE_MAX_BYTES) {
-      const buf = new Uint8Array(await c.req.arrayBuffer());
-      if (buf.byteLength > SINGLE_PUT_MAX_BYTES) return err(c, 413, 'payload_too_large', 'use the upload protocol', { max_bytes: SINGLE_PUT_MAX_BYTES });
-      body = buf;
-    } else {
-      body = c.req.raw.body ?? new Uint8Array();
-    }
-    // If-Match: the write lands only while the file is at that version (its
-    // read ETag); otherwise 412 and nothing is written.
-    const ifMatch = c.req.header('if-match');
-    const r = await writeFile(vol, authorOf(auth), path, body, { overwrite: boolQ(c.req.query('overwrite'), true), mode, contentLength: len, ...(ifMatch !== undefined ? { ifMatch } : {}) });
+    const overwrite = boolQ(c.req.query('overwrite'), true);
+    // An overwrite frees the file it replaces; asked only when the write does not fit otherwise.
+    const fits = (n: number) => assertFolderFits(vol, path, n, overwrite ? () => replacedSize(vol, path) : undefined);
+    // Before a byte is read: an undeclared length counts as the whole cap.
+    const r = await withTransfer(vol.orgId, vol.id, len ?? SINGLE_PUT_MAX_BYTES, async () => {
+      if (len !== undefined) await fits(len);
+      // Without a declared length the body is buffered here, bounded by the cap.
+      // A small body is buffered too: the gateway call can then be sent again
+      // when its host is restarting, which a consumed stream cannot.
+      let body: ReadableStream<Uint8Array> | Uint8Array;
+      if (len === undefined || len <= BUFFERED_WRITE_MAX_BYTES) {
+        const buf = new Uint8Array(await c.req.arrayBuffer());
+        if (buf.byteLength > SINGLE_PUT_MAX_BYTES) throw new VolConflict(413, 'payload_too_large', 'use the upload protocol', { limit: 'file_bytes', max: SINGLE_PUT_MAX_BYTES, max_bytes: SINGLE_PUT_MAX_BYTES, requested: buf.byteLength });
+        if (len === undefined) await fits(buf.byteLength);
+        body = buf;
+      } else {
+        body = c.req.raw.body ?? new Uint8Array();
+      }
+      // If-Match: the write lands only while the file is at that version (its
+      // read ETag); otherwise 412 and nothing is written.
+      const ifMatch = c.req.header('if-match');
+      return withVolumeWriteSlot(vol.id, () => writeFile(vol, authorOf(auth), path, body, { overwrite, mode, contentLength: len, ...(ifMatch !== undefined ? { ifMatch } : {}) }));
+    }, (w) => Number(w.extra.size ?? len ?? 0));
     await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id, outcome: r.outcome } });
     const version = r.extra.version ?? r.commit_id;
     if (r.extra.version) c.header('ETag', `"${r.extra.version}"`);
     return c.json({ ...withoutExtra(r), path: `/${path}`, size: Number(r.extra.size ?? len ?? 0), version }, 201);
-  }))
+  })))
 
   .post('/:v/files/upload', wrap(async (c) => {
     const vol = await loadVolume(c);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const plan = normalizePlan(await jsonObjectBody(c.req, { allowEmpty: false }));
+    // What the plan adds under each mounted folder (overwrites counted in full).
+    await assertPlanFits(vol, plan);
     const r = await planUpload(vol, plan);
     await audit(c, 'volume.upload.plan', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, files: plan.files.length, missing: r.missing.length } });
     return c.json(r);
@@ -596,12 +799,15 @@ export const volumesRoute = new Hono<Env>()
     const codec = c.req.header('x-pt-block-codec') || undefined;
     if (codec && !BLOCK_CODECS.has(codec)) return err(c, 400, 'bad_request', `unknown block codec ${codec}`);
     const len = Number(c.req.header('content-length') ?? NaN);
-    if (Number.isFinite(len) && len > BLOCK_MAX_BYTES) return err(c, 413, 'payload_too_large', 'a block is at most 1 MiB', { max_bytes: BLOCK_MAX_BYTES });
-    const buf = new Uint8Array(await c.req.arrayBuffer());
-    if (buf.byteLength > BLOCK_MAX_BYTES) return err(c, 413, 'payload_too_large', 'a block is at most 1 MiB', { max_bytes: BLOCK_MAX_BYTES });
+    if (Number.isFinite(len) && len > BLOCK_MAX_BYTES) return err(c, 413, 'payload_too_large', 'a block is at most 1 MiB', { limit: 'file_bytes', max: BLOCK_MAX_BYTES, max_bytes: BLOCK_MAX_BYTES, requested: len });
     // Per-MiB data-plane traffic: one audit row per block would bury the log.
     c.set('audited' as any, true);
-    await putUploadBlock(vol, c.req.param('uploadId'), sha, buf, codec);
+    await withTransfer(vol.orgId, vol.id, Number.isFinite(len) ? len : BLOCK_MAX_BYTES, async () => {
+      const buf = new Uint8Array(await c.req.arrayBuffer());
+      if (buf.byteLength > BLOCK_MAX_BYTES) throw new VolConflict(413, 'payload_too_large', 'a block is at most 1 MiB', { limit: 'file_bytes', max: BLOCK_MAX_BYTES, max_bytes: BLOCK_MAX_BYTES, requested: buf.byteLength });
+      await putUploadBlock(vol, c.req.param('uploadId'), sha, buf, codec);
+      return buf.byteLength;
+    }, (n) => n);
     return c.body(null, 204);
   }))
 
@@ -610,7 +816,7 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
-    const r = await commitUpload(vol, authorOf(auth), c.req.param('uploadId'));
+    const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth), c.req.param('uploadId')));
     await audit(c, 'volume.upload.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: c.req.param('uploadId'), commit_id: r.commit_id, files: r.files } });
     return c.json({ ...withoutExtra(r), files: r.files });
   }))
@@ -621,7 +827,10 @@ export const volumesRoute = new Hono<Env>()
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const b = await jsonObjectBody(c.req, { allowEmpty: false });
-    const r = await mutateFiles(vol, authorOf(auth), [{ op: 'copy', ...copyTarget(b), recursive: boolField(b.recursive, 'recursive'), overwrite: boolField(b.overwrite, 'overwrite') }]);
+    const t = copyTarget(b);
+    let srcBytes: Promise<number> | null = null;
+    await assertFolderFits(vol, finalDst(t), () => (srcBytes ??= sizeAtHead(vol, t.src)));
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'copy', ...t, recursive: boolField(b.recursive, 'recursive'), overwrite: boolField(b.overwrite, 'overwrite') }]));
     await audit(c, 'volume.file.copy', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }))
@@ -630,7 +839,11 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const vol = await loadVolume(c);
     const b = await jsonObjectBody(c.req, { allowEmpty: false });
-    const r = await mutateFiles(vol, authorOf(auth), [{ op: 'move', ...copyTarget(b), overwrite: boolField(b.overwrite, 'overwrite') }]);
+    const t = copyTarget(b);
+    let srcBytes: Promise<number> | null = null;
+    // A move within one mounted folder adds nothing to it.
+    await assertFolderFits(vol, finalDst(t), (f) => (t.src === f || t.src.startsWith(`${f}/`) ? Promise.resolve(0) : (srcBytes ??= sizeAtHead(vol, t.src))));
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'move', ...t, overwrite: boolField(b.overwrite, 'overwrite') }]));
     await audit(c, 'volume.file.move', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }))
@@ -641,7 +854,7 @@ export const volumesRoute = new Hono<Env>()
     const path = normalizeVolPath(c.req.query('path'));
     if (!path) return err(c, 400, 'bad_request', 'the volume root cannot be removed');
     assertNotLostFound(path);
-    const r = await mutateFiles(vol, authorOf(auth), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]);
+    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]));
     await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }));
@@ -660,10 +873,47 @@ async function handoffWait(c: any, volumeId: string, mountId: string | null) {
   return c.json(r);
 }
 
+/**
+ * The API commit command for this mount: one the host has not yet picked up,
+ * or a new one. A commit promises the writes made before it was asked for,
+ * so a request may only join a commit that cannot have frozen the guest yet:
+ * one still pending (picked_at unset; the host sets it as it takes the
+ * command, before anything freezes). A commit already running gets one
+ * follow-up, and every request until the host takes that follow-up joins it.
+ * The advisory lock makes two requests racing here agree on one row.
+ */
+async function apiCommitCommand(sbx: { id: string; hostId: string }, commitMountId: string): Promise<{ cmdId: string; joined: boolean }> {
+  const out = await db.transaction(async (tx: any) => {
+    // The lock, then one statement that joins a pending commit or enqueues a
+    // new one, both in one round trip. inOrder puts the lock first on the
+    // transaction's connection, so the enqueue runs once the lock is held,
+    // and its check and insert share one snapshot.
+    const [locked] = inOrder(tx, [sql`SELECT pg_advisory_xact_lock(hashtextextended(${`volume.commit:${commitMountId}`}, 0))`]);
+    const [, enq] = await Promise.all([locked, enqueueHostCommandUnless(
+      { hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: commitMountId, reason: 'api' } }, tx,
+      sql`SELECT id FROM host_commands
+           WHERE sandbox_id = ${sbx.id} AND host_id = ${sbx.hostId} AND op = 'volume.commit'
+             AND status = 'pending' AND picked_at IS NULL
+             AND payload->>'mountId' = ${commitMountId} AND payload->>'reason' = 'api'
+           ORDER BY created_at DESC LIMIT 1`,
+    )]);
+    return { cmdId: enq.id, joined: enq.joined };
+  });
+  if (!out.joined) wakeHost(sbx.hostId);
+  return out;
+}
+
+/** `Prefer: respond-async[, wait=N]` (RFC 7240): answer 202 once N seconds (capped) pass. */
+function preferAsync(c: any): { async: boolean; waitMs: number } {
+  const prefs = String(c.req.header('prefer') ?? '').toLowerCase().split(',').map((p) => p.trim());
+  if (!prefs.includes('respond-async')) return { async: false, waitMs: COMMIT_WAIT_MS };
+  const n = Number(prefs.find((p) => p.startsWith('wait='))?.slice(5));
+  return { async: true, waitMs: Number.isFinite(n) && n >= 0 ? Math.min(n * 1000, COMMIT_ASYNC_WAIT_MS) : COMMIT_ASYNC_WAIT_MS };
+}
+
 /** Commit a mount on its host now, waiting for the merge (CommitResult). */
 async function commitMountOnHost(sbx: { id: string; hostId: string | null }, m: { id: string; volumeId: string; baseCommitId: string | null }, waitMs: number): Promise<CommitResultApi> {
-  const cmdId = await enqueueHostCommand({ hostId: sbx.hostId!, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: m.id, reason: 'api' } });
-  wakeHost(sbx.hostId!);
+  const { cmdId } = await apiCommitCommand({ id: sbx.id, hostId: sbx.hostId! }, m.id);
   const cmd = await waitForCommand(cmdId, waitMs);
   if (!cmd) throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });
   if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
@@ -697,6 +947,69 @@ function mountParam(c: any): string {
  * host's plumbing (the hypervisor, the volume daemon, the guest agent) and
  * stays in the command row for operators; the caller gets what to do next.
  */
+// ── attach replay ─────────────────────────────────────────────────────────
+
+type AttachSpec = { volumeId: string; mountPath: string; subPath: string; readOnly: boolean; pinnedCommitId: string | null; share?: ShareMode };
+
+/** Attach states a replay answers with; one unmounting or unflushed is leaving, so a new attach is a clash. */
+const REPLAYABLE_STATES = new Set(['pending', 'mounted', 'pulling']);
+
+/**
+ * Whether a live mount row is exactly the attach being asked for. The share
+ * compared is the one REQUESTED (an absent one reads as "private"), not the
+ * effective one: a node request that fell back to private is still a node
+ * request, and its retry replays.
+ */
+export function sameMountSpec(row: Pick<MountRow, 'volumeId' | 'mountPath' | 'subPath' | 'readOnly' | 'pinnedCommitId' | 'state'> & Partial<Pick<MountRow, 'shareRequested'>>, want: AttachSpec): boolean {
+  return REPLAYABLE_STATES.has(row.state) && row.volumeId === want.volumeId && row.mountPath === want.mountPath
+    && (row.subPath ?? '') === want.subPath && row.readOnly === want.readOnly && (row.pinnedCommitId ?? null) === want.pinnedCommitId
+    && requestedShare(row.shareRequested) === requestedShare(want.share);
+}
+
+/**
+ * The pre-check before prepareMounts: resolves the request's volume and ref
+ * the way prepareMounts would, without its waits. A ref that has moved since
+ * the first attach (a retagged tag) is a different mount, so it still clashes.
+ */
+async function isSameAttach(orgId: string, row: MountRow, req: { volume: string; subdir: string; readOnly: boolean; ref?: string; share?: ShareMode; required?: boolean }): Promise<boolean> {
+  // A held optional mount (retry_at set) answers a retry of the same optional
+  // attach; a required one takes its path over instead (the attach below).
+  if (isHeld(row) && req.required !== false) return false;
+  if (!REPLAYABLE_STATES.has(row.state) && !isHeld(row)) return false;
+  const vol = await resolveVolume(orgId, req.volume);
+  if (!vol || vol.id !== row.volumeId) return false;
+  const pinned = req.ref ? (await resolveRef(vol, req.ref))?.id ?? null : null;
+  if (req.ref && !pinned) return false;
+  if (isHeld(row)) {
+    return row.volumeId === vol.id && (row.subPath ?? '') === req.subdir && row.readOnly === req.readOnly
+      && requestedShare(row.shareRequested) === requestedShare(req.share);
+  }
+  return sameMountSpec(row, { volumeId: vol.id, mountPath: row.mountPath, subPath: req.subdir, readOnly: req.readOnly, pinnedCommitId: pinned, share: req.share });
+}
+
+/** Waits on the mount's command and answers: 201 a new mount, 200 a replayed one, 202 either still pending. */
+async function answerAttach(c: any, mountId: string, cmdId: string | null, replayed: boolean, clock?: PhaseClock) {
+  const cmd = cmdId ? await waitForCommand(cmdId, MOUNT_WAIT_MS) : null;
+  clock?.mark('host');
+  let [row] = await mountsWithNames(eq(volumeMounts.id, mountId));
+  // An optional mount the host could not attach is held (optionalMounts.ts
+  // holdAfterHostFailure, run as the completion lands), not failed: 202 with it.
+  if (cmd?.status === 'failed' && row && row.required === false) return c.json(row, 202);
+  if (cmd?.status === 'failed') throw hostFailure(cmd, 'unavailable');
+  // The completion is also the mounted report, written just after the
+  // command's own row: a wait that saw the command done on its backstop
+  // re-read can be a moment ahead of it.
+  if (cmd?.status === 'done' && row?.state === 'pending') {
+    row = (await waitUntil(mountKey(mountId), 2_000, async () => {
+      const [r] = await mountsWithNames(eq(volumeMounts.id, mountId));
+      return r && r.state !== 'pending' ? r : null;
+    })) ?? row;
+  }
+  if (clock) { clock.mark('answer'); console.log(`[attach-timing] ${mountId} ${clock.line()}`); }
+  const settled = cmd?.status === 'done' || (!cmdId && row?.state === 'mounted');
+  return c.json(row, settled ? (replayed ? 200 : 201) : 202);
+}
+
 function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fallback: 'commit_failed' | 'unavailable'): VolConflict {
   const r = (cmd.result ?? {}) as Record<string, any>;
   const msg = cmd.errorMessage ?? r.error ?? 'the host could not complete the volume operation';
@@ -783,6 +1096,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
   }))
 
   .post('/:id/volumes/:mount', wrap(async (c) => {
+    const clock = createPhaseClock();
     const auth = c.get('auth');
     const sbx = await loadSandbox(c);
     const body = await jsonObjectBody(c.req);
@@ -794,43 +1108,221 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const mountPath = validateGuestMountPath(raw.startsWith('/') ? raw : body?.mount_path);
     if (sbx.state !== 'running' || !sbx.hostId) return err(c, 409, 'sandbox_not_running', 'sandbox is not running');
     if (typeof body?.volume !== 'string' || !body.volume) return err(c, 400, 'bad_request', 'volume is required');
+    if (body?.exclusive !== undefined && body.exclusive !== false) {
+      return err(c, 400, 'bad_request', 'an exclusive mount is made by the create (volumes: {"/work": {"volume": "<name>", "exclusive": true}}), never attached to a running sandbox');
+    }
     if (!mountScopeAllowed(auth, [{ readOnly: readOnly }])) {
       const required = `volumes:${readOnly ? 'read' : 'write'}`;
       return c.json({ error: `mounting a volume needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
     }
+    clock.mark('load');
+    // Independent reads, in flight together; each is still decided in the
+    // order the checks below make.
+    const liveP = findSandboxMount(sbx.id, mountPath);
+    const hostP = hostVolFacts(sbx.hostId);
+    liveP.catch(() => {}); hostP.catch(() => {});
     if ((await templateVolumeSupport(sbx.templateId)) === false) {
       return err(c, 409, 'template_lacks_volume_support', "this sandbox's template was built before volumes were available; build a new template from any image (for example `pt template build my-template --image ubuntu:24.04 --wait`) and create the sandbox from it; see the Templates docs", { template_id: sbx.templateId });
     }
     const ref = mountRef(body.ref, readOnly, 'ref');
-    const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: readOnly, subdir: normalizeSubdir(body.subdir), ref }], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
-    if (!(await hostCanMount(sbx.hostId, prepared!.vol.storageConfigFingerprint))) {
-      return err(c, 409, 'conflict', "this sandbox's host cannot mount this volume; stop and start the sandbox to move it to a host that can");
+    const subdir = normalizeSubdir(body.subdir);
+    const share = parseShare(body.share);
+    const shareFallback = parseShareFallback(body.share_fallback);
+    // required: false (vol/optionalMounts.ts): an attach that cannot be
+    // prepared answers 202 with the mount held pending or failed, and the
+    // control plane attaches it once it can.
+    const required = boolField(body.required, 'required', true);
+    const spec: MountSpec = {
+      mountPath, volume: body.volume, readOnly, subdir, ...(ref ? { ref } : {}), ...(share ? { share } : {}), ...(shareFallback ? { shareFallback } : {}),
+      ...(required ? {} : { required: false }),
+    };
+    // A retry of an attach that already landed (its response lost to a dropped
+    // connection, a timeout or a 503) answers with that mount, before
+    // prepareMounts pays the departing-writer and sub_path waits again.
+    clock.mark('caps');
+    const live = await liveP;
+    clock.mark('replay');
+    if (live && await isSameAttach(auth.orgId, live, { volume: body.volume, subdir, readOnly, ref, share, required })) {
+      return answerAttach(c, live.id, live.commandId, true);
     }
-    const limit = Math.min(MAX_MOUNTS_PER_SANDBOX, volLimits(auth.orgId).volMaxMountsPerSandbox);
+    const set = await prepareMountSet(auth.orgId, [spec], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
+    clock.mark('prepare');
+    let prepared: PreparedMount | undefined = set.prepared[0];
+    let held: HeldMount | undefined = set.held[0];
+    const hostFacts = await hostP;
+    if (prepared && !hostMountsWith(hostFacts, prepared.vol.storageConfigFingerprint)) {
+      const why = "this sandbox's host cannot mount this volume; stop and start the sandbox to move it to a host that can";
+      if (required) return err(c, 409, 'conflict', why);
+      held = await holdFor(auth.orgId, spec, withHoldCode(new VolConflict(409, 'conflict', why), 'host_cannot_mount'), mayWriteVolumes(auth));
+      prepared = undefined;
+    }
+    // An optional attach whose volume does not resolve has no row to hold.
+    if (held && !held.vol) return err(c, (held.cause as any)?.status ?? 404, held.code as any, held.error, (held.cause as any)?.extra);
+    clock.mark('hostcheck');
+    const maxPrivate = volLimits(auth.orgId).volMaxMountsPerSandbox;
     let hostId = '';
-    const out = await db.transaction(async (tx: any) => {
+    // Retrying the whole transaction on a dropped connection is safe because
+    // of the replay check inside it: a first try whose COMMIT landed before
+    // the drop leaves its row, and the second try answers with that row.
+    const out = await withRetry(() => db.transaction(async (tx: any) => {
       const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1).for('update');
       if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) throw new VolConflict(409, 'sandbox_not_running', 'sandbox is not running');
-      const live = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt)));
-      if (live.length >= limit) throw new VolConflict(403, 'quota_exceeded', `a sandbox may have at most ${limit} volume mounts`, { limit: 'mounts', max: limit });
-      const clash = live.find((m: any) => volumeMountPathsOverlap(m.mountPath, mountPath));
+      let liveRows = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt)));
+      // A held optional mount at this path is a request, not a device: this
+      // attach takes the path over (a required attach, or a different one).
+      const heldHere = liveRows.find((m: any) => isHeld(m) && volumeMountPathsOverlap(m.mountPath, mountPath));
+      // The same optional attach racing itself (both missed isSameAttach)
+      // answers with the first one's held row; any other attach replaces it.
+      const sameHeld = !!heldHere && !!held && !required && heldHere.mountPath === mountPath && heldHere.volumeId === held.vol!.id
+        && (heldHere.subPath ?? '') === subdir && heldHere.readOnly === readOnly && requestedShare(heldHere.shareRequested) === requestedShare(share);
+      if (heldHere && !sameHeld) {
+        await tx.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), retryAt: null, updatedAt: new Date() })
+          .where(and(eq(volumeMounts.id, heldHere.id), isNull(volumeMounts.unmountedAt)));
+        liveRows = liveRows.filter((m: any) => m.id !== heldHere.id);
+      }
+      if (liveRows.length >= MAX_MOUNTS_PER_SANDBOX) throw new VolConflict(403, 'quota_exceeded', `a sandbox may have at most ${MAX_MOUNTS_PER_SANDBOX} volume mounts`, { limit: 'total_mounts', max: MAX_MOUNTS_PER_SANDBOX });
+      if (held) {
+        // Held: a row and no host command; the retry loop attaches it.
+        if (sameHeld) return { row: heldHere, cmd: null as string | null, replayed: true };
+        const clashHeld = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, mountPath));
+        if (clashHeld) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clashHeld.mountPath}`, { path: clashHeld.mountPath });
+        const [row] = await tx.insert(volumeMounts).values(heldRowValues(held, sbx.id, auth.orgId, locked.hostId)).returning();
+        return { row, cmd: null as string | null, replayed: false };
+      }
+      const clash = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, mountPath));
+      // The same attach racing itself (a client retry while the first is in
+      // flight): the sandbox row lock serialized them, so this one sees the
+      // first one's row and answers with it rather than a 409.
+      if (clash && !isHeld(clash) && sameMountSpec(clash, { volumeId: prepared!.vol.id, mountPath, subPath: prepared!.subPath, readOnly: prepared!.readOnly, pinnedCommitId: prepared!.pinnedCommitId ?? null, share })) {
+        return { row: clash, cmd: clash.commandId as string | null, replayed: true };
+      }
       if (clash) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clash.mountPath}`, { path: clash.mountPath });
+      // A volume some sandbox boots from, or mounts exclusively, has one
+      // writer: rechecked under the lock a create takes for it.
+      await (await import('../vol/rootVolume')).assertAttachBeside(tx, prepared!.vol);
+      // The share is decided here (a node request can fall back to private,
+      // or refuse to: share_fallback), so the private cap is checked here
+      // too. A refusal rolls back the replica nodeShareColumns may have placed.
+      const shareCols = share ? await nodeShareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, vol: prepared!.vol, mountPath, fallback: shareFallback }, tx) : {};
+      if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) {
+        throw privateMountRefusal(maxPrivate, 'shareFallbackReason' in shareCols && shareCols.shareFallbackReason ? `share "node" runs private here: ${shareCols.shareFallbackReason}` : undefined);
+      }
       const [row] = await tx.insert(volumeMounts).values({
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.baseCommitId,
         mountedCommitId: prepared!.commit.commitId, pinnedCommitId: prepared!.pinnedCommitId ?? null, state: 'pending',
+        ...(required ? {} : { required: false }),
+        ...shareCols,
       }).returning();
-      const cmd = await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit, await hostVolV(locked.hostId, tx), prepared!.vol.syncMode) }, tx);
+      // A node attachment has no device: the host serves it from the volume's
+      // replica on that host (vol/nodeReplicas.ts), opened in this transaction.
+      const cmd = row.shareEffective === 'node'
+        ? await enqueueTx(locked.hostId, sbx.id, SHARE_ATTACH_OP, shareAttachPayload(row), tx)
+        : await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit,
+            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol)) }, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
       hostId = locked.hostId;
-      return { row, cmd };
-    });
+      return { row, cmd: cmd as string | null, replayed: false };
+    }), { alsoRetry: isTransientDbConnectionError, max: 3, baseDelayMs: 100 });
+    clock.mark('tx');
+    if (out.replayed) return answerAttach(c, out.row.id, out.cmd, true);
+    if (held) {
+      const [row] = await mountsWithNames(eq(volumeMounts.id, out.row.id));
+      (await import('../vol/optionalMounts')).announceHolds(auth.orgId, sbx.id, row ? [row] : []);
+      await audit(c, 'sandbox.volume.attach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: out.row.id, volume_id: held.vol!.id, mount_path: mountPath, required: false, held: held.state, code: held.code } });
+      return c.json(row, 202);
+    }
     wakeHost(hostId);
-    await audit(c, 'sandbox.volume.attach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: out.row.id, volume_id: prepared!.vol.id, mount_path: mountPath, read_only: prepared!.readOnly } });
-    const cmd = await waitForCommand(out.cmd, MOUNT_WAIT_MS);
-    if (cmd?.status === 'failed') throw hostFailure(cmd, 'unavailable');
-    const [row] = await mountsWithNames(eq(volumeMounts.id, out.row.id));
-    return c.json(row, cmd?.status === 'done' ? 201 : 202);
+    await audit(c, 'sandbox.volume.attach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: out.row.id, volume_id: prepared!.vol.id, mount_path: mountPath, read_only: prepared!.readOnly, ...(share ? { share, share_effective: out.row.shareEffective ?? 'private' } : {}), ...(required ? {} : { required: false }) } });
+    clock.mark('audit');
+    return answerAttach(c, out.row.id, out.cmd, false, clock);
+  }))
+
+  // ptxp-v2 P1, §9 step 6: move a STOPPED root-volume box to the v2 layout
+  // for its next start. PTXP-only: 404 (as an unknown route) for an org
+  // without flags.ptxp_enabled / its `ptxp` override. Body: { work?: { volume, path? = "/work" },
+  // scratch_gb?: 1..400 }. The work volume becomes the box's exclusive
+  // (single-writer) mount at `path`; the scratch disk is made at the next
+  // boot on whatever host it lands on. Nothing on the root disk is touched:
+  // whatever was at `path` there stays underneath the mount (the migration
+  // copies it into the work volume first and keeps the old copy). Gated by
+  // flags.vol_exclusive_mounts_enabled / flags.scratch_disk_enabled for the
+  // org. Idempotent: the same work volume or scratch size again answers 200
+  // with what is there.
+  .post('/:id/layout', wrap(async (c) => {
+    const auth = c.get('auth');
+    // PTXP-only (flags.ptxp_enabled / the org's `ptxp` override): an org
+    // without PTXP gets exactly what a route that does not exist answers
+    // (server.ts app.notFound), before the sandbox is even looked up, so the
+    // route's existence is not revealed.
+    const { ptxpEnabled } = await import('../config');
+    if (!ptxpEnabled(auth.orgId)) {
+      c.set('route_miss' as any, true);
+      return c.json({ error: 'no such route', code: 'not_found' }, 404);
+    }
+    const sbx = await loadSandbox(c);
+    const body = await jsonObjectBody(c.req);
+    const { exclusiveMountsEnabled, scratchDiskEnabled, SCRATCH_MIN_GB, SCRATCH_MAX_GB } = await import('../config');
+    const work = body.work && typeof body.work === 'object' ? body.work as Record<string, unknown> : null;
+    const scratchGb = body.scratch_gb === undefined || body.scratch_gb === null ? null : Number(body.scratch_gb);
+    if (!work && scratchGb === null) return err(c, 400, 'bad_request', 'nothing to change: give work and/or scratch_gb');
+    if (work && (typeof work.volume !== 'string' || !work.volume)) return err(c, 400, 'bad_request', 'work.volume is required');
+    const path = work ? validateGuestMountPath(typeof work.path === 'string' ? work.path : '/work') : null;
+    if (path === '/') return err(c, 400, 'bad_request', 'the work volume cannot be mounted at /');
+    if (scratchGb !== null && (!Number.isInteger(scratchGb) || scratchGb < SCRATCH_MIN_GB || scratchGb > SCRATCH_MAX_GB)) {
+      return err(c, 400, 'bad_request', `scratch_gb must be an integer from ${SCRATCH_MIN_GB} to ${SCRATCH_MAX_GB}`);
+    }
+    if (work && !exclusiveMountsEnabled(auth.orgId)) return err(c, 404, 'not_found', 'exclusive mounts are not enabled for this organization');
+    if (scratchGb !== null && !scratchDiskEnabled(auth.orgId)) return err(c, 404, 'not_found', 'scratch disks are not enabled for this organization');
+    if (work && !mountScopeAllowed(auth, [{ readOnly: false }])) {
+      return c.json({ error: 'mounting a volume needs the volumes:write scope', code: 'insufficient_scope', required: 'volumes:write' }, 403);
+    }
+    if (!SETTLED_STOPPED_STATES.has(sbx.state) || sbx.state === 'archived') {
+      return err(c, 409, 'sandbox_not_stopped', `stop the sandbox first (it is ${sbx.state}); the new layout takes effect at its next start`, { state: sbx.state });
+    }
+    // Already this box's exclusive mount at `path` (a retry): answer it as is.
+    let existing: { id: string; volumeId: string } | null = null;
+    if (work) {
+      const vol = await resolveVolume(auth.orgId, work.volume as string).catch(() => null);
+      const own = vol ? await findSandboxMount(sbx.id, path!) : null;
+      if (vol && own && own.volumeId === vol.id && (own as any).exclusive) existing = { id: own.id, volumeId: vol.id };
+    }
+    const prepared = work && !existing ? (await prepareMounts(auth.orgId, [{ mountPath: path!, volume: work.volume as string, readOnly: false, subdir: '', exclusive: true } as any], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: false }))[0]! : null;
+    const out = await withRetry(() => db.transaction(async (tx: any) => {
+      const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1).for('update');
+      if (!locked || locked.deletedAt || !SETTLED_STOPPED_STATES.has(locked.state) || locked.state === 'archived') {
+        throw new VolConflict(409, 'sandbox_not_stopped', 'stop the sandbox first; the new layout takes effect at its next start', { state: locked?.state });
+      }
+      const liveRows = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt)));
+      if (!liveRows.some((m: any) => m.mountPath === '/')) throw new VolConflict(409, 'not_a_root_volume_sandbox', 'only a sandbox that boots from a volume (root_volume) can take the v2 layout');
+      let mountId: string | null = existing?.id ?? null;
+      if (prepared) {
+        const same = liveRows.find((m: any) => m.mountPath === path && m.volumeId === prepared.vol.id && m.exclusive);
+        if (same) {
+          mountId = same.id;
+        } else {
+          const clash = liveRows.find((m: any) => volumeMountPathsOverlap(m.mountPath, path!) && m.mountPath !== '/');
+          if (clash) throw new VolConflict(409, 'path_exists', `mount path ${path} is used by ${clash.mountPath}`, { path: clash.mountPath });
+          const [row] = await tx.insert(volumeMounts).values({
+            id: newMountId(), volumeId: prepared.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId ?? null, mountPath: path!,
+            subPath: '', readOnly: false, generation: 1, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId,
+            state: 'parked', exclusive: true,
+          }).returning();
+          mountId = row.id;
+          // Its one writer, rechecked under the lock a create takes.
+          await (await import('../vol/rootVolume')).assertSingleWriter(tx, [{ ...prepared, exclusive: true } as any], sbx.id);
+        }
+      }
+      if (scratchGb !== null) {
+        const { insertScratchRow } = await import('../scratchDisk');
+        await tx.execute(sql`UPDATE sandbox_scratch_disks SET size_gb = GREATEST(size_gb, ${scratchGb}), updated_at = now() WHERE id = ${sbx.id} AND state <> 'deleted'`);
+        await insertScratchRow(tx, { sandboxId: sbx.id, orgId: auth.orgId, createdBy: auth.userId ?? null, sizeGb: scratchGb, hostId: locked.hostId ?? null as any });
+      }
+      return { mountId };
+    }), { alsoRetry: isTransientDbConnectionError, max: 3, baseDelayMs: 100 });
+    const workVolumeId = prepared?.vol.id ?? existing?.volumeId ?? null;
+    await audit(c, 'sandbox.layout', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { work_mount_id: out.mountId, work_volume_id: workVolumeId, work_path: path, scratch_gb: scratchGb } });
+    return c.json({ id: sbx.id, work: workVolumeId ? { mount_id: out.mountId, volume_id: workVolumeId, path, exclusive: true } : null, scratch_gb: scratchGb, applies_at: 'next_start' });
   }))
 
   .delete('/:id/volumes/:mount', wrap(async (c) => {
@@ -838,12 +1330,14 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
+    if (m.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
     const commit = !m.readOnly && boolQ(c.req.query('commit'), true);
     if (m.state === 'unflushed') {
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, status: 'error', metadata: { mount_id: m.id, unflushed: true } });
       throw new VolConflict(503, 'commit_failed', 'the mount has changes that are not yet committed; retry once they flush', { retryable: true });
     }
-    const attached = ['mounted', 'pulling', 'pending'].includes(m.state);
+    // A held optional mount has no device anywhere: detaching it ends the row.
+    const attached = ['mounted', 'pulling', 'pending'].includes(m.state) && !isHeld(m);
     // A sandbox between states (stopping, starting, restoring) has a host
     // command deciding this mount right now: a stop's final commit, a boot's
     // device. Ended here, the row answered commit:null while the stop's
@@ -866,12 +1360,18 @@ export const sandboxVolumesRoute = new Hono<Env>()
         const [now] = await db.select({ ended: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
         if (now && !now.ended) throw changed();
       }
+      // A node attachment's replica closes with its last attachment.
+      if (m.shareEffective === 'node') await releaseReplica(m.replicaId);
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
       return c.json({ commit: null });
     }
     const { cmdId, since } = await db.transaction(async (tx: any) => {
       const [{ now }] = await tx.execute(sql`SELECT now() AS now`) as Array<{ now: Date | string }>;
-      const id = await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
+      // A node attachment commits nothing of its own (its replica does): the
+      // host only takes the share out of the guest.
+      const id = m.shareEffective === 'node'
+        ? await enqueueTx(sbx.hostId!, sbx.id, SHARE_DETACH_OP, { sandboxId: sbx.id, attachmentId: m.id, mountPath: m.mountPath }, tx)
+        : await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
       // commandId names the detach: a late 'unmounted' report of this mount
       // ends it (mounts.ts detachRequested) instead of parking it.
       const moved = await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() })
@@ -894,18 +1394,44 @@ export const sandboxVolumesRoute = new Hono<Env>()
   }))
 
   .post('/:id/volumes/:mount/commit', wrap(async (c) => {
-    const sbx = await loadSandbox(c);
-    const m = await findSandboxMount(sbx.id, mountParam(c));
+    // The mount is looked up beside the sandbox (one round trip): it is keyed
+    // by the sandbox id in the path, and nothing of it is used unless the
+    // sandbox is the caller's.
+    const [sbx, m] = await Promise.all([loadSandbox(c), findSandboxMount(c.req.param('id'), mountParam(c))]);
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.readOnly) return err(c, 409, 'read_only_mount', 'a read-only mount has nothing to commit');
-    if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
     const body = await jsonObjectBody(c.req);
     const wait = boolField(body.wait, 'wait', true);
-    const cmdId = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: m.id, reason: 'api' } });
-    await audit(c, 'sandbox.volume.commit', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, command_id: cmdId } });
-    if (!wait) return c.json({ command_id: cmdId }, 202);
-    const cmd = await waitForCommand(cmdId, COMMIT_WAIT_MS);
-    if (!cmd) throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });
+    // A node attachment commits through its replica: the one writer every
+    // node attachment on the host shares (vold's mount id is the replica id).
+    const commitMountId = m.shareEffective === 'node' && m.replicaId ? m.replicaId : m.id;
+    const pref = preferAsync(c);
+    const running = (id: string) => {
+      c.header('Location', c.req.path);
+      if (pref.async) c.header('Preference-Applied', 'respond-async');
+      return c.json({ command_id: id, state: 'running' }, 202);
+    };
+    let cmdId: string;
+    if (body.command_id !== undefined) {
+      // A poll of a commit this mount already started: answer for that
+      // command, whatever the sandbox has done since.
+      if (typeof body.command_id !== 'string') return err(c, 400, 'bad_request', 'command_id must be a string');
+      const [own] = await db.select({ id: hostCommands.id }).from(hostCommands).where(and(eq(hostCommands.id, body.command_id),
+        eq(hostCommands.sandboxId, sbx.id), eq(hostCommands.op, 'volume.commit'), sql`${hostCommands.payload}->>'mountId' = ${commitMountId}`)).limit(1);
+      if (!own) return err(c, 404, 'not_found', `no commit ${JSON.stringify(body.command_id)} on this mount`);
+      cmdId = own.id;
+    } else {
+      if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
+      const started = await apiCommitCommand({ id: sbx.id, hostId: sbx.hostId }, commitMountId);
+      cmdId = started.cmdId;
+      await audit(c, 'sandbox.volume.commit', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, command_id: cmdId, joined: started.joined } });
+    }
+    if (!wait) return running(cmdId);
+    const cmd = await waitForCommand(cmdId, pref.waitMs);
+    if (!cmd) {
+      if (pref.async) return running(cmdId);
+      throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });
+    }
     if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
     const r = (cmd.result ?? {}) as any;
     const res = await hostCommitToApi(m.volumeId, r);
@@ -917,8 +1443,10 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
+    if (m.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
     if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
     if (m.pinnedCommitId) throw new VolConflict(409, 'conflict', 'this mount is pinned to a ref; detach it and mount the new ref instead');
+    if (m.shareEffective === 'node') throw new VolConflict(409, 'conflict', 'this mount is node-shared: it shows the volume\'s replica on this host, which nothing pulls');
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
     const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
     if (!vol || !head) return err(c, 404, 'volume_not_found', 'volume not found');

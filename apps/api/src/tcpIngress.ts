@@ -19,6 +19,8 @@ import { PT_REGION } from './cpRegion';
 import { publicRegionForDatacenter } from './regions';
 import { resolveSandboxTcpUpstream } from './sandboxProxy';
 import { reserveRequest } from './requestMeter';
+import { previewTokenSecret } from './hmac';
+import { signProxyClaim, signTcpClaim } from '../../edge/src/tcpTunnel';
 
 export type TcpBinding = { sbxId: string; port: number; publicPort: number };
 type Upstream = Awaited<ReturnType<typeof resolveSandboxTcpUpstream>>;
@@ -34,6 +36,9 @@ export type TcpIngressDeps = {
   /** …and how many of them one client address may hold (PT_TCP_MAX_CONNS_PER_IP),
    *  so one source cannot fill a port and lock everyone else out. */
   maxConnsPerIp?: number;
+  /** Key for the signed claims (`x-pt-tcp-claim`, `x-pt-proxy-sig`); default
+   *  the CP's EDGE_HMAC_SECRET, which the edge verifies with (tcpTunnel.ts). */
+  proxyClaimSecret?: string;
   log?: (line: string) => void;
 };
 
@@ -118,12 +123,39 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     const u = await deps.resolve(c.binding.sbxId, c.binding.port, c.binding.publicPort, plainIp(s.remoteAddress)).catch((e) => ({ ok: false as const, reason: `resolve failed: ${e?.message ?? e}` }));
     if (c.socket.data.closed) return;
     if (!u.ok) { log(`[tcp-ingress] :${c.binding.publicPort} → ${c.binding.sbxId}:${c.binding.port} refused (${u.reason})`); return close(c, u.reason); }
+    // Who connected, and to which address: the edge writes them into a PROXY
+    // line for exposures that ask for one — and, since its :80 is reachable by
+    // anyone, only when this CP signed them for the Host it is dialling
+    // (tcpTunnel.ts trustedProxyV1Line). Signed before the meter is reserved so
+    // reserve → WebSocket stays one synchronous step.
+    //
+    // x-pt-tcp-claim is this tunnel's single-use pass: an edge with
+    // EDGE_TCP_REQUIRE_CLAIM=1 opens no tunnel without one, so only this CP —
+    // with its connection caps and its meter — can open one, and a claim read
+    // off this plain-HTTP leg opens nothing a second time (tcpTunnel.ts).
+    // x-pt-proxy-sig is the replayable v1 an edge older than that change reads;
+    // drop it once every edge carries the tunnel claim. A claim that cannot be
+    // signed is left off: the edge then sends PROXY UNKNOWN, and refuses only
+    // when told to.
+    const client = `${plainIp(s.remoteAddress)} ${s.remotePort}`, dst = `${plainIp(s.localAddress)} ${s.localPort}`;
+    // Inside the async body so a throw here (a URL that will not parse) is a
+    // missing claim, not an unhandled rejection out of connect().
+    const [claim, tunnelClaim] = await (async () => {
+      const secret = deps.proxyClaimSecret ?? previewTokenSecret(), edgeHost = u.headers.host ?? new URL(u.url).host;
+      return Promise.all([
+        signProxyClaim(secret, edgeHost, client, dst).catch(() => null),
+        signTcpClaim(secret, edgeHost, client, dst).catch(() => null),
+      ]);
+    })().catch(() => [null, null] as const);
+    if (c.socket.data.closed) return;
     let meter: { served(): void; release(): void } | undefined;
     try { meter = deps.reserve?.(u); } catch { return close(c, 'request meter overloaded'); }
     let ws: WebSocket;
-    // Who connected, and to which address: the edge writes them into a PROXY
-    // line for exposures that ask for one (tcpTunnel.ts).
-    const headers = { ...u.headers, 'x-pt-client': `${plainIp(s.remoteAddress)} ${s.remotePort}`, 'x-pt-dst': `${plainIp(s.localAddress)} ${s.localPort}` };
+    const headers = {
+      ...u.headers, 'x-pt-client': client, 'x-pt-dst': dst,
+      ...(claim ? { 'x-pt-proxy-sig': claim } : {}),
+      ...(tunnelClaim ? { 'x-pt-tcp-claim': tunnelClaim } : {}),
+    };
     try { ws = new WebSocket(u.url, { headers } as any); }
     catch (e: any) { meter?.release(); return close(c, `edge unavailable: ${e?.message ?? e}`); }
     ws.binaryType = 'arraybuffer';
@@ -212,6 +244,14 @@ export function createTcpIngress(deps: TcpIngressDeps) {
 
 // ── the control plane's instance ─────────────────────────────────────────────
 
+/** The row-level test "this sandbox has at least one tcp exposure". It is the
+ *  predicate of the partial index sandboxes_tcp_exposure_idx
+ *  (migrations/2026-10-28-sandboxes-sweep-indexes.sql) and MUST stay
+ *  byte-identical to it: the planner uses a partial index only when it can prove
+ *  the query implies the index predicate. It is written into the query below as
+ *  literal text, never a bind parameter, for the same reason. */
+export const TCP_EXPOSURE_JSONPATH = `'$.* ? (@.protocol == "tcp")'`;
+
 /** The tcp exposures this control plane serves: its region's, or all of them
  *  on a single-region deployment (PT_REGION unset). */
 export async function listBindingsFromDb(): Promise<TcpBinding[]> {
@@ -219,6 +259,11 @@ export async function listBindingsFromDb(): Promise<TcpBinding[]> {
     SELECT s.id AS sbx_id, s.region AS region, e.key AS port, (e.value->>'public_port')::int AS public_port
       FROM sandboxes s, jsonb_each(coalesce(s.metadata->'exposures', '{}'::jsonb)) e
      WHERE s.deleted_at IS NULL
+       -- The partial index predicate, verbatim (TCP_EXPOSURE_JSONPATH). Without
+       -- it this was a full scan of every sandbox row every refresh: prod
+       -- 2026-10-28, 4,517 ms and 17,922 buffers read from disk to return the one
+       -- sandbox in the fleet with a tcp exposure.
+       AND (s.metadata -> 'exposures') @? '$.* ? (@.protocol == "tcp")'
        -- Skip archived/archiving BEFORE the LATERAL jsonb_each. An archived box
        -- has no VM on its host (its memory image is off-host in S3), so a
        -- connection to its public port cannot be served and cannot wake it:

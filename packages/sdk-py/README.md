@@ -189,8 +189,13 @@ API-key management, audit-log queries, billing.
 
 ## Testing
 
-`pip install -e '.[test]' && pytest` runs the offline unit suite (httpx.MockTransport,
-no network). The live e2e is opt-in: `PT_E2E=1 PT_API_URL=… PT_TOKEN=… pytest test_e2e.py`.
+`pip install -e '.[test]' && pytest` runs unit tests with httpx.MockTransport and
+local loopback HTTP/SSE fixtures; it needs no external service or credentials.
+`tests/test_process_transport.py` checks sync/async LF, CRLF and CR framing against
+byte-exact stdout/stderr and exit-code oracles, with bounded connections and
+teardown. This proves SDK transport parity, not guest execution or live-fleet
+behavior. The live e2e is opt-in:
+`PT_E2E=1 PT_API_URL=… PT_TOKEN=… pytest test_e2e.py`.
 
 ## Examples
 

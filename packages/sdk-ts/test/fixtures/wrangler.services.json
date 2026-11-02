@@ -1,0 +1,9 @@
+{
+  "name": "shop",
+  "main": "index.js",
+  "compatibility_date": "2026-08-18",
+  "durable_objects": { "bindings": [{ "name": "CART", "class_name": "Cart" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cart"] }],
+  "services": [{ "binding": "AUTH", "service": "auth" }],
+  "vars": { "SHOP_NAME": "platinum-shop", "A_FIRST": "sorted" }
+}

@@ -63,13 +63,23 @@ curl -fsSL https://bun.sh/install | bash && ln -sf ~/.bun/bin/bun /usr/local/bin
 apt-get update && apt-get install -y git caddy
 # The sandbox edge needs ONE wildcard certificate per region (DNS-01), which
 # stock Caddy cannot issue. Swap in the build with the Cloudflare DNS module and
-# give the service the token (a drop-in, never the Caddyfile):
+# give the service the token (a root-only file, never the Caddyfile). Not
+# `Environment=` in a drop-in: any local user reads that with `systemctl show
+# caddy`, and `systemctl cat caddy` prints it. And not the stock `--environ`,
+# which writes caddy's whole environment, the token with it, to the journal on
+# every start. systemd reads the file as root before dropping to the caddy user.
 caddy add-package github.com/caddy-dns/cloudflare
 caddy list-modules | grep -x dns.providers.cloudflare      # must print the module
 install -d -m 0755 /etc/systemd/system/caddy.service.d
-( umask 077; printf '[Service]\nEnvironment=CLOUDFLARE_API_TOKEN=%s\n' "$CF_DNS_EDIT_TOKEN" \
-    > /etc/systemd/system/caddy.service.d/cf-token.conf )   # DNS-edit token for the platinum.dev zone
+( umask 077; printf 'CLOUDFLARE_API_TOKEN=%s\n' "$CF_DNS_EDIT_TOKEN" > /etc/caddy/cf-token.env )   # DNS-edit token for the platinum.dev zone
+# A node that still has Environment= in cf-token.conf moves it without printing it
+# (instead of the line above; Dev's CP was moved so on 2026-10-21):
+#   ( umask 077; sed -n 's/^Environment=CLOUDFLARE_API_TOKEN=/CLOUDFLARE_API_TOKEN=/p' \
+#       /etc/systemd/system/caddy.service.d/cf-token.conf > /etc/caddy/cf-token.env )
+printf '[Service]\nEnvironmentFile=/etc/caddy/cf-token.env\nExecStart=\nExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile\n' \
+  > /etc/systemd/system/caddy.service.d/cf-token.conf
 systemctl daemon-reload && systemctl restart caddy
+systemctl show caddy -p Environment --value | grep -c CLOUDFLARE   # must print 0
 git clone https://github.com/kubet/platinum /opt/platinum   # or rsync your tree
 ```
 

@@ -207,6 +207,13 @@ async function discardTemplateFault(p: ProbeRow): Promise<void> {
        AND COALESCE(metadata->>'cordonReason', '') = 'probation'`);
 }
 
+/** The row test "this sandbox is a probation probe". It is the predicate of the
+ *  partial index sandboxes_probation_probe_idx
+ *  (migrations/2026-10-28-sandboxes-probation-probe-index.sql) and both queries
+ *  below state it verbatim: without the index the in-flight scan read every live
+ *  sandbox's metadata and did not finish inside prod's 30 s statement_timeout. */
+export const PROBATION_PROBE_SQL = `(s.metadata ->> 'probationProbe') = 'true'`;
+
 // Evaluate probes already in flight.
 async function evaluateInFlight(): Promise<void> {
   const probes = await db.execute(sql`
@@ -214,7 +221,7 @@ async function evaluateInFlight(): Promise<void> {
            (extract(epoch from now() - s.created_at) * 1000)::bigint AS age_ms
       FROM ${sandboxes} s
      WHERE s.deleted_at IS NULL
-       AND COALESCE(s.metadata->>'probationProbe', '') = 'true'`);
+       AND (s.metadata ->> 'probationProbe') = 'true'`);
 
   for (const raw of probes as any[]) {
     const p: ProbeRow = {
@@ -332,7 +339,7 @@ async function startVerifications(): Promise<void> {
        AND NOT EXISTS (
          SELECT 1 FROM ${sandboxes} s
           WHERE s.host_id = h.id AND s.deleted_at IS NULL
-            AND COALESCE(s.metadata->>'probationProbe', '') = 'true'
+            AND (s.metadata ->> 'probationProbe') = 'true'
        )
        -- and past the backoff since the last attempt
        AND (h.metadata->>'probationAttemptAt' IS NULL
@@ -408,8 +415,12 @@ async function startVerifications(): Promise<void> {
 
     // allowCordoned: this is the one caller permitted to place on a cordoned
     // host — proving the cordon can be lifted is its entire purpose.
+    // The host's own kernel: pickTemplate chose a template for it. Without it,
+    // placement.unreported_guest_kernel would read the probe as a legacy-kernel
+    // boot and refuse every host that stages another kernel.
     const placement = await scheduleOnHost(hostId, {
       cpu: PROBE_CPU, ramMb: PROBE_RAM_MB, diskGb: PROBE_DISK_GB, allowCordoned: true,
+      guestKernel: row.guest_kernel ?? null,
     });
     if (!placement) {
       console.warn(`[probation] host ${hostId} has no capacity for a probe; will retry after backoff`);

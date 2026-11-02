@@ -1,0 +1,25 @@
+{
+  "command": [
+    "docker",
+    "run",
+    "--rm",
+    "--network",
+    "pt-pfkd-net",
+    "--cpus",
+    "1",
+    "--memory",
+    "1g",
+    "-v",
+    "/Users/vukasinkubet/dev:/Users/vukasinkubet/dev:ro",
+    "-v",
+    "/tmp/pt-purge-fk-20261024-clone-diagnostic:/proof",
+    "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+    "bun",
+    "/proof/capture.ts"
+  ],
+  "started": 1792800684.785103,
+  "completed": 1792800685.662305,
+  "exit": 0,
+  "stdout": "",
+  "stderr": ""
+}

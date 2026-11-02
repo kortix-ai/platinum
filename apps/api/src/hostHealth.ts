@@ -45,10 +45,10 @@ let started = false;
 // the delay.
 //
 // What this costs: a real partition is reported one cycle (~33s) later. That is
-// only the ALERT — the scheduling exclusion is not delayed at all, because
-// proxy_reachable=false is written on the FIRST failed probe, before this block,
-// and the scheduler/status/placement paths all gate on that column. Containment
-// still lands immediately; only the page waits for confirmation.
+// only the ALERT — the scheduling exclusion waits only for the first re-probe
+// (~5 s, see proxyReachableWrite), and the scheduler/status/placement paths all
+// gate on that column. Containment still lands within seconds; only the page
+// waits for the full cycle.
 const UNREACHABLE_PROBES_TO_ALERT = 2;
 
 // Consecutive failed probes per host, and whether we have already announced the
@@ -175,11 +175,27 @@ export function shouldProbeHost(args: {
   return nowMs - lastHeartbeatMs < PROBE_GIVE_UP_AFTER_MS;
 }
 
-// A failed probe is re-tried a few times at a short interval. The exclusion
-// it writes is immediate, and a host roll is down for seconds, not a probe
-// cycle: without this a roll that met one probe kept the host out of
-// scheduling for the rest of that ~33 s cycle. Only proxy_reachable moves
-// here; the alerting count above still advances once per full cycle.
+/**
+ * What one probe sample writes to hosts.proxy_reachable: the new value, or
+ * null to leave it.
+ *
+ * One failed sample is not an outage. A loaded host can miss a single 4 s dial
+ * while it still polls for and acks its commands, and excluding it on that one
+ * sample took it out of scheduling and volume work for a whole cycle. So a host
+ * that was reachable is excluded on its SECOND consecutive failure (the first
+ * re-probe, ~5 s later); one already excluded stays excluded; any success
+ * restores it.
+ */
+export function proxyReachableWrite(ok: boolean, prevReachable: boolean, prevSampleFailed: boolean): boolean | null {
+  if (ok) return true;
+  return !prevReachable || prevSampleFailed ? false : null;
+}
+
+// A failed probe is re-tried a few times at a short interval: the second
+// consecutive failure is what excludes the host (proxyReachableWrite), and a
+// host roll is down for seconds, not a probe cycle, so the first success puts
+// it back. Only proxy_reachable moves here; the alerting count above still
+// advances once per full cycle.
 const REPROBE_EVERY_MS = 5_000;
 const REPROBE_TRIES = 5;
 const reprobing = new Set<string>();
@@ -190,9 +206,11 @@ function reprobeSoon(h: { id: string; public_ip: string; internal_ip: string | n
     try {
       for (let i = 0; i < REPROBE_TRIES; i++) {
         await Bun.sleep(REPROBE_EVERY_MS);
-        if (!(await probeHostProxy(h.public_ip, 4000, h.internal_ip))) continue;
-        await db.execute(sql`UPDATE ${hosts} SET proxy_reachable = true, proxy_checked_at = now() WHERE id = ${h.id}`);
-        return;
+        // Every re-probe follows a failed sample, so a failure here is a consecutive one.
+        const ok = await probeHostProxy(h.public_ip, 4000, h.internal_ip);
+        await db.execute(sql`UPDATE ${hosts} SET proxy_reachable = ${ok}, proxy_checked_at = now()
+          WHERE id = ${h.id} AND COALESCE(proxy_reachable, true) <> ${ok}`);
+        if (ok) return;
       }
     } catch (e: any) {
       console.warn(`[host-health] re-probe ${h.id}: ${e?.message ?? e}`);
@@ -294,6 +312,17 @@ async function reconcileEdgeHealth(
 //
 // Any HTTP status counts as alive: the edge answers 404 for an unrouted Host
 // header, which is a healthy answer. Only a connection failure/timeout is dead.
+//
+// ONE 404 IS DEAD: `peer-not-trusted`. With EDGE_PEER_GATE=enforce the edge
+// serves :80 only to loopback and EDGE_TRUSTED_PEERS (apps/edge/src/peerGate.ts).
+// This probe dials from the same address the preview proxy does, so an edge that
+// refuses it refuses every preview on the host. Counting that answer as alive
+// meant a changed control-plane address, or a second control plane missing from
+// the list, took down every preview on the host with no cordon and no alert.
+export function edgeAnswerIsAlive(status: number, verdict: string | null): boolean {
+  return status > 0 && verdict !== 'peer-not-trusted';
+}
+
 async function edgeAnswersAt(address: string, timeoutMs: number): Promise<boolean> {
   try {
     const res = await fetch(`http://${address}/`, {
@@ -302,7 +331,15 @@ async function edgeAnswersAt(address: string, timeoutMs: number): Promise<boolea
       signal: AbortSignal.timeout(timeoutMs),
       headers: { 'user-agent': 'platinum-cp-edge-probe' },
     });
-    return typeof res.status === 'number' && res.status > 0;
+    // The literal, not sandboxProxy's EDGE_VERDICT_HEADER: that module is the
+    // whole request path and this one runs in the reconciler.
+    const verdict = res.headers.get('x-pt-edge-verdict');
+    const alive = typeof res.status === 'number' && edgeAnswerIsAlive(res.status, verdict);
+    if (!alive && verdict === 'peer-not-trusted') {
+      console.warn(`[host-health] edge at ${address} refuses this control plane (peer-not-trusted): ` +
+        'add this CP\'s address to EDGE_TRUSTED_PEERS on the host, or every preview there is down');
+    }
+    return alive;
   } catch {
     return false;
   }
@@ -401,9 +438,11 @@ async function probeAllHosts(): Promise<void> {
     if (!h.public_ip) return;
     await reconcileEdgeHealth(h, edgeOk.get(h.id) ?? true, anyEdgeHealthy);
     const reachable = await probeHostProxy(h.public_ip, 4000, h.internal_ip);
+    // A re-probe still running means the sample before this one failed.
+    const write = proxyReachableWrite(reachable, h.prev, reprobing.has(h.id));
     // Dedicated CP-owned columns — never touched by the heartbeat's metadata write.
     await db.execute(sql`
-      UPDATE ${hosts} SET proxy_reachable = ${reachable}, proxy_checked_at = now() WHERE id = ${h.id}
+      UPDATE ${hosts} SET ${write === null ? sql`` : sql`proxy_reachable = ${write}, `}proxy_checked_at = now() WHERE id = ${h.id}
     `).catch((e: any) => console.warn(`[host-health] update ${h.id}: ${e?.message ?? e}`));
     if (!reachable) reprobeSoon(h);
     // Loud on a CONFIRMED outage, and on its recovery — not on a single missed

@@ -88,6 +88,24 @@ export function matchesResult(result: JobResult, job: string, workflowName: stri
   );
 }
 
+/**
+ * The commit status one context gets from its unit's run. A job the run left
+ * out on purpose (its `if` excludes this event, as api-coverage on a push)
+ * has no result in a run that otherwise passed: that is a skip, not an error.
+ */
+export function contextStatus(res: Pick<RunOutput, 'ok' | 'error' | 'cancelled' | 'cleanupError'>, job: string, mine: JobResult[], secs: number, note = ''):
+  { state: 'success' | 'failure' | 'error'; desc: string } {
+  if (res.cleanupError) return { state: 'error', desc: 'Cleanup failed; sandbox retained in retry ledger' };
+  if (res.cancelled) return { state: 'error', desc: 'Cancelled: superseded, closed, or controller shutting down' };
+  const result = job === '*' ? (res.ok ? 'success' : 'failure')
+    : mine.some(j => j.result === 'failure') ? 'failure'
+    : mine.some(j => j.result === 'success') ? 'success'
+    : mine.length ? mine[0].result : null;
+  if (result === null && res.ok && !res.error) return { state: 'success', desc: `skipped: not run for this event (${secs}s on Platinum${note})` };
+  if (result === null) return { state: 'error', desc: `No completed job result: ${res.error ?? 'no result'}` };
+  return { state: result === 'success' || result === 'skipped' ? 'success' : 'failure', desc: `${result} in ${secs}s on Platinum${note}` };
+}
+
 const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const dotenv = (m: Record<string, string>) =>
   Object.entries(m).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('\n') + '\n';

@@ -22,6 +22,10 @@ curl -fL --retry 3 --retry-delay 2 \
 curl -fL --retry 3 --retry-delay 2 \
   "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/ch-remote-static" \
   -o ch-remote
+# Verified before install (M6): GitHub's asset digests for the upstream v51.1
+# x86_64 static release assets. A different CH_VERSION needs new digests here.
+echo "a153dafae80bae92545c4a9165782454b6c03958dae5b128ca9b6e9f5102397d  cloud-hypervisor" | sha256sum -c -
+echo "a1a978e16bdb4ec762e92cab00f4983f9ce722d7b191ac3a40f102feafcd9713  ch-remote" | sha256sum -c -
 chmod +x cloud-hypervisor ch-remote
 install -m 0755 cloud-hypervisor /usr/local/bin/cloud-hypervisor
 install -m 0755 ch-remote /usr/local/bin/ch-remote

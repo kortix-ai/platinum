@@ -234,3 +234,39 @@ func TestVolLogChangesMovesAndFolders(t *testing.T) {
 		}
 	}
 }
+
+// A sub_path writer's commit is indexed from its subdir down while the log's
+// paths are volume-absolute: the receiver looks the path up with the subdir
+// cut off. Looked up as it is, children/c1/out/a.txt would find the nested
+// folder of the same name inside the subdir, which here holds the same vid
+// (a copy kept its version) with other bytes.
+func TestVolLogWriterEntryCutsTheWritersSubdir(t *testing.T) {
+	ctx := context.Background()
+	vid := volimg.VidOf("vc_01M3WG3BS070W35862W6HM9S96")
+	vs := volimg.VidString(vid)
+	right := logFile("out/a.txt", vid)
+	nested := logFile("children/c1/out/a.txt", vid)
+	nested.Size = 9
+	sub := testLogIndex(t, logDir("out", vid), right, logDir("children", vid), logDir("children/c1", vid), logDir("children/c1/out", vid), nested)
+
+	e := volLogEntry{Path: "children/c1/out/a.txt", Op: "put", Vid: vs, CommitSubPath: "children/c1"}
+	if we := volLogWriterEntry(ctx, sub, e); we == nil || we.Size != 5 || we.Path != "out/a.txt" {
+		t.Fatalf("subdir writer's entry = %+v, want out/a.txt of its commit", we)
+	}
+	// A whole-volume writer's commit holds the path as it is.
+	e.CommitSubPath = ""
+	if we := volLogWriterEntry(ctx, sub, e); we == nil || we.Size != 9 {
+		t.Fatalf("whole-volume writer's entry = %+v, want the path as logged", we)
+	}
+	// Outside the writer's subdir (or the subdir itself): nothing to find.
+	for _, p := range []string{"children/c10/out/a.txt", "children/c1", "out/a.txt"} {
+		if we := volLogWriterEntry(ctx, sub, volLogEntry{Path: p, Vid: vs, CommitSubPath: "children/c1"}); we != nil {
+			t.Errorf("%s under children/c1 = %+v, want none", p, we)
+		}
+	}
+	// Another version at the path is not the entry's.
+	other := volLogEntry{Path: "children/c1/out/a.txt", Vid: volimg.VidString(volimg.VidOf("vc_01M3WFYCJCNZN6Z7P83HT1FEPW")), CommitSubPath: "children/c1"}
+	if we := volLogWriterEntry(ctx, sub, other); we != nil {
+		t.Errorf("another vid = %+v, want none", we)
+	}
+}

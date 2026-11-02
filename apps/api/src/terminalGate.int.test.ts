@@ -41,11 +41,18 @@ const probeFor = (label: string) => {
 };
 
 dbTest('a cell is REFUSED the terminal, and told why', () => {
+  // Refused before the upgrade (terminalPreflight.ts), so the answer is the
+  // same 501 every other gated route gives, not a 101 and a close frame.
   const p = probeFor('cell');
-  expect(p.shell, 'a cell must never reach a shell').toBe(false);
-  expect(p.code, 'expected a policy close (1008)').toBe(1008);
+  expect(p.code, 'expected the capability refusal (501)').toBe(501);
+  expect(p.reason).toContain('runtime_capability_unsupported');
   expect(p.reason).toContain('cell');
   expect(p.reason).toContain('terminal');
+  // And a real WebSocket client, the shape that once got a root shell, never
+  // reaches one: the upgrade itself is refused.
+  const ws = probeFor('cell-ws');
+  expect(ws.shell, 'a cell must never reach a shell').toBe(false);
+  expect(ws.code).not.toBe(-1);
 });
 
 // THE OTHER THREE GUARDS ON THIS PATH.
@@ -86,10 +93,28 @@ dbTest('THE POSITIVE CONTROL: a properly scoped key is let through', () => {
   expect(p.code, 'sandboxes:write on your own sandbox must reach the upgrade').toBe(101);
 });
 
-dbTest('an org cannot terminal into another org\'s sandbox', () => {
-  const p = probeFor('cross-org');
-  expect(p.code).toBe(1008);
-  expect(p.reason).toBe('forbidden');
+dbTest('an org cannot terminal into another org\'s sandbox — and cannot tell it exists', () => {
+  // It used to be a 101 then close 1008 'forbidden', while a missing id closed
+  // 1011 'no sandbox': an existence oracle. Both are now the same 404.
+  const foreign = probeFor('cross-org');
+  const missing = probeFor('unknown-sandbox');
+  expect(foreign.code).toBe(404);
+  expect(foreign.reason).toContain('sandbox_not_found');
+  expect(missing.code).toBe(404);
+  expect(foreign.reason).toBe(missing.reason);
+});
+
+// giga pty.terminal_refusals_are_http
+dbTest('a stopped sandbox is a 409 before the upgrade', () => {
+  const p = probeFor('stopped');
+  expect(p.code).toBe(409);
+  expect(p.reason).toContain('sandbox_not_running');
+});
+
+dbTest('a GET without an Upgrade header is a 426, not a 500', () => {
+  const p = probeFor('no-upgrade-header');
+  expect(p.code).toBe(426);
+  expect(p.reason).toContain('upgrade_required');
 });
 
 dbTest('A MICROVM IS UNTOUCHED — it must fail at the guest, never at the gate', () => {

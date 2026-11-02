@@ -20,7 +20,28 @@
 // forwardHeaders.test.ts. Anything that changes what a guest sees has to change
 // a test that says why.
 
+import { stripPlatformCookies } from './platformCookies';
+
 export type ForwardTarget = { port: number; shortId: string };
+
+// Headers the platform uses between its OWN hops (CP → host edge, and the raw
+// TCP ingress) that a guest app must never see. The route hint is the sharp one:
+// it carries a workload's internal IP, org id and exposure map, and a valid HMAC
+// over all of it — a copy a guest could read here is a signed credential, not
+// just metadata. x-pt-peer-ip is the real-client stamp the CP trusts; x-pt-tcp
+// /-client/-dst drive the raw-TCP tunnel; x-pt-token/-preview-token are the
+// preview credential that authorised THIS request. All of ours share the
+// `x-pt-` prefix, so stripping the prefix covers every one, present and future.
+// The Daytona-compat preview token is the one credential of ours that does not
+// wear the prefix (it mimics the Daytona SDK's header), so it is named.
+//
+// x-forwarded-* is deliberately NOT internal: it is the contract a guest reads
+// to learn the public scheme/host/client, set explicitly below.
+const INTERNAL_HEADER_EXACT = new Set(['x-daytona-preview-token']);
+export function isInternalEdgeHeader(name: string): boolean {
+  const n = name.toLowerCase();
+  return n.startsWith('x-pt-') || INTERNAL_HEADER_EXACT.has(n);
+}
 
 /**
  * Build the headers the edge sends upstream to the guest.
@@ -35,6 +56,22 @@ export function buildForwardHeaders(
   clientIp: string,
 ): Headers {
   const out = new Headers(incoming);
+
+  // Strip every platform-internal header BEFORE we set our own. A guest that
+  // read x-pt-route here would hold a signed route to its own internal IP — and
+  // once that IP is recycled to another tenant's workload on the host, a replay
+  // of it to the host edge reaches the new occupant. The leak and the replay are
+  // the same bug from two ends; this closes the leak end.
+  for (const name of [...out.keys()]) {
+    if (isInternalEdgeHeader(name)) out.delete(name);
+  }
+
+  // The dashboard's session cookie is Domain=.platinum.dev, so the browser sends
+  // it to every preview; a guest that could read it here owns that user's
+  // account (platformCookies.ts). Drop ours, keep the app's own byte-for-byte.
+  const cookie = stripPlatformCookies(out.get('cookie'));
+  if (cookie === null) out.delete('cookie');
+  else out.set('cookie', cookie);
 
   // The guest's own router keys off `<port>-<shortId>`, so the Host is rewritten
   // to an internal name it can parse. The PUBLIC hostname is preserved in
@@ -65,7 +102,11 @@ export function buildForwardHeadersWs(
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const h of carry) {
-    const v = incoming.get(h);
+    // The default carry is a safe allowlist, but a caller could pass an internal
+    // header by name; never let one through regardless of the list.
+    if (isInternalEdgeHeader(h)) continue;
+    // Same rule as the HTTP path: never hand a guest the platform session.
+    const v = h.toLowerCase() === 'cookie' ? stripPlatformCookies(incoming.get(h)) : incoming.get(h);
     if (v) out[h] = v;
   }
   out['x-forwarded-for'] = clientIp;

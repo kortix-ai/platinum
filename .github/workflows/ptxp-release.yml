@@ -1,0 +1,186 @@
+name: ptxp release
+
+# Builds ptxp for every release target and publishes the archives on the
+# GitHub release of the tag (ptxp/DESIGN.md "Releases"):
+#
+#   ptxp-aarch64-apple-darwin.tar.gz        ptxp-x86_64-apple-darwin.tar.gz
+#   ptxp-x86_64-unknown-linux-musl.tar.gz   ptxp-aarch64-unknown-linux-musl.tar.gz
+#   each with .sha256, and SHA256SUMS over all four
+#
+# Nothing is public: PTXP is a per-org feature flag. The repository and its
+# releases are private, and https://platinum.dev/ptxp/releases passes them
+# only to a signed-in caller whose org has PTXP (apps/web
+# app/ptxp/releases: the caller's key checked by the API, the assets read
+# with the deployment's PTXP_RELEASES_GITHUB_TOKEN).
+#
+# A release is ONE commit: tag ptxp-v<major>.<minor>.<build> where
+# <major>.<minor> is ptxp/Cargo.toml's and <build> is the commit's build
+# number, `git rev-list --count <sha>` (the release lines only fast-forward,
+# so a later commit is a larger version). Every binary is stamped with the
+# commit and version (`ptxp --version`: ptxp 0.2.3790 (808b1984b6c3, …)).
+#
+# Release flow: automatic. promote-prod.yml tags the new prod commit when a
+# change under ptxp/ (or the skill it embeds) reached prod, and dispatches
+# this workflow. By hand: `git tag ptxp-v0.2.$(git rev-list --count <sha>) <sha>`
+# and push the tag. Re-running a tag replaces its GitHub assets (--clobber);
+# a retry is safe.
+#
+# Then the release is proven from the outside (ptxp/release-smoke.sh), when
+# PTXP_SMOKE_TOKEN (a Platinum key of an org with PTXP) is set: a clean HOME
+# installs it from platinum.dev with that key, `ptxp --version` names this
+# commit, every file answers 200 (and 401 without a key), and, with
+# PTXP_SMOKE_DEV_TOKEN, `ptxp up` brings a throwaway box up on Development
+# and removes it.
+#
+# Dry run: dispatch with publish=false (the default) to build, package and
+# smoke-test the installer without publishing.
+
+on:
+  push:
+    tags:
+      - 'ptxp-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build, e.g. ptxp-v0.2.3790 (ptxp-v<Cargo major.minor>.<the commit's build number>)
+        required: true
+        type: string
+      publish:
+        description: Publish the archives on the (private) GitHub release
+        type: boolean
+        default: false
+
+concurrency:
+  group: ptxp-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
+      publish: ${{ steps.v.outputs.publish }}
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      PUBLISH: ${{ github.event_name == 'push' || github.event.inputs.publish == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          # The build number counts the commit's history.
+          fetch-depth: 0
+
+      - name: Resolve — the tag names this commit's build
+        id: v
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            ptxp-v*) ver="${TAG#ptxp-v}" ;;
+            *) echo "::error::not a ptxp tag: $TAG"; exit 1 ;;
+          esac
+          sha="$(git rev-parse HEAD)"
+          n="$(git rev-list --count HEAD)"
+          cargo="$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' ptxp/Cargo.toml)"
+          want="${cargo%.*}.$n"
+          [ "$ver" = "$want" ] || { echo "::error::$TAG is not this commit's version: ${sha:0:12} is build $n, so ptxp-v$want (Cargo ${cargo%.*})"; exit 1; }
+          {
+            echo "version=$ver"
+            echo "sha=$sha"
+            echo "stage=$RUNNER_TEMP/ptxp-release"
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
+          { echo "PTXP_BUILD_SHA=$sha"; echo "PTXP_BUILD_NUMBER=$n"; } >> "$GITHUB_ENV"
+          echo "→ tag=$TAG version=$ver commit=$sha publish=$PUBLISH"
+
+      - name: Rust toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL --proto '=https' https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Build and package every target
+        run: ptxp/release.sh "${{ steps.v.outputs.stage }}/ptxp-v${{ steps.v.outputs.version }}"
+
+      - name: Smoke — the binaries are what they claim
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          SHA: ${{ steps.v.outputs.sha }}
+        run: |
+          set -euo pipefail
+          dir="${{ steps.v.outputs.stage }}/ptxp-v$VERSION"
+          (cd "$dir" && sha256sum -c SHA256SUMS)
+          check() { # <target> <file(1) pattern>
+            mkdir -p "$RUNNER_TEMP/smoke/$1"
+            tar -xzf "$dir/ptxp-$1.tar.gz" -C "$RUNNER_TEMP/smoke/$1"
+            [ "$(tar -tzf "$dir/ptxp-$1.tar.gz")" = ptxp ] || { echo "::error::$1 archive must hold only ptxp"; exit 1; }
+            file "$RUNNER_TEMP/smoke/$1/ptxp" | tee /dev/stderr | grep -q "$2" || { echo "::error::$1 is not $2"; exit 1; }
+            # Every binary carries this commit's stamp (box setup reads it).
+            grep -c -a "PTXP-BUILD:$SHA:$VERSION;" "$RUNNER_TEMP/smoke/$1/ptxp" >/dev/null || { echo "::error::$1 is not stamped $SHA $VERSION"; exit 1; }
+          }
+          check aarch64-apple-darwin 'Mach-O 64-bit.* arm64'
+          check x86_64-apple-darwin 'Mach-O 64-bit.* x86_64'
+          check x86_64-unknown-linux-musl 'ELF 64-bit.*x86-64.*statically linked'
+          check aarch64-unknown-linux-musl 'ELF 64-bit.*aarch64.*statically linked'
+          got="$("$RUNNER_TEMP/smoke/x86_64-unknown-linux-musl/ptxp" --version </dev/null)"
+          [ "$got" = "ptxp $VERSION (${SHA:0:12}, x86_64-linux)" ] || { echo "::error::ptxp --version says '$got'"; exit 1; }
+
+      - name: Smoke — install.sh installs this release
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          SHA: ${{ steps.v.outputs.sha }}
+        run: |
+          set -euo pipefail
+          home="$(mktemp -d)"
+          HOME="$home" PTXP_DOWNLOAD_BASE="file://${{ steps.v.outputs.stage }}" \
+            sh ptxp/install.sh --version "$VERSION"
+          got="$("$home/.local/bin/ptxp" --version </dev/null)"
+          [ "$got" = "ptxp $VERSION (${SHA:0:12}, x86_64-linux)" ] || { echo "::error::installed ptxp says '$got'"; exit 1; }
+          ptxp/test-install.sh
+
+      - name: Publish to the GitHub release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.v.outputs.version }}
+          SHA: ${{ steps.v.outputs.sha }}
+          DIR: ${{ steps.v.outputs.stage }}/ptxp-v${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          files=("$DIR"/ptxp-*.tar.gz "$DIR"/ptxp-*.tar.gz.sha256 "$DIR/SHA256SUMS")
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+          else
+            # --latest=false: ptxp releases never become the repository's
+            # "Latest"; the installer asks platinum.dev for the newest.
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+              --title "ptxp $VERSION" \
+              --notes "Commit $SHA. Install: \`curl -fsSL https://platinum.dev/ptxp/install.sh | sh -s -- --version $VERSION\`" \
+              "${files[@]}"
+          fi
+          echo "→ published $TAG: $(printf '%s ' "${files[@]##*/}")"
+
+      - name: Dry-run summary
+        if: env.PUBLISH != 'true'
+        run: echo "DRY RUN — built, packaged and smoke-tested $TAG; nothing was published."
+
+  smoke:
+    # The release as a new user gets it: from platinum.dev, in a clean HOME.
+    needs: release
+    if: needs.release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Install from platinum.dev, version, box builds (and a box on Development)
+        env:
+          PTXP_SMOKE_TOKEN: ${{ secrets.PTXP_SMOKE_TOKEN }}
+          PTXP_SMOKE_DEV_TOKEN: ${{ secrets.PTXP_SMOKE_DEV_TOKEN }}
+        run: ptxp/release-smoke.sh "${{ needs.release.outputs.version }}" "${{ needs.release.outputs.sha }}"

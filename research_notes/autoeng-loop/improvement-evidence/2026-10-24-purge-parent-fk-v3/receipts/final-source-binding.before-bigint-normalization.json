@@ -1,0 +1,31 @@
+{
+  "base": "378248fa9e384da155f1d551fca3ba6c84228aca",
+  "unpublishedCandidate": "53d2db8fd",
+  "comparativeApprovalRequired": true,
+  "protocol": "V3FILE_COPYnativecheckpointbarrier thenunchangednativePGJSONwarmup/readiness;isolated5s/40writesburstfirst2s;strict20samples/800writes/50mseveryepoch;notcontinuouscadence",
+  "timestamps": "Fullrow/audit/preimagePGto_jsonb strings preservenative\u00b5s;actualcommitted+1\u00b5s same-ms control rejected bysamevalidator; oldzeroCAScontrolremainsSETUP_INVALID",
+  "hashes": {
+    "/tmp/pt-purge-fk-20261024-v3/harness.mjs": "f523660fc012b2110239085514dfba7787fafd5beaa86e130957c601a1a6332a",
+    "/tmp/pt-purge-fk-20261024-v3/stats.mjs": "c527d8c081b6e018eb73da9627ee5ca541a07846b934f6eda6fae9b73146b987",
+    "/tmp/pt-purge-fk-20261024-v3/capture.ts": "8ddd43b2b2f09dceaf48e116322c1ad69a5ca661b3d47f2229c235e5c18294c5",
+    "/tmp/pt-purge-fk-20261024-v3/analyze.py": "aa9b032502c4912c251f97112e8d39c0b63af3934b9af2a75bd02ffc22b4244a",
+    "/tmp/pt-purge-fk-20261024-v3/run-comparisons.py": "4b4cab5016a7b3a8f3bfccb152a295c9211ce3d5a8f4020d8f07c9b078d9aa00",
+    "/tmp/pt-purge-fk-20261024-v3/preregistration.json": "2f580e60d9285f9544fdb80153cc657c4723e4511fb246afa863fc1c440d1e8c",
+    "/tmp/pt-purge-fk-20261024-v3/native-precision-source-amendment.json": "13f98c3a6c16fe49db5411a0f33380bc9d938f4401ad7771e16b958f4d4a80f7",
+    "/tmp/pt-purge-fk-20261024-v3/native-text-bind-source-amendment.json": "da736477b73c87bd6103905462d023cf13f26ff8e4efc4274a2ce3749a767a59",
+    "/tmp/pt-purge-fk-20261024-v3/native-controls-readiness-result.json": "f63e71897ab196e0a80bb16c613ea72f5ab2b9394ef56fa5cd1d23696153149f",
+    "/tmp/pt-purge-fk-20261024-v3/production-query-main153.json": "b896770783a1ef9255a3deb09b9b43b7209d27389168c6ab4d679360983599b7",
+    "/tmp/pt-purge-fk-20261024-v3/baseline-state-main153-native.json": "d20fce25b65948acdb3cc9939dddac2228a3d375a9653b68352ec4903496c447",
+    "/tmp/pt-purge-fk-20261024-v3/baseline-state-main153-native-preimages.json": "b71bfd414f4a054fb1bd36debb25c0f86cf8e2d0fdd4f81c1d7867a37588941f",
+    "/tmp/pt-purge-fk-20261024-v3/baseline-state-main153-native-indexes.json": "5003e73fd69b3969d0bd95160914e3a5b497f7d534dbb09e8d7aeefd10b639ca",
+    "/tmp/pt-purge-fk-20261024-v3/actual-main-source-equivalence.json": "42278f0184d73f7861886fbe7e926d28ef874427ad02f1cf147533f9670a4b81",
+    "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/src/reconciler.ts": "e1de16e4335017ec8cc45c09dfd6d6f70acb35f49e39a78a79a8655dbbdf8200",
+    "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/src/db/schema.ts": "631376e013e9a864d6ca649bface7eb2c16300fdf8c39dd9a20dc6d5cc274f96",
+    "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/migrations/2026-10-24-sandboxes-parent-fk-index.sql": "8205cfe53552601eb156a32174756c26861dc6d8a78a3b1e93f77b2f4598daf0",
+    "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/drizzle/migrations/0153_sandbox_deletion_storage_audit.sql": "929b60b03a6fa64a4f5c0d2303fbee1ee0888276ab8fd6ce3ab1201c1cd778f1",
+    "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/drizzle/migrations/0154_sandbox_parent_fk.sql": "30d907badec072d5cf314762046cb23df5f1a9354f1fdf0e7e743e44d284b038",
+    "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/drizzle/migrations/meta/0153_snapshot.json": "fec2aca97ad4601715a7dc7260fa64414326eab4e392597edf536802149f161c",
+    "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/drizzle/migrations/meta/0154_snapshot.json": "76f20b161ec4680d6c0fa88123815387917002bcac28f5be55091a3478ea3b34",
+    "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/drizzle/migrations/meta/_journal.json": "ce7212e40a00ec4cffa33547ffe07cd1d98d5c8ab56893d8a4277ad9d0e326ee"
+  }
+}

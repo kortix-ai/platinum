@@ -37,8 +37,14 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/commands/poll',
   'POST /internal/hosts/:hostId/commands/ack',
   'POST /internal/hosts/:hostId/commands/complete',
+  // A restarted agent gives back its predecessor's unfinished claims (command_recover.go).
+  'POST /internal/hosts/:hostId/commands/release-claims',
   // Which stopped sandboxes may drop their local memory image (stopsnap_evict.go).
   'POST /internal/hosts/:hostId/evictable-stop-snaps',
+  // Scratch disks (scratch_disk.go): which stopped sandboxes' scratch files
+  // this host may evict under disk pressure, and which it evicted.
+  'POST /internal/hosts/:hostId/evictable-scratch',
+  'POST /internal/hosts/:hostId/scratch/evicted',
   // The host's claimed guest-IP set, for the CP to diff against its own view and
   // clear stale claims (claimedGuestIps.ts, added with #1533). Missing here it
   // 403'd every refresh, so the guest-IP RECONCILIATION half of #1533 never ran
@@ -48,6 +54,10 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/claimed-ips',
   // Cumulative per-sandbox egress counters for the egress meter (egressMetering.ts).
   'POST /internal/hosts/:hostId/net-usage',
+  // The residential proxy URL for sandboxes on this host (residentialProxy.ts).
+  'POST /internal/hosts/:hostId/residential-proxy',
+  // Each running cell's celld /state summary, for the admin Workers view (cellStates.ts).
+  'POST /internal/hosts/:hostId/cell-state',
   // Template build log streaming.
   'POST /internal/hosts/:hostId/build-logs',
   // Snapshot/CAS bookkeeping for sandboxes this host holds.
@@ -110,8 +120,15 @@ const ALLOWED: Route[] = [
   // Fast commits (vol_v >= 2): inline metadata flushed, fast-acked blocks
   // flushed, and the metadata read fallback (a GET).
   'POST /internal/hosts/:hostId/vol/commits/:commitId/meta-flushed',
+  // ptxp-v2 P1: the late file index of a commit accepted without one
+  // (vol/hostApi.ts hostCommitIndexed).
+  'POST /internal/hosts/:hostId/vol/commits/:commitId/index',
   'POST /internal/hosts/:hostId/vol/blocks/flushed',
   'GET /internal/hosts/:hostId/vol/meta/:kind/:sha',
+  // Format 2 (vol/chunks.ts): the chunk catalog a commit claims its new
+  // chunks in, and where it stored them.
+  'POST /internal/hosts/:hostId/vol/chunks/claim',
+  'POST /internal/hosts/:hostId/vol/chunks/stored',
 ].map((spec) => {
   const [method, path] = spec.split(' ');
   return { method, segments: path.split('/').filter(Boolean) };
