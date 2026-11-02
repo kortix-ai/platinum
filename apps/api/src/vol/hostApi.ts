@@ -1036,6 +1036,10 @@ const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply
  * to mounted with the detach's error (gc.ts settleStuckMountCommands).
  */
 export const DETACH_RESUMES_MAX = 3;
+/** The host's code for a detach that could not reach its volume daemon and changed nothing (vol_attach.go). */
+export const DETACH_DAEMON_UNAVAILABLE = 'volume_unavailable';
+/** How long a detach the daemon could not take waits before it is sent again. Overridable for tests only. */
+const detachResendDelayMs = () => Number(process.env.PT_DETACH_RESEND_DELAY_MS) || 5_000;
 export const AGENT_RESTARTED = 'host agent restarted while this was running';
 
 /**
@@ -1259,6 +1263,18 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         if (body.status === 'done') {
           await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: now, updatedAt: now, dirtyBytes: 0 })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+        } else if (r.code === DETACH_DAEMON_UNAVAILABLE) {
+          // The host could not reach its volume daemon before it touched the
+          // guest or the device (one still coming back after a restart): the
+          // mount is attached and unchanged, not unflushed. It stays
+          // 'unmounting' on this command and the detach is sent again once the
+          // daemon has had a moment, under the same cap as a resend after an
+          // agent restart.
+          const deadId = cmd.id, payload = { ...p };
+          setTimeout(() => {
+            resumeDetach(cmd.hostId, deadId, payload).catch((e: any) =>
+              console.warn(`[vol] resend of detach ${deadId}: ${e?.message ?? e}`));
+          }, detachResendDelayMs()).unref?.();
         } else if (r.code === 'commit_failed') {
           // commandId remembers that a DETACH left it unflushed: once it drains,
           // the mount ends instead of parking (mounts.ts detachRequested).

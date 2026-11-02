@@ -236,6 +236,29 @@ dbTest('not sent again when the sandbox stopped meanwhile, or after the third ti
   }
 });
 
+// The re-sent detach can reach the new agent while its volume daemon is still
+// coming back. The host answers volume_unavailable (it changed nothing), and the
+// mount is NOT parked unflushed as a failed final commit would be: it stays
+// 'unmounting' and the detach is sent again a moment later.
+dbTest('a detach the volume daemon could not take yet is sent again, and the mount is never parked unflushed', async () => {
+  process.env.PT_DETACH_RESEND_DELAY_MS = '30';
+  try {
+    const { mount, cmd } = await detaching();
+    asHost = HOST;
+    const res = await app.request(`/${HOST}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ commandId: cmd, status: 'failed', errorMessage: 'volume daemon unavailable on this host; the detach changed nothing',
+        result: { code: 'volume_unavailable', retryable: true } }),
+    });
+    expect(res.status).toBe(200);
+    let cmds = await unmountsOf(mount);
+    for (let i = 0; i < 100 && cmds.length < 2; i++) { await Bun.sleep(20); cmds = await unmountsOf(mount); }
+    expect(cmds.map((c: any) => c.status)).toEqual(['failed', 'pending']);
+    expect(cmds[1]!.payload).toMatchObject({ mountId: mount, detachResumes: 1 });
+    expect(await mountRow(mount)).toMatchObject({ state: 'unmounting', command_id: cmds[1]!.id });
+  } finally { delete process.env.PT_DETACH_RESEND_DELAY_MS; }
+});
+
 dbTest('an UNACKED claim is left to the poll redelivery, which hands it to the new agent', async () => {
   const create = await claim(HOST, 'sandbox.create', { acked: false });
   await release(HOST);

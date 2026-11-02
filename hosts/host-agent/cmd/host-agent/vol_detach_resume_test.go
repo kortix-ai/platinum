@@ -154,3 +154,31 @@ func TestVolDetachSentAgainAfterAnAgentRestartFinishes(t *testing.T) {
 		t.Fatalf("the second detach reached the daemon again (%d commits, %d closes)", commits, closes)
 	}
 }
+
+// A re-sent detach can reach a host whose volume daemon is still coming back.
+// It changed nothing there, so it must not read as a failed final commit: that
+// code made the control plane park an attached, clean mount unflushed. It
+// answers volume_unavailable, retryable, and the control plane sends it again.
+func TestVolDetachWithTheDaemonDownIsUnavailableNotACommitFailure(t *testing.T) {
+	const sbx, mount = "sbx_detachnodaemon", "vm_detachnodaemon"
+	forgetAttachState(mount)
+	t.Cleanup(func() { forgetAttachState(mount) })
+	payload, _ := json.Marshal(map[string]any{"sandboxId": sbx, "mountId": mount, "commit": true})
+
+	// A daemon socket nothing listens on (the daemon restarting) and no daemon at all.
+	gone := vold.NewClient(filepath.Join(t.TempDir(), "vold.sock"))
+	for _, c := range []*vold.Client{gone, nil} {
+		volClientMu.Lock()
+		prev := volClientV
+		volClientV = c
+		volClientMu.Unlock()
+		res, msg, ok := handleVolCommand(context.Background(), hostCommand{ID: "cmd_detachnodaemon", Op: "volume.unmount", Payload: payload})
+		volClientMu.Lock()
+		volClientV = prev
+		volClientMu.Unlock()
+		r, _ := res.(map[string]any)
+		if !ok || msg == "" || r["code"] != "volume_unavailable" || r["retryable"] != true {
+			t.Fatalf("daemon %v: detach answered %v %q, want a retryable volume_unavailable", c != nil, res, msg)
+		}
+	}
+}
