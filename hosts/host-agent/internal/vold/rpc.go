@@ -91,7 +91,9 @@ func infoOf(s MountStats, v *stView, logs []AdoptEntry) MountInfo {
 type ServerHooks struct {
 	Version   string
 	Configure func(raw json.RawMessage) error
-	Handoff   func() // called after the handoff reply is written
+	// Handoff is called after the handoff reply is written, with how long
+	// the commits in flight get to finish on their own (Daemon.Handoff).
+	Handoff func(drain time.Duration)
 }
 
 // Server serves the daemon's RPC.
@@ -273,6 +275,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]any{})
 	case p == "handoff" && r.Method == http.MethodPost:
+		var req handoffReq
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		drain := HandoffDrain
+		if req.Quick {
+			drain = 0
+		}
 		// Set before the reply: a version probe after it says so, and no
 		// mount call is served from here on.
 		s.d.handoff.Store(true)
@@ -281,7 +292,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.Flush()
 		}
 		if s.hooks.Handoff != nil {
-			go s.hooks.Handoff()
+			go s.hooks.Handoff(drain)
 		}
 	case p == "stats":
 		var ms []MountInfo
@@ -703,10 +714,23 @@ func (c *Client) Configure(ctx context.Context, v any) error {
 	return c.do(ctx, http.MethodPost, "config", v, nil)
 }
 
+// handoffReq is the handoff call's body. Quick: the commits in flight get
+// no drain (only the submitting ones are waited for): a handoff that every
+// volume call of the host waits on (a faulted mount's).
+type handoffReq struct {
+	Quick bool `json:"quick,omitempty"`
+}
+
 // Handoff asks the daemon to settle its commits in flight and exit, leaving
 // its devices to be recovered (Daemon.Handoff).
 func (c *Client) Handoff(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, "handoff", nil, nil)
+}
+
+// HandoffQuick is Handoff without the drain: tries not yet submitting are
+// cut at once.
+func (c *Client) HandoffQuick(ctx context.Context) error {
+	return c.do(ctx, http.MethodPost, "handoff", handoffReq{Quick: true}, nil)
 }
 
 // Open opens a mount.

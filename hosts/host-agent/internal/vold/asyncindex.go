@@ -87,7 +87,7 @@ type indexQueue struct {
 	alerted map[string]time.Time
 	wake    chan struct{}
 	started sync.Once
-	// closed: the daemon is handing off (idxDrain); no job starts any more.
+	// closed: the daemon is handing off (idxClose); no job starts any more.
 	closed bool
 }
 
@@ -308,21 +308,13 @@ func (d *Daemon) indexWorker() {
 	}
 }
 
-// idxDrain stops the late-index workers taking jobs and waits until until
-// for the ones running to end. It returns how many are still running. Their
-// job files stay for the next daemon.
-func (d *Daemon) idxDrain(until time.Time) int {
+// idxClose stops the late-index workers taking jobs (a handoff). A job
+// running on goes until its report stage (enterIndexReport).
+func (d *Daemon) idxClose() {
 	q := d.idxQ()
-	for {
-		q.mu.Lock()
-		q.closed = true
-		n := len(q.busy)
-		q.mu.Unlock()
-		if n == 0 || !time.Now().Before(until) {
-			return n
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
 }
 
 // finish settles a job's outcome: success drops it (and the jobs it folded),
@@ -361,7 +353,7 @@ func (q *indexQueue) finish(d *Daemon, j *indexJob, taken []*indexJob, err error
 	b := commitBackoff(q.backoff[v], true)
 	q.backoff[v] = b
 	q.retryAt[v] = time.Now().Add(b)
-	if d.ctx.Err() != nil {
+	if d.ctx.Err() != nil || errors.Is(err, ErrHandingOff) {
 		// The daemon is stopping (a host-agent restart): the job was cut
 		// short, not failed. Its file stays for the next start; no alert.
 		log.Printf("[vold] late index %s of %s: %v (stopping; kept for the next start)", j.Ref.CommitID, v, err)
@@ -448,6 +440,17 @@ func (d *Daemon) runIndexJob(j *indexJob) error {
 		if err := d.uploadMeta(ctx, j.Org, j.VolumeID, j.Ref.CommitID, objs); err != nil {
 			return fmt.Errorf("store index pages: %w", err)
 		}
+	}
+	// The root goes over the commit's key, then the report names it: a
+	// handoff waits for this stage (pages are content-addressed and the
+	// build stores nothing, so the rest is cut short safely), and none starts
+	// once a handoff began.
+	release, ok := d.enterIndexReport()
+	if !ok {
+		return ErrHandingOff
+	}
+	defer release()
+	if !idx.RootStored {
 		// Looked up again right before the root goes over the commit's
 		// key: another host may have indexed it while this one built.
 		if done, err := d.endIfIndexed(ctx, j, indexSha); done || err != nil {

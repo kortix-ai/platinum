@@ -200,6 +200,12 @@ func (m *Mount) AwaitFlushed(ctx context.Context) (CommitResult, error) {
 	if m.st.ReadOnly {
 		return CommitResult{Outcome: "noop", HeadCommitID: m.BaseRef().CommitID, Ref: ptr(m.BaseRef())}, nil
 	}
+	// A handoff waits for the tries in flight and starts none: neither does
+	// a flush once it began (checked again under commitMu, which a flush
+	// queued before it can take during the drain).
+	if m.d.handoff.Load() {
+		return CommitResult{}, ErrHandingOff
+	}
 	// The wait for a background try's retries ends with them, and the wait
 	// for commitMu with ctx: a stop's flush is not held past its deadline.
 	release := m.yieldRetries()
@@ -209,6 +215,9 @@ func (m *Mount) AwaitFlushed(ctx context.Context) (CommitResult, error) {
 		return CommitResult{}, err
 	}
 	defer m.commitMu.Unlock()
+	if m.d.handoff.Load() {
+		return CommitResult{}, ErrHandingOff
+	}
 	// Checked under commitMu: a caller that waited out the try in flight
 	// must not start another on a Mount a reopen took over, or one whose
 	// caller gave up meanwhile.
@@ -1594,8 +1603,16 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 // duration up to the submit.
 func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFinish) (CommitResult, error) {
 	t0 := time.Now()
-	st := m.snapshotState()
 	res := CommitResult{CommitID: e.commitID, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}
+	// Every try is in the daemon's in-flight set, whoever runs it (the loop,
+	// a stop's flush): a handoff waits for it, or cuts it before its submit
+	// (handoff.go).
+	try, ok := m.d.beginTry()
+	if !ok {
+		return res, ErrHandingOff
+	}
+	defer m.d.endTry(try)
+	st := m.snapshotState()
 	m.setEpochState(e.id, epUploading)
 	// A final answer to the intent (finalAnswer) ends the try at once: the
 	// wave it would otherwise finish first (compose, index, every block and
@@ -1604,6 +1621,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	// mount, stops committing an open one).
 	ctx, abort := context.WithCancelCause(ctx)
 	defer abort(nil)
+	try.setCancel(abort)
 	fail := func(err error) (CommitResult, error) {
 		if c := context.Cause(ctx); finalAnswer(c) && !finalAnswer(err) {
 			err = fmt.Errorf("%w (control plane: %w)", err, c)
@@ -2232,6 +2250,14 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		req.Command = &CommitCommand{IDs: fin.ids, Result: planned}
 	}
 	tCAS0 := time.Now()
+	// The point of no return: once sent, the head CAS may land, and a try
+	// cut after it would leave its epoch frozen under an id the control
+	// plane recorded. A handoff never cuts it (handoff.go): it waits for
+	// the answer.
+	if !try.submit() {
+		m.d.dropMetaPending(e.commitID)
+		return fail(fmt.Errorf("submit commit: %w", context.Cause(ctx)))
+	}
 	intent.submitting.Store(true)
 	resp, err := cp.SubmitCommit(ctx, req)
 	err = cpr.do(ctx, "submit commit", err, func(ctx context.Context) error {

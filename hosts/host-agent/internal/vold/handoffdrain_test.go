@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -107,7 +109,7 @@ func TestHandoffLetsTheCommitInFlightFinish(t *testing.T) {
 	}
 	handed := make(chan struct{})
 	go func() {
-		m.d.Handoff()
+		m.d.Handoff(HandoffDrain)
 		close(handed)
 	}()
 	select {
@@ -147,16 +149,14 @@ func TestHandoffLetsTheCommitInFlightFinish(t *testing.T) {
 	}
 }
 
-// A commit that does not finish within the drain is cancelled, and the
-// handoff waits for it to return: no request of the old daemon is in flight
-// when the next one starts, and the epoch is left whole for it to commit.
-func TestHandoffCancelsACommitPastTheDrain(t *testing.T) {
-	prevDrain, prevAbort := HandoffDrain, handoffAbortWait
-	HandoffDrain, handoffAbortWait = 200*time.Millisecond, 10*time.Second
-	t.Cleanup(func() { HandoffDrain, handoffAbortWait = prevDrain, prevAbort })
+// A commit still uploading past the drain, before its submit, is cut, and
+// the handoff waits for it to return: no request of the old daemon is in
+// flight when the next one starts, and the epoch is left whole for it to
+// commit (nothing names the commit yet).
+func TestHandoffCutsACommitBeforeItsSubmit(t *testing.T) {
 	m, cp, _, e, done := handoffMidCommit(t)
 	t0 := time.Now()
-	m.d.Handoff()
+	m.d.Handoff(200 * time.Millisecond)
 	select {
 	case err := <-done:
 		if err == nil {
@@ -246,5 +246,251 @@ func TestServerRefusesMountCallsWhileHandingOff(t *testing.T) {
 	// A thaw reaches the mount (here: one that does not exist).
 	if code, body := call(http.MethodPost, "mounts/vm_x/thaw"); body["code"] == "unavailable" {
 		t.Fatalf("thaw while handing off = %d %v; want it served", code, body)
+	}
+}
+
+// submitGateCP holds the head CAS until release closes, and records whether the
+// call's context was cancelled under it.
+type submitGateCP struct {
+	*fastCP
+	entered   chan struct{}
+	release   chan struct{}
+	once      sync.Once
+	cancelled atomic.Bool
+}
+
+func (c *submitGateCP) SubmitCommit(ctx context.Context, r CommitReq) (CommitResp, error) {
+	c.once.Do(func() { close(c.entered) })
+	select {
+	case <-c.release:
+	case <-ctx.Done():
+		c.cancelled.Store(true)
+		return CommitResp{}, ctx.Err()
+	}
+	return c.fastCP.SubmitCommit(ctx, r)
+}
+
+// submitHeld commits one epoch through run, with the head CAS held, and
+// returns once the CAS is in flight.
+func submitHeld(t *testing.T, run func(m *Mount, e *epoch) error) (*Mount, *submitGateCP, *epoch, chan error) {
+	t.Helper()
+	m, fcp, _ := newFastMount(t, 8*BlockSize, true)
+	m.d.mounts[m.key()] = m
+	cp := &submitGateCP{fastCP: fcp, entered: make(chan struct{}), release: make(chan struct{})}
+	m.d.cfg.CP = cp
+	if err := m.writeAt(context.Background(), bytes.Repeat([]byte{9}, BlockSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	e := takeEpoch(t, m)
+	done := make(chan error, 1)
+	go func() { done <- run(m, e) }()
+	select {
+	case <-cp.entered:
+	case err := <-done:
+		t.Fatalf("the commit ended before its submit: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the commit never reached its submit")
+	}
+	return m, cp, e, done
+}
+
+// landedOnce checks the held commit landed exactly once and left nothing
+// for the next daemon to commit again.
+func landedOnce(t *testing.T, m *Mount, cp *submitGateCP, e *epoch) {
+	t.Helper()
+	if cp.cancelled.Load() {
+		t.Fatal("the head CAS in flight was cancelled")
+	}
+	cp.mu.Lock()
+	reqs := append([]CommitReq(nil), cp.reqs...)
+	cp.mu.Unlock()
+	if len(reqs) != 1 || reqs[0].CommitID != e.commitID {
+		t.Fatalf("submits %v, want exactly %s once", reqs, e.commitID)
+	}
+	if f := m.oldestFrozen(); f != nil {
+		t.Fatalf("epoch %d left frozen under a submitted id: the split the handoff exists to prevent", f.id)
+	}
+	if got := frozenOnDisk(t, m); len(got) != 0 {
+		t.Fatalf("state.json still names epochs %v to commit", got)
+	}
+}
+
+// The submit is the point of no return: a try whose head CAS is in flight
+// when the drain ends is never cut (its id may already be recorded), and
+// the handoff waits for the answer however long the drain was.
+func TestHandoffNeverCutsASubmittingCommit(t *testing.T) {
+	m, cp, e, done := submitHeld(t, func(m *Mount, e *epoch) error {
+		m.commitMu.Lock()
+		defer m.commitMu.Unlock()
+		ctx, cancel := m.d.commitCtx(m.d.ctx)
+		defer cancel()
+		_, err := m.commitEpoch(ctx, e)
+		return err
+	})
+	handed := make(chan struct{})
+	go func() {
+		m.d.Handoff(20 * time.Millisecond)
+		close(handed)
+	}()
+	select {
+	case <-handed:
+		t.Fatal("the handoff ended with a head CAS in flight")
+	case err := <-done:
+		t.Fatalf("the submitting commit was cut: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(cp.release)
+	if err := <-done; err != nil {
+		t.Fatalf("the submitting commit failed: %v", err)
+	}
+	select {
+	case <-handed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handoff did not end once the submit was answered")
+	}
+	landedOnce(t, m, cp, e)
+}
+
+// A stop's final flush runs on its RPC's context, outside the mount's loop
+// and the daemon's context: a handoff waits for it like any try, and does
+// not cut its head CAS.
+func TestHandoffWaitsForAStopsFlush(t *testing.T) {
+	m, cp, e, done := submitHeld(t, func(m *Mount, _ *epoch) error {
+		_, err := m.AwaitFlushed(context.Background())
+		return err
+	})
+	handed := make(chan struct{})
+	go func() {
+		m.d.Handoff(20 * time.Millisecond)
+		close(handed)
+	}()
+	select {
+	case <-handed:
+		t.Fatal("the handoff ended with a flush's head CAS in flight")
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(cp.release)
+	if err := <-done; err != nil {
+		t.Fatalf("the flush failed: %v", err)
+	}
+	select {
+	case <-handed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handoff did not end once the flush landed")
+	}
+	landedOnce(t, m, cp, e)
+}
+
+// Once a handoff began a flush starts nothing: it is refused, retryably.
+func TestFlushRefusedWhileHandingOff(t *testing.T) {
+	m, cp, _ := newFastMount(t, 4*BlockSize, true)
+	if err := m.writeAt(context.Background(), bytes.Repeat([]byte{3}, BlockSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	takeEpoch(t, m)
+	m.d.handoff.Store(true)
+	if _, err := m.AwaitFlushed(context.Background()); err != ErrHandingOff {
+		t.Fatalf("flush while handing off: %v, want ErrHandingOff", err)
+	}
+	cp.mu.Lock()
+	n := len(cp.reqs)
+	cp.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d submits after the handoff began", n)
+	}
+}
+
+// A late index in its report stage (the root over the commit's key, then
+// the report) is waited for; none enters it once a handoff began.
+func TestHandoffWaitsForALateIndexReport(t *testing.T) {
+	m, _, _ := newFastMount(t, 4*BlockSize, true)
+	release, ok := m.d.enterIndexReport()
+	if !ok {
+		t.Fatal("report stage refused before any handoff")
+	}
+	handed := make(chan struct{})
+	go func() {
+		m.d.Handoff(0)
+		close(handed)
+	}()
+	select {
+	case <-handed:
+		t.Fatal("the handoff ended with a late index mid-report")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if _, ok := m.d.enterIndexReport(); ok {
+		t.Fatal("a late index entered its report stage during a handoff")
+	}
+	release()
+	select {
+	case <-handed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handoff did not end once the report did")
+	}
+}
+
+// A quick handoff (a faulted mount's) asks for no drain.
+func TestQuickHandoffSkipsTheDrain(t *testing.T) {
+	m0, _, _ := newFastMount(t, 4*BlockSize, false)
+	got := make(chan time.Duration, 1)
+	srv := NewServer(m0.d, ServerHooks{Version: "v1", Handoff: func(d time.Duration) { got <- d }})
+	for _, c := range []struct {
+		body string
+		want time.Duration
+	}{{`{"quick":true}`, 0}, {``, HandoffDrain}} {
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/handoff", strings.NewReader(c.body)))
+		if w.Code != 200 {
+			t.Fatalf("handoff %q = %d", c.body, w.Code)
+		}
+		if d := <-got; d != c.want {
+			t.Fatalf("handoff %q drains %s, want %s", c.body, d, c.want)
+		}
+	}
+}
+
+// A stop's flush still uploading when the drain ends is cut like any try,
+// though its context is the RPC's, which the daemon's cancel never reaches:
+// the handoff returns only once it has, so the process never exits with
+// the flush's requests in flight.
+func TestHandoffCutsAStopsFlushBeforeItsSubmit(t *testing.T) {
+	prevSub, prevAbort := handoffSubmitWait, handoffAbortWait
+	handoffSubmitWait, handoffAbortWait = 2*time.Second, time.Second
+	t.Cleanup(func() { handoffSubmitWait, handoffAbortWait = prevSub, prevAbort })
+	m, cp, _ := newFastMount(t, 8*BlockSize, true)
+	m.d.mounts[m.key()] = m
+	st := &gateStore{memStore: m.d.cfg.Store.(*memStore), entered: make(chan struct{}), release: make(chan struct{})}
+	m.d.cfg.Store = st
+	if err := m.writeAt(context.Background(), bytes.Repeat([]byte{5}, BlockSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	e := takeEpoch(t, m)
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.AwaitFlushed(context.Background())
+		done <- err
+	}()
+	select {
+	case <-st.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the flush never reached its upload")
+	}
+	m.d.Handoff(20 * time.Millisecond)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the held flush succeeded")
+		}
+	default:
+		t.Fatal("the handoff returned with the flush still uploading")
+	}
+	cp.mu.Lock()
+	n := len(cp.reqs)
+	cp.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d submits of a flush cut before its submit", n)
+	}
+	if f := m.oldestFrozen(); f != e {
+		t.Fatalf("oldest frozen epoch %v, want %d kept for the next daemon", f, e.id)
 	}
 }

@@ -223,6 +223,11 @@ type Daemon struct {
 	// No commit or late index starts any more, and the server answers only
 	// version, config and handoff.
 	handoff atomic.Bool
+	// The commit tries and late-index reports in flight (handoff.go).
+	triesMu      sync.Mutex
+	tries        map[*commitTry]struct{}
+	triesCut     bool // past the drain: no try starts, none not yet submitting runs
+	idxReporting int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -1417,64 +1422,6 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 	d.mu.Unlock()
 	m.startLoop()
 	return m, nil
-}
-
-// HandoffDrain bounds how long a daemon handing off (Handoff) lets the
-// commits and late indexes it has in flight finish. Past it they are
-// cancelled, and handoffAbortWait bounds the wait for them to return.
-// (Variables for tests.)
-var (
-	HandoffDrain     = 30 * time.Second
-	handoffAbortWait = 10 * time.Second
-)
-
-// HandoffWait is how long a daemon asked to hand off may take to exit. The
-// host-agent starts no other daemon before it has exited, and treats one
-// still running past this as wedged.
-func HandoffWait() time.Duration { return HandoffDrain + handoffAbortWait + 15*time.Second }
-
-// HandingOff reports whether Handoff has begun.
-func (d *Daemon) HandingOff() bool { return d.handoff.Load() }
-
-// Handoff ends this daemon's work so the next one can take its mounts over.
-// A commit try in flight is let finish (up to HandoffDrain): cut short, its
-// epoch stays frozen and the next daemon commits it again under the same id,
-// after this one may already have submitted it. That split once left a
-// commit whose stored index was the retry's while its row named the first
-// try's, and every merge based on it failed (jang, 2026-11-02). A try still
-// running past the drain is cancelled and waited for, so no request of this
-// process is in flight when the next daemon starts. On return every commit
-// lock is held, and no commit can start before the process exits.
-func (d *Daemon) Handoff() {
-	t0 := time.Now()
-	d.handoff.Store(true)
-	ms := d.All()
-	held := make([]bool, len(ms))
-	drain := func(until time.Time) (left int) {
-		for i, m := range ms {
-			if held[i] {
-				continue
-			}
-			ctx, cancel := context.WithDeadline(context.Background(), until)
-			err := m.lockCommit(ctx)
-			cancel()
-			if err != nil {
-				left++
-				continue
-			}
-			held[i] = true
-		}
-		return left + d.idxDrain(until)
-	}
-	if left := drain(t0.Add(HandoffDrain)); left > 0 {
-		log.Printf("[vold] handoff: %d commits or late indexes still running after %s; cancelling them (the next daemon redoes them)", left, HandoffDrain)
-		d.cancel()
-		if left := drain(time.Now().Add(handoffAbortWait)); left > 0 {
-			log.Printf("[vold] handoff: %d still running %s after their cancel", left, handoffAbortWait)
-		}
-	}
-	log.Printf("[vold] handoff: commits in flight settled in %s", time.Since(t0).Round(time.Millisecond))
-	d.Shutdown()
 }
 
 // Shutdown stops serving without touching devices: they quiesce, and the next
