@@ -28,6 +28,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 REGISTRY: dict[str, "Check"] = {}
@@ -81,16 +82,16 @@ def note_born(ctx, method, path, code, b):
             except Exception:  # noqa: BLE001 — bookkeeping must never fail a request
                 pass
 
-# Time a check spent sleeping on 429 back-off, per thread (a check runs in one thread).
+# Time spent on retried 429 responses and their actual waits, per thread.
 # A 429 is the org's rate limit answering, not the platform being slow: on prod the
 # synthetic shares a busy workspace's write budget, and two 429s turned a 1.6 s create
-# into a "6.8 s TTFC" (2026-10-16). Timings use clock(), which excludes that sleep;
-# the back-off itself is reported per check as rate_limited {n, ms}.
+# into a "6.8 s TTFC" (2026-10-16). Timings use clock(), which excludes that time;
+# the same measured time is reported per check as rate_limited {n, ms}.
 _tls = threading.local()
 
 
 def clock() -> float:
-    """time.perf_counter() minus this thread's 429 back-off so far."""
+    """time.perf_counter() minus this thread's retried 429 response/wait time."""
     return time.perf_counter() - getattr(_tls, "backoff", 0.0)
 
 
@@ -206,6 +207,63 @@ class Target:
                       budget_sandboxes=cfg.get("budget_sandboxes", 40), meta=cfg.get("meta", {}))
 
 
+def request_guard(ctx):
+    """Cleanup/wait overrides belong only to their caller, never to sibling workers."""
+    waiting = getattr(_tls, "state_wait", None)
+    if waiting is not None and waiting[0] is ctx:
+        return waiting[1]
+    local = getattr(ctx, "_case_local", None)
+    return getattr(local, "guard", None) or getattr(ctx, "_case_guard", None)
+
+
+def request_timeout(ctx, method, timeout, *, guard=None):
+    """Bound one physical attempt; only explicitly prepared case clients admit writes.
+
+    Native fixtures own their admission/guard themselves and leave these hooks unset.
+    A narrower per-request guard must also cover the enclosing case's stop/deadline.
+    """
+    guard = guard if guard is not None else request_guard(ctx)
+    if guard is None:
+        return timeout
+    guard.check()
+    from dynamic_cases import Guard
+    # Admission is part of the caller's attempt window, not a fresh socket budget.
+    parent = guard
+    window = min(timeout, parent.request_timeout)
+    guard = Guard(min(parent.deadline, time.monotonic() + window),
+                  cancel=parent.check, request_timeout=window)
+    admission = getattr(ctx, "_case_mutation_admission", None)
+    if admission is not None and method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+        started = time.monotonic()
+        try:
+            admission.admit(guard)
+        finally:
+            waited = (time.monotonic() - started) * 1000
+            ctx.metrics["mutation_admission_wait_ms"] = ctx.metrics.get("mutation_admission_wait_ms", 0) + waited
+    # Recompute after admission: queued time cannot enlarge the response budget.
+    return guard.timeout(timeout)
+
+
+def request_pause(ctx, seconds, *, guard=None):
+    """Preserve retry waits within the caller's case or lifecycle-wait guard."""
+    guard = guard if guard is not None else request_guard(ctx)
+    if guard is None:
+        time.sleep(seconds)
+        return
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        time.sleep(min(0.1, guard.timeout(end - time.monotonic())))
+    guard.check()
+
+
+def _record_rate_limit(ctx, elapsed_ms):
+    """Exclude only consumed response/wait time, including an interrupted wait."""
+    _tls.backoff = getattr(_tls, "backoff", 0.0) + elapsed_ms / 1000.0
+    if hasattr(ctx, "rate_limited"):
+        ctx.rate_limited[0] += 1
+        ctx.rate_limited[1] += elapsed_ms
+
+
 class Ctx:
     def __init__(self, target: Target, run_id: str):
         self.t, self.run_id = target, run_id
@@ -217,6 +275,7 @@ class Ctx:
         self.created = 0
         self.rate_limited = [0, 0.0]  # 429 answers retried, ms spent on them (back-off + the 429 itself)
         self.reserved = 0            # counted against the run budget by reserve()
+        self._creation_lock = threading.Lock()
 
     # ---- HTTP: what a user's client sees, retries a user's client would do ----
     def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True, *, _observe=None, _defer_born=False, data=None, headers=None, base_url=None):
@@ -257,10 +316,11 @@ class Ctx:
         h.update(headers or {})
         for attempt in range(6):
             r = urllib.request.Request((base_url or self.t.api) + path, data=data, method=method, headers=h)
+            attempt_timeout = request_timeout(self, method, timeout)
             started = time.time() if _observe is not None else None
             t0 = time.perf_counter()
             try:
-                with urllib.request.urlopen(r, timeout=timeout) as resp:
+                with urllib.request.urlopen(r, timeout=attempt_timeout) as resp:
                     payload, code = resp.read(), resp.status
             except urllib.error.HTTPError as e:
                 with e:
@@ -274,22 +334,19 @@ class Ctx:
                           "end": started + ms / 1000.0, "code": code, "elapsed_ms": ms, "retry": retry})
             if retry:
                 pause = min(10.0, 1.5 * (attempt + 1))
-                if code == 429:
-                    _tls.backoff = getattr(_tls, "backoff", 0.0) + pause + ms / 1000.0
-                    self.rate_limited[0] += 1
-                    self.rate_limited[1] += pause * 1000.0 + ms
-                if _observe is None:
-                    time.sleep(pause)
-                else:
-                    wait_started = time.time()
-                    wait_clock = time.perf_counter()
-                    try:
-                        time.sleep(pause)
-                    finally:
+                wait_started = time.time() if _observe is not None else None
+                wait_clock = time.perf_counter() if code == 429 or _observe is not None else None
+                try:
+                    request_pause(self, pause)
+                finally:
+                    if wait_clock is not None:
                         wait_ms = (time.perf_counter() - wait_clock) * 1000.0
-                        _observe({"kind": "wait", "attempt": attempt + 1, "code": code,
-                                  "start": wait_started, "end": wait_started + wait_ms / 1000.0,
-                                  "requested_ms": pause * 1000.0, "elapsed_ms": wait_ms})
+                        if code == 429:
+                            _record_rate_limit(self, ms + wait_ms)
+                        if _observe is not None:
+                            _observe({"kind": "wait", "attempt": attempt + 1, "code": code,
+                                      "start": wait_started, "end": wait_started + wait_ms / 1000.0,
+                                      "requested_ms": pause * 1000.0, "elapsed_ms": wait_ms})
                 continue
             if raw:
                 return code, payload, ms
@@ -313,8 +370,7 @@ class Ctx:
         code, b, ms = self.req("POST", "/v1/sandboxes", body, timeout=180)
         if code not in (200, 201, 202) or not isinstance(b, dict) or not b.get("id"):
             raise Fail(f"create {template or self.t.template} {cpu}c/{ram}MB -> HTTP {code}: {str(b)[:200]}")
-        self.created += 1
-        self.sandboxes.append(b["id"])
+        self.adopt(b["id"])
         if wait and (code == 202 or b.get("wait_timed_out")):
             # The create's wait ran out before the box ran (#1650: 202 + wait_timed_out). A
             # correct client polls the box it names; so do we, and say so in the notes.
@@ -325,27 +381,47 @@ class Ctx:
     def reserve(self, n=1):
         """Count n sandboxes this check is about to make (create, or a fork/clone the check
         makes itself) against the per-check and per-run budgets; Skip instead of exceeding either."""
-        if max(self.created, self.reserved) + n > self.t.budget_sandboxes:
-            raise Skip(f"budget: {self.t.budget_sandboxes} sandboxes per check on {self.t.name}")
-        self.t.reserve(n)
-        self.reserved += n
+        with self._creation_lock:
+            if max(self.created, self.reserved) + n > self.t.budget_sandboxes:
+                raise Skip(f"budget: {self.t.budget_sandboxes} sandboxes per check on {self.t.name}")
+            self.t.reserve(n)
+            self.reserved += n
 
     def adopt(self, sid):
         """A sandbox the check made without create() (fork, clone): cleaned up and counted.
         Call reserve() before making it."""
-        self.created += 1
-        self.sandboxes.append(sid)
+        with self._creation_lock:
+            self.created += 1
+            self.sandboxes.append(sid)
 
     def wait_state(self, sid, states, timeout=300, step=0.25):
-        end = time.time() + timeout
+        """Observe the requested state within one monotonic, retry-inclusive budget."""
+        end = time.monotonic() + timeout
+        from dynamic_cases import Guard, Incomplete
+        parent = request_guard(self)
+        guard = Guard(min(end, parent.deadline) if parent is not None else end,
+                      cancel=parent.check if parent is not None else None,
+                      request_timeout=min(20, parent.request_timeout) if parent is not None else 20)
+        prior = getattr(_tls, "state_wait", None)
+        _tls.state_wait = (self, guard)
         last = None
-        while time.time() < end:
-            code, b, _ = self.req("GET", f"/v1/sandboxes/{sid}", timeout=20)
-            if code == 200 and isinstance(b, dict):
-                last = b.get("state")
-                if last in states:
-                    return last
-            time.sleep(step)
+        try:
+            while time.monotonic() < end:
+                guard.check()
+                code, b, _ = self.req("GET", f"/v1/sandboxes/{sid}", timeout=20)
+                guard.check()
+                if code == 200 and isinstance(b, dict):
+                    last = b.get("state")
+                    if last in states:
+                        return last
+                time.sleep(min(step, max(0, guard.deadline - time.monotonic())))
+        except Incomplete:
+            if parent is not None:
+                parent.check()
+            if time.monotonic() < end:
+                raise
+        finally:
+            _tls.state_wait = prior
         raise Fail(f"{sid}: state {last!r} after {timeout}s, wanted one of {sorted(states)}")
 
     def exec(self, sid, cmd, timeout_ms=60000, check_rc=True):
@@ -363,6 +439,24 @@ class Ctx:
         """DELETE the box; returns the status code (200/202/204/404: gone or going)."""
         return self.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60, retry_503=True)[0]
 
+    @contextmanager
+    def cleanup_phase(self, *, timeout=None):
+        """Temporarily permit bounded teardown in this thread; never delete resources here."""
+        make_guard = getattr(self, "_case_cleanup_guard", None)
+        local = getattr(self, "_case_local", None)
+        prior = getattr(local, "guard", None)
+        if make_guard is not None:
+            cleanup_guard = make_guard(timeout)
+            if prior is not None:
+                cleanup_guard.deadline = min(cleanup_guard.deadline, prior.deadline)
+                cleanup_guard.cancel = prior.check
+            local.guard = cleanup_guard
+        try:
+            yield
+        finally:
+            if make_guard is not None:
+                local.guard = prior
+
     # ---- measurement ----
     def time(self, name, ms):
         self.timings.setdefault(name, []).append(round(ms, 1))
@@ -376,6 +470,7 @@ class Ctx:
 
 def run_check(chk: Check, target: Target, run_id: str, *, deadline=None, stop=None, prepare=None) -> dict:
     ctx = Ctx(target, run_id)
+    ctx.check = chk
     ctx.deadline, ctx.stop = deadline, stop
     if prepare is not None:
         prepare(ctx)
@@ -394,11 +489,12 @@ def run_check(chk: Check, target: Target, run_id: str, *, deadline=None, stop=No
     except Exception as e:  # noqa: BLE001
         status, detail = "error", f"{type(e).__name__}: {e} | {traceback.format_exc(limit=3)[-400:]}"
     finally:
-        for sid in ctx.sandboxes:
-            try:
-                ctx.delete(sid)
-            except Exception:  # noqa: BLE001
-                ctx.note(f"cleanup failed for {sid}")
+        with ctx.cleanup_phase():
+            for sid in ctx.sandboxes:
+                try:
+                    ctx.delete(sid)
+                except Exception:  # noqa: BLE001
+                    ctx.note(f"cleanup failed for {sid}")
         if ctx.created > ctx.reserved:  # forks/clones a check counted by hand (ctx.created += 1)
             with target._lock:
                 target.run_created += ctx.created - ctx.reserved

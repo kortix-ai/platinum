@@ -579,6 +579,9 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
         // across processes — a snapshot taken with --fs hangs on restore.
         // Builders boot without virtio-fs so restored clones come up clean.
         skipVirtiofs: true,
+        // The template snapshot is every clone's VM config: no live-resize
+        // headroom in it (host-agent live_resize.go refuses to capture one).
+        liveResize: false,
       },
     }, tx);
   });

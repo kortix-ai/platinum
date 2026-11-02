@@ -150,6 +150,10 @@ for H in "${HOSTS[@]}"; do
   ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=40 -o TCPKeepAlive=yes "$H" "
     set -e
     cas_codec='${PT_CAS_CODEC:-zstd}'
+    live_resize='${PT_LIVE_RESIZE_MODE:-off}'
+    live_resize_cpu='${PT_LIVE_RESIZE_MAX_CPU:-}'
+    live_resize_ram='${PT_LIVE_RESIZE_MAX_RAM_MB:-}'
+    free_page_reporting='${PT_GUEST_FREE_PAGE_REPORTING:-off}'
     legacy_volume_cleanup='$LEGACY_VOLUME_CLEANUP'
     expected_agent='${want:-}'
     expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
@@ -184,6 +188,16 @@ for H in "${HOSTS[@]}"; do
       echo \"    GATE FAIL: PT_CAS_COMPRESS is '\$codec_now', wanted '\$cas_codec'\"; exit 29;
     }
     echo \"    CAS codec gate: PT_CAS_COMPRESS=\$codec_now; host.env mode 0600\"
+    # Live CPU/memory resize headroom for new cold boots (live_resize.go).
+    # Written explicitly on every roll from the lane's variables (default off),
+    # so no hand edit drifts and a roll never leaves it ambient. Running VMs
+    # keep the shape they booted with; the agent restart below keeps them.
+    sudo /opt/platinum/infra/scripts/apply-host-live-resize-env.sh \"\$live_resize\" \"\$live_resize_cpu\" \"\$live_resize_ram\" \"\$free_page_reporting\" /etc/platinum/host.env
+    lr_now=\$(sudo sed -n 's/^PT_LIVE_RESIZE=//p' /etc/platinum/host.env | tail -1)
+    [ \"\$lr_now\" = \"\$live_resize\" ] || {
+      echo \"    GATE FAIL: PT_LIVE_RESIZE is '\$lr_now', wanted '\$live_resize'\"; exit 37;
+    }
+    echo \"    live resize gate: PT_LIVE_RESIZE=\$lr_now\${live_resize_cpu:+ max_cpu=\$live_resize_cpu}\${live_resize_ram:+ max_ram_mb=\$live_resize_ram} free_page_reporting=\$free_page_reporting\"
     # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
     # above carries --filter='protect dist' (to avoid wiping host-side dist
     # cruft), which also means /opt/platinum/dist stays at whatever was
@@ -218,7 +232,13 @@ for H in "${HOSTS[@]}"; do
     # is already staged, in place, keeping the bzImage beside it, so a roll is
     # all an existing host needs. Idempotent, and never fatal: a host that
     # cannot decompress keeps booting the bzImage exactly as before.
-    if [ -f /var/platinum/data/templates/_kernel/vmlinux ]; then
+    #
+    # sudo test, not [ -f ]: this runs as the deploy user, and on hosts whose
+    # /var/platinum is 0750 that user cannot see the file, so the check was
+    # false and the bzImage stayed. Prod 2026-10-28: 3 of 5 hosts still booted
+    # it on every roll since 09-15; guest-ready 1,280 vs 1,008 ms p50 for the
+    # same template once converted.
+    if sudo test -f /var/platinum/data/templates/_kernel/vmlinux; then
       if sudo file -b /var/platinum/data/templates/_kernel/vmlinux | grep -q '^ELF'; then
         echo \"    guest kernel: already an ELF vmlinux\"
       else
@@ -254,6 +274,13 @@ for H in "${HOSTS[@]}"; do
     # BEFORE the restart so the agent's next probe finds them loaded. Idempotent
     # (install overwrites; slices are inert until a systemd-run --slice references them).
     sudo install -m 0644 /opt/platinum/infra/systemd/pt-vms.slice /opt/platinum/infra/systemd/pt-builds.slice /etc/systemd/system/
+    # ── BEGIN ch-uid (PT_CH_UID dedicated Cloud Hypervisor user) ──────────────
+    # Same class of gap as the systemd units above: host-install.sh makes the
+    # unprivileged VMM user once at bring-up, so a host carrying PT_CH_UID that
+    # was rolled (not reinstalled) could lack the account the flag names and
+    # refuse to go ready. Re-assert it on every roll (idempotent). Best-effort.
+    { sudo bash /opt/platinum/infra/scripts/ensure-ch-vmm-user.sh 2>&1 || echo 'ch-vmm user setup skipped on this host (see above)'; } | sed 's/^/    /'
+    # ── END ch-uid ────────────────────────────────────────────────────────────
     # Re-install the host-agent and edge-proxy systemd unit files too.
     # host-install.sh drops these
     # once at bring-up, but a roll only rsync'd source + swapped binaries — so unit
@@ -307,6 +334,19 @@ for H in "${HOSTS[@]}"; do
     # Direct tcp exposures (apps/edge/src/directTcp.ts) are accepted by this
     # edge on PT_TCP_PORT_RANGE; the host input chain drops that range until opened.
     sudo bash /opt/platinum/infra/scripts/ensure-direct-tcp-firewall.sh
+    # mq-deadline on NVMe, so the host-agent ionice is honored. Hosts from the
+    # served installer ran the none scheduler before 01-bootstrap.sh pinned it.
+    { sudo sh /opt/platinum/infra/scripts/pin-io-scheduler.sh 2>&1 || echo 'io scheduler pin skipped on this host (see above)'; } | sed 's/^/    /'
+    # root's subordinate ids for PT_BUILD_USERNS=1 template builds. A roll never
+    # reruns host-install.sh, so hosts installed before it get the range here.
+    # Inert until the flag is set; a flag-on build refuses a host without it.
+    { sudo sh /opt/platinum/infra/scripts/ensure-build-userns.sh 2>&1 || echo 'build userns range skipped on this host (see above)'; } | sed 's/^/    /'
+    # ── BEGIN build-rootless (PT_BUILD_ROOTLESS pt-builder user + store) ──
+    # pt-builder, its subordinate range and its data-volume image store for
+    # PT_BUILD_ROOTLESS=1 template builds; hosts installed before it get them
+    # here. Inert until the flag is set; a flag-on build refuses a host without it.
+    { sudo sh /opt/platinum/infra/scripts/ensure-build-rootless.sh 2>&1 || echo 'build rootless provisioning skipped on this host (see above)'; } | sed 's/^/    /'
+    # ── END build-rootless ──
     sudo systemctl reset-failed platinum-edge-proxy || true
     sudo systemctl restart platinum-edge-proxy
     for i in \$(seq 1 20); do

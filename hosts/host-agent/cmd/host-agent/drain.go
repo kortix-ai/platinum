@@ -31,6 +31,34 @@ import (
 // after the poll loop has stopped taking new ones.
 const inflightDrainTimeout = 45 * time.Second
 
+// drainSkipOps are not waited for at shutdown. Each runs for minutes (their
+// visibility windows are 900-6000 s), so 45 s rarely sees one finish, and the
+// next agent already marks one it finds orphaned as failed within seconds of
+// starting, which the control plane retries. Waiting for them only stopped the
+// host taking new commands: prod .125 2026-10-30 16:37:39-16:38:24, 45 s of
+// "still waiting for 1: sandbox.backup (8m35s)" while starts queued behind it
+// for 18-46 s. Lifecycle commands (create, start, stop, ...) finish in seconds
+// and keep the wait.
+var drainSkipOps = map[string]bool{
+	"sandbox.backup": true, "sandbox.archive": true, "cas.gc": true,
+	"template.build_from_context": true, "template.build_from_git": true,
+	"template.build_from_image": true, "template.build_from_spec": true,
+	"template.patch": true, "template.materialize": true,
+	"volume.gateway.mkrootfs": true, "volume.gateway.subimage": true,
+	"volume.gateway.merge": true, "volume.gateway.mkempty": true, "volume.prewarm": true,
+}
+
+// drainWaitCount is how many in-flight commands shutdown waits for.
+func drainWaitCount() (n int64) {
+	activeCmds.Range(func(_, op any) bool {
+		if s, _ := op.(string); !drainSkipOps[s] {
+			n++
+		}
+		return true
+	})
+	return n
+}
+
 var (
 	activeCmds      sync.Map // command id -> op
 	activeCmdCount  atomic.Int64
@@ -109,19 +137,23 @@ func itoa(n int) string {
 // `timeout`, logging what is still running every few seconds so a slow drain
 // is legible in the journal. Returns how many were abandoned.
 func drainInFlightCommands(timeout time.Duration) int64 {
-	n := activeCmdCount.Load()
-	if n == 0 {
+	if activeCmdCount.Load() == 0 {
 		log.Printf("[host-agent] shutdown: no command in flight")
 		return 0
+	}
+	n := drainWaitCount()
+	if n == 0 {
+		log.Printf("[host-agent] shutdown: only background command(s) in flight, not waited for (the next agent reports them failed and the control plane retries): %s", inFlightCommandSummary())
+		return activeCmdCount.Load()
 	}
 	log.Printf("[host-agent] shutdown: waiting up to %s for %d in-flight command(s): %s", timeout, n, inFlightCommandSummary())
 	deadline := time.Now().Add(timeout)
 	lastLog := time.Now()
 	for {
-		n = activeCmdCount.Load()
+		n = drainWaitCount()
 		if n == 0 {
-			log.Printf("[host-agent] shutdown: every in-flight command finished")
-			return 0
+			log.Printf("[host-agent] shutdown: every in-flight lifecycle command finished")
+			return activeCmdCount.Load()
 		}
 		if time.Now().After(deadline) {
 			log.Printf("[host-agent] shutdown: %d command(s) still running after %s - ABANDONED, the control plane "+

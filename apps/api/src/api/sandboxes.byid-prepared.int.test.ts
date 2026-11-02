@@ -183,3 +183,35 @@ dbTest('metrics, usage and expose answer as before, and 404 across tenants', asy
   });
   expect(x.status, 'expose across tenants').toBe(404);
 });
+
+dbTest('file guards keep scope and immediately recheck deletion, state and address', async () => {
+  const [original] = await pg!`SELECT state, internal_ip, deleted_at FROM sandboxes WHERE id = ${SA}`;
+  const check = async (auth: AuthCtx, id: string, status: number, code?: string) => {
+    as = auth;
+    const response = await app.request(`/v1/sandboxes/${id}/files`);
+    expect(response.status).toBe(status);
+    if (code) expect((await response.json() as any).code).toBe(code);
+  };
+  try {
+    await pg!`UPDATE sandboxes SET state = 'running', internal_ip = '10.77.0.2', deleted_at = NULL WHERE id = ${SA}`;
+    // Missing input is reached only after the fresh ownership/liveness guard.
+    await check(orgA(), SA, 400);
+    await check(orgA(), SB, 404, 'sandbox_not_found');
+    await check(orgB(), SA, 404, 'sandbox_not_found');
+    await check(sessionAdminB(), SA, 404, 'sandbox_not_found');
+    await check(hostKeyB(), SA, 404, 'sandbox_not_found');
+    await check(bareAdmin(), SA, 400);
+    await check(orgA(), 'sbx_does_not_exist', 404, 'sandbox_not_found');
+    await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${SA}`;
+    await check(orgA(), SA, 409, 'sandbox_not_running');
+    await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${SA}`;
+    await check(orgA(), SA, 404, 'sandbox_not_found');
+    await pg!`UPDATE sandboxes SET state = 'running', deleted_at = NULL, internal_ip = NULL WHERE id = ${SA}`;
+    await check(orgA(), SA, 409);
+    await pg!`UPDATE sandboxes SET internal_ip = '10.77.0.2' WHERE id = ${SA}`;
+    await check(orgA(), SA, 400);
+  } finally {
+    as = orgA();
+    await pg!`UPDATE sandboxes SET state = ${original.state}, internal_ip = ${original.internal_ip}, deleted_at = ${original.deleted_at} WHERE id = ${SA}`;
+  }
+});

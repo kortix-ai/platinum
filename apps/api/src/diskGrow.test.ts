@@ -54,6 +54,66 @@ test('a running sandbox grows its disk live, before the cold-boot claim', () => 
   const live = h.indexOf('growRunningDisk(');
   expect(live).toBeGreaterThan(-1);
   expect(live < h.indexOf("SET state = 'starting'"), 'the live branch returns before a running box is claimed for a cold boot').toBe(true);
-  // A running box never changes cpu or ram here.
-  expect(h.includes('a running sandbox can only grow disk_gb')).toBe(true);
+  // A running box changes cpu/ram only through the live path (liveResize.ts),
+  // never in the same request as a disk grow.
+  expect(h.includes("'one_live_change'")).toBe(true);
+});
+
+test('a root disk waits for its next start on the host refusal that says so, and on an old agent', async () => {
+  const { growWaitsForStart, GROW_LATER, hostGrowsRootDisks, ROOT_DISK_GROW_CAP_KEY } = await import('./diskGrow');
+  const go = read('../../../hosts/host-agent/cmd/host-agent/disk_grow.go');
+  expect(go.includes(`const growDiskLater = ${JSON.stringify(GROW_LATER)}`)).toBe(true);
+  expect(read('../../../hosts/host-agent/cmd/host-agent/main.go').includes(`"${ROOT_DISK_GROW_CAP_KEY}"`)).toBe(true);
+  expect(read('buildRetry.ts').includes(`'${GROW_LATER}'`), 'the benign classifier names the later prefix').toBe(true);
+  expect(growWaitsForStart(GROW_LATER + 'the root disk started on a 80 GB device; it grows to 200 GB at its next start')).toBe(true);
+  expect(growWaitsForStart(GROW_UNSUPPORTED + 'the root disk is a volume')).toBe(true);
+  expect(growWaitsForStart(GROW_UNSUPPORTED + 'its root filesystem\'s 4 MB journal is too small')).toBe(false);
+  expect(growWaitsForStart(undefined)).toBe(false);
+  expect(hostGrowsRootDisks({ rootDiskGrowV: 1 })).toBe(true);
+  expect(hostGrowsRootDisks({})).toBe(false);
+  expect(hostGrowsRootDisks(null)).toBe(false);
+});
+
+test('the guest grows a root disk to the size asked, never to its whole device', () => {
+  expect(read('../../../hosts/invm-agent/cmd/invm-agent/main.go').includes('case "grow_rootfs_to":')).toBe(true);
+  const go = read('../../../hosts/host-agent/cmd/host-agent/disk_grow.go');
+  const root = go.slice(go.indexOf('func growGuestRootFSTo('), go.indexOf('func resize2fsTo('));
+  expect(root.includes('"grow_rootfs_to"')).toBe(true);
+  expect(root.includes('Op: "grow_rootfs"'), 'grow_rootfs fills the whole device').toBe(false);
+});
+
+test('autogrow: a root-volume sandbox is on by default up to its root cap; its own setting wins; never past the cap', async () => {
+  const { autogrowMaxGb } = await import('./diskGrow');
+  const { rootDiskCapGb, orgSpecLimits } = await import('./config');
+  const org = 'org_autogrow_unit';
+  const rootCap = rootDiskCapGb(org);
+  expect(rootCap).toBe(Math.min(500, orgSpecLimits(org).maxDiskGb * 5));
+  expect(autogrowMaxGb(org, {}, true)).toBe(rootCap);
+  expect(autogrowMaxGb(org, { diskAutogrow: { maxGb: 0 } }, true)).toBe(0);
+  expect(autogrowMaxGb(org, { diskAutogrow: { maxGb: 30 } }, true)).toBe(Math.min(30, rootCap));
+  expect(autogrowMaxGb(org, { diskAutogrow: { maxGb: 100000 } }, true)).toBe(rootCap);
+  // An ordinary sandbox keeps the global default (off).
+  expect(autogrowMaxGb(org, {}, false)).toBe(0);
+});
+
+test('how full a guest disk is: its bytes, or its own percent, whichever is fuller', async () => {
+  const { guestDiskUsedPct } = await import('./diskGrow');
+  const GIB = 2 ** 30;
+  // A percent that ran behind its bytes (2026-10-28: main2 reported 63% with ~20% free).
+  expect(guestDiskUsedPct({ usedPct: 63, totalBytes: 500 * GIB, availBytes: 100 * GIB })).toBe(80);
+  expect(guestDiskUsedPct({ usedPct: 91, totalBytes: 100 * GIB, availBytes: 50 * GIB })).toBe(91);
+  // Only one of the two.
+  expect(guestDiskUsedPct({ usedPct: 95, totalBytes: 80 * GIB })).toBe(95);
+  expect(guestDiskUsedPct({ totalBytes: 100 * GIB, availBytes: 5 * GIB })).toBe(95);
+  expect(guestDiskUsedPct({ totalBytes: 0, availBytes: 0 })).toBeNull();
+  expect(guestDiskUsedPct(null)).toBeNull();
+});
+
+test('an auto-grow starts from the bigger of disk_gb and the filesystem the guest has', async () => {
+  const { autoGrowBaseGb } = await import('./diskGrow');
+  const GIB = 2 ** 30;
+  expect(autoGrowBaseGb(100, 225 * GIB)).toBe(225);
+  expect(autoGrowBaseGb(100, 98 * GIB)).toBe(100);
+  expect(autoGrowBaseGb(100, null)).toBe(100);
+  expect(autoGrowTargetGb(autoGrowBaseGb(100, 225 * GIB), 500)).toBe(338);
 });

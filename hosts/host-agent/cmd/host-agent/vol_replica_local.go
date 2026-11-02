@@ -48,6 +48,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/procspawn"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 	"golang.org/x/sys/unix"
@@ -153,7 +154,12 @@ func volLocalExec(ctx context.Context, root string, argv []string, timeoutMs int
 	var stdout, stderr capWriter
 	stdout.max, stderr.max = volLocalExecOut, volLocalExecOut
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+	// Forked from the spawn thread: Pdeathsig would kill the jail when the
+	// thread that forked it exits, not when the agent does.
+	err := procspawn.Start(ctx, cmd)
+	if err == nil {
+		err = cmd.Wait()
+	}
 	out := volGuestFileResp{OK: true, Stdout: stdout.String(), Stderr: stderr.String()}
 	var ee *exec.ExitError
 	switch {

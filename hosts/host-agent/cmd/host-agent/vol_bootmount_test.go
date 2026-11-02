@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -154,5 +157,120 @@ func TestVolPullAfterRestoreLeavesDriveMountsInPlace(t *testing.T) {
 	})
 	if len(pulled) != 1 || pulled[0] != "vm_git" {
 		t.Fatalf("pulled %v, want only the git-mode mount", pulled)
+	}
+}
+
+// A cold boot (a disk-only resume) pulls its git-mode mounts to head after
+// the guest is up, as a start promises: an unflushed generation reopened with
+// its overlays, or a device opened at the head the start read, is not head
+// once others committed. Drive mounts and the root disk are left to their own
+// catch-up, and an exclusive mount (the volume's one writer) opens at head.
+func TestVolBootPullTargetsAreGitModeMounts(t *testing.T) {
+	got := volBootPullTargets([]vold.VolMount{
+		{MountID: "vm_git"},
+		{MountID: "vm_git_reopened", Reopen: true},
+		{MountID: "vm_drive", Drive: true},
+		{MountID: "vm_drive_view", Drive: true, ReadOnly: true, View: true},
+		{MountID: "vm_root", Root: true},
+		{MountID: "vm_work", Exclusive: true},
+		{MountID: "vm_git_ro", ReadOnly: true},
+	})
+	var ids []string
+	for _, m := range got {
+		ids = append(ids, m.MountID)
+	}
+	if want := []string{"vm_git", "vm_git_reopened", "vm_git_ro"}; len(ids) != len(want) || ids[0] != want[0] || ids[1] != want[1] || ids[2] != want[2] {
+		t.Fatalf("pull targets %v, want %v", ids, want)
+	}
+}
+
+// The reports of a boot's mounts are independent, so they overlap: a boot with
+// three mounts whose reports each take 80 ms waits ~80 ms for them, not 240,
+// and still returns only after every report has landed.
+func TestVolAfterBootReportsEveryMountAtOnce(t *testing.T) {
+	g := withFakeBootGuest(t, nil)
+	inner := volReportFn
+	volReportFn = func(ctx context.Context, mountID string, r vold.MountReport) error {
+		time.Sleep(80 * time.Millisecond)
+		return inner(ctx, mountID, r)
+	}
+	stageBootDisks("sbx_par", "/a", "/b", "/c")
+	t0 := time.Now()
+	if refused := volAfterBoot(context.Background(), "sbx_par", volBootFailCreate); refused != nil {
+		t.Fatalf("refused: %v", refused)
+	}
+	took := time.Since(t0)
+	g.mu.Lock()
+	n := len(g.reports)
+	states := []string{g.reports["vm_a"].State, g.reports["vm_b"].State, g.reports["vm_c"].State}
+	g.mu.Unlock()
+	if n != 3 {
+		t.Fatalf("got %d reports before volAfterBoot returned, want 3", n)
+	}
+	for _, s := range states {
+		if s != "mounted" {
+			t.Fatalf("report states %v, want all mounted", states)
+		}
+	}
+	if took > 200*time.Millisecond {
+		t.Fatalf("three 80 ms reports took %v: they ran one after another", took)
+	}
+}
+
+// A memory resume reports its mounts the same way: thawed then reported each,
+// the reports overlapping, and the resume returning only once every one has
+// landed. Read-only mounts, so no guest thaw is needed.
+func TestVolAfterRestoreReportsEveryMountAtOnce(t *testing.T) {
+	snap := t.TempDir()
+	metas := []volMeta{
+		{Mount: vold.VolMount{MountID: "vm_ra", Generation: 3}, ReadOnly: true, Serial: "s_a"},
+		{Mount: vold.VolMount{MountID: "vm_rb", Generation: 5}, ReadOnly: true, Serial: "s_b"},
+		{Mount: vold.VolMount{MountID: "vm_rc", Generation: 7}, ReadOnly: true, Serial: "s_c"},
+	}
+	b, _ := json.Marshal(metas)
+	if err := os.WriteFile(filepath.Join(snap, volMetaFile), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	got := map[string]vold.MountReport{}
+	oldReport, oldPull := volReportFn, volPullAfterResumeFn
+	volReportFn = func(_ context.Context, mountID string, r vold.MountReport) error {
+		time.Sleep(80 * time.Millisecond)
+		mu.Lock()
+		got[mountID] = r
+		mu.Unlock()
+		return nil
+	}
+	// The pull to head runs after the resume returns; the test waits for it so
+	// the seams are not restored under it.
+	pulled := make(chan string, len(metas))
+	volPullAfterResumeFn = func(_ context.Context, _, mountID string, _ *vold.CommitRef) (map[string]any, error) {
+		pulled <- mountID
+		return map[string]any{}, nil
+	}
+	t.Cleanup(func() { volReportFn, volPullAfterResumeFn = oldReport, oldPull })
+	t0 := time.Now()
+	volAfterRestore("sbx_restore_par", snap)
+	took := time.Since(t0)
+	for range metas {
+		select {
+		case <-pulled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("pull after restore never ran")
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("got %d reports before volAfterRestore returned, want 3", len(got))
+	}
+	for _, m := range metas {
+		r := got[m.Mount.MountID]
+		if r.State != "mounted" || r.Generation != m.Mount.Generation || r.Serial != m.Serial {
+			t.Fatalf("report for %s = %+v, want mounted at generation %d serial %s", m.Mount.MountID, r, m.Mount.Generation, m.Serial)
+		}
+	}
+	if took > 200*time.Millisecond {
+		t.Fatalf("three 80 ms reports took %v: they ran one after another", took)
 	}
 }

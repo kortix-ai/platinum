@@ -314,6 +314,7 @@ type PackBuilder struct {
 	open    []byte
 	raw     int
 	target  int
+	flags   uint16
 }
 
 // NewPackBuilder starts an empty pack that frames chunks FrameTarget at a time.
@@ -321,6 +322,14 @@ func NewPackBuilder() *PackBuilder { return newPackBuilder(FrameTarget) }
 
 func newPackBuilder(frame int) *PackBuilder {
 	return &PackBuilder{seen: map[SHA]bool{}, target: max(frame, 1)}
+}
+
+// NewWholePackBuilder starts an empty format 3 pack: each chunk (a whole
+// block) is a frame of its own, and the footer says so (PackFlagWhole).
+func NewWholePackBuilder() *PackBuilder {
+	p := newPackBuilder(1)
+	p.flags = PackFlagWhole
+	return p
 }
 
 // Add stores raw, whose sha256 is sha; a chunk already in the pack is not
@@ -355,7 +364,7 @@ func (p *PackBuilder) Count() int { return len(p.entries) }
 // Finish compresses the frames, appends the footer and returns the pack
 // body, its sha and every chunk's ref in it.
 //
-//	frames · "PTPF" · u16 version=1 · u16 0 · u32 n · n × { sha · u64 off · u32 stored · u32 frameRaw · u32 at · u32 raw } · u32 footerLen · "PTPK"
+//	frames · "PTPF" · u16 version=1 · u16 flags · u32 n · n × { sha · u64 off · u32 stored · u32 frameRaw · u32 at · u32 raw } · u32 footerLen · "PTPK"
 func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) {
 	p.seal()
 	type sealed struct {
@@ -374,7 +383,7 @@ func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) {
 	start := len(body)
 	b := append(body, magicPackFooter[:]...)
 	b = le.AppendUint16(b, 1)
-	b = le.AppendUint16(b, 0)
+	b = le.AppendUint16(b, p.flags)
 	b = le.AppendUint32(b, uint32(len(p.entries)))
 	for i := range p.entries {
 		e := &p.entries[i]
@@ -403,22 +412,33 @@ const packEntryLen = 32 + 8 + 4 + 4 + 4 + 4
 
 // DecodePackFooter reads a pack's chunk list (Pack left zero).
 func DecodePackFooter(body []byte) ([]ChunkRef, error) {
+	refs, _, err := DecodePackFooterFlags(body)
+	return refs, err
+}
+
+// DecodePackFooterFlags is DecodePackFooter with the footer's flags.
+func DecodePackFooterFlags(body []byte) ([]ChunkRef, uint16, error) {
+	refs, flags, err := decodePackFooter(body)
+	return refs, flags, err
+}
+
+func decodePackFooter(body []byte) ([]ChunkRef, uint16, error) {
 	if len(body) < 8 || !bytes.Equal(body[len(body)-4:], magicPackEnd[:]) {
-		return nil, errors.New("volimg: bad pack trailer")
+		return nil, 0, errors.New("volimg: bad pack trailer")
 	}
 	n := int(binary.LittleEndian.Uint32(body[len(body)-8:]))
 	start := len(body) - 8 - n
 	if n < 12 || start < 0 {
-		return nil, errors.New("volimg: bad pack footer length")
+		return nil, 0, errors.New("volimg: bad pack footer length")
 	}
 	r := &reader{b: body[start : len(body)-8]}
 	if !bytes.Equal(r.take(4), magicPackFooter[:]) || r.u16() != 1 {
-		return nil, errors.New("volimg: bad pack footer")
+		return nil, 0, errors.New("volimg: bad pack footer")
 	}
-	r.u16()
+	flags := r.u16()
 	cnt := r.u32()
 	if uint64(cnt)*packEntryLen != uint64(len(r.b)) {
-		return nil, errors.New("volimg: bad pack footer count")
+		return nil, 0, errors.New("volimg: bad pack footer count")
 	}
 	out := make([]ChunkRef, cnt)
 	for i := range out {
@@ -426,10 +446,10 @@ func DecodePackFooter(body []byte) ([]ChunkRef, error) {
 		copy(e.Sha[:], r.take(32))
 		e.Off, e.Stored, e.FrameRaw, e.At, e.Raw = r.u64(), r.u32(), r.u32(), r.u32(), r.u32()
 		if e.Off+uint64(e.Stored) > uint64(start) || e.validate() != nil {
-			return nil, errors.New("volimg: pack entry out of range")
+			return nil, 0, errors.New("volimg: pack entry out of range")
 		}
 	}
-	return out, nil
+	return out, flags, nil
 }
 
 // DecodeFrame turns a frame's stored bytes into its raw bytes.

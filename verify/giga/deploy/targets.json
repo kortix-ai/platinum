@@ -169,7 +169,7 @@
   ],
   "budget_sandboxes": 400,
   "meta": {
-   "lane": "giga load lane: own CP + 2 EM hosts (EPYC 8024P), gh/prod code, prod kernel + CH; research_notes/autoeng-loop/load-lane.md",
+   "lane": "giga load lane: own CP (STANDARD3-X4C-16G, prod type) + 2 EM hosts (EPYC 8324P 32c, prod family), gh/prod code, prod kernel + CH; research_notes/autoeng-loop/load-lane.md",
    "lock": "/run/giga-lane.lock",
    "samples": 3,
    "min_shape": [
@@ -178,16 +178,16 @@
     20
    ],
    "host_ssh": {
-    "host": "ubuntu@195.154.103.233",
+    "host": "ubuntu@62.210.216.178",
     "key": "/root/.ssh/lane_hosts_ed25519"
    },
    "hosts_ssh": [
     {
-     "host": "ubuntu@195.154.103.233",
+     "host": "ubuntu@62.210.216.178",
      "key": "/root/.ssh/lane_hosts_ed25519"
     },
     {
-     "host": "ubuntu@195.154.103.228",
+     "host": "ubuntu@62.210.216.164",
      "key": "/root/.ssh/lane_hosts_ed25519"
     }
    ],

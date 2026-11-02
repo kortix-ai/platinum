@@ -90,6 +90,18 @@ def canonical(snapshot):
     return {"control_plane_version": build, "hosts": result}
 
 
+def names_source(version, sha):
+    """Whether a control plane's served version names exactly this commit (40 hex).
+
+    Deployed CPs serve git:<first 12 hex>: deploy stamps PT_SOURCE_VERSION that way, and the CP-served
+    host installer accepts a bundle only when its host-agent stamp (git:<12 hex>) equals it, so a lane
+    that serves all 40 cannot install a host. A lane set by hand may still serve all 40. Any other
+    value, a shorter or longer prefix, or none names nothing.
+    """
+    return (isinstance(version, str) and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) is not None
+            and version in ("git:" + sha, "git:" + sha[:12]))
+
+
 def signature(snapshot):
     observed = canonical(snapshot)
     if observed is None:
@@ -189,7 +201,9 @@ def bound_signature(source, start, end):
         return None, "runtime_identity_changed"
     if observed["stable"] is not True:
         return None, "runtime_identity_unproven"
-    if source.get("product_identity") != before.get("control_plane_version"):
+    identity, served = source.get("product_identity"), before.get("control_plane_version")
+    if identity != served and not (isinstance(identity, str) and identity.startswith("git:")
+                                   and names_source(served, identity[4:])):
         return None, "runtime_identity_unbound"
     times = (start, end, before.get("observed_at"), before.get("completed_at"),
              after.get("observed_at"), after.get("completed_at"))

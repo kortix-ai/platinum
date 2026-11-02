@@ -47,11 +47,21 @@ export function allocationHeadroom<H extends Host>(hosts: H[], ramRatio: number 
   return { hosts: inventory.map(({ total_slots, ...h }) => h), headroom, recommendation, warm_spares: { want: warmSpares, have: spares } };
 }
 
-/** Input is newest-first, over-fetched by one. A bounded list is not a total. */
-export function rejectionSummary(rows: { created_at: string | Date }[], now = Date.now(), limit = 50) {
+/** Input is newest-first, over-fetched by one. A bounded list is not a total.
+ *
+ * `last_5_min_opted_out` counts the refusals whose caller pinned a dedicated
+ * pool with pool_fallback 'none': that pool was full and the caller declined
+ * the general fleet. It is not a fleet shortage. VULCAN (Kortix's CI runners)
+ * does this on purpose, asking `fast` for 4 vCPU first and retrying 2 vCPU on
+ * general ~0.3 s later, which put hundreds of these a day under the same
+ * amber banner as a real outage. */
+export function rejectionSummary(
+  rows: { created_at: string | Date; pool_fallback?: string | null }[], now = Date.now(), limit = 50,
+) {
   const recent = rows.filter(r => now - new Date(r.created_at).getTime() < 5 * 60_000);
   return {
     last_hour: Math.min(rows.length, limit), last_hour_exact: rows.length <= limit,
     last_5_min: Math.min(recent.length, limit), last_5_min_exact: recent.length <= limit,
+    last_5_min_opted_out: recent.slice(0, limit).filter(r => r.pool_fallback === 'none').length,
   };
 }

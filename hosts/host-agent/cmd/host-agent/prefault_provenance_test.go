@@ -49,12 +49,12 @@ func TestStartVMResetsOndemandProvenanceBeforeLaunchingCH(t *testing.T) {
 			"this, a stop behind a cold boot waits out the whole prefault budget and DISCARDS " +
 			"THE GUEST'S RAM (prod 2026-08-20, sbx_01M0G4HXCM32BX5R1GPYZDYC1H).")
 	}
-	launch := strings.Index(body, "launchCH(")
+	launch := strings.Index(body, "startCH(")
 	if launch < 0 {
-		t.Fatal("startVM no longer calls launchCH — this test's ordering check is stale")
+		t.Fatal("startVM no longer calls startCH — this test's ordering check is stale")
 	}
 	if clear > launch {
-		t.Fatalf("startVM clears the ondemand marker AFTER launchCH (clear@%d launch@%d). "+
+		t.Fatalf("startVM clears the ondemand marker AFTER startCH (clear@%d launch@%d). "+
 			"Reset provenance before the VM exists, or a crash in between leaves a cold-booted "+
 			"guest wearing an ondemand marker — the state that throws its RAM away on stop.", clear, launch)
 	}

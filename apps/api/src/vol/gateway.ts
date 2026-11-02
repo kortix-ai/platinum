@@ -32,45 +32,54 @@ const chunkNeed = (vol: { volFormat?: number | null }): number => (Number(vol.vo
 const chunkGate = (minChunkV: number) => minChunkV > 0 ? sql`COALESCE((h.metadata->>'volChunkV')::int, 0) >= ${minChunkV}` : sql`true`;
 type GatewayHost = { id: string; url: string };
 
-/** Healthy vol-capable hosts: ready, beating within 60 s, not cordoned, and reachable from this CP on :18048 (a host that beats but cannot be dialled would take every file call down with it). */
-const HEALTHY = sql`h.state = 'ready' AND h.vol_v >= 1 AND h.last_heartbeat > now() - interval '60 seconds'
-  AND COALESCE(h.metadata->>'cordoned', '') <> 'true' AND h.vol_config_fingerprint IS NOT NULL
-  AND COALESCE(h.proxy_reachable, true)`;
+/**
+ * Vol-capable hosts that take host commands: ready, beating within 60 s, not
+ * cordoned, on an object store. A merge, an empty image or a sub_path image is
+ * a host command the host polls for, so this is all that work needs.
+ */
+const COMMANDABLE = sql`h.state = 'ready' AND h.vol_v >= 1 AND h.last_heartbeat > now() - interval '60 seconds'
+  AND COALESCE(h.metadata->>'cordoned', '') <> 'true' AND h.vol_config_fingerprint IS NOT NULL`;
+/** ...and reachable from this CP on :18048: a file call dials the gateway, and a host that beats but cannot be dialled would take every file call down with it. */
+const HEALTHY = sql`${COMMANDABLE} AND COALESCE(h.proxy_reachable, true)`;
 
 /**
  * A random healthy gateway candidate. With a fingerprint, only hosts on that
  * object store; without one (a brand-new volume), any host this CP serves.
+ * `dial` false is for work sent as a host command: a host this CP cannot dial
+ * still polls for it, so it qualifies, after any host the CP can dial.
  */
-export async function pickGatewayHost(fingerprint: string | null, exclude: string | string[] | null = null, ex: any = db, minChunkV = 0): Promise<{ id: string; fingerprint: string; region: string | null } | null> {
+export async function pickGatewayHost(fingerprint: string | null, exclude: string | string[] | null = null, ex: any = db, minChunkV = 0, dial = true): Promise<{ id: string; fingerprint: string; region: string | null } | null> {
   const dcs = myDatacenters();
   const skip = (Array.isArray(exclude) ? exclude : exclude ? [exclude] : []).filter(Boolean);
   const rows = await ex.execute(sql`
     SELECT h.id, h.vol_config_fingerprint AS fp, h.region FROM hosts h
-     WHERE ${HEALTHY}
+     WHERE ${dial ? HEALTHY : COMMANDABLE}
        AND ${fingerprint ? sql`h.vol_config_fingerprint = ${fingerprint}` : sql`true`}
        AND ${chunkGate(minChunkV)}
        AND ${skip.length ? sql`h.id <> ALL(ARRAY[${sql.join(skip.map((x) => sql`${x}`), sql`, `)}]::text[])` : sql`true`}
        AND ${dcs ? sql`h.region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
-     ORDER BY random() LIMIT 1
+     ORDER BY COALESCE(h.proxy_reachable, true) DESC, random() LIMIT 1
   `) as any[];
   const r = rows[0];
   return r ? { id: r.id, fingerprint: r.fp, region: r.region ?? null } : null;
 }
 
-const hostUrlCache = new Map<string, { url: string; healthy: boolean; until: number }>();
+const hostUrlCache = new Map<string, { url: string; healthy: boolean; commandable: boolean; until: number }>();
 
-async function hostState(hostId: string, fingerprint: string | null, minChunkV = 0): Promise<{ url: string; healthy: boolean } | null> {
+async function hostState(hostId: string, fingerprint: string | null, minChunkV = 0): Promise<{ url: string; healthy: boolean; commandable: boolean } | null> {
   const now = Date.now();
   const key = minChunkV ? `${hostId}/c${minChunkV}` : hostId;
   const hit = hostUrlCache.get(key);
   if (hit && hit.until > now) return hit;
   const rows = await db.execute(sql`
     SELECT COALESCE(NULLIF(h.internal_ip, ''), h.public_ip) AS ip,
-           (${HEALTHY} AND ${fingerprint ? sql`h.vol_config_fingerprint = ${fingerprint}` : sql`true`} AND ${chunkGate(minChunkV)}) AS healthy
+           (${COMMANDABLE} AND ${fingerprint ? sql`h.vol_config_fingerprint = ${fingerprint}` : sql`true`} AND ${chunkGate(minChunkV)}) AS commandable,
+           COALESCE(h.proxy_reachable, true) AS reachable
       FROM hosts h WHERE h.id = ${hostId}
   `) as any[];
   if (!rows[0]?.ip) return null;
-  const v = { url: `https://${rows[0].ip}:${VSOCK_PROXY_PORT_EXPORT}`, healthy: rows[0].healthy === true, until: now + 5000 };
+  const commandable = rows[0].commandable === true;
+  const v = { url: `https://${rows[0].ip}:${VSOCK_PROXY_PORT_EXPORT}`, healthy: commandable && rows[0].reachable === true, commandable, until: now + 5000 };
   hostUrlCache.set(key, v);
   return v;
 }
@@ -78,15 +87,17 @@ async function hostState(hostId: string, fingerprint: string | null, minChunkV =
 /**
  * The gateway host for a volume, reassigning it when the current one is gone
  * or unhealthy. The reassign is a compare-and-set on the old value, so two
- * concurrent callers converge on one host.
+ * concurrent callers converge on one host. `dial` false is for a caller that
+ * only sends the gateway host commands (see pickGatewayHost): a failed
+ * reachability probe does not move the gateway, nor stall that work.
  */
-export async function ensureGateway(vol: GatewayVolume): Promise<GatewayHost> {
+export async function ensureGateway(vol: GatewayVolume, dial = true): Promise<GatewayHost> {
   const need = chunkNeed(vol);
   if (vol.gatewayHostId) {
     const st = await hostState(vol.gatewayHostId, vol.storageConfigFingerprint, need);
-    if (st?.healthy) return { id: vol.gatewayHostId, url: st.url };
+    if (dial ? st?.healthy : st?.commandable) return { id: vol.gatewayHostId, url: st!.url };
   }
-  const pick = await pickGatewayHost(vol.storageConfigFingerprint, vol.gatewayHostId, db, need);
+  const pick = await pickGatewayHost(vol.storageConfigFingerprint, vol.gatewayHostId, db, need, dial);
   if (!pick) throw new GatewayError(503, 'unavailable', 'no volume gateway host is available; retry shortly');
   const rows = await db.execute(sql`
     UPDATE volumes SET gateway_host_id = ${pick.id}
@@ -208,4 +219,66 @@ export async function gatewayCall(vol: GatewayVolume, method: string, path: stri
   }
   if (res.status === 204) return null;
   return res.json();
+}
+
+/** What the volume's gateway host says about the volume (GET /v1/vol-gw/health, volgw/health.go). */
+export type GatewayHealth = {
+  /** gateway_host_id now; null before the volume's first file call picked one. */
+  hostId: string | null;
+  /** Ready, beating, on the volume's object store, reachable: a file call would go there. */
+  healthy: boolean;
+  /** ok: answered. skipped: no healthy gateway to ask. unsupported: a host from before the route. unreachable: no answer in time. */
+  probe: 'ok' | 'skipped' | 'unsupported' | 'unreachable';
+  lock?: { held: boolean; op: string | null; since: string | null; heldMs: number; waiters: number };
+  uploads?: Array<{ uploadId: string; commitId: string; expiresAt: string; usedAt: string; ended: boolean }>;
+  error?: string;
+};
+
+/**
+ * Ask the volume's current gateway host about its lock and upload plans.
+ * Read-only on both ends: it never reassigns the gateway (ensureGateway
+ * would), never retries a refused connection (gatewayCall does, for 10 s),
+ * and gives up after timeoutMs, so a stuck volume's health still answers.
+ */
+export async function probeGatewayHealth(vol: GatewayVolume, timeoutMs = 1_500, ask = true): Promise<GatewayHealth> {
+  const hostId = vol.gatewayHostId;
+  if (!hostId) return { hostId: null, healthy: false, probe: 'skipped' };
+  const st = await hostState(hostId, vol.storageConfigFingerprint, chunkNeed(vol));
+  if (!st?.healthy) return { hostId, healthy: false, probe: 'skipped' };
+  if (!ask) return { hostId, healthy: true, probe: 'skipped' };
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const qs = new URLSearchParams({ org: vol.orgId, volume: vol.id });
+    const res = await fetch(`${st.url}/v1/vol-gw/health?${qs}`, {
+      headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN_EXPORT}`, 'x-pt-vol-grant': volGrant(hostId, vol.orgId, vol.id, false) },
+      signal: ctl.signal,
+      // @ts-ignore Bun-specific TLS options, same as every vsock-proxy dial
+      tls: await vsockProxyTLSOpts(),
+    } as any);
+    if (res.status === 404) {
+      await res.body?.cancel().catch(() => {});
+      return { hostId, healthy: true, probe: 'unsupported' };
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      return { hostId, healthy: true, probe: 'unreachable', error: `gateway ${res.status}: ${text.slice(0, 200)}` };
+    }
+    const b = await res.json() as any;
+    const l = b?.lock ?? {};
+    return {
+      hostId, healthy: true, probe: 'ok',
+      lock: {
+        held: l.held === true, op: typeof l.op === 'string' && l.op ? l.op : null, since: typeof l.since === 'string' && l.since ? l.since : null,
+        heldMs: Number(l.heldMs ?? 0) || 0, waiters: Number(l.waiters ?? 0) || 0,
+      },
+      uploads: (Array.isArray(b?.uploads) ? b.uploads : []).map((u: any) => ({
+        uploadId: String(u.uploadId ?? ''), commitId: String(u.commitId ?? ''), expiresAt: String(u.expiresAt ?? ''), usedAt: String(u.usedAt ?? ''), ended: u.ended === true,
+      })),
+    };
+  } catch (e: any) {
+    return { hostId, healthy: true, probe: 'unreachable', error: e?.name === 'AbortError' ? `no answer in ${timeoutMs} ms` : String(e?.message ?? e).slice(0, 200) };
+  } finally {
+    clearTimeout(timer);
+  }
 }

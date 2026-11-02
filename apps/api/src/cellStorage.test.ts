@@ -142,7 +142,7 @@ test('no envVars at all is not an error', () => {
 
 // ── the template a cell must run ────────────────────────────────────────────
 
-import { cellTemplateRefusal, cellTemplateAllowlist } from './cellStorage';
+import { cellTemplateRefusal, cellTemplateAllowlist, defaultCellTemplate } from './cellStorage';
 
 test('a microVM takes any template — this constrains only host-managed runtimes', () => {
   expect(cellTemplateRefusal('microvm', 'ubuntu-22')).toBeNull();
@@ -298,4 +298,27 @@ describe('the tier a cell needs', () => {
     // nofile 8192 => ~1024 resident cells; 4 MB each.
     expect(s.default_ram_mb).toBe(4096);
   });
+});
+
+test('a cell created without a template gets the managed runner template', () => {
+  // The dashboard's cell form has no template picker: a cell runs the managed
+  // runner. Without this default, create fell through to pt-base and refused it.
+  const prev = process.env.PT_CELL_TEMPLATES;
+  try {
+    delete process.env.PT_CELL_TEMPLATES;
+    expect(defaultCellTemplate('cell', undefined, undefined)).toBe('pt-celld');
+    expect(defaultCellTemplate('cell', '  ', undefined)).toBe('pt-celld');
+    process.env.PT_CELL_TEMPLATES = 'org-celld, pt-celld';
+    expect(defaultCellTemplate('cell', null, undefined)).toBe('org-celld');
+  } finally {
+    if (prev === undefined) delete process.env.PT_CELL_TEMPLATES; else process.env.PT_CELL_TEMPLATES = prev;
+  }
+});
+
+test('the cell default never overrides a choice, and never touches a microVM', () => {
+  expect(defaultCellTemplate('cell', 'pt-celld', undefined)).toBeNull();
+  expect(defaultCellTemplate('cell', 'ubuntu-22', undefined)).toBeNull();   // still refused later, by name
+  expect(defaultCellTemplate('cell', undefined, { base: 'ubuntu' })).toBeNull();
+  expect(defaultCellTemplate('microvm', undefined, undefined)).toBeNull();
+  expect(defaultCellTemplate(undefined, undefined, undefined)).toBeNull();
 });

@@ -8,7 +8,7 @@ Run one-shot commands and code snippets inside a sandbox. Use `exec` for command
 
 ## Run a command
 
-`POST /v1/sandboxes/:id/exec` runs one process. The call returns when the process exits or `timeout_ms` fires. The default timeout is 30 s. The maximum is 300 s.
+`POST /v1/sandboxes/:id/exec` runs one process. The call returns when the process exits or `timeout_ms` fires. The default timeout is 30 s. One call can wait about 85 s at most: a larger `timeout_ms` (the field accepts up to 300000) is lowered to what the request can still deliver, and the response then carries `timeout_ms` with the value applied and `timeout_ms_clamped: true`.
 
 For a server, build, watcher, or other task that should outlive the request, use
 a [managed process](processes.md) instead.

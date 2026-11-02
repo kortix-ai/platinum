@@ -1,6 +1,8 @@
 module github.com/kortix-ai/platinum/hosts/host-agent
 
-go 1.22
+go 1.26.0
+
+toolchain go1.26.10
 
 require (
 	github.com/getsentry/sentry-go v0.31.1
@@ -8,10 +10,10 @@ require (
 	// a vsock seqpacket fd. v2.11.0 for its "/dev/fd/N" server mode; it
 	// needs x/sys >= v0.28.0, hence that bump.
 	github.com/hanwen/go-fuse/v2 v2.11.0
-	github.com/klauspost/compress v1.17.4
+	github.com/klauspost/compress v1.18.7
 	github.com/minio/minio-go/v7 v7.0.66
-	golang.org/x/crypto v0.16.0
-	golang.org/x/sys v0.28.0
+	golang.org/x/crypto v0.58.0
+	golang.org/x/sys v0.49.0
 )
 
 require (
@@ -25,7 +27,7 @@ require (
 	github.com/modern-go/reflect2 v1.0.2 // indirect
 	github.com/rs/xid v1.5.0 // indirect
 	github.com/sirupsen/logrus v1.9.3 // indirect
-	golang.org/x/net v0.19.0
-	golang.org/x/text v0.14.0 // indirect
+	golang.org/x/net v0.62.0
+	golang.org/x/text v0.43.0 // indirect
 	gopkg.in/ini.v1 v1.67.0 // indirect
 )

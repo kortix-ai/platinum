@@ -196,7 +196,10 @@ func (in *jobInput) imageOf(e *volimg.Entry) imageAt {
 // but a copy's (never applied) and a directory's whose times alone moved,
 // and its removed copies. A SQLite sidecar counts as its database.
 func footprint(job MergeJob, sub string, in jobInput) map[string]bool {
-	own := volimg.VidOf(job.Side.CommitID)
+	own := map[[16]byte]bool{volimg.VidOf(job.Side.CommitID): true}
+	for _, v := range ownVids(job) {
+		own[v] = true
+	}
 	out := make(map[string]bool, len(in.changes))
 	add := func(p string) {
 		p = volimg.Join(sub, p)
@@ -206,7 +209,7 @@ func footprint(job MergeJob, sub string, in jobInput) map[string]bool {
 		out[p] = true
 	}
 	for _, c := range in.changes {
-		if c.M != nil && c.M.Vid != own {
+		if c.M != nil && !own[c.M.Vid] {
 			continue
 		}
 		if c.B != nil && c.M != nil && c.B.Type == volimg.TypeDir && c.M.Type == volimg.TypeDir &&
@@ -255,6 +258,9 @@ func chained(jobs []MergeJob, subs []string, ins []jobInput, c, j int) bool {
 	a, b := jobs[c], jobs[j]
 	if !a.KeepBoth || !b.KeepBoth || ins[j].err != nil || subs[c] != subs[j] {
 		return false
+	}
+	if len(a.OwnCommits) > 0 || len(b.OwnCommits) > 0 {
+		return false // a resubmission merges alone: its versions are not its vid's
 	}
 	if b.Base.CommitID == "" || b.Base.CommitID != a.Side.CommitID || b.Base.SubPath != "" || (b.BaseSide != nil && !*b.BaseSide) {
 		return false

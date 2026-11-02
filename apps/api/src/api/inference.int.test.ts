@@ -93,6 +93,18 @@ async function tokens(): Promise<{ in: number; out: number }> {
   return { in: 0, out: 0 };
 }
 
+// Token rows commit before the asynchronous settlement ships. Observe the
+// expected tokens first, then join settlement before reading period totals.
+async function settlementsShipped(): Promise<boolean> {
+  for (let i = 0; i < 50; i++) {
+    const [{ pending }] = await pg!`SELECT count(*)::int AS pending FROM billing_settlement_outbox
+                                    WHERE org_id = ${org} AND kind = 'inference' AND shipped_at IS NULL`;
+    if (pending === 0) return true;
+    await Bun.sleep(50);
+  }
+  return false;
+}
+
 dbTest('accumulators mode records, reports and accrues tokens; a stream is metered without include_usage', async () => {
   const res = await post({ model: 'm', messages: [{ role: 'user', content: 'hi' }] });
   expect(res.status).toBe(200);
@@ -109,6 +121,7 @@ dbTest('accumulators mode records, reports and accrues tokens; a stream is meter
   expect(await tokens()).toEqual({ in: 22, out: 14 });
 
   // Priced: accrued into the period total the spend limits read.
+  expect(await settlementsShipped()).toBe(true);
   const [p] = await pg!`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${org}`;
   expect(Number(p?.accrued_micros)).toBe(2 * (11 * 3 + 7 * 5));
 });
@@ -137,11 +150,7 @@ dbTest('a named model meters per-1M-token rows at its own price', async () => {
     ['output_mtok', 7, 1_200_000, 'deepseek-v4.1-flash'],
   ]);
   // round(11 * 300_000 / 1e6) + round(7 * 1_200_000 / 1e6) = 3 + 8 µ$.
-  for (let i = 0; i < 50; i++) {
-    const [p] = await pg!`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${org}`;
-    if (Number(p?.accrued_micros) !== Number(before?.accrued_micros ?? 0)) break;
-    await Bun.sleep(50);
-  }
+  expect(await settlementsShipped()).toBe(true);
   const [after] = await pg!`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${org}`;
   expect(Number(after?.accrued_micros) - Number(before?.accrued_micros ?? 0)).toBe(11);
 });

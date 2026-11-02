@@ -147,10 +147,67 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
 
 - **`subdir`** mounts one directory of the volume as the mount's root. It is created if missing.
 - **`read_only`** mounts the volume read-only. Writes inside the sandbox fail, and a pull still brings in new commits.
+- **`required`** (default `true`): `false` makes the mount optional. An optional mount never fails the create. See [Optional mounts](#optional-mounts).
 - A mount path is absolute, is not `/`, and does not sit under a system directory (`/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib64`, `/proc`, `/root`, `/run`, `/sbin`, `/sys`, `/usr`, `/var`). Mount paths on one sandbox must not overlap.
 - The same volume can be mounted by many sandboxes at once, and more than once in one sandbox.
 
 The created sandbox lists its mounts in `volume_mounts`.
+
+### Optional mounts
+
+By default every mount is required: if one cannot be mounted, the create fails and nothing is created. Mark a mount `required: false` when the sandbox is useful without it, for example a shared drive folder next to the sandbox's own work. An optional mount never fails the create. When it cannot be mounted, the sandbox starts without it and the platform holds the mount:
+
+- `state: "pending"`: the cause can clear on its own. The platform retries the mount after 2 s, then doubles the wait up to 5 minutes, for as long as the sandbox runs. `retry_at` says when, `attempts` how many times so far.
+- `state: "failed"`: the cause is in the data or the request, such as a folder too large for a `subdir` mount. The platform tries again when the volume gets a new commit.
+
+`code` names the cause and `error` explains it. A `sub_path_too_large` mount also carries `bytes` (the folder's size) and `max_bytes` (the limit). When a retry works, the platform attaches the mount to the running sandbox: its `state` becomes `mounted` and `code` becomes `null`. Until then nothing is at the mount path: a program that opens it gets "no such file or directory", never an empty folder. An optional mount does not make the create wait for a `subdir` image that is still being built. A required mount waits up to 20 s.
+
+```ts
+const sbx = await client.sandboxes.create({
+  template: "my-template",
+  volumes: { "/drives/company": drive.subdir("/Company").optional(), "/work": work },
+}, { waitForRunning: true });
+const company = (await sbx.volumes.list()).find((m) => m.mount_path === "/drives/company");
+// { state: "pending", required: false, code: "sub_path_deriving", retry_at: "...", ... }
+```
+```python
+sbx = client.sandboxes.create(
+    template="my-template",
+    volumes={"/drives/company": drive.subdir("/Company").optional(), "/work": work},
+    wait_for_running=True,
+)
+company = next(m for m in sbx.volumes.list() if m["mount_path"] == "/drives/company")
+```
+```bash
+pt sandbox create -t my-template -v drive:/drives/company:subdir=/Company:optional -v work:/work
+```
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"template": "my-template", "volumes": {
+        "/drives/company": {"volume": "drive", "subdir": "/Company", "required": false},
+        "/work": {"volume": "work"}}}'
+```
+
+The create answers `201`. Each optional mount is in `volume_mounts` with its state, and `GET /v1/sandboxes/{id}` and `GET /v1/sandboxes/{id}/volumes` show it change. A webhook subscribed to `sandbox.volume_mount_updated` receives `{"sandbox_id", "mount"}` on every change of an optional mount. An optional mount whose volume does not exist, or lives in another region, has no mount: the create lists it in `volume_mount_failures` (`mount_path`, `volume`, `state: "failed"`, `code`, `error`), and the sandbox starts without it.
+
+| `code` | `state` | Why |
+|---|---|---|
+| `sub_path_deriving` | pending | The `subdir` image of the current version is still being built. |
+| `sub_path_derive_failed` | pending | Building the `subdir` image failed. |
+| `volume_head_missing` | pending | The volume has no version yet. |
+| `gateway_unavailable`, `unavailable` | pending | The volume service did not answer. |
+| `volume_flushing`, `volume_busy`, `volume_in_use`, `root_volume_in_use` | pending | Another sandbox is still saving to the volume, or holds it. |
+| `quota_exceeded` | pending | The sandbox has its most private mounts. |
+| `host_cannot_mount`, `device_open_failed`, `guest_mount_failed`, `volume_daemon_unavailable`, `attach_failed` | pending | The sandbox's host or guest could not attach the mount. |
+| `sub_path_too_large` | failed | The folder is over the `subdir` limit (`bytes`, `max_bytes`). |
+| `sub_path_not_found`, `not_a_directory` | failed | The folder does not exist, or is a file. |
+| `ref_not_found`, `ref_expired`, `conflict` | failed | The `ref` does not resolve, or cannot be mounted. |
+| `template_lacks_volume_support` | failed | The template predates volumes. |
+| `mount_path_in_use`, `mount_path_not_directory`, `mount_path_invalid` | failed | The guest refused the mount path. |
+| `volume_not_found`, `volume_in_other_region` | failed | No mount: listed in `volume_mount_failures`. |
+
+A request that is wrong on its face still fails with `400` or `403` whatever `required` says: a bad path, overlapping mounts, too many mounts. An exclusive mount is always required. `attach` takes `required: false` too: a mount it cannot prepare answers `202` with the mount held, and a detach of a held mount ends it.
 
 ## Attach and detach on a running sandbox
 
@@ -237,7 +294,13 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{}'
 ```
 
-Inside the sandbox, run `pt-vol pull /data`. A sandbox that stops and starts again pulls each mount to the latest version as it starts. A mount with files open at that moment stays on the version it had; pull it once they are closed.
+Inside the sandbox, run `pt-vol pull /data`. A sandbox that stops and starts again pulls each mount to the latest version once it is running. A mount with files open at that moment stays on the version it had; pull it once they are closed.
+
+A mount of a volume in `drive` sync mode is never swapped at a start. A sandbox that resumes from memory comes back on the version it stopped at, and the latest version's changes are then written into the mount file by file. That catch-up waits while the volume still has other commits to merge, so the mount can stay behind for as long as the volume's merges are behind.
+
+Every mount read carries `stale`. It is `true` when the volume has a commit the mount did not write and does not show yet. Pull to bring it in. A mount's own commits never make it stale.
+
+Every mount read also carries `durability`. It is `commit` on every mount today: a write survives the loss of its host once a commit holds it, not when `fsync` returns.
 
 > **Warning:** A pull fails with `volume_busy` while any process has a file open on the mount or its working directory inside it. The error lists each one (`pid`, command, and path). Close those files, and `cd /` before you run `pt-vol pull /data` from a shell.
 
@@ -358,9 +421,42 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
 
 - **`restore`** adds a new commit whose contents match the one you name. The replaced version stays in history. Running mounts see it after their next pull.
 - **`fork`** creates a new, independent volume from any commit. It is instant, whatever the volume's size. A fork of a volume made under a smaller per-volume limit gets your organization's current limit; its filesystem takes the extra space the next time it is mounted writable.
+- A **`fork` at `head`** of a sandbox's root disk (or work volume) right after the sandbox stopped waits up to 15 seconds for the stop's last save to land, so the copy has every write. While those writes are still being saved it answers `409 root_volume_flushing` (or `root_volume_busy` while the stop is still closing the disk) with `retry_after`; a fork at a named commit or tag never waits.
 - **`tag`** points a name at a commit (head by default) and moves an existing tag. `untag` removes one. A tagged commit is kept until you remove the tag.
 
 History keeps the newest 50 commits and the last 7 days of commits, thinned to one per 10 minutes once they are older than an hour. Tag any version you want to keep longer.
+
+## Find out why a volume is stuck
+
+`health()` says whether writes, commits, or detaches on a volume are waiting on something, and on what. It changes nothing.
+
+```ts
+const h = await vol.health();
+console.log(h.status, h.reason);        // "stuck" "gateway_lock_held"
+for (const r of h.reasons) console.log(r.code, r.message);
+```
+```python
+h = vol.health()
+print(h["status"], h["reason"])
+for r in h["reasons"]:
+    print(r["code"], r["message"])
+```
+```curl
+curl "$PT_API_URL/v1/volumes/data/health" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+`status` is `ok`, `degraded` (something needs attention, writes still land), or `stuck` (something will not end by itself). `reasons` lists every finding, worst first. The answer also shows the volume's open uploads, its merge queue, and each mount's state, with `stale: true` on a mount that is behind commits it did not make.
+
+| `reason` | Severity | What it means |
+|---|---|---|
+| `gateway_lock_held` | stuck | One write, upload commit, or merge has held the volume for over 2 minutes; every other write waits behind it. |
+| `upload_intent_stale` | stuck | An upload never ended after it lapsed. |
+| `merge_queue_stalled` | stuck | Commits wait to merge and nothing is merging them. |
+| `mount_stuck_pending` / `mount_stuck_pulling` / `mount_stuck_unmounting` | stuck | A mount, pull, or detach has not finished. |
+| `mount_unflushed` / `merge_job_parked` | degraded | Committed changes are not on the head yet. |
+| `mount_stale` | notice | A writable mount is behind the head. Pull it. |
+
+The key needs `volumes:read`.
 
 ## Use the dashboard
 
@@ -405,7 +501,7 @@ They are not a live shared folder:
 | Stored data per volume, counting history and tags | 4 times its size |
 | Uploads in progress per organization | 4 |
 
-A volume that is full behaves like a full disk inside the sandbox. Commits that arrive faster than the per-minute rate wait for their turn rather than fail. Read your organization's current limits and usage with `client.volumes.limits()` or `pt vol limits`. `node_share` in that answer says whether a mount with share `node` runs node-shared for your organization now; when it is false such a mount runs private and counts toward the private limit. A sandbox create never fails because a `node` mount fell back to private: one past the private limit is created parked (state `parked`, `error` says why) and mounts at a later start that has room.
+A volume that is full behaves like a full disk inside the sandbox. Commits that arrive faster than the per-minute rate wait for their turn rather than fail. Read your organization's current limits and usage with `client.volumes.limits()` or `pt vol limits`. `node_share` in that answer says whether a mount with share `node` runs node-shared for your organization now; when it is false such a mount runs private and counts toward the private limit. `share_fallback` on the mount decides what a `node` mount does when it cannot be node-shared: `private` mounts a private copy and `share_fallback_reason` says why, `refuse` fails with `share_unavailable` and mounts nothing. Without it, a volume that is node-shared somewhere now refuses, and any other volume falls back to private. While node share is switched off or draining, a mount without `share_fallback` always falls back to private. A sandbox create never fails because a `node` mount fell back to private: one past the private limit is created parked (state `parked`, `error` says why) and mounts at a later start that has room.
 
 ## Errors
 
@@ -427,12 +523,13 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 | `commit_failed` | 503 | The commit or pull did not finish. Your changes are kept, and a retry is always safe. | Retry. The SDKs already retry a few times. |
 | `template_lacks_volume_support` | 409 | The sandbox's template was built before volumes existed. | Build a new template from any image (see [Mount volumes](#mount-volumes-when-you-create-a-sandbox)) and create the sandbox from it. |
 | `sandbox_not_running` | 409 | Attach, commit, and pull need a running sandbox. | Start the sandbox. |
+| `share_unavailable` | 409 | A share `node` mount could not be node-shared and its `share_fallback` is `refuse` (the default on a volume that is node-shared elsewhere). `reason` says why. Nothing was mounted. | Pass `share_fallback: "private"` to accept a private copy, or mount without share `node`. |
 | `insufficient_scope` | 403 | The API key lacks `volumes:read` or `volumes:write`. | Use a key with that scope. |
 | `payload_too_large` | 413 | A single REST `write` was over 64 MiB. | Use the SDK or `pt vol cp`, which upload large files. |
 | `rate_limited` | 429 | Four uploads are already in progress for your organization. | Wait for one to finish, then retry. |
 | `conflict` | 409 | The running sandbox is placed where it cannot mount this volume. | Stop and start the sandbox, then attach again. |
 
-> **Check out [KDRIVE](https://kdrive.platinum.dev)**, a versioned drive built on volumes.
+> **Check out [KDRIVE](https://kdrive.platinum.dev)**, a versioned drive built on volumes. Each drive is one volume, and every upload, rename or delete is a commit, so history, restore and share links pinned to a version come straight from volume versions. Source: [kortix-ai/kdrive](https://github.com/kortix-ai/kdrive).
 
 ## See also
 

@@ -1,6 +1,6 @@
 ---
 name: platinum
-description: Platinum is a sandbox cloud for AI agents. Spawn hardware-isolated microVM sandboxes, exec code, read/write files, fork running state, manage templates from Docker images. Also serves OpenAI-compatible model inference.
+description: Platinum is a sandbox cloud for AI agents. Spawn hardware-isolated microVM sandboxes, exec code, read/write files, fork a running sandbox's disk, manage templates from Docker images. Also serves OpenAI-compatible model inference.
 ---
 
 # platinum — Platinum sandbox cloud skill
@@ -61,7 +61,8 @@ for (const e of await sbx.files.list("/root/outputs")) {
   if (!e.is_dir) fs.writeFileSync(e.name, await sbx.files.read("/root/outputs/" + e.name));
 }
 
-// 5. Fork — snapshot + clone in one call. ~66 ms.
+// 5. Fork — copies the disk (not memory or processes) into a new sandbox that
+//    cold-boots. Returns while the fork is still "resuming"; poll it until "running".
 const clone = await sbx.fork();
 
 await sbx.delete();

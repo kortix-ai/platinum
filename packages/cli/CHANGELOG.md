@@ -1,8 +1,11 @@
 # @platinum-dev/cli changelog
 
-## Unreleased
+## 0.7.0
 
 ### Added
+- `pt worker deploy` runs stock `celld deploy` against the Worker's storage, so a Worker deploys exactly as it does upstream.
+- `pt worker credentials <name>` prints scoped storage credentials; `--env` exports them with the fleet, so `celld r2` and `celld cell list` work after an `eval`.
+- `pt worker rm <name>` deletes a Worker's folder. It is refused, with the reason, while the Worker still has cells.
 - `pt sandbox expose <id> <port> --tcp` exposes a raw TCP port and prints its public `host:port`; `--proxy-protocol` sends the guest the client address.
 
 ### Fixed

@@ -344,6 +344,38 @@ Retrying `deploy-cp.yml` on the same branch is valid when the code is correct
 and the failure was transient. The workflow still reruns tests, exact-version
 proof, and smoke checks.
 
+### Break-glass: a fresh control-plane process
+
+Use this when the live process is up but degraded and is not recovering. Signs:
+
+- it is GC-bound at 100% CPU;
+- the DB pool is starved and `[db.dropped]` lines are piling up;
+- the event loop is wedged.
+
+The code is fine, so a deploy's ~25-minute suite buys nothing. `cp-restart.yml`
+replaces the process for the SHA that is already live in about two minutes:
+
+```sh
+gh workflow run cp-restart.yml --ref prod -f environment=Production \
+  -f reason="GC-bound at 100% CPU since 20:10"
+```
+
+It is the same health-gated blue-green swap a deploy ends with. It goes through
+`infra/cp-handover.sh` to `infra/cp-swap.sh`:
+
+- The other colour starts on the code already on the node.
+- It must pass its health gate before the old colour is drained.
+- A failed gate leaves the old process serving.
+- The workflow then proves that each node serves the same version from a new
+  PID.
+
+What it does not do:
+
+- It never ships code, runs migrations, or replaces a rollback.
+- It refuses while a CAS sweep holds its lease. `allow_sweep_interrupt` overrides
+  that on Production only.
+- It shares deploy-cp's concurrency group, so it never races a deploy.
+
 ### Scoped regional repair
 
 Both deployment workflows accept optional `cp_alias`, naming one alias already

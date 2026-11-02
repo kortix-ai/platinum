@@ -114,3 +114,88 @@ func TestSteadyLifetimeKeepsEverySafetyCheck(t *testing.T) {
 		t.Fatal("a snapshot whose stop/push holds the upload lock was removed")
 	}
 }
+
+// At the line the volume block cache yields before the stop images lose the
+// CP's lifetime. See stopsnap_evict.go, "THE VOLUME CACHE YIELDS FIRST".
+
+func withVolumeYield(t *testing.T, yield func() int64) *int {
+	t.Helper()
+	prev := yieldVolumeCacheForStopSnaps
+	t.Cleanup(func() { yieldVolumeCacheForStopSnaps = prev })
+	calls := 0
+	yieldVolumeCacheForStopSnaps = func() int64 { calls++; return yield() }
+	return &calls
+}
+
+func TestPlanVolumeYieldForStopSnaps(t *testing.T) {
+	const gib = int64(1) << 30
+	total := int64(6944) * gib // a 6.78 TiB prod data disk
+	pct := func(p int64) int64 { return total * p / 100 }
+	for _, tc := range []struct {
+		name              string
+		used, vol, volMax int64
+		want              int64
+	}{
+		{"under the line", pct(70), 1309 * gib, 1388 * gib, 0},
+		{"under the hysteresis target", pct(73), 1309 * gib, 1388 * gib, 0},
+		// .122 on 2026-10-30: 80% with a full cache. One sweep takes one pass.
+		{"prod .122, capped per pass", pct(80), 1309 * gib, 1388 * gib, evictPassMaxBytes(total)},
+		{"between the target and the line, exact need", pct(74), 1309 * gib, 1388 * gib, pct(74) - pct(73)},
+		// Non-cache bytes fill the disk: emptying the cache to its floor still
+		// leaves it over the line, so the cache is kept.
+		{"cache cannot reach the line", pct(90), 400 * gib, 1388 * gib, 0},
+		{"cache at its floor", pct(80), 347 * gib, 1388 * gib, 0},
+		{"no volume daemon", pct(80), 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := planVolumeYieldForStopSnaps(total, tc.used, tc.vol, tc.volMax); got != tc.want {
+				t.Fatalf("plan = %d MiB, want %d MiB", got>>20, tc.want>>20)
+			}
+		})
+	}
+}
+
+func TestSteadySweepKeepsTheControlPlaneLifetimeWhenTheVolumeCacheMakesRoom(t *testing.T) {
+	prev := dataRoot
+	dataRoot = t.TempDir()
+	defer func() { dataRoot = prev }()
+	asks := recordAsks(t, nil)
+	withDisk(t, 78, true)
+	calls := withVolumeYield(t, func() int64 {
+		withDisk(t, 73, true) // the eviction freed enough
+		return 400 << 30
+	})
+	evictSteadyStateStopSnaps()
+	if *calls != 1 {
+		t.Fatalf("volume cache asked to yield %d times, want 1", *calls)
+	}
+	if len(*asks) != 1 || !(*asks)[0].steady {
+		t.Fatalf("asks = %+v, want one steady ask: the volume cache made room", *asks)
+	}
+}
+
+func TestSteadySweepFallsBackWhenTheVolumeCacheCannotMakeRoom(t *testing.T) {
+	prev := dataRoot
+	dataRoot = t.TempDir()
+	defer func() { dataRoot = prev }()
+	asks := recordAsks(t, nil)
+	withDisk(t, 82, true)
+	calls := withVolumeYield(t, func() int64 { return 0 })
+	evictSteadyStateStopSnaps()
+	if *calls != 1 || len(*asks) != 1 || (*asks)[0].steady || (*asks)[0].olderThan != stopSnapLocalTTL {
+		t.Fatalf("yield calls %d, asks = %+v, want one NON-steady ask for the %s floor", *calls, *asks, stopSnapLocalTTL)
+	}
+}
+
+func TestSteadySweepLeavesTheVolumeCacheAloneUnderTheLine(t *testing.T) {
+	prev := dataRoot
+	dataRoot = t.TempDir()
+	defer func() { dataRoot = prev }()
+	recordAsks(t, nil)
+	withDisk(t, 74, true)
+	calls := withVolumeYield(t, func() int64 { return 1 << 30 })
+	evictSteadyStateStopSnaps()
+	if *calls != 0 {
+		t.Fatalf("volume cache asked to yield %d times under the line", *calls)
+	}
+}

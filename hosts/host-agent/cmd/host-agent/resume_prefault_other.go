@@ -21,5 +21,10 @@ func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (in
 	return 0, -1, "unsupported"
 }
 
+// warmStopSnapMemorySyncUntil is a no-op off Linux, like warmStopSnapMemorySync.
+func warmStopSnapMemorySyncUntil(sandboxID, snapDir string, budget time.Duration, cancel <-chan struct{}) (int64, float64, string) {
+	return 0, -1, "unsupported"
+}
+
 // stopSnapSyncWarmBudget mirrors the Linux knob so callers build everywhere.
 func stopSnapSyncWarmBudget() time.Duration { return 0 }

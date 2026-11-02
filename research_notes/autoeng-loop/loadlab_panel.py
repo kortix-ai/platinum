@@ -248,7 +248,7 @@ class _Mock:
                                       "p99_ms": {"exec": int(30 + 300 * cpu ** 3), "start": int(900 + 2500 * cpu ** 3), "create": int(1800 + 3000 * cpu ** 3)},
                                       "shed_s": {"429": round(max(0.0, 0.4 * intensity - 0.3), 2), "503": round(1.5 if hot else 0.0, 2)},
                                       "err_s": round(0.05 if hot and rng.random() < 0.2 else 0.0, 2)},
-                "host": hosts, "cp": {"loop_lag_ms": int(3 + 30 * cpu ** 4), "rss_mb": 600 + int(intensity * 40),
+                "host": hosts, "cp": {"health_ms": int(3 + 30 * cpu ** 4), "rss_mb": 600 + int(intensity * 40),
                                       "db_conns": 10 + int(8 * intensity), "req_s": round(sum(by.values()) * 1.3, 1)},
                 "victims": victims}
 
@@ -294,7 +294,7 @@ class _Mock:
                          "p50_ms": p50, "p99_ms": p99, "max_ms": {o: v * 2 for o, v in p99.items()},
                          "n": {o: 40 * len(pts) // 60 + 1 for o in p50}, "slow": slow},
                 "peaks": {"host_cpu": None if noh else max((h["cpu"] for h in hosts.values()), default=0),
-                          "cp_loop_lag_ms": max((p["cp"]["loop_lag_ms"] for p in pts), default=0),
+                          "cp_health_ms": max((p["cp"]["health_ms"] for p in pts), default=0),
                           "hosts": hosts, "window": "whole run"},
                 "host_access": not noh,
                 "host_note": "no host access: Dev hosts are not reachable from the bench CP (CP-side metrics only)" if noh else None,
@@ -771,7 +771,7 @@ function renderLive(){
       stat('Sandboxes left after cleanup',sum.leaked==null?'unavailable':esc(nLoss(sum.leaked)),'Recorded remaining sandbox count; unavailable is not a clean result.',sum.leaked==null||nLoss(sum.leaked)?ST.warn:'')+
       stat('Busiest host CPU',sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'unavailable'),'Observed whole-run peak, not an average; CPU alone does not identify a bottleneck.')+`</div></div></details>`;
     h+=`<details ${keep('measurement-evidence')}><summary>Measurement method · requests, retries, load and recovery</summary><div style="padding:16px">${BenchEvidence.render(sum.evidence,{detailed:true,workflowName:wfName,operationName:opName,generatorName:genName,checkName:ckText})}</div></details>`;}
-  h+=`<details ${keep('charts')}><summary>Telemetry timelines · traffic, latency and host pressure</summary><div class=charts><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div class=ch id=c_lag></div><div class=ch id=c_db></div><div class=ch id=c_net></div><div id=c_hosts></div></div></details>`;
+  h+=`<details ${keep('charts')}><summary>Telemetry timelines · traffic, latency and host pressure</summary><div class=charts><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div class=ch id=c_health></div><div class=ch id=c_db></div><div class=ch id=c_net></div><div id=c_hosts></div></div></details>`;
   if(sum&&sum.load&&(sum.load.n||sum.load.p99_ms)){const L=sum.load; const ops2=Object.keys(L.n||L.p99_ms||{}).sort((a,b)=>((L.n||{})[b]||0)-((L.n||{})[a]||0));
     const slow=L.slow||[]; const pk=(sum.peaks||{}); const ph=pk.hosts||{}; const pc=x=>x==null?'—':Math.round(100*x)+'%';
     h+=`<details ${keep('req')}><summary>Requests by kind <span class=sub>${ops2.length} kinds · successful ones only</span></summary><div class=scroll><table><thead><tr><th>Kind of request</th><th class=n>How many</th><th class=n title="half were faster">Typical</th><th class=n title="1 in 100 was slower">Slowest 1%</th><th class=n>Slowest</th></tr></thead><tbody>`+
@@ -779,7 +779,7 @@ function renderLive(){
       `<details ${keep('slow')}><summary>Requests that took 5 s or more <span class=sub>${slow.length?slow.length+' shown':'none'}</span></summary>`+
       (slow.length?`<div class=scroll><table><thead><tr><th>When</th><th>Kind</th><th>Answer</th><th class=n>Total wait</th><th class=n>Last try</th><th>Where the time went</th></tr></thead><tbody>`+slow.map(x=>`<tr><td class="sub mono">${fmtT(x.t)}</td><td>${esc(cap1(opName(x.op)))}</td><td>${esc(x.code)}</td><td class=n>${sec(x.ms)}</td><td class=n>${sec(x.attempt_ms)}</td>`+
         `<td>${x.client_wait?`<span class="g mid" title="wall time beyond the last attempt includes earlier attempts, retry waits and client overhead">earlier attempts / client waiting</span>`:`<span class="g bad" title="the recorded last attempt accounts for most of the wall time">slow last attempt</span>`}</td></tr>`).join('')+`</tbody></table></div>`:'<div class=empty style="padding:16px">No request took 5 s or more.</div>')+`</details>`+
-      `<details ${keep('peaks')}><summary>Busiest moments <span class=sub>${pk.window==='whole run'?'whole test':esc(pk.window||'')} · control plane delay peaked at ${esc(pk.cp_loop_lag_ms??'—')} ms</span></summary>`+
+      `<details ${keep('peaks')}><summary>Busiest moments <span class=sub>${pk.window==='whole run'?'whole test':esc(pk.window||'')} · /health round-trip peaked at ${esc(pk.cp_health_ms??'—')} ms</span></summary>`+
       (Object.keys(ph).length?`<div class=scroll><table><thead><tr><th>Host</th><th class=n>CPU</th><th class=n>Memory</th><th class=n title="time spent waiting for the disk">Disk wait</th><th class=n>Disk busy</th><th class=n>Sandboxes</th></tr></thead><tbody>`+Object.entries(ph).map(([hh,v])=>`<tr><td class=mono>${esc(hh)}</td><td class=n style="${(v.cpu||0)>=.9?'color:var(--bad)':''}">${pc(v.cpu)}</td><td class=n>${pc(v.mem_used)}</td><td class=n>${pc(v.iowait)}</td><td class=n>${pc(v.disk_busy)}</td><td class=n>${esc(v.vms??'—')}</td></tr>`).join('')+`</tbody></table></div>`:
         `<div class=empty style="padding:16px;${sum.host_access===false?'color:var(--warn)':''}">${esc(sum.host_access===false?(sum.host_note||'no host access on this target'):'No host numbers recorded.')}</div>`)+`</details>`;}
   h+=`<details ${keep('ev')}><summary>Recorded event log <span class=sub id=evn></span></summary><div class=ev id=evlog></div></details>`;
@@ -810,7 +810,7 @@ function renderLive(){
   if(noHost){const el=$('c_net'); if(el)el.innerHTML=`<div class=t><span>Network traffic</span><span class=sub>MB per second</span></div><div class=empty style="padding:24px 8px">Not measured: ${esc(hnote)}</div>`;}
   else if(hosts.length<=2) BenchCharts.draw($('c_net'),{title:'Network traffic',cap:'Data in (solid) and out (dashed) of each host.',unit:'MB per second',t0,t1,legend,series:hosts.flatMap((hh,i)=>[{name:hh+' in',color:PAL[i],pts:seriesOf(p=>p.host[hh].net_rx_mbs)},{name:hh+' out',color:PAL[i],dash:1,pts:seriesOf(p=>p.host[hh].net_tx_mbs)}])});
   else BenchCharts.draw($('c_net'),{title:'Network traffic',cap:'Data in (solid) and out (dashed), all hosts together.',unit:'MB per second · '+hosts.length+' hosts',t0,t1,legend,series:[{name:'in',color:PAL[0],pts:sumOf(hosts,p=>Object.fromEntries(Object.entries(p.host||{}).map(([k,v])=>[k,v.net_rx_mbs])))},{name:'out',color:PAL[0],dash:1,pts:sumOf(hosts,p=>Object.fromEntries(Object.entries(p.host||{}).map(([k,v])=>[k,v.net_tx_mbs])))}]});
-  BenchCharts.draw($('c_lag'),{title:'Event-loop delay',cap:'Recorded control plane event-loop scheduling delay in milliseconds; not end-to-end request latency or a correctness verdict.',unit:'ms',agg:'max',t0,t1,marks,markLabels:false,legend,series:[{name:'delay',color:PAL[0],pts:seriesOf(p=>p.cp.loop_lag_ms)}]});
+  BenchCharts.draw($('c_health'),{title:'Health round-trip',cap:'GET /health latency includes network, API and cached-or-live DB probe time; not event-loop delay.',unit:'ms',agg:'max',t0,t1,marks,markLabels:false,legend,series:[{name:'health',color:PAL[0],pts:seriesOf(p=>p.cp.health_ms)}]});
   BenchCharts.draw($('c_db'),{title:'Database connections',cap:'Connections the control plane holds open. Hitting its limit makes requests queue.',unit:'connections',t0,t1,legend,series:[{name:'in use',color:PAL[0],pts:seriesOf(p=>p.cp.db_conns)}]});
   renderBoard(t0,t1); renderEvents();});}
 function renderBoard(t0,t1){const sp=(RUN&&RUN.spec)||{}; const sum=RUN&&RUN.summary; const rows=[];
@@ -874,13 +874,13 @@ function renderHist(){if(RUNS===null){$('hist').innerHTML='<div class=empty>The 
   document.querySelectorAll('#hist tr.click').forEach(tr=>tr.onclick=ev=>{if(ev.target?.closest('button,input,a,details'))return; select(tr.getAttribute('data-r'));});
   document.querySelectorAll('#hist [data-cmp]').forEach(cb=>cb.onchange=()=>{const id=cb.getAttribute('data-cmp'); if(cb.checked){CMP.add(id); if(CMP.size>2)CMP.delete([...CMP][0]);} else CMP.delete(id); $('cmp').disabled=CMP.size!==2; renderHist();});
   $('cmp').disabled=CMP.size!==2;}
-const METRIC={achieved_ops_s:'Tracked API requests per second',shed_pct:'Tracked API refusals, %',err_pct:'Tracked API errors, %',host_cpu_peak:'Busiest host CPU',cp_loop_lag_ms_peak:'Control plane delay, highest (ms)',state_loss:'Reported state-loss signals',p99_ms:'Slowest 1% (ms)',p50_ms:'Typical (ms)',n:'Tracked requests'};
+const METRIC={achieved_ops_s:'Tracked API requests per second',shed_pct:'Tracked API refusals, %',err_pct:'Tracked API errors, %',host_cpu_peak:'Busiest host CPU',cp_health_ms_peak:'Health round-trip, highest (ms)',state_loss:'Reported state-loss signals',p99_ms:'Slowest 1% (ms)',p50_ms:'Typical (ms)',n:'Tracked requests'};
 async function compare(){const [a,b]=[...CMP]; $('cmpout').innerHTML='<div class=sub style="margin-top:12px">Comparing…</div>';
   try{const r=await api(`compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`); const A=r.a||{}, B=r.b||{}; const sa=A.summary||A, sb=B.summary||B;
    const la=(RUNS||[]).find(x=>x.id===a)||{}, lb=(RUNS||[]).find(x=>x.id===b)||{};
    const wf=[...new Set(Object.keys(sa.grades||{}).concat(Object.keys(sb.grades||{})))].sort();
    const d=r.delta||{}; const num=v=>typeof v==='number'?(v>0?'+':'')+(+v).toFixed(2):'—';
-   const val=(s,k)=>{const L=s.load||{}, P=s.peaks||{}; if(k in L)return L[k]; if(k==='host_cpu_peak')return P.host_cpu; if(k==='cp_loop_lag_ms_peak')return P.cp_loop_lag_ms; if(k==='state_loss')return s.state_loss==null?null:nLoss(s.state_loss); return null;};
+   const val=(s,k)=>{const L=s.load||{}, P=s.peaks||{}; if(k in L)return L[k]; if(k==='host_cpu_peak')return P.host_cpu; if(k==='cp_health_ms_peak')return P.cp_health_ms; if(k==='state_loss')return s.state_loss==null?null:nLoss(s.state_loss); return null;};
    const rows=[];
    wf.forEach(w=>{const ga=(sa.grades||{})[w], gb=(sb.grades||{})[w]; rows.push(`<tr><td>${esc(wfName(w))}${cid(w)}</td><td>${ga?gradeH(ga):'—'}</td><td>${gb?gradeH(gb):'—'}</td><td class=n>${ga===gb?'<span class=sub>same</span>':'<span style="color:var(--warn)">changed</span>'}</td></tr>`);});
    for(const [k,v] of Object.entries(d)){ if(k==='grades')continue;

@@ -297,6 +297,13 @@ func verifySparseCopy(ctx context.Context, src, dst *os.File, size int64) error 
 			if !bytes.Equal(left[:n], right[:n]) {
 				return fmt.Errorf("byte verification failed at offset %d", off)
 			}
+			// Both copies of this range are done with. A sandbox reflinks the
+			// template into its own inode and never reads this one's page cache,
+			// so keeping it only evicted what running and stopped sandboxes use:
+			// prod 2026-10-29, 15 compactions an hour on one host read 246 GiB.
+			// dst is synced (tmp.Sync before this), so its pages are clean.
+			dropReadCache(src, off, n)
+			dropReadCache(dst, off, n)
 			off += n
 		}
 		cursor = hole

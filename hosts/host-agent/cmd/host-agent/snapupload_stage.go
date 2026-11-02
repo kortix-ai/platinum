@@ -194,7 +194,7 @@ func stageSnapUnderFence(sandboxID, jailDir string, mu *sync.Mutex) (string, fun
 	if dataDiskInReserve() {
 		return "", nil, errors.New("snap-upload staging deferred: data disk inside its reserve")
 	}
-	if err := os.MkdirAll(staging, 0o755); err != nil {
+	if err := os.MkdirAll(staging, chPerVMPrivateDirPerm()); err != nil {
 		return "", nil, fmt.Errorf("mkdir staging: %w", err)
 	}
 	// cloneGate rather than a gate of its own: this is the same O(extents) rootfs

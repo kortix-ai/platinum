@@ -18,10 +18,15 @@ Everything else is in the code; read this when you're paged or planning a change
 - A user who requested 8 GiB gets 8 GiB they can actually fault into shmem.
 - A user who requested 4 vCPU may get 4/20 of a core under worst-case contention.
 
-But we *effectively* overcommit RAM via KSM + MAP_PRIVATE (5-10× sharing in vivo;
-live h2: 8 GiB declared / 2 GiB PSS = 4× per kortix clone). That's a host-side
-saving, not a per-tenant guarantee — we don't bill against it, the user doesn't
-see it. See `research/spawn-flow.md` §4.
+There is **no RAM sharing between sandboxes**. Guest RAM is a per-VM `shared=on`
+memfd (required for snapshot/restore) and is never marked mergeable — Cloud
+Hypervisor v52 rejects `mergeable` with `shared=on` (`main.go` launch flags,
+`snapshot_config.go`) — so the host's KSM (`ksm.go`) merges none of it. The
+KSM + MAP_PRIVATE sharing measured in `research/spawn-flow.md` §4 predates that
+and no longer applies. What a host does save is untouched RAM: a guest holds only
+the pages it has touched (cold guests measured 16.7% resident, restored guests
+100.1% — see `overcommit.ram_alloc_ratio` in `apps/api/src/config.ts`). That's a
+host-side saving, not a per-tenant guarantee.
 
 **Disk overcommit is silent.** Sparse + reflink → typical effective ratio 2-10×.
 A guardrail (refuse spawns when `df` says physical free < 15%) isn't shipped;
@@ -429,6 +434,8 @@ which lanes are braked.
 
 **S3 backup an org's data:** `POST /v1/sandboxes/:id/backup` per sandbox; set `backup_interval_min` for continuous.
 
+**Absorbed work per org (never billed):** `GET /v1/admin/billing/internal-costs?days=7[&org_id=<org>][&limit=200]` lists, heaviest first, what Platinum does for an org and bills nobody for: every finished host command by op and outcome (`volume.gateway.subimage` derivations, `volume.gateway.merge`, node-share replica ops, `sandbox.create` boots that failed, and their `retries`), plus the volume block sweep (`vol_gc`, `units` = objects listed). `run_secs` is picked-to-finished time. The billing loop rolls `host_commands` into `org_internal_costs` every 10 minutes (`internalCosts.ts`, cursor `internal_costs.host_commands` in `region_state`); the first run backfills the 7 days `host_commands` keeps, one day per pass. A derivation re-enqueued every 45 s for 5 h (2026-11-01) reads as ~400 `volume.gateway.subimage` events on one org.
+
 **Pause the warm pool (e.g. during maintenance):** edit `POOL_CONFIGS` in `apps/api/src/warmPool.ts` (set `size: 0`) + restart CP.
 
 ---
@@ -636,6 +643,43 @@ Watch for:
   exactly that many secrets.
 - Deleted secrets are excluded, and rows the delete path erased (kid `ERASED`)
   are never rewrapped — there is no plaintext left to carry forward.
+
+---
+
+## 6c. Residential proxy traffic (IPRoyal)
+
+A residential sandbox (`network.residential_proxy`, `docs/networking.md`) exits
+through IPRoyal with this deployment's credential. That credential is an IPRoyal
+**sub-user**, one per environment (`IPROYAL_PROXY_USERNAME` /
+`IPROYAL_PROXY_PASSWORD`, dotenvx in `apps/api/.env.<env>`). A sub-user with no
+traffic left answers `407`, and every residential connection fails closed.
+
+Traffic is bought on demand and moved where it is used:
+
+1. **IPRoyal buys.** Dashboard → Residential → Automatic top-up is on, paid by
+   card: when the account pool reaches the threshold it buys 10 GB. There is no
+   API for this setting.
+2. **Platinum moves.** Every 5 minutes the global leader tops this
+   environment's sub-user up to `residential.keep_gb` (default 2) from the pool,
+   with `IPROYAL_API_TOKEN` (`residentialRefill.ts`). Moving traffic spends
+   nothing.
+3. **The cap.** Once the account's orders this UTC month (every environment
+   together) reach `residential.monthly_cap_gb` (default 100), the leader stops
+   moving traffic. The most a month can spend is the cap plus one top-up.
+
+Pages (`alertKey`), once per condition until it clears:
+
+| `alertKey` | Meaning | Action |
+|---|---|---|
+| `residential.pool_empty` | The pool is empty and the sub-user is below `keep_gb` | Check the auto top-up switch and its card in the IPRoyal dashboard |
+| `residential.capped` | The month's orders reached `monthly_cap_gb` | Raise the cap: `PUT /internal/admin/config/residential.monthly_cap_gb {"value":200}`, or wait for the month |
+| `residential.failing` | Three passes in a row failed (token revoked, API down) | `journalctl -u platinum-control-plane \| grep residential-refill` |
+
+```bash
+# The pool and every sub-user, read-only:
+curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" https://resi-api.iproyal.com/v1/me
+curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" "https://resi-api.iproyal.com/v1/residential-subusers?per_page=50"
+```
 
 ---
 
