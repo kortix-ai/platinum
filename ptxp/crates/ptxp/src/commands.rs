@@ -1125,6 +1125,9 @@ async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Re
     for w in computer_warnings(&list, primary) {
         ptxp_ui::warn(&w);
     }
+    if let Some(w) = primary.and_then(|p| box_build_lag(&p.name, crate::setup::recorded_box_build(&p.name).as_ref(), &ptxp_api::build::Build::this())) {
+        ptxp_ui::warn(&w);
+    }
     if !g.quiet {
         let mut lines = Vec::new();
         if let Some(d) = primary.and_then(|p| p.root_disk.as_ref()?.size_line()) {
@@ -1146,6 +1149,16 @@ async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Re
         }
     }
     Ok(0)
+}
+
+/// The box runs an older ptxp than this computer: a warning (the link
+/// brings it current; without the link nothing does).
+pub(crate) fn box_build_lag(name: &str, theirs: Option<&ptxp_api::build::Build>, ours: &ptxp_api::build::Build) -> Option<String> {
+    let t = theirs?;
+    ours.newer_than(t).then(|| {
+        let how = if ptxp_link::daemon::running(name) { "the link is bringing it current" } else { "ptxp link brings it current" };
+        format!("{} runs ptxp {}, older than this computer's {}: {how}", ptxp_api::primary::label(name), t.label(), ours.label())
+    })
 }
 
 /// A machine as JSON, with its role ([`ptxp_api::primary::Role`]).
@@ -2299,6 +2312,17 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         });
         // Demand-driven scaling: the loop (one daemon holds it) and the box's scale requests.
         crate::autopilot::install(&c, &b.name);
+        // The box's own ptxp kept current: each time the link is prepared on
+        // it (this daemon's start: a new build here re-execs it; every box
+        // start), and when a newer release appears.
+        {
+            let uc = c.clone();
+            ptxp_link::daemon::set_on_prepared(std::sync::Arc::new(move |b| {
+                let uc = uc.clone();
+                tokio::spawn(async move { crate::setup::ensure_and_record(&uc, &b).await });
+            }));
+            tokio::spawn(crate::setup::keep_box_current(c.clone(), b.name.clone()));
+        }
         ptxp_link::daemon::run(&c, b).await?;
         return Ok(0);
     }
@@ -3091,6 +3115,16 @@ async fn bench(g: &Global, a: BenchArgs) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_warns_when_the_box_runs_an_older_ptxp() {
+        let b = |v: &str| ptxp_api::build::Build::parse_version_line(&format!("ptxp {v}")).unwrap();
+        let w = box_build_lag("main2", Some(&b("0.1.0")), &b("0.2.4179")).expect("main2's 2026-10-27 build lags");
+        assert!(w.contains("0.1.0") && w.contains("0.2.4179"), "{w}");
+        assert_eq!(box_build_lag("main2", Some(&b("0.2.4179")), &b("0.2.4179")), None);
+        assert_eq!(box_build_lag("main2", Some(&b("0.2.4200")), &b("0.2.4179")), None, "a newer box is not behind");
+        assert_eq!(box_build_lag("main2", None, &b("0.2.4179")), None, "not known yet: nothing said");
+    }
 
     #[test]
     fn sessions_parse_and_reopen() {
