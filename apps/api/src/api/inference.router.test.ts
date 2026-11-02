@@ -293,3 +293,24 @@ test('the vendor-trace check masks only our own id shape', () => {
   expect(callerVisible('{"id":"chatcmpl-zen-upstream-id"}')).toMatch(VENDOR_TRACE);
   expect(callerVisible('{"id":"chatcmpl-01m61q00eabzen360ega3khvhaX"}')).toMatch(VENDOR_TRACE);
 });
+
+test('a messages array with a null entry or a null content part is a 400 before any upstream, and is recorded uncharged', async () => {
+  const bad: unknown[] = [
+    [null],
+    [{ role: 'user', content: 'hi' }, null],
+    ['text'],
+    'nope',
+    [{ role: 'user', content: [{ type: 'text', text: 'a' }, null] }],
+  ];
+  for (const messages of bad) {
+    const res = await chat({ model: 'glm-5.3-flash', messages });
+    expect(res.status).toBe(400);
+    const j = await res.json() as any;
+    expect(j.error.type).toBe('invalid_request_error');
+    expect(j.error.code).toBe('invalid_messages');
+  }
+  expect(hits.length).toBe(0);
+  const ok = await chat({ model: 'glm-5.3-flash', messages: [{ role: 'user', content: [{ type: 'text', text: 'a' }] }] });
+  expect(ok.status).toBe(200);
+  expect(hits.length).toBe(1);
+});

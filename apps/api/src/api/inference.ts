@@ -577,6 +577,24 @@ export type Phases = {
 };
 const round1 = (n: number) => Math.round(n * 10) / 10;
 
+const isObject = (v: unknown) => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Why `messages` is not a well-formed chat history, or null. Entries are never dropped: the caller fixes the request. */
+export function malformedMessages(messages: unknown): string | null {
+  if (messages === undefined) return null;
+  if (!Array.isArray(messages)) return "'messages' must be an array of message objects";
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (!isObject(m)) return `'messages[${i}]' must be an object`;
+    if (Array.isArray(m.content)) {
+      for (let j = 0; j < m.content.length; j++) {
+        if (!isObject(m.content[j])) return `'messages[${i}].content[${j}]' must be an object`;
+      }
+    }
+  }
+  return null;
+}
+
 async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Record<string, any>,
   phases: Phases = {}): Promise<Response> {
   const t0 = Date.now();
@@ -612,6 +630,12 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
       estimated: Boolean(s?.estimated), chargeMicros: s?.chargeMicros ?? 0, upstreamCostMicros: s?.upstreamCostMicros ?? 0,
     });
   };
+
+  const malformed = malformedMessages(body.messages);
+  if (malformed) {
+    record('request_error', 400, { errorClass: 'invalid_request' });
+    return c.json({ error: { message: malformed, type: 'invalid_request_error', code: 'invalid_messages' } }, 400);
+  }
 
   const requests = routeOrder(model, session).map((step) => upstreamRequest(step, payload, session, today))
     .filter((r): r is UpstreamRequest => r !== null);
