@@ -268,6 +268,14 @@ export async function recordSubimage(volumeId: string, commitId: string, subPath
  * does not exist yet and waiting up to `waitMs`. Null on timeout — the build
  * keeps running and the next call finds it. A build that fails with
  * sub_path_too_large raises that error.
+ *
+ * `follow` (a caller that wants the folder at head, and `commit` was head
+ * when it looked): an image of the folder at any later head serves too, and
+ * the derivation is coalesced. While another derivation of the same folder
+ * is in flight none is enqueued; once it lands, the next one is for the head
+ * as it is then (and is derived from the one that landed, as a delta). A
+ * head that moves every few seconds then costs one derivation at a time per
+ * folder, never one per head move that each chase a head already gone.
  */
 export async function ensureSubimage(
   vol: VolumeRecord, commit: CommitRecord, subPath: string, waitMs: number,
@@ -276,7 +284,7 @@ export async function ensureSubimage(
    * this many seconds answers with its failure instead of starting another
    * (an optional mount's prepare and retries: mountHolds.ts DERIVE_RETRY_S).
    */
-  opts: { reuseFailureS?: number } = {},
+  opts: { reuseFailureS?: number; follow?: boolean } = {},
 ): Promise<CommitRef | null> {
   const hit = await subimageOf(vol.id, commit.id, subPath);
   if (hit) {
@@ -286,6 +294,10 @@ export async function ensureSubimage(
     )).catch(() => {});
     return hit;
   }
+  const follow = opts.follow === true && commit.seq != null;
+  const later = async () => (follow ? (await subimageInRange(vol.id, subPath, Number(commit.seq), null))?.ref ?? null : null);
+  const early = await later();
+  if (early) return early;
   const { ensureGateway } = await import('./gateway');
   const { enqueueHostCommand } = await import('../hostCommandPolicy');
   const { wakeHost } = await import('../commandWake');
@@ -294,16 +306,18 @@ export async function ensureSubimage(
   // once after a new head (and each host retries while it is derived), and a
   // look-then-enqueue without the lock let two callers both enqueue. The two
   // builds then wrote different bytes to the same sub/ key, and a host that
-  // read the first one's sha got the second one's index.bin.
-  const lockKey = `vol-subimage:${vol.id}:${commit.id}:${subPath}`;
-  const { cmdId, enqueued } = await db.transaction(async (tx) => {
+  // read the first one's sha got the second one's index.bin. Locked per
+  // folder, not per commit: a follower decides on what is in flight for the
+  // whole folder.
+  const lockKey = `vol-subimage:${vol.id}:${subPath}`;
+  const start = (target: CommitRecord) => db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
     const existing = await tx.execute(sql`
       SELECT id, status, result, error_message, payload->>'maxBytes' AS max_bytes,
              created_at > now() - make_interval(secs => ${Math.max(0, opts.reuseFailureS ?? 0)}) AS recent
         FROM host_commands
        WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id}
-         AND payload->'commit'->>'commitId' = ${commit.id} AND payload->>'subPath' = ${subPath}
+         AND payload->'commit'->>'commitId' = ${target.id} AND payload->>'subPath' = ${subPath}
          AND created_at > now() - interval '1 hour'
        ORDER BY created_at DESC LIMIT 1
     `) as any[];
@@ -314,17 +328,40 @@ export async function ensureSubimage(
     if (opts.reuseFailureS && existing[0]?.status === 'failed' && existing[0].recent === true) {
       throw deriveFailed(existing[0].error_message);
     }
-    const from = await subimageReuseSource(tx, vol.id, commit, subPath);
+    if (follow) {
+      const busy = await tx.execute(sql`
+        SELECT 1 FROM host_commands
+         WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id} AND payload->>'subPath' = ${subPath}
+           AND status IN ('pending', 'in_progress')
+           AND created_at > now() - make_interval(secs => ${SUBIMAGE_IN_FLIGHT_S})
+         LIMIT 1
+      `) as any[];
+      if (busy.length) return { cmdId: null as string | null, enqueued: false };
+    }
+    const from = await subimageReuseSource(tx, vol.id, target, subPath);
     const id = await enqueueHostCommand({
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.subimage',
-      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(commit), subPath, maxBytes: subPathMaxBytes(vol), ...(from ? { from } : {}) },
+      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(target), subPath, maxBytes: subPathMaxBytes(vol), ...(from ? { from } : {}) },
     }, tx);
-    return { cmdId: id, enqueued: true };
+    subimageDerives.enqueued++;
+    return { cmdId: id as string | null, enqueued: true };
   });
+  let { cmdId, enqueued } = await start(commit);
   if (enqueued) wakeHost(gw.id);
+  if (!cmdId) subimageDerives.coalesced++;
   return waitUntil(subimageKey(vol.id), waitMs, async () => {
-    const got = await subimageOf(vol.id, commit.id, subPath);
+    const got = await subimageOf(vol.id, commit.id, subPath) ?? await later();
     if (got) return got;
+    if (!cmdId) {
+      // Coalesced behind another derivation of the folder. Once it is done
+      // this one starts, for the head as it is now.
+      const [v] = await db.select({ head: volumes.headCommitId }).from(volumes).where(eq(volumes.id, vol.id)).limit(1);
+      const now = v?.head && v.head !== commit.id ? await commitById(v.head) : null;
+      const target = now && now.seq != null && Number(now.seq) > Number(commit.seq) ? now : commit;
+      ({ cmdId, enqueued } = await start(target));
+      if (enqueued) wakeHost(gw.id);
+      return null;
+    }
     const [cmd] = await db.execute(sql`SELECT status, result, error_message, payload->>'maxBytes' AS max_bytes FROM host_commands WHERE id = ${cmdId}`) as any[];
     if (cmd?.status === 'failed') {
       if (subimageTooLarge(cmd, subPathMaxBytes(vol))) {
@@ -334,6 +371,38 @@ export async function ensureSubimage(
     }
     return null;
   });
+}
+
+/**
+ * How long an unfinished derivation counts as in flight for coalescing: past
+ * it (a host that never answers) a follower enqueues its own. The slowest
+ * full builds took about 4 minutes.
+ */
+export const SUBIMAGE_IN_FLIGHT_S = 300;
+
+/** Derivations enqueued, and head reads that waited on one in flight instead (the /metrics scrape). */
+export const subimageDerives = { enqueued: 0, coalesced: 0 };
+
+/**
+ * The newest derived image of `subPath` at a head commit with
+ * minSeq <= seq < beforeSeq (no upper bound when null), still retained, or
+ * null. Marked used.
+ */
+export async function subimageInRange(volumeId: string, subPath: string, minSeq: number, beforeSeq: number | null): Promise<{ ref: CommitRef; seq: number } | null> {
+  const below = beforeSeq == null ? sql.empty() : sql`AND c.seq < ${beforeSeq}`;
+  const [row] = await db.execute(sql`
+    SELECT si.commit_id, si.image_sha, si.index_sha, si.size_bytes, c.seq
+      FROM volume_subimages si JOIN volume_commits c ON c.id = si.commit_id
+     WHERE si.volume_id = ${volumeId} AND si.sub_path = ${subPath}
+       AND c.volume_id = ${volumeId} AND c.on_head AND c.seq >= ${minSeq} ${below}
+       AND c.expired_at IS NULL AND c.purged_at IS NULL
+     ORDER BY c.seq DESC LIMIT 1
+  `) as Array<{ commit_id: string; image_sha: string; index_sha: string; size_bytes: number | string; seq: number | string }>;
+  if (!row) return null;
+  void db.update(volumeSubimages).set({ lastUsedAt: new Date() }).where(and(
+    eq(volumeSubimages.volumeId, volumeId), eq(volumeSubimages.commitId, row.commit_id), eq(volumeSubimages.subPath, subPath),
+  )).catch(() => {});
+  return { ref: { commitId: row.commit_id, imageSha: row.image_sha, indexSha: row.index_sha, sizeBytes: Number(row.size_bytes), subPath }, seq: Number(row.seq) };
 }
 
 /** A derivation that failed. 503 'unavailable' for a required mount, as before; held sub_path_derive_failed for an optional one. */
@@ -772,6 +841,59 @@ export async function newestEarlierSubimage(volumeId: string, subPath: string, b
   )).catch(() => {});
   return { commitId: row.commit_id, imageSha: row.image_sha, indexSha: row.index_sha, sizeBytes: Number(row.size_bytes), subPath };
 }
+
+/**
+ * The sub_path image a drive sync applies to a mount that shows `from` (the
+ * commit its last image is: its own side commit, or the head it last caught
+ * up to). Never a wait on a derivation past vol.subimage_settle_ms:
+ *
+ *  - the head's image, or a later head's, when it is there;
+ *  - else the newest image of the folder already derived at an earlier head
+ *    that contains `from` (at or after the head that took the mount's
+ *    commit, or that head itself). The mount catches up to it, every file
+ *    whole from that one head, and the head's own image is a later sync:
+ *    its derivation landing sends one (hostApi.ts, scheduleFolderSync);
+ *  - else null: nothing newer than the mount to apply yet. The derivation
+ *    landing sends the sync, so the host does not retry on its own.
+ *
+ * An image before `from` is never served: diffed against the mount's own
+ * newer files it would read as removing them.
+ *
+ * It replaces a 503 "still being derived" the host retried for 15 s and
+ * then deferred, sync after sync, while every head move started another
+ * full derivation: prod 2026-11-03, sub_path mounts behind for 8-83 minutes.
+ */
+export async function syncSubimage(vol: VolumeRecord, head: CommitRecord, subPath: string, from: string, waitMs: number):
+  Promise<{ ref: CommitRef; seq: number | null; behind: boolean } | null> {
+  const settle = Math.max(0, Math.min(waitMs, cfgNumber(K.VOL_SUBIMAGE_SETTLE_MS)));
+  try {
+    const got = await ensureSubimage(vol, head, subPath, settle, { follow: true });
+    if (got) {
+      const seq = got.commitId === head.id ? head.seq : (await commitById(got.commitId))?.seq;
+      return { ref: got, seq: seq == null ? null : Number(seq), behind: false };
+    }
+  } catch (e) {
+    // A failed derivation is one that did not finish: the earlier image
+    // serves meanwhile, and the next read asks again.
+    if (!(e instanceof VolConflict && e.status === 503)) throw e;
+  }
+  if (head.seq == null) return null;
+  const [f] = await db.execute(sql`
+    SELECT c.seq, c.on_head,
+           (SELECT r.seq FROM volume_merge_jobs j JOIN volume_commits r ON r.id = j.result_commit_id
+             WHERE j.side_commit_id = c.id AND j.state = 'done' AND r.on_head) AS merged_seq
+      FROM volume_commits c WHERE c.id = ${from} AND c.volume_id = ${vol.id}
+  `) as Array<{ seq: number | string | null; on_head: boolean; merged_seq: number | string | null }>;
+  const floor = f ? (f.on_head && f.seq != null ? f.seq : f.merged_seq) : null;
+  if (floor == null) return null;
+  const older = await subimageInRange(vol.id, subPath, Number(floor), Number(head.seq));
+  if (!older || older.ref.commitId === from) return null;
+  syncSubimageServed.behind++;
+  return { ...older, behind: true };
+}
+
+/** Syncs that caught a mount up to an earlier head's image while the head's was derived (the /metrics scrape). */
+export const syncSubimageServed = { behind: 0 };
 
 /**
  * A read-only mount at a tag or commit. Nothing writes through it, so there is

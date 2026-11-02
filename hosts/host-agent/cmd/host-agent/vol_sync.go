@@ -203,6 +203,11 @@ func volSyncDeferred(err error) (deferred string, again bool) {
 		// shows next. A mount that is still live afterwards (a refused
 		// detach) is behind, so this host tries again itself.
 		return "yielded", true
+	case errors.Is(err, errVolHeadDerivingQueued):
+		// Nothing newer than the mount to apply until the head's sub_path
+		// image is derived, and the CP sends a sync once it is (and the
+		// minute reconcile backs that up): no retry of this host's own.
+		return "deriving", false
 	case errors.Is(err, errVolHeadDeriving):
 		// The CP was still deriving the sub_path image of head past the head
 		// read's own wait. Head will not move for it, so the host tries again
@@ -622,11 +627,14 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if try == volSyncSettleTries {
 			wait = volSyncHeldWait
 		}
-		hr, err = (volCP{}).AwaitSettledHead(wctx, mountID, wait)
+		// From M: a sub_path mount's head read is answered at once, with an
+		// earlier head's image of the folder that contains M or with
+		// nothing newer yet, never held while the head's image is derived.
+		hr, err = (volCP{}).AwaitSettledHead(wctx, mountID, m.CommitID, wait)
 		if yielded() {
 			return nil, errVolSyncYielded
 		}
-		if err == nil && hr.Head.ImageSha == "" {
+		if err == nil && hr.Head.ImageSha == "" && !hr.Deriving {
 			err = errors.New("no head image")
 		}
 		if serr := volSyncStalled(err); serr != nil {
@@ -636,6 +644,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, fmt.Errorf("sync: head: %w", err)
 		}
 		if !hr.Unsettled {
+			if hr.Deriving {
+				return nil, errVolHeadDerivingQueued
+			}
 			break
 		}
 		if try == volSyncSettleTries {
@@ -643,7 +654,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, errVolSyncUnsettled
 		}
 		unhold()
-		if _, err := (volCP{}).AwaitSettledHead(wctx, mountID, 20*time.Second); err != nil {
+		if _, err := (volCP{}).AwaitSettledHead(wctx, mountID, m.CommitID, 20*time.Second); err != nil {
 			if yielded() {
 				return nil, errVolSyncYielded
 			}
@@ -668,6 +679,13 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	defer sh.release()
 	h := hr.Head
 	out := map[string]any{"mountedCommitId": h.CommitID, "applied": 0, "conflicts": 0}
+	if hr.Behind {
+		// The head's own image is still being derived: this sync catches the
+		// mount up to an earlier head's, and the control plane sends the next
+		// one once the head's is there.
+		out["headCommitId"] = hr.HeadCommitID
+		log.Printf("[host-agent] %s: volume.sync %s: head %s is still being derived; syncing to %s meanwhile", sandboxID, mountID, hr.HeadCommitID, h.CommitID)
+	}
 	if h.CommitID == m.CommitID || h.IndexSha == m.IndexSha {
 		return out, nil
 	}
@@ -1270,17 +1288,26 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	} else {
 		mi = cur
 	}
-	hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
-	if err == nil && hr.Head.ImageSha == "" {
+	shown := mi.Mounted
+	if shown.ImageSha == "" {
+		shown = mi.BaseRef
+	}
+	// A view with no catch-up part way names what it shows (volSync's M):
+	// its head read is never held while the folder's image is derived.
+	from := ""
+	if len(mi.Toward) == 0 {
+		from = shown.CommitID
+	}
+	hr, err := (volCP{}).AwaitHeadFrom(ctx, mountID, from, 0)
+	if err == nil && hr.Deriving {
+		err = errVolHeadDerivingQueued
+	} else if err == nil && hr.Head.ImageSha == "" {
 		err = errors.New("no head image")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("sync: head: %w", err)
 	}
-	h, shown := hr.Head, mi.Mounted
-	if shown.ImageSha == "" {
-		shown = mi.BaseRef
-	}
+	h := hr.Head
 	steps.mark("head")
 	report := func() {
 		volReport(sandboxID, mountID, vold.MountReport{State: "mounted", Generation: mi.Generation, MountedCommitID: shown.CommitID,
