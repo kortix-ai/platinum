@@ -8,6 +8,7 @@ package vold
 // sequential-readahead heuristic sees.
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -20,11 +21,12 @@ import (
 
 // ext4 on-disk constants (fs/ext4/ext4.h).
 const (
-	ext4Magic          = 0xEF53
-	ext4Incompat64Bit  = 0x80
-	ext4IncompatMetaBG = 0x10
-	ext4BGInodeUninit  = 0x1
-	ext4MaxMetaBlocks  = 1 << 16 // 64 GiB of metadata blocks: never in practice
+	ext4Magic           = 0xEF53
+	ext4Incompat64Bit   = 0x80
+	ext4IncompatMetaBG  = 0x10
+	ext4IncompatRecover = 0x4
+	ext4BGInodeUninit   = 0x1
+	ext4MaxMetaBlocks   = 1 << 16 // 64 GiB of metadata blocks: never in practice
 	// The image is written by the guest, so the geometry is untrusted: a
 	// filesystem with more groups or a larger descriptor table than these
 	// (16 TiB of 4 KiB blocks has 131072 groups, 8 MiB of descriptors) is
@@ -388,7 +390,9 @@ func isJbd2Super(b []byte) bool {
 // journalLogsOnlySuper reports whether units (unit index to its 4 KiB
 // contents; never unit 0, the primary superblock's home) are all journal
 // bookkeeping of an ext4 that changed no file: its journal superblock and
-// jbd2 transactions that log nothing but filesystem block 0, the superblock.
+// jbd2 transactions that log nothing but filesystem block 0, the superblock,
+// each copy of which differs from ref (the committed block 0) in bookkeeping
+// fields alone (ext4SuperBookkeepingOnly).
 //
 // That is what a mount leaves: the first open of a file after it records the
 // mount point in the superblock (ext4_sample_last_mounted) through the
@@ -404,7 +408,7 @@ func isJbd2Super(b []byte) bool {
 // descriptor gives, and each commit must close a transaction one of the
 // descriptors opened. A journal without v3 checksums, a journal that wraps
 // within a transaction, or anything left over reads as a real change.
-func journalLogsOnlySuper(units map[int64][]byte) bool {
+func journalLogsOnlySuper(units map[int64][]byte, ref []byte) bool {
 	jsb := int64(-1)
 	descs, commits, rest := map[int64][]byte{}, map[int64][]byte{}, map[int64][]byte{}
 	for u, b := range units {
@@ -483,7 +487,7 @@ func journalLogsOnlySuper(units map[int64][]byte) bool {
 				return false
 			}
 			if p, ok := rest[data]; ok {
-				if jbd2Csum(tagSeed, p) != be32(b, off+12) {
+				if jbd2Csum(tagSeed, p) != be32(b, off+12) || !ext4SuperBookkeepingOnly(ref, p) {
 					return false
 				}
 				delete(rest, data)
@@ -501,4 +505,41 @@ func journalLogsOnlySuper(units map[int64][]byte) bool {
 		}
 	}
 	return len(rest) == 0
+}
+
+// ext4SuperBookkeeping are the superblock fields (offset, length; struct
+// ext4_super_block) a mount, a freeze, a thaw or an unmount rewrites with no
+// file changing: free counts, mount and write times, the mount count, the
+// last-mounted path, the lifetime write count and the checksum over them.
+// Every other field, the state, the error count and records, the features,
+// the orphan list and the label among them, is a change of the filesystem.
+var ext4SuperBookkeeping = [][2]int{
+	{0x0C, 4},  // s_free_blocks_count_lo
+	{0x10, 4},  // s_free_inodes_count
+	{0x2C, 4},  // s_mtime
+	{0x30, 4},  // s_wtime
+	{0x34, 2},  // s_mnt_count
+	{0x88, 64}, // s_last_mounted
+	{0x158, 4}, // s_free_blocks_count_hi
+	{0x178, 8}, // s_kbytes_written
+	{0x274, 2}, // s_wtime_hi, s_mtime_hi
+	{0x3FC, 4}, // s_checksum
+}
+
+// ext4SuperBookkeepingOnly reports whether cur, a 4 KiB block 0, is ref
+// with only bookkeeping fields of its superblock (at 1024) changed.
+func ext4SuperBookkeepingOnly(ref, cur []byte) bool {
+	if len(ref) != UnitSize || len(cur) != UnitSize {
+		return false
+	}
+	a, b := bytes.Clone(ref), bytes.Clone(cur)
+	for _, f := range ext4SuperBookkeeping {
+		clear(a[1024+f[0] : 1024+f[0]+f[1]])
+		clear(b[1024+f[0] : 1024+f[0]+f[1]])
+	}
+	// INCOMPAT_RECOVER: set by every mount of a journaled ext4, cleared by
+	// a freeze or an unmount.
+	a[1024+0x60] &^= ext4IncompatRecover
+	b[1024+0x60] &^= ext4IncompatRecover
+	return bytes.Equal(a, b)
 }

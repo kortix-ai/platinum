@@ -93,7 +93,7 @@ func (m *Mount) unsavedSince(v *stView) time.Time {
 	// The active epoch's thaw noise (the superblock unit every commit's thaw
 	// rewrites) is not a write anybody would miss: an idle box keeps it for
 	// good, and counting it read as hours unsaved (Development, 2026-10-28).
-	if ls.active != nil && !onlyThawNoise(ls.active) {
+	if ls.active != nil && !m.onlyThawNoise() {
 		consider(ls.active)
 	}
 	for _, e := range ls.frozen {

@@ -3598,7 +3598,7 @@ func (m *Mount) loop() {
 		activeDirty := ls.active != nil && !ls.active.bm.empty()
 		// A thaw rewrites the superblock, so every commit leaves that unit
 		// behind in the new epoch. Only more than that is worth a commit.
-		realDirty := activeDirty && !onlyThawNoise(ls.active)
+		realDirty := activeDirty && !m.onlyThawNoise()
 		if !realDirty {
 			dirtySince = time.Time{}
 		} else if dirtySince.IsZero() {
@@ -4008,18 +4008,32 @@ func (o CommitOpts) syncsGuest() bool {
 // noise set, a lone superblock write (a freeze or thaw) does not count.
 func (m *Mount) activeClean(noise bool) bool {
 	a := m.ls.Load().active
-	return a == nil || a.bm.empty() || (noise && onlyThawNoise(a))
+	return a == nil || a.bm.empty() || (noise && m.onlyThawNoise())
 }
 
-// onlyThawNoise reports whether an epoch holds nothing but the bookkeeping
-// ext4 writes with no file changing: the superblock (unit 0), rewritten by
-// every freeze, thaw, mount and unmount, the journal superblock, and the
-// journal transactions that log only the superblock, which a writable mount
-// makes the first time anything opens a file on it (journalLogsOnlySuper).
-// Committing that alone would make a commit out of every mount and every
-// thaw, and a detach that commits nothing would wait for it. The epoch is
-// kept, not dropped: the next real write commits it along with that write.
-func onlyThawNoise(e *epoch) bool {
+// onlyThawNoise reports whether the active epoch holds nothing but the
+// bookkeeping ext4 writes with no file changing: the superblock (unit 0),
+// rewritten by every freeze, thaw, mount and unmount, the journal
+// superblock, and the journal transactions that log only the superblock,
+// which a writable mount makes the first time anything opens a file on it
+// (journalLogsOnlySuper). Committing that alone would make a commit out of
+// every mount and every thaw, and a detach that commits nothing would wait
+// for it.
+//
+// A superblock, written in place or logged, counts only while it differs
+// from the committed one in bookkeeping fields alone (ext4SuperBookkeeping):
+// an error the guest's ext4 recorded, a feature or a label is a change.
+//
+// Such an epoch stays in the overlay while the mount is open, and the next
+// real write commits it with that write. A close of a mount holding nothing
+// else drops it: it changed nothing.
+func (m *Mount) onlyThawNoise() bool {
+	ls := m.acquire()
+	defer m.release(ls)
+	e := ls.active
+	if e == nil {
+		return false
+	}
 	n := e.bm.setUnits.Load()
 	if n == 0 || n > bookkeepingMaxUnits {
 		return false
@@ -4028,7 +4042,7 @@ func onlyThawNoise(e *epoch) bool {
 	for _, blk := range e.bm.dirtyBlocks() {
 		for u := blk * unitsPerBlock; u < (blk+1)*unitsPerBlock; u++ {
 			switch st := e.bm.state(u); {
-			case st == unitNone || u == 0:
+			case st == unitNone:
 			case st != unitWritten:
 				return false
 			default:
@@ -4040,7 +4054,45 @@ func onlyThawNoise(e *epoch) bool {
 			}
 		}
 	}
-	return journalLogsOnlySuper(units)
+	ref, err := m.committedSuper(ls)
+	if err != nil {
+		return false
+	}
+	if sb, ok := units[0]; ok {
+		if !ext4SuperBookkeepingOnly(ref, sb) {
+			return false
+		}
+		delete(units, 0)
+	}
+	return journalLogsOnlySuper(units, ref)
+}
+
+// superRef is block 0's first unit as the layers under an active epoch
+// have it: base and below (the newest frozen epoch, nil: none) say which.
+type superRef struct {
+	base  *ImageMap
+	below *epoch
+	b     []byte
+}
+
+// committedSuper reads unit 0 under ls's active epoch, once per layer set
+// beneath it.
+func (m *Mount) committedSuper(ls *layerSet) ([]byte, error) {
+	var below *epoch
+	if len(ls.frozen) > 0 {
+		below = ls.frozen[0]
+	}
+	if r := m.superRef.Load(); r != nil && r.base == ls.base && r.below == below {
+		return r.b, nil
+	}
+	ctx, cancel := context.WithTimeout(m.d.ctx, 10*time.Second)
+	defer cancel()
+	b := make([]byte, UnitSize)
+	if err := ls.readAt(ctx, commitReader{m}, b, 0, true); err != nil {
+		return nil, err
+	}
+	m.superRef.Store(&superRef{base: ls.base, below: below, b: b})
+	return b, nil
 }
 
 // bookkeepingMaxUnits bounds the units onlyThawNoise reads: a mount's
@@ -4052,7 +4104,7 @@ const bookkeepingMaxUnits = 16
 // the last thaw alone does not count: the committed image is the frozen one.
 func (m *Mount) isClean() bool {
 	ls := m.ls.Load()
-	return len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active))
+	return len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || m.onlyThawNoise())
 }
 
 // settled reports whether a closed mount has nothing left to do: nothing to

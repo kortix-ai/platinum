@@ -593,7 +593,7 @@ func TestUnsavedSinceIgnoresThawNoise(t *testing.T) {
 	if !markThawNoise(t, m) {
 		t.Skip("this test image has no journal superblock to rewrite")
 	}
-	if !onlyThawNoise(m.ls.Load().active) {
+	if !m.onlyThawNoise() {
 		t.Skip("the write did not read as thaw noise here")
 	}
 	if !m.UnsavedSince().IsZero() {
