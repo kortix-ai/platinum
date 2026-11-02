@@ -107,8 +107,14 @@ func recordKeepReports(t *testing.T) func() map[string]vold.MountReport {
 // unflushed generation is never discarded: the discard retired it and the
 // last session's writes were gone (prod data-loss path). The boot's own
 // devices still are.
+//
+// Still holding writes, the reopened generation is reported unflushed: left
+// as the start found it, the control plane parked it, and the next start
+// opened the next generation at head while this one still committed (refused
+// for an exclusive mount, and its writes lost).
 func TestFailedPrepareBootNeverDiscardsAReopenedGeneration(t *testing.T) {
 	v := newKeepVold(t, "vm_req")
+	reports := recordKeepReports(t)
 	const sbx = "sbx_keep_prepare"
 	t.Cleanup(func() { volStopHelperListener(sbx); volShareDropSandbox(sbx) })
 	if err := volPrepareBoot(context.Background(), sbx, keepMounts()); err == nil {
@@ -119,6 +125,13 @@ func TestFailedPrepareBootNeverDiscardsAReopenedGeneration(t *testing.T) {
 	}
 	if closed, discard := v.closed(t, "vm_root"); !closed || !discard {
 		t.Fatalf("root closed=%v discard=%v; want the boot's own device discarded", closed, discard)
+	}
+	r := reports()
+	if r["vm_unflushed"].State != "unflushed" || r["vm_unflushed"].Generation != 4 {
+		t.Fatalf("reopened generation reported %+v; want unflushed at g4", r["vm_unflushed"])
+	}
+	if _, ok := r["vm_root"]; ok {
+		t.Fatalf("the boot's own device was reported %+v; the failed start speaks for it", r["vm_root"])
 	}
 }
 

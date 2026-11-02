@@ -264,8 +264,15 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 			continue
 		}
 		for j, d := range opened {
-			if errs[j] == nil {
-				volCloseBootDisk(sandboxID, c, d)
+			if errs[j] != nil {
+				continue
+			}
+			// A reopened generation still holding writes stays unflushed:
+			// left as the start found it, the control plane parked it, and
+			// the next start opened the next generation at head while this
+			// one still committed (refused for an exclusive mount).
+			if kept, flushed := volCloseBootDisk(sandboxID, c, d); kept && !flushed {
+				volReportKeptBootDisk(sandboxID, d, fmt.Sprintf("the boot failed: open volume mount %s: %v", mounts[i].MountID, err))
 			}
 		}
 		return fmt.Errorf("open volume mount %s: %w", mounts[i].MountID, err)
