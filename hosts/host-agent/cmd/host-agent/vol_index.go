@@ -474,6 +474,15 @@ func volAdoptMatches(e *volimg.Entry, a vold.AdoptEntry) bool {
 // removal is one recorded as head's (Gone) or the old row of a path an
 // adopted copy replaced, and a directory changed only in its times, size or
 // link count (its children moved). Anything else, or no changes, is false.
+//
+// A delta of directories alone qualifies too: a sync or a change-log batch
+// stages its copies beside their paths before it renames them in, so a
+// commit taken in between holds only the folders those temp files moved
+// (the temp files themselves are never indexed), or only the folders a batch
+// made ahead of its files. Merged, such a commit changes nothing at head (a
+// drive merge skips a folder whose times alone moved and every adopted
+// one), yet as a queued job it held up the mount's next foreign-only commit
+// behind it, and so on for every copy the mount received.
 func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, adopt []vold.AdoptEntry) bool {
 	own := volimg.VidOf(commitID)
 	gone := map[string]bool{}
@@ -488,13 +497,11 @@ func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryO
 			foreignPut[op.Entry.Path] = true
 		}
 	}
-	files := 0
 	for _, op := range ops {
 		if op.Del {
 			if !gone[op.Path] && !foreignPut[op.Path] {
 				return false
 			}
-			files++
 			continue
 		}
 		e := op.Entry
@@ -505,7 +512,6 @@ func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryO
 			if e.Vid == own {
 				return false
 			}
-			files++
 			continue
 		}
 		if e.Vid != own {
@@ -517,7 +523,7 @@ func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryO
 			return false
 		}
 	}
-	return files > 0
+	return len(ops) > 0
 }
 
 // volChangedFiles lists the regular files an index delta writes, with their

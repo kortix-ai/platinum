@@ -18,7 +18,7 @@ import { newCommitId, newIntentId, newMergeJobId } from './paths';
 import { commitJson, type CommitRef, type CommitRow } from './format';
 import { volS3, commitDir, putObject } from './s3';
 import { appliedKey, headKey, notifyVol, mountKey } from './events';
-import { markSubCurrent, scheduleDriveSync } from './driveSync';
+import { markSubCurrent, scheduleDriveSync, scheduleDriveSyncSameTree, scheduleSideCommitsSync } from './driveSync';
 import { ensureGateway, GatewayError } from './gateway';
 import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS } from './mergeQueue';
 import { captureMessage } from '../observability';
@@ -618,12 +618,16 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
   let foreignOnly = false;
   let unchanged = false;
   let queuedUnsettled = false; // the side commit's job was queued to run
+  // A fast commit whose file index is the head's it replaced: the head it
+  // moved from, so the drive mounts that showed it are marked current
+  // instead of synced (scheduleDriveSyncSameTree).
+  let sameTreeFrom: string | null = null;
   // The host commands this commit finished (SubmitArgs.finish), for their
   // waiters once it commits.
   let finishedRows: HostCommandRow[] = [];
   let finishedIds: string[] = [];
   const result: SubmitResult = await db.transaction(async (tx: Tx) => {
-    clamped = null; droppedCopies = 0; queuedUnsettled = false; // a retried transaction decides again
+    clamped = null; droppedCopies = 0; queuedUnsettled = false; sameTreeFrom = null; // a retried transaction decides again
     finishedRows = []; finishedIds = [];
     // NO KEY UPDATE, not UPDATE: it still serializes every head mover, but
     // not the FK KEY SHARE each insert of a volume's child row takes. Under
@@ -778,6 +782,13 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
         lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(vol.id, seq, pending.length > 0),
       }).where(eq(volumes.id, vol.id)));
       out = { outcome: 'fast', headCommitId: args.commitId, seq, commitId: args.commitId };
+      // The same files as the head it replaces: its index is that head's,
+      // or its delta against that head (its base, unless clamped) is empty.
+      const headRow: CommitRecord | null = judged.clampedFrom ? judged.base : base;
+      if (vol.headCommitId && ((args.indexSha != null && headRow?.id === vol.headCommitId && headRow.indexSha === args.indexSha)
+        || (unchanged && !judged.clampedFrom && base?.id === vol.headCommitId))) {
+        sameTreeFrom = vol.headCommitId;
+      }
       // The host's commands for this commit end with it, after every fence
       // above: their waiters (the API commit route) hear at this commit, not
       // a host round later.
@@ -853,7 +864,10 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
   notifyVol(headKey(args.volumeId));
   // Only a commit on the head moves it; a queued one is synced to when its
   // merge lands (completeMerge schedules the syncs then).
-  if (result.outcome === 'fast') void scheduleDriveSync(args.volumeId);
+  if (result.outcome === 'fast') {
+    const from = sameTreeFrom as string | null;
+    void (from ? scheduleDriveSyncSameTree(args.volumeId, from, result.headCommitId) : scheduleDriveSync(args.volumeId));
+  }
   if (args.mountId) notifyVol(mountKey(args.mountId));
   if (result.outcome === 'queued' && queuedUnsettled) void dispatchMerge(args.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${args.volumeId}: ${e?.message ?? e}`));
   return result;
@@ -1352,12 +1366,15 @@ export type MergeCompleteBody = {
 export async function completeMerge(hostId: string, body: MergeCompleteBody): Promise<{ headCommitId: string; seq: number }> {
   let written: CommitRecord | null = null;
   let volumeId = '';
+  const jobSide = new Map<string, string>(); // job id -> side commit id
   const res = await db.transaction(async (tx: Tx) => {
     const jobIds = body.jobs.map((j) => j.jobId);
     if (!jobIds.length) throw new VolConflict(400, 'bad_request', 'merge completion names no jobs');
     const jobs = await tx.select().from(volumeMergeJobs).where(inArray(volumeMergeJobs.id, jobIds));
     if (jobs.length !== jobIds.length) throw new VolConflict(404, 'not_found', 'unknown merge job');
     volumeId = jobs[0].volumeId;
+    jobSide.clear();
+    for (const j of jobs) jobSide.set(j.id, j.sideCommitId);
     if (jobs.some((j: any) => j.volumeId !== volumeId)) throw new VolConflict(400, 'bad_request', 'merge jobs span volumes');
     // NO KEY UPDATE: the head movers' lock (submitCommit), which child-row
     // inserts do not wait on. markSubCurrent below updates mount rows under it.
@@ -1406,6 +1423,12 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       return { headCommitId: vol.headCommitId!, seq: Number(vol.commitSeq), moved: false, unchanged: true };
     }
     const seq = Number(vol.commitSeq) + 1;
+    // A merge whose file index is the head's it lands on changed no file
+    // (only versions or folder times moved): the drive mounts that showed
+    // that head show this one, and are not sent a sync for it.
+    const [prev] = await tx.select({ indexSha: volumeCommits.indexSha }).from(volumeCommits)
+      .where(eq(volumeCommits.id, vol.headCommitId!)).limit(1);
+    const sameTree = !!prev && prev.indexSha === body.indexSha;
     const ordered = [...jobs].sort((a: any, b: any) => Number(a.seq) - Number(b.seq));
     [written] = await tx.insert(volumeCommits).values({
       id: body.commitId, volumeId, orgId: vol.orgId, seq, onHead: true, kind: 'merge', parentId: vol.headCommitId,
@@ -1433,14 +1456,21 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       ]),
       markSubCurrent(tx, volumeId, vol.headCommitId!, body.commitId, changed),
     ]);
-    return { headCommitId: body.commitId, seq, moved: false, current };
+    return { headCommitId: body.commitId, seq, moved: false, current, sameTreeFrom: sameTree ? vol.headCommitId! : null };
   });
   if (written) void writeCommitJson(written);
   if (!res.moved) void alertForeignSkipped(body).catch((e) => console.warn(`[vol] merge foreign-skipped check ${volumeId}: ${e?.message ?? e}`));
   notifyVol(headKey(volumeId));
   // A mount marked current shows the new head now: a handoff wait on it ends.
   if ('current' in res && res.current) notifyVol(appliedKey(volumeId));
-  if (!('unchanged' in res && res.unchanged)) void scheduleDriveSync(volumeId);
+  // The mounts whose jobs these were were held back from syncs while the
+  // jobs ran (driveSync.ts enqueueStale): they are sent theirs now, after
+  // the volume's own fan-out (head stays when the merge changed nothing).
+  const sides = res.moved ? [] : body.jobs.map((j) => jobSide.get(j.jobId)).filter((id): id is string => !!id);
+  const fanOut = 'unchanged' in res && res.unchanged ? Promise.resolve(0)
+    : 'sameTreeFrom' in res && res.sameTreeFrom ? scheduleDriveSyncSameTree(volumeId, res.sameTreeFrom, res.headCommitId)
+      : scheduleDriveSync(volumeId);
+  void fanOut.then(() => scheduleSideCommitsSync(volumeId, sides));
   void dispatchMerge(volumeId).catch((e) => console.warn(`[vol] merge dispatch ${volumeId}: ${e?.message ?? e}`));
   if (res.moved) {
     throw new VolConflict(409, 'conflict', 'the head moved while the merge ran; the jobs were requeued', { head_commit_id: res.headCommitId });
