@@ -66,7 +66,7 @@ func TestVolAdoptOpsTakesSymlinks(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ops := []volimg.EntryOp{{Path: "ln", Entry: c.entry}}
-			settled := volAdoptOps(ops, []vold.AdoptEntry{{Path: "ln", Vid: head, Size: 3, MtimeMs: 5, Ino: 12}})
+			settled := volAdoptOps(ops, []vold.AdoptEntry{{Path: "ln", Vid: head, Size: 3, MtimeMs: 5, Ino: 12}}, nil)
 			if !reflect.DeepEqual(settled, []string{"ln"}) {
 				t.Fatalf("settled = %v", settled)
 			}
@@ -88,7 +88,7 @@ func TestVolAdoptOpsTakesDirectoriesByInode(t *testing.T) {
 	}{{"the directory the sync made", 7, true}, {"removed and made again since", 8, false}} {
 		t.Run(c.name, func(t *testing.T) {
 			e := &volimg.Entry{Path: "d", Type: volimg.TypeDir, MtimeNs: 99_000_000, Ino: c.ino}
-			volAdoptOps([]volimg.EntryOp{{Path: "d", Entry: e}}, []vold.AdoptEntry{{Path: "d", Vid: head, Ino: 7, Dir: true}})
+			volAdoptOps([]volimg.EntryOp{{Path: "d", Entry: e}}, []vold.AdoptEntry{{Path: "d", Vid: head, Ino: 7, Dir: true}}, nil)
 			if got := volimg.VidString(e.Vid) == head; got != c.adopt {
 				t.Fatalf("adopted = %v, want %v", got, c.adopt)
 			}
@@ -117,7 +117,7 @@ func TestVolAdoptOpsTakesCopiesRecordedAhead(t *testing.T) {
 		{"a file where it recorded a directory", &volimg.Entry{Path: "f", Type: volimg.TypeFile, Size: 1, Ino: 5}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			volAdoptOps([]volimg.EntryOp{{Path: c.entry.Path, Entry: c.entry}}, pending)
+			volAdoptOps([]volimg.EntryOp{{Path: c.entry.Path, Entry: c.entry}}, pending, nil)
 			if got := volimg.VidString(c.entry.Vid) == head; got != c.adopt {
 				t.Fatalf("adopted = %v, want %v", got, c.adopt)
 			}
@@ -201,17 +201,17 @@ func TestVolAdoptRecordOutlivesACommitBeforeTheRename(t *testing.T) {
 	if len(ops) != 1 || ops[0].Path != "g" {
 		t.Fatalf("the staged temp reached the commit's ops: %+v", ops)
 	}
-	if settled := volAdoptOps(ops, rec); len(settled) != 0 {
+	if settled := volAdoptOps(ops, rec, nil); len(settled) != 0 {
 		t.Fatalf("a commit that never saw the copy settled %v", settled)
 	}
 	// The next commit: the renamed copy.
 	copied := &volimg.Entry{Path: "d/f", Type: volimg.TypeFile, Size: 5, MtimeNs: 1000 * 1_000_000, Ino: 42}
-	if settled := volAdoptOps([]volimg.EntryOp{{Path: "d/f", Entry: copied}}, rec); len(settled) != 1 || volimg.VidString(copied.Vid) != head {
+	if settled := volAdoptOps([]volimg.EntryOp{{Path: "d/f", Entry: copied}}, rec, nil); len(settled) != 1 || volimg.VidString(copied.Vid) != head {
 		t.Fatalf("the renamed copy was not adopted: settled=%v vid=%s", settled, volimg.VidString(copied.Vid))
 	}
 	// A guest edit at the path in the window: settled (dropped), not adopted.
 	edit := &volimg.Entry{Path: "d/f", Type: volimg.TypeFile, Size: 9, MtimeNs: 2000 * 1_000_000, Ino: 42}
-	if settled := volAdoptOps([]volimg.EntryOp{{Path: "d/f", Entry: edit}}, rec); len(settled) != 1 || volimg.VidString(edit.Vid) == head {
+	if settled := volAdoptOps([]volimg.EntryOp{{Path: "d/f", Entry: edit}}, rec, nil); len(settled) != 1 || volimg.VidString(edit.Vid) == head {
 		t.Fatalf("the guest's own edit: settled=%v vid=%s", settled, volimg.VidString(edit.Vid))
 	}
 }
