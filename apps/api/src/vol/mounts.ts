@@ -1148,6 +1148,8 @@ export async function insertMountRows(
       // Held, not thrown: in a savepoint, so nothing it wrote stays.
       try { share = await tx.transaction((sp: Tx) => nodeShareColumns(orgId, p.share, shareCtx, sp)); }
       catch (e) {
+        // A lock timeout is the create's to judge (vol/createMounts.ts probes the volume's locks), not a hold of its own.
+        if ((e as { code?: unknown } | null)?.code === '55P03') throw e;
         holds.push(await holdFor(orgId, specOfPrepared(p), e, false));
         continue;
       }

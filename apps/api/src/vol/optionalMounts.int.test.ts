@@ -33,7 +33,7 @@ const { Hono } = await import('hono');
 const { dbTest, intPg, DB_READY } = await import('../test/integration');
 const { cleanupOrg, makeHost, makeOrg, makeTemplate } = await import('../test/factories');
 const { newCommitId, newVolumeId } = await import('./paths');
-const { GUEST_VOL_CAP } = await import('./mounts');
+const { GUEST_VOL_CAP, GUEST_NODEFS_CAP } = await import('./mounts');
 const { K, setConfig, cfgNumber } = await import('../config');
 const { sandboxesRoute } = await import('../api/sandboxes');
 const { sandboxVolumesRoute } = await import('../api/volumes');
@@ -394,13 +394,14 @@ dbTest('a required hot attach of the same folder still answers 503 as before', a
 // ── a stuck volume cannot hold a create ───────────────────────────────────
 
 /** Another transaction holds the volume's rootvol advisory lock, as a stuck create or delete would. */
-async function holdingLock<T>(volId: string, f: () => Promise<T>): Promise<T> {
+async function holdingLock<T>(volId: string, f: () => Promise<T>, kind: 'rootvol' | 'row' | 'replica' = 'rootvol'): Promise<T> {
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
   let locked!: () => void;
   const ready = new Promise<void>((r) => { locked = r; });
   const holder = pg.begin(async (t) => {
-    await t`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${volId}`}))`;
+    if (kind === 'row') await t`SELECT 1 FROM volumes WHERE id = ${volId} FOR UPDATE`;
+    else await t`SELECT pg_advisory_xact_lock(hashtext(${`${kind === 'replica' ? 'vol-replica' : 'rootvol'}:${volId}`}))`;
     locked();
     await gate;
   });
@@ -484,4 +485,43 @@ dbTest('two creates taking the same volumes in opposite order do not deadlock', 
   ].map((p) => quiet(() => p)));
   for (const r of rs) expect([201, 409]).toContain(r.status);
   for (const r of rs) expect((await r.clone().json() as any).code).not.toBe('volume_locked');
+});
+
+dbTest('a volume row held FOR UPDATE: an optional mount is held at once, the create is 201', async () => {
+  const stuck = await volume();
+  const data = await volume();
+  const t0 = performance.now();
+  const res = await holdingLock(stuck.volId, () => quiet(() => create({
+    '/stuck': { volume: stuck.name, required: false },
+    '/data': { volume: data.name },
+  })), 'row');
+  expect(res.status, await res.clone().text()).toBe(201);
+  expect(performance.now() - t0).toBeLessThan(5_000);
+  const body = await res.json() as any;
+  // The volume row is locked, so the held row cannot be written either: reported, not stored.
+  expect(body.volume_mount_failures).toMatchObject([{ mount_path: '/stuck', code: 'volume_locked' }]);
+  expect((await bootMounts(body.id)).map((m) => m.mountPath)).toEqual(['/data']);
+});
+
+dbTest('a node-share replica lock held: an optional node mount is held at once, the create is 201', async () => {
+  const stuck = await volume();
+  const data = await volume();
+  await setConfig(K.VOL_NODE_SHARE, true, 'optionalMounts.int');
+  await pg`UPDATE hosts SET vol_v = 8 WHERE id = ${HOST}`;
+  await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP, GUEST_NODEFS_CAP])} WHERE id = ${TPL}`;
+  try {
+    const t0 = performance.now();
+    const res = await holdingLock(stuck.volId, () => quiet(() => create({
+      '/drives/stuck': { volume: stuck.name, share: 'node', required: false },
+      '/data': { volume: data.name },
+    })), 'replica');
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect(performance.now() - t0).toBeLessThan(5_000);
+    const body = await res.json() as any;
+    expect(body.volume_mounts.find((m: any) => m.mount_path === '/drives/stuck')).toMatchObject({ required: false, code: 'volume_locked' });
+  } finally {
+    await setConfig(K.VOL_NODE_SHARE, false, 'optionalMounts.int');
+    await pg`UPDATE hosts SET vol_v = 3 WHERE id = ${HOST}`;
+    await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP])} WHERE id = ${TPL}`;
+  }
 });
