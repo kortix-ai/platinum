@@ -1952,25 +1952,26 @@ func (s *volPauseState) thaw() {
 }
 
 // finish runs after the snapshot, with the VM down: the final commit of every
-// frozen epoch, vol-meta.json for the resume, and the devices closed. A mount
-// whose final commit failed keeps its overlays (same-host resume reopens
-// them) and is reported unflushed.
+// frozen epoch, vol-meta.json for the resume, and the devices closed. The
+// mounts finish side by side, their final commits within volTeardownBudget. A
+// mount whose final commit failed or did not land in time keeps its overlays
+// (same-host resume reopens them) and is reported unflushed.
 func (s *volPauseState) finish(snapDir string) []map[string]any {
 	if s == nil || len(s.mounts) == 0 {
 		return nil
 	}
 	c := volClient()
-	var metas []volMeta
-	var report []map[string]any
-	for _, m := range s.mounts {
+	metas := make([]volMeta, len(s.mounts))
+	report := make([]map[string]any, len(s.mounts))
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), volTeardownBudget)
+	defer flushCancel()
+	volEachMount(s.mounts, func(i int, m vold.MountInfo) {
 		portable := true
 		flushed := true
 		late := false
 		ref := m.BaseRef
 		if !m.ReadOnly && c != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-			res, err := c.Flush(ctx, m.MountID, m.Generation)
-			cancel()
+			res, err := c.Flush(flushCtx, m.MountID, m.Generation)
 			if err != nil {
 				portable, flushed = false, false
 				log.Printf("[host-agent] %s: final commit of %s at stop: %v", s.sandboxID, m.MountID, err)
@@ -1993,7 +1994,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		var cr vold.CloseResult
 		dirty := m.DirtyBytes
 		if c != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), volCloseWait)
 			var err error
 			if m.View {
 				_, err = c.CloseStoppedForResume(ctx, m.MountID, m.Generation)
@@ -2031,9 +2032,9 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		if notFrozen {
 			portable = false
 		}
-		metas = append(metas, volMeta{Mount: vm, DeviceID: m.Device.CHID, Serial: m.Device.Serial, Node: m.Device.NodePath,
-			Commit: ref, ReadOnly: m.ReadOnly, Portable: portable, NotFrozen: notFrozen, View: m.View})
-		report = append(report, map[string]any{"mountId": m.MountID, "flushed": flushed, "commitId": ref.CommitID})
+		metas[i] = volMeta{Mount: vm, DeviceID: m.Device.CHID, Serial: m.Device.Serial, Node: m.Device.NodePath,
+			Commit: ref, ReadOnly: m.ReadOnly, Portable: portable, NotFrozen: notFrozen, View: m.View}
+		report[i] = map[string]any{"mountId": m.MountID, "flushed": flushed, "commitId": ref.CommitID}
 		// Unflushed only when data is still waiting: a mount that could not
 		// be frozen but whose final commit landed is clean (its generation is
 		// already retired), and only the memory image is unusable, which
@@ -2049,7 +2050,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 			}
 			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, DirtyBytes: dirty, Error: why})
 		}
-	}
+	})
 	if b, err := json.MarshalIndent(metas, "", " "); err == nil {
 		if err := os.WriteFile(filepath.Join(snapDir, volMetaFile), b, 0o644); err != nil {
 			log.Printf("[host-agent] %s: write %s: %v", s.sandboxID, volMetaFile, err)
@@ -2120,28 +2121,60 @@ func (s *volPauseState) commitLateWrites(c *vold.Client, m vold.MountInfo, ref v
 // clears the unflushed report when it lands; the stop does not wait it out.
 var volLateCommitWait = 20 * time.Second
 
+// volTeardownBudget bounds the final commits of a teardown, all of a
+// sandbox's mounts together: they run side by side, and nothing behind them
+// (the VM's teardown, the close) waits for them longer than this. A commit
+// still running when it is spent is no longer waited for: the close keeps its
+// mount's overlays, durable, and the closed mount commits them (reported
+// unflushed until it lands, across restarts of the agent, the daemon and the
+// host). One after another, 90 s each, two mounts of an unanswering guest
+// kept a stale-reaped VM up for 42 s, and an uncommittable mount held a stop
+// for 67 s.
+var volTeardownBudget = 45 * time.Second
+
+// volCloseWait bounds each mount's close. A close never waits on the object
+// store: it stops the device and makes the overlays durable.
+var volCloseWait = 30 * time.Second
+
+// volEachMount runs fn for every mount at once and returns when all are done.
+func volEachMount(ms []vold.MountInfo, fn func(i int, m vold.MountInfo)) {
+	var wg sync.WaitGroup
+	for i, m := range ms {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn(i, m)
+		}()
+	}
+	wg.Wait()
+}
+
 // volFinalCommit is the final commit of a stop that keeps no memory image,
 // and of a delete. With the guest alive it freezes; otherwise the epoch is
-// crash-consistent and the journal is replayed in userspace. It returns the
-// mounts whose commit failed: they keep their overlays and keep retrying.
+// crash-consistent and the journal is replayed in userspace. The mounts commit
+// side by side within volTeardownBudget. It returns the mounts whose commit
+// failed or did not land in time: they keep their overlays and keep retrying.
 func volFinalCommit(sandboxID string, guestAlive bool) map[string]bool {
 	failed := map[string]bool{}
 	c := volClient()
 	if c == nil {
 		return failed
 	}
-	for _, m := range volSandboxMounts(sandboxID) {
+	ctx, cancel := context.WithTimeout(context.Background(), volTeardownBudget)
+	defer cancel()
+	var mu sync.Mutex
+	volEachMount(volSandboxMounts(sandboxID), func(_ int, m vold.MountInfo) {
 		if m.ReadOnly {
-			continue
+			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		_, err := c.Commit(ctx, m.MountID, m.Generation, vold.CommitOpts{Reason: "final", NoFreeze: !guestAlive})
-		cancel()
 		if err != nil {
+			mu.Lock()
 			failed[m.MountID] = true
+			mu.Unlock()
 			log.Printf("[host-agent] %s: final commit of %s: %v; overlay kept, retrying", sandboxID, m.MountID, err)
 		}
-	}
+	})
 	return failed
 }
 
@@ -2160,24 +2193,24 @@ func volHoldForTeardown(sandboxID string) {
 	if c == nil {
 		return
 	}
-	for _, m := range volSandboxMounts(sandboxID) {
+	volEachMount(volSandboxMounts(sandboxID), func(_ int, m vold.MountInfo) {
 		if m.ReadOnly {
-			continue
+			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if err := c.HoldAs(ctx, m.MountID, m.Generation, "teardown:"+sandboxID, vold.MaxHold); err != nil {
 			log.Printf("[host-agent] %s: hold commits of %s for the teardown: %v", sandboxID, m.MountID, err)
 		}
 		cancel()
-	}
+	})
 }
 
-// volCloseAll closes every device of a sandbox whose VM is down. A mount that
-// is still dirty keeps retrying its commit; orphan marks one whose sandbox is
-// gone, so the retry goes through the merge path. It returns the mounts it
-// left unflushed: sandbox.delete's completion carries them (volUnflushed), so
-// the CP marks those rows unflushed before it ends the sandbox's mounts even
-// when the report below was lost.
+// volCloseAll closes every device of a sandbox whose VM is down, side by side.
+// A mount that is still dirty keeps retrying its commit; orphan marks one
+// whose sandbox is gone, so the retry goes through the merge path. It returns
+// the mounts it left unflushed: sandbox.delete's completion carries them
+// (volUnflushed), so the CP marks those rows unflushed before it ends the
+// sandbox's mounts even when the report below was lost.
 func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
 	// Node shares: the VM is down, so its socket goes. A stopped or paused
 	// sandbox keeps its sessions (a memory resume here resumes them); a gone
@@ -2192,34 +2225,40 @@ func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
 		volStopHelperListener(sandboxID)
 		return nil
 	}
-	var unflushed []volUnflushedMount
-	for _, m := range volSandboxMounts(sandboxID) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	var (
+		mu        sync.Mutex
+		unflushed []volUnflushedMount
+	)
+	volEachMount(volSandboxMounts(sandboxID), func(_ int, m vold.MountInfo) {
+		ctx, cancel := context.WithTimeout(context.Background(), volCloseWait)
 		cr, err := c.CloseFull(ctx, m.MountID, m.Generation, false, orphan, true)
 		cancel()
 		flushed := cr.Flushed
 		if err != nil {
 			log.Printf("[host-agent] %s: close %s: %v", sandboxID, m.MountID, err)
 			if volCloseAnswerLost(c, sandboxID, m) {
-				continue
+				return
 			}
 		}
 		if cr.Dropped != "" {
 			volReport(sandboxID, m.MountID, cr.DroppedReport(m.Generation))
-			continue
+			return
 		}
 		// The generation rides along: a boot that already re-pointed the
 		// mount at the next one (restore_from_backup on this host) must not
 		// read this close as its own and park.
 		if flushed || m.ReadOnly {
 			volReport(sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation})
-		} else {
-			u := volUnflushedMount{MountID: m.MountID, Generation: m.Generation, SandboxID: sandboxID, DirtyBytes: m.DirtyBytes,
-				Closed: true, Error: "final commit failed; retrying"}
-			unflushed = append(unflushed, u)
-			volReport(sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, DirtyBytes: u.DirtyBytes, Error: u.Error})
+			return
 		}
-	}
+		u := volUnflushedMount{MountID: m.MountID, Generation: m.Generation, SandboxID: sandboxID, DirtyBytes: m.DirtyBytes,
+			Closed: true, Error: "final commit failed; retrying"}
+		mu.Lock()
+		unflushed = append(unflushed, u)
+		mu.Unlock()
+		volReport(sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, DirtyBytes: u.DirtyBytes, Error: u.Error})
+	})
+	sort.Slice(unflushed, func(i, j int) bool { return unflushed[i].MountID < unflushed[j].MountID })
 	if orphan {
 		// The sandbox is gone: a read-only view kept closed for its memory
 		// resume never will be.

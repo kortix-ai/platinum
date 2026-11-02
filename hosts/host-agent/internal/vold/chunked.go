@@ -38,7 +38,7 @@ func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap
 	if err != nil {
 		return ChunkedResult{}, err
 	}
-	pin := &layerSet{frozen: []*epoch{e}, base: base}
+	pin := &layerSet{frozen: []*epoch{e}, base: base, commit: true}
 	format := FormatChunked
 	if whole {
 		format = FormatPacked
@@ -47,7 +47,7 @@ func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap
 		Whole: whole,
 		Org:   m.org(), VolumeID: m.st.VolumeID, CommitID: e.commitID,
 		Image:  view{ls: pin, br: commitReader{m}},
-		Dirty:  func(u int64) bool { return e.bm.state(u) != unitNone || e.replay.Has(u) },
+		Dirty:  func(u int64) bool { return e.bm.state(u) != unitNone || e.rp().Has(u) },
 		Blocks: blocks, Base: bases, Files: files,
 		Known: j.known, OnStored: j.add, Prefetch: prefetch, Reported: reported,
 	})

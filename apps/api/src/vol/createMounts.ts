@@ -1,0 +1,107 @@
+// The volume work inside the sandbox spawn transaction, kept from stalling it.
+//
+// That transaction holds the org's advisory lock and a spawn slot while it takes
+// the volumes' locks (assertSingleWriter's rootvol advisory lock and row lock,
+// a node share's replica lock). Under only the 30 s statement timeout, one stuck
+// volume row stalled every create in the org and ate the spawn slots. Here the
+// mount work runs under a short lock_timeout.
+//
+// The rows and the single-writer checks are written in ONE pass over the whole
+// set (insertMountRows decides the private-mount cap and the node-share parking
+// over the set it is given, assertSingleWriter takes every lock once in volume
+// id order), exactly as without optional mounts. When the set holds optional
+// mounts the pass runs in one savepoint; if it dies of a lock timeout, each
+// volume is probed in id order and an optional mount whose volume is locked is
+// held (volume_locked) with every other optional mount of that volume, then the
+// pass runs again without them. A required mount, or any other error, fails the
+// create as it always did. A deadlock (40P01) is left for the spawn retry.
+import { sql } from 'drizzle-orm';
+import { startQuery } from '../db/startQuery';
+import { VolConflict } from './commits';
+import { holdFor, insertMountRows, specOfPrepared, type HeldMount, type PreparedMount } from './mounts';
+import { assertSingleWriter } from './rootVolume';
+
+type Tx = any;
+
+export const MOUNT_LOCK_TIMEOUT_MS = 2_000;
+/** After one pass timed out the stuck volume is known: the probe only needs to see it is still locked. */
+const PROBE_LOCK_TIMEOUT_MS = 200;
+export const VOLUME_LOCKED = 'volume_locked';
+
+const pgCode = (e: unknown): string | undefined => {
+  for (let x: any = e, i = 0; x && i < 4; x = x.cause, i++) if (typeof x.code === 'string' && /^[0-9A-Z]{5}$/.test(x.code)) return x.code;
+  return undefined;
+};
+/** lock_not_available: a lock_timeout expired. A deadlock (40P01) is not this: it is retried whole. */
+export const isLockTimeout = (e: unknown): boolean => pgCode(e) === '55P03';
+
+/** The refusal for a volume whose lock could not be taken in time; no database message in it (it names backend pids). */
+export const volumeLocked = (): VolConflict =>
+  new VolConflict(503, VOLUME_LOCKED, 'a volume this sandbox mounts is locked by another operation; retry shortly', { retry_after: 2 });
+
+export type CreateMounts = { prepared: PreparedMount[]; held: HeldMount[] };
+
+export async function writeCreateMounts(
+  tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId: string | null | undefined,
+  held: HeldMount[], mayCreateSubdirs: boolean,
+): Promise<CreateMounts> {
+  // One round trip: the value to restore, and the new one.
+  const [{ v: prior }] = await tx.execute(sql`SELECT current_setting('lock_timeout') AS v, set_config('lock_timeout', ${`${MOUNT_LOCK_TIMEOUT_MS}ms`}, true)`) as Array<{ v: string }>;
+  const restore = () => {
+    // Sent with the next statements, answered with them: one connection runs them in order.
+    startQuery(tx.execute(sql`SELECT set_config('lock_timeout', ${prior}, true)`)).catch(() => {});
+  };
+  const pass = async (mounts: PreparedMount[], heldRows: HeldMount[], tx2: Tx) => {
+    await insertMountRows(tx2, sandboxId, orgId, hostId, mounts, templateId, heldRows);
+    await assertSingleWriter(tx2, mounts, sandboxId);
+  };
+  const optional = prepared.filter((p) => p.optional);
+  if (!optional.length) {
+    try { await pass(prepared, held, tx); } catch (e) { throw isLockTimeout(e) ? volumeLocked() : e; }
+    restore();
+    return { prepared, held };
+  }
+
+  try {
+    await tx.transaction((sp: Tx) => pass(prepared, held, sp));
+    restore();
+    return { prepared, held };
+  } catch (e) {
+    if (!isLockTimeout(e)) throw e;
+  }
+
+  // Probe every volume in id order (the order assertSingleWriter locks in). A
+  // locked volume that only optional mounts use drops those mounts, all of
+  // them, without waiting again; a required mount's volume fails the create.
+  await tx.execute(sql`SELECT set_config('lock_timeout', ${`${PROBE_LOCK_TIMEOUT_MS}ms`}, true)`);
+  const requiredVols = new Set(prepared.filter((p) => !p.optional).map((p) => p.vol.id));
+  const soleVols = new Set(prepared.filter((p) => p.exclusive || p.mountPath === '/').map((p) => p.vol.id));
+  const dropped = new Set<string>();
+  for (const id of [...new Set(prepared.map((p) => p.vol.id))].sort()) {
+    const take = (t: Tx) => t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${id}`}))${soleVols.has(id) ? sql`, (SELECT 1 FROM volumes WHERE id = ${id} FOR NO KEY UPDATE)` : sql``}`);
+    try {
+      if (requiredVols.has(id)) await take(tx); else await tx.transaction(take);
+    } catch (e) {
+      if (!isLockTimeout(e)) throw e;
+      if (requiredVols.has(id)) throw volumeLocked();
+      dropped.add(id);
+    }
+  }
+  await tx.execute(sql`SELECT set_config('lock_timeout', ${`${MOUNT_LOCK_TIMEOUT_MS}ms`}, true)`);
+  const keep = prepared.filter((p) => !(p.optional && dropped.has(p.vol.id)));
+  const holds: HeldMount[] = [];
+  for (const p of prepared.filter((q) => q.optional && dropped.has(q.vol.id))) {
+    console.warn(`[spawn] optional mount ${p.mountPath} (${p.vol.id}) held: volume lock timed out`);
+    holds.push(await holdFor(orgId, specOfPrepared(p), volumeLocked(), mayCreateSubdirs));
+  }
+  try { await pass(keep, held, tx); } catch (e) { throw isLockTimeout(e) ? volumeLocked() : e; }
+  // A hold needs its row; one that cannot be written either is only reported.
+  const rowed: HeldMount[] = [];
+  for (const h of holds) {
+    if (!h.vol) { rowed.push(h); continue; }
+    try { await tx.transaction((sp: Tx) => insertMountRows(sp, sandboxId, orgId, hostId, [], templateId, [h])); rowed.push(h); }
+    catch { rowed.push({ ...h, vol: null }); }
+  }
+  restore();
+  return { prepared: keep, held: [...held, ...rowed] };
+}
