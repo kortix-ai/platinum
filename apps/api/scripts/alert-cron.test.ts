@@ -20,7 +20,7 @@ const cfg: Config = {
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36,
-  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576,
+  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableMisses: 3,
 };
 const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
@@ -475,6 +475,8 @@ const CHECK_KEYS = [
   'walSlotInactiveMin',
   // A live root or work disk that is not saving (2026-10-27).
   'volLiveSaveStalled',
+  // A running guest its host cannot reach (2026-11-02).
+  'guestUnreachable',
   // The block sweep's pause switch, and who set it (2026-11-01).
   'volSweepPausedSec', 'volSweepPausedDetail',
   // Why the last sweep run's aborted orgs aborted.
@@ -1201,6 +1203,22 @@ describe('failed builds', () => {
 
   test('no failed builds, no page', () => {
     expect(evaluate(m(), cfg).map(x => x.key)).not.toContain('build_failed');
+  });
+});
+
+describe('guest_unreachable', () => {
+  const cfg = readConfig({});
+  const m = (over: Partial<Metrics> = {}): Metrics => ({ ...zero, ...over } as Metrics);
+
+  test('a running guest its host cannot reach pages critical (prod 2026-11-02: CH out of descriptors)', () => {
+    const a = evaluate(m({ guestUnreachable: 1 }), cfg).find((x) => x.key === 'guest_unreachable');
+    expect(a?.severity).toBe('critical');
+    expect(a?.message).toContain('ch_fd_table');
+  });
+
+  test('none, no page; and the threshold is over a minute of 30 s probes', () => {
+    expect(evaluate(m(), cfg).map((x) => x.key)).not.toContain('guest_unreachable');
+    expect(cfg.guestUnreachableMisses * 30).toBeGreaterThan(60);
   });
 });
 
