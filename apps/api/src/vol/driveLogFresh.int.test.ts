@@ -257,11 +257,11 @@ dbTest('one round trip beside full-path appends and stream hand-overs: one dense
   }
 }, 60_000);
 
-dbTest('the fan-out carries the rows to a receiver at vol_v 13 exactly as its read would serve them; older hosts read; no mark until a read', async () => {
+dbTest('the fan-out carries the rows to a receiver at VOL_V_DRIVE_LOG_INLINE exactly as its read would serve them; older hosts read; no mark until a read', async () => {
   const { hostAppendDriveLog, hostReadDriveLog } = await import('./driveLog');
   const v = await volume();
   const w = await mount(v, hostA);
-  const rb = await mount(v, hostB); // vol_v 13: inline
+  const rb = await mount(v, hostB); // at VOL_V_DRIVE_LOG_INLINE: inline
   const rc = await mount(v, hostC); // vol_v 7: a plain command
   const rep = newReplicaId();
   await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${rep}, ${v}, ${orgId}, ${hostB}, 1, 'open')`;
@@ -297,6 +297,69 @@ dbTest('the fan-out carries the rows to a receiver at vol_v 13 exactly as its re
   expect(by(rc).entries).toBeUndefined();
   expect(by(rc).from).toBe(2);
   expect(await marks()).toEqual({ [rb]: 3, [rep]: 3, [rc]: null }); // the reads' marks
+}, 30_000);
+
+dbTest('per receiver type, the rows a command carries are exactly the page a log read after its prev serves that receiver', async () => {
+  const { hostAppendDriveLog, hostReadDriveLog } = await import('./driveLog');
+  const v = await volume();
+  const whole = await mount(v, hostA);
+  const sub = await mount(v, hostA, 'sub');
+  const rw = await mount(v, hostB);
+  const ro = await mount(v, hostB, '', true);
+  const old = await mount(v, hostC); // below VOL_V_DRIVE_LOG_INLINE
+  const rep = newReplicaId();
+  await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${rep}, ${v}, ${orgId}, ${hostB}, 1, 'open')`;
+  const receivers = { rw, ro, rep, old };
+  // The commands of the append whose first row is `from` (a warm-up's
+  // full-path fan-out may land late, with its own from).
+  const cmds = async (from: number) => {
+    const end = Date.now() + 5000;
+    for (;;) {
+      const cs = await pg`SELECT payload FROM host_commands WHERE op = 'volume.logapply' AND payload->>'mountId' IN ${pg(Object.values(receivers))}
+                           AND (payload->>'from')::int = ${from}` as any[];
+      if (cs.length >= 4 || Date.now() > end) return cs.map((c) => c.payload);
+      await Bun.sleep(20);
+    }
+  };
+  const clear = () => pg`DELETE FROM host_commands WHERE op = 'volume.logapply' AND payload->>'mountId' IN ${pg(Object.values(receivers))}`;
+  // Warm both writers (remembered, so their next appends take one round trip),
+  // and let their fan-outs land before they are cleared.
+  for (const [m, salt] of [[whole, 'w0'], [sub, 's0']] as const) {
+    const r = await hostAppendDriveLog(hostA, m, { generation: 1, commit: unrecorded(salt), entries: [inline(`${salt}/warm`, 'w')] });
+    expect(r.status).toBe(200);
+    await cmds(r.body.seqs[0]);
+    await clear();
+  }
+  const appends: Array<[string, any]> = [
+    // A whole-volume writer: puts with bytes, a put by reference to its commit, a folder, a removal, a move.
+    [whole, { generation: 1, commit: await commit(v, 'c1'), entries: [
+      inline('a/x', 'one'), { path: 'a/ref', op: 'put', vid: vid(), baseVid: '', size: 9 },
+      { path: 'a/d', op: 'mkdir', vid: vid(), baseVid: '', size: 0, inline: true, mode: 0o40755, uid: 1, gid: 2, mtimeNs: '9' },
+      { path: 'a/gone', op: 'del', vid: '', baseVid: 'V0', size: 0 },
+      { path: 'a/to', op: 'mv', vid: vid(), baseVid: '', srcPath: 'a/from', srcBaseVid: 'V1', size: 3 },
+    ] }],
+    // A sub_path writer: its paths under its subdir, its commit rooted there.
+    [sub, { generation: 1, commit: await commit(v, 'c2'), entries: [inline('k/f', 'sub one'), { path: 'k/r', op: 'put', vid: vid(), baseVid: '', size: 4 }] }],
+  ];
+  for (const [w, body] of appends) {
+    const k = await oneTrips();
+    const r = await hostAppendDriveLog(hostA, w, body);
+    expect([r.status, await oneTrips()]).toEqual([200, k + 1]);
+    const cs = await cmds(r.body.seqs[0]);
+    await clear();
+    const by = (m: string) => cs.find((c) => c.mountId === m)!;
+    expect(by(old).entries).toBeUndefined();
+    for (const name of ['rw', 'ro', 'rep'] as const) {
+      const p = by(receivers[name]);
+      expect([name, p.last]).toEqual([name, r.body.last]);
+      const read = await hostReadDriveLog(hostB, receivers[name], { after: String(p.prev) });
+      expect([name, read.body.last, read.body.more]).toEqual([name, p.last, false]);
+      expect([name, p.entries]).toEqual([name, read.body.entries]);
+    }
+  }
+  // The sub_path writer's rows name its subdir, as a read serves them.
+  const subRows = (await pg`SELECT path, commit_sub_path FROM volume_drive_log WHERE volume_id = ${v} AND mount_id = ${sub} ORDER BY seq`) as any[];
+  expect(subRows.map((x) => [x.path, x.commit_sub_path])).toEqual([['sub/s0/warm', 'sub'], ['sub/k/f', 'sub'], ['sub/k/r', 'sub']]);
 }, 30_000);
 
 dbTest('a command that sat pending while another writer\'s full-path append skipped it: the run\'s read after the carried rows finds that append', async () => {
