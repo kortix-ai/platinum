@@ -74,7 +74,13 @@ export function mergeOne(B: Tree, M: Tree, H: Tree, subPath = ''): MergeOutcome 
     if (!h) continue; // R9
     if (b.type === 'dir') {
       if (h.type !== 'dir') { skipped.push({ path: at, reason: 'delete_lost_to_newer_remote' }); continue; } // R8 (type differs)
-      if (!hasChildren(head, at)) { head.delete(at); continue; }
+      if (!hasChildren(head, at)) {
+        // R10, as R7/R8 for a file: only the folder this writer removed, not
+        // one made again (a new version) after its base.
+        if (h.vid === b.vid) head.delete(at);
+        else skipped.push({ path: at, reason: 'delete_lost_to_newer_remote' });
+        continue;
+      }
       // R10: children that survived are either ones my base never saw (kept,
       // reported here) or ones whose own delete lost (already reported).
       const unseen = descendants(head, at).some((d) => !B.has(d.slice(subPath ? subPath.length + 1 : 0)));
@@ -85,10 +91,22 @@ export function mergeOne(B: Tree, M: Tree, H: Tree, subPath = ''): MergeOutcome 
     else skipped.push({ path: at, reason: 'delete_lost_to_newer_remote' }); // R8
   }
 
+  // Folders a change was made in (their times moved with it).
+  const kidChanged = new Set([...writes, ...deletes].filter((p) => p !== '').map((p) => p.split('/').slice(0, -1).join('/')));
+
   // ── writes, shallowest first ──
   for (const p of writes) {
     const at = join(subPath, p);
     const m = M.get(p)!;
+    const b0 = B.get(p);
+    if (b0?.type === 'dir' && m.type === 'dir' && JSON.stringify(b0.meta) === JSON.stringify(m.meta)) {
+      // The same folder as the base had, only its times moved (its own
+      // metadata, meta, the same; a folder made again has other meta here).
+      // Head keeps its version (R12); one head removed is not brought back
+      // for a change made in it (a child written under it is, R4).
+      const h0 = head.get(at);
+      if (h0?.type === 'dir' || (!h0 && kidChanged.has(p))) continue;
+    }
     // R4 / R5: make the ancestor chain directories, with M's metadata.
     for (const a of ancestors(p)) {
       const aAt = join(subPath, a);
@@ -158,8 +176,8 @@ export function mergeBatch(H: Tree, jobs: Array<{ base: Tree; side: Tree; subPat
 export function tree(spec: Record<string, string>): Tree {
   const t: Tree = new Map();
   for (const [p, v] of Object.entries(spec)) {
-    const [type, vid] = v.split(':') as [EntryType, string];
-    t.set(p, { type, vid });
+    const [type, vid, meta] = v.split(':') as [EntryType, string, string?];
+    t.set(p, meta === undefined ? { type, vid } : { type, vid, meta });
   }
   return t;
 }

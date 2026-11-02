@@ -308,6 +308,17 @@ describe('a dropped connection under a pure read', () => {
     expect(droppedReadRetryStats.recovered).toBeGreaterThan(0);
   });
 
+  test('a pure read on a socket reset by the peer (read ECONNRESET) is answered by the next connection', async () => {
+    const reset = () => Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET', errno: -104, syscall: 'read' });
+    const { sql, calls } = wrap([reset(), 'rows']);
+    expect((await quiet(() => sql`SELECT * FROM volumes WHERE id = ${'kd-1'}`)).value).toBe('rows');
+    expect(calls.executed).toBe(2);
+    // A write is never re-run: the reset may have come after it committed.
+    const w = wrap([reset(), 'ok']);
+    expect((await rejection(w.sql`UPDATE volumes SET name = ${'x'} WHERE id = ${'kd-1'}`)).code).toBe('ECONNRESET');
+    expect(w.calls.executed).toBe(1);
+  });
+
   test('so is a tagged-template SELECT after an admin termination', async () => {
     const { sql, calls } = wrap([terminated(), 'rows']);
     expect((await quiet(() => sql`SELECT count(*) FROM sandboxes WHERE org_id = ${'org_1'}`)).value).toBe('rows');

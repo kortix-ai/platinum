@@ -1,0 +1,188 @@
+"""Tests for evidence/pr_report.py: test counts parsed from the runners' real summary lines,
+the verdict a report states, and the one comment it keeps up to date."""
+import copy, io, json, os, sys, unittest
+from contextlib import redirect_stdout
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pr_report  # noqa: E402
+
+T = "2026-11-02T16:35:11.1234567Z "  # GitHub's log line prefix
+
+
+def log(*lines):
+    return "\n".join(T + l for l in lines) + "\n"
+
+
+class ParseLogTests(unittest.TestCase):
+    def test_bun_blocks_are_summed_across_one_job(self):
+        # api-int runs one bun process per file: every block counts.
+        r = pr_report.parse_log(log(" 4 pass", " 0 fail", "Ran 4 tests across 1 file. [3.1s]", " 7 pass", " 2 skip", " 1 fail"))
+        self.assertEqual((r["pass"], r["fail"], r["skip"]), (11, 1, 2))
+
+    def test_unittest_ok_and_failed(self):
+        r = pr_report.parse_log(log("Ran 686 tests in 300.537s", "", "OK (skipped=5)", "Ran 15 tests in 0.08s", "FAILED (failures=2, errors=1)"))
+        self.assertEqual((r["pass"], r["fail"], r["skip"]), (681 + 12, 3, 5))
+
+    def test_bun_ran_line_is_not_unittest(self):
+        r = pr_report.parse_log(log("Ran 127 tests across 13 files. [7.65s]", "OK"))
+        self.assertEqual((r["pass"], r["fail"]), (0, 0))
+
+    def test_pytest_summary(self):
+        r = pr_report.parse_log(log("======================= 225 passed, 1 skipped in 13.14s ========================"))
+        self.assertEqual((r["pass"], r["skip"]), (225, 1))
+
+    def test_shell_suites_tally_counts_files_not_tests(self):
+        # infra-sh prints each suite's cases, then "infra shell suites: N passed" over FILES.
+        r = pr_report.parse_log(log("render-edge-env: 27 passed, 0 failed", "secret-gate: 10 passed, 0 failed, 1 skipped",
+                                    "infra shell suites: 66 passed, 0 failed"))
+        self.assertEqual((r["pass"], r["fail"], r["skip"]), (37, 0, 1))
+        self.assertIn("66 shell suites ok", r["notes"])
+
+    def test_go_json_counts_tests_not_packages(self):
+        ev = lambda a, test=None: json.dumps({"Time": "2026-11-02T16:34:44Z", "Action": a, "Package": "p", **({"Test": test} if test else {})})
+        r = pr_report.parse_log(log(ev("run", "TestA"), ev("pass", "TestA"), ev("pass", "TestB"), ev("skip", "TestC"), ev("fail", "TestD"), ev("pass")))
+        self.assertEqual((r["pass"], r["fail"], r["skip"]), (2, 1, 1))
+
+    def test_go_package_without_tests_and_plain_go_output(self):
+        none = pr_report.parse_log(log(json.dumps({"Action": "skip", "Package": "pt-ka", "Time": "x"})))
+        self.assertEqual(none["notes"], ["no Go tests in the package"])
+        plain = pr_report.parse_log(log("ok  \tgithub.com/x/vold\t78.289s", "FAIL\tgithub.com/x/volgw\t2.1s"))
+        self.assertEqual((plain["fail"], plain["notes"]), (1, ["1 Go package(s) ok, 1 FAIL"]))
+
+    def test_notes_for_runs_without_test_counts(self):
+        self.assertEqual(pr_report.parse_log(log('{"kind":"native-http-calibration","verdict":"PASS","workers":[]}'))["notes"],
+                         ["runtime calibration PASS"])
+        # The validator's own CLI tests print the same line first: the job's last one is check.py's.
+        self.assertEqual(pr_report.parse_log(log("evidence: 1 file(s), 1 problem(s)", "evidence: 4 file(s), 0 problem(s)"))["notes"],
+                         ["4 evidence file(s), 0 problem(s)"])
+        self.assertEqual(pr_report.parse_log(log("compiling…", "done"))["notes"], ["no test summary in the log"])
+
+
+def job(name, conclusion="success", status="completed", tests=None):
+    return {"id": hash(name) % 10**6, "name": name, "status": status, "conclusion": conclusion, "html_url": f"https://x/{name}",
+            "started_at": "2026-11-02T16:34:02Z", "completed_at": "2026-11-02T16:40:19Z",
+            "tests": tests if tests is not None else {"pass": 10, "fail": 0, "skip": 1, "notes": []}}
+
+
+PR = {"number": 2487, "head": {"sha": "e5419d1af" + "0" * 31}, "labels": [{"name": "feature"}, {"name": "ready-for-test"}]}
+RUN = {"id": 41482555948, "html_url": "https://github.com/x/runs/1", "head_sha": PR["head"]["sha"]}
+DOC = {"feature": "db-econnreset-transient", "claim": "A socket reset answers 503; 2 prod 500s in 24 h.",
+       "metrics": [{"name": "unhandled 500s", "unit": "requests", "before": 2, "after": None, "n": 2, "where": "prod", "source": "journalctl | grep x|y"}],
+       "tests": [{"id": "apiOnError.socketreset", "fails_without_change": True, "without_change": "500 instead of 503"}],
+       "eval": [{"kind": "preprod-gate", "verdict": "PASS", "run_id": "e5419d1af000-20261102T170000Z", "reference": "r", "giga": "g", "commit": "e5419d1af000",
+                 "tests": {"pass": 213, "total": 214, "not_run": 0, "fail": 0, "tiers": {"light": {"checks": 142, "pass": 142, "fail": 0, "skip": 0}}},
+                 "latency_p50_ms": {"client.start": {"candidate": 115, "reference": 113, "state": "steady"}}}],
+       "rollback": "git revert"}
+
+
+class RenderTests(unittest.TestCase):
+    def render(self, jobs, evidence=None, pr=PR):
+        return pr_report.render(pr, RUN, jobs, [("evidence/2487-db-econnreset-transient.json", DOC, [])] if evidence is None else evidence,
+                                generated="2026-11-02 17:00 UTC")
+
+    def test_all_green(self):
+        md = self.render([job("api-int"), job("api-unit"), job("edge", "skipped", tests={})])
+        self.assertTrue(md.startswith(pr_report.MARKER))
+        self.assertIn("## ✅ PR report · all 2 CI jobs pass · 20 tests", md)
+        self.assertIn("✅ 2/2 jobs pass (1 skipped) | 20 tests pass, 0 fail, 2 skipped", md)
+        self.assertIn("| **Pre-prod gate** | ✅ PASS | 213/214 dynamic tests, 0 not run · latency 1/1 steps steady", md)
+        self.assertIn("without the change: _500 instead of 503_", md)
+        self.assertIn("journalctl \\| grep x\\|y", md)  # a pipe in a cell is escaped, the table holds
+
+    def test_the_panel_draws_jobs_tiers_and_latency_like_the_benchmaxxer(self):
+        md = self.render([job("api-unit", tests={"pass": 5927, "fail": 0, "skip": 27, "notes": []}), job("go (hosts/host-agent)", tests={"pass": 4072, "fail": 0, "skip": 115, "notes": []})])
+        self.assertEqual(md.count("```mermaid"), 3)                        # jobs, gate tiers, gate latency
+        self.assertIn('x-axis ["api-unit", "go host-agent"]', md)          # most tests first, short names
+        self.assertIn("  bar [5927, 4072]", md)
+        self.assertIn('title "Pre-prod gate latency p50 (bars = candidate, line = reference)"', md)
+        self.assertIn("  bar [115]\n  line [113]", md)
+        self.assertIn('"plotColorPalette":"#f4a261, #af8de8"', md)          # the Benchmaxxer theme
+
+    def test_no_numbers_no_chart(self):
+        self.assertEqual(pr_report.chart("t", [], []), "")
+        self.assertEqual(pr_report.chart("t", ["a"], [None]), "")
+        self.assertIn("title \"say 'hi'\"", pr_report.chart('say "hi"', ["a"], [1]))   # a quote cannot break the block
+
+    def test_a_failing_job_fails_the_report(self):
+        md = self.render([job("api-int", "failure", tests={"pass": 9, "fail": 1, "skip": 0, "notes": []}), job("edge")])
+        self.assertIn("## ❌ PR report · 1 CI job(s) failing", md)
+        self.assertIn("**1 fail**", md)
+
+    def test_running_jobs_say_so(self):
+        md = self.render([job("api-int"), job("go", None, "in_progress", tests={})])
+        self.assertIn("## ⏳ PR report · CI running · 1/2 jobs done", md)
+
+    def test_a_feature_pr_without_evidence_fails(self):
+        md = self.render([job("api-int")], evidence=[])
+        self.assertIn("evidence missing or invalid", md)
+        self.assertIn("| **Evidence** | ❌ missing |", md)
+        plain = dict(PR, labels=[{"name": "ready-for-test"}])
+        self.assertIn("## ✅", self.render([job("api-int")], evidence=[], pr=plain))
+
+    def test_invalid_evidence_and_a_review_gate_fail_with_the_problems_listed(self):
+        bad = copy.deepcopy(DOC)
+        bad["eval"][0]["verdict"] = "REVIEW"
+        md = self.render([job("api-int")], evidence=[("evidence/2487-x.json", bad, ["evidence/2487-x.json: claim: hedges ('should work')"])])
+        self.assertIn("evidence missing or invalid · pre-prod gate not PASS", md)
+        self.assertIn("- evidence/2487-x.json: claim: hedges ('should work')", md)
+
+
+class FakeGitHub(pr_report.GitHub):
+    def __init__(self, jobs):
+        super().__init__("o/r", token="t")
+        self.comments, self.calls, self._jobs = [], [], jobs
+
+    def _req(self, method, path, body=None, raw=False):
+        self.calls.append((method, path.split("?")[0]))
+        if path.startswith("/repos/o/r/pulls/"):
+            return copy.deepcopy(PR)
+        if "/actions/workflows/" in path:
+            return {"workflow_runs": [dict(RUN, status="completed", conclusion="success")]}
+        if path.endswith("/jobs") or "/jobs?" in path:
+            return {"jobs": copy.deepcopy(self._jobs)}
+        if path.endswith("/logs"):
+            return log(" 3 pass", " 0 fail")
+        if "/contents/evidence" in path:
+            raise RuntimeError("HTTP 404")
+        if "/issues/2487/comments" in path and method == "GET":
+            return copy.deepcopy(self.comments)
+        if method == "POST":
+            self.comments.append({"id": len(self.comments) + 1, "body": body["body"], "html_url": "u"})
+            return self.comments[-1]
+        if method == "PATCH":
+            cid = int(path.rsplit("/", 1)[1])
+            next(c for c in self.comments if c["id"] == cid)["body"] = body["body"]
+            return {}
+        raise AssertionError(path)
+
+
+class CommentTests(unittest.TestCase):
+    def run_main(self, gh):
+        orig = pr_report.GitHub
+        pr_report.GitHub = lambda repo: gh
+        try:
+            with redirect_stdout(io.StringIO()) as out:
+                pr_report.main(["--repo", "o/r", "--pr", "2487", "--post"])
+            return out.getvalue()
+        finally:
+            pr_report.GitHub = orig
+
+    def test_one_comment_kept_up_to_date(self):
+        gh = FakeGitHub([dict(job("api-int"), tests=None)])
+        gh.comments.append({"id": 9, "body": "someone else's comment", "html_url": "x"})
+        self.assertIn("created", self.run_main(gh))
+        self.assertIn("updated", self.run_main(gh))
+        mine = [c for c in gh.comments if pr_report.MARKER in c["body"]]
+        self.assertEqual(len(mine), 1)
+        self.assertIn("3 tests pass", mine[0]["body"])         # counted from the job's own log
+        self.assertEqual(gh.comments[0]["body"], "someone else's comment")
+
+    def test_a_run_that_skipped_everything_leaves_the_comment_alone(self):
+        gh = FakeGitHub([job("api-int", "skipped", tests={}), job("edge", "skipped", tests={})])
+        self.assertIn("left as it is", self.run_main(gh))
+        self.assertEqual(gh.comments, [])
+        self.assertNotIn(("POST", "/repos/o/r/issues/2487/comments"), gh.calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

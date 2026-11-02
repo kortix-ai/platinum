@@ -65,4 +65,18 @@ No other fields: free-form notes are where slop hides.
    Until the gate is mandatory in `promote-prod.yml`, a `live-dev` eval is the minimum. Put the missing gate run in `not_measured` with the reason.
 4. **After deploy:** measure the effect where users are, and add it as a new metric or eval in a follow-up commit.
 
+## The PR report
+
+After every Tests run, `.github/workflows/pr-report.yml` runs `evidence/pr_report.py` and keeps **one comment** on
+the PR up to date:
+
+- every CI job's result, duration and the tests it really ran, counted from its own log (bun, unittest,
+  pytest, shell suites, `go test -json`); a job whose log has no summary says so instead of counting;
+- the evidence file: valid or its problems, the claim, the metrics table, the tests that fail without the
+  change, the evals and the gaps;
+- the pre-prod gate: verdict, tiers and latency against the reference.
+
+The headline is ✅ only when every job that ran passed, a `feature` PR has valid evidence, and every gate in it
+is PASS. Run it by hand with `python3 evidence/pr_report.py --repo kortix-ai/platinum --pr <n> [--post]`.
+
 Examples: [`2482-expose-noop-no-audit.json`](2482-expose-noop-no-audit.json) (prod numbers, a discriminating integration test, a live-Dev eval) and [`2481-giga-lane-host-side.json`](2481-giga-lane-host-side.json) (a pre-prod gate eval).

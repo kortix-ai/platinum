@@ -1139,6 +1139,22 @@ func (m *Mount) loadLogRecs() {
 	m.saveLogRecsLocked()
 }
 
+// AdoptedFolders returns the folder records no commit has settled yet:
+// folders a sync or the drive change log made, as the version they were
+// made as (matched by inode once known). Unlike LogApplied they last until
+// a commit indexes the folder, however long that takes.
+func (m *Mount) AdoptedFolders() []AdoptEntry {
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	var out []AdoptEntry
+	for _, e := range m.adopt {
+		if e.Dir && !e.Gone {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // LogApplied returns the live log-applied records.
 func (m *Mount) LogApplied() []AdoptEntry {
 	m.adoptMu.Lock()

@@ -118,6 +118,66 @@ jobs:
             head -n 12 "$t/stack"
           done' 2>/dev/null | head -n 240 || true
 
+          # Every Cloud Hypervisor's open files against its own limit. A CH out
+          # of descriptors cannot accept on vsock.sock or api.sock: every host
+          # dial to the guest times out while the guest itself runs on
+          # (sbx_01M5YXAZ98X6T6CCH1PQ1D4N5Q on 51.158.248.122, 2026-11-02,
+          # ch.log "unable to accept local connection: TooManyOpenFiles").
+          # /proc/<pid>/fd, limits and cgroup never block on a wedged task.
+          echo "ch_fd_table (fds soft_limit sandbox pid, most first):"
+          sudo timeout 30 sh -c 'for p in /proc/[0-9]*; do
+            [ "$(cat "$p/comm" 2>/dev/null)" = cloud-hyperviso ] || continue
+            n=$(ls "$p/fd" 2>/dev/null | wc -l)
+            lim=$(awk "/^Max open files/ {print \$4}" "$p/limits" 2>/dev/null)
+            sbx=$(grep -o "sbx_[0-9A-Za-z]*" "$p/cgroup" 2>/dev/null | head -n 1)
+            echo "$n ${lim:-?} ${sbx:-?} ${p#/proc/}"
+          done' 2>/dev/null | sort -rn | head -n 60 || true
+          echo "host_agent_fds: $(sudo timeout 10 sh -c 'for p in $(systemctl show platinum-host-agent -p MainPID --value) $(pgrep -x vold 2>/dev/null); do printf "%s=%s " "$p" "$(ls /proc/$p/fd | wc -l)"; done' 2>/dev/null)"
+          # What the busiest CHs (and the named sandbox's) hold: descriptors by
+          # kind, and each unix socket by what it is (host dial into the guest,
+          # a guest connection out to a host port, the API) and who holds its
+          # other end, with queued bytes. A leak shows up as one row that grows.
+          ch_fd_detail() {
+            local pid=$1 ss_out=$2
+            echo "--- ch pid=$pid $(grep -o 'sbx_[0-9A-Za-z]*' /proc/$pid/cgroup 2>/dev/null | head -n 1)"
+            echo "fds_by_kind:"
+            sudo timeout 20 sh -c "for f in /proc/$pid/fd/*; do readlink \"\$f\"; done" 2>/dev/null \
+              | sed -E 's/^socket:\[[0-9]+\]$/socket/; s/^pipe:\[[0-9]+\]$/pipe/; s#/vms/sbx_[0-9A-Za-z]+/#/vms/<jail>/#; s#/vol/mounts/vm_[0-9A-Za-z]+/g[0-9]+/#/vol/mounts/<m>/#; s#^/dev/ublkb[0-9]+$#/dev/ublkbN#; s#^/dev/net/tun$#tun#; s#^/memfd:.*#memfd#' \
+              | sort | uniq -c | sort -rn | head -n 25
+            echo "unix_sockets (count kind peer ch_unread peer_unread):"
+            awk -v pid="$pid" '
+              { for (i = 1; i <= NF; i++) if ($i ~ /^users:/) u = $i
+                proc = "-"; if (match(u, /\("[^"]*",pid=[0-9]+/)) proc = substr(u, RSTART + 2, RLENGTH - 2)
+                sub(/",pid=/, ":", proc)
+                ino[$6] = proc; path[$6] = $5; q[$6] = $3
+                if (index(u, "pid=" pid ",")) { mine[$6] = $8; st[$6] = $2; rq[$6] = $3; sq[$6] = $4 } }
+              END { for (s in mine) {
+                  p = mine[s]; kind = "other"
+                  if (st[s] == "LISTEN") { n = path[s]; sub(/.*\//, "", n); kind = "listen_" n " backlog=" rq[s] }
+                  else if (path[s] ~ /\/vsock\.sock$/) kind = "host_dial_into_guest"
+                  else if (path[s] ~ /\/api\.sock$/) kind = "api"
+                  else if (path[p] ~ /\/vsock\.sock_[0-9]+$/) { n = path[p]; sub(/.*_/, "", n); kind = "guest_to_host_port_" n }
+                  else if (path[s] ~ /\/vsock\.sock_[0-9]+$/) kind = "listener"
+                  peer = (p in ino) ? ino[p] : "none"
+                  key = kind " peer=" peer " ch_unread=" (rq[s] > 0 ? "yes" : "no") " peer_unread=" ((p in q) && q[p] > 0 ? "yes" : "no")
+                  c[key]++ }
+                for (k in c) print c[k], k }' "$ss_out" | sort -rn | head -n 20
+          }
+          ss_out=$(mktemp)
+          sudo timeout 30 ss -xapn 2>/dev/null > "$ss_out" || true
+          detail_pids=$(sudo timeout 30 sh -c 'for p in /proc/[0-9]*; do
+            [ "$(cat "$p/comm" 2>/dev/null)" = cloud-hyperviso ] || continue
+            echo "$(ls "$p/fd" 2>/dev/null | wc -l) ${p#/proc/}"
+          done' 2>/dev/null | sort -rn | head -n 3 | awk '{print $2}')
+          if [ -n "${PT_SANDBOX:-}" ]; then
+            detail_pids="$(sudo timeout 20 sh -c "grep -l '$PT_SANDBOX' /proc/[0-9]*/cgroup 2>/dev/null" | while read -r cg; do
+              p=${cg%/cgroup}; [ "$(cat "$p/comm" 2>/dev/null)" = cloud-hyperviso ] && echo "${p#/proc/}"; done) $detail_pids"
+          fi
+          for pid in $(printf '%s\n' $detail_pids | awk '!seen[$0]++'); do
+            ch_fd_detail "$pid" "$ss_out"
+          done
+          rm -f "$ss_out"
+
           echo "kernel_hung_task_and_io_errors:"
           sudo timeout 15 dmesg -T 2>/dev/null \
             | grep -Ei 'blocked for more than|hung_task|I/O error|nvme|blk_update_request|EXT4-fs (error|warning)|Buffer I/O|reset controller|fuse' \

@@ -12,8 +12,10 @@ package main
 //     replaced) and its folder is there. The guest renames the file: no data
 //     moves, and the inode, size and mtime stay.
 //   - mkdir: the path is absent and its folder is there.
-//   - rmdir: the path is a folder, and empty (rmdir refuses one that is not:
-//     a file the guest made inside it keeps it).
+//   - rmdir: the path is the folder the writer removed (the merge's rule,
+//     volimg R10): the version this mount knows it by is the writer's base
+//     version or older, never one made again since. And it is empty (rmdir
+//     refuses one that is not: a file the guest made inside it keeps it).
 //
 // Anything else is left to the merge, and the next volume.sync brings the
 // result. Every op is guarded again in the guest a few microseconds before
@@ -54,20 +56,37 @@ type volNSStep struct {
 	kind   byte
 	expSrc string // M: the source's stat line
 	expDst string // M: the destination's stat line, MISSING: absent
+	// R, of a folder the log made: its version and inode. A removal the
+	// guest refuses leaves the folder recorded as the writer's again
+	// (volNSKeptFolder), not as gone.
+	dirVid string
+	dirIno uint64
+}
+
+// volNSFolder is the version of a folder the guest holds, as this mount
+// knows it (volLogFolderOf).
+type volNSFolder struct {
+	vid   string
+	known bool
+	// logMade: a sync or the drive change log made it (not yet in a
+	// commit of this mount's that its index shows).
+	logMade bool
 }
 
 // volLogPlanNS decides which of a run of mv/mkdir/rmdir entries (seq order)
 // the guest gets. locals is the guest's state of every path and parent the
 // entries name; cur gives the version the guest holds at a file path when
-// it is one this mount knows (known false otherwise). Pure: the guest ops
-// are guarded again when they run.
-func volLogPlanNS(entries []volLogEntry, locals map[string]volLocal, cur func(p string, l volLocal) (vid string, known bool)) ([]volNSStep, map[string]int) {
+// it is one this mount knows (known false otherwise), folder the same for a
+// folder. Pure: the guest ops are guarded again when they run.
+func volLogPlanNS(entries []volLogEntry, locals map[string]volLocal, cur func(p string, l volLocal) (vid string, known bool),
+	folder func(p string, l volLocal) volNSFolder) ([]volNSStep, map[string]int) {
 	n := map[string]int{}
 	sim := make(map[string]volLocal, len(locals))
 	for p, l := range locals {
 		sim[p] = l
 	}
-	simCur := map[string]string{} // versions the planned ops leave
+	simCur := map[string]string{}      // versions the planned ops leave
+	simDir := map[string]volNSFolder{} // folders the planned ops make
 	curOf := func(p string) (string, bool) {
 		if v, ok := simCur[p]; ok {
 			return v, true
@@ -121,6 +140,7 @@ func volLogPlanNS(entries []volLogEntry, locals map[string]volLocal, cur func(p 
 			}
 			steps = append(steps, volNSStep{e: e, kind: 'K'})
 			sim[e.Path] = volLocal{exists: true, isDir: true}
+			simDir[e.Path] = volNSFolder{vid: e.Vid, known: true, logMade: true}
 		case "rmdir":
 			l := sim[e.Path]
 			if absent(l) {
@@ -130,14 +150,84 @@ func volLogPlanNS(entries []volLogEntry, locals map[string]volLocal, cur func(p 
 				n["kept"]++
 				continue
 			}
-			steps = append(steps, volNSStep{e: e, kind: 'R'})
+			f, ok := simDir[e.Path]
+			if !ok {
+				f = folder(e.Path, l)
+			}
+			if !f.known || !volLogFolderSeen(f.vid, e.BaseVid) {
+				n["kept"]++ // made again since, or not known: the merge's
+				continue
+			}
+			st := volNSStep{e: e, kind: 'R'}
+			if f.logMade {
+				st.dirVid, st.dirIno = f.vid, l.ino
+			}
+			steps = append(steps, st)
 			sim[e.Path] = volLocal{}
 			simCur[e.Path] = ""
+			delete(simDir, e.Path)
 		default:
 			n["skipped"]++
 		}
 	}
 	return steps, n
+}
+
+// volLogFolderSeen reports whether the folder a mount holds at version v is
+// one a writer whose base had it at version base removed: the same version,
+// or one no newer (the mount's own vid from an earlier commit, when only its
+// times moved). As the merge decides it (volimg R10). A writer that sent no
+// base version removed whatever was there, as before.
+func volLogFolderSeen(v, base string) bool {
+	if v == base || base == "" {
+		return true
+	}
+	bv, err := volimg.ParseULID(base)
+	if err != nil {
+		return true
+	}
+	cv, err := volimg.ParseULID(v)
+	if err != nil {
+		return false
+	}
+	return !volimg.VidAfter(cv, bv)
+}
+
+// volLogFolderOf is the version of the folder the guest holds at p, when
+// this mount knows it by its inode: the one a sync or the log made there
+// and no commit has indexed yet (copied: vold's records of it), or the
+// mount's commit's (mIdx), while the guest still has that same folder. A
+// folder the guest made itself, or made again, is neither.
+func volLogFolderOf(ctx context.Context, copied map[string]vold.AdoptEntry, mIdx *volimg.Index, p string, local volLocal) volNSFolder {
+	if !local.exists || !local.isDir || local.isLink || local.ino == 0 {
+		return volNSFolder{}
+	}
+	var f volNSFolder
+	if r, ok := copied[p]; ok && r.Dir && !r.Gone && r.Ino == local.ino {
+		f = volNSFolder{vid: r.Vid, known: true, logMade: true}
+	}
+	// The mount's commit's version, when it is the same folder and newer
+	// than the record (a record can outlive the version it names).
+	if e, ok, err := mIdx.Lookup(ctx, p); err == nil && ok && e.Type == volimg.TypeDir && e.Ino == local.ino {
+		v := volimg.VidString(e.Vid)
+		if !f.known || volLogVidNewer(v, f.vid) {
+			f = volNSFolder{vid: v, known: true}
+		}
+	}
+	return f
+}
+
+// volLogVidNewer reports whether version a was made after version b.
+func volLogVidNewer(a, b string) bool {
+	av, err := volimg.ParseULID(a)
+	if err != nil {
+		return false
+	}
+	bv, err := volimg.ParseULID(b)
+	if err != nil {
+		return false
+	}
+	return volimg.VidAfter(av, bv)
 }
 
 // volNSScript runs planned steps in order, each guarded in place:
@@ -235,6 +325,23 @@ func volNSRecords(steps []volNSStep, at int64) []vold.AdoptEntry {
 	return out
 }
 
+// volNSKeptFolder is the record a removal the guest refused leaves for a
+// folder the log made: the writer's folder again. The removal was recorded
+// as gone before it ran; left so, the folder (still there, something in
+// it) matched no record, and the next commit indexed it as this mount's own
+// new folder, absent from its base: the merge brought it back at head after
+// its writer had removed it.
+func volNSKeptFolder(s volNSStep, now time.Time) (vold.AdoptEntry, bool) {
+	if s.kind != 'R' || s.dirVid == "" {
+		return vold.AdoptEntry{}, false
+	}
+	a := vold.AdoptEntry{Path: s.e.Path, Vid: s.dirVid, Dir: true, Ino: s.dirIno, LogAt: now.UnixMilli()}
+	if s.dirIno == 0 {
+		a.Pending = true // made in this run: matched as a folder by type
+	}
+	return a, true
+}
+
 // stepNS applies a run of mv, mkdir and rmdir entries, in seq order, under
 // the mount's file gate (a step of volLogApply, between the file batches
 // before and after it).
@@ -319,8 +426,24 @@ func (a *volLogApplier) stepNS(ctx context.Context, s volLogStep) error {
 	}
 	synced, _ := volSynced.LoadOrStore(a.mountID, map[string]volSyncedFile{})
 	done := synced.(map[string]volSyncedFile)
+	// Folders a sync or the log made that no commit has indexed yet: the
+	// unsettled adoption records (kept until a commit settles them), and
+	// the log's own records of the last minute (they may be newer).
+	copied := map[string]vold.AdoptEntry{}
+	if recs, err := a.c.AdoptedFolders(ctx, a.mountID, a.gen); err == nil {
+		for _, r := range recs {
+			copied[r.Path] = r
+		}
+	}
+	for _, r := range mi.LogApplied {
+		if r.Dir && !r.Gone {
+			copied[r.Path] = r
+		}
+	}
 	steps, pn := volLogPlanNS(run, locals, func(p string, l volLocal) (string, bool) {
 		return volLogCurOf(ctx, a.mountID, mIdx, done, p, l)
+	}, func(p string, l volLocal) volNSFolder {
+		return volLogFolderOf(ctx, copied, mIdx, p, l)
 	})
 	for k, v := range pn {
 		n[k] += v
@@ -379,6 +502,14 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 		tag, rest, _ := strings.Cut(l, " ")
 		if tag != "OK" {
 			n["kept"]++
+			if r, ok := volNSKeptFolder(s, now); ok {
+				for _, k := range made {
+					if k.Path == r.Path {
+						r = k // made in this chunk: its record by inode
+					}
+				}
+				made = append(made, r)
+			}
 			continue
 		}
 		n["applied"]++
