@@ -13,13 +13,14 @@
 // UPDATE — the id rotation, and what stays put when the budget is exhausted or
 // the failure is terminal.
 
-import { expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { expect, beforeAll, afterAll, beforeEach, describe } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeHostCommand, cleanupOrg } from '../test/factories';
 import { hostsRoute } from './hosts';
 import { BUILD_MAX_ATTEMPTS } from '../buildRetry';
+import { DEFAULT_HOST_BUILD_SLOTS } from '../buildOps';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -205,4 +206,130 @@ dbTest('a stale duplicate complete for the ROTATED-AWAY id is a harmless no-op',
   expect(after.id).toBe(retry.id);
   expect(after.status).toBe('pending');
   expect(after.attempts).toBe(retry.attempts);
+});
+
+// The LAST attempt runs on another host. A retry re-queues on the host that
+// just failed it, and that host then has a free slot, so the queue rebalance
+// never moved it: a failure the host causes ran every attempt there.
+describe('the final build retry', () => {
+  const REGION = 'fr-par';
+  const mine: string[] = [];
+  const parked: string[] = [];
+  const readyHost = async () => {
+    const id = await makeHost(pg as any, { state: 'ready', region: REGION, lastHeartbeat: new Date() });
+    mine.push(id);
+    return id;
+  };
+  // Placement breaks ties at random: only this suite's hosts (or just `keep`)
+  // are ready here.
+  const isolate = async (...keep: string[]) => {
+    const rows = await pg!`UPDATE hosts SET state = 'draining'
+                            WHERE region = ${REGION} AND state = 'ready' AND NOT (id = ANY(${keep.length ? keep : mine})) RETURNING id`;
+    for (const r of rows as any[]) parked.push(r.id);
+  };
+  const buildOn = async (src: string, attempts: number, name?: string) => {
+    const tpl = await makeTemplate(pg as any, { state: 'building', hostId: src, region: REGION });
+    await pg!`UPDATE templates SET org_id = ${orgId}, name = ${name ?? 'retry-move-' + tpl.slice(-8)} WHERE id = ${tpl}`;
+    const cmd = await makeHostCommand(pg as any, { hostId: src, templateId: tpl }, {
+      op: 'template.build_from_context', status: 'in_progress', attempts,
+    });
+    return { tpl, cmd };
+  };
+  const rowOf = async (tpl: string) => (await pg!`
+    SELECT hc.id, hc.host_id, hc.status, hc.attempts, hc.picked_at, t.host_id AS tpl_host
+      FROM host_commands hc JOIN templates t ON t.id = hc.payload->>'templateId'
+     WHERE t.id = ${tpl}`)[0] as any;
+
+  afterAll(async () => {
+    if (!pg) return;
+    if (parked.length) await pg`UPDATE hosts SET state = 'ready' WHERE id = ANY(${parked})`;
+    await pg`DELETE FROM host_commands WHERE host_id = ANY(${mine})`;
+    await pg`DELETE FROM host_events WHERE host_id = ANY(${mine})`;
+    await pg`UPDATE templates SET host_id = NULL WHERE host_id = ANY(${mine})`;
+    await pg`DELETE FROM hosts WHERE id = ANY(${mine})`;
+  });
+
+  dbTest('moves to another healthy host with a free slot; earlier ones stay', async () => {
+    const src = await readyHost();
+    const other = await readyHost();
+    await isolate();
+
+    // Attempt 2 keeps the source host's layer cache.
+    const first = await buildOn(src, 0);
+    expect(await (await complete(src, { commandId: first.cmd, status: 'failed', errorMessage: 'podman build: exit status 1' })).json())
+      .toMatchObject({ retry: true, attempts: 1 });
+    expect((await rowOf(first.tpl)).host_id).toBe(src);
+
+    const last = await buildOn(src, BUILD_MAX_ATTEMPTS - 2);
+    const res = await complete(src, { commandId: last.cmd, status: 'failed', errorMessage: 'podman build: exit status 1' });
+    expect(await res.json()).toMatchObject({ retry: true, attempts: BUILD_MAX_ATTEMPTS - 1 });
+    const moved = await rowOf(last.tpl);
+    expect(moved.id).not.toBe(last.cmd);
+    expect(moved.host_id).toBe(other);
+    expect(moved.tpl_host).toBe(other);
+    expect(moved.status).toBe('pending');
+    expect(moved.picked_at).toBeNull();
+
+    // A duplicate report of the old id from the source changes nothing.
+    const dup = await complete(src, { commandId: last.cmd, status: 'failed', errorMessage: 'podman build: exit status 1' });
+    expect(await dup.json()).toMatchObject({ ok: true });
+    expect(await rowOf(last.tpl)).toEqual(moved);
+  });
+
+  dbTest('stays on the source when no other host has a free slot', async () => {
+    const src = await readyHost();
+    await isolate();
+    // The other hosts this suite made are full.
+    for (const h of mine.filter((h) => h !== src)) {
+      for (let i = 0; i < DEFAULT_HOST_BUILD_SLOTS; i++) await buildOn(h, 0).then(({ cmd }) => cmd);
+    }
+    const last = await buildOn(src, BUILD_MAX_ATTEMPTS - 2);
+    const res = await complete(src, { commandId: last.cmd, status: 'failed', errorMessage: 'podman build: exit status 1' });
+    expect(await res.json()).toMatchObject({ retry: true, attempts: BUILD_MAX_ATTEMPTS - 1 });
+    const kept = await rowOf(last.tpl);
+    expect(kept.host_id).toBe(src);
+    expect(kept.tpl_host).toBe(src);
+  });
+
+  // The source is live and just freed a slot. A cordoned host, or one that has
+  // missed beats, is a worse place for the last attempt than where it is.
+  const lastFailsOn = async (src: string) => {
+    const last = await buildOn(src, BUILD_MAX_ATTEMPTS - 2);
+    const res = await complete(src, { commandId: last.cmd, status: 'failed', errorMessage: 'podman build: exit status 1' });
+    expect(await res.json()).toMatchObject({ retry: true, attempts: BUILD_MAX_ATTEMPTS - 1 });
+    return rowOf(last.tpl);
+  };
+
+  dbTest('stays on the source when the only other host is cordoned', async () => {
+    const src = await readyHost();
+    const other = await readyHost();
+    await pg!`UPDATE hosts SET metadata = jsonb_build_object('cordoned', true) WHERE id = ${other}`;
+    await isolate(src, other);
+    expect((await lastFailsOn(src)).host_id).toBe(src);
+  });
+
+  dbTest('stays on the source when the only other host has missed beats', async () => {
+    const src = await readyHost();
+    const other = await readyHost();
+    await pg!`UPDATE hosts SET last_heartbeat = now() - interval '150 seconds' WHERE id = ${other}`;
+    await isolate(src, other);
+    expect((await lastFailsOn(src)).host_id).toBe(src);
+  });
+
+  // The moved row ends on the target, so it alone would say the lineage builds
+  // fine everywhere it ran. The host it left failed two attempts.
+  dbTest('the host it left still counts against the lineage', async () => {
+    const src = await readyHost();
+    const other = await readyHost();
+    await isolate(src, other);
+    const name = `retry-moved-lineage-${Date.now().toString(16).padStart(12, '0')}`;
+    const last = await buildOn(src, BUILD_MAX_ATTEMPTS - 2, name);
+    await complete(src, { commandId: last.cmd, status: 'failed', errorMessage: 'podman build: exit status 1' });
+    const moved = await rowOf(last.tpl);
+    expect(moved.host_id).toBe(other);
+    await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${moved.id}`;
+
+    const { lineageAvoidHosts } = await import('../buildScheduler');
+    expect(await lineageAvoidHosts(orgId, name)).toEqual([src]);
+  });
 });

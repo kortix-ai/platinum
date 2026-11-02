@@ -12,7 +12,8 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
   {
     q: 'How does billing work?',
-    a: 'Per-second, only while a sandbox runs: $0.0324 per vCPU-hour plus $0.0108 per GB of RAM-hour. A stopped sandbox costs at most its disk ($0.0526 per GB-month). Prepaid credits, no subscription. New accounts get $10 free.',
+    a: 'Per-second, only while a sandbox runs: $0.0324 per vCPU-hour plus $0.0108 per GB of RAM-hour. A stopped sandbox costs only its disk ($0.0526 per GB-month) and its snapshots. Egress to the internet is $0.04 per GiB. Snapshots, volumes, and template builds are metered too, and the billing docs list every rate. Prepaid credits, no subscription: you add credit, sandboxes spend it.',
+    links: [{ href: '/docs/billing', label: 'All rates →' }],
   },
   {
     q: 'How can it cost a third less than the other sandbox clouds?',
@@ -32,7 +33,7 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
   {
     q: 'Do sandboxes keep their state?',
-    a: 'Yes. Stop a sandbox and resume it later exactly where it was; snapshot a running box and fork identical copies on demand. Long-stopped sandboxes are archived to durable storage and resume from there. State is never silently deleted.',
+    a: 'Yes. Stop a sandbox and start it later: its files come back, and so do its memory and running processes whenever the saved memory image can be used. When it cannot, the sandbox cold-boots its disk, the processes from before the stop are gone, and the start response says so. Expect network connections open at the stop to drop. Snapshots and forks copy the disk only, so a fork is a fresh boot of the parent\'s files. Long-stopped sandboxes are archived to durable storage and resume from there.',
   },
   {
     q: 'Can I run Platinum on-prem?',

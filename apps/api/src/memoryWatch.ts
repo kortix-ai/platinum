@@ -199,15 +199,40 @@ async function ownCgroupPath(): Promise<string | null> {
   }
 }
 
-export async function readOwnMemory(): Promise<{ usedBytes: number; limitBytes: number } | null> {
+/**
+ * Clean page cache in a cgroup's memory.stat: the file LRU pages less those
+ * dirty or under writeback. The kernel drops these before it kills anything,
+ * so they are not memory the process is at risk of running out of.
+ */
+export function pageCacheBytes(stat: string): number {
+  const v: Record<string, number> = {};
+  for (const line of stat.split('\n')) {
+    const [k, n] = line.split(' ');
+    if (k && n !== undefined) v[k] = Number(n) || 0;
+  }
+  const clean = (v.active_file ?? 0) + (v.inactive_file ?? 0) - (v.file_dirty ?? 0) - (v.file_writeback ?? 0);
+  return Math.max(0, clean);
+}
+
+/**
+ * The cgroup's memory less its clean page cache, which memory.current also
+ * counts. Prod 2026-10-29 22:39: the self-heal handed over at "rss 4.26 GB"
+ * with the process at 1.87 GB; 2.1-2.6 GB of it was page cache, the volume
+ * block sweep's spill files (/tmp/pt-vol-sweep-*). That cache
+ * is reclaimed before any OOM, so counting it handed over a healthy instance
+ * and drained its 127 in-flight requests.
+ */
+export async function readOwnMemory(): Promise<{ usedBytes: number; limitBytes: number; pageCacheBytes: number } | null> {
   const cg = await ownCgroupPath();
   if (!cg) return null;
-  const [used, limit] = await Promise.all([
+  const [used, limit, stat] = await Promise.all([
     readCgroupNumber(`${cg}/memory.current`),
     readCgroupNumber(`${cg}/memory.max`),
+    Bun.file(`${CGROUP_ROOT}/${cg}/memory.stat`).text().catch(() => ''),
   ]);
   if (used === null || limit === null) return null;
-  return { usedBytes: used, limitBytes: limit };
+  const cache = Math.min(used, pageCacheBytes(stat));
+  return { usedBytes: used - cache, limitBytes: limit, pageCacheBytes: cache };
 }
 
 /**
@@ -988,9 +1013,11 @@ export function startMemoryWatch(): void {
       // happened.
       if (dueForReport) {
         lastReportAt = now;
-        // `rss=`/`rssPeak=` are the cgroup reading (the keys operators and
-        // alert-cron grep for); `processRss=` is this process alone.
+        // `rss=`/`rssPeak=` are the cgroup reading less its clean page cache
+        // (the keys operators and alert-cron grep for); `pageCache=` is that
+        // cache; `processRss=` is this process alone.
         console.log(`[mem] rss=${gb(m.usedBytes)} rssPeak=${gb(peakBytes)} processRss=${gb(heap.rss)} ` +
+          `pageCache=${gb(m.pageCacheBytes)} ` +
           `maxRate=${(fastestBytesPerS / 1024 ** 2).toFixed(0)}MB/s excursions=${excursions} ` +
           `heapUsed=${gb(heap.heapUsed)} ` +
           `heapTotal=${gb(heap.heapTotal)} external=${gb(heap.external)} ` +

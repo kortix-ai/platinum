@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -120,11 +121,14 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	run := &volSyncRun{sandboxID: p.SandboxID, cancel: cancel}
 	volSyncRuns[p.MountID] = run
 	volSyncMu.Unlock()
-	behind := false
+	behind, stalled := false, false
 	defer func() {
 		volSyncMu.Lock()
 		delete(volSyncRuns, p.MountID)
 		volSyncMu.Unlock()
+		if !stalled {
+			volSyncStallEnd(p.MountID)
+		}
 		volSyncFollowUp(p.SandboxID, p.MountID, behind)
 	}()
 	var res map[string]any
@@ -144,7 +148,10 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 			// recorded, and the resume (or the next head move) goes on.
 			return map[string]any{"skipped": "sandbox_stopping"}, nil
 		}
-		if !again {
+		if d, retry := volSyncDeferred(err); !again || d != "" && retry {
+			// A deferral this host retries itself ends the run: the
+			// follow-up covers the sync that coalesced, and another pass
+			// now runs into the same stall.
 			break
 		}
 	}
@@ -163,8 +170,17 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		// failed one is retried like one that came back behind.
 		behind = true
 	}
+	if errors.Is(err, errVolSyncStalled) {
+		if since, giveUp := volSyncStall(p.MountID); giveUp {
+			// A stall that does not end is a failure after all: it pages
+			// once, and the minute reconcile goes on from here.
+			return nil, fmt.Errorf("sync: stalled for %s of syncs in a row; the last: %v", since.Round(time.Second), err)
+		}
+		stalled = true
+	}
 	if d, again := volSyncDeferred(err); d != "" {
-		log.Printf("[host-agent] %s: volume.sync %s: %v", p.SandboxID, p.MountID, err)
+		// A log line, not a failure: the command ends done.
+		log.Printf("[host-agent] %s: volume.sync %s deferred (%s): %v", p.SandboxID, p.MountID, d, err)
 		behind = behind || again
 		return map[string]any{"deferred": d}, nil
 	}
@@ -192,6 +208,17 @@ func volSyncDeferred(err error) (deferred string, again bool) {
 		// read's own wait. Head will not move for it, so the host tries again
 		// itself (and the minute reconcile backs that up).
 		return "deriving", true
+	case errors.Is(err, errVolSyncStalled):
+		// A wait before the apply (the commit's merge, the hold behind a
+		// commit in flight, a head read) outlasted its budget: the control
+		// plane or a merge stalled. Nothing was applied, so the host tries
+		// again itself, backing off (and the minute reconcile backs that up).
+		return "stalled", true
+	case errors.Is(err, errVolHeadBusy):
+		// The CP was stalled or shedding load past the head read's budget.
+		// Head need not move for it, so the host tries again itself, backing
+		// off (and the minute reconcile backs that up).
+		return "cp_busy", true
 	}
 	return "", false
 }
@@ -263,7 +290,8 @@ func volSyncFollowUp(sandboxID, mountID string, behind bool) {
 			r.delay = volSyncRetryMax
 		}
 	}
-	r.timer = time.AfterFunc(r.delay, func() { volSyncRetryRun(sandboxID, mountID) })
+	run := volSyncRetryRun // read here, not when the timer fires
+	r.timer = time.AfterFunc(r.delay, func() { run(sandboxID, mountID) })
 }
 
 // volCancelSyncs cancels the syncs running on a sandbox's mounts, for its
@@ -334,6 +362,77 @@ var errVolSyncUnsettled = &vold.CodedError{Code: "commit_failed", Msg: volSyncUn
 // errVolSyncYielded is a sync that let a detach, a pull or a stop have the
 // mount before it applied anything: a deferral, never a failure.
 var errVolSyncYielded = &vold.CodedError{Code: "commit_failed", Msg: "sync: yielded the mount to a detach, pull or stop before applying anything", Retryable: true}
+
+// errVolSyncStalled is a sync whose commit, commit hold or head read ran
+// out of its budget before the sync applied anything: a control plane whose
+// database stalled holds the commit's merge, the commit in flight the hold
+// waits behind, and the head read. A deferral, never a failure.
+var errVolSyncStalled = &vold.CodedError{Code: "unavailable", Msg: "sync: a wait before the apply outlasted its budget", Retryable: true}
+
+// volSyncCommitBudget bounds the sync's commit and its merge wait. The
+// hold, which waits out a commit in flight, waits until volSyncApplyReserve
+// before the sync's deadline: a healthy commit uploading gigabytes can take
+// minutes, while one a stalled control plane keeps in flight makes the sync
+// give up with nothing applied and the reserve still left for the apply.
+// (Variables for tests.)
+var (
+	volSyncCommitBudget = 2 * time.Minute
+	volSyncApplyReserve = time.Minute
+)
+
+// volSyncHoldCtx bounds the sync's hold: up to volSyncApplyReserve before
+// the sync's deadline.
+func volSyncHoldCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if dl, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(ctx, dl.Add(-volSyncApplyReserve))
+	}
+	return context.WithCancel(ctx)
+}
+
+// volSyncStalled is err as errVolSyncStalled when a wait of the sync's own
+// ran out (a budget, or the sync's deadline), else nil.
+func volSyncStalled(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w (%v)", errVolSyncStalled, err)
+	}
+	return nil
+}
+
+// volSyncStallFor: syncs of a mount deferred "stalled" in a row for this
+// long fail instead, once (a variable for tests). A stall that long (a
+// merge that never lands, a commit stuck behind a guest that does not
+// answer) is not the control plane catching its breath.
+var volSyncStallFor = 5 * time.Minute
+
+var (
+	volSyncStallMu sync.Mutex
+	volSyncStalls  = map[string]time.Time{} // mountID -> its first stall in a row
+)
+
+// volSyncStall records a stalled sync of mountID: how long the mount has
+// stalled, and whether that is past volSyncStallFor (which starts it over).
+func volSyncStall(mountID string) (time.Duration, bool) {
+	volSyncStallMu.Lock()
+	defer volSyncStallMu.Unlock()
+	first, ok := volSyncStalls[mountID]
+	if !ok {
+		volSyncStalls[mountID] = time.Now()
+		return 0, false
+	}
+	since := time.Since(first)
+	if since < volSyncStallFor {
+		return since, false
+	}
+	delete(volSyncStalls, mountID)
+	return since, true
+}
+
+// volSyncStallEnd ends mountID's stalls in a row: a sync ended otherwise.
+func volSyncStallEnd(mountID string) {
+	volSyncStallMu.Lock()
+	delete(volSyncStalls, mountID)
+	volSyncStallMu.Unlock()
+}
 
 // volSyncYieldPoll is how often a waiting sync looks for someone wanting
 // its mount's gate (a variable for tests).
@@ -452,10 +551,15 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// clean while the guest still holds writes in its page cache, and the
 	// commit's guest sync is what brings them down (a no-op commit is cheap).
 	m := mi.BaseRef
-	res, err := c.Commit(wctx, mountID, mi.Generation, vold.CommitOpts{Reason: "sync", WaitMerge: true})
+	cctx, ccancel := context.WithTimeout(wctx, volSyncCommitBudget)
+	res, err := c.Commit(cctx, mountID, mi.Generation, vold.CommitOpts{Reason: "sync", WaitMerge: true})
+	ccancel()
 	if err != nil {
 		if yielded() {
 			return nil, errVolSyncYielded
+		}
+		if serr := volSyncStalled(err); serr != nil {
+			return nil, serr
 		}
 		return nil, err
 	}
@@ -486,7 +590,19 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	defer unhold()
 	var hr vold.HeadResp
 	for try := 1; ; try++ {
-		if err := c.HoldAs(ctx, mountID, mi.Generation, holder, vold.MaxHold); err != nil {
+		// The hold waits out a commit in flight, which a stalled control
+		// plane can keep in flight for minutes.
+		hctx, hcancel := volSyncHoldCtx(ctx)
+		err := c.HoldAs(hctx, mountID, mi.Generation, holder, vold.MaxHold)
+		hcancel()
+		if err != nil {
+			// The hold the daemon still grants once that commit ends must
+			// not come back: release it (a release never waits).
+			held = true
+			unhold()
+			if serr := volSyncStalled(err); serr != nil {
+				return nil, serr
+			}
 			return nil, fmt.Errorf("sync: hold commits: %w", err)
 		}
 		held = true
@@ -513,6 +629,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if err == nil && hr.Head.ImageSha == "" {
 			err = errors.New("no head image")
 		}
+		if serr := volSyncStalled(err); serr != nil {
+			return nil, serr
+		}
 		if err != nil {
 			return nil, fmt.Errorf("sync: head: %w", err)
 		}
@@ -527,6 +646,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if _, err := (volCP{}).AwaitSettledHead(wctx, mountID, 20*time.Second); err != nil {
 			if yielded() {
 				return nil, errVolSyncYielded
+			}
+			if serr := volSyncStalled(err); serr != nil {
+				return nil, serr
 			}
 			return nil, fmt.Errorf("sync: head: %w", err)
 		}
@@ -586,10 +708,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		return hImg, nil
 	}
 
-	// 3/4. Apply: deletes deepest first, then writes shallowest first.
+	// 3/4. Apply: writes (folders shallowest first, files oldest first),
+	// then deletes deepest first (volSyncLateDels).
 
 	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: sh.step}
-	g.noReplace = volGuestNoReplace(ctx, sandboxID)
+	g.noReplace, g.batchStage = volGuestStageCaps(ctx, sandboxID)
 	// SQLite databases are applied whole, one guarded set each
 	// (vol_sync_sqlite.go), never file by file.
 	fams, err := volSQLiteFamilies(ctx, mIdx, hIdx, changes)
@@ -703,9 +826,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// Files are removed and replaced by one guarded batch per sync (see
 	// volGuardedOps): each op re-checks the path right before it acts, so a
 	// write the guest makes meanwhile is never thrown away.
-	// A git directory's removals wait for every write of the pass (see
-	// volSyncGitDels).
-	dels, gitDels := volSyncGitDels(dels)
+	// Removals wait for every write of the pass, but those that clear the
+	// way for one (see volSyncLateDels).
+	dels, lateDels := volSyncLateDels(dels, writes)
 	// Held from the removals through their records as head's.
 	remove := func(dels []volimg.Change) error {
 		if len(dels) > 0 {
@@ -866,6 +989,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 				return nil, fmt.Errorf("sync: head image: %w", err)
 			}
 			a, err := g.writeFile(ctx, ch.Path, e, func(w io.Writer) error {
+				volFromHead(ctx, c, mi, x, e)
 				return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
 			})
 			if err != nil {
@@ -948,7 +1072,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		volPlaced(ctx, c, mountID, mi.Generation, links)
 	}
 	sh.off()
-	volSyncGitFirst(staged)
+	volSyncStageOrder(staged)
 	for i := 0; i < len(staged); {
 		if i > 0 && (time.Since(start) > volSyncBudget || volMountOpWanted(mountID)) {
 			partial = true
@@ -988,6 +1112,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			continue
 		}
 		n, err := g.applyChunk(ctx, c, mi, chunk, func(e *volimg.Entry, w io.Writer) error {
+			volFromHead(ctx, c, mi, x, e)
 			return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
 		}, done)
 		applied, kept = applied+n.applied, kept+n.kept
@@ -995,12 +1120,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, err
 		}
 	}
-	// A git directory's removals, once every write is in: a pass cut short
-	// leaves them to the next one (the mount still holds them, so its diff
-	// still has them).
-	if !partial && len(gitDels) > 0 {
+	// The removals, once every write is in: a pass cut short leaves them to
+	// the next one (the mount still holds them, so its diff still has them).
+	if !partial && len(lateDels) > 0 {
 		yield()
-		if err := remove(gitDels); err != nil {
+		if err := remove(lateDels); err != nil {
 			return nil, err
 		}
 	}
@@ -1231,9 +1355,11 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		}
 	}
 
-	// Deletes deepest first, then directories shallowest first (batch 1);
-	// files are staged into the directories that now exist, then renamed
-	// into place with the symlinks and the SQLite databases (batch 2).
+	// Directories shallowest first, with the deletes that clear the way for
+	// a write (batch 1); files are staged into the directories that now
+	// exist, then renamed into place oldest first with the symlinks and the
+	// SQLite databases (batch 2); then the other deletes, deepest first
+	// (batch 3; see volSyncLateDels).
 	// A database and its sidecars are one "sqlite" op (volViewSQLite),
 	// never a file each: a database beside the other version's -wal or
 	// -journal is a corrupt one. A database head removes goes before the
@@ -1255,7 +1381,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	}
 	sort.SliceStable(dels, func(i, j int) bool { return volimg.Depth(dels[i].Path) > volimg.Depth(dels[j].Path) })
 	sort.SliceStable(writes, func(i, j int) bool { return volimg.Depth(writes[i].Path) < volimg.Depth(writes[j].Path) })
-	var first, second []volApplyOp
+	var first, second, third []volApplyOp
 	var files []*volimg.Entry
 	var x, sx *volimg.ImageMap
 	headImg := func() (*volimg.ImageMap, error) {
@@ -1319,8 +1445,12 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	for _, f := range famGone {
 		first = append(first, volApplyOp{Op: "sqlite", Path: f.key})
 	}
-	for _, ch := range dels {
+	clearing, lateDels := volSyncLateDels(dels, writes)
+	for _, ch := range clearing {
 		first = append(first, volApplyOp{Op: "rm", Path: ch.Path})
+	}
+	for _, ch := range lateDels {
+		third = append(third, volApplyOp{Op: "rm", Path: ch.Path})
 	}
 	for _, ch := range writes {
 		e := ch.M
@@ -1365,6 +1495,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	// has it (volViewOwed).
 	logWrote, untrack := volLogTrackExact(mountID)
 	defer untrack()
+	slices.SortStableFunc(files, func(a, b *volimg.Entry) int { return cmp.Compare(a.MtimeNs, b.MtimeNs) })
 	for i, e := range files {
 		if i > 0 && i%volViewYieldEvery == 0 {
 			volFileGateYield(mountID)
@@ -1409,12 +1540,15 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		dropStaged()
 		return nil, fmt.Errorf("sync: %w", err)
 	}
+	if err := apply(third); err != nil {
+		return nil, fmt.Errorf("sync: %w", err)
+	}
 	steps.mark("apply")
 	if failed > 0 {
 		// The view stays at what it showed, part way to head (Toward): the
 		// next sync diffs from there and writes every change again, and
 		// every path this one may have changed.
-		return nil, fmt.Errorf("sync: %d of %d changes could not be applied to the read-only view", failed, len(first)+len(second))
+		return nil, fmt.Errorf("sync: %d of %d changes could not be applied to the read-only view", failed, len(first)+len(second)+len(third))
 	}
 	if err := c.SetMounted(ctx, mountID, mi.Generation, h); err != nil {
 		return nil, fmt.Errorf("sync: record the view's commit: %w", err)
@@ -2196,31 +2330,46 @@ func volGoneDirs(writes []volimg.Change, locals map[string]volLocal) map[string]
 	return gone
 }
 
-// volSyncGitDels splits head's removals into those in a git directory and
-// the rest. A git directory's are applied after every write of the pass, and
-// not at all in a pass cut short: git writes objects before the refs that
-// name them and prunes only after, and a sync must keep that order. A gc on
-// the writer packs its loose objects into a new pack and removes them; a
-// sync that removed them first, then ran out of budget before the new pack
-// (writes go shallowest first across the whole volume, behind thousands of
-// other files) left the repo on that mount with refs and no objects for
-// minutes ("missing blob" from every git command).
-func volSyncGitDels(dels []volimg.Change) (rest, git []volimg.Change) {
-	for _, ch := range dels {
-		if volInGitDir(ch.Path) {
-			git = append(git, ch)
-		} else {
-			rest = append(rest, ch)
+// volSyncLateDels splits head's removals into the few that clear the way
+// for a write (paths under one that head turned into a file or a link) and
+// the rest, which go after every write of the pass, and not at all in a pass
+// cut short. A writer adds its new files before it removes the ones they
+// replace (an index of data files is rewritten, then the files it no longer
+// names go; git writes objects before the refs that name them and prunes
+// only after), so no tree it ever had lacks a file it still named. A sync
+// that removed first showed the guest such a tree until its writes landed,
+// and a pass cut short kept it until the next one: a folder's index naming
+// files already gone, a repo with refs and no objects ("missing blob").
+func volSyncLateDels(dels, writes []volimg.Change) (first, later []volimg.Change) {
+	notDir := map[string]bool{}
+	for _, ch := range writes {
+		if ch.M != nil && ch.M.Type != volimg.TypeDir {
+			notDir[ch.Path] = true
 		}
 	}
-	return rest, git
+	for _, ch := range dels {
+		clears := false
+		for d := volimg.ParentOf(ch.Path); d != "" && !clears; d = volimg.ParentOf(d) {
+			clears = notDir[d]
+		}
+		if clears {
+			first = append(first, ch)
+		} else {
+			later = append(later, ch)
+		}
+	}
+	return first, later
 }
 
-// volSyncGitFirst orders the staged copies so that a git directory's files
-// go in the first chunks, its objects before anything else: a pass cut short
-// leaves a repo with every object its refs name, and a busy volume never
-// keeps a repo waiting behind a tree of other files.
-func volSyncGitFirst(staged []volStageItem) {
+// volSyncStageOrder orders the staged copies the way the writer made them,
+// oldest mtime first: a file written after the ones it names (an index, a
+// manifest, a ref) lands after them, so a guest reading during the pass, or
+// after one cut short, never finds it naming a file that is not there yet.
+// A git directory's files still go in the first chunks, its objects before
+// anything else: a busy volume never keeps a repo waiting behind a tree of
+// other files.
+func volSyncStageOrder(staged []volStageItem) {
+	slices.SortStableFunc(staged, func(a, b volStageItem) int { return cmp.Compare(a.e.MtimeNs, b.e.MtimeNs) })
 	rank := func(p string) int {
 		switch {
 		case !volInGitDir(p):

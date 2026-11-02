@@ -114,7 +114,7 @@ export type CommitRow = {
   id: string; volumeId: string; orgId: string; seq: number | null; onHead: boolean; kind: string;
   parentId: string | null; baseId: string | null; mergedFrom: string[];
   authorKind: string; authorId: string | null; sandboxId: string | null; mountId: string | null;
-  imageSha: string; indexSha: string; sizeBytes: number; logicalBytes: number; fileCount: number;
+  imageSha: string; indexSha: string | null; sizeBytes: number; logicalBytes: number; fileCount: number;
   stats: unknown; overwrittenCount: number; createdAt: Date | string;
 };
 
@@ -131,7 +131,9 @@ export function commitJson(c: CommitRow): string {
     v: 1, volumeId: c.volumeId, orgId: c.orgId, commitId: c.id, seq: c.seq, onHead: c.onHead, kind: c.kind,
     parentId: c.parentId, baseId: c.baseId, mergedFrom: c.mergedFrom ?? [],
     image: { key: `commits/${c.id}/image.json`, sha: c.imageSha },
-    index: { key: `commits/${c.id}/index.bin`, sha: c.indexSha },
+    // null: accepted without its index (ptxp-v2 P1); hostCommitIndexed
+    // writes commit.json again once it lands.
+    index: c.indexSha ? { key: `commits/${c.id}/index.bin`, sha: c.indexSha } : null,
     sizeBytes: c.sizeBytes, logicalBytes: c.logicalBytes, fileCount: c.fileCount, author,
     createdAt: rfc3339Micro(c.createdAt), stats: c.stats ?? {}, overwrittenCount: c.overwrittenCount ?? 0,
   });

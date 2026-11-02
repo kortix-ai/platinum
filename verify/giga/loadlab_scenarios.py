@@ -69,7 +69,7 @@ _PRESETS = [
             ["W1", "W5", "W6", "W7"], ["exec.rtt", "wf.files.atomic_visibility"],
             "Dashboard/SDK GET fan-out competes for CP request and metadata service, not guest CPU saturation.",
             ["C8 knee: 4 boxes, nominal 100 scheduled reads/s in 60-second rounds; actual admission/completion required",
-             "CP event-loop lag and GET outcomes/latency; victim interruption and recovery"],
+             "CP /health round-trip and GET outcomes/latency; victim interruption and recovery"],
             ["Recorded GET operations and non-saturated arrivals; nominal 100/s alone proves no achieved rate."], 300),
     _preset("file-io-pressure", "Client-verified file I/O pressure", "file_io", [_closed("C11", "small")],
             ["W1", "W5", "W7"], _FILE_CHECKS,

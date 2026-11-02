@@ -188,4 +188,108 @@ describe('the pump', () => {
     expect(hosts.pulls[1].body.replicas.map((r) => r.replicaId).sort()).toEqual(['vnr_A', 'vnr_X']);
     await pump.stop();
   });
+
+  test('one volume\'s slow hand-over does not hold up another volume\'s from the same poll; each knows who it is handed to', async () => {
+    const hosts = fakeHosts();
+    const seqs = new Map<string, number>();
+    const done: string[] = [];
+    const handTo = new Map<string, string[]>();
+    const vol = (id: string) => (id === 'vnr_A' ? 'vol_V' : 'vol_W');
+    const sequence = async (_h: string, body: any, to: Array<{ id: string }>): Promise<SequenceResult> => {
+      handTo.set(body.replicaId, to.map((t) => t.id));
+      if (body.replicaId === 'vnr_A') await Bun.sleep(300);
+      const v = vol(body.replicaId);
+      const prev = seqs.get(v) ?? 0;
+      const fresh = body.ops.map((o: any, i: number) => ({ seq: prev + i + 1, path: o.path, op: 'put', mountId: body.replicaId }));
+      seqs.set(v, prev + fresh.length);
+      done.push(body.replicaId);
+      return { kind: 'ok', volumeId: v, orgId: 'org', acks: [], last: prev + fresh.length, prev, fresh };
+    };
+    const reps = [rep('vnr_A', 'h1'), rep('vnr_B', 'h2'), rep('vnr_X', 'h1', 'vol_W'), rep('vnr_Y', 'h2', 'vol_W')];
+    const pump = createSeqPump({ isLeader: () => true, transport: hosts.transport, list: async () => reps, sequence, waitMs: 50, log: () => {} });
+    await pump.tick();
+    hosts.hand('ip-h1', { replicaId: 'vnr_A', epoch: 1, boot: 'b', ops: [{ clientSeq: 1, path: 'slow' }] });
+    hosts.hand('ip-h1', { replicaId: 'vnr_X', epoch: 1, boot: 'b', ops: [{ clientSeq: 1, path: 'quick' }] });
+    await until(() => hosts.pushes.some((p) => p.body.replicaId === 'vnr_Y'), 250);
+    expect(done).toEqual(['vnr_X']);
+    expect(handTo.get('vnr_X')).toEqual(['vnr_Y']);
+    await until(() => hosts.pushes.some((p) => p.body.replicaId === 'vnr_B'));
+    expect(handTo.get('vnr_A')).toEqual(['vnr_B']);
+    await pump.stop();
+  });
+
+  test('what piles up behind a slow push goes in the next one, in seq order, on one chain', async () => {
+    const sq = fakeSequencer();
+    const hosts = fakeHosts();
+    let slow = true;
+    const pushes: PushReq[] = [];
+    const transport: Transport = {
+      pull: hosts.transport.pull,
+      async push(ip, body) {
+        pushes.push(body);
+        if (slow) { slow = false; await Bun.sleep(200); }
+        return hosts.transport.push(ip, body);
+      },
+    };
+    const reps = [rep('vnr_A', 'h1'), rep('vnr_B', 'h2')];
+    const pump = createSeqPump({ isLeader: () => true, transport, list: async () => reps, sequence: sq.sequence, waitMs: 50, log: () => {} });
+    await pump.tick();
+    hosts.hand('ip-h1', { replicaId: 'vnr_A', epoch: 1, boot: 'b', ops: [{ clientSeq: 1, path: 'p1' }] });
+    await until(() => pushes.length === 1);
+    for (let i = 2; i <= 4; i++) {
+      hosts.hand('ip-h1', { replicaId: 'vnr_A', epoch: 1, boot: 'b', ops: [{ clientSeq: i, path: `p${i}` }] });
+      await until(() => sq.calls.length === i);
+    }
+    await pump.drain();
+    expect(pushes.map((p) => [p.prev, p.last, (p.entries as any[]).map((e) => e.seq)])).toEqual([[0, 1, [1]], [1, 4, [2, 3, 4]]]);
+    await pump.stop();
+  });
+
+  test('a replica reopened at another epoch gets its rows on its own chain, at its new address; nothing for the old epoch rides it', async () => {
+    const sq = fakeSequencer();
+    const hosts = fakeHosts();
+    let slow = true;
+    const pushes: Array<{ ip: string; body: PushReq }> = [];
+    const transport: Transport = {
+      pull: hosts.transport.pull,
+      async push(ip, body) {
+        pushes.push({ ip, body });
+        if (slow) { slow = false; await Bun.sleep(150); }
+        return hosts.transport.push(ip, body);
+      },
+    };
+    let reps = [rep('vnr_A', 'h1'), rep('vnr_B', 'h2')];
+    const pump = createSeqPump({ isLeader: () => true, transport, list: async () => reps, sequence: sq.sequence, waitMs: 50, log: () => {} });
+    await pump.tick();
+    hosts.hand('ip-h1', { replicaId: 'vnr_A', epoch: 1, boot: 'b', ops: [{ clientSeq: 1, path: 'p1' }] });
+    await until(() => pushes.length === 1);
+    // B reopens at epoch 2 on a new address while its epoch-1 push is slow.
+    reps = [rep('vnr_A', 'h1'), { ...rep('vnr_B', 'h2'), epoch: 2, ip: 'ip-h2b' }];
+    await pump.tick();
+    hosts.hand('ip-h1', { replicaId: 'vnr_A', epoch: 1, boot: 'b', ops: [{ clientSeq: 2, path: 'p2' }] });
+    await until(() => sq.calls.length === 2);
+    await pump.drain();
+    expect(pushes.map((p) => [p.ip, p.body.epoch, (p.body.entries as any[]).map((e) => e.seq)])).toEqual([['ip-h2', 1, [1]], ['ip-h2b', 2, [2]]]);
+    await pump.stop();
+  });
+
+  test('at most SEQ_PARALLEL of one poll\'s hand-overs are sequenced at once, and every one is acknowledged', async () => {
+    const { SEQ_PARALLEL } = await import('./seqPump');
+    const hosts = fakeHosts();
+    let live = 0, peak = 0, seq = 0;
+    const sequence = async (_h: string, body: any): Promise<SequenceResult> => {
+      live++; peak = Math.max(peak, live);
+      await Bun.sleep(20);
+      live--;
+      const s0 = ++seq;
+      return { kind: 'ok', volumeId: `vol_${body.replicaId}`, orgId: 'org', acks: [], last: s0, prev: s0 - 1, fresh: [{ seq: s0, path: 'x', op: 'put', mountId: body.replicaId }] };
+    };
+    const reps = Array.from({ length: 10 }, (_, i) => rep(`vnr_${i}`, 'h1', `vol_vnr_${i}`));
+    const pump = createSeqPump({ isLeader: () => true, transport: hosts.transport, list: async () => reps, sequence, waitMs: 50, log: () => {} });
+    await pump.tick();
+    for (const r of reps) hosts.hand('ip-h1', { replicaId: r.id, epoch: 1, boot: 'b', ops: [{ clientSeq: 1, path: 'x' }] });
+    await until(() => hosts.pulls.some((p) => p.body.acks.length === 10));
+    expect(peak).toBe(SEQ_PARALLEL);
+    await pump.stop();
+  });
 });

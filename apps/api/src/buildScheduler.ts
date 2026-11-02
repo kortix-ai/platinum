@@ -14,6 +14,10 @@
 //     can be running it;
 //   - a lineage that keeps failing on one host while it builds elsewhere goes
 //     elsewhere (lineageAvoidHosts).
+//
+// A build's last retry also moves (api/hosts.ts, buildMoveTarget): a retry
+// re-queues on the host that just failed it, which then has a free slot, so a
+// host-caused failure used to run all of its attempts on that host.
 
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
@@ -21,6 +25,7 @@ import { dbGlobal } from './db/global';
 import { BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL, safeIntEnv } from './buildOps';
 import { regionScope } from './regionSql';
 import { wakeHost } from './commandWake';
+import { isDeterministicInputFailure } from './buildRetry';
 
 // How long a build waits as `pending` on a full host before it may move. It
 // only moves to a host with a free slot now, so moving early never delays it;
@@ -30,6 +35,10 @@ export const BUILD_REBALANCE_AFTER_S = safeIntEnv('PT_BUILD_REBALANCE_AFTER_S', 
 
 // How far back a lineage's outcomes count toward host health.
 const LINEAGE_WINDOW_H = 6;
+
+// Failures that end whatever a host was running, so say nothing about the host:
+// a cancel, a roll kill, a reaped visibility timeout.
+const NOT_THE_HOSTS_FAULT = ['cancelled', 'host-agent restarted mid-op', 'past visibility_timeout'];
 
 /**
  * The lineage of a template name: the name without its content hash.
@@ -69,21 +78,41 @@ export async function lineageAvoidHosts(orgId: string | null | undefined, name: 
 async function readLineageAvoidHosts(orgId: string | null | undefined, name: string): Promise<string[]> {
   if (!orgId || typeof name !== 'string' || !name) return [];
   const lineage = buildLineage(name);
+  // Only failures that can be the host's count against it. A roll kill or a
+  // reaped visibility timeout ends whatever the host was running, and an input
+  // that cannot build (their Dockerfile, their image ref, their context) fails
+  // on every host; either would push a lineage off a healthy host because a
+  // later revision built elsewhere. A RUN step exiting non-zero still counts:
+  // a host with broken egress or DNS fails exactly that way (2026-10-24).
   const rows = await db.execute(sql`
-    SELECT hc.host_id AS "hostId", hc.status = 'done' AS ok, t.name
+    SELECT hc.host_id AS "hostId", hc.status = 'done' AS ok, t.name,
+           hc.error_message AS err,
+           CASE WHEN hc.status = 'failed' THEN right(hc.result->>'buildLogs', 8192) END AS logs,
+           hc.payload->'retryMovedFrom'->>'hostId' AS "movedFrom",
+           hc.payload->'retryMovedFrom'->>'err' AS "movedErr"
       FROM host_commands hc
       JOIN templates t ON t.id = hc.payload->>'templateId'
      WHERE hc.created_at > now() - (${LINEAGE_WINDOW_H} || ' hours')::interval
        AND hc.op IN ${BUILD_GATED_OPS_SQL}
        AND hc.status IN ('done', 'failed')
-       AND COALESCE(hc.error_message, '') NOT LIKE '%cancelled%'
+       ${sql.join(NOT_THE_HOSTS_FAULT.map((m) => sql`AND COALESCE(hc.error_message, '') NOT LIKE ${'%' + m + '%'}`), sql` `)}
        AND t.org_id = ${orgId}
        AND left(t.name, ${lineage.length}) = ${lineage}
      LIMIT 500
   `);
-  const outcomes = (rows as any[])
-    .filter((r) => typeof r?.name === 'string' && typeof r?.hostId === 'string' && buildLineage(r.name) === lineage)
+  const mine = (rows as any[])
+    .filter((r) => typeof r?.name === 'string' && typeof r?.hostId === 'string' && buildLineage(r.name) === lineage);
+  const outcomes = mine
+    .filter((r) => r.ok === true || !isDeterministicInputFailure(r.err, r.logs))
     .map((r) => ({ hostId: r.hostId as string, ok: r.ok === true }));
+  // A final retry that moved (api/hosts.ts) leaves one row, on the host it moved
+  // to. The host it left failed the earlier attempts and still counts.
+  for (const r of mine) {
+    if (typeof r.movedFrom !== 'string' || !r.movedFrom) continue;
+    const err = String(r.movedErr ?? '');
+    if (NOT_THE_HOSTS_FAULT.some((m) => err.includes(m)) || isDeterministicInputFailure(err, null)) continue;
+    outcomes.push({ hostId: r.movedFrom, ok: false });
+  }
   const avoid = hostsToAvoid(outcomes);
   if (avoid.length) {
     const { recordHostEvent } = await import('./hostEvents');
@@ -99,6 +128,43 @@ async function readLineageAvoidHosts(orgId: string | null | undefined, name: str
     }
   }
   return avoid;
+}
+
+/**
+ * Where a build leaving its host should go: a healthy host in its region with a
+ * free build slot that its lineage is not failing on. Null when there is none;
+ * the build then stays where it is.
+ *
+ * `sourceCanRun`: the source is live and has a free slot (the final retry), so
+ * only a fresh, uncordoned host beats it. The pick falls back to cordoned and
+ * stale hosts because a queued build otherwise waits on a host that cannot run
+ * it; a retry that leaves a healthy host for one of those would likely stall.
+ */
+export async function buildMoveTarget(
+  build: { orgId: string | null | undefined; name: string; region: string | null | undefined },
+  srcHostId: string,
+  opts: { sourceCanRun?: boolean } = {},
+): Promise<string | null> {
+  const avoid = await lineageAvoidHosts(build.orgId, build.name);
+  const { pickHealthyBuildHost } = await import('./api/templates');
+  // The pick counts pending builds as load, so each move is seen by the next.
+  const target = await pickHealthyBuildHost(build.region ?? undefined, srcHostId, { avoidHostIds: avoid });
+  if (!target || target.freeSlots <= 0 || avoid.includes(target.id)) return null;
+  if (opts.sourceCanRun && (target.cordoned || target.stale)) return null;
+  return target.id;
+}
+
+/**
+ * A build's command now belongs to another host. Completion re-pins the
+ * template to the host that finishes it (api/hosts.ts ratify); this keeps the
+ * pin right while the build runs, and tells the new host it has work.
+ */
+export async function followMovedBuild(templateId: string, srcHostId: string, targetHostId: string): Promise<void> {
+  await dbGlobal.execute(sql`
+    UPDATE templates SET host_id = ${targetHostId}
+     WHERE id = ${templateId} AND state = 'building' AND host_id = ${srcHostId}
+  `).catch(() => {});
+  wakeHost(targetHostId);
 }
 
 /**
@@ -131,36 +197,30 @@ export async function reconcileQueuedBuilds(): Promise<void> {
   `);
   if (!(rows as any[]).length) return;
 
-  const { pickHealthyBuildHost } = await import('./api/templates');
   const { recordHostEvent } = await import('./hostEvents');
   for (const row of rows as any[]) {
-    const avoid = await lineageAvoidHosts(row.org_id, row.template_name);
-    // The pick counts pending builds as load, so each move is seen by the next.
-    const target = await pickHealthyBuildHost(row.template_region ?? row.src_region ?? undefined, row.src_host_id, { avoidHostIds: avoid });
-    if (!target || target.freeSlots <= 0 || avoid.includes(target.id)) continue;
+    const target = await buildMoveTarget(
+      { orgId: row.org_id, name: row.template_name, region: row.template_region ?? row.src_region },
+      row.src_host_id,
+    );
+    if (!target) continue;
 
     // The fence: still pending, still undelivered, still on the source host.
     const moved = await db.execute(sql`
-      UPDATE host_commands SET host_id = ${target.id}
+      UPDATE host_commands SET host_id = ${target}
        WHERE id = ${row.cmd_id} AND status = 'pending' AND picked_at IS NULL
          AND finished_at IS NULL AND host_id = ${row.src_host_id}
       RETURNING id
     `);
     if (!(moved as any[]).length) continue; // the source host claimed it first
-    // Completion re-pins the template to the host that finishes it (api/hosts.ts
-    // ratify); this keeps the pin right while the build runs.
-    await dbGlobal.execute(sql`
-      UPDATE templates SET host_id = ${target.id}
-       WHERE id = ${row.template_id} AND state = 'building' AND host_id = ${row.src_host_id}
-    `).catch(() => {});
-    wakeHost(target.id);
+    await followMovedBuild(row.template_id, row.src_host_id, target);
     recordHostEvent({
-      hostId: target.id,
+      hostId: target,
       kind: 'template_build_rebalanced',
       severity: 'info',
       message: `template ${row.template_name} build moved from ${row.src_host_id}, which had no free build slot`,
       context: { templateId: row.template_id, orgId: row.org_id, fromHostId: row.src_host_id },
     });
-    console.warn(`[build-scheduler] moved build of ${row.template_name} (${row.template_id}) ${row.src_host_id} → ${target.id}`);
+    console.warn(`[build-scheduler] moved build of ${row.template_name} (${row.template_id}) ${row.src_host_id} → ${target}`);
   }
 }

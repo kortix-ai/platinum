@@ -52,6 +52,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 // ── Build pause-during-boot ──────────────────────────────────────────────────
@@ -912,9 +914,17 @@ func heavyOpBackground(f func() error) error {
 // directly in it, so crun's `write /sys/fs/cgroup/pt-builds.slice/cgroup.procs`
 // returns EBUSY ("Device or resource busy") and the build dies — surfacing either
 // as `exit status 1` at container creation or, a beat later, `container exited on
-// killed`. Nesting one level down into a leaf we own sidesteps the rule while keeping
-// every build process UNDER pt-builds.slice, so the CPU/IO cap is fully preserved
-// (verified live: build proc host cgroup = 0::/pt-builds.slice/b-<n>).
+// killed`. Nesting one level down into a leaf we own sidesteps the rule.
+//
+// CORRECTED 2026-10-29: the leaf was "pt-builds.slice/b-<n>", which cgroupfs
+// takes as a path from the cgroup root, i.e. a TOP-LEVEL cgroup of crun's own
+// (0::/pt-builds.slice/b-<n>, cpu.max max, io.weight 100). systemd's slice is
+// pt.slice/pt-builds.slice (a dash in a slice name is nesting), so RUN steps
+// never had the slice's CPUQuota/CPUWeight/IOWeight, and the build egress guard,
+// keyed to that top-level cgroup, missed every other build process. The leaf is
+// now inside systemd's slice (l2iso.BuildSlice): 0::/pt.slice/pt-builds.slice/
+// b-<n>, under the slice's cpu.max and io.weight, next to the systemd-run scopes
+// of the wrapper and the rest, all of it under the guard.
 //
 // CRITICAL #2 (isolated on prod 2026-07-23): the leaf MUST be UNIQUE PER BUILD, never a
 // shared fixed name. crun writes each build's procs DIRECTLY into --cgroup-parent (no
@@ -935,7 +945,7 @@ func podmanCgroupParentArgs() []string {
 	// time.Now() for human-readable ordering + an atomic counter so two builds that
 	// start within the same nanosecond STILL get distinct leaves (collision would
 	// re-introduce the cross-kill this guards against).
-	leaf := fmt.Sprintf("pt-builds.slice/b-%d-%d", time.Now().UnixNano(), buildLeafSeq.Add(1))
+	leaf := fmt.Sprintf("%s/b-%d-%d", l2iso.BuildSlice, time.Now().UnixNano(), buildLeafSeq.Add(1))
 	return []string{"--cgroup-manager=cgroupfs", "--cgroup-parent=" + leaf}
 }
 

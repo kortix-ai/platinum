@@ -202,6 +202,14 @@ type NetworkList = string[] | ((ctx: NetworkSelectorCtx) => string[]);
  * Registering a rule grants no egress by itself — reference the host in
  * `allowOut` too (`allowOut: ({ rules }) => [...rules.keys()]`).
  *
+ * `residentialProxy: true` sends the sandbox's web traffic (:80/:443) out
+ * through a residential IP instead of the datacenter address. Each sandbox
+ * keeps its exit IP while that residential device stays online, and moves to
+ * another when it drops. Pass `{ country: 'us' }` to pick the exit country and
+ * `bypass` for hosts that must dial directly (package registries already do).
+ * UDP other than DNS is dropped while it is on, so HTTP/3 and WebRTC cannot
+ * reveal the real address. Billed per GiB moved through the proxy.
+ *
  * Domain matching reads the TLS SNI on :443 and the Host header on :80. Other
  * ports are filtered by address only. Header injection into HTTPS terminates
  * TLS at the host for THAT host alone, using a certificate authority generated
@@ -214,6 +222,15 @@ export interface NetworkConfig {
   rules?:    Record<string, NetworkRule[]> | Map<string, NetworkRule[]>;
   /** Also settable at the top level of the create options. */
   allowInternetAccess?: boolean;
+  /** Exit through a residential IP. `false` or absent = off. */
+  residentialProxy?: boolean | ResidentialProxyConfig;
+}
+
+export interface ResidentialProxyConfig {
+  /** ISO 3166-1 alpha-2 exit country, e.g. `'us'`. Absent = any country. */
+  country?: string;
+  /** Hosts dialed directly, exact or `*.wildcard`. Added to the defaults. */
+  bypass?: string[];
 }
 
 /** Resolve the selector callbacks and Map form into the plain JSON the API
@@ -230,6 +247,7 @@ export function serializeNetwork(net: NetworkConfig | undefined): Record<string,
   if (denyOut)  out.deny_out  = denyOut;
   if (net.rules) out.rules = rules;
   if (net.allowInternetAccess !== undefined) out.allow_internet_access = net.allowInternetAccess;
+  if (net.residentialProxy !== undefined) out.residential_proxy = net.residentialProxy;
   return out;
 }
 
@@ -244,6 +262,9 @@ export interface NetworkView {
   allow_out: string[];
   deny_out: string[];
   rules: Record<string, NetworkRule[]>;
+  /** Present only while the residential proxy is on. `bypass` lists your own
+   *  entries; the default registries are not repeated. */
+  residential_proxy?: { country: string | null; bypass: string[] };
   proxy: boolean;
   applied_at?: string;
   /** Your own policy — exactly what a POST to /:id/network replaces, in the
@@ -262,6 +283,7 @@ export interface NetworkView {
     allow_out: string[];
     deny_out: string[];
     rules: Record<string, NetworkRule[]>;
+    residential_proxy?: { country: string | null; bypass: string[] };
   };
   /** What the control plane added on your behalf, so a UI can say "this host is
    *  reachable BECAUSE a secret is bound" instead of showing rules the user did
@@ -691,6 +713,10 @@ export interface SandboxState {
   createdAt: string;
   startedAt: string | null;
   stoppedAt: string | null;
+  /** Whether the latest stop saved memory. false: it saved only the disk, so the
+   *  next start cold-boots and every process is gone. null: unknown (not stopped
+   *  since it last ran, or its host does not report it). */
+  memory_saved?: boolean | null;
   deletedAt: string | null;
   /** Public region + datacenter labels the API derives per row. */
   datacenter?: string | null;
@@ -857,10 +883,11 @@ export {
 } from './volumes.js';
 export type {
   VolumeData, SyncMode, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
-  VolumeMount, VolumeShareMode, VolumeTag, VolumeLimits, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
+  VolumeMount, VolumeShareMode, VolumeShareFallback, VolumeDurability, VolumeTag, VolumeLimits, VolumeHealth, VolumeHealthReason, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
   VolumeUploadOptions, VolumeUploadInfo, VolumeFilePage, VolumeWriteData,
   VolumeDiffSide, VolumeDiffChange, VolumeDiffPage, VolumeDiffOptions,
+  VolumeOwnLimits, VolumeMountedFolder, VolumeTransfer, VolumeFolderUsage,
 } from './volumes.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export type {
@@ -1660,18 +1687,20 @@ export class Sandbox {
   /** POST /:id/stop — stop the VM, keep identity + disk (restart later with
    *  .start()). `waitForStopped` holds the response server-side until the host
    *  confirms. The server caps that hold at 60 s; past it the SDK polls until
-   *  `stopped` or `waitTimeoutMs`, then throws PlatinumTimeoutError. */
-  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string }> {
+   *  `stopped` or `waitTimeoutMs`, then throws PlatinumTimeoutError.
+   *  A waited stop carries `memory_saved`: false when the host could save only
+   *  the disk (the next start cold-boots it), null when unknown. */
+  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string; memory_saved?: boolean | null }> {
     const wait = opts?.waitForStopped || opts?.waitTimeoutMs !== undefined;
     const waitMs = opts?.waitTimeoutMs ?? 30_000;
     const startedAt = Date.now();
-    const r = await this.client.request<{ id: string; state: string }>('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
+    const r = await this.client.request<{ id: string; state: string; memory_saved?: boolean | null }>('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
       query: wait ? { wait_for_state: 'stopped', wait_timeout_ms: waitMs } : undefined,
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });
     if (!wait || r?.state === 'stopped') return r;
     const s = await this._waitUntil('stopped', startedAt + waitMs, { intervalMs: WAIT_CONTINUE_INTERVAL_MS, last: r });
-    return { ...r, id: s.id ?? this.id, state: s.state };
+    return { ...r, id: s.id ?? this.id, state: s.state, ...(s.memory_saved !== undefined ? { memory_saved: s.memory_saved } : {}) };
   }
 
   /** POST /:id/start — start a stopped/archived sandbox (also retries a

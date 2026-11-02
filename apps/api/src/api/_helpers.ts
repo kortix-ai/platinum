@@ -14,7 +14,7 @@
 //   3. lets us change the policy in one diff if it shifts
 
 import { eq, sql as sqlExpr } from 'drizzle-orm';
-import { commandNotifiedSince, waitForCommandEvent, COMMAND_BACKSTOP_MS } from '../sandboxEvents';
+import { commandNotifiedSince, waitForCommandRow, COMMAND_BACKSTOP_MS } from '../sandboxEvents';
 import type { SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { isTransientDbConnectionError } from '../dbErrors';
@@ -133,7 +133,10 @@ export async function waitForCommand(
     if (cmd?.status === 'done' || cmd?.status === 'failed') return cmd;
     // Completed while the read was in flight: look again now, not a backstop later.
     if (commandNotifiedSince(cmdId, readAt)) continue;
-    await waitForCommandEvent(cmdId, Math.min(backstop, Math.max(1, deadline - Date.now())));
+    // The completion hands over the row it committed: no read back.
+    const woke = await waitForCommandRow<typeof hostCommands.$inferSelect>(cmdId, Math.min(backstop, Math.max(1, deadline - Date.now())));
+    const row = woke.payload;
+    if (row?.id === cmdId && (row.status === 'done' || row.status === 'failed')) return row;
   }
   return null;
 }

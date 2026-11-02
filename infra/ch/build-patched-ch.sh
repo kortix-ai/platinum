@@ -37,6 +37,16 @@ set -euo pipefail
 # (index digest e259494b…). Rebuilding these pins reproduced that binary
 # bit-for-bit on 2026-10-22. To move either pin: change it here, rebuild, and
 # say in the commit what the new sha256 is and why.
+# patches/0007 (2026-10-29, prefault on its own thread) changes the output, not
+# the pins: the same fork commit and image + 0001-0007 build sha256
+# fd5481cd283ea23ec63e9b06128fd6c76606bd123d0c0979671ad68161dee455. Hosts keep
+# 34667cc2… until a deploy-hosts run with ch=patched reaches them.
+# patches/0008 (2026-10-29, replay the wake-up pages): 0001-0008 build sha256
+# 670b681b35e27b66da4dd00d930ec499c974136f74afa08d0bc57186343eb3d6.
+# patches/0010 (2026-10-30, install the head of the wake-up list before the
+# guest runs; 0009 is the incremental-snapshot draft #2206, not on main):
+# 0001-0008 + 0010 build sha256
+# d50411522d116731b6d7d0a707868d2f2a38a84db6f3532298de6dc2b2824db7.
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
 # A full 40-hex commit. A branch or tag name is refused (it can move).
 CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"

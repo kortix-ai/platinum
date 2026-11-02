@@ -80,15 +80,15 @@ fi
 # 2. Firewall :18048 to the CP IP only. platinum_filter is built by 01-bootstrap;
 # put the rules in a dedicated chain we flush each run (idempotent even if PT_CP_IP
 # changed). Insert the jump BEFORE any default-deny in the input chain, else the
-# probe SYN is dropped first → proxy_reachable=false. Re-persist /etc/nftables.conf
-# (01-bootstrap wrote a static base-only one; these runtime rules would be lost on
-# reboot otherwise).
+# probe SYN is dropped first → proxy_reachable=false.
 nft list chain inet platinum_filter input >/dev/null 2>&1 \
   || nft add chain inet platinum_filter input '{ type filter hook input priority 0; policy accept; }'
 nft list chain inet platinum_filter vsock_rpc >/dev/null 2>&1 \
   && nft flush chain inet platinum_filter vsock_rpc \
   || nft add chain inet platinum_filter vsock_rpc
-if ! nft list chain inet platinum_filter input | grep -q 'jump vsock_rpc'; then
+# grep without -q in these pipelines: -q exits on the match, nft dies of SIGPIPE, and
+# pipefail turns a hit into a miss (a second jump, or a dropped base ruleset).
+if ! nft list chain inet platinum_filter input | grep 'jump vsock_rpc' >/dev/null; then
   drop_h=$(nft -a list chain inet platinum_filter input | grep -E 'ct state new.*drop|policy drop' | grep -oE 'handle [0-9]+' | awk '{print $2}' | head -1 || true)
   if [ -n "$drop_h" ]; then
     nft insert rule inet platinum_filter input handle "$drop_h" tcp dport 18048 jump vsock_rpc
@@ -98,8 +98,73 @@ if ! nft list chain inet platinum_filter input | grep -q 'jump vsock_rpc'; then
 fi
 nft add rule inet platinum_filter vsock_rpc ip saddr "$PT_CP_IP" accept
 nft add rule inet platinum_filter vsock_rpc drop
-{ printf '#!/usr/sbin/nft -f\nflush ruleset\n'; nft list ruleset; } > "$NFT_CONF"
-chmod 600 "$NFT_CONF"
+
+# Persist the same rules for boot as a marked block at the top of $NFT_CONF,
+# rewritten on each run. Only Platinum's own table goes in the file: never
+# `flush ruleset` (it would wipe Docker's and Tailscale's rules on a reload) and
+# never a dump of the live ruleset (on a host running Docker or Tailscale it holds
+# iptables-nft rules that `nft -f` refuses at boot, so nftables.service fails and
+# none of these chains come back: :18048 open to the internet, no forward chain
+# for egress policy). The file is applied with `nft -f` and merges into live
+# state: the block declares the chains it needs, flushes only vsock_rpc, and its
+# input chain starts with the jump, so the base ruleset's default-deny, appended
+# to the same chain below it, comes after the jump.
+BEGIN_MARK='# BEGIN pt-vsock-rpc (managed by setup-vsock-rpc.sh)'
+END_MARK='# END pt-vsock-rpc'
+BASE_NFT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/nftables-base.nft"
+rest=""
+if [ -f "$NFT_CONF" ]; then
+  rest=$(awk -v b="$BEGIN_MARK" -v e="$END_MARK" '
+    $0 == b { skip = 1; next }
+    skip && $0 == e { skip = 0; next }
+    !skip' "$NFT_CONF" | sed '1{/^#!/d;}')
+fi
+# A file an older version of this script wrote: a live-ruleset dump, whose
+# vsock_rpc chain sits outside the markers. Replace it with the base ruleset when
+# this host runs it (01-bootstrap.sh), else with the block alone. The dump itself
+# says so: after a reboot on that file nftables.service failed, so the live input
+# chain lacks the base default-deny even on a host that had it.
+if grep -qE '^[[:space:]]*chain vsock_rpc' <<<"$rest"; then
+  if [ -f "$BASE_NFT" ] && { grep -q 'ct state new drop' <<<"$rest" \
+       || nft list chain inet platinum_filter input 2>/dev/null | grep 'ct state new drop' >/dev/null; }; then
+    rest=$(sed '1{/^#!/d;}' "$BASE_NFT")
+    echo "setup-vsock-rpc: replaced a dumped ruleset in $NFT_CONF with $(basename "$BASE_NFT")"
+  else
+    rest=""
+    echo "setup-vsock-rpc: dropped a dumped ruleset from $NFT_CONF"
+  fi
+fi
+# Another file's `flush ruleset` (the distro default has one) would wipe the
+# block above it and other software's rules; keep it as a comment.
+rest=$(sed -E 's/^([[:space:]]*)flush ruleset/\1# flush ruleset  (disabled by setup-vsock-rpc.sh: keeps other tables)/' <<<"$rest")
+tmp="$NFT_CONF.pt-new"
+{
+  printf '#!/usr/sbin/nft -f\n%s\n' "$BEGIN_MARK"
+  cat <<NFT
+table inet platinum_filter {
+    chain vsock_rpc {
+    }
+    chain input {
+        type filter hook input priority 0; policy accept;
+        tcp dport 18048 jump vsock_rpc comment "pt-vsock-rpc"
+    }
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+    }
+}
+flush chain inet platinum_filter vsock_rpc
+table inet platinum_filter {
+    chain vsock_rpc {
+        ip saddr $PT_CP_IP accept
+        drop
+    }
+}
+NFT
+  printf '%s\n' "$END_MARK"
+  [ -z "$rest" ] || printf '%s\n' "$rest"
+} > "$tmp"
+chmod 600 "$tmp"
+mv "$tmp" "$NFT_CONF"
 nft -c -f "$NFT_CONF" >/dev/null 2>&1 \
   && echo "setup-vsock-rpc: firewalled :18048 to $PT_CP_IP + persisted $NFT_CONF" \
   || echo "setup-vsock-rpc: WARN $NFT_CONF failed validation — check before reboot"

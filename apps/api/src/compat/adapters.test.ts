@@ -217,6 +217,10 @@ describe('caller metadata only, and the fields the SDK models require', () => {
     exposures: { '3000': { public: false, has_token: true, generation: 0 } },
     network: { deny: [], allow: [] }, revoked_generations: { '3000': [1] },
     forkedFrom: 'sbx_PARENT', snapshotId: 'snap_1', diskGrow: { at: 1 },
+    // giga compat.metadata_roundtrip, Dev 2026-10-31: the heartbeat's live-resize
+    // range showed up in labels once hosts reported it.
+    liveResizeRange: { maxCpu: 4, minRamMb: 1024, maxRamMb: 4096 }, liveResize: { claim: 'c1' },
+    last_start: { at: 1 }, last_stop: { at: 1 },
   };
   // NeutralSandbox types metadata as str→str; real rows hold objects, which is the point.
   const n = () => ({ ...rowToNeutral(sampleRow), metadata: bookkeeping } as unknown as NeutralSandbox);

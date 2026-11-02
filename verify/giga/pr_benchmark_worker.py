@@ -75,6 +75,12 @@ def read_json(path):
         return None
 
 
+def _observation_finalized(status):
+    return (isinstance(status, dict) and status.get("state") in TERMINAL
+            and isinstance(status.get("after_exit"), dict)
+            and status["after_exit"].get("done") is True)
+
+
 def _sync_directory(path):
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -167,7 +173,13 @@ def unavailable(code):
     return {"status": "INVALID", "correctness": {"status": "INVALID"},
             "performance": {"status": "INVALID", "eligible": False, "metric": None,
                             "statistical_performance_win": False, "causal_performance_win": False},
-            "blockers": [code], "markdown": "## Platinum checks: INVALID\n\nGate blocker: `" + code + "`.\n"}
+            "blockers": [code], "timings": _safe_timings(None),
+            "markdown": "## Platinum checks: INVALID\n\nGate blocker: `" + code + "`.\n"}
+
+
+def _safe_timings(value, *, eligible=False):
+    import pr_benchmark_report
+    return pr_benchmark_report.safe_timings(value, comparison_eligible=eligible)
 
 
 def block_report(report, codes):
@@ -177,6 +189,7 @@ def block_report(report, codes):
     if report.get("correctness", {}).get("status") == "PASS":
         report["correctness"]["status"] = "INVALID"
     report["performance"].update(eligible=False, metric=None)
+    report["timings"] = _safe_timings(report.get("timings"))
     if report["performance"].get("status") != "FAIL":
         report["performance"]["status"] = "INVALID"
     report["blockers"] = list(dict.fromkeys([*report.get("blockers", []), *codes]))
@@ -233,6 +246,8 @@ def safe_summary(config, identifier, *, active=unit_active):
     if state != "finished" and (age is None or age >= MAX_WAIT_S):
         state = "finished"
         report = block_report(report, ["coordinator_deadline" if age is not None else "coordinator_identity_unavailable"])
+    report["timings"] = _safe_timings(
+        report.get("timings"), eligible=report.get("performance", {}).get("eligible") is True)
     manifest = read_json(path / "manifest.json") or {}
     run_ids = [entry["id"] for entry in manifest.get("jobs", [])
                if isinstance(entry.get("id"), str) and RUN.fullmatch(entry["id"])]
@@ -257,6 +272,7 @@ def launch(config, identifier, config_path, frozen_root):
     subprocess.run(["systemd-run", "--quiet", "--collect", "--no-block", "--unit=" + unit_name(identifier),
                     "--property=RuntimeMaxSec=86400", "--property=Restart=no", "--property=TimeoutStopSec=30",
                     "--property=KillMode=control-group", "--property=UMask=0077",
+                    f"--property=ConditionPathExists=!{job_path(config, identifier) / 'execute-claim.json'}",
                     "--", "/usr/bin/python3", str(worker), "execute", "--job", identifier,
                     "--config", str(Path(config_path).resolve())],
                    check=True, capture_output=True, timeout=30)
@@ -365,7 +381,7 @@ class NativeBackend:
         snapshot = observed.get("runtime") or {}
         source = observed.get("source") or {}
         signature = self.identity.signature(snapshot)
-        if snapshot.get("control_plane_version") != "git:" + expected_sha:
+        if not self.identity.names_source(snapshot.get("control_plane_version"), expected_sha):
             raise Blocked("candidate_source_mismatch")
         if not signature or observed.get("runtime_identity") != signature:
             raise Blocked("runtime_identity_unavailable")
@@ -419,7 +435,7 @@ class NativeBackend:
 
     def outcome(self, entry, captured, expected_runtime, expected_sha):
         try:
-            return self._native_outcome(entry, captured, expected_runtime, expected_sha)
+            outcome = self._native_outcome(entry, captured, expected_runtime, expected_sha)
         except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
             artifacts = captured.get("artifacts") or {}
             response = captured.get("response") or {}
@@ -428,12 +444,82 @@ class NativeBackend:
             failure = any(self.adapter.benchmark_receipts.demonstrated_failure(value) for value in
                           (artifacts.get("summary.json"), artifacts.get("dynamic-cases.json"), response.get("summary")))
             status = artifacts.get("status.json")
-            return {"id": entry["id"], "preset": entry["preset"], "target": "lane",
+            outcome = {"id": entry["id"], "preset": entry["preset"], "target": "lane",
                     "scenario_id": entry["spec"].get("scenario_id"), "requested_checks": entry["requested_checks"],
                     "state": status.get("state") if isinstance(status, dict) else None,
-                    "verdict": "FAIL" if failure else "INVALID", "checks": {}, "ready": False,
+                    "verdict": "FAIL" if failure else "INVALID", "checks": {}, "ready": _observation_finalized(status),
                     "verdict_reasons": [{"outcome": "FAIL" if failure else "INVALID", "code": "native_evidence_incomplete",
                                          "scope": "run", "detail": "native artifacts could not be completely qualified"}]}
+        # The producer persists positive oracle failures before the final bank.
+        # This is failure-only evidence: it cannot qualify any case, load or pass.
+        artifacts = captured.get("artifacts")
+        status = artifacts.get("status.json") if isinstance(artifacts, dict) else None
+        progress = status.get("dynamic_progress") if isinstance(status, dict) else None
+        failed = progress.get("failed") if isinstance(progress, dict) else None
+        if type(failed) is int and failed > 0:
+            outcome["verdict"] = "FAIL"
+            outcome["native_failure_observation"] = {
+                "source": "status.json.dynamic_progress.failed", "failed": failed,
+                "scope": "aggregate oracle failures; not qualified case/load counts"}
+            outcome["verdict_reasons"].append({
+                "outcome": "FAIL", "code": "native_progress_failure", "scope": "run",
+                "detail": "positive persisted oracle failure progress; final bank qualification remains required"})
+        # Independent diagnostic extraction: an incomplete bank must not discard
+        # genuine source-bound timing, and timing can never affect the verdict.
+        outcome["timings"] = self._capture_timings(entry, captured, expected_runtime, expected_sha)
+        if (outcome["timings"]["operations"]
+                or any(row["candidate"] is not None for row in outcome["timings"]["loads"])):
+            digest = hashlib.sha256(json.dumps(captured, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            if entry.get("capture_sha256") == digest:
+                summary = captured["response"].get("summary")
+                if summary is None:
+                    summary = captured["artifacts"].get("summary.json")
+                outcome["timing_provenance"] = {
+                    "run_ids": [entry["id"]], "load_id": entry["preset"],
+                    "source": copy.deepcopy(summary["evidence"]["source"]),
+                    "running_window": copy.deepcopy(summary["running_window"]),
+                    "runtime_identity": expected_runtime, "capture_sha256": digest,
+                    "spec_sha256": self.adapter.loadlab_decision.content_sha256(entry["spec"]),
+                    "timings_sha256": self.adapter.loadlab_decision.content_sha256(outcome["timings"])}
+        return outcome
+
+    def _capture_timings(self, entry, captured, expected_runtime, expected_sha):
+        empty = _safe_timings(None)
+        try:
+            artifacts, response = captured.get("artifacts"), captured.get("response")
+            if not isinstance(artifacts, dict) or not isinstance(response, dict):
+                return empty
+            spec = artifacts.get("spec.json")
+            if (not isinstance(spec, dict) or spec != entry["spec"]
+                    or entry.get("preset") != spec.get("scenario_id")
+                    or spec.get("expected_runtime_identity") != expected_runtime
+                    or response.get("id", entry["id"]) != entry["id"]):
+                return empty
+            summary = response.get("summary")
+            if summary is None:
+                summary = artifacts.get("summary.json")
+            if not isinstance(summary, dict):
+                return empty
+            source = (summary.get("evidence") or {}).get("source") or {}
+            window = summary.get("running_window")
+            if not isinstance(window, list) or len(window) != 2:
+                return empty
+            signature, reason = self.identity.bound_signature(source, *window)
+            proof = source.get("product_observation") or {}
+            if (signature != expected_runtime or reason
+                    or any(not self.identity.names_source((proof.get(key) or {}).get("control_plane_version"), expected_sha)
+                           for key in ("before", "after"))
+                    or source.get("source_sha256", "").removeprefix("sha256:") != self.config["source_sha256"]
+                    or any(not isinstance(source.get(key), str) or not HASH.fullmatch(source[key])
+                           for key in ("catalog_sha256", "instrument_sha256"))):
+                return empty
+            profile = spec.get("benchmark_profile") or {}
+            if (profile.get("catalog_sha256") is not None
+                    and profile["catalog_sha256"].removeprefix("sha256:") != source["catalog_sha256"].removeprefix("sha256:")):
+                return empty
+            return self.adapter.captured_timings(summary, spec["scenario_id"])
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
+            return empty
 
     def _native_outcome(self, entry, captured, expected_runtime, expected_sha):
         response, artifacts = captured["response"], captured["artifacts"]
@@ -450,8 +536,9 @@ class NativeBackend:
         signature, reason = self.identity.bound_signature(source, *window)
         before = ((source.get("product_observation") or {}).get("before") or {})
         after = ((source.get("product_observation") or {}).get("after") or {})
-        if (signature != expected_runtime or reason or before.get("control_plane_version") != "git:" + expected_sha
-                or after.get("control_plane_version") != "git:" + expected_sha or spec != entry["spec"]
+        if (signature != expected_runtime or reason
+                or not self.identity.names_source(before.get("control_plane_version"), expected_sha)
+                or not self.identity.names_source(after.get("control_plane_version"), expected_sha) or spec != entry["spec"]
                 or not isinstance(artifacts.get("spec.json"), dict)):
             summary["verdict_reasons"].append({"outcome": "INVALID", "code": "job_source_unbound",
                                                "scope": "run", "detail": "native source/runtime/spec association is unproven"})
@@ -460,9 +547,9 @@ class NativeBackend:
         if (self.adapter.benchmark_receipts.demonstrated_failure(bank)
                 or self.adapter.benchmark_receipts.demonstrated_failure(artifacts.get("summary.json"))):
             summary["verdict"] = "FAIL"
-        ready = (status.get("state") in TERMINAL and isinstance(artifacts.get("summary.json"), dict)
-                 and (not spec.get("benchmark_profile") or isinstance(bank, dict))
-                 and (status.get("after_exit") or {}).get("done") is True)
+        # Recovery is the final-artifact barrier. Missing or malformed artifacts
+        # remain INVALID/FAIL, but cannot keep a dead run pending until timeout.
+        ready = _observation_finalized(status)
         if not ready and summary["verdict"] != "FAIL":
             summary["verdict"] = "INVALID"
         return {"id": entry["id"], "preset": entry["preset"], "target": "lane",
@@ -489,7 +576,7 @@ class NativeBackend:
         live = {"runs": runs,
                 "correctness_battery": True, "selection": manifest.get("selection", {}),
                 "native_plan": manifest.get("native_plan"),
-                "submission_errors": [entry for entry in manifest["jobs"] if entry["state"] != "submitted"],
+                "submission_errors": [entry for entry in manifest["jobs"] if entry["state"] == "submission_error"],
                 "unfinished": [entry.get("id", entry["preset"]) for entry in manifest["jobs"]
                                if not entry.get("outcome", {}).get("ready")]}
         self.nightly.report_verdict(live)
@@ -509,6 +596,20 @@ class NativeBackend:
                         r"(?:git:[0-9a-f]{12,40}|sha256:[0-9a-f]{64})",
                         str(snapshot.get("control_plane_version", ""))):
                     snapshot["control_plane_version"] = None
+        # Per-capture diagnostic authority is independent of the cohort's final
+        # after snapshot. It never substitutes for live/benchmark gate evidence.
+        before = manifest.get("runtime_before") or {}
+        public_evidence["timings"] = {
+            "source_sha256": self.config["source_sha256"],
+            "catalog_sha256": (before.get("source") or {}).get("catalog_sha256"),
+            "instrument_sha256": request["instrument_sha256"],
+            "runtime_identity": self.identity.signature(before.get("runtime")),
+            "runs": [{"run_id": entry["id"], "load_id": entry["preset"],
+                      "capture_sha256": entry.get("capture_sha256"),
+                      "spec_sha256": self.adapter.loadlab_decision.content_sha256(entry["spec"])}
+                     for entry in manifest["jobs"] if entry.get("id")
+                     and entry["spec"].get("scenario_id") == entry["preset"]]}
+        evidence["timings"] = copy.deepcopy(public_evidence["timings"])
         result = self.adapter.build_report(repository=request["repository"], pr_number=request["pr_number"],
                                            expected_candidate_sha=request["candidate_sha"], live_report=live,
                                            runtime_evidence=public_evidence, benchmark_decision=manifest.get("decision"),
@@ -552,6 +653,21 @@ def execute(config, identifier, *, backend_factory=NativeBackend, clock=time.tim
         if manifest["blockers"]:
             report = block_report(report, manifest["blockers"])
 
+    def observe_entry(entry):
+        try:
+            captured = backend.capture(path, entry)
+            outcome = backend.outcome(entry, captured, runtime, request["candidate_sha"])
+            previous = entry.get("outcome")
+            # Recovery or a later partial response must never erase an observed failure.
+            if previous and previous["verdict"] == "FAIL" and outcome["verdict"] != "FAIL":
+                outcome["verdict"] = "FAIL"
+                outcome["verdict_reasons"] = previous["verdict_reasons"] + outcome["verdict_reasons"]
+                if previous.get("native_failure_observation"):
+                    outcome["native_failure_observation"] = previous["native_failure_observation"]
+            entry["outcome"] = outcome
+        except Exception:
+            entry["observation_error"] = "run_observation_unavailable"
+
     persist()
     try:
         if (saved.get("source_sha256") != config["source_sha256"]
@@ -575,8 +691,7 @@ def execute(config, identifier, *, backend_factory=NativeBackend, clock=time.tim
                                      "case_count": bank["required_cases"]})
         for entry in jobs:
             spec = entry["spec"]
-            if entry["native"]:
-                spec["expected_runtime_identity"] = runtime
+            spec["expected_runtime_identity"] = runtime
             entry.update(state="planned", requested_checks=list(spec.get("checks") or []))
         manifest["jobs"] = jobs
         persist()
@@ -597,6 +712,7 @@ def execute(config, identifier, *, backend_factory=NativeBackend, clock=time.tim
             else:
                 manifest["performance_blocker"] = "reference_unavailable"
         for entry in jobs:
+            entry["spec"]["coordinator_unit"] = unit_name(identifier) + ".service"
             if pin is not None and entry["native"]:
                 entry["spec"]["benchmark_pin_id"] = pin["pin_id"]
             entry["spec"] = backend.validate(entry["spec"])
@@ -617,25 +733,23 @@ def execute(config, identifier, *, backend_factory=NativeBackend, clock=time.tim
                 entry.update(id=rid, state="submitted")
             except Exception:
                 entry.update(state="submission_error", error_code="submission_ambiguous")
+            # Submission pacing can outlast the first native bank. Observe only
+            # the first unfinished native run, once per submission, not the whole
+            # growing cohort; this adds at most one GET per POST and no retries.
+            active_native = next((job for job in jobs if job["native"] and job.get("id")
+                                  and not job.get("outcome", {}).get("ready")), None)
+            if active_native is not None:
+                observe_entry(active_native)
+            update_report()
             persist()
-        pending = [entry for entry in jobs if entry.get("id")]
+        pending = [entry for entry in jobs if entry.get("id") and not entry.get("outcome", {}).get("ready")]
         while pending and clock() < deadline:
             for entry in list(pending):
                 if clock() >= deadline:
                     break
-                try:
-                    captured = backend.capture(path, entry)
-                    outcome = backend.outcome(entry, captured, runtime, request["candidate_sha"])
-                    previous = entry.get("outcome")
-                    # Recovery or a later partial response must never erase an observed failure.
-                    if previous and previous["verdict"] == "FAIL" and outcome["verdict"] != "FAIL":
-                        outcome["verdict"] = "FAIL"
-                        outcome["verdict_reasons"] = previous["verdict_reasons"] + outcome["verdict_reasons"]
-                    entry["outcome"] = outcome
-                    if outcome["ready"]:
-                        pending.remove(entry)
-                except Exception:
-                    entry["observation_error"] = "run_observation_unavailable"
+                observe_entry(entry)
+                if entry.get("outcome", {}).get("ready"):
+                    pending.remove(entry)
                 update_report()
                 persist()
             if pending:

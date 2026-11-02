@@ -31,6 +31,14 @@ type Config struct {
 	ScratchLimit   int64  // copied-up bytes per mutation; default 2 GiB
 	SubdirMaxBytes int64  // default 10 GiB
 	CP             CPClient
+	// IndexCheckEvery: one drive merge in this many checks its indexes
+	// against full walks of their images (indexcheck.go); 0 is 32, below 0
+	// never. IndexCheckMaxEntries skips heads with more entries (0: 200k).
+	// The check reports (log line, merge stats) and never fails a merge
+	// unless IndexCheckEnforce is set.
+	IndexCheckEvery      int
+	IndexCheckMaxEntries int64
+	IndexCheckEnforce    bool
 	// Grants verifies X-Pt-Vol-Grant. Nil refuses every HTTP request until
 	// SetGrantKeys installs the keys.
 	Grants *GrantVerifier
@@ -45,7 +53,7 @@ type CPClient interface {
 // Gateway serves every volume whose gateway_host_id is this host.
 type Gateway struct {
 	cfg     Config
-	locks   sync.Map // volumeID -> *sync.Mutex
+	locks   sync.Map // volumeID -> *volLock (health.go)
 	uploads *uploadTable
 	grants  atomic.Pointer[GrantVerifier]
 	// mergeReads: volumeID -> the head blocks the volume's last merge read
@@ -54,6 +62,9 @@ type Gateway struct {
 	// subs serializes the builds of one derived sub_path image and bounds a
 	// volume's concurrent builds, apart from the volume lock (subimage.go).
 	subs subLocks
+	// subNoReadAhead turns a sub_path build's read-ahead off (tests compare
+	// the two).
+	subNoReadAhead bool
 }
 
 // New builds a gateway.
@@ -98,12 +109,14 @@ func (g *Gateway) SetGrantKeys(keys map[string][]byte, hostID string) error {
 	return nil
 }
 
-func (g *Gateway) lock(volumeID string) func() {
-	m, _ := g.locks.LoadOrStore(volumeID, &sync.Mutex{})
-	mu := m.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
-}
+// MutateLockWait bounds how long an API write waits for the volume's lock.
+// A merge of a large batch holds it for minutes; a write that waited the
+// whole merge out (as a plain mutex made it) answered after the caller's
+// proxy had given up (a 504 at 90 s), and then still ran, holding the lock
+// again for nothing: an hour of every write timing out on one volume while a
+// fork of it took writes in under a second. Refused now with a retryable
+// 503, it is retried once the merge is done.
+var MutateLockWait = 20 * time.Second
 
 // ---- errors ----
 
@@ -211,6 +224,10 @@ type session struct {
 	walks    map[string][16]byte // fs subtrees to re-list (moved or copied dirs)
 	parents  map[string]bool     // dirs whose mtime moves to now
 	keepVids map[string]bool     // dirs re-read for size only (merge)
+	// checkIndex compares the published index with a full walk of the
+	// image (a sampled drive merge, indexcheck.go).
+	checkIndex bool
+	diverged   int // indexes the check found diverged (not inherited)
 	// Paths an overwrite removed (a write, copy, move or upload), reported
 	// with the commit; the list is capped, the count is not.
 	overwritten      []volimg.Report
@@ -418,6 +435,19 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 			return out, fmt.Errorf("volgw: fsck of the result failed: %w", err)
 		}
 	}
+	var full []volimg.EntryOp
+	if s.checkIndex {
+		var err error
+		if full, err = volimg.FullIndex(s.ctx, s.fs, vid); err != nil {
+			if s.g.cfg.IndexCheckEnforce {
+				return out, fmt.Errorf("volgw: index check: %w", err)
+			}
+			s.g.cfg.Logf("[volgw] %s index check of merge %s skipped: full walk: %v", s.vol, s.commitID, err)
+			s.checkIndex = false
+		} else {
+			s.steps.mark("fullIndex")
+		}
+	}
 	sf, err := s.fs.StatFS()
 	if err != nil {
 		return out, err
@@ -440,6 +470,12 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 		return out, err
 	}
 	s.steps.mark("buildIndex")
+	if s.checkIndex {
+		if err := s.checkResult(idx, full); err != nil {
+			return out, err
+		}
+		s.steps.mark("indexCheck")
+	}
 	ups = append(ups, iups...)
 	ups = append(ups, volimg.Upload{File: dir + "/index.bin", Raw: idx.Raw})
 	res, err := volimg.UploadAll(s.ctx, s.g.cfg.Store, s.org, ups, s.g.cfg.Parallelism)

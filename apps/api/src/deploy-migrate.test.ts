@@ -46,7 +46,31 @@ test('migrate resolves DATABASE_URL from the systemd env file (with a live-proce
 test('operational migrations use the owner role for a loopback PostgreSQL database', () => {
   expect(DEPLOY.includes('127.0.0.1|localhost|::1')).toBe(true);
   expect(DEPLOY.includes('runuser -u postgres -- psql')).toBe(true);
-  expect(DEPLOY.includes('"\\${PT_PSQL[@]}" -v ON_ERROR_STOP=1')).toBe(true);
+  // The owner-role psql argv is what the hand-lane runner is handed.
+  expect(DEPLOY.includes('apply-hand-migrations.sh /opt/platinum/apps/api/migrations "\\${PT_PSQL[@]}"')).toBe(true);
+});
+
+const HAND = readFileSync(join(import.meta.dir, '../../../infra/scripts/apply-hand-migrations.sh'), 'utf8');
+const MIGRATE = readFileSync(join(import.meta.dir, 'db/migrate.ts'), 'utf8');
+
+test('the hand lane runs through the shared runner, before cp-swap, without an escape hatch', () => {
+  const line = DEPLOY.split('\n').find((l) => l.includes('bash /opt/platinum/infra/scripts/apply-hand-migrations.sh')) ?? '';
+  expect(line.length).toBeGreaterThan(0);
+  expect(/\|\|\s*(true|echo|:)/.test(line)).toBe(false);
+  expect(DEPLOY.indexOf('apply-hand-migrations.sh /opt') < DEPLOY.indexOf('bash /opt/platinum/infra/cp-swap.sh')).toBe(true);
+});
+
+test('both migration lanes lift the role statement_timeout for their own session (2026-10-27)', () => {
+  // Every file is run as: psql … -c 'SET statement_timeout = 0' -f <file> — one session.
+  expect(HAND).toContain(`-c 'SET statement_timeout = 0' -f "$migration"`);
+  expect(HAND).not.toMatch(/^[^#]*PGOPTIONS/m); // a transaction pooler rejects startup parameters
+  expect(MIGRATE).toContain('set local statement_timeout = 0');
+});
+
+test('the hand-lane runner refuses an invalid index after migrating', () => {
+  expect(HAND).toContain('WHERE NOT i.indisvalid');
+  expect(HAND).toContain('Refusing to let the deploy swap');
+  expect(DEPLOY).toContain('PT_MIGRATE_ALLOW_INVALID_INDEX="${PT_MIGRATE_ALLOW_INVALID_INDEX:-}"');
 });
 
 test('remote operational migrations install the PostgreSQL client when missing', () => {

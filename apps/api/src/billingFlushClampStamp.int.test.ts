@@ -126,6 +126,10 @@ beforeAll(async () => {
   __setPolicyForTest(K.CPU_PRICE, 9);
   __setPolicyForTest(K.RAM_PRICE, 3);
   __setPolicyForTest(K.STORAGE_PRICE, 72);
+  // A flush settles at most billing.max_arrears_secs (never less than
+  // MAX_SAMPLE_SECS). Pin it to the floor so a 3600 s debt still produces the
+  // capped, deferred stop this suite is about.
+  __setPolicyForTest(K.MAX_ARREARS_SECS, MAX_SAMPLE_SECS);
   await loadConfig();
 });
 

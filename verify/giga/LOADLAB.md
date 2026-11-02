@@ -26,10 +26,42 @@ The request also pins the trusted workflow's instrument SHA, covering runner
 and oracle modules, the catalog and the stable-check selection policy. A stale
 backend or an older completed report cannot qualify current defaults.
 
+Every admitted run, including registered-check batches without a native case
+profile, receives the observed `expected_runtime_identity`. A missing, changed
+or mismatched runtime aborts before fixture/generator setup; recorded before/
+after observations must also enclose measurement and recovery. A standalone
+runtime pin grants no native fixture, budget or benchmark-reference permissions.
+Once the explicit context is verified, the runner does not query moving
+Production as a second reference. Unpinned legacy runs keep their Production
+parity guard; host health, correctness, workload and cleanup gates remain active
+for both modes. Existing failed or invalid records are never rescored by adding
+a pin later. Runtime identity alone does not qualify an optimization score.
+
 
 - `test-live` selects all eight fixed native loads with the entire dynamic bank,
   plus every fixture-safe check selected by the existing correctness battery.
   Account-wide, destructive and operator-only exclusions remain explicit.
+  Native families and registered correctness checks share one fixed 8/s mutation
+  admission budget across JSON and both raw HTTP transports. Cleanup uses the
+  same budget with independent, bounded, thread-local guards. Load/continuity
+  generators, performance checks and measured W1/victim clients are not paced.
+  Admission consumes the caller's request and case deadlines; waiting remains
+  in wall time and `mutation_admission_wait_ms`, never extra HTTP operations.
+  Actual native HTTP errors still fail; admission adds no retries or forgiveness.
+  Waiting callers are FIFO: a later request cannot steal the next slot from an
+  earlier waiter. Cancelled or expired waiters leave the queue without consuming
+  a future slot; late wake-ups never create catch-up bursts. This fixes local
+  admission starvation, not a retrospective pass for an already failed live run.
+  The transport regression checks the causal 8/s grant-capacity envelope from
+  before client launch, including deliberately delayed HTTP ingress. Network
+  delay may bunch received packets; an adjacent server-arrival gap is not a
+  valid admission-rate oracle. Disabling admission must fail the capacity bound.
+  Before repeating a registered correctness probe, the scheduler reserves twice
+  its longest observed elapsed span. If that headroom no longer fits, it records
+  `insufficient_repeat_budget` and leaves generators running for their full
+  declared window. This is an estimate, not a timeout guarantee: initial missing
+  coverage, actual failures and overruns remain unqualified/nonpassing. No
+  observations are discarded or relabeled to make the gate green.
 - `benchmark` includes that correctness work and requires a preregistered,
   qualified eight-run reference in the protected worker configuration.
   Without one, correctness observations may run but the metric remains
@@ -38,15 +70,53 @@ backend or an older completed report cannot qualify current defaults.
 - Failed, skipped, missing, partial or wrong-source evidence cannot pass.
   One attempt is reserved per PR/source. Label toggles, duplicate events and a
   later benchmark label do not rerun or rescore that attempt.
+  During paced queue submission, the worker observes at most one unfinished
+  native run per submission so known failures need not wait for the entire
+  queue. Planned tail jobs remain unfinished, not submission errors.
+  Positive persisted native failure progress fails immediately, even before
+  the final bank exists; aggregate observations never invent qualified IDs or
+  passing counts. Once post-exit recovery is final, missing or malformed artifacts
+  finish `INVALID`/`FAIL` rather than waiting until the coordinator deadline.
+- Every PR job carries its exact `coordinator_unit` as operational metadata,
+  outside the workload fingerprint. Engine units use `BindsTo` and `After`: an
+  owner stop, failure or exit stops its children through the existing cleanup
+  path. An inactive owner cancels only its queued runs; unavailable manager
+  state leaves them queued without dispatch. The manager also checks the
+  immutable execution claim before starting an owner, preventing late
+  dependencies from re-entering a claimed attempt. Unowned manual runs are
+  unchanged; normal completion still requires final post-exit cleanup evidence.
 - The bounded worker outlives GitHub's job; scheduled collection updates one
   source-specific PR comment and commit statuses. Old-source results never
   bless a new PR head. The comment links the exact Actions evidence.
   Periodic label reconciliation also admits a labeled request whose original
   GitHub event was replaced in the concurrency queue; an existing attempt is
   never replayed.
-  The compact comment uses a GitHub-native rendered gate diagram and numeric
-  comparison table; full source, scope and blockers stay collapsed. No external
-  image host or additional image-publishing credential is needed.
+  The compact comment puts the live verdict, regression decision and
+  passed/failed/unproven coverage first, followed by the W1/client end-to-end
+  p95 image with milliseconds, actual sample counts and source identity.
+  Correctness and regression are separate: a missing or unqualified reference
+  means UNKNOWN, never measured nonregression. A qualified chart uses both arms'
+  counts and p95 from the same immutable decision, not a reference paired with a
+  different live capture's candidate or median. Failed/partial captures stay
+  diagnostic; missing loads or references are absent, never zero. Exact
+  reference/candidate p95 and sample counts, per-operation client-wall tables,
+  source proof and blockers stay collapsed. Operation observations remain
+  separate by load/source, never pooled or scored as W1 or correctness goodput.
+  GitHub renders the metric charts as inline images without an external image
+  host or publishing credential. Plot availability never changes native check
+  verdicts.
+  Saved continuous-workflow repetitions also retain bounded numeric gap times,
+  latency/sample counts, WebSocket channel coverage and failed-probe HTTP statuses.
+  W6 also records `ws_max_gap_socket` (0–3) and `ws_max_gap_at`, the client wall
+  time where that socket's longest in-window silence began, including window edges.
+  These locate the observation, not a server ingress timestamp or a proven cause.
+  Preview URLs, bodies and raw error strings are not exported. These diagnostics
+  neither regrade failures nor establish correctness goodput; absent old fields
+  remain unavailable rather than reconstructed zeroes.
+  Case RPC wall is not whole native-operation wall: native fixture admission runs
+  before its tapped `Ctx.req`, while registered-case admission can run inside it.
+  Neither is server-only latency; use recorded attempt/wait evidence and keep
+  whole-workflow W1 timing separate when selecting an optimization.
 
 Label reconciliation reads GitHub's repository Issues API, which includes
 pull requests. Keep `issues: read` in the controller workflow: `pull-requests:
@@ -61,6 +131,11 @@ Its frozen instrument, private API/root and target configuration are separate
 from the panel, canonical evidence and existing timers. A source mismatch,
 unavailable bridge, missing fixture or failed reference is visible as
 `INVALID`/error rather than an empty green check.
+
+Set `GIGA_SDK_DIR` to an isolated copy of the pinned SDK dependencies for the PR
+worker. SDK checks generate scripts there; owned run processes inherit this
+directory at exec, so the shared environment file cannot redirect their writes
+into canonical SDK scratch.
 
 ## Safety rules (hard)
 
@@ -245,7 +320,7 @@ behavior are unchanged.
             "p50_ms": {"exec": 11, "start": 520}, "p99_ms": {"exec": 240, "start": 2100},
             "shed_s": {"429": 0.3, "503": 1.1}, "err_s": 0.0},
  "host":   {"<host>": {"cpu": 0.86, "mem_used": 0.71, "iowait": 0.12, "disk_busy": 0.4, "net_rx_mbs": 120, "net_tx_mbs": 30, "vms": 31}},
- "cp":     {"loop_lag_ms": 4, "rss_mb": 610, "db_conns": 18, "req_s": 55},
+ "cp":     {"health_ms": 4, "rss_mb": 610, "db_conns": 18, "req_s": 55},
  "victims":{"W5": {"ok": true, "gap_ms": 120}, "W6": {"ok": true, "ttfb_p99_ms": 41}}}
 ```
 
@@ -258,7 +333,7 @@ behavior are unchanged.
  "why":    {"W7": ["gap 1.6 s > 1 s budget at 12:03:41 (host cpu 0.99)"]},
  "checks": {"exec.rtt": {"pass": 41, "fail": 0}, "lifecycle.create_exec_delete": {"pass": 18, "fail": 2, "last_fail": "..."}},
  "load":   {"achieved_ops_s": 40.8, "p99_ms": {...}, "shed_pct": 2.7, "err_pct": 0.0},
- "peaks":  {"host_cpu": 0.99, "cp_loop_lag_ms": 38},
+ "peaks":  {"host_cpu": 0.99, "cp_health_ms": 38},
  "state_loss": 0, "leaked": 0,
  "cleanup": {"by": "runner", "swept": 3, "leaked": 0, "left": [], "unverified": [],
              "orgs": {"lane:lane-org-04.key": {"swept": 2, "left": 0}}, "created_by_org": {"lane:lane-org-04.key": 41}}}
@@ -267,6 +342,7 @@ behavior are unchanged.
 - `leaked`: boxes of this run still alive after its sweep (an integer; `null` if the sweep itself failed). `cleanup.swept` counts the boxes the sweep had to delete because a generator or workflow left them: not a leak, but a sign of a refused delete.
 - `after_exit`: the API's post-exit sweep (same shape, plus `attempts`, `done`); after a SIGKILL it is the only cleanup the run had.
 - **Overall outcome:** `verdict` is `PASS`, `FAIL` or `INVALID`, independent of process state (`done` means execution finished, not correctness passed). `verdict_reasons` is an array of `{outcome, code, scope, detail}`. A demonstrated correctness/interruption failure, state loss or observed cleanup residue is **FAIL**, even alongside invalid evidence, a stopped run or a later clean sweep. Otherwise missing evidence is **INVALID**: missing/unhealthy C0, insufficient reps, no passing requested check, generator startup/round/teardown failure or skip, unfinished worker, driver saturation above 1%, unverified cleanup, stopped/braked/partial or short run. Only complete evidence with no failure is PASS. `~` remains a proven acceptable degraded workflow grade, not an invalidity.
+- Recorded `dynamic_progress.failed` retains a native correctness failure when the runner exits before finalization or a saved summary is stale. Readers merge failure counts only: progress pass counts and completion hints cannot replace final case, runtime, load or cleanup evidence, and never qualify an optimization.
 - `load.generators` records **every requested generator**, with `status` (`not_started`, `starting`, `started`, `skipped`, `startup_failed`), startup/stop errors and available stats. Unexpected round exceptions invalidate the experiment; explicit correctness failures remain FAIL. Mix wrong-output/state-loss evidence is retained separately from harness inability to offer load.
 - A pre-run unhealthy host, zombie VM, or known reference-build drift in `suspect` makes otherwise-green evidence INVALID. Actual wrong results still dominate as FAIL. Mixed generators share tenant credentials but never resource-ownership lists: stopping one must not delete another's boxes. Per-request taps are applied to those isolated clients before setup/load begins.
 - `baselines` retains C0 medians and `_reps` provenance for each workflow. `rep_grades`, per-check pass/fail/skip/error counts and `worker_errors` retain incompleteness rather than erasing it. Specs requesting only one or two workflow reps may run diagnostically, but cannot prove a passing cell.
@@ -361,6 +437,13 @@ and byte violations have separate counters; a timed-out write may have committed
 and is not silently replayed. This proves finite client request-interval overlap,
 not server syscall simultaneity, universal atomicity or crash consistency.
 
+Readers spend their bounded request budgets around admitted writer-dispatch
+generations, not while the writer is waiting for a mutation slot. The writer
+never waits for readers. Only actual HTTP I/O intervals count toward overlap;
+admission and dispatch-notification work are excluded, while wall timing retains
+them. Limits remain 24 writes, 96 reads per reader, 30 seconds and 8 seconds per
+request; changing offer scheduling does not relax any oracle threshold.
+
 A file-service 404 is not independently confirmed data loss: the API can also
 return 404 for guest/proxy read failures. A non-200 read remains a typed request
 failure with no verified-checkpoint credit. Independent missing-path inventory
@@ -423,7 +506,7 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
 - The full summary, beyond the Results example above:
   - `load.p50_ms`/`p99_ms`/`max_ms`/`n` per op: over every successful request of the running window (not the series' 10 s windows).
   - `load.slow`: up to 10 requests of ≥ 5 s, `{t, op, code, ms, attempt_ms, client_wait}`. `attempt_ms` is the last attempt alone; `client_wait: true` identifies substantial time outside that attempt, including earlier attempts, retry waits and client overhead. It does not isolate backoff or prove a server-side bottleneck.
-  - `peaks`: `{host_cpu, cp_loop_lag_ms, hosts: {host: {cpu, mem_used, iowait, disk_busy, vms}}, window: "whole run"}`, maxima over every series point, setup through cooldown.
+  - `peaks`: `{host_cpu, cp_health_ms, hosts: {host: {cpu, mem_used, iowait, disk_busy, vms}}, window: "whole run"}`, maxima over every series point, setup through cooldown.
   - `host_access`, `host_note`: as in the status.
   - `rep_grades`: `{row: ["✓", "✗", "✓"]}`, each repetition's grade (the cell grade is ✗ if any is).
   - `host_health`: `{host: {ch, zombie_ch, load1, cpus, blocked, uptime_s}}`, read at setup without ps/pgrep.
@@ -452,7 +535,7 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
 - `host`: per host, from the target's own hosts only (the lane has 2, the twin 1, Dev none). `cpu`, `mem_used`, `iowait` and `disk_busy` are fractions 0..1; `vms` is the running VM cgroups.
 - `host_access`: `false` when the target has no host SSH (Dev), so `host: {}` means "not measured", not "idle".
 - `cp`:
-  - `loop_lag_ms`: `/health` latency, the event-loop proxy;
+  - `health_ms`: client `GET /health` round-trip, including network, API scheduling and a cached or live DB probe; not an independent event-loop delay measurement. Whole-run peak is `peaks.cp_health_ms`; comparison delta is `cp_health_ms_peak`. Old misnamed fields are not reconstructed or aliased into this metric.
   - `rss_mb`, `db_conns`, `cpu_pct`, `hb_age_s`: when the CP box is reachable (twin: local; lane: `cp_ssh`; Dev: `/health` only);
   - `req_s`: the requests *this run* sent that second, not CP-wide traffic.
 - `victims`:
@@ -1009,7 +1092,7 @@ receipts under that new identity.
     1. load: ops/s by op, sheds and errors;
     2. latency: p50/p99 per op;
     3. host: CPU, memory, iowait, disk and network per host;
-    4. CP: event-loop lag and DB connections;
+    4. CP: `/health` round-trip and DB connections;
   - a workflow/check board, one row each, with a live status dot and a timeline strip of passes/fails and gaps;
   - an event log;
   - a Stop button.

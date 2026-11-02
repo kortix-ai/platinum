@@ -60,8 +60,8 @@ export async function releasePreviousAgentClaims(hostId: string) {
        AND status = 'in_progress'
        AND acked_at IS NOT NULL
        AND picked_at < NOW()
-     RETURNING id, op, sandbox_id
+     RETURNING id, op, sandbox_id, payload
   `);
-  return { retried: retried as unknown as Array<{ id: string; op: string }>, failed: failed as unknown as Array<{ id: string; op: string; sandbox_id: string | null }> };
+  return { retried: retried as unknown as Array<{ id: string; op: string }>, failed: failed as unknown as Array<{ id: string; op: string; sandbox_id: string | null; payload: unknown }> };
 }
 

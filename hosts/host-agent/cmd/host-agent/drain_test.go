@@ -69,3 +69,34 @@ func TestCommandsRunOffTheShutdownContextAndMainDrains(t *testing.T) {
 		t.Fatal("main must call drainInFlightCommands AFTER pollLoop returns, or in-flight stops die with the process")
 	}
 }
+
+func TestDrainDoesNotWaitForABackup(t *testing.T) {
+	c := hostCommand{ID: "cmd_drain_backup", Op: "sandbox.backup"}
+	trackCommandStart(c)
+	defer trackCommandDone(c)
+	start := time.Now()
+	left := drainInFlightCommands(5 * time.Second)
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("shutdown waited %s for a backup; the host takes no commands while it waits", d)
+	}
+	if left != 1 {
+		t.Fatalf("left = %d, want the backup reported as abandoned", left)
+	}
+}
+
+func TestDrainStillWaitsForALifecycleCommandBesideABackup(t *testing.T) {
+	b := hostCommand{ID: "cmd_drain_bk2", Op: "sandbox.backup"}
+	s := hostCommand{ID: "cmd_drain_stop2", Op: "sandbox.stop"}
+	trackCommandStart(b)
+	trackCommandStart(s)
+	defer trackCommandDone(b)
+	go func() { time.Sleep(300 * time.Millisecond); trackCommandDone(s) }()
+	start := time.Now()
+	left := drainInFlightCommands(5 * time.Second)
+	if d := time.Since(start); d < 250*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("drained in %s; it must wait for the stop (~300 ms) and not for the backup", d)
+	}
+	if left != 1 {
+		t.Fatalf("left = %d, want only the backup abandoned", left)
+	}
+}

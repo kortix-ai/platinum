@@ -54,6 +54,9 @@ type fakeS3 struct {
 	// which keeps every pre-existing test that never thought about age working
 	// exactly as before.
 	mtimes map[string]time.Time
+	// clock, when set, is the store's notion of now (Last-Modified stamps on
+	// PUT and copy, and the default for keys never stamped). Nil = time.Now.
+	clock  func() time.Time
 	gets   int
 	heads  int
 	puts   int
@@ -123,6 +126,13 @@ func (f *fakeS3) mtime(key string) time.Time {
 func (f *fakeS3) mtimeLocked(key string) time.Time {
 	if t, ok := f.mtimes[key]; ok {
 		return t
+	}
+	return f.now()
+}
+
+func (f *fakeS3) now() time.Time {
+	if f.clock != nil {
+		return f.clock().UTC()
 	}
 	return time.Now().UTC()
 }
@@ -208,7 +218,7 @@ func (f *fakeS3) serveCopy(w http.ResponseWriter, dstKey, copySource string) {
 		if f.mtimes == nil {
 			f.mtimes = map[string]time.Time{}
 		}
-		f.mtimes[dstKey] = time.Now().UTC()
+		f.mtimes[dstKey] = f.now()
 		f.copies++
 	}
 	f.mu.Unlock()
@@ -224,7 +234,7 @@ func (f *fakeS3) serveCopy(w http.ResponseWriter, dstKey, copySource string) {
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><LastModified>`+
-		time.Now().UTC().Format("2006-01-02T15:04:05.000Z")+`</LastModified><ETag>&#34;`+etag+`&#34;</ETag></CopyObjectResult>`)
+		f.now().Format("2006-01-02T15:04:05.000Z")+`</LastModified><ETag>&#34;`+etag+`&#34;</ETag></CopyObjectResult>`)
 }
 
 // chunkPeakConcurrency is the high-water mark of simultaneous chunk GETs.
@@ -252,7 +262,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.mtimes == nil {
 			f.mtimes = map[string]time.Time{}
 		}
-		f.mtimes[key] = time.Now().UTC()
+		f.mtimes[key] = f.now()
 		f.puts++
 		f.mu.Unlock()
 		sum := md5.Sum(body)
