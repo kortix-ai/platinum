@@ -66,10 +66,6 @@ type Config struct {
 	// CacheAdmit is asked before a block enters the block cache (L1); a
 	// refusal serves the block without keeping it. Optional.
 	CacheAdmit func() bool
-	// DeviceLost fails the VM of a sandbox whose volume device did not come
-	// back after a daemon restart: the guest's disk would never answer
-	// again. Optional.
-	DeviceLost func(sandboxID string)
 	// Hold gives a commit try one hold of the host's commit memory
 	// (volimg.WithCommitHold): its index build and chunk write charge it,
 	// and release gives it back and returns the most it held. It fails
@@ -118,8 +114,9 @@ var deviceRecoverWait = 5 * time.Minute
 var deviceInfoRetry = time.Second
 
 // errDeviceNotRecovered: an open mount's device did not come back. Its VM
-// still holds it, so it is not replaced: the mount is reported lost (the
-// volume is its last commit) and its VM is failed (Config.DeviceLost).
+// still holds it, so it is not replaced: the device is stopped, so the
+// guest's I/O on it fails instead of hanging (failDevice), and the mount is
+// reported lost (the volume is its last commit). The VM keeps running.
 var errDeviceNotRecovered = errors.New("vold: the guest's device could not be recovered")
 
 // unrecoveredMarker, in a mount's directory, marks a mount whose device did
@@ -1290,24 +1287,23 @@ func (d *Daemon) Recover(ctx context.Context) ([]*Mount, error) {
 }
 
 // unrecovered gives up on a mount whose device did not come back: the mount
-// is marked so that no later Recover revives it, its VM is failed (the guest's
-// disk never answers again), and the control plane hears it lost, which keeps
-// the row for the sandbox's next start to remount at head.
+// is marked so that no later Recover revives it, its device is failed so the
+// guest's I/O on it errors instead of hanging (the sandbox keeps running
+// without the volume), and the control plane hears it lost, which keeps the
+// row, with its error, for the sandbox's next start to remount at head.
 func (d *Daemon) unrecovered(dir string, st mountState, cause error) {
 	if err := writeFileDurable(filepath.Join(dir, unrecoveredMarker), []byte(cause.Error())); err != nil {
 		log.Printf("[vold] %s/g%d: mark unrecovered: %v", st.MountID, st.Generation, err)
-	}
-	if d.cfg.DeviceLost != nil && st.SandboxID != "" && !IsReplicaOwner(st.SandboxID) {
-		d.cfg.DeviceLost(st.SandboxID)
 	}
 	d.retiring.Add(1)
 	go d.retireUnrecovered(dir)
 }
 
-// retireUnrecovered reports an unrecovered mount lost and removes its
-// directory once the control plane has the report and its device is gone.
-// A report that does not get through leaves the directory for the next
-// daemon to try again.
+// retireUnrecovered fails an unrecovered mount's device, reports the mount
+// lost, and removes its directory once the control plane has the report and
+// the device is gone. The report does not wait for the device, nor the device
+// for the report. A report that does not get through leaves the directory for
+// the next daemon to try again.
 func (d *Daemon) retireUnrecovered(dir string) {
 	defer d.retiring.Done()
 	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
@@ -1317,29 +1313,73 @@ func (d *Daemon) retireUnrecovered(dir string) {
 		return
 	}
 	cause, _ := os.ReadFile(filepath.Join(dir, unrecoveredMarker))
-	if !d.reportEnd(st.MountID, st.Generation, MountReport{State: "lost", Generation: st.Generation,
-		Error: "the volume's device could not be recovered after a daemon restart; uncommitted data is gone: " + strings.TrimSpace(string(cause))}) {
+	reported := make(chan bool, 1)
+	go func() {
+		reported <- d.reportEnd(st.MountID, st.Generation, MountReport{State: "lost", Generation: st.Generation,
+			Error: "the volume's device could not be recovered after a daemon restart; its I/O fails in the sandbox, which keeps running; uncommitted data is gone: " + strings.TrimSpace(string(cause))})
+	}()
+	gone := st.DevID < 0 || d.failDevice(fmt.Sprintf("%s/g%d", st.MountID, st.Generation), st.DevID)
+	if !<-reported || !gone {
 		return
-	}
-	for st.DevID >= 0 {
-		info, err := ublkGetInfo(st.DevID)
-		if errors.Is(err, ublk.ErrNoDevice) {
-			break
-		}
-		// Deleted once its previous server is gone (a device it still
-		// serves cannot be): the VM it was for has been failed.
-		if err == nil && info.State != ublk.StateLive && ublkDeleteWithin(st.DevID, deviceDeleteWait) == nil {
-			break
-		}
-		select {
-		case <-d.ctx.Done():
-			return
-		case <-time.After(unrecoveredPoll):
-		}
 	}
 	log.Printf("[vold] %s/g%d: unrecovered mount retired", st.MountID, st.Generation)
 	_ = os.RemoveAll(dir)
 	_ = os.Remove(filepath.Dir(dir)) // only if empty
+}
+
+// failDevice ends a device the daemon gave up recovering while its VM still
+// holds it, and reports true once the device is gone (false: the daemon is
+// shutting down first). The VM is never killed for it.
+//
+// STOP_DEV on a quiesced device fails the I/O queued on it, and any that
+// follows, with EIO: the guest sees a failed disk, not one that hangs. On a
+// device still LIVE under a hung previous server, STOP_DEV and DEL_DEV loop
+// in the kernel (DEL_DEV holding the driver's global mutex, which would stall
+// every device on the host), so nothing is sent until the kernel has
+// quiesced it, which it does only once that server has died. Recovery itself
+// cannot be retried: START_USER_RECOVERY stays EBUSY while any fd on the old
+// char device survives.
+//
+// Delete is STOP_DEV then DEL_DEV, and DEL_DEV of a stopped device waits,
+// outside the driver's mutex, for the VM to close the disk: it is sent once
+// and left to finish when the VM ends, never repeated meanwhile.
+func (d *Daemon) failDevice(key string, id int) bool {
+	sent, waitLogged := false, false
+	for {
+		info, err := ublkGetInfo(id)
+		switch {
+		case errors.Is(err, ublk.ErrNoDevice):
+			if sent {
+				log.Printf("[vold] %s: dev %d deleted", key, id)
+			}
+			return true
+		case err != nil:
+			log.Printf("[vold] %s: read dev %d: %v; retrying", key, id, err)
+		case info.State == ublk.StateLive:
+			if !waitLogged {
+				waitLogged = true
+				log.Printf("[vold] %s: dev %d is still held by its previous server (pid %d); failing it once the kernel quiesces it", key, id, info.SrvPid)
+			}
+		case !sent:
+			sent = true
+			err := ublkDeleteWithin(id, deviceDeleteWait)
+			switch {
+			case err == nil:
+				log.Printf("[vold] %s: dev %d stopped and deleted; its guest sees the volume failed", key, id)
+				return true
+			case errors.Is(err, ublk.ErrDeleteTimeout):
+				log.Printf("[vold] %s: dev %d stopped, its I/O now fails; deleted once its VM lets go of the disk", key, id)
+			default:
+				sent = false // refused outright: tried again next poll
+				log.Printf("[vold] %s: fail dev %d: %v; retrying", key, id, err)
+			}
+		}
+		select {
+		case <-d.ctx.Done():
+			return false
+		case <-time.After(unrecoveredPoll):
+		}
+	}
 }
 
 func (d *Daemon) recoverOne(dir string) (*Mount, error) {
