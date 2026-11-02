@@ -31,6 +31,10 @@ pub const RESET: &str = concat!(
     "\x1b[?25h",                                     // cursor
 );
 
+/// Every report a terminal can send unasked: mouse (all tracking modes and
+/// encodings), focus, theme.
+pub const REPORTS_OFF: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1005l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2031l";
+
 /// Raw mode until dropped: restores the saved termios, SGR reset, cursor shown.
 pub struct RawGuard {
     _private: (),
@@ -40,6 +44,11 @@ impl RawGuard {
     pub fn enter() -> io::Result<RawGuard> {
         crossterm::terminal::enable_raw_mode()?;
         RAW.store(true, Ordering::SeqCst);
+        // A window that was killed (no Drop) can leave this terminal reporting
+        // the mouse: a new one starts with every report off.
+        if is_tty(1) {
+            write_all(1, REPORTS_OFF.as_bytes());
+        }
         Ok(RawGuard { _private: () })
     }
 }
@@ -146,6 +155,9 @@ mod tests {
     #[test]
     fn reset_never_clears_or_moves() {
         assert!(!RESET.contains("\x1b[2J") && !RESET.contains("\x1b[H"));
+        for m in REPORTS_OFF.split("\x1b").filter(|m| !m.is_empty()) {
+            assert!(RESET.contains(m), "RESET turns {m:?} off too");
+        }
         // The only cursor-moving sequence is wrapped in save/restore.
         let i = RESET.find("\x1b[r").unwrap();
         assert_eq!(&RESET[i - 2..i], "\x1b7");

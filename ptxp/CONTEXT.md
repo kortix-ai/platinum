@@ -75,6 +75,19 @@ that a developer and their coding agents live in.
 - **Calm**: no question, timeout or prompt ever creates, stops or renames a
   machine. Windows reconnect by themselves; nothing freezes or sits in
   "reconnecting".
+- **A window is indistinguishable from a local tab** (founder, 2026-11-02:
+  "flawlessly work same as local"). Mouse, scroll, selection, copy, titles,
+  colours and the cursor behave as in a local tab, before, during and after
+  any reconnect or sleep. **PTXP never sets terminal modes of its own**: the
+  terminal is only ever in the modes the box's current program set, and
+  nothing PTXP makes is ever typed or printed. The one deliberate
+  difference: a program that died with mouse/focus reporting on leaves it on
+  in a local tab (its shell then gets every move typed); a window turns it
+  off once a shell is at its prompt. When the holder cannot vouch for the
+  program's modes (a box with an older ptxp), the window fails closed: no
+  reporting at all. Guarded in CI by the local-tab oracle
+  (`ptxp-term` session tests `a_window_is_a_local_tab_*`,
+  `over_an_older_holder_*`) and live by `verify/experience/wake/run.py`.
 
 ## Visibility: internal beta
 
@@ -143,6 +156,11 @@ Each is a rule now; the PR that encodes it is the source of truth.
   to come back, and an outage's mouse moves typed into a shell as `35;81;6M…`).
   A window holds no reports and keys only through a sub-second blip, and comes
   back in the program's modes the box names.
+- **A box's ptxp must keep up with the computer's**: main2 ran the
+  2026-10-27 build for a week (`/usr/local/bin/ptxp` 0.1.0), so no holder fix
+  reached it, and a window over it typed mouse reports into zsh
+  (`35;43;22M…`, 2026-11-02). Windows now fail closed over such a holder; the
+  box still has to be brought current.
 - **Tests never read the developer's real config**: CI runs with an empty
   `XDG_CONFIG_HOME`.
 - **The control plane's disk is production**: crashed sweep spill filled it
