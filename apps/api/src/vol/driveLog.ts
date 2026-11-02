@@ -681,20 +681,42 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
     // Entries from the sequencer stream reach the streaming replicas by
     // push (vol/seqPump.ts); every other participant reads them as usual.
     const replicas = targets.filter((r) => !opts.streamOnly || !r.streams);
-    const woken = new Set<string>();
-    const send = async (hostId: string, sandboxId: string | null, payload: Record<string, unknown>) => {
-      await enqueueHostCommand({ hostId, sandboxId, op: 'volume.logapply', payload });
-      if (!woken.has(hostId)) { woken.add(hostId); wakeHost(hostId); }
-    };
-    await Promise.all([
-      ...rows.map((r: any) => send(r.host_id, r.sandbox_id, { sandboxId: r.sandbox_id, mountId: r.id, from })),
-      ...replicas.map((r) => send(r.hostId, null, replicaLogApplyPayload(r, from))),
+    await queueLogApplies([
+      ...rows.map((r: any) => ({ hostId: r.host_id as string, sandboxId: r.sandbox_id as string, payload: { sandboxId: r.sandbox_id, mountId: r.id, from } })),
+      ...replicas.map((r) => ({ hostId: r.hostId, sandboxId: null, payload: replicaLogApplyPayload(r, from) })),
     ]);
     return rows.length + replicas.length;
   } catch (e: any) {
     console.warn(`[vol] drive log fan-out for ${volumeId}: ${e?.message ?? e}`);
     return 0;
   }
+}
+
+/** volume.logapply commands queued at once, at most: the pool has few connections. */
+export const LOG_APPLY_ENQUEUE_PARALLEL = 4;
+
+/**
+ * Queue each receiver's volume.logapply, a few at a time, and wake its host
+ * after every one: a host that re-polled between two of its commands has
+ * claimed only the first, and would otherwise see the second only at its
+ * next long poll. A wake is in-process and costs nothing.
+ */
+export async function queueLogApplies(
+  cmds: Array<{ hostId: string; sandboxId: string | null; payload: Record<string, unknown> }>,
+  deps: { enqueue: (c: { hostId: string; sandboxId: string | null; op: string; payload: Record<string, unknown> }) => Promise<unknown>; wake: (hostId: string) => void } =
+    { enqueue: (c) => enqueueHostCommand(c as any), wake: wakeHost },
+): Promise<void> {
+  await eachLimited(cmds, LOG_APPLY_ENQUEUE_PARALLEL, async (c) => {
+    await deps.enqueue({ hostId: c.hostId, sandboxId: c.sandboxId, op: 'volume.logapply', payload: c.payload });
+    deps.wake(c.hostId);
+  });
+}
+
+/** Run fn over items, at most `limit` at once, started in order. */
+export async function eachLimited<T>(items: T[], limit: number, fn: (x: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async () => { while (next < items.length) await fn(items[next++]); };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
 export type ReplicaTarget = { id: string; hostId: string; orgId: string; epoch: number; appliedSeq: number | null; streams?: boolean };

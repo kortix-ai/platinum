@@ -51,7 +51,7 @@ import { hostVolV } from './fastack';
 import { VOL_V_SEQ_STREAM } from './meta';
 import {
   DRIVE_LOG_APPEND_INLINE_MAX, DRIVE_LOG_INLINE_MAX, DRIVE_LOG_MAX_ENTRIES, DRIVE_LOG_MAX_PATH_BYTES, DRIVE_LOG_MAX_PATH_KEYS,
-  Fenced, ancestorsOf, applyServed, entryPaths, fanOutLogApply, fenceDecision, insertLogRows, lockedWriter, pathKeyCost, planAppend, recordLogHanded,
+  Fenced, ancestorsOf, applyServed, entryPaths, fanOutLogApply, fenceDecision, insertLogRows, lockedWriter, maxSeq, pathKeyCost, planAppend, recordLogHanded,
   servedAt, validLogPath, type DriveLogEntryIn, type PathState,
 } from './driveLog';
 import type { HostReply } from './hostApi';
@@ -204,6 +204,19 @@ export async function sequenceStream(hostId: string, body: unknown, handTo: Hand
   const opIds = ops.map((o) => o.opId!);
   const paths = [...new Set(ops.flatMap((e) => entryPaths(e).flatMap((p) => [p, ...ancestorsOf(p)])))];
   const dirs = [...new Set(ops.filter((e) => e.op === 'rmdir').map((e) => `${e.path}/`))];
+  // Who may hand over is read first, together, outside the lock: a refused
+  // or empty hand-over never opens the transaction.
+  const [[row], volV] = await Promise.all([
+    db.select({ r: volumeNodeReplicas, v: volumes }).from(volumeNodeReplicas).innerJoin(volumes, eq(volumes.id, volumeNodeReplicas.volumeId))
+      .where(and(eq(volumeNodeReplicas.id, replicaId), eq(volumeNodeReplicas.hostId, hostId))).limit(1),
+    hostVolV(hostId),
+  ]);
+  if (!row) return { kind: 'refused', reply: { status: 403, body: { error: 'this host does not hold that replica', code: 'forbidden' } } };
+  const v = row.v;
+  if (v.syncMode !== 'drive' || v.deletedAt) return { kind: 'refused', reply: { status: 409, body: { error: 'only a drive volume streams', code: 'not_drive_writer' } } };
+  if (volV < VOL_V_SEQ_STREAM || !volSeqStream(v.orgId)) return { kind: 'refused', reply: { status: 409, body: { error: 'this volume does not stream', code: 'stream_off' } } };
+  if (!ops.length) return { kind: 'ok', volumeId: v.id, orgId: v.orgId, acks: [], last: await maxSeq(v.id), prev: 0, fresh: [] };
+
   // Every hand-over of a volume waits on this transaction (the advisory
   // lock, and the pump's per-volume order), so it costs four round trips:
   // BEGIN with the lock, every read at once, the rows with the receivers'
@@ -211,29 +224,15 @@ export async function sequenceStream(hostId: string, body: unknown, handTo: Hand
   // started together do not reach the connection in the order they were
   // started, and a read sent ahead of the lock would miss the rows of the
   // transaction it waits for.
-  // The replica's volume, in SQL: a replica never moves to another volume.
-  const vol = sql`(SELECT volume_id FROM volume_node_replicas WHERE id = ${replicaId})`;
   const res = await db.transaction(async (tx: Tx) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('vol_drive_log:' || ${vol}))`);
-    const [[row], volV, writer, existingRows, top, served] = await Promise.all([
-      tx.select({ r: volumeNodeReplicas, v: volumes }).from(volumeNodeReplicas).innerJoin(volumes, eq(volumes.id, volumeNodeReplicas.volumeId))
-        .where(and(eq(volumeNodeReplicas.id, replicaId), eq(volumeNodeReplicas.hostId, hostId))).limit(1),
-      hostVolV(hostId, tx),
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol_drive_log:${v.id}`}))`);
+    const [writer, existingRows, top, served] = await Promise.all([
       lockedWriter(tx, replicaId),
-      opIds.length
-        ? tx.select({ opId: volumeDriveLog.opId, seq: volumeDriveLog.seq }).from(volumeDriveLog)
-          .where(and(eq(volumeDriveLog.volumeId, vol), sql`${volumeDriveLog.opId} = ANY(${sql.param(opIds)}::text[])`))
-        : Promise.resolve([]),
-      tx.select({ s: sql<string | null>`max(${volumeDriveLog.seq})` }).from(volumeDriveLog)
-        .where(eq(volumeDriveLog.volumeId, vol))
-        .then((r: any[]) => Number(r[0]?.s ?? 0)),
-      servedAt(tx, vol, paths, dirs),
+      tx.select({ opId: volumeDriveLog.opId, seq: volumeDriveLog.seq }).from(volumeDriveLog)
+        .where(and(eq(volumeDriveLog.volumeId, v.id), sql`${volumeDriveLog.opId} = ANY(${sql.param(opIds)}::text[])`)),
+      maxSeq(v.id, tx),
+      servedAt(tx, v.id, paths, dirs),
     ]);
-    if (!row) return { kind: 'refused', reply: { status: 403, body: { error: 'this host does not hold that replica', code: 'forbidden' } } } as SequenceResult;
-    const v = row.v;
-    if (v.syncMode !== 'drive' || v.deletedAt) return { kind: 'refused', reply: { status: 409, body: { error: 'only a drive volume streams', code: 'not_drive_writer' } } } as SequenceResult;
-    if (volV < VOL_V_SEQ_STREAM || !volSeqStream(v.orgId)) return { kind: 'refused', reply: { status: 409, body: { error: 'this volume does not stream', code: 'stream_off' } } } as SequenceResult;
-    if (!ops.length) return { kind: 'ok', volumeId: v.id, orgId: v.orgId, acks: [], last: top, prev: 0, fresh: [] } as SequenceResult;
     const why = fenceDecision(writer, epoch, volV);
     if (why) return new Fenced(why);
     const existing = new Map<string, number>();
@@ -254,14 +253,13 @@ export async function sequenceStream(hostId: string, body: unknown, handTo: Hand
     // before any push carries the rows.
     if (served2) for (const t of handTo) if (t.volumeId === v.id && t.id !== replicaId) writes.push(recordLogHanded(t.id, last, t.epoch, tx));
     await Promise.all(writes);
-    return { kind: 'ok', volumeId: v.id, orgId: v.orgId, acks: plan.acks, last, prev: top, plan } as const;
+    return { last, prev: top, plan };
   });
   if (res instanceof Fenced) return { kind: 'fenced', why: res.why };
-  if (!('plan' in res)) return res as SequenceResult;
   const now = Date.now();
   const fresh = res.plan.rows.filter((p) => !p.contested).map((p) => streamEntryOut(p, replicaId, now));
-  if (fresh.length) void fanOutLogApply(res.volumeId, replicaId, fresh[0].seq, { streamOnly: true });
-  return { kind: 'ok', volumeId: res.volumeId, orgId: res.orgId, acks: res.plan.acks, last: res.last, prev: res.prev, fresh };
+  if (fresh.length) void fanOutLogApply(v.id, replicaId, fresh[0].seq, { streamOnly: true });
+  return { kind: 'ok', volumeId: v.id, orgId: v.orgId, acks: res.plan.acks, last: res.last, prev: res.prev, fresh };
 }
 
 /** A receiver the pump will push a hand-over's rows to: its mark is recorded with them. */
