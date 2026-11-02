@@ -349,16 +349,32 @@ const PARKED_FINAL_DAYS = 14;
 const UNRESOLVED_JOB = sql.raw(`(u.state IN ('pending','running') OR (u.state = 'failed' AND u.superseded_at IS NULL))`);
 
 /**
- * A host stores a commit's boot trace (BOOT_TRACE_FILE) while the commit's
- * blocks upload, before the commit lands. Of a commit that never landed,
- * only that hint is left behind: dropped with the commit's last intent row,
- * once no try of that commit id can still land (none active, none finished
- * within the cutoff). Never image.json or index.bin, which a host retrying
- * the same commit id may count on.
+ * A commit that never landed leaves its own files in its directory
+ * (image.json, index.bin, and the boot trace a host stores while its blocks
+ * upload). They go with the commit's last intent row, once no try of that
+ * commit id can still land: none active, none finished within the cutoff.
+ *
+ * Past that point a host retrying the commit id would have to begin an
+ * intent again (the row is gone), and every try stores these files itself:
+ * image.json and the map segments are composed and put on each try, and an
+ * index.bin a former try stored is trusted for an hour only (vold idxkeep.go,
+ * idxStoredTrust), far inside ROW_EOL_DAYS. Nothing is read back from them
+ * for a commit with no row. A landed commit is never touched here (retention
+ * purges its files).
+ *
+ * Only the commit's own keys: map segments, index pages, blocks, recipes and
+ * packs are content-addressed, may be shared, and are the block sweep's.
+ * Like purgeExpired, the files are deleted outright: there is no copy of a
+ * commit file to quarantine, and the sweep's trash/ is keyed by content.
+ *
+ * Returns true when it owns the unlanded intent rows: it deletes each
+ * commit's intents once its files are gone, so a batch of 5000 that did not
+ * reach a commit never loses the row that lets the next pass find it.
  */
-async function dropUnlandedTraces(cutoff: ReturnType<typeof sql>): Promise<void> {
+const UNLANDED_COMMIT_FILES = ['image.json', 'index.bin', BOOT_TRACE_FILE];
+export async function dropUnlandedCommitFiles(cutoff: ReturnType<typeof sql>): Promise<boolean> {
   const s3 = volS3();
-  if (!s3) return;
+  if (!s3) return false;
   const rows = await db.execute(sql`
     SELECT DISTINCT i.org_id, i.volume_id, i.commit_id FROM volume_commit_intents i
      WHERE i.state <> 'active' AND i.finished_at < ${cutoff}
@@ -366,9 +382,27 @@ async function dropUnlandedTraces(cutoff: ReturnType<typeof sql>): Promise<void>
        AND NOT EXISTS (SELECT 1 FROM volume_commit_intents o WHERE o.commit_id = i.commit_id
                         AND (o.state = 'active' OR o.finished_at >= ${cutoff}))
      LIMIT 5000`) as Array<{ org_id: string; volume_id: string; commit_id: string }>;
+  const cleared: string[] = [];
   await eachLimit(rows, 16, async (r) => {
-    await deleteObject(s3, `${commitDir(s3.cfg, r.org_id, r.volume_id, r.commit_id)}${BOOT_TRACE_FILE}`).catch(() => {});
+    const dir = commitDir(s3.cfg, r.org_id, r.volume_id, r.commit_id);
+    try {
+      await Promise.all(UNLANDED_COMMIT_FILES.map((f) => deleteObject(s3, `${dir}${f}`)));
+      cleared.push(r.commit_id);
+    } catch (e: any) {
+      console.warn(`[vol-gc] unlanded commit ${r.commit_id}: ${e?.message ?? e}`);
+    }
   });
+  for (let i = 0; i < cleared.length; i += 1000) {
+    const ids = cleared.slice(i, i + 1000);
+    // The same guards as the pick: a try that began an intent meanwhile keeps its row.
+    await db.execute(sql`DELETE FROM volume_commit_intents i
+      WHERE i.commit_id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
+        AND i.state <> 'active' AND i.finished_at < ${cutoff}
+        AND NOT EXISTS (SELECT 1 FROM volume_commit_intents o WHERE o.commit_id = i.commit_id
+                         AND (o.state = 'active' OR o.finished_at >= ${cutoff}))
+        AND NOT EXISTS (SELECT 1 FROM volume_commits c WHERE c.id = i.commit_id)`);
+  }
+  return true;
 }
 
 async function reapEndedRows(): Promise<number> {
@@ -387,7 +421,7 @@ async function reapEndedRows(): Promise<number> {
       alertKey: 'vol_merge_parked_lapsed', volumeId: j.volume_id, jobId: j.id, commitId: j.side_commit_id, error: j.error,
     });
   }
-  await dropUnlandedTraces(cutoff).catch((e) => console.warn(`[vol-gc] unlanded boot traces: ${e?.message ?? e}`));
+  const ownsUnlanded = await dropUnlandedCommitFiles(cutoff).catch((e) => { console.warn(`[vol-gc] unlanded commit files: ${e?.message ?? e}`); return true; });
   const batches: Array<ReturnType<typeof sql>> = [
     // A merged job stays while its side commit is retained: restorableCommit
     // follows it from a sub_path side commit (a re-rooted subtree) to the
@@ -425,7 +459,8 @@ async function reapEndedRows(): Promise<number> {
                    AND s.created_at BETWEEN p.lo AND p.hi))
           LIMIT 5000)`,
     sql`DELETE FROM volume_commit_intents WHERE id IN (SELECT id FROM volume_commit_intents
-          WHERE state <> 'active' AND finished_at < ${cutoff} LIMIT 5000)`,
+          WHERE state <> 'active' AND finished_at < ${cutoff}
+            AND ${ownsUnlanded ? sql`EXISTS (SELECT 1 FROM volume_commits c WHERE c.id = commit_id)` : sql`true`} LIMIT 5000)`,
     // An ended mount stays while a job that can still land has a side commit
     // it wrote: in drive mode that job's given is reached through the row
     // (pinnedCommitIds, dispatch), and a parked job outlives ROW_EOL_DAYS.
