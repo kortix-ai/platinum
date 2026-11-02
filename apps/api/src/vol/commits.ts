@@ -1485,8 +1485,13 @@ export async function onMergeCommandFailed(commandId: string, error: string | nu
   if (!jobs.length) return;
   const now = new Date();
   const msg = error ?? 'merge failed';
+  // A commit whose stored index.bin is not the one its row names fails every
+  // merge that reads it, whichever job is blamed (vol/indexRepair.ts). Once
+  // repaired, the jobs go back without charging one.
+  const { repairMismatchedIndexes } = await import('./indexRepair');
+  const failure = await repairMismatchedIndexes(error) ? { failedJobId: null, transient: true } : classifyMergeFailure(error, result);
   const plan = planMergeFailure(jobs.map((j) => ({ id: j.id, seq: Number(j.seq), attempts: Number(j.attempts), failures: Number(j.failures) })),
-    classifyMergeFailure(error, result), msg, now.getTime());
+    failure, msg, now.getTime());
   const volumeId = jobs[0]!.volumeId;
   for (const u of plan) {
     const set = u.state === 'failed'
@@ -1517,6 +1522,10 @@ export async function retryFailedMergeJob(jobId: string): Promise<'ok' | 'not_fo
   if (job0 && await exclusiveHolder(db, job0.volume_id)) return 'exclusive';
   // A side commit, base or given already purged or gone would only park it again.
   if (job0 && !job0.live) return 'purged';
+  // Parked on a commit whose stored index is not its recorded one: repaired
+  // first, or it would only park again (vol/indexRepair.ts).
+  const [parked] = await db.select({ error: volumeMergeJobs.error }).from(volumeMergeJobs).where(eq(volumeMergeJobs.id, jobId)).limit(1);
+  if (parked?.error) await (await import('./indexRepair')).repairMismatchedIndexes(parked.error);
   const rows = await db.update(volumeMergeJobs)
     .set({ state: 'pending', attempts: 0, failures: 0, notBefore: null, error: null, finishedAt: null, commandId: null })
     .where(and(eq(volumeMergeJobs.id, jobId), eq(volumeMergeJobs.state, 'failed'), isNull(volumeMergeJobs.supersededAt)))

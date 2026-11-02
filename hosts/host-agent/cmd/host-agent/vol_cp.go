@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -304,6 +305,27 @@ func (volCP) MetaFlushed(ctx context.Context, volumeID, commitID string) error {
 // (policy.asyncIndex): index.bin and its pages are in S3.
 func (volCP) CommitIndexed(ctx context.Context, commitID string, r vold.IndexReport) error {
 	return volPost(ctx, volPath("commits/%s/index", url.PathEscape(commitID)), r, nil, 30*time.Second)
+}
+
+// LookupCommit reads what the control plane recorded for a commit id; nil
+// when it recorded none (404 commit_not_found). Any other answer, a control
+// plane without the route among them, is an error.
+func (volCP) LookupCommit(ctx context.Context, volumeID, mountID, commitID string, verify bool) (*vold.CommitRef, error) {
+	var out struct {
+		Commit *vold.CommitRef `json:"commit"`
+	}
+	err := volPost(ctx, volPath("commits/%s/lookup", url.PathEscape(commitID)), map[string]any{"volumeId": volumeID, "mountId": mountID, "verify": verify}, &out, 30*time.Second)
+	var se *httpStatusError
+	if errors.As(err, &se) && se.status == http.StatusNotFound && strings.Contains(se.body, `"commit_not_found"`) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if out.Commit == nil || out.Commit.CommitID != commitID {
+		return nil, fmt.Errorf("lookup %s: the control plane answered no commit", commitID)
+	}
+	return out.Commit, nil
 }
 
 // BlocksFlushed reports fast-acked blocks of one commit ("" for blocks

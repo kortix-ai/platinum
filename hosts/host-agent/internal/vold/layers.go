@@ -72,6 +72,11 @@ type epoch struct {
 	// against the format 2 budget (composeKeep) so a retry does not spend it
 	// again.
 	l1Kept atomic.Int64
+	// tried: an earlier try of commitID may have run, in this process or in
+	// one before a restart or a host-agent upgrade (every recovered frozen
+	// epoch). Its next try looks the commit up before writing the commit's
+	// files (lookupLanded).
+	tried atomic.Bool
 	// users counts the retired layer sets that reference the epoch and may
 	// still be pinned by a reader (Mount.publish, layerSet.drain). free is
 	// what the mount handed the epoch's files to when it let go of it

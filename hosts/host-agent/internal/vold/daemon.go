@@ -189,6 +189,9 @@ type Daemon struct {
 
 	// metaQ feeds the inline-metadata flushers (metaflush.go).
 	metaQ chan string
+	// metaStale: commit ids whose inline metadata an earlier process left
+	// (requeueMetaFlush), looked up before they are flushed.
+	metaStale sync.Map
 
 	// replicas are the node replicas this host mounts (replica.go); nil
 	// until EnableReplicas.
@@ -822,6 +825,10 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 			if e.commitID == "" {
 				e.commitID = NewID("vc")
 				r.CommitID = e.commitID
+			} else {
+				// An earlier process may have tried it (uploading is not
+				// kept on disk): its try may have landed.
+				e.tried.Store(true)
 			}
 			frozen = append(frozen, e)
 		}

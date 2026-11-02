@@ -533,6 +533,16 @@ type MetaCP interface {
 	GetMeta(ctx context.Context, kind, org, volumeID, sha string) ([]byte, error)
 }
 
+// CommitLookupCP reads what the control plane recorded for a commit id: its
+// ref, or nil when the id is not recorded. A try of a commit that an earlier
+// try may have landed asks before it writes the commit's index.bin (see
+// lookupLanded), and so does a late index before it stores one. verify asks
+// the control plane to repair the commit's row to its stored index first,
+// when they differ (a base whose index no longer loads).
+type CommitLookupCP interface {
+	LookupCommit(ctx context.Context, volumeID, mountID, commitID string, verify bool) (*CommitRef, error)
+}
+
 // BlocksCP reports fast-acked blocks that reached S3.
 type BlocksCP interface {
 	// BlocksFlushed reports blocks of one commit ("" when not known).
