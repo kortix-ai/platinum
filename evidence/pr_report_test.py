@@ -123,6 +123,28 @@ class RenderTests(unittest.TestCase):
         self.assertIn("  bar [115]\n  line [113]", md)
         self.assertIn('"plotColorPalette":"#f4a261, #af8de8"', md)          # the Benchmaxxer theme
 
+    def test_the_effect_panel_draws_before_and_after_in_the_most_common_unit(self):
+        d = copy.deepcopy(DOC)
+        d["metrics"] = [
+            {"name": "clients still waiting at the end of the silent phase", "unit": "clients", "before": 16, "after": 0, "n": 16, "where": "lane", "source": "s"},
+            {"name": "answers in the silent phase", "unit": "requests", "before": 1585, "after": 30000, "n": 1, "where": "lane", "source": "s"},
+            {"name": "answers over 10 s", "unit": "requests", "before": 16, "after": 0, "n": 1, "where": "lane", "source": "s"},
+            {"name": "start of a full-source box", "unit": "HTTP status", "before": 503, "after": 200, "n": 1, "where": "local", "source": "s"},
+            {"name": "prod 500s", "unit": "requests", "before": 2, "after": None, "n": 2, "where": "prod", "source": "s"},
+        ]
+        md = self.render([job("api-int")], evidence=[("evidence/2487-x.json", d, [])])
+        self.assertEqual(md.count("```mermaid"), 3)                        # jobs, effect, gate latency
+        self.assertIn('title "Effect: db-econnreset-transient in requests (bars after, line before)"', md)
+        self.assertIn('x-axis ["answers in the silent…", "answers over 10 s"]', md)   # 2 in requests beat 1 in clients; no after: left out
+        self.assertIn("  bar [30000, 0]\n  line [1585, 16]", md)
+        self.assertNotIn("HTTP status (bars", md)                          # a status is not an amount
+
+    def test_no_before_and_after_pair_no_effect_panel(self):
+        self.assertEqual(pr_report.effect_chart(DOC), "")                  # only a before
+        only_status = dict(DOC, metrics=[{"name": "s", "unit": "HTTP status", "before": 503, "after": 200}])
+        self.assertEqual(pr_report.effect_chart(only_status), "")
+        self.assertEqual(pr_report.effect_chart({"metrics": [{"name": "flag", "unit": "x", "before": True, "after": False}]}), "")
+
     def test_no_numbers_no_chart(self):
         self.assertEqual(pr_report.chart("t", [], []), "")
         self.assertEqual(pr_report.chart("t", ["a"], [None]), "")
