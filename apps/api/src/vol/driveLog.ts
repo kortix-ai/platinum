@@ -1135,8 +1135,15 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   const rerooted = volV >= VOL_V_DRIVE_LOG_SUBDIR;
   // A stream row (no commit) is served only while it carries what a receiver
   // applies it from: there is no commit to read a compacted one from.
+  // A row whose commit head held when this mount's sync last brought it to
+  // head is past: the sync applied that change or a newer one. Served to a
+  // receiver whose cursor fell behind (a run deferred, failed or restarted),
+  // it put back a file the writer had since moved or removed, on a mount
+  // the control plane held at head.
+  const mounted = 'mountedCommitId' in row.m ? (row.m.mountedCommitId as string | null) : null;
+  const past = mounted && row.m.subPath === '' ? await commitsHeadHeld(volumeId, mounted, page.filter((r) => r.mountId !== mountId).map((r) => r.commitId)) : null;
   const served = (r: Row) => !r.contested && r.mountId !== mountId && (rerooted || !r.commitSubPath || rowSelfContained(r))
-    && (r.commitId !== '' || rowSelfContained(r));
+    && (r.commitId !== '' || rowSelfContained(r)) && !past?.has(r.commitId);
   let data = 0;
   for (let i = 0; i < page.length - 1; i++) {
     if (served(page[i]) && page[i].inlineData) data += page[i].inlineData!.length;
@@ -1156,6 +1163,25 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   else if (after > 0) await recordLogHanded(mountId, Math.min(after, await maxSeq(volumeId)));
   const entries = page.filter(served).map(logEntryOut);
   return ok({ entries, last, more });
+}
+
+/**
+ * Of `ids` (log rows' commits), those already in head as of `mountedCommitId`:
+ * on head at or before its seq, or merged by a job whose result is. Stream
+ * rows (no commit) and commits still on their way are never in it.
+ */
+export async function commitsHeadHeld(volumeId: string, mountedCommitId: string, ids: string[]): Promise<Set<string>> {
+  const want = [...new Set(ids.filter((id) => id !== ''))];
+  if (!want.length) return new Set();
+  const rows = await db.execute(sql`
+    SELECT c.id FROM volume_commits c
+      LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id AND j.state = 'done'
+      LEFT JOIN volume_commits r ON r.id = j.result_commit_id AND r.on_head
+      JOIN volume_commits mc ON mc.id = ${mountedCommitId} AND mc.volume_id = ${volumeId} AND mc.on_head
+     WHERE c.volume_id = ${volumeId} AND c.id = ANY(${sql.param(want)}::text[])
+       AND COALESCE(CASE WHEN c.on_head THEN c.seq END, r.seq) <= mc.seq
+  `) as Array<{ id: string }>;
+  return new Set(rows.map((r) => r.id));
 }
 
 type LogRowOut = Pick<typeof volumeDriveLog.$inferSelect,
