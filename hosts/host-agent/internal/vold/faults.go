@@ -83,6 +83,20 @@ func (m *Mount) notePanic(where string, p any) {
 	}
 }
 
+// notePanicErr is notePanic for a panic another package's recover already
+// turned into an error carrying it (volimg.PanicError, from the chunk
+// planner's goroutines): a fault there is as much this mount's as one in
+// its own goroutines.
+func (m *Mount) notePanicErr(where string, err error) {
+	var pe interface {
+		error
+		PanicValue() any
+	}
+	if err != nil && errors.As(err, &pe) {
+		m.notePanic(where, pe.PanicValue())
+	}
+}
+
 // recoverFault is deferred, after faultsAsPanics, by a background goroutine
 // that reads the mount's epoch files: a panic there is logged (and fences
 // the mount when it hit a live epoch) instead of ending the daemon.

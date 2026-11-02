@@ -43,7 +43,7 @@ func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap
 	if whole {
 		format = FormatPacked
 	}
-	return m.d.cfg.Chunks.WriteChunked(m.d.format(ctx, format), ChunkedReq{
+	res, err := m.d.cfg.Chunks.WriteChunked(m.d.format(ctx, format), ChunkedReq{
 		Whole: whole,
 		Org:   m.org(), VolumeID: m.st.VolumeID, CommitID: e.commitID,
 		Image:  view{ls: pin, br: commitReader{m}},
@@ -51,4 +51,8 @@ func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap
 		Blocks: blocks, Base: bases, Files: files,
 		Known: j.known, OnStored: j.add, Prefetch: prefetch, Reported: reported,
 	})
+	// The planner reads the epoch's files from its own goroutines, whose
+	// recover hands back the fault as an error: it fences the mount here.
+	m.notePanicErr("chunk plan", err)
+	return res, err
 }

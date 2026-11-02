@@ -17,6 +17,10 @@ type PanicError struct {
 
 func (e *PanicError) Error() string { return fmt.Sprintf("panic: %v", e.Value) }
 
+// PanicValue is the recovered value, for a caller that must tell a memory
+// fault (a runtime.Error with an Addr) from any other panic.
+func (e *PanicError) PanicValue() any { return e.Value }
+
 // Catch, deferred directly (defer volimg.Catch(&err)), turns a panic in the
 // calling function into *err.
 func Catch(err *error) {

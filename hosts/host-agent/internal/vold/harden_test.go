@@ -213,6 +213,42 @@ func TestCommitPanicWhileFrozenThaws(t *testing.T) {
 	}
 }
 
+// A fault only the chunk planner sees (its goroutines read the epoch through
+// Dirty and the image, under volimg.Safely, whose recover returns it as an
+// error) fences the mount like one in vold's own goroutines: the commit
+// fails, and no retry can commit bytes read from a reused address.
+func TestPlannerFaultFencesTheMount(t *testing.T) {
+	m, _, _ := newFastMount(t, 4*BlockSize, true)
+	m.d.cfg.Store, m.d.cfg.Index = chunkStore{volimg.NewMemStore()}, &fakeIndex{pageBytes: 64}
+	m.st.Policy.Format = FormatChunked
+	var e *epoch
+	m.d.cfg.Chunks = chunkerFunc(func(ctx context.Context, r ChunkedReq) (ChunkedResult, error) {
+		bm := e.bm
+		if err := syscall.Munmap(bm.mem); err != nil {
+			return ChunkedResult{}, err
+		}
+		bm.mem = nil // already unmapped: the cleanup must not unmap it again
+		err := volimg.Safely(func() error { r.Dirty(0); return nil })
+		if err == nil {
+			t.Error("the planner's read of an unmapped epoch did not fault")
+		}
+		return ChunkedResult{}, err
+	})
+	if err := m.writeAt(context.Background(), bytes.Repeat([]byte{7}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	e = takeEpoch(t, m)
+	if _, err := m.commitEpoch(context.Background(), e); err == nil {
+		t.Fatal("a commit whose planner faulted reported success")
+	}
+	if !m.faulted.Load() {
+		t.Fatal("a planner fault in the epoch being committed did not fence the mount")
+	}
+	if _, err := m.runCommit(context.Background(), CommitOpts{Reason: "api"}); !errors.Is(err, errMountFaulted) {
+		t.Fatalf("commit after a planner fault: %v, want errMountFaulted", err)
+	}
+}
+
 // unmapOnFreeze unmaps the active epoch's bitmap as the guest freezes: the
 // commit's next read of it, before the thaw, faults.
 type unmapOnFreeze struct {

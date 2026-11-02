@@ -737,6 +737,9 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	switched := sync.OnceFunc(m.switchMu.Unlock)
 	defer switched()
 	defer func() {
+		// A panic some other recover already made an error of (the index
+		// walk's and the chunk planner's goroutines) counts as this one.
+		m.notePanicErr("commit", err)
 		if p := recover(); p != nil {
 			err = fmt.Errorf("vold: commit of %s failed: panic: %v", m.key(), p)
 			m.notePanic("commit", p)
