@@ -8,13 +8,14 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeCreditAccount, cleanupOrg } from './test/factories';
-import { billingEnforcedFor, creditGateBlocked, creditGateBlockReason, type GateFlags } from './billingGate';
+import { billingEnforcedFor, creditGateBlocked, creditGateBlockReason, orgIsPostpaid, type GateFlags } from './billingGate';
 
 const ON: GateFlags = { enforced: true, allowlist: null };
 const OFF: GateFlags = { enforced: false, allowlist: null };
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG_FUNDED = '', ORG_BROKE = '', ORG_ZERO = '', ORG_NOROW = '', ORG_INTERNAL = '';
+let ORG_POSTPAID = '', ORG_POSTPAID_TOMB = '';
 let ORG_TOMB_FUNDED = '', ORG_TOMB_BROKE = '';
 let ORG_SUSP_FUNDED = '', ORG_SUSP_LAPSED = '';
 let ALL: string[] = [];
@@ -27,6 +28,8 @@ beforeAll(async () => {
   ORG_ZERO     = await makeOrg(pg);
   ORG_NOROW    = await makeOrg(pg);                 // deliberately NO credit_accounts row
   ORG_INTERNAL = await makeOrg(pg, { internal: true });
+  ORG_POSTPAID      = await makeOrg(pg, { postpaid: true });
+  ORG_POSTPAID_TOMB = await makeOrg(pg, { postpaid: true });
   // Two tombstoned orgs: one with a healthy positive balance, one broke — the
   // block must hold either way, so both fixtures exist independently of the
   // balance assertions (test 1/2 below).
@@ -37,7 +40,11 @@ beforeAll(async () => {
   ORG_SUSP_FUNDED = await makeOrg(pg);
   ORG_SUSP_LAPSED = await makeOrg(pg);
   ALL = [ORG_FUNDED, ORG_BROKE, ORG_ZERO, ORG_NOROW, ORG_INTERNAL, ORG_TOMB_FUNDED, ORG_TOMB_BROKE,
-         ORG_SUSP_FUNDED, ORG_SUSP_LAPSED];
+         ORG_SUSP_FUNDED, ORG_SUSP_LAPSED, ORG_POSTPAID, ORG_POSTPAID_TOMB];
+  await makeCreditAccount(pg, ORG_POSTPAID, -465_260_000);
+  await makeCreditAccount(pg, ORG_POSTPAID_TOMB, -1_000_000);
+  await pg`INSERT INTO org_tombstones (org_id, deleted_at) VALUES (${ORG_POSTPAID_TOMB}, now())
+           ON CONFLICT (org_id) DO NOTHING`;
   await makeCreditAccount(pg, ORG_FUNDED, 5_000_000);
   await makeCreditAccount(pg, ORG_BROKE, -1_200_000);
   await makeCreditAccount(pg, ORG_ZERO, 0);
@@ -82,6 +89,20 @@ dbTest('org with NO credit_accounts row reads as $0 → blocked', async () => {
 dbTest('internal org (metadata.internal="true") is never enforced', async () => {
   expect(await billingEnforcedFor(ORG_INTERNAL, undefined, ON)).toBe(false);
   expect(await creditGateBlocked(ORG_INTERNAL, undefined, ON)).toBe(false);
+});
+
+// Postpaid is NOT internal: it stays enforced (so every meter debits it), and
+// only the balance block is lifted. Tombstone and suspension still win.
+dbTest('postpaid org: still enforced (debited), never blocked for credits', async () => {
+  expect(await billingEnforcedFor(ORG_POSTPAID, undefined, ON)).toBe(true);
+  expect(await creditGateBlockReason(ORG_POSTPAID, undefined, ON)).toBeNull();
+  expect(await creditGateBlocked(ORG_POSTPAID, undefined, ON)).toBe(false);
+  expect(await orgIsPostpaid(ORG_POSTPAID)).toBe(true);
+  expect(await orgIsPostpaid(ORG_BROKE)).toBe(false);
+});
+
+dbTest('postpaid does not outrank a tombstone', async () => {
+  expect(await creditGateBlockReason(ORG_POSTPAID_TOMB, undefined, ON)).toBe('org_deleted');
 });
 
 dbTest('allowlist scoping: only listed orgs are enforced', async () => {

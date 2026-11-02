@@ -62,6 +62,12 @@ describe('transient connection loss', () => {
       new Error('write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432'))).toBe(true);
   });
 
+  test("Bun's bare 'Socket is closed' on a reaped connection is transient", () => {
+    expect(isTransientDbConnectionError(new Error('Socket is closed'))).toBe(true);
+    expect(infraFingerprint(new Error('Socket is closed'))).toBe('db-connection-transient');
+    expect(isTransientDbConnectionError(new Error('the socket is closed for good, not really'))).toBe(false);
+  });
+
   test('a read-only error is not a connection drop', () => {
     // They get different HTTP answers and different runbooks; conflating them
     // would send someone hunting a network fault during a failover.

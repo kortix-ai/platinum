@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+- `network.residentialProxy` on create and `sbx.updateNetwork()`: `true`, or
+  `{ country?: 'us', bypass?: [...] }`. The sandbox's web traffic exits through a residential IP
+  of its own, kept while that residential device stays online. `NetworkView.residential_proxy`
+  reads it back.
+- `share_fallback` for a share `node` mount: `vol.share('node', 'refuse' | 'private')` and
+  `sbx.volumes.attach(path, vol, { share: 'node', shareFallback })`. `'refuse'` makes the API
+  answer 409 `share_unavailable` (a `ConflictError`) instead of mounting a private copy.
+- `VolumeMount.stale` (the volume has a commit the mount did not write and does not show) and
+  `VolumeMount.durability` (`'commit'` today).
+
 ### Fixed
 - Managed-process `stream()` accepts SSE CRLF and CR line endings as well as LF,
   including CRLF split across reads. Valid streams no longer lose stdout,

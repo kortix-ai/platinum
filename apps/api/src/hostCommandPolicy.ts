@@ -89,6 +89,14 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.expose':               { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.unexpose':             { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.grow_disk':            { visibilityTimeoutS: 120, maxAttempts: 1 }, // diskGrow.ts; re-sent by the reconciler
+  // liveResize.ts. The user IS waiting (LIVE_RESIZE_WAIT_MS), but the op is not
+  // idempotent from the control plane's side, so it is never redelivered: a
+  // retry is the caller's, with a fresh claim. 300 s clears the host's own
+  // budget: a memory shrink settles for up to 3 min (15 s + 1 s per GiB
+  // removed, live_resize.go liveResizeShrinkSettle) plus three 30 s ch-remote
+  // deadlines. Kept under LIVE_RESIZE_STALE_MIN so a claim is never declared
+  // abandoned while its command can still report.
+  'sandbox.resize_live':          { visibilityTimeoutS: 300, maxAttempts: 1 },
   'sandbox.ssh-keys':             { visibilityTimeoutS: 60,  maxAttempts: 2 },
 
   // ── template builds (user is NOT waiting; the HOST is the authority) ─
@@ -152,10 +160,26 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.pull':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
   // A drive-mode mount catching up with head (vol/driveSync.ts). The next
   // head move or the minute reconcile sends another.
-  'volume.sync':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  //
+  // sync and logapply get a second attempt: both die with the agent process,
+  // and a restarted agent should just run them again (releasePreviousAgentClaims
+  // re-queues while attempts remain) rather than fail them and leave the mount
+  // behind head until the minute reconcile. Re-running is safe: a sync reads
+  // the newest head when it runs, adopts each file before renaming it in, and a
+  // cut-short one is continued by the next; logapply applies an entry only where
+  // the guest still holds the version its chain started from, so entries
+  // already applied are left alone. A second copy arriving while one runs is
+  // coalesced on the host.
+  'volume.sync':                  { visibilityTimeoutS: 300,  maxAttempts: 2 },
   // A drive mount applying another writer's change log entries (vol/driveLog.ts).
   // Advisory: the next append, or volume.sync, covers one that never ran.
-  'volume.logapply':              { visibilityTimeoutS: 120,  maxAttempts: 1 },
+  'volume.logapply':              { visibilityTimeoutS: 120,  maxAttempts: 2 },
+  // A merge is not re-queued as sent: its payload pins the head it merges
+  // onto, and a second attempt would also have the visibility reaper re-run a
+  // merge past its deadline on the same deadline instead of failing it so the
+  // next dispatch doubles it (mergeVisibilityTimeoutS). One that died with the
+  // agent is failed, and its jobs go straight back to the FIFO
+  // (vol/hostApi.ts afterVolCommandsDiedWithAgent).
   'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
   'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
   'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },
@@ -171,6 +195,10 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.share.detach':          { visibilityTimeoutS: 120,  maxAttempts: 1 },
   // P4 prewarm (vol/prewarm.ts): advisory; the host bounds a run at 5 minutes.
   'volume.prewarm':               { visibilityTimeoutS: 420,  maxAttempts: 1 },
+  'volume.index':                 { visibilityTimeoutS: 120,  maxAttempts: 1 },
+  // Read-only: does the host still hold a mount (vol/rootVolume.ts
+  // settleStrandedRootMount). The caller waits seconds, then decides alone.
+  'volume.status':                { visibilityTimeoutS: 60,   maxAttempts: 1 },
 };
 
 export function policyFor(op: string): OpPolicy {
@@ -374,7 +402,7 @@ export const PREFAULT_HOST_S_PER_GIB = 30;    // pause.go: 30s per GiB of guest 
 export const PREFAULT_HOST_CEILING_S = 900;   // pause.go: the cap, AND the unknown-size answer
 export const STOP_WORK_SLACK_S = 120;         // margin the CP holds on top of the host's budget
 export const STAGE_CLONE_S_PER_GIB = 4;       // 1 of 533 measured clones exceeds it; 5 and 6 exclude no more
-export const SANDBOX_MAX_DISK_GB = 100;       // api/sandboxes.ts: disk_gb is validated to <= 100
+export const SANDBOX_MAX_DISK_GB = 100;       // api/sandboxes.ts NON_ROOT_DISK_MAX_GB: a host-file disk is <= 100 (a root volume's leaves nothing on the host to clone)
 export const STAGE_CLONE_CEILING_S = STAGE_CLONE_S_PER_GIB * SANDBOX_MAX_DISK_GB;
 
 /** The host-agent's own prefault wait budget for a guest of `ramMb`, mirrored
@@ -596,6 +624,37 @@ export const S3_OFFLOAD_OPS = new Set(['sandbox.backup', 'sandbox.archive']);
 export const SPAWN_MATERIALIZE_BYTES_PER_S = 5 * 1024 * 1024;
 export const SPAWN_STARTUP_HEADROOM_S = 60;
 
+/** A merge's apply rate, from the dev rig's 2026-10-28 failures: each attempt
+ *  copied up 2 GiB (2048 blocks) in ~105 s of apply after ~55 s of loading the
+ *  side's index, ~20 blocks/s. 10 is half that: spilled blocks are PUT and the
+ *  hot ones read back. The path term covers a side of many tiny files, whose
+ *  cost is in the index walk and the plan rather than in blocks. */
+export const MERGE_BLOCKS_PER_S = 10;
+export const MERGE_PATHS_PER_S = 2000;
+/** Loading head and side indexes, publish and the completion POST. */
+export const MERGE_STARTUP_HEADROOM_S = 300;
+/** A merge holds its volume's FIFO (and every writer behind it) while it runs. */
+export const MERGE_VISIBILITY_MAX_S = 4 * 3600;
+
+/** Visibility timeout for a volume.gateway.merge batch: its side commits'
+ *  dirty_blocks and changed_paths (for a resubmission, those of the commits it
+ *  carries), never below the table's floor. Reaped at the flat 600 s, a large
+ *  side was failed while the gateway was still applying it, its late hand-off
+ *  refused, and every retry started over. The host cancels the run at the same
+ *  deadline (cmdExecDeadline), so a reaped merge does not keep the volume.
+ *
+ *  The estimate knows only the sides: a few small files merged onto a head of
+ *  millions can still run past it, and a deadline failure is never charged to
+ *  a job, so the same 600 s came back on every retry and the FIFO never moved.
+ *  Each retryable failure of the batch's jobs doubles the deadline instead. */
+export function mergeVisibilityTimeoutS(dirtyBlocks: number, changedPaths: number, failures = 0): number {
+  const b = Number.isFinite(dirtyBlocks) && dirtyBlocks > 0 ? dirtyBlocks : 0;
+  const p = Number.isFinite(changedPaths) && changedPaths > 0 ? changedPaths : 0;
+  const f = Number.isFinite(failures) && failures > 0 ? Math.min(Math.floor(failures), 8) : 0;
+  const est = MERGE_STARTUP_HEADROOM_S + Math.ceil(b / MERGE_BLOCKS_PER_S) + Math.ceil(p / MERGE_PATHS_PER_S);
+  return Math.min(MERGE_VISIBILITY_MAX_S, Math.max(POLICIES['volume.gateway.merge'].visibilityTimeoutS, est) * 2 ** f);
+}
+
 /** Visibility timeout for a spawn command whose template carries CAS metadata.
  *  `undefined` when the template has none — the caller then leaves the op
  *  table's flat value in place, which is what legacy host-pinned templates
@@ -716,6 +775,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'sandbox.unexpose':             'no-tap',
   'sandbox.ssh-keys':             'no-tap',
   'sandbox.grow_disk':            'no-tap',
+  'sandbox.resize_live':          'no-tap',   // resizes the live VM; its TAP is untouched
 
   // ── host-scoped ops: no sandbox at all (sandboxId is null) ──
   'template.snapshot':            'no-tap',
@@ -748,6 +808,8 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.share.attach':          'no-tap',
   'volume.share.detach':          'no-tap',
   'volume.prewarm':               'no-tap',
+  'volume.index':                 'no-tap',
+  'volume.status':                'no-tap',
 };
 
 // ── volume mounts ─────────────────────────────────────────────────────────
@@ -756,6 +818,9 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
  *  left out, the guest came back with empty directories at its mount paths
  *  while every mount still read `mounted`. */
 export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'sandbox.clone']);
+/** Boot ops that carry a scratch disk (scratchDisk.ts). A root-volume sandbox boots only by
+ *  sandbox.create (a start is a cold boot, sandbox.start is never used for it). */
+export const SCRATCH_BOOT_OPS = new Set(['sandbox.create']);
 /** Ops whose host-side run includes a final volume commit: more visibility when a read/write mount exists. */
 export const VOL_FLUSH_OPS = new Set(['sandbox.stop', 'sandbox.pause', 'sandbox.start', 'sandbox.restore', 'sandbox.delete']);
 export const VOL_FLUSH_EXTRA_S = 120;
@@ -878,6 +943,13 @@ export interface EnqueueArgs {
   // 'sandbox.delete'. Never read at runtime; it exists to force the author of a
   // destructive call to name a justification from apps/api/src/destruction.ts.
   destroys?: DestroyReason;
+  // What withEgressReplay would read back, when the caller already holds it:
+  // the create path inserted this sandbox's row, its secret bindings and its
+  // mount rows in the same transaction and has the host row in hand. Skips one
+  // sequential read on every create, inside the spawn transaction (which the
+  // status page's create time includes, host_commands.created_at being its
+  // start).
+  replayKnown?: { metadata: unknown; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null };
 }
 
 /**
@@ -935,8 +1007,9 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<{ paylo
   if (!isFreshTapOp(args.op)) return { payload };
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return { payload };
   // "Has volume mounts" rides on the same row read (an index probe), so a
-  // boot op learns whether to build volMounts without a query of its own.
-  const rows = await dbOrTx.execute(sql`
+  // boot op learns whether to build volMounts without a query of its own. A
+  // caller that holds the answers (args.replayKnown) skips the read.
+  const rows = args.replayKnown ? [args.replayKnown] : await dbOrTx.execute(sql`
     SELECT s.metadata,
            h.secret_policy_v AS "secretPolicyV",
            EXISTS (
@@ -1057,15 +1130,24 @@ export async function enqueueHostCommand<O extends string>(
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
-  const replay = await withEgressReplay(dbOrTx, args);
+  const sizeNeeded = args.visibilityTimeoutS === undefined && !!args.sandboxId
+    && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op) || S3_OFFLOAD_OPS.has(args.op));
+  // The egress replay and the size read are independent reads of one sandbox.
+  // Outside a caller's transaction they go out together: one round trip, not
+  // two. Prod 2026-11-01: a resume's enqueue was p50 61 ms, three to four
+  // sequential ~17 ms trips to the database. The replay is called first, so
+  // the order the two queries are issued in is unchanged. The size read never
+  // rejects (it degrades), so a replay refusal leaves nothing unhandled.
+  // Inside a transaction both stay in order on its one connection.
+  const replayP = withEgressReplay(dbOrTx, args);
+  const sizedEarly = sizeNeeded && !tx ? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op) : null;
+  const replay = await replayP;
   let payload = replay.payload;
   // An explicit caller value always wins; only the table default is superseded.
   let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
   let volRw: boolean | undefined;
-  if (args.visibilityTimeoutS === undefined && args.sandboxId
-      && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op)
-          || S3_OFFLOAD_OPS.has(args.op))) {
-    const sized = await sizeAwareVisibilityS(dbOrTx, args.sandboxId, args.op);
+  if (sizeNeeded) {
+    const sized = await (sizedEarly ?? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op));
     visibilityTimeoutS = sized.s;
     volRw = sized.row ? sized.row.volRw === true : undefined;
     if (args.op === 'sandbox.start') payload = withStartShape(payload, sized.row);
@@ -1082,6 +1164,20 @@ export async function enqueueHostCommand<O extends string>(
     const vol = await volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true);
     if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
     volRw ??= vol.hasRw;
+  }
+  // Scratch disk (scratchDisk.ts): a boot of a sandbox that has one carries
+  // `scratch: {sizeGb}` so the host makes (or keeps) the file and attaches it,
+  // and the row moves to that host. Only sandboxes with volume mounts can have
+  // one (root volumes), so every other boot pays nothing. A caller's
+  // `scratch.from` (a fork's first boot) is kept.
+  if (args.sandboxId && replay.volMounts && SCRATCH_BOOT_OPS.has(args.op)
+      && payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+    const scratch = await (await import('./scratchDisk')).scratchForCommand(dbOrTx, args.sandboxId, args.hostId);
+    if (scratch) {
+      const given = (payload as Record<string, unknown>).scratch;
+      const from = given && typeof given === 'object' ? (given as { from?: unknown }).from : undefined;
+      payload = { ...(payload as Record<string, unknown>), scratch: { sizeGb: scratch.sizeGb, ...(typeof from === 'string' ? { from } : {}) } };
+    }
   }
   if (args.sandboxId && args.visibilityTimeoutS === undefined && VOL_FLUSH_OPS.has(args.op)) {
     if (volRw === undefined && args.op === 'sandbox.delete') {

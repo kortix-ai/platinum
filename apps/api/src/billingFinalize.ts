@@ -49,7 +49,8 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 // Re-exported so existing importers keep working; the definition lives in
 // billingMeter.ts, which is now the only place the metering arithmetic exists.
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
-import { MAX_SAMPLE_SECS, boundedSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
+import { MAX_SAMPLE_SECS, boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
+         settlementTruncated,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
@@ -759,12 +760,17 @@ export async function finalizeInterval(args: {
     const computeBaseMs = lo == null ? rawComputeBaseMs : Math.max(rawComputeBaseMs, lo);
     const storageBaseMs = lo == null ? rawStorageBaseMs : Math.max(rawStorageBaseMs, lo);
 
-    const computeSecs = computeUntil ? boundedSecs(computeBaseMs, endMs) : 0;
-    const storageSecs = billStorage ? boundedSecs(storageBaseMs, endMs) : 0;
+    // A flush is the last settlement this interval gets, so it bills everything
+    // inside billing.max_arrears_secs, as the sampler does when catching up.
+    // Capping it at MAX_SAMPLE_SECS wrote off the rest of any sandbox the
+    // sampler had fallen behind on (prod 2026-10-28: ~54,000 s per archived box).
+    const capSecs = catchUpCapSecs(Math.max(0, Math.round(cfgNumber(K.MAX_ARREARS_SECS))));
+    const computeSecs = computeUntil ? boundedSecs(computeBaseMs, endMs, capSecs) : 0;
+    const storageSecs = billStorage ? boundedSecs(storageBaseMs, endMs, capSecs) : 0;
 
     // WHAT THE CLAMP LEFT BEHIND, AND WHICH HALF OF IT CAN STILL BE RECOVERED.
     //
-    // boundedSecs caps a settlement at MAX_SAMPLE_SECS. Advancing the watermark
+    // boundedSecs caps a settlement at billing.max_arrears_secs. Advancing the watermark
     // to endAt regardless steps over everything past the cap — the same defect
     // the sampler carried, and here it is worse, because a flush is the last
     // chance anyone gets at those seconds.
@@ -792,7 +798,7 @@ export async function finalizeInterval(args: {
     if (forgiven > 0) {
       noteForgiven(forgiven);
       console.error(`[billing] WRITING OFF ${forgiven}s on the ${terminal ? 'terminal' : archive ? 'archive' : 'stop'} flush of `
-        + `${spec.sandboxId} (org=${spec.orgId}): the interval is longer than MAX_SAMPLE_SECS and no later `
+        + `${spec.sandboxId} (org=${spec.orgId}): the interval is longer than billing.max_arrears_secs and no later `
         + 'settlement can claim the remainder. This is unsettled usage that will never be billed — it means '
         + 'the sampler was not keeping this sandbox current while it ran.');
     }
@@ -906,6 +912,14 @@ export async function finalizeInterval(args: {
           // Matches newStorageMs above. A segment whose settled_through ran past
           // the watermark would make the next settlement's base look like a gap.
           storageToMs: newStorageMs,
+          // Against endMs for BOTH resources, not against each one's own end:
+          // compute's clipped tail is written off with the watermark already
+          // at endMs (span > billed), and deferred storage stops short of it
+          // and carries the rest. Either way the settlement did not cover what
+          // it was asked to, and is isolated rather than folded into the
+          // segment it continues.
+          computeTruncated: settlementTruncated(computeBaseMs, endMs, computeSecs),
+          storageTruncated: settlementTruncated(storageBaseMs, endMs, storageSecs),
           shape: { cpu: shape.cpu, ramMb: shape.ramMb, diskGb: shape.diskGb },
           prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
         }),

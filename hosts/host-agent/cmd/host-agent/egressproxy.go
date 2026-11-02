@@ -407,6 +407,10 @@ func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandbo
 		secretLog("closed %d spliced and %d parsed connection(s) for %s: egress policy generation changed",
 			closedSplices, closedParsed, sandboxID)
 	}
+	// The residential grant (its URL carries the exit country) was issued for
+	// the previous policy. Drop it so the next connection fetches one for this
+	// policy, instead of exiting with the old settings until the cache expires.
+	forgetUpstreamURL(sandboxID)
 	// A policy re-apply can narrow the domain list or drop a transform rule out
 	// from under a credential that is already armed. Re-validate here rather
 	// than at the next request: an armed binding whose host no longer forces
@@ -482,6 +486,7 @@ func proxyUnregister(ip string) {
 	// next sweep; doing it here makes the window zero.)
 	if sandboxID != "" {
 		zeroizeSandbox(sandboxID, "egress proxy registry entry removed")
+		finalizeResidential(sandboxID)
 	}
 }
 
@@ -765,7 +770,7 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 		// a sweep landing inside it would find an empty set and this handler
 		// would splice anyway. add() refuses if the generation moved.
 		spliceGen := ent.spliceGen.Load()
-		up, err := dialUpstreamForPolicy(ent.policy, verdict, sni, dst, 443)
+		up, err := dialForEntry(ent, verdict, sni, dst, 443)
 		if err != nil {
 			proxyLog(ent, "dial-fail", sni, dst, err.Error())
 			return
@@ -1182,7 +1187,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		key := fmt.Sprintf("%d|%s|%s", dialVerdict, host, dst)
 		if upKey != key {
 			closeUp()
-			nc, err := dialUpstreamForPolicy(ent.policy, dialVerdict, host, dst, port)
+			nc, err := dialForEntry(ent, dialVerdict, host, dst, port)
 			if err != nil {
 				detail, _, _ := sticky.scrubString(err.Error())
 				if errors.Is(err, errEgressPolicyBlocked) {

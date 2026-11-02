@@ -39,8 +39,12 @@ export const commitDir = (cfg: S3Cfg, org: string, volumeId: string, commitId: s
   `${orgPrefix(cfg, org)}${volumeId}/commits/${commitId}/`;
 export const tagsKey = (cfg: S3Cfg, org: string, volumeId: string) => `${orgPrefix(cfg, org)}${volumeId}/tags.json`;
 export const platformEmptyDir = (cfg: S3Cfg, sizeGiB: number) => `${volRoot(cfg)}_platform/empty/${sizeGiB}/`;
-/** Content-addressed namespaces: blocks, map segments and index pages, and format 2's recipes (keyed by their block's sha) and packs. */
-export type ObjKind = 'blocks' | 'maps' | 'idx' | 'recipes' | 'packs';
+/**
+ * Content-addressed namespaces: blocks, map segments and index pages, format
+ * 2's recipes (keyed by their block's sha) and packs, and format 3's locators
+ * (keyed by their map segment's sha).
+ */
+export type ObjKind = 'blocks' | 'maps' | 'idx' | 'recipes' | 'packs' | 'locs';
 export const objKey = (cfg: S3Cfg, org: string, kind: ObjKind, sha: string) =>
   `${orgPrefix(cfg, org)}${kind}/${sha.slice(0, 2)}/${sha}`;
 export const platformObjKey = (cfg: S3Cfg, kind: ObjKind, sha: string) =>
@@ -100,7 +104,11 @@ export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: numbe
       // Throttling gets more patience than a blip: the provider asks for it
       // back off, and a sweep that gives up aborts the whole org's pass.
       const throttled = !isNotFound(e) && /SlowDown|rate ?limit|too many requests|\b429\b/i.test(text);
-      const transient = throttled || e instanceof S3Transient || (!isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(text));
+      // Bun's client turns an error answer without an XML body (Scaleway's
+      // 5xx: the bare phrase "an unexpected error has occurred", or nothing)
+      // into code UnknownError with that phrase and no status. A refusal with
+      // a body (AccessDenied, NoSuchKey) keeps its own code and is not retried.
+      const transient = throttled || e instanceof S3Transient || (!isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|UnknownError|unexpected error|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(text));
       if (!transient || i >= (throttled ? Math.max(attempts, 8) : attempts)) throw e;
       await Bun.sleep(Math.min((o.baseMs ?? 250) * 2 ** (i - 1), 8_000));
     }
@@ -122,7 +130,8 @@ export async function deleteObject(s3: VolS3, key: string): Promise<void> {
   await withS3Retry(() => s3.client.delete(key));
 }
 
-export type ListedObject = { key: string; size: number; mtimeMs: number };
+/** etag: as the store lists it, quotes removed; absent when it lists none. */
+export type ListedObject = { key: string; size: number; mtimeMs: number; etag?: string };
 /** Every object under `prefix`, page by page. A page error throws; callers fail closed. */
 export async function* listObjects(s3: VolS3, prefix: string): AsyncGenerator<ListedObject> {
   let token: string | undefined;
@@ -130,13 +139,19 @@ export async function* listObjects(s3: VolS3, prefix: string): AsyncGenerator<Li
     const page: any = await withS3Retry(() => s3.client.list({ prefix, maxKeys: 1000, continuationToken: token }));
     for (const obj of page?.contents ?? []) {
       const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
-      yield { key: String(obj.key), size: typeof obj.size === 'number' ? obj.size : 0, mtimeMs: lm };
+      const etag = typeof obj.eTag === 'string' && obj.eTag ? obj.eTag.replace(/^"|"$/g, '') : undefined;
+      yield { key: String(obj.key), size: typeof obj.size === 'number' ? obj.size : 0, mtimeMs: lm, ...(etag ? { etag } : {}) };
     }
-    token = page?.isTruncated ? page?.nextContinuationToken : undefined;
+    // A truncated page with no token would end the listing early. Callers treat
+    // a listing as complete (a sweep's live set, its candidates), so fail closed.
+    if (page?.isTruncated && !page?.nextContinuationToken) {
+      throw new Error(`s3 list under "${prefix}" is truncated but returned no continuation token; refusing a partial listing`);
+    }
+    token = page?.isTruncated ? page.nextContinuationToken : undefined;
   } while (token);
 }
 
-function isNotFound(e: any): boolean {
+export function isNotFound(e: any): boolean {
   const code = String(e?.code ?? e?.name ?? '');
   const msg = String(e?.message ?? '');
   return code === 'NoSuchKey' || code === 'ENOENT' || code === 'NotFound' || /404|NoSuchKey|not found/i.test(msg);

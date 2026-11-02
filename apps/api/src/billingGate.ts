@@ -10,6 +10,14 @@
 //   - allowlist scoping               → non-empty list = only those orgs enforced
 //   - internal orgs                   → bauth_organization.metadata.internal=true
 //
+// A POSTPAID org (bauth_organization.metadata.postpaid=true) is a different
+// thing from an internal one: it IS enforced, so every meter still debits its
+// balance and the balance goes negative, but that negative balance is money it
+// owes, not a reason to stop it. creditGateBlockReason never refuses it for
+// credits and the reaper never stops it. It pays the debt by card (auto top-up
+// charges target - balance) or by a purchase. Set by an operator only, via
+// POST /internal/admin/orgs/:id/postpaid: a tenant can never write the key.
+//
 // creditGateBlocked has one override that beats every exemption above: a
 // soft-deleted org (org_tombstones — see auth/index.ts) is always refused new
 // compute, flag/allowlist/internal/balance notwithstanding. See that
@@ -70,6 +78,22 @@ export async function billingEnforcedFor(
   return true;
 }
 
+// Is this org postpaid (see the header)? For display: /v1/billing/account
+// reports it so the dashboard shows an amount due instead of a stop warning.
+// The gate and the reaper read the flag in their own SQL, not through this.
+export async function orgIsPostpaid(orgId: string, ex: Executor = db): Promise<boolean> {
+  try {
+    const rows = await ex.execute(sql`
+      SELECT COALESCE(metadata->>'postpaid', '') AS postpaid
+        FROM bauth_organization WHERE id = ${orgId} LIMIT 1
+    `) as any[];
+    return rows[0]?.postpaid === 'true';
+  } catch (e: any) {
+    console.warn(`[billing] postpaid lookup failed for ${orgId}: ${e?.message ?? e}`);
+    return false;
+  }
+}
+
 // Why creditGateBlocked (not billingEnforcedFor) for the tombstone check:
 // billingEnforcedFor answers "is prepaid enforcement live for this org", and
 // that exact question also drives the DEBIT path and the negative-grace
@@ -100,6 +124,7 @@ export async function creditGateBlockReason(
   let suspended = false;
   let balance = 0;
   let internal = false;
+  let postpaid = false;
   try {
     // One round trip for all three checks. The tombstone and suspension halves
     // must fire even when the org isn't otherwise enforced (flag off, or
@@ -115,12 +140,14 @@ export async function creditGateBlockReason(
         EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = ${orgId}) AS tombstoned,
         EXISTS (SELECT 1 FROM org_suspensions s WHERE s.org_id = ${orgId} AND s.expires_at > now()) AS suspended,
         COALESCE((SELECT balance_micros FROM credit_accounts WHERE org_id = ${orgId}), 0) AS balance,
-        COALESCE((SELECT metadata->>'internal' FROM bauth_organization WHERE id = ${orgId} LIMIT 1), '') AS internal
+        COALESCE((SELECT metadata->>'internal' FROM bauth_organization WHERE id = ${orgId} LIMIT 1), '') AS internal,
+        COALESCE((SELECT metadata->>'postpaid' FROM bauth_organization WHERE id = ${orgId} LIMIT 1), '') AS postpaid
     `) as any[];
     tombstoned = rows[0]?.tombstoned === true;
     suspended = rows[0]?.suspended === true;
     balance = Number(rows[0]?.balance ?? 0);
     internal = rows[0]?.internal === 'true';
+    postpaid = rows[0]?.postpaid === 'true';
   } catch (e: any) {
     // Fail-open, matching billingEnforcedFor's posture above: a transient DB
     // blip on this lookup must not turn into a platform-wide 402, and a
@@ -142,6 +169,8 @@ export async function creditGateBlockReason(
   if (!flags.enforced) return null;
   if (Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(orgId)) return null;
   if (internal) return null;
+  // Postpaid: the balance is what it owes, never a reason to refuse it.
+  if (postpaid) return null;
   return balance <= 0 ? 'insufficient_credits' : null;
 }
 

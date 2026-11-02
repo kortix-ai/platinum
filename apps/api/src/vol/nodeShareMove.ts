@@ -325,7 +325,7 @@ async function stampMove(sandboxId: string, rec: Record<string, unknown>): Promi
  * Resolve and check a move before anything changes: the target host and why a
  * move there is safe. Throws MoveRefused.
  */
-export async function planMove(sbx: SandboxRow, to: MoveTargetSpec): Promise<{ targetHostId: string; nodeRows: MountRow[] }> {
+export async function planMove(sbx: Omit<SandboxRow, 'envVars'>, to: MoveTargetSpec): Promise<{ targetHostId: string; nodeRows: MountRow[] }> {
   if (sbx.state !== 'running' && sbx.state !== 'stopped') {
     throw new MoveRefused(409, 'sandbox_not_movable', `a ${sbx.state} sandbox cannot move; it moves when running or stopped`);
   }

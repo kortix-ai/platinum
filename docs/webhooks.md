@@ -54,7 +54,7 @@ Subscribe with exact event names or `["*"]`. The API rejects patterns like `"san
 | Event | Fires when | `data` fields |
 |---|---|---|
 | `sandbox.created` | `POST /v1/sandboxes` succeeds | `sandbox_id, host_id, template, cpu, ram_mb, disk_gb, via` (`"restore"` \| `"cold-boot"`) |
-| `sandbox.state_updated` | A sandbox changes lifecycle state | `sandbox_id, state, internal_ip` |
+| `sandbox.state_updated` | A sandbox changes lifecycle state | `sandbox_id, state, internal_ip`; a host-confirmed stop to `stopped` adds `memory_saved` (`true` \| `false` \| `null`, see [What a stop saved](sandboxes.md#what-a-stop-saved)) |
 | `sandbox.deleted` | A sandbox is deleted | `sandbox_id, host_id` |
 | `template.state_updated` | An async template build finishes | `template_id, state` (`ready` \| `failed`), `image` |
 | `org.usage_alert` | Org spend crosses a configured alert threshold | `spend_micros, alert_micros` |

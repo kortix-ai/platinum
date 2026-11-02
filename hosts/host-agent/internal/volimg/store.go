@@ -185,6 +185,22 @@ func VolumeOf(ctx context.Context) string {
 	return v
 }
 
+type progressCtxKey struct{}
+
+// WithProgress has fn called each time a storage request under ctx gets its
+// answer (a PUT, GET, HEAD or copy that S3 completed, a missing key
+// included): a long job's watchdog tells a slow job from a stuck one by it.
+func WithProgress(ctx context.Context, fn func()) context.Context {
+	return context.WithValue(ctx, progressCtxKey{}, fn)
+}
+
+// Progressed reports progress to the WithProgress hook under ctx, if any.
+func Progressed(ctx context.Context) {
+	if fn, ok := ctx.Value(progressCtxKey{}).(func()); ok {
+		fn()
+	}
+}
+
 // GetFileSha reads a commit file (image.json or index.bin, kind "image" or
 // "index") whose bytes hash to sha. When S3 has no such object yet, a store
 // with a metadata fallback asks the control plane.
@@ -211,6 +227,13 @@ type knownKey struct {
 	org string
 	sha SHA
 }
+
+// PackTrustedFor is the longest a writer takes a pack for live without
+// asking S3: a claim that finds it touched within dedupRefreshAge does not
+// touch it again, and the known set then trusts it for knownTTL more. A
+// commit that reuses it lands up to its own time bound later, and the sum
+// must stay below the sweep's trash window (vold's commitCap check).
+const PackTrustedFor = dedupRefreshAge + knownTTL
 
 const (
 	dedupRefreshAge = 24 * time.Hour
@@ -343,6 +366,14 @@ func (s *S3Store) SetShare(n int) { s.sem.setLimit(n) }
 // Parallelism is the store's full request budget.
 func (s *S3Store) Parallelism() int { return s.sem.size }
 
+// Share is the requests the store keeps in flight now: its Parallelism, or
+// less while SetShare has lowered it.
+func (s *S3Store) Share() int {
+	s.sem.mu.Lock()
+	defer s.sem.mu.Unlock()
+	return s.sem.limit
+}
+
 func isNoSuchKey(err error) bool {
 	if err == nil {
 		return false
@@ -380,15 +411,25 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	fetch := func(hedge bool) {
-		if hedge {
-			defer s.endHedge()
-		} else {
+		held := hedge // startHedge already admitted the hedge
+		if !hedge {
 			if err := s.acquire(cctx); err != nil {
 				ch <- res{nil, err}
 				return
 			}
-			defer s.release()
+			held = true
 		}
+		release := func() {
+			if held {
+				if hedge {
+					s.endHedge()
+				} else {
+					s.release()
+				}
+				held = false
+			}
+		}
+		defer release()
 		rctx, rcancel := context.WithCancel(cctx)
 		defer rcancel()
 		var stalled atomic.Bool
@@ -398,7 +439,7 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 			wd = time.AfterFunc(getStallAfter(0), func() { stalled.Store(true); rcancel() })
 			defer wd.Stop()
 		}
-		b, err := func() ([]byte, error) {
+		read := func() ([]byte, error) {
 			var obj io.ReadCloser
 			if n >= 0 {
 				// A ranged read goes through Core, which sends the Range as
@@ -438,7 +479,44 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 					return nil, rerr
 				}
 			}
-		}()
+		}
+		var b []byte
+		var err error
+		for attempt := 0; ; attempt++ {
+			b, err = read()
+			// MinIO treats a response-header timeout as a context deadline
+			// and does not retry it. On the last, long round, resend only
+			// while this round still has time; never reset its deadline.
+			// Earlier rounds use their existing stall watchdog instead.
+			if cut || attempt >= 4 || !errors.Is(err, context.DeadlineExceeded) || rctx.Err() != nil {
+				break
+			}
+			release() // do not hold a scarce request slot during backoff
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-rctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				err = rctx.Err()
+			}
+			if rctx.Err() != nil {
+				break
+			}
+			if hedge {
+				if !s.startHedge() {
+					break
+				}
+			} else if aerr := s.acquire(rctx); aerr != nil {
+				err = aerr
+				break
+			}
+			held = true
+		}
 		if err != nil && stalled.Load() && cctx.Err() == nil {
 			err = fmt.Errorf("%w after %s: %v", errGetStalled, time.Since(start).Round(time.Millisecond), err)
 		}
@@ -459,9 +537,11 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 		case r := <-ch:
 			pending--
 			if r.err == nil {
+				Progressed(ctx)
 				return r.b, nil
 			}
 			if isNoSuchKey(r.err) {
+				Progressed(ctx)
 				return nil, ErrNotFound
 			}
 			lastErr = r.err
@@ -509,6 +589,11 @@ func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte
 }
 
 func (s *S3Store) put(ctx context.Context, key string, body []byte) error {
+	// A winning hedge can return while a canceled request still reads its
+	// body. Encode may have returned the caller's buffer unchanged, and the
+	// caller may reuse it as soon as put returns. Own one immutable copy for
+	// every retry and hedge; those readers keep it alive until they finish.
+	body = bytes.Clone(body)
 	var err error
 	const attempts = 4
 	for attempt := 0; attempt < attempts; attempt++ {
@@ -591,6 +676,7 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall 
 		case err := <-ch:
 			pending--
 			if err == nil {
+				Progressed(ctx)
 				return nil
 			}
 			lastErr = err
@@ -661,6 +747,7 @@ func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo,
 		case r := <-ch:
 			pending--
 			if r.err == nil {
+				Progressed(ctx)
 				return r.oi, r.ok, nil
 			}
 			lastErr = r.err
@@ -684,6 +771,9 @@ func (s *S3Store) refresh(ctx context.Context, key string) error {
 		minio.CopyDestOptions{Bucket: s.bucket, Object: key, ReplaceMetadata: true,
 			UserMetadata: map[string]string{"Content-Type": "application/octet-stream"}},
 		minio.CopySrcOptions{Bucket: s.bucket, Object: key})
+	if err == nil {
+		Progressed(ctx)
+	}
 	return err
 }
 
@@ -696,6 +786,9 @@ func (s *S3Store) copyObj(ctx context.Context, from, to string) error {
 	defer cancel()
 	_, err := s.mc.CopyObject(cctx, minio.CopyDestOptions{Bucket: s.bucket, Object: to},
 		minio.CopySrcOptions{Bucket: s.bucket, Object: from})
+	if err == nil {
+		Progressed(ctx)
+	}
 	return err
 }
 
@@ -1011,6 +1104,7 @@ func (s *S3Store) headBytes(ctx context.Context, key string, n int64) ([]byte, i
 	} else if oi.Size > total {
 		total = oi.Size
 	}
+	Progressed(ctx)
 	return b, total, oi.LastModified, true, nil
 }
 

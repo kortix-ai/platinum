@@ -222,14 +222,15 @@ test('a streamed upstream that sends no headers in time is skipped; the last ups
   }
 });
 
-test('/models answers within the box timeout when the GPU box never responds', async () => {
+test('/models answers at once when the GPU box never responds', async () => {
   const hung = Bun.serve({ port: 0, fetch: () => new Promise<Response>(() => {}) });
   process.env.PT_INFERENCE_UPSTREAM_URL = `http://127.0.0.1:${hung.port}`;
   try {
     const t0 = Date.now();
     const res = await app.request('/v1/inference/models');
     expect(res.status).toBe(200);
-    expect(Date.now() - t0).toBeLessThan(5_000);
+    // The box is asked in the background; the request never waits on it.
+    expect(Date.now() - t0).toBeLessThan(500);
     expect(((await res.json()) as any).data.map((m: any) => m.id)).toContain('deepseek-v4.1-flash');
   } finally {
     delete process.env.PT_INFERENCE_UPSTREAM_URL;
@@ -251,6 +252,13 @@ test('a stream whose events arrive split across many small chunks is relayed who
 
 // Nothing a caller receives may name or fingerprint the upstream.
 const VENDOR_TRACE = /openrouter|morph|zen|somehost|gen-|fp_|native_finish_reason|"provider"/i;
+// Our own response id (inference.ts: `chatcmpl-${ulid().toLowerCase()}`) is 26
+// random Crockford base32 characters, which can spell "zen" (all three letters
+// are in the alphabet): CI 2026-10-28 failed on chatcmpl-01m61q00eabzen360ega3khvha.
+// Mask exactly that shape before the check; an upstream id in any other shape
+// (gen-…, a provider's own chatcmpl-…) still fails it.
+const OUR_ID = /chatcmpl-[0-9a-hjkmnp-tv-z]{26}(?![0-9A-Za-z])/g;
+const callerVisible = (text: string) => text.replace(OUR_ID, 'chatcmpl-OURS');
 
 test('no upstream identity reaches the caller: ids, fingerprints, provider fields, comments, error metadata', async () => {
   for (const [route, setup] of [['zen', {}], ['morph', { zen: 429 }], ['openrouter', { zen: 503, morph: 402 }]] as const) {
@@ -260,7 +268,7 @@ test('no upstream identity reaches the caller: ids, fingerprints, provider field
       const res = await chat({ model: 'glm-5.3-flash', stream, stream_options: stream ? { include_usage: true } : undefined });
       const text = await res.text();
       expect(res.status).toBe(200);
-      expect(text).not.toMatch(VENDOR_TRACE);
+      expect(callerVisible(text)).not.toMatch(VENDOR_TRACE);
       expect(text).toContain('chatcmpl-');
       if (stream && route === 'openrouter') expect(text).toContain(': keepalive');
     }
@@ -269,12 +277,19 @@ test('no upstream identity reaches the caller: ids, fingerprints, provider field
   __resetBreakersForTest();
   const failed = await chat({ model: 'glm-5.3-flash' });
   expect(failed.status).toBe(503);
-  expect(await failed.text()).not.toMatch(VENDOR_TRACE);
+  expect(callerVisible(await failed.text())).not.toMatch(VENDOR_TRACE);
   plan = { zen: 400 };
   __resetBreakersForTest();
   const bad = await chat({ model: 'glm-5.3-flash' });
   expect(bad.status).toBe(400);
   const badText = await bad.text();
-  expect(badText).not.toMatch(VENDOR_TRACE);
+  expect(callerVisible(badText)).not.toMatch(VENDOR_TRACE);
   expect(JSON.parse(badText).error.message).toBe('the provider says 400');
+});
+
+test('the vendor-trace check masks only our own id shape', () => {
+  expect(callerVisible('{"id":"chatcmpl-01m61q00eabzen360ega3khvha"}')).not.toMatch(VENDOR_TRACE);
+  expect(callerVisible('{"id":"gen-1761234567-abc"}')).toMatch(VENDOR_TRACE);
+  expect(callerVisible('{"id":"chatcmpl-zen-upstream-id"}')).toMatch(VENDOR_TRACE);
+  expect(callerVisible('{"id":"chatcmpl-01m61q00eabzen360ega3khvhaX"}')).toMatch(VENDOR_TRACE);
 });

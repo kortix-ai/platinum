@@ -1,4 +1,11 @@
-// Admission control for POST /api/auth/send-verification-email.
+// Admission control for POST /api/auth/send-verification-email, and for
+// POST /api/auth/request-password-reset, which has the same shape: no session,
+// mail to the address in the body. Each path keeps its own buckets.
+//
+// Also for POST /api/auth/sign-in/email and /sign-up/email, with rates of
+// their own (ATTEMPT_RATES below): nothing else limits them once signups are
+// public (preAuthGate is log-only, and enforcing it would also refuse
+// legitimate high-rate traffic such as process stdin).
 //
 // This is the one auth route that makes the control plane send mail to an
 // address the CALLER names, and better-auth serves it WITHOUT a session: with
@@ -24,9 +31,12 @@ import { rateCheck, rateLimitIp, noteRateDenial } from './rateLimit';
 import { dashboardCorsHeaders } from './dashboardOrigins';
 import { brakeShed, spreadRetryAfterSeconds } from './sheddingBrake';
 
-// Exact path. Compared with ===, never a prefix, so no other route can be
+// Exact paths. Looked up whole, never as a prefix, so no other route can be
 // caught by this gate however the router later changes.
 export const VERIFY_SEND_PATH = '/api/auth/send-verification-email';
+export const RESET_SEND_PATH = '/api/auth/request-password-reset';
+export const SIGN_IN_PATH = '/api/auth/sign-in/email';
+export const SIGN_UP_PATH = '/api/auth/sign-up/email';
 
 // Rates. A human who did not get the mail resends once, waits, maybe twice
 // more: 3/hour per address covers that with nothing left over for a flood, and
@@ -35,6 +45,27 @@ export const VERIFY_SEND_PATH = '/api/auth/send-verification-email';
 // while still holding a single origin far below anything that reads as abuse.
 export const PER_EMAIL = { ratePerS: 3 / 3600, burst: 3 };    // 3/h,  1 token per 20 min
 export const PER_IP    = { ratePerS: 10 / 3600, burst: 10 };  // 10/h, 1 token per 6 min
+
+// Sign-in and sign-up send no mail; what they spend is an argon2id hash each,
+// and a guessed password. The per-ADDRESS sign-in bucket is the one that
+// matters: it cannot be rotated (the IP key can, by a direct caller who forges
+// x-forwarded-for; see rateLimitIp), so it is what holds a password-guessing
+// run against one account to 2 a minute after a burst no person reaches by
+// mistyping. Sign-up keys mostly on IP: a new address is a new bucket anyway.
+export const ATTEMPT_RATES = {
+  signIn: { email: { ratePerS: 1 / 30, burst: 20 }, ip: { ratePerS: 1 / 10, burst: 60 } },
+  signUp: { email: { ratePerS: 1 / 600, burst: 3 }, ip: { ratePerS: 10 / 3600, burst: 10 } },
+};
+
+// Path → bucket prefix, the denial reason's stem, the 429's wording, and the
+// two rates. A Map, so a path like `/__proto__` can never resolve to anything.
+type Rate = { ratePerS: number; burst: number };
+const GATED = new Map<string, { bucket: string; reason: string; what: string; email: Rate; ip: Rate }>([
+  [VERIFY_SEND_PATH, { bucket: 'vemail', reason: 'verify_email', what: 'verification emails requested', email: PER_EMAIL, ip: PER_IP }],
+  [RESET_SEND_PATH,  { bucket: 'preset', reason: 'password_reset', what: 'password reset emails requested', email: PER_EMAIL, ip: PER_IP }],
+  [SIGN_IN_PATH,     { bucket: 'signin', reason: 'sign_in', what: 'sign-in attempts', ...ATTEMPT_RATES.signIn }],
+  [SIGN_UP_PATH,     { bucket: 'signup', reason: 'sign_up', what: 'sign-up attempts', ...ATTEMPT_RATES.signUp }],
+]);
 
 // Ceiling on what the address peek will buffer. Well above any legitimate
 // {email, callbackURL} and far below anything worth spending memory on.
@@ -77,7 +108,7 @@ export async function verifySendTargetEmail(req: Request): Promise<string | null
 // headers have to be set by hand or the browser reports an opaque network
 // error instead of a 429 it could surface. Same reasoning, and the same header
 // set, as deniedResponse() in rateLimit.ts.
-function denied(req: Request, retryAfterS: number, reason: string): Response {
+function denied(req: Request, retryAfterS: number, reason: string, what: string): Response {
   noteRateDenial(reason);
   const headers: Record<string, string> = {
     'content-type': 'application/json',
@@ -89,7 +120,7 @@ function denied(req: Request, retryAfterS: number, reason: string): Response {
   };
   Object.assign(headers, dashboardCorsHeaders(req.headers.get('origin')));
   return new Response(JSON.stringify({
-    error: 'too many verification emails requested, try again shortly',
+    error: `too many ${what}, try again shortly`,
     code: 'rate_limited',
   }), { status: 429, headers });
 }
@@ -111,7 +142,8 @@ function denied(req: Request, retryAfterS: number, reason: string): Response {
 export async function verifyEmailSendGate(
   req: Request, method: string, url: URL, isPreviewHost: boolean, now: number = Date.now(),
 ): Promise<Response | null> {
-  if (method !== 'POST' || url.pathname !== VERIFY_SEND_PATH) return null;
+  const gate = method === 'POST' ? GATED.get(url.pathname) : undefined;
+  if (!gate) return null;
   // A tenant app on a preview host may legitimately serve this exact path.
   // That is their traffic, not ours. Same carve-out preAuthGate makes.
   if (isPreviewHost) return null;
@@ -119,14 +151,14 @@ export async function verifyEmailSendGate(
   // Bucket keys live in the in-process Map only and are never logged.
   const email = await verifySendTargetEmail(req);
   if (email) {
-    const d = rateCheck(`vemail:addr:${email}`, PER_EMAIL.ratePerS, PER_EMAIL.burst, now);
+    const d = rateCheck(`${gate.bucket}:addr:${email}`, gate.email.ratePerS, gate.email.burst, now);
     // Braked, like every other refusal decided from an in-memory bucket: this
     // one answers without sending mail or touching the database, so unbraked it
     // is the cheapest possible reply to a mail-bombing script. Nothing is held —
     // the token has already been taken or refused.
-    if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, 'verify_email_addr'); }
+    if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, `${gate.reason}_addr`, gate.what); }
   }
-  const d = rateCheck(`vemail:ip:${rateLimitIp(req.headers)}`, PER_IP.ratePerS, PER_IP.burst, now);
-  if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, 'verify_email_ip'); }
+  const d = rateCheck(`${gate.bucket}:ip:${rateLimitIp(req.headers)}`, gate.ip.ratePerS, gate.ip.burst, now);
+  if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, `${gate.reason}_ip`, gate.what); }
   return null;
 }

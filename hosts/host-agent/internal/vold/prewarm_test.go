@@ -26,6 +26,9 @@ func (s *countingStore) Get(ctx context.Context, org, sha string) ([]byte, error
 // prewarmFixture is a 16 MiB ext4-shaped image: block 0 holds the superblock
 // and the descriptor table, block 3 the used part of the inode table, block 4
 // the bitmaps, blocks 6..11 data (block 9 a duplicate of 8, block 10 a hole).
+// The inode table has two directories: one whose extent maps block 7, one
+// whose extent tree has its leaf in block 11, mapping block 6. A regular
+// file maps block 8.
 func prewarmFixture(t *testing.T) (*Daemon, *countingStore, CommitRef) {
 	t.Helper()
 	dir := t.TempDir()
@@ -70,6 +73,33 @@ func prewarmFixture(t *testing.T) (*Daemon, *countingStore, CommitRef) {
 		blocks[i] = b
 	}
 	blocks[9] = blocks[8]
+	it := blocks[3]
+	le16 := func(b []byte, o int, v uint16) { binary.LittleEndian.PutUint16(b[o:], v) }
+	le32 := func(b []byte, o int, v uint32) { binary.LittleEndian.PutUint32(b[o:], v) }
+	inode := func(k int, mode uint16) []byte {
+		ino := it[256*k:]
+		le16(ino, 0x0, mode)
+		le16(ino, 0x1A, 2)
+		le32(ino, 0x20, ext4InodeExtents)
+		return ino[0x28:]
+	}
+	extHdr := func(n []byte, depth uint16) {
+		le16(n, 0, ext4ExtentMagic)
+		le16(n, 2, 1)
+		le16(n, 4, 4)
+		le16(n, 6, depth)
+	}
+	leaf := func(n []byte, fsBlock uint32, cnt uint16) {
+		extHdr(n, 0)
+		le16(n, 12+4, cnt)
+		le32(n, 12+8, fsBlock)
+	}
+	leaf(inode(1, 0x41ED), 7*BlockSize/fsBS, 2) // a directory in block 7
+	idx := inode(2, 0x41ED)                     // a directory with a tree
+	extHdr(idx, 1)
+	le32(idx, 12+4, 11*BlockSize/fsBS)    // its leaf node: block 11
+	leaf(blocks[11], 6*BlockSize/fsBS, 1) // mapping block 6
+	leaf(inode(3, 0x81A4), 8*BlockSize/fsBS, 1)
 	for i, b := range blocks {
 		h, _, _ := st.Put(context.Background(), "org", b)
 		s, _ := ParseSha(h)
@@ -109,12 +139,17 @@ func TestExt4MetaBlocksFindsTablesAndBitmaps(t *testing.T) {
 			t.Fatalf("meta blocks %v, want %v", got, want)
 		}
 	}
-	order, meta := d.prewarmList(context.Background(), req, m)
-	if meta != 3 || len(order) != 7 { // 0,3,4 then 6,7,8 (9 = 8),11
-		t.Fatalf("order of %d with %d meta, want 7 with 3", len(order), meta)
+	g, err := readExt4Geom(func(off int64, p []byte) error { return d.readImage(context.Background(), req, m, off, p) }, m.SizeBytes)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if order[0] != m.Blocks[0] || order[1] != m.Blocks[3] || order[2] != m.Blocks[4] || order[3] != m.Blocks[6] {
-		t.Fatal("metadata does not come first")
+	dirs, err := g.dirBlocks(context.Background(), func(off int64, p []byte) error { return d.readImage(context.Background(), req, m, off, p) }, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The two directories' blocks and the tree's leaf; not the file's block 8.
+	if want := []int64{6, 7, 11}; len(dirs) != len(want) || dirs[0] != 6 || dirs[1] != 7 || dirs[2] != 11 {
+		t.Fatalf("directory blocks %v, want %v", dirs, want)
 	}
 }
 
@@ -146,7 +181,7 @@ func TestPrewarmFillsL1OnceAndJoins(t *testing.T) {
 		t.Fatalf("store read %d times, want each of the 7 distinct blocks once", n)
 	}
 	for _, r := range results {
-		if r.Blocks != 7 || r.MetaBlocks != 3 || r.Failed != 0 || r.Skipped != 0 || r.Fetched+r.Local != 7 {
+		if r.Blocks != 7 || r.MetaBlocks != 3 || r.DirBlocks != 3 || r.MetaMs < 0 || r.DirMs < r.MetaMs || r.Failed != 0 || r.Skipped != 0 || r.Fetched+r.Local != 7 {
 			t.Fatalf("result %+v", r)
 		}
 	}
@@ -177,8 +212,11 @@ func TestPrewarmStopsAtTheBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// readImage pulled block 0 in to read the superblock; the budget covers 3 more.
-	if r.Local != 1 || r.Fetched != 3 || r.Skipped != 3 {
+	// readImage pulled block 0 in to read the superblock and the directory
+	// scan block 11 (the tree's leaf); the budget covers 3 of the others:
+	// the tables, the bitmaps and one directory block. The metadata is all
+	// local, the directories are not.
+	if r.Local != 2 || r.Fetched != 3 || r.Skipped != 2 || r.MetaMs < 0 || r.DirMs != -1 {
 		t.Fatalf("result %+v", r)
 	}
 }

@@ -31,6 +31,8 @@ type guestReq struct {
 	Op        string   `json:"op"`
 	Cmd       []string `json:"cmd,omitempty"`
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
+	// Bytes: grow_rootfs_to's target size.
+	Bytes int64 `json:"bytes,omitempty"`
 }
 type guestResp struct {
 	OK            bool            `json:"ok"`
@@ -238,7 +240,17 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 				rerr := readJSON(conn, &r, 3*time.Second)
 				conn.Close()
 				if rerr == nil && r.OK {
-					return true
+					// A volume root gets its env and CA now, before anyone
+					// is told it is ready (bootenv.go). A failure keeps polling.
+					if derr := deliverStagedRunEnv(sandboxID); derr != nil {
+						rerr = derr
+					} else {
+						// Memory plugged at boot above a live-resize floor
+						// reaches the guest after its agent is up; the box is
+						// ready at the size it asked for (live_resize.go).
+						waitBootPlug(sandboxID, time.Until(deadline))
+						return true
+					}
 				}
 				lastErr = rerr
 			} else {

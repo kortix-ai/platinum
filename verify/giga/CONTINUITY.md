@@ -97,12 +97,15 @@ What we promise, to be proven cell by cell.
 - **No cell may ever lose state.** A W8 or W16 cell that loses RAM, the process or files is a **SEVERITY-1 ✗** regardless of column.
   State-loss severity requires a completed proof, carried as `failure_category:
   state_loss` (or an explicit `metrics.state_loss` proof count), never inferred
-  from diagnostic text. Wrong/missing RAM bytes and a confirmed absent pre-stop
+  from diagnostic text. Wrong/missing RAM bytes and a confirmed absent or dead pre-stop
   process qualify. A clock sample qualifies only when finite and more than 2.5 s
   outside its full request interval, with no observer wall-clock step. Slow execs
   with an in-interval timestamp remain latency FAILs without state-loss severity.
   Failed/throttled HTTP probes, failed commands and malformed samples remain
   FAILs with incomplete state evidence; they never re-arm the original oracle.
+  Linux process presence includes a live `/proc/<pid>/stat` state: a zombie or
+  dead process cannot qualify just because `kill -0` succeeds. This presence
+  probe does not attest PID generation/reuse or continuous process progress.
   W8 counter nonprogress is not loss proof; a valid observed rollback is.
 - **Continuous workflows W5, W6 and W7 under C16 (CP deploy) must be ✓.** A deploy that drops users' terminals, previews or streams is a release blocker.
 
@@ -123,6 +126,7 @@ What we promise, to be proven cell by cell.
   3. Each repetition runs the episodic rows one after another (W1, W8, …) and lasts at least `GIGA_CONT_SLICE_S`: 30 s on Dev, 60 s elsewhere. That time slice is the continuous rows' repetition.
   4. The aggressor stops, W16 resumes its boxes, and everything is deleted.
   5. C0 (no aggressor) always runs first in the same run, and every budget compares against it.
+- **Remote snapshot eviction:** an S3 upload-completion line is only the first prerequisite: the host posts snapshot refs to the CP afterward. Storm eviction also requires `snap_refs_uploaded_at >= stopped_at` for every uploaded sandbox in the eviction batch, checked in one CP read per poll. A missing row, stale or missing timestamp, unacknowledged refs or unavailable CP proof leaves the batch's local copies intact and invalidates remote staging; it cannot become a local substitute or manufacture a state-loss verdict.
 - **Victims:**
   - Episodic rows run the existing giga check as the workflow (`core.run_check`); its step timings are the steps.
   - Row mapping:
@@ -154,6 +158,8 @@ What we promise, to be proven cell by cell.
   - **Lane:** the fleet matrix (C1, C2, C3, C6, C7, C8, C14) runs once `lifecycle.create_exec_delete` passes on the lane.
 - **Release gate:** `rate.py` runs the release subset once per arm. Turning a ✓ or ~ cell into ✗, or any state loss on the candidate, fails the rating (`evalspec`: scenario `giga_continuity`). Unproven or missing cells, an unavailable runner and a missing matrix make the gate INVALID, never passing; a proven candidate interruption retains failure precedence. It is off until its twin wall time is measured: enable it with `GIGA_CONTINUITY_GATE=1` in `/etc/bench-suite.env`. The time budget is `GIGA_CONT_MIN` per arm, default 20.
 - **Offline regressions:** `cd verify/giga && python3 -m unittest test_continuity test_preview_identity` exercises real sampler parsing/slicing and grading with deterministic frames and event times, plus independent loopback HTTP/WebSocket identity boundaries. `python3 -m unittest test_preview_identity.PreviewIdentity.test_real_guest_workers_under_local_pressure` runs all eight actual preview workers against the real guest handler while two local HTTP/hash pressure threads run. Neither command contacts a platform or proves live edge continuity.
+- **Eviction regressions:** `python3 -m unittest test_generator_lifecycle.EvictionAcknowledgementTests` executes the freshness predicate against isolated persisted rows and actual temporary snapshot-file deletions. It covers mixed readiness, stale refs, missing rows/timestamps, unavailable CP access and fresh refs. This is offline staging-safety evidence, not S3 or physical-VM continuity certification.
+- **Admission-clock isolation:** real-HTTP admission fixtures replace only `dynamic_cases.time`, not Python's shared `time` module. A child that closes stdout/stderr before exiting must not spend the client's virtual admission deadline in `subprocess.wait`; the HTTP operation count, pacing and runtime deadlines remain unchanged.
 
 ## Results
 

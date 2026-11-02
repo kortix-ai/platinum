@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 import uuid
 
+import core
 import gutil as g
 from core import Fail, Skip, check, clock
 
@@ -44,10 +45,12 @@ class FileRequestFailure(Fail):
 
 
 def _http(ctx, method, path, data=None, headers=None, timeout=60, auth=True, js=None,
-          attempts=5, raise_transport=False):
+          attempts=5, raise_transport=False, *, _observe=None, _guard=None, _on_dispatch=None):
     """(status, body bytes, lower-cased headers, ms), recorded for coverage.
     Default retries preserve existing clients; single-attempt correctness oracles
-    can opt into typed transport failures without fabricating response headers."""
+    can opt into typed transport failures without fabricating response headers.
+    _observe receives exact monotonic I/O intervals, excluding admission/oracle work.
+    _on_dispatch notifies immediately before HTTP I/O, after bounded admission."""
     if js is not None:
         data = json.dumps(js).encode()
         headers = {"Content-Type": "application/json", **(headers or {})}
@@ -57,13 +60,27 @@ def _http(ctx, method, path, data=None, headers=None, timeout=60, auth=True, js=
     for attempt in range(attempts):
         req = urllib.request.Request(ctx.t.api + path, data=data, method=method, headers=h)
         t0 = clock()
+        attempt_timeout = core.request_timeout(ctx, method, timeout, guard=_guard)
+        if _on_dispatch is not None:
+            notify_started = time.monotonic()
+            _on_dispatch()
+            guard = _guard if _guard is not None else core.request_guard(ctx)
+            if guard is not None:
+                guard.check()
+            attempt_timeout -= time.monotonic() - notify_started
+            if attempt_timeout <= 0:
+                raise TimeoutError("request deadline elapsed before dispatch")
+        io_started = time.monotonic() if _observe is not None else None
         try:
             try:
-                response = urllib.request.urlopen(req, timeout=timeout)
-            except urllib.error.HTTPError as e:
-                response = e
-            with response as r:
-                code, body, hd = r.status, r.read(), {k.lower(): v for k, v in r.headers.items()}
+                try:
+                    response = urllib.request.urlopen(req, timeout=attempt_timeout)
+                except urllib.error.HTTPError as e:
+                    response = e
+                with response as r:
+                    code, body, hd = r.status, r.read(), {k.lower(): v for k, v in r.headers.items()}
+            finally:
+                io_ended = time.monotonic() if _observe is not None else None
         except Exception as e:  # noqa: BLE001 — a dropped connection is a result too
             if raise_transport:
                 ctx.calls.append((method.upper(), path.split("?")[0], 0))
@@ -72,9 +89,12 @@ def _http(ctx, method, path, data=None, headers=None, timeout=60, auth=True, js=
                 raise FileRequestFailure(f"{method} {path.split('?')[0]}: {type(e).__name__}: {e}",
                                          kind=kind, error_type=type(reason).__name__) from e
             code, body, hd = 0, str(e).encode()[:300], {}
+        finally:
+            if _observe is not None:
+                _observe({"start": io_started, "end": io_ended})
         ms = (clock() - t0) * 1000.0
         if code in (429, 503) and attempt + 1 < attempts:
-            time.sleep(1.5 * (attempt + 1))
+            core.request_pause(ctx, 1.5 * (attempt + 1), guard=_guard)
             continue
         break
     ctx.calls.append((method.upper(), path.split("?")[0], code))
@@ -114,10 +134,12 @@ def _mbps(nbytes, ms):
     return round(nbytes / MIB / max(ms / 1000.0, 1e-6), 1)
 
 
-def _put(ctx, sid, path, data, mode=None, atomic=False, timeout=120, attempts=5, raise_transport=False):
+def _put(ctx, sid, path, data, mode=None, atomic=False, timeout=120, attempts=5, raise_transport=False,
+         *, _observe=None, _guard=None, _on_dispatch=None):
     qs = f"?path={g.q(path)}" + (f"&mode={mode}" if mode else "")
     code, b, _, ms = _http(ctx, "PUT", f"/v1/sandboxes/{sid}/files{'/atomic' if atomic else ''}{qs}", data=data,
-                           headers=OCTET, timeout=timeout, attempts=attempts, raise_transport=raise_transport)
+                           headers=OCTET, timeout=timeout, attempts=attempts, raise_transport=raise_transport,
+                           _observe=_observe, _guard=_guard, _on_dispatch=_on_dispatch)
     if code != 200:
         raise FileRequestFailure(f"PUT {path} ({len(data)} B) -> HTTP {code}: {b[:200]!r}",
                                  status=code, kind="http" if code else "transport",
@@ -125,9 +147,11 @@ def _put(ctx, sid, path, data, mode=None, atomic=False, timeout=120, attempts=5,
     return _j(b), ms
 
 
-def _get(ctx, sid, path, timeout=120, expect=200, extra="", attempts=5, raise_transport=False):
+def _get(ctx, sid, path, timeout=120, expect=200, extra="", attempts=5, raise_transport=False,
+         *, _observe=None, _guard=None):
     code, b, hd, ms = _http(ctx, "GET", f"/v1/sandboxes/{sid}/files?path={g.q(path)}{extra}",
-                           timeout=timeout, attempts=attempts, raise_transport=raise_transport)
+                           timeout=timeout, attempts=attempts, raise_transport=raise_transport,
+                           _observe=_observe, _guard=_guard)
     if expect is not None and code != expect:
         raise FileRequestFailure(f"GET {path}{extra} -> HTTP {code}, wanted {expect}: {b[:200]!r}",
                                  status=code, kind="http" if code else "transport",

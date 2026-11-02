@@ -9,7 +9,7 @@
                              drops, echo latency, new-connection TTFB during the hold
   load.thundering_herd       the CP is cut for 20 s under load (own-CP targets only — the load
                              lane, never the bench CP the ratings use): time to full service,
-                             CP lag, DB connections, hosts back
+                             CP /health round-trip, DB connections, hosts back
   load.s3_saturation         a remote resume storm and a stop storm at once on every host:
                              fetch/upload MB/s, resume tail, publish time, state of every box
   load.fragmentation         random shapes fill the fleet, half are deleted, then large shapes

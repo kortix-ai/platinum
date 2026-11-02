@@ -93,6 +93,9 @@ export async function performLogin(ctx: Ctx, args: any) {
     throw new CliError(`that key belongs to ${orgLabel(me)}, not "${wantedOrg}"; nothing was saved`,
       'pick the org on the authorize page (or switch to it in the dashboard sidebar), then run `pt login --org` again');
   }
+  // An internal build's own check before the key is stored (../internal.ts).
+  const { INTERNAL } = await import('../internal');
+  await INTERNAL?.checkLogin(me);
   const credPath = setToken(profile, token);
   setProfileSettings(profile, { api_url: args['api-url'] as string | undefined });
   note(ctx, paint.green('✓') + ` logged in as ${me?.user?.email ?? me?.userId} @ ${me?.activeOrg?.name ?? me?.orgId}`

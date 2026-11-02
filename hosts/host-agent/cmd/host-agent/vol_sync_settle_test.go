@@ -28,6 +28,8 @@ type settleRig struct {
 	commit func(w http.ResponseWriter, r *http.Request)
 	// head, when set, answers a settled head read.
 	head func(w http.ResponseWriter, r *http.Request, waitMs int)
+	// hold, when set, answers a hold first (true: answered).
+	hold func(w http.ResponseWriter, r *http.Request, holdMs int64) bool
 }
 
 func newSettleRig(t *testing.T, sbx, mount string, driveLog bool) *settleRig {
@@ -58,6 +60,9 @@ func newSettleRig(t *testing.T, sbx, mount string, driveLog bool) *settleRig {
 				HoldMs int64 `json:"holdMs"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&b)
+			if rig.hold != nil && rig.hold(w, r, b.HoldMs) {
+				return
+			}
 			rig.mu.Lock()
 			rig.held = b.HoldMs > 0
 			rig.mu.Unlock()
@@ -115,6 +120,7 @@ func newSettleRig(t *testing.T, sbx, mount string, driveLog bool) *settleRig {
 			delete(volSyncRetries, mount)
 		}
 		volSyncRetryMu.Unlock()
+		volSyncStallEnd(mount)
 	})
 	return rig
 }

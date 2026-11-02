@@ -1,0 +1,58 @@
+name: Branch GC
+
+# Weekly deletion of stale branches. infra/scripts/branch-gc.py owns the rules:
+# a branch whose tip commit is older than 21 days is deleted unless it is main,
+# staging, prod, bench/main, or the head or base of an open pull request.
+# Merged PR branches already go on merge (repo setting delete_branch_on_merge),
+# so this catches abandoned agent, experiment, and closed-PR branches.
+#
+# Nothing is lost: every run uploads the deleted branches' manifest and a git
+# bundle of their history as the branch-gc-<run id> artifact (90 days). The
+# script's header has the one-line restore. Dispatch defaults to a dry run.
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      days:
+        description: Delete branches whose tip commit is older than this many days
+        type: number
+        default: 21
+      dry_run:
+        description: List what would be deleted; delete nothing
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: branch-gc
+  cancel-in-progress: false
+
+jobs:
+  gc:
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Every branch's full history, so the backup bundle is cut locally.
+          fetch-depth: 0
+
+      - name: Delete stale branches
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DAYS: ${{ inputs.days || 21 }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python3 infra/scripts/branch-gc.py --out "$RUNNER_TEMP/branch-gc" --days "$DAYS" $DRY_RUN
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: branch-gc-${{ github.run_id }}
+          path: ${{ runner.temp }}/branch-gc
+          retention-days: 90
+          if-no-files-found: ignore

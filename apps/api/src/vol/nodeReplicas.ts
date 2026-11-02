@@ -42,7 +42,7 @@ import { commitById, refOf } from './commits';
 import { headKey, mountKey, notifyVol } from './events';
 import { hostVolV } from './fastack';
 import { VOL_V_DRIVE_LOG, VOL_V_NODE_REPLICA, VOL_V_REPLICA_SYNC } from './meta';
-import { shareColumns, type ShareColumns, type ShareMode } from './nodeShare';
+import { enforceShareFallback, shareColumns, type ShareColumns, type ShareFallback, type ShareMode } from './nodeShare';
 
 type Tx = any;
 export type ReplicaRow = typeof volumeNodeReplicas.$inferSelect;
@@ -163,15 +163,22 @@ export async function placeReplica(tx: Tx, vol: { id: string; orgId: string }, h
   if (prev) {
     // The same replica id, one epoch on: anything the old epoch still sends is
     // fenced. Its change-log cursor goes with the old filesystem: the new one
-    // opens at head.
+    // opens at head. So does everything the old epoch was given (commits.ts
+    // givenBase): the new epoch holds only what it opens at and is handed.
     [r] = await tx.update(volumeNodeReplicas).set({
       epoch: sql`${volumeNodeReplicas.epoch} + 1`, state: 'opening', closedAt: null, mountedCommitId: null, appliedSeq: null, hbAt: null, updatedAt: now,
+      openCommitId: null, syncedHeadSeq: null, driveLogReadSeq: null,
     }).where(eq(volumeNodeReplicas.id, prev.id)).returning();
   } else {
     [r] = await tx.insert(volumeNodeReplicas).values({ id: newReplicaId(), volumeId: vol.id, orgId: vol.orgId, hostId, epoch: 1, state: 'opening' }).returning();
   }
   const payload = await replicaOpenPayload(r!, tx);
   if (!payload) throw new Error(`volume ${vol.id} has no head to open a replica at`);
+  // What this epoch is given, recorded with it before any host has it: a
+  // commit naming a newer base is merged against this one (commits.ts givenBase).
+  const opened = (payload.replica as { commit: { commitId: string } }).commit.commitId;
+  [r] = await tx.update(volumeNodeReplicas).set({ openCommitId: opened })
+    .where(and(eq(volumeNodeReplicas.id, r!.id), eq(volumeNodeReplicas.epoch, r!.epoch))).returning();
   await enqueue(tx, hostId, null, REPLICA_OPEN_OP, payload);
   return { replica: r! };
 }
@@ -179,15 +186,19 @@ export async function placeReplica(tx: Tx, vol: { id: string; orgId: string }, h
 /**
  * shareColumns, and for a mount that runs node its replica: placed (and
  * opened when needed) in the caller's transaction, or a fallback to private
- * with the placement's reason.
+ * with the placement's reason. A fallback the request's `share_fallback`
+ * (or the volume's default, nodeShare.ts enforceShareFallback) refuses
+ * throws share_unavailable; the caller's transaction then writes nothing.
  */
 export async function nodeShareColumns(orgId: string, requested: ShareMode | undefined, ctx: {
-  hostId: string | null | undefined; templateId: string | null | undefined; vol: { id: string; orgId: string; syncMode: string | null | undefined }; mountPath: string;
+  hostId: string | null | undefined; templateId: string | null | undefined;
+  vol: { id: string; orgId: string; syncMode: string | null | undefined; name?: string | null }; mountPath: string;
+  fallback?: ShareFallback;
 }, tx: Tx): Promise<ShareColumns> {
   const cols = await shareColumns(orgId, requested, { hostId: ctx.hostId, templateId: ctx.templateId, syncMode: ctx.vol.syncMode, mountPath: ctx.mountPath }, tx);
-  if (cols.shareEffective !== 'node' || !ctx.hostId) return cols;
+  if (cols.shareEffective !== 'node' || !ctx.hostId) return enforceShareFallback(cols, ctx.fallback, ctx.vol, tx);
   const placed = await placeReplica(tx, ctx.vol, ctx.hostId);
-  if ('reason' in placed) return { ...cols, shareEffective: 'private', shareFallbackReason: placed.reason };
+  if ('reason' in placed) return enforceShareFallback({ ...cols, shareEffective: 'private', shareFallbackReason: placed.reason }, ctx.fallback, ctx.vol, tx);
   return { ...cols, replicaId: placed.replica.id };
 }
 
@@ -196,6 +207,7 @@ export function shareAttachPayload(row: typeof volumeMounts.$inferSelect): Recor
   return {
     sandboxId: row.sandboxId, attachmentId: row.id, replicaId: row.replicaId, volumeId: row.volumeId,
     mountPath: row.mountPath, subPath: row.subPath, readOnly: row.readOnly,
+    ...(row.required === false ? { optional: true } : {}),
   };
 }
 
@@ -203,12 +215,15 @@ export function shareAttachPayload(row: typeof volumeMounts.$inferSelect): Recor
 export type VolShareMount = {
   share: 'node'; mountId: string; attachmentId: string; replicaId: string; volumeId: string; orgId: string;
   mountPath: string; subPath: string; readOnly: boolean; generation: number;
+  /** The caller marked it required: false: a host that cannot serve it boots without it (VolMount.optional). */
+  optional?: boolean;
 };
 
 export function volShareMount(row: typeof volumeMounts.$inferSelect): VolShareMount {
   return {
     share: 'node', mountId: row.id, attachmentId: row.id, replicaId: row.replicaId!, volumeId: row.volumeId, orgId: row.orgId,
     mountPath: row.mountPath, subPath: row.subPath, readOnly: row.readOnly, generation: row.generation,
+    ...(row.required === false ? { optional: true } : {}),
   };
 }
 
@@ -324,10 +339,12 @@ export async function onNodeShareCommandComplete(cmd: Cmd, body: Completion): Pr
       const mountId = p.attachmentId as string | undefined;
       if (!mountId) return;
       if (body.status === 'done') {
-        await db.update(volumeMounts).set({ state: 'mounted', error: null, updatedAt: now })
-          .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending')));
+        const [got] = await db.update(volumeMounts).set({ state: 'mounted', error: null, errorCode: null, updatedAt: now })
+          .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'))).returning();
         notifyVol(mountKey(mountId));
-      } else {
+        if (got && got.required === false) (await import('./optionalMounts')).emitMountState(got.orgId, got.sandboxId, got.id);
+      } else if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code: r.code, error: body.errorMessage }))) {
+        // An optional attachment is held instead (its replica let go there).
         await endAttachment(mountId, 'failed', (body.errorMessage ?? r.code ?? 'node share attach failed').slice(0, 1000));
       }
       return;
@@ -379,7 +396,7 @@ async function mountPrivateAfterDrain(mountId: string): Promise<void> {
     if (!m || m.unmountedAt || m.state !== 'parked') return;
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
     if (!vol || vol.deletedAt) return;
-    const { waitForDepartingWriters, DEPARTING_WAIT_MS, ensureSubimage, volMountPayload } = await import('./mounts');
+    const { waitForDepartingWriters, DEPARTING_WAIT_MS, ensureSubimage, volMountPayload, keepGivenOnRepoint } = await import('./mounts');
     const { volumeFormat } = await import('./service');
     await waitForDepartingWriters({ id: vol.id, name: vol.name }, DEPARTING_WAIT_MS, m.subPath);
     const [fresh] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
@@ -400,7 +417,7 @@ async function mountPrivateAfterDrain(mountId: string): Promise<void> {
         return;
       }
       const [updated] = await tx.update(volumeMounts).set({
-        state: 'pending', hostId: sbx.hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: head.id,
+        ...keepGivenOnRepoint(), state: 'pending', hostId: sbx.hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: head.id,
         mountedCommitId: ref.commitId, deviceId: null, serial: null, error: null, updatedAt: new Date(),
       }).where(and(eq(volumeMounts.id, m.id), eq(volumeMounts.state, 'parked'), isNull(volumeMounts.unmountedAt))).returning();
       if (!updated) return;
@@ -501,9 +518,10 @@ export async function reapIdleReplicas(): Promise<number> {
 
 /** Live replicas' commits, pinned against retention (vol/gc.ts pinnedCommitIds). */
 export async function replicaPinnedCommits(volumeId: string): Promise<string[]> {
-  const rows = await db.select({ m: volumeNodeReplicas.mountedCommitId, l: volumeNodeReplicas.lastCommitId }).from(volumeNodeReplicas)
-    .where(and(eq(volumeNodeReplicas.volumeId, volumeId), isNull(volumeNodeReplicas.closedAt)));
-  return rows.flatMap((r: { m: string | null; l: string | null }) => [r.m, r.l]).filter((x: string | null): x is string => !!x);
+  // open_commit_id too: a replica's commits are merged against it (commits.ts givenBase).
+  const rows = await db.select({ m: volumeNodeReplicas.mountedCommitId, l: volumeNodeReplicas.lastCommitId, o: volumeNodeReplicas.openCommitId })
+    .from(volumeNodeReplicas).where(and(eq(volumeNodeReplicas.volumeId, volumeId), isNull(volumeNodeReplicas.closedAt)));
+  return rows.flatMap((r: { m: string | null; l: string | null; o: string | null }) => [r.m, r.l, r.o]).filter((x: string | null): x is string => !!x);
 }
 
 /**

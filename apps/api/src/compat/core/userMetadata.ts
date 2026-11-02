@@ -25,6 +25,10 @@ export const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'pool',                // warm-pool marker
   'maintenance',         // drain / force-stop marker
   'diskGrow',            // live disk grow state (diskGrow.ts)
+  'liveResize',          // open live-resize claim (liveResize.ts)
+  'liveResizeRange',     // what the host says the VM can be resized to (heartbeat)
+  'last_start',          // restore record behind a start (startRestore.ts)
+  'last_stop',           // stop record behind memory_saved (startRestore.ts)
   'envUnset',            // keys PATCH /env removed (sandboxEnvExec.ts)
   'migratingSince',      // migration.ts
   'autoRestoredAt',      // reconciler.ts

@@ -51,6 +51,8 @@ async function enqueueStale(where: ReturnType<typeof sql>, replicaWhere: SQL | n
        AND m.unmounted_at IS NULL AND m.state = 'mounted'
        -- A node attachment has no device of its own to catch up: it shows its replica.
        AND m.share_effective IS DISTINCT FROM 'node'
+       -- An exclusive mount is the head's one writer: it is never synced into.
+       AND NOT m.exclusive
        AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
        AND h.vol_v >= ${DRIVE_SYNC_MIN_VOL_V}
        AND COALESCE(m.sub_current_commit_id, m.mounted_commit_id) IS DISTINCT FROM v.head_commit_id
@@ -124,6 +126,9 @@ export async function markSubCurrent(tx: any, volumeId: string, oldHead: string,
   `) as Array<{ id: string; sub_path: string }>;
   const ids = rows.filter((r) => !changed.some((c) => subPathsOverlap(r.sub_path, c))).map((r) => r.id);
   if (!ids.length) return 0;
+  // Locked in id order, as the heartbeat's volSave takes them (hostApi.ts
+  // hostVolSave), so the two never wait on each other in a cycle.
+  await tx.execute(sql`SELECT 1 FROM volume_mounts WHERE id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR NO KEY UPDATE`);
   const done = await tx.execute(sql`
     UPDATE volume_mounts SET sub_current_commit_id = ${newHead}
      WHERE id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)}) AND unmounted_at IS NULL

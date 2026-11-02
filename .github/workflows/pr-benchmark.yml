@@ -1,0 +1,70 @@
+name: PR live and benchmark feedback
+
+# This controller never checks out PR code and never deploys/promotes anything.
+# Actual runs are immutable durable attempts on the existing isolated load lane.
+on:
+  pull_request_target:
+    types: [labeled, synchronize, ready_for_review, reopened]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Same-repository PR number (maintainer-only trusted preview)'
+        required: true
+        type: string
+  schedule:
+    - cron: '*/10 * * * *'
+
+permissions:
+  contents: read
+  # Label recovery lists repository issues, including merged pull requests.
+  issues: read
+  pull-requests: write
+  statuses: write
+
+# Serialize publication. Periodic label reconciliation recovers replaced pending
+# events; the bridge's immutable first claim prevents duplicate workload runs.
+concurrency:
+  group: pr-benchmark-controller
+  cancel-in-progress: false
+
+jobs:
+  feedback:
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       !github.event.pull_request.draft &&
+       (contains(github.event.pull_request.labels.*.name, 'test-live') ||
+        contains(github.event.pull_request.labels.*.name, 'benchmark')) &&
+       (github.event.action != 'labeled' ||
+        github.event.label.name == 'test-live' || github.event.label.name == 'benchmark'))
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 12
+    steps:
+      - name: Check out trusted controller only
+        uses: actions/checkout@v4
+        with:
+          # A manual preview uses the exact workflow revision, never a PR head.
+          # PR target and schedule always use the repository's default branch.
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.workflow_sha || github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: verify/giga
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Submit or publish exact-source feedback
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_BENCH_SSH_KEY: ${{ secrets.PR_BENCH_SSH_KEY }}
+          PR_BENCH_SSH_HOST: ${{ vars.PR_BENCH_SSH_HOST }}
+          PR_BENCH_KNOWN_HOSTS: ${{ vars.PR_BENCH_KNOWN_HOSTS }}
+          PR_BENCH_ARTIFACT_DIR: ${{ runner.temp }}/pr-benchmark-artifacts
+        run: python3 verify/giga/pr_benchmark_github.py event
+      - name: Retain credential-free exact results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-benchmark-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-benchmark-artifacts/results.json
+          if-no-files-found: error
+          retention-days: 30

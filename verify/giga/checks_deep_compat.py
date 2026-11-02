@@ -266,9 +266,10 @@ def _run_flow(ctx, flow, env, timeout=1500):
         r = subprocess.run([PY, os.path.abspath(__file__), flow], capture_output=True, text=True,
                            timeout=timeout, env={**env, "GIGA_NONCE": nonce}, cwd=SDK_DIR)
     finally:
-        _, ls, _ = ctx.req("GET", f"{E}/sandboxes?metadata={urllib.parse.quote('giga_nonce=' + nonce)}", timeout=60)
-        for x in ls if isinstance(ls, list) else []:
-            _reg(ctx, x.get("sandboxID", ""))
+        with ctx.cleanup_phase():
+            _, ls, _ = ctx.req("GET", f"{E}/sandboxes?metadata={urllib.parse.quote('giga_nonce=' + nonce)}", timeout=60)
+            for x in ls if isinstance(ls, list) else []:
+                _reg(ctx, x.get("sandboxID", ""))
     return r.returncode, r.stdout, r.stderr
 
 

@@ -19,6 +19,7 @@ import (
 	"github.com/minio/minio-go/v7"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
+	pts3 "github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
 // S3Uploader is the minimal slice of an S3 client we need. The host-agent's
@@ -162,6 +163,15 @@ type UploadOptions struct {
 	// producer PUTs carry to L2, so a node can tell what it holds. Empty
 	// sends none, as before.
 	Class string
+	// DropReadCache drops each chunk from the page cache once it is read. Set
+	// for a stop snapshot's upload, which reads a reflink clone that is deleted
+	// after it: a clone shares extents, not page cache, so every byte read came
+	// in as a second cached copy of an image the host already holds. Prod
+	// 2026-10-29: uploads read 453 GiB/h through the cache on one host (395 of
+	// it snapshot clones) against ~144 GB of page cache, so a stopped sandbox's
+	// own memory image was gone from the cache 26-57 s after its stop (12 GB
+	// cached -> 4 MB) and every resume past ~10 min read it back from disk.
+	DropReadCache bool
 }
 
 // ChunkAndUpload reads localPath, splits it into 1 MiB chunks, uploads
@@ -222,6 +232,10 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	// reuploaded = dedup hits whose refresh failed AND whose read-back did not
 	// return these bytes, so the chunk was PUT again (see the refresh branch).
 	var reuploaded atomic.Int64
+	// heads = dedup HEADs actually sent; knownSkips = chunks this host had
+	// already proven young in S3 within knownChunkMaxAge, so no HEAD was needed
+	// (see knownChunks for why that is the same decision the HEAD would make).
+	var heads, knownSkips atomic.Int64
 	var firstErr atomic.Value // first error encountered, returned to caller
 	var producerFills, producerFillErrors atomic.Int64
 	var producerFillAttempted sync.Map
@@ -333,6 +347,9 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 				readErr = fmt.Errorf("cas.upload read chunk %d: %w", i, rerr)
 				break
 			}
+			if opts.DropReadCache {
+				dropReadCache(f, offset, int64(n))
+			}
 			chunk = buf[:n]
 			if len(chunk) == 0 {
 				// Should never happen given the chunkCount math, but guard.
@@ -385,13 +402,31 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 				return data
 			}
 
+			kid, kidOK := knownChunkID(mc, bucket, key, sha)
+
 			// HEAD first to avoid re-uploading existing chunks. ~80%
 			// hit rate in practice on derived templates.
 			if !opts.SkipExistenceCheck {
+				if kidOK && knownChunks.fresh(kid) {
+					// This host PUT, refreshed or HEAD-read this exact object
+					// within knownChunkMaxAge, so its LastModified is younger than
+					// dedupRefreshMaxAge: the HEAD below would hit and skip the
+					// refresh. Same outcome, no round trip. See knownChunks.
+					knownSkips.Add(1)
+					primeSourceCache(sha, data)
+					return
+				}
+				heads.Add(1)
 				sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
 				oi, serr := mc.StatObject(sctx, bucket, key, minio.StatObjectOptions{})
 				scancel()
 				dedup := serr == nil
+				// claimedAt is the lower bound on LastModified this upload can
+				// prove for the live copy, or zero when it proves none young.
+				var claimedAt time.Time
+				if dedup {
+					claimedAt = oi.LastModified
+				}
 				// A dedup hit is a REFERENCE, and until now it left no trace S3
 				// could see. The control-plane sweep classifies a chunk as orphaned
 				// from a LIST plus a 48 h LastModified cutoff, and a HEAD does not
@@ -400,10 +435,17 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 				// reclaimed, with the reference recorded nowhere the sweep looks.
 				// See TrashChunkKeyPrefix for what that cost in prod. Touching the
 				// object is how the reference becomes visible.
-				if dedup && time.Since(oi.LastModified) > dedupRefreshMaxAge {
+				if dedup && casNow().Sub(oi.LastModified) > dedupRefreshMaxAge {
+					claimedAt = time.Time{}
 					switch rerr := refreshChunkMTime(ctx, mc, bucket, key); {
 					case rerr == nil:
 						refreshed.Add(1)
+						// Deliberately NOT a knownChunks entry. A refresh is the one
+						// claim made on a chunk the sweep may already have classified,
+						// so it is the one that can land inside the sweep's
+						// stat-to-batched-DELETE window and be deleted anyway. The next
+						// upload HEADs it instead: a hit reads the young LastModified
+						// this refresh left and records THAT; a miss re-PUTs.
 					case isNoSuchKey(rerr):
 						// The object went away between the HEAD and the copy: the
 						// sweep moved it in exactly the window this whole branch
@@ -412,6 +454,11 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 						// under chunks/. This is the self-heal the old comment
 						// claimed already happened by accident.
 						dedup = false
+					case ctx.Err() != nil:
+						// The upload was abandoned mid-refresh; the chunk is not
+						// suspect, and a read-back would fail for the same reason.
+						firstErr.CompareAndSwap(nil, fmt.Errorf("cas.upload abandoned: %w", ctx.Err()))
+						return
 					default:
 						// Anything else — throttle, 5xx, timeout — USUALLY leaves the
 						// chunk where it was, and the dedup skip stays correct
@@ -433,6 +480,9 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 					}
 				}
 				if dedup {
+					if kidOK && !claimedAt.IsZero() && casNow().Sub(claimedAt) < knownChunkMaxAge {
+						knownChunks.record(kid, claimedAt)
+					}
 					// NOT offered to L2. A successful HEAD proves the immutable SHA
 					// is already authoritative in S3, which means some earlier upload
 					// created it and pushed it to L2 on the branch below. Re-offering
@@ -478,12 +528,16 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			// the envelope. See cas/codec.go for the wire format and
 			// rollout invariants.
 			body := encodedBody()
+			putStart := casNow()
 			// Retry transient scw stalls — one slow chunk PUT must not fail the
 			// whole snapshot upload (which would force cross-host migrate onto
 			// the rsync fallback). 60s per try, 3 tries.
 			if perr := putWithRetry(ctx, s3, bucket, key, body, "application/octet-stream", 60*time.Second, 3); perr != nil {
 				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d (%s) PUT: %w", idx, sha, perr))
 				return
+			}
+			if kidOK {
+				knownChunks.record(kid, putStart)
 			}
 			uploaded.Add(1)
 			bytesUploaded.Add(int64(len(body)))
@@ -525,8 +579,8 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] uploaded id=%s chunks=%d new=%d dup_skipped=%d holes=%d refreshed=%d refresh_errs=%d refresh_reuploads=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
-		templateID, chunkCount, uploaded.Load(), dupSkipped, holeChunks, refreshed.Load(), refreshErrs.Load(), reuploaded.Load(), bytesUploaded.Load(),
+	log.Printf("[cas] uploaded id=%s chunks=%d new=%d dup_skipped=%d holes=%d heads=%d known_skipped=%d refreshed=%d refresh_errs=%d refresh_reuploads=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
+		templateID, chunkCount, uploaded.Load(), dupSkipped, holeChunks, heads.Load(), knownSkips.Load(), refreshed.Load(), refreshErrs.Load(), reuploaded.Load(), bytesUploaded.Load(),
 		producerFills.Load(), producerFillErrors.Load(), dur, mkey)
 	return manifest, nil
 }
@@ -706,6 +760,102 @@ var primeLocal = primeLocalCache
 // long after the upload's real work, and one a cancelled upload had to wait out.
 var primeSlots = make(chan struct{}, 8)
 
+// casHedges bounds the straggler twins in flight across the host. A twin
+// does not take a hostInflight slot: a stop snapshot keeps all of them busy,
+// and a straggler holds its slot without moving bytes.
+var casHedges = make(chan struct{}, max(2, defaultParallelism/8))
+
+// hedgeRetry is how soon a straggler refused a twin asks again; maxTwins is
+// the most twins one attempt sends.
+const (
+	hedgeRetry = 100 * time.Millisecond
+	maxTwins   = 2
+)
+
+// putTail learns this host's PUT latency and rations twins; a variable so
+// tests can give each case its own.
+var putTail = pts3.DefaultPutTail
+
+// putAttempt is one attempt of putWithRetry, holding a hostInflight slot it
+// gives back. About one PUT in 500 to Scaleway gets no response for 26-30 s
+// (measured 2026-11-01), so a snapshot of 1000+ chunks nearly always waited
+// on one for its whole length. A request still running past
+// putTail.HedgeAfter gets one twin, within the tracker's budget; the first
+// to succeed wins, and the other is cancelled. A chunk key names its bytes,
+// so both write the same object.
+//
+// The loser can still be reading body when putAttempt returns: callers must
+// never write to body afterwards (ChunkAndUpload hands over a fresh buffer
+// per chunk and per manifest, and keeps it read-only).
+func putAttempt(ctx context.Context, s3 S3Uploader, bucket, key string, body []byte, contentType string, perTry time.Duration) error {
+	actx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch := make(chan error, 1+maxTwins)
+	send := func(release func()) {
+		pctx, pcancel := context.WithTimeout(actx, perTry)
+		start := time.Now()
+		_, err := s3.Mc().PutObject(pctx, bucket, key,
+			bytes.NewReader(body), int64(len(body)),
+			minio.PutObjectOptions{ContentType: contentType})
+		pcancel()
+		if err == nil {
+			putTail.Observe(len(body), time.Since(start))
+		}
+		release() // before the result, so a failed attempt has given back every slot
+		ch <- err
+	}
+	putTail.Started()
+	go send(func() { <-hostInflight })
+	after := putTail.HedgeAfter(len(body))
+	timer := time.NewTimer(after)
+	defer timer.Stop()
+	pending, sent := 1, 1
+	var last error
+	for {
+		select {
+		case <-timer.C:
+			// Stalls come in bursts, and a twin sent into one can stall too:
+			// a twin still running after another HedgeAfter gets one more.
+			if pending == sent && sent <= maxTwins {
+				if startCASHedge() {
+					pending++
+					sent++
+					go send(func() { <-casHedges })
+					timer.Reset(after)
+				} else {
+					// A burst can spend the budget; it refills as other
+					// PUTs start, so ask again shortly.
+					timer.Reset(hedgeRetry)
+				}
+			}
+		case err := <-ch:
+			pending--
+			if err == nil {
+				return nil
+			}
+			last = err
+			if pending == 0 {
+				return last
+			}
+		}
+	}
+}
+
+// startCASHedge admits one straggler twin: a casHedges slot without waiting,
+// and one twin from putTail's budget.
+func startCASHedge() bool {
+	select {
+	case casHedges <- struct{}{}:
+	default:
+		return false
+	}
+	if !putTail.Spend() {
+		<-casHedges
+		return false
+	}
+	return true
+}
+
 func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body []byte, contentType string, perTry time.Duration, tries int) error {
 	var last error
 	for a := 0; a < tries; a++ {
@@ -727,14 +877,26 @@ func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body [
 			}
 			return ctx.Err()
 		}
-		pctx, cancel := context.WithTimeout(ctx, perTry)
-		_, err := s3.Mc().PutObject(pctx, bucket, key,
-			bytes.NewReader(body), int64(len(body)),
-			minio.PutObjectOptions{ContentType: contentType})
-		cancel()
-		<-hostInflight
+		// When both select arms were ready the slot may have won: do not start
+		// a request for an upload that has already been abandoned.
+		err := ctx.Err()
+		if err == nil {
+			err = putAttempt(ctx, s3, bucket, key, body, contentType, perTry)
+		} else {
+			<-hostInflight
+		}
 		if err == nil {
 			return nil
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			// The CALLER abandoned the upload (a newer stop superseded this
+			// stop-snapshot push, pause.go supersedeInFlightSnapUpload), and the
+			// request was torn down with it. Nothing failed: no log line, no retry.
+			// Prod logged ~450 of these in 48 h as "attempt 1/3 failed: context
+			// canceled", indistinguishable from S3 refusing the PUT. A per-attempt
+			// timeout is still a failure — pctx expired, ctx did not — and is
+			// logged and retried below.
+			return ctx.Err()
 		}
 		last = err
 		log.Printf("[cas] PUT %s attempt %d/%d failed: %v", key, a+1, tries, err)

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
-import { _resetStartAdmissionForTests, admitResidentStart, type AdmissionDeps, type HostStartLoad } from './startAdmission';
+import { _resetStartAdmissionForTests, admitResidentStart, defaultAdmissionDeps, type AdmissionDeps, type HostStartLoad } from './startAdmission';
 
 // A fake host: a clock the test advances, a set of in-flight starts the test
 // controls, and a measured CPU it can flip. The queue's waiters are passed to
@@ -66,6 +66,43 @@ describe('resident-start admission', () => {
       expect(r.retryAfterS).toBeGreaterThan(0);
     }
   });
+
+  for (const step of [-1000, 1000]) {
+    test(`wall-clock correction ${step} ms neither extends admission nor expires it early`, async () => {
+      const h = fakeHost({ cpu: 98, slotsSaturated: 1 });
+      h.inflight.set('busy', 'other-org');
+      const wallNow = Date.now;
+      let shifted = false;
+      const release = step > 0 ? setTimeout(() => h.inflight.delete('busy'), 25) : undefined;
+      const began = performance.now();
+      try {
+        const result = await admitResidentStart(
+          { hostId: 'h1', orgId: 'o1', sandboxId: 's1', waitMs: 150 },
+          {
+            ...h.deps,
+            now: defaultAdmissionDeps.now,
+            sleep: defaultAdmissionDeps.sleep,
+            load: async (hostId, exclude) => {
+              const snapshot = await h.deps.load(hostId, exclude);
+              if (!shifted) {
+                shifted = true;
+                Date.now = () => wallNow() + step;
+              }
+              return snapshot;
+            },
+          },
+        );
+        expect(result.admitted).toBe(step > 0);
+        if (step < 0) {
+          expect(result).toMatchObject({ reason: 'start_queue_timeout', retryAfterS: 5 });
+          expect(performance.now() - began).toBeLessThan(800);
+        }
+      } finally {
+        Date.now = wallNow;
+        clearTimeout(release);
+      }
+    });
+  }
 
   test('bounded queue: past max waiters a start is refused at once', async () => {
     const h = fakeHost({ cpu: 98, slotsSaturated: 1, maxQueue: 2 });

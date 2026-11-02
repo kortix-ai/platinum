@@ -177,3 +177,101 @@ test('setup-vsock-rpc.sh regenerates the :18048 cert when its SAN lacks a wanted
     rmSync(T, { recursive: true, force: true });
   }
 });
+
+test('setup-vsock-rpc.sh persists only its own block on top of the base ruleset, never a ruleset dump', () => {
+  const T = mkdtempSync(join(tmpdir(), 'vsock-nft-'));
+  try {
+    const bin = join(T, 'bin'); mkdirSync(bin);
+    const stub = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
+    stub('id', 'echo 0');
+    // The live ruleset holds an iptables-nft rule, as on a host running Tailscale or
+    // Docker; a dump of it would not load at boot. The input chain is printed in
+    // pieces with lines after each match: under pipefail a `grep -q` that exits on the
+    // match SIGPIPEs the writer and fails the pipeline (roll 4, try 1).
+    const calls = join(T, 'nft.calls');
+    stub('nft', [
+      `echo "$*" >> '${calls}'`,
+      'case "$*" in',
+      '  "list ruleset") echo \'table ip nat { chain POSTROUTING { xt target "MASQUERADE" } }\' ;;',
+      '  *"list chain inet platinum_filter input"*) echo "tcp dport 18048 jump vsock_rpc # handle 12"; sleep 0.05; echo "ct state new drop # handle 9"; sleep 0.05; echo "}" ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'));
+    stub('curl', 'exit 7');
+    const conf = join(T, 'nftables.conf');
+    const base = readFileSync(join(REPO, 'infra', 'scripts', 'nftables-base.nft'), 'utf8');
+    const run = (cp: string) => {
+      const r = Bun.spawnSync(['bash', join(REPO, 'infra', 'scripts', 'setup-vsock-rpc.sh')], {
+        env: { PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, PT_VSOCK_RPC_TOKEN: 't', PT_CP_IP: cp,
+          PT_VSOCK_TLS_DIR: join(T, 'tls'), PT_NFTABLES_CONF: conf, PUBLIC_IP: '203.0.113.5' },
+      });
+      expect(r.exitCode, r.stdout.toString() + r.stderr.toString()).toBe(0);
+      return readFileSync(conf, 'utf8');
+    };
+    const count = (s: string, needle: string) => s.split(needle).length - 1;
+    const check = (out: string, cp: string) => {
+      expect(out.startsWith('#!/usr/sbin/nft -f\n# BEGIN pt-vsock-rpc')).toBe(true);
+      expect(out).not.toMatch(/^\s*flush ruleset/m);
+      expect(out).not.toContain('xt target');
+      expect(count(out, '# BEGIN pt-vsock-rpc')).toBe(1);
+      expect(count(out, 'jump vsock_rpc')).toBe(1);
+      expect(out).toContain(`ip saddr ${cp} accept`);
+      // The jump is declared before the base input chain's default-deny.
+      expect(out.indexOf('jump vsock_rpc')).toBeLessThan(out.indexOf('ct state new drop'));
+      // The base ruleset follows the block unchanged.
+      expect(out.endsWith(base.replace(/^#!.*\n/, ''))).toBe(true);
+    };
+
+    writeFileSync(conf, base);
+    check(run('198.51.100.1'), '198.51.100.1');
+    // A re-run with a new control-plane address rewrites the block in place.
+    const again = run('198.51.100.2');
+    check(again, '198.51.100.2');
+    expect(again).not.toContain('198.51.100.1');
+    // The live chain already jumps, so no second jump goes in.
+    expect(readFileSync(calls, 'utf8')).not.toMatch(/rule inet platinum_filter input/);
+
+    // A file an older version wrote (`flush ruleset` + the whole live ruleset) is
+    // replaced by the base ruleset.
+    writeFileSync(conf, '#!/usr/sbin/nft -f\nflush ruleset\ntable ip nat {\n  chain POSTROUTING {\n    xt target "MASQUERADE"\n  }\n}\ntable inet platinum_filter {\n  chain vsock_rpc {\n    drop\n  }\n}\n');
+    check(run('198.51.100.3'), '198.51.100.3');
+
+    // After a reboot on such a file nftables.service failed, so the live input chain
+    // lacks the base default-deny. The dump's own default-deny still brings the base
+    // ruleset back, not the block alone.
+    stub('nft', [
+      'case "$*" in',
+      '  *"list chain inet platinum_filter input"*) echo "tcp dport 18048 jump vsock_rpc # handle 3" ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'));
+    writeFileSync(conf, '#!/usr/sbin/nft -f\nflush ruleset\ntable ip nat {\n  chain POSTROUTING {\n    xt target "MASQUERADE"\n  }\n}\ntable inet platinum_filter {\n  chain input {\n    ct state new drop\n  }\n  chain vsock_rpc {\n    drop\n  }\n}\n');
+    check(run('198.51.100.5'), '198.51.100.5');
+
+    // The distro default file's `flush ruleset` is disabled, not left to wipe the block.
+    writeFileSync(conf, '#!/usr/sbin/nft -f\n\nflush ruleset\n\ntable inet filter {\n}\n');
+    const distro = run('198.51.100.4');
+    expect(distro).not.toMatch(/^\s*flush ruleset/m);
+    expect(distro).toContain('table inet filter');
+  } finally {
+    rmSync(T, { recursive: true, force: true });
+  }
+});
+
+test('01-bootstrap.sh installs the shared base ruleset instead of an inline copy', () => {
+  expect(BOOTSTRAP).toContain('install -m 0600 "$(dirname "$0")/scripts/nftables-base.nft" /etc/nftables.conf');
+  expect(BOOTSTRAP).not.toContain("cat > /etc/nftables.conf");
+});
+
+test('no host script persists `flush ruleset` or a dump of the live ruleset', () => {
+  const { readdirSync, statSync } = require('node:fs') as typeof import('node:fs');
+  for (const dir of [join(REPO, 'infra'), join(REPO, 'infra', 'scripts')]) {
+    for (const f of readdirSync(dir)) {
+      const file = join(dir, f);
+      if (!statSync(file).isFile() || !/\.(sh|nft)$/.test(f)) continue;
+      const src = readFileSync(file, 'utf8').split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+      expect(src, f).not.toMatch(/nft list ruleset[^\n]*>|printf[^\n]*flush ruleset/);
+      expect(src, f).not.toMatch(/^\s*flush ruleset/m);
+    }
+  }
+});
