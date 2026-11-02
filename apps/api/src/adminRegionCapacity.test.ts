@@ -69,3 +69,15 @@ test('malformed success responses cannot silently erase US or poison fleet total
     expect(() => pickRegionalCapacity(body)).toThrow('invalid regional capacity');
   }
 });
+
+
+test('provisioning totals include every responding region and remain unknown for an old peer', () => {
+  const local = capacity({ stats: { provisioning: 2, running: 30 } });
+  const peer = capacity({ stats: { provisioning: 3, starting: 1 }, hosts: [] });
+  expect(mergeRegionalCapacity(local, [{ region: 'us-east', ok: true, rows: pickRegionalCapacity(peer) }], 'eu-west').stats)
+    .toEqual({ provisioning: 5, running: 30, starting: 1 });
+  delete peer.stats;
+  expect(mergeRegionalCapacity(local, [{ region: 'us-east', ok: true, rows: pickRegionalCapacity(peer) }], 'eu-west').stats)
+    .toBeUndefined();
+  expect(() => pickRegionalCapacity(capacity({ stats: { provisioning: -1 } }))).toThrow('invalid regional capacity');
+});

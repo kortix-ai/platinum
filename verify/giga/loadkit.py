@@ -219,18 +219,22 @@ class ClosedLoop:
 
 # ----------------------------------------------------------------------------- stats
 
-def pct(values, p):
-    if not values:
+def _sorted_pct(s, p):
+    if not s:
         return None
-    s = sorted(values)
     k = (len(s) - 1) * p / 100.0
     lo, hi = math.floor(k), math.ceil(k)
     v = s[lo] if lo == hi else s[lo] + (s[hi] - s[lo]) * (k - lo)
     return round(v, 1)
 
 
+def pct(values, p):
+    return _sorted_pct(sorted(values), p) if values else None
+
+
 def dist(values):
-    return {"n": len(values), "p50": pct(values, 50), "p90": pct(values, 90), "p99": pct(values, 99),
+    s = sorted(values)
+    return {"n": len(values), "p50": _sorted_pct(s, 50), "p90": _sorted_pct(s, 90), "p99": _sorted_pct(s, 99),
             "max": round(max(values), 1) if values else None}
 
 
@@ -463,9 +467,9 @@ class Telemetry:
       host  (every host of the target: meta.hosts_ssh, else the one host; samples carry h=<ip>)
             CPU busy %, memory available / swap, loadavg, disk read/write MB/s and IO busy %
             (all physical disks; busy = the busiest one), data-disk used bytes        (needs host access)
-      cp    API process CPU %, RSS MB, open FDs, and /health latency as the event-loop lag
-            proxy (the CP answers /health from the loop with no DB work)  (runner on the CP box,
-            or over meta.cp_ssh + meta.cp_unit when the CP is its own box, like the load lane's)
+      cp    API process CPU %, RSS MB, open FDs, and /health HTTP round-trip latency
+            (includes network, request handling and a cached or live DB probe; not event-loop delay)
+            (runner on the CP box, or over meta.cp_ssh + meta.cp_unit for a separate CP)
       db    connections active / total (local postgres of the bench CP), every 5th sample
 
     with Telemetry(ctx, "/var/lib/giga/load/<run>/<scenario>.jsonl") as tm:

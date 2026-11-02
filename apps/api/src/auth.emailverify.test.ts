@@ -140,6 +140,10 @@ describe('emailVerification config', () => {
     expect(ev.autoSignInAfterVerification).toBe(false);
   });
 
+  test('sendOnSignUp is true: the link goes out with the sign-up, not only from the Billing button', () => {
+    expect(ev.sendOnSignUp).toBe(true);
+  });
+
   test('requireEmailVerification stays false: sign-in must not become gated', () => {
     expect((auth.options as any).emailAndPassword.requireEmailVerification).toBe(false);
   });

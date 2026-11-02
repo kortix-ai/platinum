@@ -2,7 +2,7 @@
 // trustworthy: it must go yellow/red when actually broken, at the right
 // thresholds. Pure functions, no DB. Run: `bun test src/status.test.ts`.
 import { test, expect } from 'bun:test';
-import { capacityStatus, provisioningStatus, overall, buildPerformance, bucketLabel, fmtSecs, renderStatusHtml, type Level } from './status';
+import { capacityStatus, provisioningStatus, overall, buildPerformance, bucketLabel, fmtSecs, fmtRatio, renderStatusHtml, type Level } from './status';
 
 test('capacityStatus: 0 reachable → major outage', () => {
   expect(capacityStatus(2, 0, 0).status).toBe('major_outage');
@@ -65,7 +65,7 @@ test('buildPerformance: the bucket-less row is the 7-day median, series sorted, 
 test('buildPerformance: a metric with no samples is null/empty, never 0', () => {
   const resume = buildPerformance([], 0).metrics.find((m) => m.key === 'resume')!;
   expect([resume.median_s, resume.series]).toEqual([null, []]);
-  expect(buildPerformance([], 0).metrics.map((m) => m.key)).toEqual(['create', 'resume', 'stop']);
+  expect(buildPerformance([], 0).metrics.map((m) => m.key)).toEqual(['create', 'create_volume', 'resume', 'resume_volume', 'stop']);
 });
 
 test('bucketLabel: date and the 3 h span in UTC, wrapping midnight', () => {
@@ -114,4 +114,22 @@ test('renderStatusHtml: footer is one line; no performance → no section', () =
   expect(html).not.toContain('Performance · last 7 days');
   expect(html).toContain('All systems operational');
   expect(html).toMatch(/<footer>Updated <code>now<\/code> · <code>\/status.json<\/code><\/footer>/);
+});
+
+test('fmtRatio: any value is shown, small ones with two decimals', () => {
+  expect(fmtRatio(null)).toBe('—');
+  expect(fmtRatio(0.39)).toBe('0.39×');
+  expect(fmtRatio(3.63)).toBe('3.6×');
+  expect(fmtRatio(20.9)).toBe('20.9×');
+});
+
+test('renderStatusHtml: volumes section shows create, fork and the dedup ratio; none → no section', () => {
+  const metric = (key: string, name: string, median_s: number | null) => ({ key, name, median_s, series: [] });
+  const volumes = { from: iso(100), bucket_hours: 3, metrics: [metric('create', 'Create', 0.21), metric('fork', 'Fork', null)], dedup_ratio: 0.39 };
+  const html = renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance: null, volumes });
+  expect(html).toContain('Volumes · last 7 days');
+  expect(html).toContain('<b>210ms</b><small> median</small>');
+  expect(html).toContain('<b>—</b><small> median</small>');
+  expect(html).toContain('<span class=n>Dedup ratio</span><span class=u><b>0.39×</b><small> files ÷ stored, now</small>');
+  expect(renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance: null, volumes: null })).not.toContain('Volumes');
 });

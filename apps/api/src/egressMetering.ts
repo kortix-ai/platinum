@@ -43,6 +43,8 @@ const NetUsageRecord = z.object({
   sandboxId: z.string().min(1).max(128),
   epoch: z.string().min(1).max(64),
   egressBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  // Residential proxy bytes, on the host's residential epoch only (upstream.go).
+  residentialBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).default(0),
   final: z.boolean().optional(),
 });
 
@@ -67,7 +69,7 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
     if (!p.success) { skipped++; continue; }
     const k = `${p.data.sandboxId}\u0000${p.data.epoch}`;
     const prev = byKey.get(k);
-    if (!prev || p.data.egressBytes > prev.egressBytes) byKey.set(k, p.data);
+    if (!prev || p.data.egressBytes + p.data.residentialBytes > prev.egressBytes + prev.residentialBytes) byKey.set(k, p.data);
   }
   if (!byKey.size) return { acked: [], skipped };
   // Sorted, so two overlapping reports lock cursor rows in the same order.
@@ -121,22 +123,23 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
       for (const i of ins) opened.add(`${i.sandbox_id}\u0000${i.epoch}`);
     }
     const cursors = await tx.execute(sql`
-      SELECT c.sandbox_id, c.epoch, c.host_id, c.last_bytes,
+      SELECT c.sandbox_id, c.epoch, c.host_id, c.last_bytes, c.residential_last_bytes,
              EXTRACT(EPOCH FROM now() - c.updated_at)::float8 AS idle_secs
         FROM sandbox_egress_cursor c
         JOIN jsonb_to_recordset(${knownJson}::jsonb) AS r(sandbox_id text, epoch text)
           ON r.sandbox_id = c.sandbox_id AND r.epoch = c.epoch
        ORDER BY c.sandbox_id, c.epoch
        FOR UPDATE OF c`) as any[];
-    const cur = new Map<string, { host: string; last: number; idleSecs: number }>(cursors.map((c: any) =>
-      [`${c.sandbox_id}\u0000${c.epoch}`, { host: String(c.host_id), last: Number(c.last_bytes), idleSecs: Number(c.idle_secs) }]));
+    const cur = new Map<string, { host: string; last: number; lastResi: number; idleSecs: number }>(cursors.map((c: any) =>
+      [`${c.sandbox_id}\u0000${c.epoch}`, { host: String(c.host_id), last: Number(c.last_bytes),
+        lastResi: Number(c.residential_last_bytes), idleSecs: Number(c.idle_secs) }]));
 
     // billing.mode 'disabled' records nothing: the cursor still moves (so the
     // bytes sent while metering was off are never billed once it is back on),
     // but no increase reaches the hourly rows the settlement bills from.
     const recording = !configLoaded() || billingSinks().metering;
-    const moves: Array<{ sandbox_id: string; epoch: string; bytes: number }> = [];
-    const adds = new Map<string, number>();
+    const moves: Array<{ sandbox_id: string; epoch: string; bytes: number; resi: number }> = [];
+    const adds = new Map<string, { egress: number; resi: number }>();
     for (const r of known) {
       const key = `${r.sandboxId}\u0000${r.epoch}`;
       const c = cur.get(key);
@@ -161,27 +164,36 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
           + `past the ${EGRESS_MAX_BYTES_PER_SEC * 8 / 1e9} Gbit/s ceiling; ${delta - ceiling} bytes dropped`);
         delta = ceiling;
       }
+      // Same rules for the residential counter: never backwards, never past the ceiling.
+      const resiDelta = Math.min(Math.max(0, r.residentialBytes - c.lastResi), ceiling);
       // Every reported cursor is touched, idle or not: pruning keys on
       // updated_at, and a pruned cursor of a live epoch would bill its whole
       // counter again on the next report.
-      moves.push({ sandbox_id: r.sandboxId, epoch: r.epoch, bytes: Math.max(c.last, r.egressBytes) });
-      if (delta > 0 && recording) adds.set(r.sandboxId, (adds.get(r.sandboxId) ?? 0) + delta);
+      moves.push({ sandbox_id: r.sandboxId, epoch: r.epoch, bytes: Math.max(c.last, r.egressBytes),
+        resi: Math.max(c.lastResi, r.residentialBytes) });
+      if ((delta > 0 || resiDelta > 0) && recording) {
+        const a = adds.get(r.sandboxId) ?? { egress: 0, resi: 0 };
+        adds.set(r.sandboxId, { egress: a.egress + Math.max(0, delta), resi: a.resi + resiDelta });
+      }
     }
     if (moves.length) {
       await tx.execute(sql`
-        UPDATE sandbox_egress_cursor c SET last_bytes = r.bytes, updated_at = now()
-          FROM jsonb_to_recordset(${JSON.stringify(moves)}::jsonb) AS r(sandbox_id text, epoch text, bytes bigint)
+        UPDATE sandbox_egress_cursor c SET last_bytes = r.bytes, residential_last_bytes = r.resi, updated_at = now()
+          FROM jsonb_to_recordset(${JSON.stringify(moves)}::jsonb) AS r(sandbox_id text, epoch text, bytes bigint, resi bigint)
          WHERE c.sandbox_id = r.sandbox_id AND c.epoch = r.epoch AND c.host_id = ${hostId}`);
     }
     if (adds.size) {
-      const rows = [...adds].map(([sbx, bytes]) => ({ sandbox_id: sbx, org_id: owner.get(sbx)!.org, user_id: owner.get(sbx)!.user, bytes }));
+      const rows = [...adds].map(([sbx, a]) => ({ sandbox_id: sbx, org_id: owner.get(sbx)!.org, user_id: owner.get(sbx)!.user,
+        bytes: a.egress, resi: a.resi }));
       await tx.execute(sql`
-        INSERT INTO sandbox_egress_hourly (sandbox_id, hour, org_id, user_id, bytes)
-        SELECT sandbox_id, date_trunc('hour', now()), org_id, user_id, bytes
-          FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS r(sandbox_id text, org_id text, user_id text, bytes bigint)
+        INSERT INTO sandbox_egress_hourly (sandbox_id, hour, org_id, user_id, bytes, residential_bytes)
+        SELECT sandbox_id, date_trunc('hour', now()), org_id, user_id, bytes, resi
+          FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS r(sandbox_id text, org_id text, user_id text, bytes bigint, resi bigint)
          ORDER BY sandbox_id
         ON CONFLICT (sandbox_id, hour) DO UPDATE
-          SET bytes = sandbox_egress_hourly.bytes + EXCLUDED.bytes, updated_at = now()`);
+          SET bytes = sandbox_egress_hourly.bytes + EXCLUDED.bytes,
+              residential_bytes = sandbox_egress_hourly.residential_bytes + EXCLUDED.residential_bytes,
+              updated_at = now()`);
     }
   });
   return { acked, skipped };
@@ -191,26 +203,37 @@ type Tx = { execute: (q: any) => Promise<any> };
 
 /** Settle one hourly row inside the caller's transaction. Returns the outbox keys to ship after commit. */
 async function settleEgressRowTx(tx: Tx, sandboxId: string, hourIso: string,
-  ctx: { enforced: (orgId: string) => boolean; accumulators: boolean; price: number }): Promise<string[]> {
+  ctx: { enforced: (orgId: string) => boolean; accumulators: boolean; price: number; resiPrice: number }): Promise<string[]> {
   const rows = await tx.execute(sql`
-    SELECT org_id, user_id, bytes, settled_bytes FROM sandbox_egress_hourly
+    SELECT org_id, user_id, bytes, settled_bytes, residential_bytes, residential_settled_bytes FROM sandbox_egress_hourly
      WHERE sandbox_id = ${sandboxId} AND hour = ${hourIso}::timestamptz
      FOR UPDATE`) as any[];
   const r = rows[0];
   if (!r) return [];
   const from = Number(r.settled_bytes), to = Number(r.bytes);
-  if (!(to > from)) return [];
+  const rFrom = Number(r.residential_settled_bytes), rTo = Number(r.residential_bytes);
+  if (!(to > from) && !(rTo > rFrom)) return [];
   await tx.execute(sql`
-    UPDATE sandbox_egress_hourly SET settled_bytes = ${to}
+    UPDATE sandbox_egress_hourly SET settled_bytes = ${to}, residential_settled_bytes = ${rTo}
      WHERE sandbox_id = ${sandboxId} AND hour = ${hourIso}::timestamptz`);
-  return recordCharge(tx, {
-    key: `egress:${sandboxId}:${hourIso}:${from}:${to}`,
-    meter: 'egress', kind: 'egress',
-    orgId: r.org_id, userId: r.user_id ?? null, sandboxId,
-    eventType: 'sandbox.egress', sizeClass: 'egress_bytes',
-    quantity: to - from, unitPriceMicros: ctx.price, ts: new Date(),
-    metadata: { hour: hourIso },
-  }, { enforced: ctx.enforced(r.org_id), accumulators: ctx.accumulators });
+  const opts = { enforced: ctx.enforced(r.org_id), accumulators: ctx.accumulators };
+  const owner = { orgId: r.org_id, userId: r.user_id ?? null, sandboxId, ts: new Date(), metadata: { hour: hourIso } };
+  const keys: string[] = [];
+  if (to > from) {
+    keys.push(...await recordCharge(tx, {
+      ...owner, key: `egress:${sandboxId}:${hourIso}:${from}:${to}`,
+      meter: 'egress', kind: 'egress', eventType: 'sandbox.egress', sizeClass: 'egress_bytes',
+      quantity: to - from, unitPriceMicros: ctx.price,
+    }, opts));
+  }
+  if (rTo > rFrom) {
+    keys.push(...await recordCharge(tx, {
+      ...owner, key: `residential:${sandboxId}:${hourIso}:${rFrom}:${rTo}`,
+      meter: 'residential_proxy', kind: 'residential_proxy', eventType: 'sandbox.residential_proxy', sizeClass: 'residential_bytes',
+      quantity: rTo - rFrom, unitPriceMicros: ctx.resiPrice,
+    }, opts));
+  }
+  return keys;
 }
 
 /** Leader sweep: settle every hourly row with unsettled bytes, oldest hour first. */
@@ -223,12 +246,12 @@ export async function sampleEgressBilling(opts: { limit?: number } = {}): Promis
   const due = await db.execute(sql`
     SELECT sandbox_id, to_char(hour AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS hour, org_id
       FROM sandbox_egress_hourly
-     WHERE bytes > settled_bytes
+     WHERE bytes > settled_bytes OR residential_bytes > residential_settled_bytes
      ORDER BY hour
      LIMIT ${limit}`) as unknown as Array<{ sandbox_id: string; hour: string; org_id: string }>;
   if (!due.length) return out;
   const ctx = { enforced: await debitScope(due.map((d) => d.org_id), 'egress-billing'), accumulators: sinks.accumulators,
-                price: meterPrice(K.EGRESS_PRICE) };
+                price: meterPrice(K.EGRESS_PRICE), resiPrice: meterPrice(K.RESIDENTIAL_PRICE) };
   for (const d of due) {
     try {
       const keys = await db.transaction((tx) => settleEgressRowTx(tx, d.sandbox_id, d.hour, ctx));

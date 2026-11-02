@@ -514,9 +514,9 @@ const freshControls=()=>({inventory:'all',query:'',family:'all',status:'all',sur
    {...common,title:'Refusals / errors',unit:'requests/s',agg:'max',
     cap:'Final load-source logical-call outcomes per second; not earlier retry attempts or failed user tasks. '+shownRefused.length+' of '+refused.length+' recorded refusal-code series plus failed calls.',
     series:[...shownRefused.map((code,index)=>({name:'refused ('+code+')',color:'#d6ab67',dash:index>0,pts:pts(point=>point.load?.shed_s?.[code])})),{name:'failed',color:'#e1747d',pts:pts(point=>point.load?.err_s)}]},
-   {...common,title:'CP loop delay',unit:'ms',agg:'max',
-    cap:'Recorded control-plane scheduling-delay probe; not end-to-end request latency, host pressure or a correctness verdict.',
-    series:[{name:'delay',color:palette[1],pts:pts(point=>point.cp?.loop_lag_ms)}]}
+   {...common,title:'CP health round-trip',unit:'ms',agg:'max',
+    cap:'GET /health includes network, API and cached-or-live DB probe time; not event-loop delay.',
+    series:[{name:'health',color:palette[1],pts:pts(point=>point.cp?.health_ms)}]}
   ];
   if(points.some(point=>numeric(point.cp?.rss_mb)))charts.push({...common,title:'CP RSS',unit:'MB',
    cap:'Recorded control-plane process RSS samples; not host memory utilization or proof of a bottleneck.',

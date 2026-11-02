@@ -102,6 +102,7 @@ mock.module('../billingGate', () => ({
   creditGateBlockReason: async () => null,
   creditGateBlocked: async () => false,
   billingEnforcedFor: async () => false,
+  orgIsPostpaid: async () => false,
 }));
 
 let emitCreateCalls = 0;

@@ -47,7 +47,7 @@ func (s *memStore) Has(_ context.Context, org, sha string) (bool, error) {
 	return ok, nil
 }
 
-func newTestMount(t *testing.T, size int64) *Mount {
+func newTestMount(t testing.TB, size int64) *Mount {
 	t.Helper()
 	dir := t.TempDir()
 	l1, err := NewL1(filepath.Join(dir, "l1"), 0)

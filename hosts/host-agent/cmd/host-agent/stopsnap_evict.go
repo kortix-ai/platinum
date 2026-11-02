@@ -47,6 +47,19 @@ package main
 // falls back to stopSnapLocalTTL by itself, oldest stop first, and at the 85%
 // line the pressure path drops anything pushed and older than 5 min.
 //
+// THE VOLUME CACHE YIELDS FIRST (2026-10-30): nothing else gave way between 75%
+// and 85%. The volume block cache (vold's L1, capped at ~20% of the disk)
+// yields only at the volume-cache line (~91%) and the chunk valve at 85%, so a
+// filling cache pushed the disk past 75% and the stop images paid for it. Prod
+// .122 crossed 75% at 04:00 UTC with 1,309 GiB of volume cache: from 06:00 13-14
+// of every ~15 resumes an hour fetched (2.7-4.2 s instead of ~0.8 s) while the
+// other hosts fetched 0-1. Trimming 475 GiB off the cache's LRU tail by hand
+// took the disk 80% -> 73% and the next sweep was back on the CP's lifetime. Now
+// the sweep does that itself before it falls back to the floor: it trims the
+// coldest volume blocks to stopSnapLineHysteresisPct under the line, never below
+// a quarter of the cache's own limit, and only when that is enough to get under
+// the line (a disk full of non-cache bytes keeps its volume cache).
+//
 // WHO DECIDES WHAT IS DROPPABLE: the control plane. Only it knows whether the
 // push for THIS stop landed (snap_refs_uploaded_at >= stopped_at) and whether
 // the refs are complete. The host asks, then re-checks locally that nothing
@@ -54,6 +67,7 @@ package main
 // and deletes stop-snap/ plus any staging clone. rootfs.ext4 is never touched.
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -142,10 +156,72 @@ func steadyStopSnapLifetimeFromCP() (bool, int) {
 	return ok && usedPct < stopSnapLongTTLMaxDiskPct, usedPct
 }
 
+// stopSnapLineHysteresisPct: how far under stopSnapLongTTLMaxDiskPct the
+// volume cache yields to, so the blocks it admits next do not put the disk
+// straight back on the line.
+const stopSnapLineHysteresisPct = 2
+
+// planVolumeYieldForStopSnaps returns how many bytes of volume block cache to
+// evict so the data disk drops under the stop-snapshot lifetime line: 0 when it
+// is already under, or when the cache, kept at a quarter of its limit, could
+// not get it there. At most evictPassMaxBytes per sweep; the next sweep goes on.
+func planVolumeYieldForStopSnaps(total, used, volBytes, volMax int64) int64 {
+	need := used - total*(stopSnapLongTTLMaxDiskPct-stopSnapLineHysteresisPct)/100
+	if need <= 0 {
+		return 0
+	}
+	spare := volBytes - volMax/4
+	if spare <= 0 || used-spare >= total*stopSnapLongTTLMaxDiskPct/100 {
+		return 0
+	}
+	take := need
+	if spare < take {
+		take = spare
+	}
+	if c := evictPassMaxBytes(total); c < take {
+		take = c
+	}
+	return take
+}
+
+// yieldVolumeCacheForStopSnaps evicts the volume block cache's LRU tail per
+// planVolumeYieldForStopSnaps and returns the bytes freed. A var so tests can
+// stand in for the daemon.
+var yieldVolumeCacheForStopSnaps = func() int64 {
+	c := volClient()
+	if c == nil {
+		return 0
+	}
+	total, used, ok := dataDiskBytes()
+	if !ok {
+		return 0
+	}
+	vol, volMax := volL1Bytes.Load(), volL1MaxBytes.Load()
+	take := planVolumeYieldForStopSnaps(total, used, vol, volMax)
+	if take <= 0 {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	freed, err := c.EvictL1(ctx, vol-take)
+	if err != nil {
+		log.Printf("[stopsnap-evict] volume block cache eviction: %v", err)
+		return 0
+	}
+	volL1Bytes.Add(-freed)
+	log.Printf("[stopsnap-evict] data disk at the %d%% stop-snapshot lifetime line: evicted %d MiB of volume block cache (planned %d MiB, cache now ~%d MiB of %d MiB)",
+		stopSnapLongTTLMaxDiskPct, freed>>20, take>>20, (vol-freed)>>20, volMax>>20)
+	return freed
+}
+
 // evictSteadyStateStopSnaps is one steady-state sweep: the CP's lifetime while
-// the disk has room, the stopSnapLocalTTL floor once it does not.
+// the disk has room, the stopSnapLocalTTL floor once it does not and the volume
+// cache cannot make that room.
 func evictSteadyStateStopSnaps() (int, int64) {
 	cpLifetime, usedPct := steadyStopSnapLifetimeFromCP()
+	if !cpLifetime && yieldVolumeCacheForStopSnaps() > 0 {
+		cpLifetime, usedPct = steadyStopSnapLifetimeFromCP()
+	}
 	reason := "steady-state"
 	if !cpLifetime {
 		reason = fmt.Sprintf("steady-state (data disk %d%% >= %d%%: %s floor)", usedPct, stopSnapLongTTLMaxDiskPct, stopSnapLocalTTL)

@@ -213,7 +213,7 @@ func TestStopOwnershipRevalidatedAfterUploadLock(t *testing.T) {
 	pauseAt := strings.Index(body, "func pauseAndSave(")
 	mutateAt := -1
 	if pauseAt >= 0 {
-		if i := strings.Index(body[pauseAt:], `os.RemoveAll(snapDir)`); i >= 0 {
+		if i := strings.Index(body[pauseAt:], `trashStopSnapDir(sandboxID, snapDir)`); i >= 0 {
 			mutateAt = pauseAt + i
 		}
 	}

@@ -192,14 +192,27 @@ class ResumeStorm(_Boxes):
         remote = self.remote_ok and self.k % 2 == 1
         self.k += 1
         since = lk.host_now(self.ctx) if remote else None
-        pmap(lambda b: self.st.stop_box(b[0], b[1]), boxes, par=len(boxes))
+        stopped = pmap(lambda b: self.st.stop_box(b[0], b[1]), boxes, par=len(boxes))
+        bad_stops = [{"sid": sid, "ok": False, "code": code, "error": f"stop {code}"}
+                     for sid, _, code, _ in stopped if code not in (200, 202)]
+        if bad_stops:
+            self.stats["generator_invalid"] = {"lifecycle_failed": {
+                "stops": [{"sid": sid, "ms": ms, "code": code, "t": t} for sid, ms, code, t in stopped],
+                "starts": []}}
+            self.add(tally(bad_stops))
+            raise Skip("INVALID: resume storm stop incomplete; no resume burst over unconfirmed guests")
         unpublished = 0
         if remote:
             # Evict only what reached S3. The stop API returns before the upload; evicting then
             # deleted each box's only snapshot and every remote round cold-booted them all.
             sids = [sid for _, sid in boxes]
-            done, _failed = self.st.published(self.ctx, sids, since, timeout=600)
-            unpublished = len(set(sids) - set(done))
+            done, failed = self.st.published(self.ctx, sids, since, timeout=600)
+            missing = set(sids) - set(done)
+            unpublished = len(missing)
+            if missing or failed:
+                self.stats["generator_invalid"] = {"publication_unproven": {
+                    "requested": sids, "published": sorted(done), "failed": sorted(failed)}}
+                raise Skip("INVALID: remote resume publication incomplete; no eviction or local substitute")
             self.st.evict(self.ctx, sids, proven=done)
         res = pmap(lambda b: self.st.start_box(b[0], b[1]), boxes, par=len(boxes))
         out = tally(res)

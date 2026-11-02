@@ -27,15 +27,38 @@
 // guest. The guard test (guestContract.test.ts) fails when the script's bytes
 // change and GUEST_CONTRACT_SCRIPT_SHA256 was not updated alongside: update the
 // digest, and bump the number unless the change cannot affect a guest.
-export const GUEST_CONTRACT = 1;
+//
+// 2 (2026-10-28, #2137): pt-init builds /tmp in the background and waits for it
+// just before invm-agent starts, so the /tmp mkfs no longer sits on the boot path.
+// 3 (2026-10-29): the rootfs keeps the file capabilities its image ships
+// (security.capability: ping's cap_net_raw, newuidmap/newgidmap's
+// cap_setuid/cap_setgid), so a non-root user can ping and map a user namespace.
+export const GUEST_CONTRACT = 3;
 
 /** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers.
  *  Digest-only bump 2026-10-23: the build chroot now gets a synthetic /dev
  *  instead of a bind of the host's (security hardening). That is entirely
  *  build-host-side — the final rootfs /dev is empty before and after, and the
  *  installed package set is unchanged — so nothing new lands in a guest and
- *  GUEST_CONTRACT does not move. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = 'b8abd2add10f67f0fc3e710578640a24618ec9cdb27b110adfc136650ed00a04';
+ *  GUEST_CONTRACT does not move.
+ *  Digest-only bump 2026-10-29: --userns (PT_BUILD_USERNS=1) runs that chroot in
+ *  a user and PID namespace through an idmapped bind. Off it is unchanged; on,
+ *  the built rootfs is identical in owner, group, mode and type for every entry
+ *  (measured on Dev against node:22, debian:12 and fedora:40), so
+ *  GUEST_CONTRACT does not move.
+ *  Digest-only bump 2026-10-29: --rootless (PT_BUILD_ROOTLESS=1) exports a
+ *  rootless `podman build`'s image from pt-builder's store. Off every podman
+ *  call is unchanged; on, the built rootfs is identical in owner, group, mode
+ *  and type for every entry (measured on Dev against alpine:3.20, debian:12,
+ *  ubuntu:24.04, node:22 and a multi-stage build), so GUEST_CONTRACT does not
+ *  move.
+ *  Digest-only bump 2026-10-31 (#2367): pt-init skips the .ko of a driver the
+ *  kernel already has and reads three files without forking, 16 ms per boot.
+ *  It does reach a guest, but it is a speed-up, not a fix, and with
+ *  templates.inline_guest_contract on a bump rebuilds every org's default
+ *  template. Named templates get it on their next build; default templates get
+ *  it with the next real GUEST_CONTRACT bump. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '4253d0bb2d62b772c90ccf0e9bd7cb8d21d674fe1dc2857d41bba437ace3bd1d';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

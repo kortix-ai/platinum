@@ -75,7 +75,7 @@ export function debugBody(body: unknown): string {
   }
   return JSON.stringify(redactTree(tree)).slice(0, 500);
 }
-const SAFE_CUSTOM_HEADERS = new Set(['idempotency-key']);
+const SAFE_CUSTOM_HEADERS = new Set(['idempotency-key', 'x-pt-operator']);
 
 function safeHeaders(input?: Record<string, string | undefined>): Record<string, string> {
   const out: Record<string, string> = {};

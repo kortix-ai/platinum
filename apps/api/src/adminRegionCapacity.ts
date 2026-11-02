@@ -5,6 +5,7 @@ export type RegionalCapacity = {
   now: string;
   sourceVersion: string;
   hostSourceVersions: string[];
+  stats?: Record<string, number>;
   cluster: Record<string, number | null>;
   hosts: Row[];
   recent_no_capacity: Row[];
@@ -25,6 +26,8 @@ export function pickRegionalCapacity(body: any): RegionalCapacity[] {
     || !['hosts_total', 'hosts_ready', 'std_ram_mb', 'std_cpu'].every(k => nonnegative(cc[k]))
     || !Number.isFinite(cc.headroom_std)
     || !(cc.mem_refuse_pct === null || nonnegative(cc.mem_refuse_pct))
+    || (body.stats !== undefined && (!body.stats || Array.isArray(body.stats)
+      || typeof body.stats !== 'object' || !Object.values(body.stats).every(nonnegative)))
     || !Array.isArray(body.hosts) || !body.hosts.every((h: any) => h && typeof h.id === 'string'
       && hostNumbers.every(k => nonnegative(h[k]))
       && ['cpuUsedPct', 'memUsedPct'].every(k => h[k] == null || nonnegative(h[k])))
@@ -92,8 +95,14 @@ export function mergeRegionalCapacity(local: RegionalCapacity, replies: RegionRe
   const recommendation = { ...worst.data.recommendation };
   if (capacities.length > 1) recommendation.reason = recommendation.action === 'ok'
     ? 'CPU/RAM allowance available in responding regions; request-specific gates still apply' : `${worst.region}: ${recommendation.reason}`;
+  // Older peers may omit counts during a rolling deployment. Do not present a
+  // partial fleet's provisioning count as an exact total.
+  const stats = capacities.every(r => r.data.stats !== undefined) ? {} as Record<string, number> : undefined;
+  if (stats) for (const { data } of capacities) for (const [state, n] of Object.entries(data.stats!)) {
+    stats[state] = (stats[state] ?? 0) + n;
+  }
   return {
-    ...local, cluster, hosts, recommendation,
+    ...local, stats, cluster, hosts, recommendation,
     hourly_created: [...hourly].sort(([a], [b]) => a.localeCompare(b)).map(([hour, n]) => ({ hour, n })),
     unavailableRegions: replies.filter(r => !r.ok).map(r => ({ region: r.region, error: r.error ?? 'unknown' })),
   };

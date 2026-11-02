@@ -120,8 +120,14 @@ pt_tmp_sweep() {
         {freed += $2 * 512; sub(/^[^\t]*\t[^\t]*\t/, ""); print}' \
     | while IFS= read -r f; do flock -n "$f" rm -f -- "$f"; done
 }
-pt_tmp_on_disk >/dev/null 2>&1 \
-  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
+# Built in the BACKGROUND: the image's mkfs + loop mount is ~100 ms that nothing
+# before invm-agent needs (measured in a dev guest 2026-10-28: truncate 5 ms,
+# mkfs 81 ms, loop mount 21 ms on a 10 GiB root, more on a larger one), so it
+# runs while the rest of boot does and is waited for just before invm-agent
+# starts -- the moment the sandbox can be reached at all (wait "$PT_TMP_PID").
+( pt_tmp_on_disk >/dev/null 2>&1 \
+  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null ) &
+PT_TMP_PID=$!
 ( while sleep 3600; do pt_tmp_sweep /tmp; done ) >/dev/null 2>&1 &
 # <<< pt-tmp
 ip link set lo up 2>/dev/null
@@ -202,6 +208,8 @@ fi
 # <<< pt-vm-baseline
 
 # Hand off to invm-agent (it logs to its own file; no tee fork)
+# /tmp is ready before anything can reach the sandbox (pt-tmp block).
+wait "$PT_TMP_PID" 2>/dev/null
 exec /usr/local/bin/invm-agent
 EOF
 chmod +x "$WORK/sbin/pt-init"

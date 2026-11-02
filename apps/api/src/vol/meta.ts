@@ -73,6 +73,13 @@ export const VOL_V_SEQ_STREAM = 10;
  */
 export const VOL_V_SHARE_MOVE = 11;
 /**
+ * ptxp-v2 P1 (docs/internal/ptxp-v2.md): policy.asyncIndex (a single-writer
+ * mount's commit may arrive with indexPending and no index, reported later
+ * through POST vol/commits/:id/index), the RPO policy (rpoAlertS,
+ * backpressureS, backpressureBytes, reportSave) and the heartbeat's volSave.
+ */
+export const VOL_V_ASYNC_INDEX = 12;
+/**
  * Most metadata bytes one commit may carry inline (decoded). A map segment is
  * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or
  * three of them (the journal and the data), so this leaves room for those
@@ -154,10 +161,10 @@ export async function insertCommitMeta(tx: any, c: { commitId: string; volumeId:
  * index are scoped to the commit when given, since their S3 home is a commit
  * dir. Null when none is held (flushed, or never inline).
  */
-export async function loadMetaBody(orgId: string, kind: MetaKind, sha: string, commitId?: string | null): Promise<Uint8Array | null> {
+export async function loadMetaBody(orgId: string, kind: MetaKind, sha: string, commitId?: string | null, ex: Pick<typeof db, 'select'> = db): Promise<Uint8Array | null> {
   const where = [eq(volumeCommitMeta.orgId, orgId), eq(volumeCommitMeta.kind, kind), eq(volumeCommitMeta.sha, sha)];
   if (commitId && (kind === 'image' || kind === 'index')) where.push(eq(volumeCommitMeta.commitId, commitId));
-  const [row] = await db.select({ body: volumeCommitMeta.body }).from(volumeCommitMeta).where(and(...where)).limit(1);
+  const [row] = await ex.select({ body: volumeCommitMeta.body }).from(volumeCommitMeta).where(and(...where)).limit(1);
   return row ? new Uint8Array(row.body) : null;
 }
 
@@ -166,9 +173,9 @@ export async function loadMetaBody(orgId: string, kind: MetaKind, sha: string, c
  * first two reads (PUT to S3, then delete the row) would otherwise look like
  * a missing object.
  */
-export async function readWithMetaFallback(s3: VolS3, key: string, orgId: string, kind: MetaKind, sha: string, commitId?: string | null): Promise<Uint8Array | null> {
+export async function readWithMetaFallback(s3: VolS3, key: string, orgId: string, kind: MetaKind, sha: string, commitId?: string | null, ex: Pick<typeof db, 'select'> = db): Promise<Uint8Array | null> {
   return await getObject(s3, key)
-    ?? await loadMetaBody(orgId, kind, sha, commitId)
+    ?? await loadMetaBody(orgId, kind, sha, commitId, ex)
     ?? await getObject(s3, key);
 }
 

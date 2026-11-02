@@ -58,3 +58,55 @@ export function restoreFieldsFromRecord(record: unknown, since: number): { resto
   if (!Number.isFinite(at) || at < since) return {};
   return { restore: r.restore as StartRestore, ram_restored: r.ram_restored };
 }
+
+// What a STOP saved: the guest's memory, or only its disk.
+//
+// The host downgrades a stop to disk-only on its own (a resumed sandbox whose
+// prefault was not confirmed, a wedged guest, a filesystem that would not
+// freeze, a low data-disk reserve, a damaged rootfs, a VMM that stopped
+// answering), and the stop still answered plain `stopped`: the owner learned
+// only on the next start, from restore="disk_only". The host now reports it in
+// the sandbox.stop completion result (`memorySaved`; hosts/host-agent
+// stop_memory.go). The control plane keeps it on the sandbox
+// (`metadata.last_stop`, in the write that makes the row `stopped`) and drops it
+// when the sandbox runs again. GET /v1/sandboxes(/:id), the waited /stop and
+// /pause answers and the sandbox.state_updated webhook carry it as
+// `memory_saved`: true, false, or null when unknown. An older host agent reports
+// nothing, and that reads as null, never as false.
+
+/** metadata key on the sandbox row holding the latest stop's memory_saved. */
+export const LAST_STOP_KEY = 'last_stop';
+
+/** Whether a host's sandbox.stop result says it saved memory, or null when it said nothing. */
+export function stopMemorySavedFromResult(result: unknown): boolean | null {
+  if (!result || typeof result !== 'object') return null;
+  const saved = (result as Record<string, unknown>).memorySaved;
+  return typeof saved === 'boolean' ? saved : null;
+}
+
+/** The value stored under metadata.last_stop. */
+export function lastStopRecord(memorySaved: boolean, commandId: string, at = new Date()) {
+  return { memory_saved: memorySaved, command_id: commandId, at: at.toISOString() };
+}
+
+/**
+ * `memory_saved` of a sandbox row: its latest stop's, or null when no stop
+ * reported one or the sandbox has run since (started_at after the record; the
+ * completion that makes it running also drops the record).
+ */
+export function memorySavedFromRow(row: { metadata?: unknown; startedAt?: Date | string | null }): boolean | null {
+  const meta = row.metadata as Record<string, unknown> | null | undefined;
+  const rec = meta?.[LAST_STOP_KEY] as Record<string, unknown> | null | undefined;
+  if (!rec || typeof rec !== 'object' || typeof rec.memory_saved !== 'boolean') return null;
+  const at = typeof rec.at === 'string' ? Date.parse(rec.at) : NaN;
+  if (!Number.isFinite(at)) return null;
+  const started = row.startedAt ? new Date(row.startedAt).getTime() : NaN;
+  if (Number.isFinite(started) && started > at) return null;
+  return rec.memory_saved;
+}
+
+/** `memory_saved` for the answer of the stop that enqueued `commandId`, from the stored record. */
+export function stopFieldsFromRecord(record: unknown, commandId: string): { memory_saved: boolean | null } {
+  const r = record as Record<string, unknown> | null | undefined;
+  return { memory_saved: r?.command_id === commandId && typeof r.memory_saved === 'boolean' ? r.memory_saved : null };
+}

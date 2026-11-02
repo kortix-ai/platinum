@@ -141,6 +141,18 @@ const svg = (size: number, children: React.ReactNode) => (
   </svg>
 );
 
+
+// What a tier is called on screen. The keys are config names (limits.tiers),
+// and the bottom rung's key is 'free' — a name for its CEILINGS, not a price:
+// every sandbox on every tier is paid for from credits. Shown as a number so a
+// paying customer is never told they are on "Free".
+export function tierLabel(tier: string | null | undefined): string {
+  if (!tier || tier === 'free') return 'Tier 0';
+  const m = /^t(\d+)$/.exec(tier);
+  if (m) return `Tier ${m[1]}`;
+  return tier.charAt(0).toUpperCase() + tier.slice(1);
+}
+
 const Icon = {
   // cpu
   cpu: (s = 14) => svg(s, <>
@@ -311,7 +323,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
       <div className="mb-3">
         <PlanLabel />
         <div className="flex items-center gap-2">
-          <span className="text-2xl text-zinc-100 capitalize leading-none">{currentTier || 'free'}</span>
+          <span className="text-2xl text-zinc-100 leading-none">{tierLabel(currentTier)}</span>
           {showProgress && <span className="badge b-mut">automatic</span>}
         </div>
       </div>
@@ -370,8 +382,8 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
                               <span className={r.met ? 'text-emerald-400' : 'text-zinc-700'} title={r.met ? 'requirements met' : 'not unlocked yet'}>
                                 {r.met ? Icon.check() : Icon.lock()}
                               </span>
-                              <span className={'text-[12px] capitalize ' + (r.current ? 'text-zinc-100' : r.met ? 'text-zinc-400' : 'text-zinc-500')}>
-                                {r.tier}
+                              <span className={'text-[12px] ' + (r.current ? 'text-zinc-100' : r.met ? 'text-zinc-400' : 'text-zinc-500')}>
+                                {tierLabel(r.tier)}
                               </span>
                               {r.current && (
                                 <span className="text-[9px] uppercase tracking-wider text-brand-400">current</span>
@@ -403,7 +415,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
           <div className="mt-4">
             {next ? (
               <>
-                <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">unlock {next.tier}</div>
+                <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">unlock {tierLabel(next.tier)}</div>
                 {next.missing.length ? (
                   <div className="space-y-1">
                     {next.missing.map((m, i) => (
@@ -416,7 +428,7 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
                 ) : (
                   <div className="flex items-center gap-2 text-[12px] text-emerald-400">
                     <span>{Icon.check()}</span>
-                    You qualify for {next.tier}. It applies on the next sync.
+                    You qualify for {tierLabel(next.tier)}. It applies on the next sync.
                   </div>
                 )}
               </>

@@ -336,7 +336,7 @@ describe('getTierStatus: unchanged when the flag is off or the org is not manage
     expect(status.currentTier).toBe('free');
     expect(status.limits).toEqual({
       poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320,
-      maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10,
+      maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxRootDiskGb: 50,
       inflight: 10, templates: 10,
     });
     expect('ladder' in status).toBe(false);
