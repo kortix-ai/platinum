@@ -83,12 +83,15 @@ export const VOL_V_ASYNC_INDEX = 12;
  * Hosts from this vol_v on take a volume.logapply that carries its append's
  * rows (prev, last, entries: vol/driveLog.ts fanOutFresh). A run whose cursor
  * is at or past prev applies them without reading the log first, and then
- * reads it as before; any other run reads it first.
+ * reads it as before; any other run reads it first. A command that arrives
+ * while the mount's run goes on hands its rows to that run.
  *
- * 14, not 13: hosts at 13 drop the rows a coalesced command carries and read
- * them again from the log, so under load the carried bytes cross the link
- * twice and receivers fall behind for good. No host claims 14 until that
- * path is fixed, so no host is sent carried rows.
+ * 14, not 13: a host at 13 drops the rows of a command that arrives while a
+ * run goes on (most of them, under load) and reads them again from the log,
+ * so the carried bytes cross the link twice and the log reads behind them
+ * time out; and a run that failed, or deferred eight times in a row, was not
+ * run again, which left its receiver behind for good once the writers went
+ * quiet. Hosts at 13 get plain commands and read the log, as before 13.
  */
 export const VOL_V_DRIVE_LOG_INLINE = 14;
 /**
@@ -112,6 +115,7 @@ export type MetaEntry = { kind: MetaKind; sha: string; body: Uint8Array };
 export class MetaRejected extends Error {}
 
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+export { sha256 as sha256Hex };
 const magicOf = (b: Uint8Array) => (b.length >= 4 ? new TextDecoder().decode(b.subarray(0, 4)) : '');
 
 /**
@@ -240,7 +244,11 @@ async function markMetaFlushed(c: CommitMetaRef): Promise<boolean> {
  * The host says it put a commit's inline metadata in S3. Trust is not needed:
  * every held object is stat'ed in S3 first, and only when all are there is
  * the commit marked flushed. A missing one answers false and the CP's own
- * flush (flushPendingMeta) takes over.
+ * flush (flushPendingMeta) takes over. image.json and index.bin are read
+ * and hashed, not stat'ed: their keys are the commit's alone, and a retry of
+ * the commit (vold handed over mid-commit to another build) could store its
+ * own bytes there. Dropping the held copy then lost the recorded ones for
+ * good; the CP's flush puts them back instead.
  */
 export async function hostReportedMetaFlushed(c: CommitMetaRef): Promise<boolean> {
   const s3 = volS3();
@@ -248,7 +256,9 @@ export async function hostReportedMetaFlushed(c: CommitMetaRef): Promise<boolean
   const rows = await db.select({ kind: volumeCommitMeta.kind, sha: volumeCommitMeta.sha }).from(volumeCommitMeta)
     .where(eq(volumeCommitMeta.commitId, c.id));
   const ref = { orgId: c.orgId, volumeId: c.volumeId, commitId: c.id };
-  const present = await Promise.all(rows.map((r) => statObject(s3, metaKey(s3, ref, r.kind as MetaKind, r.sha)).then((st) => !!st)));
+  const present = await Promise.all(rows.map((r) => r.kind === 'index' || r.kind === 'image'
+    ? getObject(s3, metaKey(s3, ref, r.kind, r.sha)).then((b) => !!b && sha256(b) === r.sha)
+    : statObject(s3, metaKey(s3, ref, r.kind as MetaKind, r.sha)).then((st) => !!st)));
   if (present.some((p) => !p)) return false;
   return markMetaFlushed(c);
 }

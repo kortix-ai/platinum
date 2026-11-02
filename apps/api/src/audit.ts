@@ -25,6 +25,8 @@ import { db } from './db/client';
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
 import { auditEvents, auditOutbox } from './db/schema';
 import { ulid } from 'ulid';
+import { retryIdempotentWrite } from './db/retry';
+import { connectionAgeFields } from './dbErrors';
 import { clientIpFromHeaders } from './rateLimit';
 import type { AuthCtx } from './auth';
 
@@ -182,8 +184,11 @@ export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promis
         console.warn('[audit] regional outbox write failed, trying the global database:', e?.message);
       }
     }
-    try { await dbGlobal.insert(auditEvents).values(insert); }
-    catch (e: any) { console.warn('[audit] sync write failed:', e?.message); }
+    // The id was minted in toInsert, before the first attempt, so a repeat after
+    // a dropped connection (the first may have committed) lands one row.
+    try {
+      await retryIdempotentWrite(() => dbGlobal.insert(auditEvents).values(insert).onConflictDoNothing({ target: auditEvents.id }));
+    } catch (e: any) { console.warn(`[audit] sync write failed:${connectionAgeFields(e)}`, e?.message); }
     return;
   }
   enqueue(insert);

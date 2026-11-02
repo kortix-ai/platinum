@@ -176,12 +176,18 @@ type latStore struct {
 	latency time.Duration
 	sem     chan struct{}
 	gets    atomic.Int64
+	flight  atomic.Int64 // reads in progress now
+	peak    atomic.Int64 // most reads ever in progress at once
 }
 
 func (s *latStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
 	s.sem <- struct{}{}
 	defer func() { <-s.sem }()
 	s.gets.Add(1)
+	n := s.flight.Add(1)
+	defer s.flight.Add(-1)
+	for p := s.peak.Load(); n > p && !s.peak.CompareAndSwap(p, n); p = s.peak.Load() {
+	}
 	select {
 	case <-time.After(s.latency):
 	case <-ctx.Done():
@@ -310,7 +316,16 @@ func TestBootTraceWindowEnds(t *testing.T) {
 	m, objs, _ := traceMount(t, 8, st, st.putter())
 	m.startBootTrace()
 	readBlockOf(t, m, 2)
-	waitTrace(t, "the window to end", func() bool { return !m.trace.on.Load() })
+	// endTrace clears on before it registers the store on wg, both under mu:
+	// taking mu makes wg.Wait below see the store.
+	waitTrace(t, "the window to end", func() bool {
+		if m.trace.on.Load() {
+			return false
+		}
+		m.trace.mu.Lock()
+		m.trace.mu.Unlock()
+		return true
+	})
 	readBlockOf(t, m, 4)
 	m.trace.wg.Wait()
 	raw, _ := objs.get("vc_base/" + traceFile)
@@ -330,7 +345,6 @@ func TestBootTracePrefetchTurnsColdReadsIntoHits(t *testing.T) {
 		trace = append(trace, traceEntry{Blk: int64((i * 37) % 300), Seen: 0b11})
 	}
 	objs.put("vc_base/"+traceFile, encodeTrace(bootTraceDoc{Entries: trace}))
-	t0 := time.Now()
 	m.startBootTrace()
 	base := m.ls.Load().base
 	waitTrace(t, "the prefetch", func() bool {
@@ -341,9 +355,10 @@ func TestBootTracePrefetchTurnsColdReadsIntoHits(t *testing.T) {
 		}
 		return true
 	})
-	// 200 blocks at 20 ms each would take 4 s one at a time.
-	if el := time.Since(t0); el > 2*time.Second {
-		t.Fatalf("prefetch took %s: not parallel", el)
+	// Parallel is how many reads overlapped, not how long they took: wall
+	// time says nothing on a loaded machine.
+	if p := st.peak.Load(); p < 4 {
+		t.Fatalf("prefetch never had more than %d reads in flight: not parallel", p)
 	}
 	for _, e := range trace {
 		if got := readBlockOf(t, m, e.Blk); !bytes.Equal(got, data[e.Blk][8192:8192+4096]) {
